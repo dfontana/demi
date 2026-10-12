@@ -157,6 +157,8 @@ pub struct Invocation {
     pub state: InvocationState,
     /// Trusted operator's evidence for resolution; no secrets or effect payloads.
     pub evidence: Option<String>,
+    /// Schema-v3 provider metadata. Absent on legacy/scripted invocations.
+    pub provider_turn: Option<crate::provider::ProviderTurn>,
 }
 
 /// Only trusted native/operator callers may resolve unknown effects. Not model-facing.

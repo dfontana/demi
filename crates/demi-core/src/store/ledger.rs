@@ -1,6 +1,25 @@
 //! Trusted native invocation protocol. No guest/model authorization lives here yet.
 use super::*;
 use crate::model::{EffectClass, Invocation, InvocationIntent, InvocationState, Resolution};
+use crate::provider::{ProviderFailure, ProviderResponse, ProviderSelection, ProviderTurn};
+
+fn provider_turn(db: &rusqlite::Connection, id: &str) -> Result<Option<ProviderTurn>> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT provider,model,response,error FROM provider_turns WHERE invocation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(provider, model, response, error)| {
+        Ok(ProviderTurn {
+            selection: ProviderSelection { provider, model },
+            response: response.map(|v| serde_json::from_str(&v)).transpose()?,
+            error: error.map(|v| serde_json::from_str(&v)).transpose()?,
+        })
+    })
+    .transpose()
+}
 
 fn status(state: &str) -> Result<InvocationState> {
     Ok(serde_json::from_value(Value::String(state.to_owned()))?)
@@ -14,17 +33,23 @@ fn decode(row: (i64, String, String, Option<String>)) -> Result<Invocation> {
         intent: serde_json::from_str(&row.1)?,
         state: status(&row.2)?,
         evidence: row.3,
+        provider_turn: None,
     })
 }
 fn lookup(tx: &rusqlite::Connection, id: &str) -> Result<Option<Invocation>> {
-    tx.query_row(
-        "SELECT seq,intent,state,evidence FROM invocations WHERE id=?1",
-        [id],
-        record,
-    )
-    .optional()?
-    .map(decode)
-    .transpose()
+    let mut entry = tx
+        .query_row(
+            "SELECT seq,intent,state,evidence FROM invocations WHERE id=?1",
+            [id],
+            record,
+        )
+        .optional()?
+        .map(decode)
+        .transpose()?;
+    if let Some(entry) = &mut entry {
+        entry.provider_turn = provider_turn(tx, id)?;
+    }
+    Ok(entry)
 }
 fn current(tx: &Transaction<'_>, intent: &InvocationIntent) -> Result<bool> {
     active(tx, &intent.agent_id, &intent.run_id, intent.generation)
@@ -75,12 +100,32 @@ impl Store {
     /// Trusted host only: commit non-secret intent before any external work.
     /// Same ID and identical content is idempotent; changed content is rejected.
     pub async fn prepare_invocation(&self, intent: InvocationIntent) -> Result<Invocation> {
+        self.prepare_provider_invocation(intent, None).await
+    }
+
+    /// Atomically record the *actual* selection with intent, before dispatch/network.
+    pub async fn prepare_provider_invocation(
+        &self,
+        intent: InvocationIntent,
+        selection: Option<ProviderSelection>,
+    ) -> Result<Invocation> {
         validate_intent(&intent)?;
+        if let Some(s) = &selection {
+            ensure!(
+                s.provider == "openai"
+                    && !s.model.is_empty()
+                    && s.model.len() <= 128
+                    && s.model
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b)),
+                "invalid provider selection"
+            );
+        }
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             ensure!(current(&tx, &intent)?, "stale invocation cannot prepare");
             if let Some(existing) = lookup(&tx, &intent.id)? {
-                ensure!(existing.intent == intent, "invocation id reused with different content");
+                ensure!(existing.intent == intent && existing.provider_turn.as_ref().map(|t| &t.selection) == selection.as_ref(), "invocation id reused with different content");
                 return Ok(existing);
             }
             if let Some(previous_id) = &intent.retry_of {
@@ -120,9 +165,14 @@ impl Store {
             tx.execute("INSERT INTO invocations(id,run_id,agent_id,generation,intent,state) VALUES (?1,?2,?3,?4,?5,'intent')",
                 params![intent.id, intent.run_id, intent.agent_id, intent.generation, serde_json::to_string(&intent)?])?;
             let sequence = tx.last_insert_rowid();
+            if let Some(s) = &selection {
+                tx.execute("INSERT INTO provider_turns(invocation_id,provider,model) VALUES (?1,?2,?3)",
+                    params![intent.id,s.provider,s.model])?;
+            }
             event(&tx, &intent.agent_id, "invocation_intent", json!({"id":intent.id,"class":intent.class,"run_id":intent.run_id}))?;
             tx.commit()?;
-            Ok(Invocation { sequence, intent, state: InvocationState::Intent, evidence: None })
+            Ok(Invocation { sequence, intent, state: InvocationState::Intent, evidence: None,
+                provider_turn: selection.map(|selection| ProviderTurn {selection,response:None,error:None}) })
         }).await?
     }
 
@@ -164,8 +214,30 @@ impl Store {
         text: &str,
         waiting_input: bool,
     ) -> Result<bool> {
+        self.finish_provider_invocation(id, text, waiting_input, None)
+            .await
+    }
+
+    /// Atomic fenced provider result + ledger + transcript commit. Tool proposals park the
+    /// agent; they are never treated as executed results or replayed as tool history.
+    pub async fn finish_provider_invocation(
+        &self,
+        id: &str,
+        text: &str,
+        waiting_input: bool,
+        response: Option<ProviderResponse>,
+    ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(text, 65536, "reply")?;
+        if let Some(r) = &response {
+            ensure!(
+                r.text == text
+                    && serde_json::to_vec(r)?.len() <= 65536
+                    && r.tool_calls.len() <= 16
+                    && r.tool_calls.iter().all(|c| !c.id.is_empty()),
+                "invalid provider response size or identity"
+            );
+        }
         let (id, text) = (id.to_owned(), text.to_owned());
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
@@ -183,8 +255,14 @@ impl Store {
             ensure!(entry.state == InvocationState::Started, "unknown invocation cannot complete a run");
             let outstanding: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE run_id=?1 AND id<>?2 AND state IN ('intent','started'))", params![entry.intent.run_id, id], |r| r.get(0))?;
             ensure!(!outstanding, "another invocation is still outstanding for this run");
+            if let Some(response) = &response {
+                ensure!(entry.provider_turn.is_some(), "missing provider selection");
+                tx.execute("UPDATE provider_turns SET response=?2 WHERE invocation_id=?1",
+                    params![id, serde_json::to_string(response)?])?;
+            }
             tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1", [&id])?;
-            finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input)?;
+            finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input,
+                response.as_ref().is_some_and(|r| !r.tool_calls.is_empty()))?;
             event(&tx, &entry.intent.agent_id, "invocation_succeeded", json!({"id":id}))?;
             tx.commit()?;
             Ok(true)
@@ -247,6 +325,16 @@ impl Store {
     /// Provider/tool returned an error. Even an error can follow an external effect;
     /// leave its outcome unknown, including after a fence.
     pub async fn fail_invocation(&self, id: &str, reason: &str) -> Result<bool> {
+        self.fail_provider_invocation(id, reason, None).await
+    }
+
+    /// Error fields are allowlisted; never persist raw provider errors or HTTP bodies.
+    pub async fn fail_provider_invocation(
+        &self,
+        id: &str,
+        reason: &str,
+        failure: Option<ProviderFailure>,
+    ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(reason, 65536, "reason")?;
         let (id, reason) = (id.to_owned(), reason.to_owned());
@@ -264,6 +352,11 @@ impl Store {
                 return Ok(false);
             }
             ensure!(entry.state == InvocationState::Started, "unknown invocation cannot fail a run");
+            if let Some(failure) = &failure {
+                ensure!(entry.provider_turn.is_some(), "missing provider selection");
+                tx.execute("UPDATE provider_turns SET error=?2 WHERE invocation_id=?1",
+                    params![id, serde_json::to_string(failure)?])?;
+            }
             settle_run_invocations(&tx, &entry.intent.agent_id, false)?;
             tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [&entry.intent.agent_id])?;
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&entry.intent.run_id])?;
@@ -369,7 +462,11 @@ impl Store {
                 stmt.query_map(params![after, agent, limit], record)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
                     .into_iter()
-                    .map(decode)
+                    .map(|row| {
+                        let mut entry = decode(row)?;
+                        entry.provider_turn = provider_turn(db, &entry.intent.id)?;
+                        Ok(entry)
+                    })
                     .collect()
             })
             .await?

@@ -12,7 +12,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use demi_core::{
-    Agent, AgentId, AgentState, Command, Runtime, RuntimeConfig, ScriptedProvider, Snapshot, Store,
+    Agent, AgentId, AgentState, Command, Provider, Runtime, RuntimeConfig, Snapshot, Store,
 };
 use futures_util::StreamExt;
 use ratatui::{
@@ -31,14 +31,10 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_PAGE_SIZE: u16 = 8;
 const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · End follows · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry (may duplicate provider cost) · /root · /help · /quit";
 
-pub async fn run(store: Store) -> Result<()> {
-    let runtime = Runtime::start(
-        store.clone(),
-        Arc::new(ScriptedProvider::new(Duration::from_millis(250))),
-        RuntimeConfig::default(),
-    )
-    .await
-    .context("starting scripted runtime")?;
+pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
+    let runtime = Runtime::start(store.clone(), provider, RuntimeConfig::default())
+        .await
+        .context("starting runtime")?;
 
     let frontend = run_frontend(store).await;
     let shutdown = runtime

@@ -27,7 +27,7 @@ cargo build --workspace --locked
 python3 scripts/smoke_tui.py
 ```
 
-MSRV is Rust 1.89; test dependency changes with `cargo +1.89.0 test --workspace --locked`. PTY smoke is Unix-only. Add deterministic tests for durable transitions, race/restart failure points, capability denials, and frontend fallback behavior. Tests must not require credentials/network or touch the user's actual workspace/database. Commit `Cargo.lock`; never commit databases, credentials, or `target/`.
+Application/adapter MSRV is Rust 1.96; validate the workspace on `+1.96.1`. The independent `demi-core` MSRV remains 1.89: test it with `cargo +1.89.0 test -p demi-core --locked`. Separate `spikes/` workspaces use `+1.96.1` and their own lockfiles. Default CLI/demo remain scripted; never run live provider tests or inspect real credentials without explicit authorization. PTY smoke is Unix-only. Add deterministic tests for durable transitions, race/restart failure points, capability denials, and frontend fallback behavior. Tests must not require credentials/network or touch the user's actual workspace/database. Commit `Cargo.lock`; never commit databases, credentials, or `target/`.
 
 ## Delegation
 

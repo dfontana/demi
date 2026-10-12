@@ -61,7 +61,7 @@ async fn failed_v1_to_v2_migration_rolls_back_schema_and_version_without_losing_
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {
         db.execute_batch(
-            "DROP INDEX invocations_agent; DROP TABLE invocations;
+            "DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations;
         PRAGMA user_version=1; CREATE INDEX invocations_agent ON agents(id);",
         )
     })
@@ -69,10 +69,19 @@ async fn failed_v1_to_v2_migration_rolls_back_schema_and_version_without_losing_
     .unwrap();
     db.close().await.unwrap();
 
-    let error = match Store::open(&path).await {
-        Ok(_) => panic!("migration should fail on conflicting index"),
-        Err(error) => error,
-    };
+    let error = timeout(Duration::from_secs(3), async {
+        loop {
+            match Store::open(&path).await {
+                Ok(_) => panic!("migration should fail on conflicting index"),
+                Err(error) if format!("{error:#}").contains("already open") => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert!(format!("{error:#}").contains("invocations_agent"));
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {

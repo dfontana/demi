@@ -294,7 +294,7 @@ impl Store {
                     )?,
                     "legacy finish cannot bypass a ledgered run"
                 );
-                finish_tx(&tx, &id, &run_id, &text, waiting_input)?;
+                finish_tx(&tx, &id, &run_id, &text, waiting_input, false)?;
                 tx.commit()?;
                 Ok(true)
             })
@@ -348,7 +348,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=2).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=3).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -388,6 +388,13 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                 CREATE INDEX invocations_agent ON invocations(agent_id,seq);")?;
             tx.pragma_update(None, "user_version", 2)?;
         }
+        if version < 3 {
+            tx.execute_batch("CREATE TABLE provider_turns(
+                invocation_id TEXT PRIMARY KEY REFERENCES invocations(id),
+                provider TEXT NOT NULL, model TEXT NOT NULL,
+                response TEXT, error TEXT);
+                PRAGMA user_version=3;")?;
+        }
         tx.commit()?;
         Ok(())
     }).await?
@@ -399,6 +406,7 @@ fn finish_tx(
     run_id: &str,
     text: &str,
     waiting_input: bool,
+    proposed_calls: bool,
 ) -> Result<()> {
     message(tx, id, "assistant", text)?;
     tx.execute(
@@ -406,7 +414,9 @@ fn finish_tx(
         params![id, run_id],
     )?;
     let queued: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mail WHERE target_id=?1 AND status='pending' AND triggering=1)", [id], |r| r.get(0))?;
-    let state = if queued {
+    let state = if proposed_calls {
+        "needs_attention"
+    } else if queued {
         "ready"
     } else if waiting_input {
         "waiting_input"
@@ -428,7 +438,7 @@ fn finish_tx(
         },
         json!({"run_id": run_id, "state": state}),
     )?;
-    if !waiting_input {
+    if !waiting_input && !proposed_calls {
         let parent: Option<String> =
             tx.query_row("SELECT parent_id FROM agents WHERE id=?1", [id], |r| {
                 r.get(0)
@@ -595,6 +605,15 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
             ensure!(
                 !blocked,
                 "resolve unknown unsafe/reconcilable effects before retry"
+            );
+            let proposals: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_turns p JOIN invocations i ON i.id=p.invocation_id
+                 WHERE i.agent_id=?1 AND p.response IS NOT NULL
+                   AND json_array_length(json_extract(p.response,'$.tool_calls'))>0)",
+                [&target_id], |r| r.get(0))?;
+            ensure!(
+                !proposals,
+                "unresolved model tool proposals cannot be retried or replayed as executed history"
             );
             tx.execute(
                 "UPDATE agents SET state='ready', generation=generation+1 WHERE id=?1",

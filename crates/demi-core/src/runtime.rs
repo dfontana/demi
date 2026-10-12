@@ -12,13 +12,16 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use tokio::{
-    sync::oneshot,
+    sync::{broadcast, oneshot},
     task::{AbortHandle, Id, JoinHandle, JoinSet},
     time,
 };
 
 use crate::{
     model::{AgentState, EffectClass, InvocationIntent, Work},
+    provider::{
+        ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderResponse, ProviderSelection,
+    },
     store::Store,
 };
 
@@ -29,6 +32,29 @@ pub trait Provider: Send + Sync + 'static {
         ("provider", "1", "billable-explicit-retry")
     }
     async fn turn(&self, work: Work) -> Result<TurnOutcome>;
+    fn selection(&self) -> Option<ProviderSelection> {
+        None
+    }
+    /// Only coarse non-content telemetry enters this bounded transient channel.
+    async fn turn_typed(
+        &self,
+        work: Work,
+        _progress: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<TurnResult, ProviderFailure> {
+        self.turn(work)
+            .await
+            .map(|outcome| TurnResult {
+                outcome,
+                response: None,
+            })
+            .map_err(|_| ProviderFailure::new(ProviderErrorKind::Internal))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub outcome: TurnOutcome,
+    pub response: Option<ProviderResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +99,7 @@ impl Drop for SupervisorLease {
 pub struct Runtime {
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<Result<()>>>,
+    progress: broadcast::Sender<ProviderProgress>,
 }
 
 impl Runtime {
@@ -91,14 +118,21 @@ impl Runtime {
             .await
             .context("recover incomplete provider runs")?;
         let (stop, stop_rx) = oneshot::channel();
+        let (progress, _) = broadcast::channel(32);
+        let stream = progress.clone();
         let supervisor = tokio::spawn(async move {
             let _lease = lease; // Retain ownership through abort/join/interruption.
-            supervise(store, provider, config, stop_rx).await
+            supervise(store, provider, config, stop_rx, stream).await
         });
         Ok(Self {
             stop: Some(stop),
             supervisor: Some(supervisor),
+            progress,
         })
+    }
+
+    pub fn subscribe_progress(&self) -> broadcast::Receiver<ProviderProgress> {
+        self.progress.subscribe()
     }
 
     /// Stop scheduling, abort and join workers, then durably interrupt unfinished runs.
@@ -128,6 +162,7 @@ impl Drop for Runtime {
 struct Active {
     work: Work,
     invocation_id: String,
+    provider_selected: bool,
     abort: AbortHandle,
 }
 
@@ -136,6 +171,7 @@ async fn supervise(
     provider: Arc<dyn Provider>,
     config: RuntimeConfig,
     mut stop: oneshot::Receiver<()>,
+    progress: broadcast::Sender<ProviderProgress>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut active: HashMap<String, Active> = HashMap::new();
@@ -153,7 +189,7 @@ async fn supervise(
                 }
             }
             _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active).await {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active, &progress).await {
                     break Err(error);
                 }
             }
@@ -190,8 +226,9 @@ async fn reconcile_and_schedule(
     store: &Store,
     provider: &Arc<dyn Provider>,
     config: &RuntimeConfig,
-    tasks: &mut JoinSet<Result<TurnOutcome>>,
+    tasks: &mut JoinSet<std::result::Result<TurnResult, ProviderFailure>>,
     active: &mut HashMap<String, Active>,
+    progress: &broadcast::Sender<ProviderProgress>,
 ) -> Result<()> {
     let agents = store.agents().await.context("list agents for scheduling")?;
     // Do not admit another turn for an agent until its stale provider task is joined.
@@ -235,6 +272,8 @@ async fn reconcile_and_schedule(
         {
             let id = work.agent.id.clone();
             let invocation_id = format!("provider:{}", work.run_id);
+            let selection = provider.selection();
+            let provider_selected = selection.is_some();
             let (target, version, policy) = provider.ledger_metadata();
             let intent = InvocationIntent {
                 id: invocation_id.clone(),
@@ -256,7 +295,7 @@ async fn reconcile_and_schedule(
             // failure, fence that otherwise untracked run before returning or moving on.
             let dispatch = async {
                 store
-                    .prepare_invocation(intent)
+                    .prepare_provider_invocation(intent, selection)
                     .await
                     .with_context(|| format!("prepare provider invocation for {id}"))?;
                 let won = store
@@ -280,12 +319,14 @@ async fn reconcile_and_schedule(
             }
             let turn_work = work.clone();
             let provider = Arc::clone(provider);
-            let abort = tasks.spawn(async move { provider.turn(turn_work).await });
+            let progress = progress.clone();
+            let abort = tasks.spawn(async move { provider.turn_typed(turn_work, progress).await });
             active.insert(
                 id,
                 Active {
                     work,
                     invocation_id,
+                    provider_selected,
                     abort,
                 },
             );
@@ -302,7 +343,10 @@ async fn reconcile_and_schedule(
 async fn handle_join(
     store: &Store,
     active: &mut HashMap<String, Active>,
-    joined: std::result::Result<(Id, Result<TurnOutcome>), tokio::task::JoinError>,
+    joined: std::result::Result<
+        (Id, std::result::Result<TurnResult, ProviderFailure>),
+        tokio::task::JoinError,
+    >,
 ) -> Result<()> {
     let task_id = match &joined {
         Ok((id, _)) => *id,
@@ -316,40 +360,57 @@ async fn handle_join(
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
     match joined {
-        Ok((_, Ok(outcome))) => {
-            let (text, waiting) = match outcome {
+        Ok((_, Ok(result))) => {
+            let (text, waiting) = match result.outcome {
                 TurnOutcome::Reply(text) => (text, false),
                 TurnOutcome::RequestInput(text) => (text, true),
             };
             // Invalid provider output is a per-agent failure, not a reason to
             // bring down the whole supervisor. Store.finish enforces this limit too.
-            if text.len() > 64 * 1024 || text.trim().is_empty() || text.contains('\0') {
+            let malformed_response = result.response.as_ref().is_some_and(|r| {
+                !entry.provider_selected
+                    || r.text != text
+                    || r.tool_calls.len() > 16
+                    || r.tool_calls.iter().any(|call| call.id.is_empty())
+                    || !serde_json::to_vec(r).is_ok_and(|json| json.len() <= 64 * 1024)
+            });
+            if text.len() > 64 * 1024
+                || text.trim().is_empty()
+                || text.contains('\0')
+                || malformed_response
+            {
                 store
-                    .fail_invocation(
+                    .fail_provider_invocation(
                         invocation_id,
-                        "provider reply is empty, contains NUL, or exceeds 64 KiB",
+                        "provider output rejected (limit or invalid text)",
+                        Some(ProviderFailure::new(ProviderErrorKind::Limit))
+                            .filter(|_| entry.provider_selected),
                     )
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
                 // false is the expected outcome of a concurrently cancelled/fenced run.
                 store
-                    .finish_invocation(invocation_id, &text, waiting)
+                    .finish_provider_invocation(invocation_id, &text, waiting, result.response)
                     .await
                     .with_context(|| format!("finish {agent_id}"))?;
             }
         }
         other => {
-            let reason = match other {
-                Ok((_, Err(error))) => format!("provider error: {error:#}"),
-                Err(error) => format!("provider task failed: {error}"),
+            let failure = match other {
+                Ok((_, Err(error))) => Some(error),
+                Err(_) => Some(ProviderFailure::new(ProviderErrorKind::Internal)),
                 _ => unreachable!(),
             };
-            let reason = reason.replace('\0', " ");
+            // Never format SDK errors, provider response bodies, or arbitrary task panic text.
             store
-                .fail_invocation(invocation_id, truncate(&reason, 64 * 1024))
+                .fail_provider_invocation(
+                    invocation_id,
+                    "provider request failed (outcome unknown; explicit retry may duplicate cost)",
+                    failure.filter(|_| entry.provider_selected),
+                )
                 .await
-                .with_context(|| format!("interrupt {agent_id}: {}", truncate(&reason, 256)))?;
+                .context("record sanitized provider failure")?;
         }
     }
     active.remove(&agent_id);

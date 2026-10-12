@@ -74,6 +74,26 @@ fn field(output: &str, name: &str) -> String {
 }
 
 #[test]
+fn opt_in_requires_model_and_environment_key_without_network_or_secret_diagnostic() {
+    let temp = TempDir::new();
+    let db = temp.0.join("optin.sqlite");
+    let missing_model = demi(&db, &["tui", "--provider", "openai"]);
+    assert!(!missing_model.status.success());
+    assert!(String::from_utf8_lossy(&missing_model.stderr).contains("requires --model"));
+    let missing_key = Command::new(env!("CARGO_BIN_EXE_demi"))
+        .arg("--db")
+        .arg(temp.0.join("without-key.sqlite"))
+        .args(["tui", "--provider", "openai", "--model", "gpt-test"])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!missing_key.status.success());
+    let diagnostic = String::from_utf8_lossy(&missing_key.stderr);
+    assert!(diagnostic.contains("OPENAI_API_KEY"));
+    assert!(!diagnostic.contains("synthetic-token"));
+}
+
+#[test]
 fn demo_inspection_commands_and_cross_process_lock_smoke() {
     let temp = TempDir::new();
     let db = temp.0.join("state.sqlite");

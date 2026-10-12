@@ -1,19 +1,29 @@
 # Demi
 
-A minimal Rust coding-agent project: a small durable kernel, first-class in-process agents, and replaceable interfaces. **Currently a scripted foundation, not yet a coding agent.**
+A minimal Rust coding-agent project: a small durable kernel, first-class in-process agents, and replaceable interfaces. **Durable multi-agent foundation with an opt-in OpenAI adapter; not yet a coding agent.**
 
 The destination is a delegation-first assistant with SQLite-backed searchable context and capability-scoped Wasmtime extensions for tools, providers, frontends, input, rendering, and skills. Ratatui is the first frontend, not the core architecture.
 
 ## Try the foundation
 
-Requires Rust **1.89+** and a C compiler (SQLite is bundled).
+Requires Rust **1.96+** (tested on 1.96.1) and a C compiler (SQLite is bundled). The independent kernel still supports Rust 1.89.
 
 ```sh
 cargo run --locked -- demo
 cargo run --locked -- tui
 ```
 
-No credentials or network model calls. The scripted provider echoes input after a short delay; `ask: Which language?` demonstrates a durable user-input wait.
+These default commands need no credentials or network model calls. The scripted provider echoes input after a short delay; `ask: Which language?` demonstrates a durable user-input wait.
+
+### Opt in to OpenAI
+
+Set `OPENAI_API_KEY` through your environment/secret manager, then select an available Chat Completions model explicitly:
+
+```sh
+cargo run --locked -- --db .demi/openai.sqlite tui --provider openai --model MODEL
+```
+
+This sends bounded conversation context to OpenAI and may incur cost. Use a separate database to avoid sending existing scripted conversations: ready agents in the selected store are scheduled at startup. Keys are not accepted on the command line. The adapter has been tested against local HTTP/SSE fixtures, **not a live provider**. It does not execute model-proposed tools. Interrupted calls require explicit retry; billing may duplicate.
 
 In the TUI:
 
@@ -50,11 +60,12 @@ cargo run --locked -- resolve-effect <invocation-id> <succeeded|failed|not-start
 - Transactional agent hierarchy, command deduplication, transcripts, mailboxes, event log, FTS5 search.
 - Bounded in-process provider tasks, one turn per agent, and a reserved root slot.
 - Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
-- Schema-v2 invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
+- Invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
+- Opt-in bounded OpenAI streaming transport; schema-v3 model selection, usage, structured errors and proposed tool calls survive restart.
 - Durable child-completion notifications and user request/reply waits.
 - Headless demo, inspection CLI, and interactive Ratatui frontend.
 
-**Not yet:** real LLMs, model-directed delegation, coding tools, Wasmtime host, MCP, Helix input, package management, or a production security boundary. Child notifications do not yet wake awaiting parents automatically. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
+**Not yet:** model-directed delegation, coding tools, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. Child notifications do not yet wake awaiting parents automatically. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
 
 ## Build and verify
 
@@ -68,7 +79,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The standalone Wasmtime/Rig gates and durable invocation ledger now pass; next is the real provider adapter. Spike workspaces under `spikes/` have separate lockfiles and require Rust 1.96.1 for the shared test toolchain; the application/core still support 1.89.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Next: confined filesystem capabilities and authorized model delegation. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)

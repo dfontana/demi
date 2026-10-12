@@ -3,8 +3,9 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use demi_core::{
-    AgentState, Command, InvocationState, Provider, Runtime, RuntimeConfig, ScriptedProvider,
-    Store, TurnOutcome, Work,
+    AgentState, Command, InvocationState, Provider, ProviderErrorKind, ProviderFailure,
+    ProviderProgress, ProviderResponse, ProviderSelection, ProviderUsage, Runtime, RuntimeConfig,
+    ScriptedProvider, Store, TurnOutcome, TurnResult, Work,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -38,6 +39,93 @@ impl Provider for ControlledProvider {
             Answer::Oversize => Ok(TurnOutcome::Reply("x".repeat(65_537))),
         }
     }
+}
+
+struct InvalidResponseProvider;
+#[async_trait]
+impl Provider for InvalidResponseProvider {
+    fn selection(&self) -> Option<ProviderSelection> {
+        Some(ProviderSelection {
+            provider: "openai".into(),
+            model: "fixture".into(),
+        })
+    }
+    async fn turn(&self, _: Work) -> Result<TurnOutcome> {
+        unreachable!("typed provider only")
+    }
+    async fn turn_typed(
+        &self,
+        work: Work,
+        _: tokio::sync::broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<TurnResult, ProviderFailure> {
+        let text = if work.agent.name == "bad" {
+            "mismatch"
+        } else {
+            "valid"
+        };
+        Ok(TurnResult {
+            outcome: TurnOutcome::Reply("valid".into()),
+            response: Some(ProviderResponse {
+                text: text.into(),
+                response_id: None,
+                usage: ProviderUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: None,
+                },
+                tool_calls: vec![],
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn invalid_typed_result_fails_one_agent_without_stopping_supervisor() {
+    let store = Store::memory().await.unwrap();
+    let bad = command(&store, Command::CreateRoot { name: "bad".into() }).await;
+    let good = command(
+        &store,
+        Command::CreateRoot {
+            name: "good".into(),
+        },
+    )
+    .await;
+    for (id, key) in [(&bad, "bad-input"), (&good, "good-input")] {
+        store
+            .execute(
+                key,
+                Command::Send {
+                    target_id: id.clone(),
+                    source_id: None,
+                    text: "test".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let runtime = Runtime::start(
+        store.clone(),
+        Arc::new(InvalidResponseProvider),
+        RuntimeConfig::default(),
+    )
+    .await
+    .unwrap();
+    state(&store, &bad, AgentState::NeedsAttention).await;
+    state(&store, &good, AgentState::Idle).await;
+    let entry = &store.invocations(&bad, 0, 10).await.unwrap()[0];
+    assert_eq!(entry.state, InvocationState::Unknown);
+    assert_eq!(
+        entry
+            .provider_turn
+            .as_ref()
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap()
+            .kind,
+        ProviderErrorKind::Limit
+    );
+    runtime.shutdown().await.unwrap();
 }
 
 // Preparing an invocation must fail before dispatch. The already-claimed run

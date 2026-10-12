@@ -3,8 +3,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use demi_core::{
-    AgentState, Command, Invocation, Resolution, Runtime, RuntimeConfig, ScriptedProvider,
-    Snapshot, Store,
+    AgentState, Command, Invocation, Provider, Resolution, Runtime, RuntimeConfig,
+    ScriptedProvider, Snapshot, Store,
 };
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -30,7 +30,14 @@ enum CliCommand {
     /// Run a scripted child-agent and mailbox scenario (no real model provider).
     Demo,
     /// Open the interactive Ratatui frontend with the scripted provider (no real model).
-    Tui,
+    Tui {
+        /// Opt-in real provider; default is the deterministic fixture.
+        #[arg(long, value_enum, default_value_t = CliProvider::Scripted)]
+        provider: CliProvider,
+        /// Required only for --provider openai. Public model identifier, not a credential.
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// List known agents.
     Agents,
     /// Print one agent's transcript and pending mailbox.
@@ -83,6 +90,12 @@ impl From<CliResolution> for Resolution {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliProvider {
+    Scripted,
+    Openai,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -96,7 +109,22 @@ async fn main() -> Result<()> {
 
     match cli.command {
         CliCommand::Demo => run_demo(store).await,
-        CliCommand::Tui => tui::run(store).await,
+        CliCommand::Tui { provider, model } => {
+            let chosen: Arc<dyn Provider> = match provider {
+                CliProvider::Scripted => {
+                    ensure!(model.is_none(), "--model requires --provider openai");
+                    Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
+                }
+                CliProvider::Openai => {
+                    let model = model.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("--provider openai requires --model MODEL")
+                    })?;
+                    Arc::new(demi_provider::OpenAiProvider::from_env(model)
+                        .map_err(|_| anyhow::anyhow!("OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)"))?)
+                }
+            };
+            tui::run(store, chosen).await
+        }
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
         CliCommand::Search { root_id, query } => print_search(&store, &root_id, &query).await,
