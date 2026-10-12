@@ -1,7 +1,7 @@
 # DMI-008 — Audited read-only coding tools
 
 - **Phase / priority:** 1 MVP / P0
-- **Status:** Planned
+- **Status:** In progress — confined read/list/literal-search primitives tested; per-agent workspace grants and durable runtime dispatch still required. [Current evidence and remaining work](../research/read-tools.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [DMI-004](DMI-004-wasmtime-readonly-spike.md)
 

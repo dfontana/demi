@@ -8,6 +8,8 @@
 //! On non-Linux systems, Linux kernels without `openat2`, or hosts without a real
 //! `/proc/self/fd` procfs, opening a root fails closed.
 
+pub mod readonly;
+
 use std::fmt;
 use std::path::Path;
 
@@ -33,6 +35,13 @@ pub type Result<T> = std::result::Result<T, Denied>;
 pub enum TargetState {
     Missing,
     Regular { size: u64 },
+}
+
+/// A directory entry, not authority to open a file. Names must be resolved again at use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub directory: bool,
 }
 
 /// A validated relative name bound to its root, not an open parent directory or a
@@ -176,6 +185,81 @@ impl Workspace {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = relative;
+            Err(Denied)
+        }
+    }
+
+    /// Enumerate one directory with a hard entry budget (including skipped names).
+    /// Empty `relative` denotes the granted root; dot/absolute paths remain invalid.
+    /// No symlink, special-file, multi-link-file, non-UTF8 or invalid name is returned.
+    /// Results describe an operation-time view, not a stable filesystem snapshot.
+    pub fn list(&self, relative: &str, max_entries: usize) -> Result<Vec<Entry>> {
+        if !relative.is_empty() {
+            validate(relative)?;
+        }
+        if max_entries == 0 || max_entries > 4096 {
+            return Err(Denied);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Dir, FileType, Mode, OFlags, fstat, openat2};
+            let fd = openat2(
+                &self.root,
+                if relative.is_empty() { "." } else { relative },
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                resolution(),
+            )
+            .map_err(|_| Denied)?;
+            let entries = Dir::new(fd).map_err(|_| Denied)?;
+            let mut output = Vec::new();
+            let mut seen = 0;
+            for entry in entries {
+                let entry = entry.map_err(|_| Denied)?;
+                let name = entry.file_name().to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                seen += 1;
+                if seen > max_entries {
+                    return Err(Denied);
+                }
+                let Ok(name) = std::str::from_utf8(name) else {
+                    continue;
+                };
+                if validate(name).is_err() {
+                    continue;
+                }
+                let full = if relative.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{relative}/{name}")
+                };
+                let Ok(pinned) = openat2(
+                    &self.root,
+                    full.as_str(),
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    resolution(),
+                ) else {
+                    continue;
+                };
+                let stat = fstat(&pinned).map_err(|_| Denied)?;
+                let directory = match FileType::from_raw_mode(stat.st_mode) {
+                    FileType::Directory => true,
+                    FileType::RegularFile if stat.st_nlink == 1 => false,
+                    _ => continue,
+                };
+                output.push(Entry {
+                    name: name.to_owned(),
+                    directory,
+                });
+            }
+            output.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            Ok(output)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             Err(Denied)
         }
     }

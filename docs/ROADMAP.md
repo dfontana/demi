@@ -34,7 +34,7 @@ Gates: first pass the read-only Wasmtime spike before any real unsafe tool; fini
 | [DMI-005](tickets/DMI-005-rig-low-level-spike.md) | Rig low-level provider spike and decision gate | Done (low-level candidate accepted) |
 | [DMI-006](tickets/DMI-006-verified-streaming-provider.md) | One real provider behind typed streaming adapter | Done (local transport validation; opt-in live access) |
 | [DMI-007](tickets/DMI-007-effect-ledger-crash-matrix.md) | Durable invocation ledger and ambiguous-crash matrix | Done |
-| [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | Planned |
+| [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | In progress (policy primitives; runtime/grants pending) |
 | [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Done (Linux library; no tool exposure) |
 | [DMI-010](tickets/DMI-010-approved-write-and-process-tools.md) | Approval-gated edits and process execution | Planned |
 | [DMI-011](tickets/DMI-011-bounded-scheduler-mail-acl.md) | Bounded scheduler, model delegation, mailbox authorization | Done (local host boundary) |
