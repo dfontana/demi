@@ -32,6 +32,8 @@ Multi-user hosting, remote control, hostile same-UID isolation, and distributed 
 
 ### Workspace paths
 
+DMI-009 now supplies `demi-workspace`, a host-only Linux read/inspection capability using pinned directory identity, `openat2` and a checked-inode reopen. It has no model exposure, write API, grant evaluator or approval system. Other platforms fail closed. [Tested boundaries and limits](research/workspace-confinement.md).
+
 Every filesystem tool receives an explicit workspace root capability. Reject absolute paths outside the grant, `..` traversal, alternate-separator tricks, encoded/NUL paths and symlink escapes. Validate both lexical and resolved paths; do not rely on string-prefix checks. Prevent time-of-check/time-of-use escapes by using directory-handle-relative/no-follow operations where supported, or a clearly documented safe staging strategy. Do not follow guest-selected symlinks outside granted roots. Tests must cover traversal, symlink chains, replaced links/races, case/Unicode differences on supported platforms, and paths that do not exist yet.
 
 Read tools bound bytes/depth and redact known secrets. Writes show the exact target and diff before approval; use atomic temp-and-rename where safe, preserve file mode as policy permits, and revalidate destination at commit time. Do not overwrite special files or follow symlinks by default.

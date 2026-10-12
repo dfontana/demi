@@ -4,7 +4,7 @@
 
 **Durable multi-agent foundation + opt-in OpenAI adapter. Not yet a coding agent.**
 
-Done: **DMI-001–007** (DMI-004/005 are isolated feasibility experiments). Next: **[DMI-009 filesystem confinement](docs/tickets/DMI-009-workspace-path-confinement.md)** and **[DMI-011 authorized scheduler/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md)**. Both are prerequisites for usable coding tools. Follow the [30-ticket roadmap](docs/ROADMAP.md); do not bypass authorization, path, or approval gates.
+Done: **DMI-001–007 and DMI-009** (DMI-004/005 are isolated feasibility experiments; DMI-009 is an unexposed library). Next: **[DMI-011 authorized scheduler/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md)**, then DMI-008 read-only coding tools. Follow the [30-ticket roadmap](docs/ROADMAP.md); do not bypass authorization, path, or approval gates.
 
 Application/adapter require **Rust 1.96**, tested on **1.96.1**. `demi-core` still supports **1.89** independently. Wasmtime stays outside the workspace; Rig's low-level API is now used only in `demi-provider`, never in the kernel or as an agent runner.
 
@@ -36,7 +36,7 @@ Use a separate DB to avoid sending existing scripted conversations. Ready agents
 |---|---|
 | `cargo +1.96.1 fmt --all -- --check` | Pass |
 | `cargo +1.96.1 clippy --workspace --all-targets --locked -- -D warnings` | Pass |
-| `cargo +1.96.1 test --workspace --locked` | **62 tests pass**, including two subprocess helper entry points |
+| `cargo +1.96.1 test --workspace --locked` | **72 tests pass**, including two subprocess helper entry points |
 | `cargo +1.89.0 test -p demi-core --locked` | **33 tests pass**, independent kernel MSRV verified |
 | `cargo +1.96.1 build --workspace --locked` | Pass |
 | `python3 scripts/smoke_tui.py` | Pass on real Unix PTY |
@@ -51,6 +51,7 @@ CI is defined, not remotely observed. All provider tests use loopback HTTP/SSE, 
 - **Rig 0.44.0:** low-level streaming passed; reuse rather than duplicate the wire parser. Review fixed a false-positive disconnect assertion. Higher adapter/application MSRV was adopted explicitly, without raising the kernel's. [Spike](docs/research/rig-spike.md), [integration](docs/research/provider-adapter.md).
 - **Ledger:** v1→v2→v3 retains transcripts/FTS; migration errors roll back. Review fixed untracked claims after dispatch-prepare failure, late-result/reconciliation conflicts, unsafe recipient-key reuse and intermediate completion. Recipient keys bind trusted-host operation fingerprints; no exactly-once claim. [Crash matrix](docs/research/effect-ledger.md).
 - **Provider:** review added pre-decoder raw-body limits, immediate numeric-only HTTP errors without body reads, original tool-ID verification (Rig may synthesize IDs), strict argument validation, truncated-finish rejection, routable progress and per-agent isolation for malformed typed results. Tests include no-delimiter SSE and hanging/large HTTP error bodies.
+- **Workspace confinement:** `demi-workspace` pins a root directory, resolves relative names with Linux `openat2` beneath/no-symlinks/no-mount-crossing, checks an `O_PATH` inode before opening it for read, and bounds reads. Review eliminated the special-device open-time side-effect gap and added deterministic post-pin replacement and concurrent-growth regressions. Ten tests pass. Linux requires `openat2` and verified procfs; other platforms fail closed. No writes or model-facing tools. [Evidence](docs/research/workspace-confinement.md).
 - **Foundation:** review fixed supervisor scope, lock lifetime across abandoned queued DB writes, FTS interpretation, TUI viewport/error behavior and first-frame signal-handler race. Historical foundation validation was 26 tests; ledger checkpoint was 42; current totals above supersede them.
 
 ## Known limits / do not build assumptions on these

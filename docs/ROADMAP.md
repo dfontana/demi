@@ -35,7 +35,7 @@ Gates: first pass the read-only Wasmtime spike before any real unsafe tool; fini
 | [DMI-006](tickets/DMI-006-verified-streaming-provider.md) | One real provider behind typed streaming adapter | Done (local transport validation; opt-in live access) |
 | [DMI-007](tickets/DMI-007-effect-ledger-crash-matrix.md) | Durable invocation ledger and ambiguous-crash matrix | Done |
 | [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | Planned |
-| [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Planned |
+| [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Done (Linux library; no tool exposure) |
 | [DMI-010](tickets/DMI-010-approved-write-and-process-tools.md) | Approval-gated edits and process execution | Planned |
 | [DMI-011](tickets/DMI-011-bounded-scheduler-mail-acl.md) | Bounded scheduler, model delegation, mailbox authorization | Planned |
 | [DMI-012](tickets/DMI-012-context-search-compaction.md) | Searchable contexts and safe compaction | Planned |
@@ -107,7 +107,7 @@ Each ticket states its own dependencies and acceptance evidence; that list is au
 
 ## Next-session handoff
 
-1. Read [STATUS.md](../STATUS.md), then implement `DMI-009` (filesystem confinement) and `DMI-011` (authorized delegation). The DMI-006 provider and DMI-007 ledger gates pass. Wasmtime/Rig spike evidence lives in `research/` and runnable tests in `../spikes/`.
+1. Read [STATUS.md](../STATUS.md), then implement `DMI-011` (authorized delegation); the DMI-009 confined-path library is validated but not exposed to models. The DMI-006 provider and DMI-007 ledger gates pass. Wasmtime/Rig spike evidence lives in `research/` and runnable tests in `../spikes/`.
 2. Run the foundation tests first; preserve current crash/recovery/control behavior. Run spike suites on Rust 1.96.1 separately from core MSRV tests.
 3. Check API details against [`model.rs`](../crates/demi-core/src/model.rs), and reconcile the temporary contract when implementation changes.
 4. `DMI-009` (path confinement), `DMI-011` (scheduler/authorization/delegation), and context/skill work are also dependency-ready. Do not bypass their gates to ship unsafe tools.

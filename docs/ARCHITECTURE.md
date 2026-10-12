@@ -4,7 +4,7 @@ This is the project decision record for implementation direction. For the curren
 
 ## Current foundation: what exists
 
-The application extends the scripted foundation with a durable invocation ledger and [opt-in OpenAI adapter](research/provider-adapter.md). The [Wasmtime](research/wasmtime-spike.md) proof remains standalone; the [Rig](research/rig-spike.md) gate led to a narrow production-boundary adapter crate using its low-level API. Keep these facts distinct from the target design:
+The application extends the scripted foundation with a durable invocation ledger and [opt-in OpenAI adapter](research/provider-adapter.md). The host-only [workspace capability](research/workspace-confinement.md) is validated on Linux but not yet exposed to tools. The [Wasmtime](research/wasmtime-spike.md) proof remains standalone; the [Rig](research/rig-spike.md) gate led to a narrow production-boundary adapter crate using its low-level API. Keep these facts distinct from the target design:
 
 - `demi-core::Store` persists roots/children, commands, messages, mail, agent/run state, events and root-scoped FTS. Commands are idempotent by command ID; run completions are fenced by run ID/generation. The event stream is an audit/replay cursor, **not** a guarantee that all projections can be rebuilt from events.
 - `Runtime` defaults to a deterministic scripted provider. The user can explicitly select an OpenAI/model adapter; no live call was used in automated validation. Provider turns now use the schema-v2 invocation ledger (intent → start → fenced outcome), with operator inspection and explicit reconciliation. There is still no model-directed delegation toolset, production Wasm runtime, or workspace/process capability.

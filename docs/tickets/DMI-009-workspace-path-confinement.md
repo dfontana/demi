@@ -1,7 +1,7 @@
 # DMI-009 — Workspace path and symlink confinement
 
 - **Phase / priority:** 1 MVP security gate / P0
-- **Status:** Planned
+- **Status:** Done — Linux handle-relative read/inspection capability, 10 adversarial tests; [evidence/limits](../research/workspace-confinement.md). Not yet connected to tools; no writes.
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-004](DMI-004-wasmtime-readonly-spike.md)
 - **Design:** [Security](../SECURITY.md)
 

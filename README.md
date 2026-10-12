@@ -79,7 +79,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Next: confined filesystem capabilities and authorized model delegation. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux filesystem capabilities are also validated as an unexposed library. Next: authorized model delegation, then read-only coding tools. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)

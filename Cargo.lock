@@ -504,6 +504,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "demi-workspace"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

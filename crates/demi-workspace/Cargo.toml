@@ -1,0 +1,13 @@
+[package]
+name = "demi-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Handle-pinned, fail-closed Linux workspace file access for Demi host adapters"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
