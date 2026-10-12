@@ -1,0 +1,65 @@
+# Demi
+
+A minimal Rust coding-agent project: a small durable kernel, first-class in-process agents, and replaceable interfaces. **Currently a scripted foundation, not yet a coding agent.**
+
+The destination is a delegation-first assistant with SQLite-backed searchable context and capability-scoped Wasmtime extensions for tools, providers, frontends, input, rendering, and skills. Ratatui is the first frontend, not the core architecture.
+
+## Try the foundation
+
+Requires Rust **1.89+** and a C compiler (SQLite is bundled).
+
+```sh
+cargo run --locked -- demo
+cargo run --locked -- tui
+```
+
+No credentials or network model calls. The scripted provider echoes input after a short delay; `ask: Which language?` demonstrates a durable user-input wait.
+
+In the TUI:
+
+- `/spawn worker Explain this repository` creates a child under the viewed agent.
+- **Tab / Shift+Tab / arrows** select an agent; `/root` returns to the main agent.
+- Plain text sends to the viewed agent; `/steer TEXT` queues input for its next turn boundary.
+- `/cancel` cancels the selected subtree; `/retry` explicitly retries interrupted work.
+- **PageUp / PageDown** scroll; **End** follows new messages.
+- `/quit` or **Ctrl+C** exits. The input editor currently supports append/backspace, not modal editing.
+
+Data defaults to `.demi/context.sqlite`. Use `--db /path/to/context.sqlite` for a separate store. Close the TUI before using inspection commands: one Store owns a database at a time.
+
+```sh
+cargo run --locked -- agents
+cargo run --locked -- transcript <agent-id>
+cargo run --locked -- search <root-id> "literal phrase"
+```
+
+## What exists
+
+- Transactional agent hierarchy, command deduplication, transcripts, mailboxes, event log, FTS5 search.
+- Bounded in-process provider tasks, one turn per agent, and a reserved root slot.
+- Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
+- Durable child-completion notifications and user request/reply waits.
+- Headless demo, inspection CLI, and interactive Ratatui frontend.
+
+**Not yet:** real LLMs, model-directed delegation, coding tools, Wasmtime host, MCP, Helix input, package management, or a production security boundary. Child notifications do not yet wake awaiting parents automatically. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
+
+## Build and verify
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restoration
+```
+
+## Continue building
+
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. Next: the read-only Wasmtime proof and the low-level Rig provider evaluation.
+
+- [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
+- [Security and trust model](docs/SECURITY.md)
+- [Current core contract](docs/BOOTSTRAP-CONTRACT.md)
+- [Pi extension requirements](docs/research/extension-requirements.md)
+- [Contributor/agent instructions](AGENTS.md)
+
+Development uses Jujutsu. Licensing and distribution terms remain an owner decision before public release.

@@ -1,0 +1,57 @@
+# Demi — project ledger
+
+## Pickup in one minute
+
+**Phase 0 complete: scripted durable foundation. Not yet a usable coding agent.**
+
+Next session: implement **[DMI-004: Wasmtime read-only component proof](docs/tickets/DMI-004-wasmtime-readonly-spike.md)** and **[DMI-005: Rig low-level provider evaluation](docs/tickets/DMI-005-rig-low-level-spike.md)** in parallel with separate ownership. Pin stable crate versions after evaluating them; Wasmtime and Rig are not dependencies yet. Record findings in ADRs rather than silently adopting a framework's agent loop.
+
+Also ready: [DMI-007 effect ledger](docs/tickets/DMI-007-effect-ledger-crash-matrix.md), [DMI-011 scheduler/authorization/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md). Follow the [30-ticket roadmap](docs/ROADMAP.md); do not skip safety gates to rush real tools.
+
+## Delivered in bootstrap
+
+- Rust workspace: `demi-core` (model/store/runtime), `demi-cli` (headless and Ratatui clients).
+- SQLite WAL/FULL durability, schema version gate, FTS5 literal-phrase search scoped to a root, idempotent commands, mailbox/transcript/audit events committed together.
+- Bounded native async provider tasks, serialized turns per agent, reserved root slot, per-Store supervisor ownership, cooperative cancellation, stale-result fencing.
+- Child completion notifications, human input waits, steering at a subsequent boundary, subtree cancellation, conservative interruption/retry.
+- Real interactive agent navigation, transcript scrolling/follow, input/error preservation, terminal restoration, CLI inspection.
+- Architecture/security documents, four ADRs, Pi extension inventory, 30 dependency-linked tickets, local contributor instructions and CI definition.
+
+[DMI-001](docs/tickets/DMI-001-scripted-durable-kernel.md), [DMI-002](docs/tickets/DMI-002-scripted-ratatui-control.md), and [DMI-003](docs/tickets/DMI-003-foundation-validation.md) are done within their scripted scope. Everything else is planned.
+
+## Validation evidence — 2026-10-12, Linux x86_64
+
+Observed locally (CI workflow added, not remotely executed):
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass on Rust 1.99 |
+| `cargo test --workspace --locked` | Pass: 26 tests, including two subprocess helper entry points |
+| `cargo +1.89.0 test --workspace --locked` | Pass; declared MSRV verified |
+| `cargo build --workspace --locked` | Pass |
+| `python3 scripts/smoke_tui.py` | Pass on a real Unix PTY; five consecutive final runs |
+
+Tests exercise duplicate/conflicting command IDs, concurrent claims, same-root mail isolation, frozen steering input, atomic child notification, wait/resume, subtree fencing, worker limits and reserved root responsiveness, provider panic/error/oversize output, separate concurrent Stores, lock contention in another process, lock retention during abandoned queued writes, future-schema rejection, restart with explicit retry, search/Unicode, CLI round trip, and narrow/long TUI rendering.
+
+The PTY scenario sends real keys to spawn a child, answer its input request while independently using the root, steer/cancel it, kill the process with **SIGKILL during a persisted running turn**, restart into `needs_attention`, explicitly retry, then verify terminal restoration on `/quit` and **SIGTERM**. No credentials or real model calls were used. No performance benchmark or production crash-safety claim yet.
+
+## Review outcomes
+
+Sol reviewed/fixed the kernel; Luna handled bounded CLI/docs work and follow-up. Fixed process-global supervisor exclusion, lock release before queued SQLite writes completed, unsafe FTS query interpretation, waiting-input event mismatch, offscreen selection/input/replies, lost prompts on command errors, and hidden shutdown errors. Added signal handling and process-level PTY recovery checks during integration. Repeated PTY testing caught a first-frame SIGTERM registration race; registering handlers synchronously before raw mode fixed it, followed by five passing runs.
+
+## Known limits / do not build assumptions on these
+
+- **Scripted provider only.** No real model, tool execution, Wasmtime host, authenticated principals, or model-directed delegation. The root does not yet delegate work automatically. One root turn can still wait on its provider; reserved capacity protects against children, not a stalled root request.
+- Native Store lifecycle/worker methods are trusted APIs. A caller can still manually invoke `recover` while running; these must not be exposed to guests/RPC. `source_id` is caller-supplied, not identity. DMI-011/014 must enforce authorization.
+- Completed child mail is durable but does not automatically wake a parent. Explicit awaited-child wakeup, sibling communication policy, quotas/fairness, and delegation-first behavior are DMI-011.
+- Full transcript and mailbox reads are currently unpaginated; snapshots are polled; scheduler scans all agents. Claims freeze current text, but provider-ready causal projections/provenance, context budgets, compaction, and retention remain DMI-012/014. Do not send this naive projection to an LLM unchanged.
+- File locks are cooperative and canonical-path based, not protection against hard-link aliases, hostile path replacement, or other SQLite clients bypassing Demi. Dropping a Store can leave the lock briefly held while the worker drains. Use trusted local paths; close the TUI before CLI inspection.
+- No effects ledger or safe automatic replay of mutations. Interrupted provider work always needs explicit retry, which may duplicate future provider cost. Generation fencing prevents stale DB commits; it does not undo external effects.
+- Cancellation aborts cooperative async tasks; it cannot stop arbitrary blocking native code. Wasmtime limits/epochs and host I/O deadlines are future requirements. SIGKILL cannot restore terminal modes; `reset` may be needed after killing a real terminal session.
+- UI editor is deliberately primitive (Unicode scalar append/backspace); no Helix, clipboard, multi-line editing, full grapheme semantics, themes or extension system yet. Only the active root's tree is shown; historical roots remain inspectable through CLI.
+- Tests verified on Linux only. Backup/restore, schema upgrades beyond v1, security file permissions, other platforms, release packaging, dependency audit and numeric performance baselines remain outstanding. Licensing is undecided before public distribution.
+
+## Working agreements
+
+Read `AGENTS.md`. Use jj, keep unrelated changes in separate revisions, assign disjoint files or workspaces to parallel agents, and update this ledger plus ticket statuses after observed validation. Preserve the tiny kernel boundary. Prefer existing crates for infrastructure and spend design effort on durability, control, and extension contracts.

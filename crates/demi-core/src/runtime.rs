@@ -1,0 +1,348 @@
+//! Bounded, in-process provider supervisor. SQLite owns the authoritative run state;
+//! tasks only hold fenced `Work` snapshots and never write replies directly.
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use async_trait::async_trait;
+use tokio::{
+    sync::oneshot,
+    task::{AbortHandle, Id, JoinHandle, JoinSet},
+    time,
+};
+
+use crate::{
+    model::{AgentState, Work},
+    store::Store,
+};
+
+#[async_trait]
+pub trait Provider: Send + Sync + 'static {
+    async fn turn(&self, work: Work) -> Result<TurnOutcome>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Reply(String),
+    RequestInput(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    /// Maximum simultaneous child turns. A separate slot is reserved for a root.
+    pub max_workers: usize,
+    pub poll_interval: Duration,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_workers: 4,
+            poll_interval: Duration::from_millis(25),
+        }
+    }
+}
+
+// Clones of a Store share a lease, but unrelated stores can supervise concurrently.
+struct SupervisorLease(Arc<AtomicBool>);
+impl SupervisorLease {
+    fn acquire(store: &Store) -> Result<Self> {
+        let running = store.supervisor_running();
+        running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| anyhow!("a Demi runtime is already running for this store"))?;
+        Ok(Self(running))
+    }
+}
+impl Drop for SupervisorLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub struct Runtime {
+    stop: Option<oneshot::Sender<()>>,
+    supervisor: Option<JoinHandle<Result<()>>>,
+}
+
+impl Runtime {
+    pub async fn start(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+    ) -> Result<Self> {
+        if config.max_workers == 0 || config.poll_interval.is_zero() {
+            return Err(anyhow!("max_workers and poll_interval must be nonzero"));
+        }
+        let lease = SupervisorLease::acquire(&store)?;
+        // Incomplete remote requests may already have been billed. Never replay them.
+        store
+            .recover()
+            .await
+            .context("recover incomplete provider runs")?;
+        let (stop, stop_rx) = oneshot::channel();
+        let supervisor = tokio::spawn(async move {
+            let _lease = lease; // Retain ownership through abort/join/interruption.
+            supervise(store, provider, config, stop_rx).await
+        });
+        Ok(Self {
+            stop: Some(stop),
+            supervisor: Some(supervisor),
+        })
+    }
+
+    /// Stop scheduling, abort and join workers, then durably interrupt unfinished runs.
+    /// Database/supervisor errors are returned rather than detached.
+    pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.supervisor
+            .take()
+            .expect("runtime supervisor present")
+            .await
+            .context("runtime supervisor panicked")?
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // A forgotten shutdown cannot leave provider tasks running forever. Explicit
+        // shutdown must be used to receive errors and wait for durable cleanup.
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+struct Active {
+    work: Work,
+    abort: AbortHandle,
+}
+
+async fn supervise(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    config: RuntimeConfig,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    let mut active: HashMap<String, Active> = HashMap::new();
+    let mut interval = time::interval(config.poll_interval);
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break Ok(()),
+            joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some(joined) = joined
+                    && let Err(error) = handle_join(&store, &mut active, joined).await
+                {
+                    break Err(error);
+                }
+            }
+            _ = interval.tick() => {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active).await {
+                    break Err(error);
+                }
+            }
+        }
+    };
+
+    // Even if a Store operation failed, finish cancellation and report both errors.
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let mut cleanup_errors = Vec::new();
+    for entry in active.into_values() {
+        if let Err(error) = store
+            .interrupt(&entry.work, "runtime shutdown interrupted provider turn")
+            .await
+        {
+            cleanup_errors.push(format!("{}: {error:#}", entry.work.agent.id));
+        }
+    }
+    match (result, cleanup_errors.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Err(error), true) => Err(error),
+        (Ok(()), false) => Err(anyhow!(
+            "shutdown interruption failed: {}",
+            cleanup_errors.join("; ")
+        )),
+        (Err(error), false) => Err(error.context(format!(
+            "shutdown interruption also failed: {}",
+            cleanup_errors.join("; ")
+        ))),
+    }
+}
+
+async fn reconcile_and_schedule(
+    store: &Store,
+    provider: &Arc<dyn Provider>,
+    config: &RuntimeConfig,
+    tasks: &mut JoinSet<Result<TurnOutcome>>,
+    active: &mut HashMap<String, Active>,
+) -> Result<()> {
+    let agents = store.agents().await.context("list agents for scheduling")?;
+    // Do not admit another turn for an agent until its stale provider task is joined.
+    for entry in active.values() {
+        if !agents.iter().any(|agent| {
+            agent.id == entry.work.agent.id
+                && agent.state == AgentState::Running
+                && agent.generation == entry.work.generation
+        }) {
+            entry.abort.abort();
+        }
+    }
+    let mut children = active
+        .values()
+        .filter(|a| a.work.agent.parent_id.is_some())
+        .count();
+    let mut roots = active
+        .values()
+        .filter(|a| a.work.agent.parent_id.is_none())
+        .count();
+    // Root gets an independent slot, regardless of how many children are blocked.
+    for agent in agents
+        .iter()
+        .filter(|a| a.parent_id.is_none())
+        .chain(agents.iter().filter(|a| a.parent_id.is_some()))
+    {
+        if agent.state != AgentState::Ready || active.contains_key(&agent.id) {
+            continue;
+        }
+        if agent.parent_id.is_none() {
+            if roots >= 1 {
+                continue;
+            }
+        } else if children >= config.max_workers {
+            continue;
+        }
+        if let Some(work) = store
+            .claim(&agent.id)
+            .await
+            .with_context(|| format!("claim {}", agent.id))?
+        {
+            let id = work.agent.id.clone();
+            let turn_work = work.clone();
+            let provider = Arc::clone(provider);
+            let abort = tasks.spawn(async move { provider.turn(turn_work).await });
+            active.insert(id, Active { work, abort });
+            if agent.parent_id.is_none() {
+                roots += 1;
+            } else {
+                children += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_join(
+    store: &Store,
+    active: &mut HashMap<String, Active>,
+    joined: std::result::Result<(Id, Result<TurnOutcome>), tokio::task::JoinError>,
+) -> Result<()> {
+    let task_id = match &joined {
+        Ok((id, _)) => *id,
+        Err(error) => error.id(),
+    };
+    let agent_id = active
+        .iter()
+        .find(|(_, a)| a.abort.id() == task_id)
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
+    let work = &active.get(&agent_id).expect("looked up active task").work;
+    match joined {
+        Ok((_, Ok(outcome))) => {
+            let (text, waiting) = match outcome {
+                TurnOutcome::Reply(text) => (text, false),
+                TurnOutcome::RequestInput(text) => (text, true),
+            };
+            // Invalid provider output is a per-agent failure, not a reason to
+            // bring down the whole supervisor. Store.finish enforces this limit too.
+            if text.len() > 64 * 1024 || text.trim().is_empty() || text.contains('\0') {
+                store
+                    .interrupt(
+                        work,
+                        "provider reply is empty, contains NUL, or exceeds 64 KiB",
+                    )
+                    .await
+                    .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
+            } else {
+                // false is the expected outcome of a concurrently cancelled/fenced run.
+                store
+                    .finish(work, &text, waiting)
+                    .await
+                    .with_context(|| format!("finish {agent_id}"))?;
+            }
+        }
+        other => {
+            let reason = match other {
+                Ok((_, Err(error))) => format!("provider error: {error:#}"),
+                Err(error) => format!("provider task failed: {error}"),
+                _ => unreachable!(),
+            };
+            let reason = reason.replace('\0', " ");
+            store
+                .interrupt(work, truncate(&reason, 64 * 1024))
+                .await
+                .with_context(|| format!("interrupt {agent_id}: {}", truncate(&reason, 256)))?;
+        }
+    }
+    active.remove(&agent_id);
+    Ok(())
+}
+
+fn truncate(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Explicit demo/test adapter. It does not call an LLM or execute tools.
+pub struct ScriptedProvider {
+    delay: Duration,
+}
+impl ScriptedProvider {
+    pub fn new(delay: Duration) -> Self {
+        Self { delay }
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    async fn turn(&self, work: Work) -> Result<TurnOutcome> {
+        time::sleep(self.delay).await;
+        let input = work
+            .mail
+            .iter()
+            .rev()
+            .find(|m| m.kind != "child_completed")
+            .map(|m| m.content.as_str())
+            .or_else(|| {
+                work.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role != "assistant")
+                    .map(|m| m.content.as_str())
+            })
+            .unwrap_or("(no input)");
+        if let Some(question) = input.strip_prefix("ask:") {
+            Ok(TurnOutcome::RequestInput(question.trim().to_owned()))
+        } else {
+            // Keep generated responses within the Store's 64 KiB text bound.
+            Ok(TurnOutcome::Reply(format!(
+                "Echo: {}",
+                truncate(input, 64 * 1024 - "Echo: ".len())
+            )))
+        }
+    }
+}

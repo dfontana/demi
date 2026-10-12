@@ -1,0 +1,6 @@
+/target/
+/.demi/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite.lock
