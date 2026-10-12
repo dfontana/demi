@@ -1,6 +1,8 @@
-//! DMI-008 policy primitives, not yet model-exposed tools. Possessing this object is
-//! NOT per-agent authorization: the future host dispatcher must check grants, persist
-//! intent, and fence the result. Synchronous I/O must run on a bounded blocking worker.
+//! DMI-008 read-policy primitives; `ReadOnly` is not itself an authorization boundary, so
+//! direct calls require a trusted caller. The opt-in `NativeReadHost` +
+//! `Runtime::start_with_tools` integration routes model calls through Store grants, durable
+//! intent, and result fencing; this path is currently available as a library API only.
+//! Synchronous I/O must run on a bounded blocking worker.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -57,7 +59,7 @@ pub struct Hit {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Reply {
-    /// Assigned by the host's future durable dispatch protocol, never by a model.
+    /// Supplied by the host's durable dispatch protocol, never by a model.
     pub invocation_id: String,
     pub untrusted: bool,
     pub data: Data,

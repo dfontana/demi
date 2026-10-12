@@ -58,6 +58,16 @@ enum CliCommand {
     },
     /// Explicitly classify interrupted runs; never replays external effects.
     Recover,
+    /// Close an interrupted native tool-result pair without replay or effect reconciliation.
+    CloseNativeCall {
+        invocation_id: String,
+        /// Non-secret evidence for closing the missing result; run recover first.
+        #[arg(long)]
+        evidence: String,
+        /// Acknowledge that closure does not prove an outcome or retry the agent.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// Reconcile an ambiguous effect using non-secret operator evidence.
     ResolveEffect {
         invocation_id: String,
@@ -134,6 +144,11 @@ async fn main() -> Result<()> {
             limit,
         } => print_effects(&store, agent.as_deref(), after, limit).await,
         CliCommand::Recover => recover(&store).await,
+        CliCommand::CloseNativeCall {
+            invocation_id,
+            evidence,
+            confirm: _,
+        } => close_native_call(&store, &invocation_id, &evidence).await,
         CliCommand::ResolveEffect {
             invocation_id,
             resolution,
@@ -268,6 +283,16 @@ async fn recover(store: &Store) -> Result<()> {
     let count = store.recover().await?;
     println!("Classified {count} interrupted agent run(s); no external effects were replayed.");
     Ok(())
+}
+
+async fn close_native_call(store: &Store, invocation_id: &str, evidence: &str) -> Result<()> {
+    eprintln!(
+        "Warning: closure records a missing result only; it does not verify the effect, replay the call, or retry the agent. Use recover first. Do not include credentials or secrets."
+    );
+    let invocation = store
+        .close_interrupted_native(invocation_id, evidence)
+        .await?;
+    print_invocation(&invocation)
 }
 
 async fn resolve_effect(

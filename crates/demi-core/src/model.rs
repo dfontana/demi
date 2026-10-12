@@ -174,6 +174,20 @@ pub struct Invocation {
     pub evidence: Option<String>,
     /// Schema-v3 provider metadata. Absent on legacy/scripted invocations.
     pub provider_turn: Option<crate::provider::ProviderTurn>,
+    /// Non-content native read outcome; raw workspace output is only in the transcript.
+    pub native_call: Option<NativeCallOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeCallOutcome {
+    pub call_id: String,
+    /// `pending`, `output`, or `error`; consult invocation state for ambiguity.
+    pub status: String,
+    /// Allowlisted error code, never raw file content.
+    pub error: Option<String>,
+    /// Trusted owner's closure evidence, separate from effect reconciliation evidence.
+    /// For inspection only; never projected into the provider context.
+    pub recovery_evidence: Option<String>,
 }
 
 /// Only trusted native/operator callers may resolve unknown effects. Not model-facing.

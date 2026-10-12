@@ -644,7 +644,7 @@ async fn real_reopen_v1_migration_fts_and_unknown_recovery() {
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {
         db.execute_batch(
-            "DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations; PRAGMA user_version=1;", 
+            "DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations; PRAGMA user_version=1;",  
         )
     })
     .await

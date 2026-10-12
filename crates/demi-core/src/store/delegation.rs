@@ -641,6 +641,28 @@ pub(super) fn commit_calls(
     );
     let call = &response.tool_calls[0];
     ensure!(is_control(&call.name), "unknown tool proposal");
+    // IDs are per-agent across *all* tool families. Reject before projecting
+    // a question or dispatching any control side effect.
+    let native_used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2)",
+        params![actor.id, call.id],
+        |r| r.get(0),
+    )?;
+    if native_used {
+        tx.execute(
+            "UPDATE agents SET state='needs_attention' WHERE id=?1",
+            [&actor.id],
+        )?;
+        tx.execute("UPDATE runs SET state='completed' WHERE id=?1", [run])?;
+        event(
+            tx,
+            &actor.id,
+            "control_denied",
+            json!({"operation":call.name,"reason":"call_id_reused"}),
+        )?;
+        terminal_task(tx, &actor.id, Some(run), "", "error")?;
+        return Ok(());
+    }
     if call.name == "request_input"
         && let Ok(Value::Object(args)) = serde_json::from_str::<Value>(&call.arguments_json)
         && let Some(question) = args

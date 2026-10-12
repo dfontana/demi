@@ -19,6 +19,7 @@ use tokio::{
 
 use crate::{
     model::{Agent, AgentState, EffectClass, InvocationIntent, Work},
+    native::{NativeToolError, NativeToolHost, NativeToolResult},
     provider::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
         ProviderSelection,
@@ -118,10 +119,37 @@ impl Runtime {
         provider: Arc<dyn Provider>,
         config: RuntimeConfig,
     ) -> Result<Self> {
-        if config.max_workers == 0 || config.poll_interval.is_zero() {
-            return Err(anyhow!("max_workers and poll_interval must be nonzero"));
+        Self::start_inner(store, provider, config, None).await
+    }
+
+    /// Opt-in native reads. The host is not authority: each agent still needs an owner grant.
+    pub async fn start_with_tools(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        host: Arc<dyn NativeToolHost>,
+    ) -> Result<Self> {
+        Self::start_inner(store, provider, config, Some(host)).await
+    }
+
+    async fn start_inner(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        host: Option<Arc<dyn NativeToolHost>>,
+    ) -> Result<Self> {
+        if config.max_workers == 0 || config.max_workers > 256 || config.poll_interval.is_zero() {
+            return Err(anyhow!(
+                "max_workers must be 1..=256 and poll_interval nonzero"
+            ));
         }
         let lease = SupervisorLease::acquire(&store)?;
+        // The first runtime fixes capacity for the Store's lifetime. Changing it on a
+        // restart could bypass detached blocking workers still holding old permits.
+        let permits = host
+            .as_ref()
+            .map(|_| store.native_worker_capacity(config.max_workers.saturating_add(1)))
+            .transpose()?;
         // Incomplete remote requests may already have been billed. Never replay them.
         store
             .recover()
@@ -132,7 +160,7 @@ impl Runtime {
         let stream = progress.clone();
         let supervisor = tokio::spawn(async move {
             let _lease = lease; // Retain ownership through abort/join/interruption.
-            supervise(store, provider, config, stop_rx, stream).await
+            supervise(store, provider, config, host, permits, stop_rx, stream).await
         });
         Ok(Self {
             stop: Some(stop),
@@ -181,16 +209,25 @@ struct Active {
     invocation_id: String,
     provider_selected: bool,
     abort: AbortHandle,
+    cancelled: Arc<AtomicBool>,
+    native_pending: bool,
+}
+
+enum WorkerResult {
+    Provider(std::result::Result<TurnResult, ProviderFailure>),
+    Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
 }
 
 async fn supervise(
     store: Store,
     provider: Arc<dyn Provider>,
     config: RuntimeConfig,
+    host: Option<Arc<dyn NativeToolHost>>,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
     mut stop: oneshot::Receiver<()>,
     progress: broadcast::Sender<ProviderProgress>,
 ) -> Result<()> {
-    let mut tasks = JoinSet::new();
+    let mut tasks: JoinSet<WorkerResult> = JoinSet::new();
     let mut active: HashMap<String, Active> = HashMap::new();
     let mut cursor = SchedulerCursor::default();
     let mut interval = time::interval(config.poll_interval);
@@ -201,13 +238,13 @@ async fn supervise(
             _ = &mut stop => break Ok(()),
             joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(joined) = joined
-                    && let Err(error) = handle_join(&store, &mut active, joined).await
+                    && let Err(error) = handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), joined).await
                 {
                     break Err(error);
                 }
             }
             _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active, &progress, &mut cursor).await {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
@@ -215,6 +252,9 @@ async fn supervise(
     };
 
     // Even if a Store operation failed, finish cancellation and report both errors.
+    for entry in active.values() {
+        entry.cancelled.store(true, Ordering::Release);
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     let mut cleanup_errors = Vec::new();
@@ -240,11 +280,13 @@ async fn supervise(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Scheduler state and host remain separate to avoid holding locks across awaits.
 async fn reconcile_and_schedule(
     store: &Store,
     provider: &Arc<dyn Provider>,
     config: &RuntimeConfig,
-    tasks: &mut JoinSet<std::result::Result<TurnResult, ProviderFailure>>,
+    host: &Option<Arc<dyn NativeToolHost>>,
+    tasks: &mut JoinSet<WorkerResult>,
     active: &mut HashMap<String, Active>,
     progress: &broadcast::Sender<ProviderProgress>,
     cursor: &mut SchedulerCursor,
@@ -257,6 +299,7 @@ async fn reconcile_and_schedule(
                 && agent.state == AgentState::Running
                 && agent.generation == entry.work.generation
         }) {
+            entry.cancelled.store(true, Ordering::Release);
             entry.abort.abort();
         }
     }
@@ -341,6 +384,9 @@ async fn reconcile_and_schedule(
                     Ok(mut request) => {
                         request.invocation_id = invocation_id.clone();
                         request.tools = store.control_tools(&id).await?;
+                        if host.is_some() {
+                            request.tools.extend(store.native_tools(&id).await?);
+                        }
                         Some(request)
                     }
                     Err(error) => {
@@ -359,8 +405,9 @@ async fn reconcile_and_schedule(
             };
             let provider = Arc::clone(provider);
             let progress = progress.clone();
-            let abort = tasks
-                .spawn(async move { provider.turn_request(turn_work, request, progress).await });
+            let abort = tasks.spawn(async move {
+                WorkerResult::Provider(provider.turn_request(turn_work, request, progress).await)
+            });
             active.insert(
                 id,
                 Active {
@@ -369,6 +416,8 @@ async fn reconcile_and_schedule(
                     invocation_id,
                     provider_selected,
                     abort,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    native_pending: false,
                 },
             );
             if agent.parent_id.is_none() {
@@ -401,10 +450,10 @@ fn round_robin<'a>(agents: &'a [Agent], children: bool, last: &Option<String>) -
 async fn handle_join(
     store: &Store,
     active: &mut HashMap<String, Active>,
-    joined: std::result::Result<
-        (Id, std::result::Result<TurnResult, ProviderFailure>),
-        tokio::task::JoinError,
-    >,
+    tasks: &mut JoinSet<WorkerResult>,
+    host: &Option<Arc<dyn NativeToolHost>>,
+    permits: Option<&Arc<tokio::sync::Semaphore>>,
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
 ) -> Result<()> {
     let task_id = match &joined {
         Ok((id, _)) => *id,
@@ -418,7 +467,13 @@ async fn handle_join(
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
     match joined {
-        Ok((_, Ok(result))) => {
+        Ok((_, WorkerResult::Native(result))) => {
+            // Native failures are typed, bounded per-agent results, not supervisor failures.
+            if let Some((dispatch, output)) = result? {
+                store.finish_native(&dispatch, output).await?;
+            }
+        }
+        Ok((_, WorkerResult::Provider(Ok(result)))) => {
             let (text, waiting) = match result.outcome {
                 TurnOutcome::Reply(text) => (text, false),
                 TurnOutcome::RequestInput(text) => (text, true),
@@ -431,6 +486,12 @@ async fn handle_join(
                     || r.tool_calls.len() > 16
                     || r.tool_calls.iter().any(|call| call.id.is_empty())
                     || !serde_json::to_vec(r).is_ok_and(|json| json.len() <= 64 * 1024)
+                    || (waiting && !r.tool_calls.is_empty())
+                    || (host.is_some()
+                        && r.tool_calls.len() == 1
+                        && crate::native::is_read(&r.tool_calls[0].name)
+                        && (r.tool_calls[0].id.len() > 128
+                            || !serde_json::to_vec(r).is_ok_and(|json| json.len() <= 4096)))
             });
             if text.len() > 64 * 1024
                 || text.trim().is_empty()
@@ -448,21 +509,93 @@ async fn handle_join(
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
                 // false is the expected outcome of a concurrently cancelled/fenced run.
-                store
-                    .finish_authorized_provider_invocation(
-                        &entry.authority,
-                        invocation_id,
-                        &text,
-                        waiting,
-                        result.response,
-                    )
-                    .await
-                    .with_context(|| format!("finish {agent_id}"))?;
+                if host.is_some() {
+                    store
+                        .finish_authorized_native_provider_invocation(
+                            &entry.authority,
+                            invocation_id,
+                            &text,
+                            waiting,
+                            result.response,
+                        )
+                        .await
+                } else {
+                    store
+                        .finish_authorized_provider_invocation(
+                            &entry.authority,
+                            invocation_id,
+                            &text,
+                            waiting,
+                            result.response,
+                        )
+                        .await
+                }
+                .with_context(|| format!("finish {agent_id}"))?;
+                if let (Some(host), Some(permits), Some(id)) = (
+                    host,
+                    permits,
+                    store.pending_native(&entry.work.run_id).await?,
+                ) {
+                    let host = Arc::clone(host);
+                    let permits = Arc::clone(permits);
+                    let cancelled = Arc::clone(&entry.cancelled);
+                    let store = store.clone();
+                    let abort = tasks.spawn(async move {
+                        // Acquire capacity before dispatch. The permit moves into the
+                        // actual blocking closure and survives abort/shutdown.
+                        let Ok(permit) = permits.acquire_owned().await else {
+                            return WorkerResult::Native(Ok(None));
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            // spawn_blocking can itself queue behind Tokio's global
+                            // thread limit. Recheck run/grant on the DB worker only
+                            // after an actual blocking thread starts executing.
+                            let Some(dispatch) = tokio::runtime::Handle::current()
+                                .block_on(store.start_native(&id))?
+                            else {
+                                return Ok(None);
+                            };
+                            let output = if cancelled.load(Ordering::Acquire) {
+                                NativeToolResult::Error(NativeToolError::Cancelled)
+                            } else {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    host.execute(
+                                        &dispatch.scope,
+                                        &dispatch.invocation_id,
+                                        &dispatch.call,
+                                        &cancelled,
+                                    )
+                                }))
+                                .unwrap_or(NativeToolResult::Error(NativeToolError::Unavailable))
+                            };
+                            Ok(Some((dispatch, output)))
+                        })
+                        .await;
+                        WorkerResult::Native(
+                            result
+                                .unwrap_or_else(|_| Err(anyhow!("native blocking worker failed"))),
+                        )
+                    });
+                    let current = active.get_mut(&agent_id).expect("active");
+                    current.abort = abort;
+                    current.native_pending = true;
+                    return Ok(());
+                }
             }
         }
         other => {
+            if entry.native_pending {
+                // An unexpected worker failure cannot prove whether dispatch began.
+                store.interrupt(&entry.work, "native worker failed").await?;
+                active.remove(&agent_id);
+                return Ok(());
+            }
             let failure = match other {
-                Ok((_, Err(error))) => Some(error),
+                Ok((_, WorkerResult::Provider(Err(error)))) => Some(error),
                 Err(_) => Some(ProviderFailure::new(ProviderErrorKind::Internal)),
                 _ => unreachable!(),
             };

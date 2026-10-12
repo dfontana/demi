@@ -20,7 +20,11 @@ use crate::model::{
 
 mod delegation;
 mod ledger;
+mod native;
 pub use delegation::RootPolicy;
+pub use native::NativeDispatch;
+
+type NativeCapacity = std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>;
 
 #[derive(Clone)]
 pub struct Store {
@@ -28,6 +32,8 @@ pub struct Store {
     // Never unlink: a waiting opener may already hold an fd to this inode.
     _lock: Option<Arc<LockLease>>,
     supervisor_running: Arc<AtomicBool>,
+    // Detached blocking workers outlive supervisors. Share capacity across generations.
+    native_capacity: Arc<NativeCapacity>,
     identity: Arc<()>,
 }
 
@@ -122,6 +128,7 @@ impl Store {
             })),
             db,
             supervisor_running: Arc::new(AtomicBool::new(false)),
+            native_capacity: Arc::new(std::sync::Mutex::new(None)),
             identity: Arc::new(()),
         };
         init(&store.db, false).await?;
@@ -135,12 +142,32 @@ impl Store {
             db,
             _lock: None,
             supervisor_running: Arc::new(AtomicBool::new(false)),
+            native_capacity: Arc::new(std::sync::Mutex::new(None)),
             identity: Arc::new(()),
         })
     }
 
     pub(crate) fn supervisor_running(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.supervisor_running)
+    }
+
+    pub(crate) fn native_worker_capacity(
+        &self,
+        size: usize,
+    ) -> Result<Arc<tokio::sync::Semaphore>> {
+        let mut capacity = self
+            .native_capacity
+            .lock()
+            .expect("native capacity poisoned");
+        match &*capacity {
+            Some((existing, semaphore)) if *existing == size => Ok(Arc::clone(semaphore)),
+            Some(_) => anyhow::bail!("native worker capacity cannot change for a live Store"),
+            None => {
+                let semaphore = Arc::new(tokio::sync::Semaphore::new(size));
+                *capacity = Some((size, Arc::clone(&semaphore)));
+                Ok(semaphore)
+            }
+        }
     }
 
     pub async fn execute(&self, command_id: &str, command: Command) -> Result<Receipt> {
@@ -431,7 +458,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=4).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=6).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -519,6 +546,21 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
             tx.prepare("SELECT version,agent_id,child_id,child_epoch,child_attempt,call_id,kind FROM waits LIMIT 0")?;
             tx.prepare("SELECT agent_id,task_epoch,task_attempt,run_id,generation,status,text FROM task_results LIMIT 0")?;
         }
+        if version < 5 {
+            tx.execute_batch("CREATE TABLE workspace_grants(agent_id TEXT PRIMARY KEY REFERENCES agents(id), scope TEXT, epoch INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE native_calls(invocation_id TEXT PRIMARY KEY REFERENCES invocations(id), agent_id TEXT NOT NULL REFERENCES agents(id), call_id TEXT NOT NULL,
+                    name TEXT NOT NULL, arguments TEXT NOT NULL, grant_epoch INTEGER, result TEXT,
+                    UNIQUE(agent_id,call_id));
+                CREATE INDEX native_calls_agent ON native_calls(agent_id,call_id);
+                PRAGMA user_version=5;")?;
+            tx.prepare("SELECT agent_id,scope,epoch FROM workspace_grants LIMIT 0")?;
+            tx.prepare("SELECT invocation_id,agent_id,call_id,name,arguments,grant_epoch,result FROM native_calls LIMIT 0")?;
+        }
+        if version < 6 {
+            tx.execute_batch("ALTER TABLE native_calls ADD COLUMN recovery_evidence TEXT;
+                PRAGMA user_version=6;")?;
+            tx.prepare("SELECT invocation_id,recovery_evidence FROM native_calls LIMIT 0")?;
+        }
         tx.commit()?;
         Ok(())
     }).await?
@@ -589,7 +631,7 @@ fn finish_tx(
             let (pending, limit): (i64, i64) = tx.query_row("SELECT (SELECT count(*) FROM mail m JOIN agents a ON a.id=m.target_id WHERE a.root_id=?1 AND m.status='pending'), max_pending_mail FROM root_policy WHERE root_id=?1", [&root], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if pending < limit {
                 insert_mail(tx, &parent, Some(id), "child_completed", &notice, false)?;
-                message(tx, &parent, "user", &notice)?;
+                project_inbound(tx, &parent, &notice)?;
             }
             event(
                 tx,
@@ -784,7 +826,10 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                  WHERE i.agent_id=?1 AND p.response IS NOT NULL
                    AND json_array_length(json_extract(p.response,'$.tool_calls'))>0
                    AND NOT EXISTS (SELECT 1 FROM control_calls c WHERE c.agent_id=i.agent_id
-                       AND c.run_id=i.run_id AND c.result IS NOT NULL))",
+                       AND c.run_id=i.run_id AND c.result IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.agent_id=i.agent_id
+                       AND n.invocation_id IN (SELECT id FROM invocations WHERE run_id=i.run_id)
+                       AND n.result IS NOT NULL))",
                 [&target_id], |r| r.get(0))?;
             ensure!(
                 !proposals,
@@ -846,14 +891,32 @@ fn inbound(
     // Agent-to-agent mail is visible and ordered but never schedules an autonomous
     // echo turn. Only owner input (or an explicit delegated task) triggers work.
     insert_mail(tx, target, source, kind, text, source.is_none())?;
-    if matches!(agent.state, AgentState::Running | AgentState::WaitingChild)
-        || (agent.state == AgentState::WaitingInput
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)",
-                [target],
-                |r| r.get::<_, bool>(0),
-            )?)
-    {
+    project_inbound(tx, target, text)?;
+    tx.execute(
+        "UPDATE agents SET state='ready' WHERE id=?1 AND ?2=1 AND (state='idle' OR (state='waiting_input' AND NOT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)))",
+        params![target, source.is_none()],
+    )?;
+    Ok(())
+}
+// Called immediately after insert_mail. While a provider/native pair is open,
+// hold all owner, agent and child notifications behind its result, including
+// after the run is interrupted. The mail's provenance/order are durable.
+fn project_inbound(tx: &Transaction<'_>, target: &str, text: &str) -> Result<()> {
+    let state: String = tx.query_row("SELECT state FROM agents WHERE id=?1", [target], |r| {
+        r.get(0)
+    })?;
+    let parked = state == "waiting_input"
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)",
+            [target],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let open_native_pair: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND result IS NULL)",
+        [target],
+        |r| r.get(0),
+    )?;
+    if state == "running" || state == "waiting_child" || parked || open_native_pair {
         tx.execute(
             "UPDATE mail SET deferred_message=1 WHERE id=last_insert_rowid()",
             [],
@@ -861,10 +924,6 @@ fn inbound(
     } else {
         message(tx, target, "user", text)?;
     }
-    tx.execute(
-        "UPDATE agents SET state='ready' WHERE id=?1 AND ?2=1 AND (state='idle' OR (state='waiting_input' AND NOT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)))",
-        params![target, source.is_none()],
-    )?;
     Ok(())
 }
 fn event(tx: &Transaction<'_>, agent: &str, kind: &str, payload: Value) -> Result<i64> {

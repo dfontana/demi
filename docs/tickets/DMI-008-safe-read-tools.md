@@ -1,21 +1,38 @@
 # DMI-008 — Audited read-only coding tools
 
 - **Phase / priority:** 1 MVP / P0
-- **Status:** In progress — confined read/list/literal-search primitives tested; per-agent workspace grants and durable runtime dispatch still required. [Current evidence and remaining work](../research/read-tools.md)
+- **Status:** In progress — bounded library integration and explicit interrupted-proposal closure delivered; owner configuration, ignore policy and practical result sizing remain. [Current evidence and next actions](../research/read-tools.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [DMI-004](DMI-004-wasmtime-readonly-spike.md)
 
 ## Deliver
 
-Add a small useful native read-only set (list files, read bounded file, search workspace; optionally inspect Git status) through the shared tool invocation and permission pipeline. Host policy, not tool annotations/model claims, marks effects read-only. No write, shell or network capability here.
+Provide a small native read-only set (`read_file`, `list_files`, literal `search`) through the shared invocation and permission pipeline. Host policy, not tool annotations or model claims, defines the effect as read-only. No write, shell, process or network capability belongs in this ticket.
+
+## Delivered bounded library increment
+
+- `demi_core::native::NativeToolHost` is provider/filesystem neutral. `demi-workspace::host::NativeReadHost` binds immutable opaque scope keys to pinned `ReadOnly` capabilities; models cannot select a root, scope, grant or policy.
+- Schema 5 persists per-agent workspace grant scope/epoch and native proposal/result identity. Grants are owner-set and never inherited by children. `Runtime::start_with_tools` is the explicit opt-in; `Runtime::start`, CLI and TUI remain unchanged and do not expose filesystem access.
+- Native calls use a durable host invocation ID distinct from the provider's `call.id`. Proposal, exact paired result and transcript update are persisted; `Invocation.native_call` exposes call ID, status, allowlisted error code and optional owner closure evidence, not file content.
+- Scope/grant and run generation are checked at actual blocking-worker dispatch after capacity wait, and again before output is committed. Revocation prevents a not-yet-started call and suppresses stale output. A filesystem syscall already authorized and started cannot be preempted.
+- One native tool call is accepted per provider round and it consumes the same finite per-task tool-round budget as control calls. Child notices/input are projected after the assistant-call/tool-result pair.
+- Runtime workers are bounded by a Store-shared permit set. The first tools-enabled runtime fixes capacity for that Store and clones; a changed capacity is rejected on later runtime starts.
+
+This is a library integration, not an owner-facing workspace configuration workflow or a complete coding agent. A trusted adapter must preserve scope-to-root/policy identity across restarts, or use a fresh scope when that identity changes. No cross-host binding registry currently detects conflicting registrations.
 
 ## Acceptance
 
-- Validate schema/arguments and root capability for every call, including nested/model calls.
-- Results have stable invocation IDs, bounded bytes/count/depth and structured errors; secrets and ignored/protected paths follow policy.
-- A child without workspace grant cannot invoke the tool; a model cannot elevate scope by changing arguments or tool metadata.
-- Read result is auditable and not automatically treated as trusted instructions. Tool failures do not kill the supervisor.
+- [x] Strict bounded schemas for the three read operations; model arguments cannot override root, scope, grant or effect policy.
+- [x] Every read is mediated by an explicit per-agent workspace grant and the confined `demi-workspace` capability. Child grants do not inherit; revocation is checked at dispatch and result commit.
+- [x] Durable invocation identity differs from provider call identity; results are paired with the exact call ID and fenced by run/generation/grant epoch. Tool failure/panic does not terminate the supervisor.
+- [x] Outputs are marked untrusted, bounded and redacted according to current policy. Inspection metadata does not include output content.
+- [x] Schema-5 migration rollback and end-to-end failure-isolation/order regressions are covered by deterministic tests.
+- [ ] Add owner-facing workspace registration and grant/revoke configuration with stable opaque scope identity. Do not infer a root from CWD; do not inherit grants.
+- [x] Define safe owner recovery for an interrupted native proposal. Schema-6 closure pairs a fixed `interrupted` error, preserves effect ambiguity, separates owner evidence, fences late output and requires explicit Retry. Store API and confirmed `close-native-call` CLI workflow are tested; no replay or automatic scheduling.
+- [ ] Decide and document `.gitignore` behavior before CLI enablement. Current ignores are explicit host prefixes plus protected built-ins; repository `.gitignore` files are not parsed.
+- [ ] Resolve the effective ~4 KiB serialized runtime-result envelope cap under the 12 KiB provider-context budget. Primitive/adapter serialization allows 16 KiB, but the tighter runtime wrapper replaces larger results with a limit error. Decide on bounded pagination or a revised budget before building a coding workflow.
+- [ ] Finish the user-facing operational and end-to-end acceptance review; CLI/TUI must remain unexposed until explicit configuration and recovery behavior are ready.
 
 ## How to test
 
-Temp workspace tests for allowed reads, denied outside-root/secret paths, invalid schema, output limits, cancellation and nested invocation. Verify no file metadata/content outside grant is returned; fuzz path/query arguments where practical.
+Use temporary workspaces and offline providers. Cover allowed read/list/search; malformed and oversized arguments; protected, ignored, outside-root and secret-bearing files; no-grant child denial and explicit owner grant; scope forgery; revocation while waiting for capacity and during an authorized read; cancellation; stable host invocation IDs distinct from provider IDs; exact call/result pairing after reopening the Store; restart/failure ambiguity without replay; bounded capacity across runtime restart; notification ordering; and per-agent isolation on host errors. Confirm provider context and inspection APIs do not leak denied content or native output through metadata.

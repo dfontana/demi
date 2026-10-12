@@ -429,7 +429,7 @@ async fn genuine_v3_upgrade_does_not_invent_legacy_task_result_provenance() {
     let sql = tokio_rusqlite::Connection::open(&path).await.unwrap();
     sql.call(|db| {
         db.execute_batch(
-            "DROP TABLE waits; DROP TABLE task_results;
+            "DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE waits; DROP TABLE task_results;
         DROP TABLE control_calls; DROP TABLE agent_grants; DROP TABLE root_policy;
         ALTER TABLE agents DROP COLUMN task_epoch; ALTER TABLE agents DROP COLUMN task_attempt;
         ALTER TABLE runs DROP COLUMN task_epoch; ALTER TABLE runs DROP COLUMN task_attempt;

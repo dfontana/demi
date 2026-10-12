@@ -23,7 +23,7 @@ Set `OPENAI_API_KEY` through your environment/secret manager, then select an ava
 cargo run --locked -- --db .demi/openai.sqlite tui --provider openai --model MODEL
 ```
 
-This sends bounded conversation context to OpenAI and may incur cost. Use a separate database to avoid sending existing scripted conversations: ready agents in the selected store are scheduled at startup. Keys are not accepted on the command line. The adapter has been tested against local HTTP/SSE fixtures, **not a live provider**. The host can execute four bounded agent-control operations; no filesystem, shell or network tools are exposed. Interrupted calls require explicit retry; billing may duplicate.
+This sends bounded conversation context to OpenAI and may incur cost. Use a separate database to avoid sending existing scripted conversations: ready agents in the selected store are scheduled at startup. Keys are not accepted on the command line. The adapter has been tested against local HTTP/SSE fixtures, **not a live provider**. The default CLI/TUI host can execute four bounded agent-control operations; selecting OpenAI there does not expose filesystem tools. A separate library integration can opt into three bounded native reads only by using `Runtime::start_with_tools`, registering a workspace scope and granting it to an agent. There are no write, shell or process tools. Interrupted calls require explicit retry; billing may duplicate.
 
 In the TUI:
 
@@ -52,9 +52,12 @@ cargo run --locked -- recover
 cargo run --locked -- effects --after 0 --limit 50
 cargo run --locked -- effects --agent <agent-id> --after 0 --limit 50
 cargo run --locked -- resolve-effect <invocation-id> <succeeded|failed|not-started> --evidence "non-secret operator evidence" --confirm
+cargo run --locked -- close-native-call <native-invocation-id> --evidence "non-secret closure note" --confirm
 ```
 
 `recover` classifies interrupted work but never replays external effects. Reconciliation requires explicit `--confirm`; evidence is an operator assertion, not rollback or external verification. Never include credentials or secrets. Resolve ambiguous unsafe/reconcilable effects before retrying. `/retry` and retrying provider work can duplicate provider cost.
+
+For interrupted calls from the opt-in native library host, `close-native-call` explicitly pairs a missing tool result with an `interrupted` error. Run `recover` first. Closure retains unknown effect state and separate owner evidence; it never runs the tool or retries the agent. Identical evidence is idempotent; conflicting evidence is rejected. Retry remains a separate decision, and cancelled agents stay cancelled. This recovery command does not enable filesystem tools in the CLI/TUI.
 
 ## What exists
 
@@ -63,11 +66,11 @@ cargo run --locked -- resolve-effect <invocation-id> <succeeded|failed|not-start
 - Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
 - Invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
 - Opt-in bounded OpenAI streaming transport; model selection, usage, structured errors and tool-call identity survive restart.
-- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes.
+- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes; schema-v5 durable workspace grants and native read-call records; schema-v6 explicit interrupted-call closure evidence.
 - Durable child-completion notifications and user request/reply waits.
 - Headless demo, inspection CLI, and interactive Ratatui frontend.
 
-**Not yet:** filesystem/coding tools, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. Awaited results wake parents exactly once; ordinary notifications do not. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
+**Not yet:** a CLI/TUI-configured filesystem or coding workflow, workspace grant/configuration commands, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. The opt-in library read path is partial; default CLI/TUI do not expose files. Awaited results wake parents exactly once; ordinary notifications do not. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
 
 ## Build and verify
 
@@ -81,7 +84,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux filesystem capabilities are also validated as an unexposed library. Authorized delegation is validated too; next is the read-only coding-tool set. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux reads are integrated through a partial, opt-in library host; CLI/TUI remain without filesystem exposure. Authorized delegation is validated too; DMI-008 next needs owner workspace configuration, an ignore-policy decision and a practical output budget. Explicit interrupted-proposal closure is available without enabling filesystem tools. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)

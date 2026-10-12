@@ -423,6 +423,129 @@ async fn effects_recover_and_resolve_cli_is_bounded_auditable_and_never_replays(
 }
 
 #[tokio::test]
+async fn native_closure_cli_requires_confirmation_and_preserves_unknown_effect() {
+    use demi_core::{ProposedToolCall, ProviderResponse, ProviderSelection, ProviderUsage};
+
+    let temp = TempDir::new();
+    let db = temp.0.join("native-recovery.sqlite");
+    let store = Store::open(&db).await.unwrap();
+    let agent = store
+        .execute(
+            "root",
+            demi_core::Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .set_workspace_grant(&agent, Some("fixture-scope"))
+        .await
+        .unwrap();
+    store
+        .execute(
+            "send",
+            demi_core::Command::Send {
+                target_id: agent.clone(),
+                source_id: None,
+                text: "read fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (work, authority) = store.claim_authorized(&agent).await.unwrap().unwrap();
+    store
+        .prepare_provider_invocation(
+            effect_intent(&work, "fixture-provider", EffectClass::ProviderBillable),
+            Some(ProviderSelection {
+                provider: "mock".into(),
+                model: "fixture".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.start_invocation("fixture-provider").await.unwrap());
+    assert!(
+        store
+            .finish_authorized_native_provider_invocation(
+                &authority,
+                "fixture-provider",
+                "read",
+                false,
+                Some(ProviderResponse {
+                    text: "read".into(),
+                    response_id: None,
+                    usage: ProviderUsage {
+                        input_tokens: None,
+                        output_tokens: None,
+                        total_tokens: None
+                    },
+                    tool_calls: vec![ProposedToolCall {
+                        id: "original-call".into(),
+                        name: "read_file".into(),
+                        arguments_json: r#"{"path":"fixture.txt","max_bytes":64}"#.into(),
+                    }],
+                }),
+            )
+            .await
+            .unwrap()
+    );
+    let native_id = store.pending_native(&work.run_id).await.unwrap().unwrap();
+    // Persist dispatch, but execute no host or filesystem operation.
+    assert!(store.start_native(&native_id).await.unwrap().is_some());
+    drop(authority);
+    drop(store);
+
+    let evidence = "owner inspected \"interrupted\" read\nclosure note";
+    let args = [
+        "close-native-call",
+        &native_id,
+        "--evidence",
+        evidence,
+        "--confirm",
+    ];
+    let active = demi_wait_unlocked(&db, &args);
+    assert!(
+        !active.status.success(),
+        "closure must not implicitly recover"
+    );
+    let recovered = demi(&db, &["recover"]);
+    assert!(recovered.status.success());
+    let unconfirmed = demi(&db, &args[..4]);
+    assert!(!unconfirmed.status.success());
+    let pending = json_lines(&demi(&db, &["effects", "--agent", &agent]));
+    assert_eq!(pending[1]["native_call"]["status"], "pending");
+
+    let output = demi(&db, &args);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not verify the effect"));
+    let closed = json_lines(&output);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["state"], "unknown");
+    assert!(closed[0]["evidence"].is_null());
+    assert_eq!(closed[0]["native_call"]["error"], "interrupted");
+    assert_eq!(closed[0]["native_call"]["recovery_evidence"], evidence);
+    assert_eq!(json_lines(&demi(&db, &args)), closed);
+    let conflict = demi(
+        &db,
+        &[
+            "close-native-call",
+            &native_id,
+            "--evidence",
+            "different",
+            "--confirm",
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert_eq!(json_lines(&demi(&db, &["effects"])), closed);
+    let transcript = stdout(&demi(&db, &["transcript", &agent]));
+    assert!(transcript.contains("state=needs_attention"));
+    assert_eq!(transcript.matches("[tool_result #").count(), 1);
+    assert!(transcript.contains("original-call"));
+    assert!(!transcript.contains("closure note"));
+}
+
+#[tokio::test]
 async fn hold_db_lock_child_process() {
     let (Some(db), Some(ready)) = (
         std::env::var_os("DEMI_LOCK_TEST_DB"),

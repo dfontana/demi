@@ -30,7 +30,7 @@ async fn schema_four_malformed_partial_upgrade_rolls_back_fts_and_version() {
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {
-        db.execute_batch("DROP TABLE waits; CREATE TABLE waits(x TEXT); PRAGMA user_version=3;")
+        db.execute_batch("DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE waits; CREATE TABLE waits(x TEXT); PRAGMA user_version=3;")
     })
     .await
     .unwrap();

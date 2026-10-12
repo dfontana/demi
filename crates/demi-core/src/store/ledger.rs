@@ -1,7 +1,50 @@
 //! Trusted native invocation protocol. Recognized model controls require a host-minted
 //! RunAuthority; the legacy ledger API remains a trusted owner alias.
 use super::*;
-use crate::model::{EffectClass, Invocation, InvocationIntent, InvocationState, Resolution};
+use crate::model::{
+    EffectClass, Invocation, InvocationIntent, InvocationState, NativeCallOutcome, Resolution,
+};
+
+fn native_outcome(db: &rusqlite::Connection, id: &str) -> Result<Option<NativeCallOutcome>> {
+    let row: Option<(String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT call_id,result,recovery_evidence FROM native_calls WHERE invocation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(call_id, result, recovery_evidence)| {
+        let error = result
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+            .filter(|code| {
+                matches!(
+                    code.as_str(),
+                    "denied"
+                        | "invalid_arguments"
+                        | "cancelled"
+                        | "limit"
+                        | "unavailable"
+                        | "tool_round_limit"
+                        | "interrupted"
+                )
+            });
+        NativeCallOutcome {
+            call_id,
+            status: if result.is_none() {
+                "pending"
+            } else if error.is_some() {
+                "error"
+            } else {
+                "output"
+            }
+            .into(),
+            error,
+            recovery_evidence,
+        }
+    }))
+}
 use crate::provider::{ProviderFailure, ProviderResponse, ProviderSelection, ProviderTurn};
 
 fn provider_turn(db: &rusqlite::Connection, id: &str) -> Result<Option<ProviderTurn>> {
@@ -35,9 +78,10 @@ fn decode(row: (i64, String, String, Option<String>)) -> Result<Invocation> {
         state: status(&row.2)?,
         evidence: row.3,
         provider_turn: None,
+        native_call: None,
     })
 }
-fn lookup(tx: &rusqlite::Connection, id: &str) -> Result<Option<Invocation>> {
+pub(super) fn lookup(tx: &rusqlite::Connection, id: &str) -> Result<Option<Invocation>> {
     let mut entry = tx
         .query_row(
             "SELECT seq,intent,state,evidence FROM invocations WHERE id=?1",
@@ -49,6 +93,7 @@ fn lookup(tx: &rusqlite::Connection, id: &str) -> Result<Option<Invocation>> {
         .transpose()?;
     if let Some(entry) = &mut entry {
         entry.provider_turn = provider_turn(tx, id)?;
+        entry.native_call = native_outcome(tx, id)?;
     }
     Ok(entry)
 }
@@ -177,7 +222,7 @@ impl Store {
             event(&tx, &intent.agent_id, "invocation_intent", json!({"id":intent.id,"class":intent.class,"run_id":intent.run_id}))?;
             tx.commit()?;
             Ok(Invocation { sequence, intent, state: InvocationState::Intent, evidence: None,
-                provider_turn: selection.map(|selection| ProviderTurn {selection,response:None,error:None}) })
+                provider_turn: selection.map(|selection| ProviderTurn {selection,response:None,error:None}), native_call: None })
         }).await?
     }
 
@@ -247,6 +292,35 @@ impl Store {
                 authority.agent_id.clone(),
                 authority.generation,
             )),
+            false,
+        )
+        .await
+    }
+
+    /// Runtime-only opt-in dispatch: provider proposals remain data until a host is installed.
+    pub async fn finish_authorized_native_provider_invocation(
+        &self,
+        authority: &RunAuthority,
+        id: &str,
+        text: &str,
+        waiting_input: bool,
+        response: Option<ProviderResponse>,
+    ) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &authority.identity),
+            "wrong_store_authority"
+        );
+        self.finish_provider_inner(
+            id,
+            text,
+            waiting_input,
+            response,
+            Some((
+                authority.run_id.clone(),
+                authority.agent_id.clone(),
+                authority.generation,
+            )),
+            true,
         )
         .await
     }
@@ -259,7 +333,7 @@ impl Store {
         waiting_input: bool,
         response: Option<ProviderResponse>,
     ) -> Result<bool> {
-        self.finish_provider_inner(id, text, waiting_input, response, None)
+        self.finish_provider_inner(id, text, waiting_input, response, None, false)
             .await
     }
 
@@ -270,6 +344,7 @@ impl Store {
         waiting_input: bool,
         response: Option<ProviderResponse>,
         authority: Option<(String, String, i64)>,
+        native_enabled: bool,
     ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(text, 65536, "reply")?;
@@ -310,6 +385,10 @@ impl Store {
                 ensure!(!waiting_input, "control call cannot also request legacy input");
                 let actor = get_agent(&tx, &entry.intent.agent_id)?;
                 delegation::commit_calls(&tx, &actor, &entry.intent.run_id, r)?;
+            } else if let Some(r) = response.as_ref().filter(|r| native_enabled && r.tool_calls.len() == 1 && crate::native::is_read(&r.tool_calls[0].name)) {
+                ensure!(authority.as_ref().is_some_and(|(run,agent,generation)| run == &entry.intent.run_id && agent == &entry.intent.agent_id && *generation == entry.intent.generation), "run_authority_required");
+                ensure!(!waiting_input, "native call cannot request legacy input");
+                native::commit(&tx, &entry.intent, r)?;
             } else {
                 finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input,
                     response.as_ref().is_some_and(|r| !r.tool_calls.is_empty()))?;
@@ -517,6 +596,7 @@ impl Store {
                     .map(|row| {
                         let mut entry = decode(row)?;
                         entry.provider_turn = provider_turn(db, &entry.intent.id)?;
+                        entry.native_call = native_outcome(db, &entry.intent.id)?;
                         Ok(entry)
                     })
                     .collect()

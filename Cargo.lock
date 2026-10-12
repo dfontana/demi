@@ -507,10 +507,14 @@ dependencies = [
 name = "demi-workspace"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "demi-core",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

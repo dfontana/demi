@@ -8,6 +8,7 @@
 //! On non-Linux systems, Linux kernels without `openat2`, or hosts without a real
 //! `/proc/self/fd` procfs, opening a root fails closed.
 
+pub mod host;
 pub mod readonly;
 
 use std::fmt;
