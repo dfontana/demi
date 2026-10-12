@@ -4,9 +4,9 @@
 
 **Phase 0 complete: scripted durable foundation. Not yet a usable coding agent.**
 
-Next session: implement **[DMI-004: Wasmtime read-only component proof](docs/tickets/DMI-004-wasmtime-readonly-spike.md)** and **[DMI-005: Rig low-level provider evaluation](docs/tickets/DMI-005-rig-low-level-spike.md)** in parallel with separate ownership. Pin stable crate versions after evaluating them; Wasmtime and Rig are not dependencies yet. Record findings in ADRs rather than silently adopting a framework's agent loop.
+Next: **[DMI-007 invocation/effect ledger](docs/tickets/DMI-007-effect-ledger-crash-matrix.md)**, then DMI-006 provider integration. The Wasmtime and Rig feasibility gates now pass in standalone workspaces; neither is a production dependency yet. The shared spike toolchain is Rust 1.96.1; current core/application MSRV stays 1.89.
 
-Also ready: [DMI-007 effect ledger](docs/tickets/DMI-007-effect-ledger-crash-matrix.md), [DMI-011 scheduler/authorization/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md). Follow the [30-ticket roadmap](docs/ROADMAP.md); do not skip safety gates to rush real tools.
+Also ready: [DMI-009 path confinement](docs/tickets/DMI-009-workspace-path-confinement.md), [DMI-011 scheduler/authorization/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md). Follow the [30-ticket roadmap](docs/ROADMAP.md); do not skip safety gates to rush real tools.
 
 ## Delivered in bootstrap
 
@@ -17,7 +17,14 @@ Also ready: [DMI-007 effect ledger](docs/tickets/DMI-007-effect-ledger-crash-mat
 - Real interactive agent navigation, transcript scrolling/follow, input/error preservation, terminal restoration, CLI inspection.
 - Architecture/security documents, four ADRs, Pi extension inventory, 30 dependency-linked tickets, local contributor instructions and CI definition.
 
-[DMI-001](docs/tickets/DMI-001-scripted-durable-kernel.md), [DMI-002](docs/tickets/DMI-002-scripted-ratatui-control.md), and [DMI-003](docs/tickets/DMI-003-foundation-validation.md) are done within their scripted scope. Everything else is planned.
+[DMI-001](docs/tickets/DMI-001-scripted-durable-kernel.md), [DMI-002](docs/tickets/DMI-002-scripted-ratatui-control.md), and [DMI-003](docs/tickets/DMI-003-foundation-validation.md) are done within their scripted scope. DMI-004/005 are also done as isolated experiments; other tickets remain planned.
+
+## MVP gate evidence — 2026-10-12
+
+- **DMI-004:** Wasmtime 49.0.2, typed versioned WIT, fixture-only grant, no WASI. Nine tests cover import/ABI/malformed-byte rejection, memory/table caps, fuel, noncooperative guest deadlines/cancellation, and async host wait cancellation. Rust 1.96.1 fmt, strict Clippy, build, tests pass. [Evidence and limitations](docs/research/wasmtime-spike.md).
+- **DMI-005:** Rig 0.44.0 low-level OpenAI Chat API passes seven loopback tests: fragmented text/tool arguments, stable tool IDs/results, usage, structured/truncated stream errors, cancellation/deadline, and no hidden retry/agent loop. Caller owns intent and commit. [Evidence](docs/research/rig-spike.md).
+- Review fixed a false-positive disconnect assertion (closed oneshot channel is not proof of HTTP disconnect), added final-error retention tests, ABI-version rejection and table limits. Both spike suites also passed three repeated reviewer runs and parent validation. CI now runs them separately.
+- **Decision:** prefer low-level Rig reuse for DMI-006 rather than reimplement its wire protocol. Its higher MSRV requires an explicit future adapter/application build decision; do not raise the current core silently. Wasmtime remains only a read-only proof, not approval for unsafe tools.
 
 ## Validation evidence — 2026-10-12, Linux x86_64
 

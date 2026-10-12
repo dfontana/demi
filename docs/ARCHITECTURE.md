@@ -4,7 +4,7 @@ This is the project decision record for implementation direction. For the curren
 
 ## Current foundation: what exists
 
-The code currently implements only the scripted foundation. Keep these facts distinct from the target design:
+The application currently implements the scripted foundation. Independent, non-production [Wasmtime](research/wasmtime-spike.md) and [Rig](research/rig-spike.md) experiments have passed their MVP feasibility gates; neither is a workspace/runtime dependency yet. Keep these facts distinct from the target design:
 
 - `demi-core::Store` persists roots/children, commands, messages, mail, agent/run state, events and root-scoped FTS. Commands are idempotent by command ID; run completions are fenced by run ID/generation. The event stream is an audit/replay cursor, **not** a guarantee that all projections can be rebuilt from events.
 - `Runtime` runs a deterministic scripted provider, not an LLM. There is no tool invocation/effect ledger, model-directed delegation toolset, Wasm runtime, real provider, or workspace/process capability.

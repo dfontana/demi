@@ -15,6 +15,22 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
       - run: python3 scripts/smoke_tui.py
+  spikes:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        spike: [wasmtime, rig]
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path spikes/${{ matrix.spike }}/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path spikes/${{ matrix.spike }}/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path spikes/${{ matrix.spike }}/Cargo.toml --all-targets --locked
   msrv:
     runs-on: ubuntu-latest
     steps:

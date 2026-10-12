@@ -1,7 +1,7 @@
 # DMI-005 — Rig low-level provider spike and decision gate
 
 - **Phase / priority:** 1 MVP gate / P1
-- **Status:** Planned
+- **Status:** Done — low-level Rig candidate accepted, 7 passing loopback tests; [decision and evidence](../research/rig-spike.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md)
 - **Design:** [ADR-0004](../decisions/0004-dependency-reuse-and-rig-gate.md)
 

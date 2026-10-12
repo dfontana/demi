@@ -30,8 +30,8 @@ Gates: first pass the read-only Wasmtime spike before any real unsafe tool; fini
 
 | Ticket | Work | Status |
 |---|---|---|
-| [DMI-004](tickets/DMI-004-wasmtime-readonly-spike.md) | Early read-only Wasmtime component proof | Planned |
-| [DMI-005](tickets/DMI-005-rig-low-level-spike.md) | Rig low-level provider spike and decision gate | Planned |
+| [DMI-004](tickets/DMI-004-wasmtime-readonly-spike.md) | Early read-only Wasmtime component proof | Done (isolated spike) |
+| [DMI-005](tickets/DMI-005-rig-low-level-spike.md) | Rig low-level provider spike and decision gate | Done (low-level candidate accepted) |
 | [DMI-006](tickets/DMI-006-verified-streaming-provider.md) | One real provider behind typed streaming adapter | Planned |
 | [DMI-007](tickets/DMI-007-effect-ledger-crash-matrix.md) | Durable invocation ledger and ambiguous-crash matrix | Planned |
 | [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | Planned |
@@ -107,7 +107,7 @@ Each ticket states its own dependencies and acceptance evidence; that list is au
 
 ## Next-session handoff
 
-1. Read [STATUS.md](../STATUS.md), then pick `DMI-004` (Wasmtime proof) or `DMI-005` (Rig evaluation). They can run in parallel with disjoint ownership.
-2. Run the foundation tests first; preserve current crash/recovery/control behavior.
+1. Read [STATUS.md](../STATUS.md), then implement `DMI-007` (effect ledger), which unblocks provider integration. Wasmtime/Rig spike evidence lives in `research/` and runnable tests in `../spikes/`.
+2. Run the foundation tests first; preserve current crash/recovery/control behavior. Run spike suites on Rust 1.96.1 separately from core MSRV tests.
 3. Check API details against [`model.rs`](../crates/demi-core/src/model.rs), and reconcile the temporary contract when implementation changes.
-4. `DMI-007` (effect ledger) and `DMI-011` (scheduler/authorization/delegation) are also dependency-ready. Do not bypass their gates to ship unsafe tools.
+4. `DMI-009` (path confinement), `DMI-011` (scheduler/authorization/delegation), and context/skill work are also dependency-ready. Do not bypass their gates to ship unsafe tools.

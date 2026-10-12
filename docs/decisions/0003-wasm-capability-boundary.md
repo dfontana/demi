@@ -20,3 +20,9 @@ Prove the chosen Wasmtime async/cancellation/limit APIs with an early **read-onl
 - Host-mediated path and network capabilities need their own tests. Denying ambient WASI does not by itself validate host logic.
 - UI guests return semantic models/actions; host owns terminal paint, focus, fallback and hot-path timing.
 - Full UI/provider/resource parity is later than the one-tool proof and MVP.
+
+## DMI-004 tested decision — 2026-10-12
+
+**GO for the read-only Component Model boundary; NO-GO for unsafe extensions or production integration.** The isolated [spike and reproducible evidence](../research/wasmtime-spike.md) bind a WIT `demi:spike@0.1.0` world using Wasmtime 49.0.2, run a host-granted fixture read, and reject missing filesystem/network/environment/process imports, incompatible ABI version/export, malformed bytes, excess initial memory and growth, and excess table elements and growth. Fuel bounds an infinite loop; independent epoch ticks permit async yielding so an outer wall-clock timeout and task abort terminate a noncooperative guest; a separately bounded async host import times out. A current-thread runtime test aborts during an instrumented host async wait while another task makes progress. Nine tests, strict Clippy, fmt and build passed on Rust 1.96.1. This current stable Wasmtime needs Rust >=1.96, so it remains in a separate Cargo workspace; Demi's 1.89 MSRV is unchanged. No WASI linker or ambient authority is supplied.
+
+This proves **API feasibility**, not safe arbitrary plugins. Async cancellation cannot roll back host work; synchronous blocking imports, compilation limits, cumulative concurrency/RSS, path confinement, authenticated per-call grants/revocation, durable effect classification, full dependency audit and native fallback remain gates. Do not enable unsafe tools without DMI-007/009/010 and their tests. Pin/review a maintained patch and recheck licenses/advisories at production adoption.

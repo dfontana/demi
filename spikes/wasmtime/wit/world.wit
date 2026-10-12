@@ -1,0 +1,11 @@
+package demi:spike@0.1.0;
+
+interface fixture {
+  /// Returns the value for an explicitly granted fixture key. Zero means denied.
+  read: func(key: u32) -> u32;
+}
+
+world readonly-tool {
+  import fixture;
+  export run: func(key: u32) -> u32;
+}

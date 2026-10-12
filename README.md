@@ -54,7 +54,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. Next: the read-only Wasmtime proof and the low-level Rig provider evaluation.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The standalone Wasmtime and Rig gates now pass; next is the durable invocation ledger. Spike workspaces under `spikes/` have separate lockfiles and require Rust 1.96.1 for the shared test toolchain; the application/core still support 1.89.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)
