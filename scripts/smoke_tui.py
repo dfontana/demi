@@ -106,6 +106,13 @@ def main():
             session.send("/cancel")
             session.wait(lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='cancelled'", (child,)), "child cancellation")
             session.send("/root")
+            session.send("/code implement typed work")
+            session.wait(lambda: rows(db, "SELECT id FROM events WHERE agent_id=? AND kind='delegation_wait'", (root,)), "typed coding delegation")
+            delegation = rows(db, "SELECT id FROM events WHERE agent_id=? AND kind='delegation_wait' ORDER BY id DESC LIMIT 1", (root,))[0][0]
+            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: implement typed work'", (root,)), "root continuation after delegated child")
+            child_done = rows(db, "SELECT MIN(e.id) FROM events e JOIN agents a ON a.id=e.agent_id WHERE a.parent_id=? AND e.id>? AND e.kind='finished'", (root, delegation))[0][0]
+            root_claim = rows(db, "SELECT MIN(id) FROM events WHERE agent_id=? AND id>? AND kind='claimed'", (root, delegation))[0][0]
+            assert child_done is not None and root_claim is not None and child_done < root_claim, "root worked before coding delegation"
             session.send("crash recovery marker")
             session.wait(lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='running'", (root,)), "persisted running intent")
             session.stop(signal.SIGKILL)
@@ -132,7 +139,7 @@ def main():
             session.assert_restored()
         finally:
             session.close()
-    print("PASS: PTY navigation, input request/reply, steering, cancellation, SIGKILL recovery, retry, quit and SIGTERM restoration")
+    print("PASS: PTY navigation, typed coding delegation, input request/reply, steering, cancellation, SIGKILL recovery, retry, quit and SIGTERM restoration")
 
 
 if __name__ == "__main__":

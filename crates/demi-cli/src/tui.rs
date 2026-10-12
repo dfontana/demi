@@ -29,7 +29,7 @@ use uuid::Uuid;
 const ROOT_NAME: &str = "Demi";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_PAGE_SIZE: u16 = 8;
-const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · End follows · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry (may duplicate provider cost) · /root · /help · /quit";
+const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · /code TEXT · /fanout N TEXT · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry · /root · /help · /quit";
 
 pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
     let runtime = Runtime::start(store.clone(), provider, RuntimeConfig::default())
@@ -204,7 +204,7 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
         InputAction::Quit => return Ok(true),
         InputAction::Help => {
             app.input.clear();
-            app.set_status("Commands: /spawn NAME PROMPT, /steer TEXT, /cancel, /retry (may duplicate provider cost), /root, /quit. Plain text sends to the viewed agent.".to_owned());
+            app.set_status("Commands: /code TEXT, /fanout N TEXT, /spawn NAME PROMPT, /steer TEXT, /cancel, /retry (may duplicate provider cost), /root, /quit. Plain text sends to the viewed agent.".to_owned());
         }
         InputAction::Root => {
             app.input.clear();
@@ -225,6 +225,12 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
                     parent_id: target_id.clone(),
                     name: name.clone(),
                     prompt: prompt.clone(),
+                },
+                InputAction::Code { text, fanout } => Command::SubmitTask {
+                    root_id: app.root_id.clone(),
+                    text: text.clone(),
+                    kind: demi_core::TaskKind::Coding,
+                    fanout: *fanout,
                 },
                 InputAction::Steer(text) => Command::Steer {
                     target_id: target_id.clone(),
@@ -250,6 +256,12 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
                                 "Spawned agent {} from {}.",
                                 receipt.agent_id, target_id
                             ));
+                        }
+                        InputAction::Code { .. } => {
+                            app.selected_id = app.root_id.clone();
+                            app.set_status(
+                                "Coding task delegated before root model work.".to_owned(),
+                            )
                         }
                         InputAction::Send(_) => {
                             app.set_status(format!("Message sent to {}.", target_id))
@@ -285,6 +297,7 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
 enum InputAction {
     Send(String),
     Spawn { name: String, prompt: String },
+    Code { text: String, fanout: u8 },
     Steer(String),
     Cancel,
     Retry,
@@ -316,6 +329,28 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
                 Ok(InputAction::Spawn {
                     name: name.to_owned(),
                     prompt: prompt.to_owned(),
+                })
+            }
+        }
+        "/code" if !rest.is_empty() => Ok(InputAction::Code {
+            text: rest.to_owned(),
+            fanout: 0,
+        }),
+        "/code" => Err("Usage: /code TEXT".to_owned()),
+        "/fanout" => {
+            let mut args = rest.splitn(2, char::is_whitespace);
+            let count = args
+                .next()
+                .unwrap_or_default()
+                .parse::<u8>()
+                .map_err(|_| "Usage: /fanout N TEXT (N=1..8)".to_owned())?;
+            let text = args.next().unwrap_or_default().trim();
+            if !(1..=8).contains(&count) || text.is_empty() {
+                Err("Usage: /fanout N TEXT (N=1..8)".to_owned())
+            } else {
+                Ok(InputAction::Code {
+                    text: text.to_owned(),
+                    fanout: count,
                 })
             }
         }
@@ -725,6 +760,7 @@ fn state_label(state: AgentState) -> &'static str {
         AgentState::Ready => "ready",
         AgentState::Running => "running",
         AgentState::WaitingInput => "waiting_input",
+        AgentState::WaitingChild => "waiting_child",
         AgentState::Cancelled => "cancelled",
         AgentState::NeedsAttention => "needs_attention",
     }
@@ -831,6 +867,22 @@ mod tests {
             "/cancel takes no arguments."
         );
         assert!(parse_command("/spawn worker").is_err());
+        assert_eq!(
+            parse_command("/code implement this").unwrap(),
+            InputAction::Code {
+                text: "implement this".into(),
+                fanout: 0
+            }
+        );
+        assert_eq!(
+            parse_command("/fanout 3 implement this").unwrap(),
+            InputAction::Code {
+                text: "implement this".into(),
+                fanout: 3
+            }
+        );
+        assert!(parse_command("/fanout 9 implement this").is_err());
+        assert!(parse_command("/fanout 0 implement this").is_err());
         assert!(parse_command("/unknown").is_err());
     }
 

@@ -73,7 +73,7 @@ async fn future_schema_is_rejected_without_downgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.pragma_update(None, "user_version", 4))
+    db.call(|db| db.pragma_update(None, "user_version", 5))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -84,14 +84,14 @@ async fn future_schema_is_rejected_without_downgrade() {
     assert!(
         error
             .to_string()
-            .contains("unsupported database schema version 4")
+            .contains("unsupported database schema version 5")
     );
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     let version: i64 = db
         .call(|db| db.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     db.close().await.unwrap();
 }
 
@@ -213,7 +213,15 @@ async fn reopen_dedupe_lock_and_search_isolation() {
             .len(),
         1
     );
-    assert_eq!(reopened.events(0, 100).await.unwrap().len(), 5);
+    assert_eq!(reopened.events(0, 100).await.unwrap().len(), 6);
+    assert!(
+        reopened
+            .events(0, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "command_denied" && !e.payload.to_string().contains("uniqueword"))
+    );
     assert_eq!(reopened.events(first.event_id, 1).await.unwrap().len(), 1);
 }
 

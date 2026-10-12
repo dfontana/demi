@@ -14,6 +14,8 @@ pub struct ProviderSelection {
 pub enum ContextRole {
     User,
     Assistant,
+    AssistantCalls,
+    ToolResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +135,8 @@ pub fn project(
     for message in work.messages.iter().rev().take(16) {
         let role = match message.role.as_str() {
             "assistant" => ContextRole::Assistant,
+            "assistant_calls" => ContextRole::AssistantCalls,
+            "tool_result" => ContextRole::ToolResult,
             "user" => ContextRole::User,
             _ => return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest)),
         };
@@ -154,7 +158,33 @@ pub fn project(
         context.push(ContextMessage { role, text });
     }
     context.reverse();
-    if context.is_empty() || context.last().is_none_or(|m| m.role != ContextRole::User) {
+    // Never hand the adapter a truncated tool pair. When the window cuts through
+    // an old pair, discard the orphaned oldest result (the newer context still
+    // contains the active turn). An active/latest result without its call fails.
+    if context
+        .first()
+        .is_some_and(|m| m.role == ContextRole::ToolResult)
+        && context.len() > 1
+    {
+        context.remove(0);
+    }
+    for (index, item) in context.iter().enumerate() {
+        if item.role == ContextRole::ToolResult
+            && (index == 0 || context[index - 1].role != ContextRole::AssistantCalls)
+        {
+            return Err(ProviderFailure::new(ProviderErrorKind::Limit));
+        }
+        if item.role == ContextRole::AssistantCalls
+            && context.get(index + 1).map(|next| &next.role) != Some(&ContextRole::ToolResult)
+        {
+            return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest));
+        }
+    }
+    if context.is_empty()
+        || !context
+            .last()
+            .is_some_and(|m| matches!(m.role, ContextRole::User | ContextRole::ToolResult))
+    {
         return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest));
     }
     Ok(ProviderRequest {
@@ -231,6 +261,39 @@ mod tests {
         assert_eq!(
             project(&work(older), selection()).unwrap().context.len(),
             16
+        );
+    }
+    #[test]
+    fn projection_keeps_control_pairs_or_rejects_orphans() {
+        let call = serde_json::json!({"text":"call","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"t1","name":"await_agent","arguments_json":"{}"}]}).to_string();
+        let result = serde_json::json!({"call_id":"t1","text":"done"}).to_string();
+        let w = work(vec![
+            ("user", "task"),
+            ("assistant_calls", &call),
+            ("tool_result", &result),
+        ]);
+        assert_eq!(project(&w, selection()).unwrap().context.len(), 3);
+        let w = work(vec![
+            ("assistant_calls", &"x".repeat(12 * 1024)),
+            ("tool_result", &result),
+        ]);
+        assert_eq!(
+            project(&w, selection()).unwrap_err().kind,
+            ProviderErrorKind::Limit
+        );
+        let mut entries = vec![
+            ("user", "old"),
+            ("assistant_calls", &call),
+            ("tool_result", &result),
+        ];
+        entries.extend(std::iter::repeat_n(("user", "new"), 15));
+        let projected = project(&work(entries), selection()).unwrap();
+        assert_eq!(projected.context.len(), 15);
+        assert!(
+            projected
+                .context
+                .iter()
+                .all(|m| m.role != ContextRole::ToolResult)
         );
     }
     #[test]

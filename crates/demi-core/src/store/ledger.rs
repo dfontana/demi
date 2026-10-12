@@ -1,4 +1,5 @@
-//! Trusted native invocation protocol. No guest/model authorization lives here yet.
+//! Trusted native invocation protocol. Recognized model controls require a host-minted
+//! RunAuthority; the legacy ledger API remains a trusted owner alias.
 use super::*;
 use crate::model::{EffectClass, Invocation, InvocationIntent, InvocationState, Resolution};
 use crate::provider::{ProviderFailure, ProviderResponse, ProviderSelection, ProviderTurn};
@@ -112,7 +113,11 @@ impl Store {
         validate_intent(&intent)?;
         if let Some(s) = &selection {
             ensure!(
-                s.provider == "openai"
+                !s.provider.is_empty()
+                    && s.provider.len() <= 64
+                    && s.provider
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                     && !s.model.is_empty()
                     && s.model.len() <= 128
                     && s.model
@@ -218,14 +223,53 @@ impl Store {
             .await
     }
 
-    /// Atomic fenced provider result + ledger + transcript commit. Tool proposals park the
-    /// agent; they are never treated as executed results or replayed as tool history.
+    /// Host-owned model control calls require the opaque handle minted at claim.
+    /// Reject wrong-Store/stale/forged Work even if an invocation ID is known.
+    pub async fn finish_authorized_provider_invocation(
+        &self,
+        authority: &RunAuthority,
+        id: &str,
+        text: &str,
+        waiting_input: bool,
+        response: Option<ProviderResponse>,
+    ) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &authority.identity),
+            "wrong_store_authority"
+        );
+        self.finish_provider_inner(
+            id,
+            text,
+            waiting_input,
+            response,
+            Some((
+                authority.run_id.clone(),
+                authority.agent_id.clone(),
+                authority.generation,
+            )),
+        )
+        .await
+    }
+
+    /// Trusted native compatibility API. It cannot dispatch model control proposals.
     pub async fn finish_provider_invocation(
         &self,
         id: &str,
         text: &str,
         waiting_input: bool,
         response: Option<ProviderResponse>,
+    ) -> Result<bool> {
+        self.finish_provider_inner(id, text, waiting_input, response, None)
+            .await
+    }
+
+    async fn finish_provider_inner(
+        &self,
+        id: &str,
+        text: &str,
+        waiting_input: bool,
+        response: Option<ProviderResponse>,
+        authority: Option<(String, String, i64)>,
     ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(text, 65536, "reply")?;
@@ -261,8 +305,15 @@ impl Store {
                     params![id, serde_json::to_string(response)?])?;
             }
             tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1", [&id])?;
-            finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input,
-                response.as_ref().is_some_and(|r| !r.tool_calls.is_empty()))?;
+            if let Some(r) = response.as_ref().filter(|r| r.tool_calls.len() == 1 && delegation::is_control(&r.tool_calls[0].name)) {
+                ensure!(authority.as_ref().is_some_and(|(run,agent,generation)| run == &entry.intent.run_id && agent == &entry.intent.agent_id && *generation == entry.intent.generation), "run_authority_required");
+                ensure!(!waiting_input, "control call cannot also request legacy input");
+                let actor = get_agent(&tx, &entry.intent.agent_id)?;
+                delegation::commit_calls(&tx, &actor, &entry.intent.run_id, r)?;
+            } else {
+                finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input,
+                    response.as_ref().is_some_and(|r| !r.tool_calls.is_empty()))?;
+            }
             event(&tx, &entry.intent.agent_id, "invocation_succeeded", json!({"id":id}))?;
             tx.commit()?;
             Ok(true)
@@ -361,6 +412,7 @@ impl Store {
             tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [&entry.intent.agent_id])?;
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&entry.intent.run_id])?;
             event(&tx, &entry.intent.agent_id, "invocation_error", json!({"id":id,"reason":reason,"outcome":"unknown"}))?;
+            delegation::terminal_task(&tx, &entry.intent.agent_id, Some(&entry.intent.run_id), "", "error")?;
             tx.commit()?;
             Ok(true)
         }).await?

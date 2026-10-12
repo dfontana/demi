@@ -150,6 +150,58 @@ impl OpenAiProvider {
                         rig_core::message::AssistantContent::Text(Text::new(&m.text)),
                     ]))
                 }
+                ContextRole::AssistantCalls => {
+                    let response: ProviderResponse = serde_json::from_str(&m.text)
+                        .map_err(|_| Failure::new(Kind::InvalidRequest))?;
+                    let mut parts = Vec::new();
+                    if !response.text.is_empty() {
+                        parts.push(rig_core::message::AssistantContent::Text(Text::new(
+                            &response.text,
+                        )));
+                    }
+                    for call in &response.tool_calls {
+                        if !valid_id(&call.id) || !valid_name(&call.name) {
+                            return Err(Failure::new(Kind::InvalidRequest));
+                        }
+                        let name = ToolName::new(&call.name)
+                            .map_err(|_| Failure::new(Kind::InvalidRequest))?;
+                        let args = json::parse_object(&call.arguments_json)
+                            .ok_or_else(|| Failure::new(Kind::InvalidRequest))?;
+                        parts.push(rig_core::message::AssistantContent::ToolCall(
+                            ToolCall::new(
+                                CallId::from_wire(&call.id),
+                                ToolFunction::new(name, args),
+                            ),
+                        ));
+                    }
+                    Message::Assistant(rig_core::message::AssistantMessage::new(parts))
+                }
+                ContextRole::ToolResult => {
+                    let result: ToolResult = serde_json::from_str(&m.text)
+                        .map_err(|_| Failure::new(Kind::InvalidRequest))?;
+                    let call = history
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match entry {
+                            Message::Assistant(reply) => {
+                                reply.content.iter().rev().find_map(|part| match part {
+                                    rig_core::message::AssistantContent::ToolCall(call)
+                                        if call.id.wire() == result.call_id =>
+                                    {
+                                        Some(call.clone())
+                                    }
+                                    _ => None,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| Failure::new(Kind::InvalidRequest))?;
+                    Message::User {
+                        content: vec![rig_core::message::UserContent::ToolResult(
+                            call.result(vec![ToolResultContent::Text(Text::new(&result.text))]),
+                        )],
+                    }
+                }
             });
         }
         let mut completion = CompletionRequest::from(history);
@@ -285,9 +337,9 @@ impl OpenAiProvider {
             return Err(Failure::new(Kind::Stream));
         }
         let mut text = redact(&final_response.text(), &self.key);
-        // Tool-only answers are still inspectable, never represented as executed tools.
+        // Tool-only answers remain inspectable; only the host can execute granted controls.
         if text.trim().is_empty() && !calls.is_empty() {
-            text = "[Model proposed tool calls; no tools executed. Awaiting user action.]".into();
+            text = "[Model proposed tool calls.]".into();
         }
         if text.trim().is_empty() || text.len() > MAX_RESULT_BYTES || text.contains('\0') {
             return Err(Failure::new(Kind::Limit));
@@ -370,8 +422,8 @@ fn map_error(error: ProviderError) -> Failure {
     }
 }
 
-/// Identity-preserving conversion for a *trusted, externally completed* result. Not used
-/// by the production provider (which never executes proposals or starts a follow-up turn).
+/// Identity-preserving conversion for a *trusted, externally completed* result. The runtime
+/// persists authorized results and schedules follow-up turns; this helper never executes calls.
 pub fn completed_tool_result(
     call: &ProposedToolCall,
     result: &ToolResult,
@@ -420,7 +472,20 @@ impl Provider for OpenAiProvider {
         progress: broadcast::Sender<ProviderProgress>,
     ) -> Result<TurnResult, Failure> {
         let request = project(&work, self.selection().expect("configured provider"))?;
-        let response = self.invoke(request, progress).await?;
+        self.turn_request(work, Some(request), progress).await
+    }
+    async fn turn_request(
+        &self,
+        _work: Work,
+        request: Option<ProviderRequest>,
+        progress: broadcast::Sender<ProviderProgress>,
+    ) -> Result<TurnResult, Failure> {
+        let response = self
+            .invoke(
+                request.ok_or_else(|| Failure::new(Kind::InvalidRequest))?,
+                progress,
+            )
+            .await?;
         Ok(TurnResult {
             outcome: TurnOutcome::Reply(response.text.clone()),
             response: Some(response),

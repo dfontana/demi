@@ -2,6 +2,10 @@
 
 `demi tui` stays scripted. `demi tui --provider openai --model MODEL` selects the OpenAI Chat Completions adapter; set `OPENAI_API_KEY` in the environment (never put it in argv, transcript, config, or this document). The only production endpoint is `https://api.openai.com/v1`. No live requests or real credentials were used in validation; opt-in smoke remains for the operator. Missing model/key (or malformed credentials) fails before launching runtime with a generic diagnostic; accepted keys are 8–2048 ASCII letters/digits/hyphen/underscore so exact-token redaction is safe on canonical JSON strings. CLI `demi effects --agent ID` shows selection, normalized result/usage/tool proposals or structured terminal error after restart. `--model` alone is rejected. CLI `demo` remains scripted.
 
+## Subsequent control integration
+
+DMI-011 now advertises and host-dispatches single recognized `spawn_agent`, `await_agent`, `message_agent` and `request_input` calls. The adapter still executes nothing: it converts typed assistant calls/results, while the kernel checks authority/grants/quotas and commits the operation. Schema 4 persists exact task/attempt outcomes and waits. Unknown/multi-call proposals still park. The DMI-006 evidence below describes the earlier no-tool stage; the current control contract is in [authorized delegation](authorized-delegation.md).
+
 ## Contract and limits
 
 - `demi-core::provider` owns version-1 context/selection/request/progress/response/tool proposal/result/usage/error types, without Rig or terminal types. `project()` takes only up to the newest 16 transcript entries / 12 KiB, keeps user/assistant roles, marks user/child notification text as untrusted data, never duplicates mail or adds search hits. Oversized latest input fails closed; compaction/instruction provenance is DMI-012. The CLI supplies **no** tool definitions. Test-only callers can supply bounded definitions; the adapter cannot execute calls.

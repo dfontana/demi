@@ -277,6 +277,100 @@ pub(super) async fn wait_state(store: &Store, id: &str, state: AgentState) {
 }
 
 #[tokio::test]
+async fn rig_loopback_two_round_control_result_identity_without_adapter_effects() {
+    let first = vec![
+        sse(
+            "unused",
+            json!({"tool_calls":[{"index":0,"id":"call_input","type":"function","function":{"name":"request_input","arguments":"{\"question\":\"Pick one\"}"}}]}),
+            json!(null),
+        ),
+        sse("unused", json!({}), json!("tool_calls")),
+        "[DONE]".into(),
+    ];
+    let mut server = MockServer::start(
+        vec![
+            Reply::Events(first),
+            Reply::Events(final_events("Acknowledged")),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    let store = Store::memory().await.unwrap();
+    let id = ready(&store).await;
+    let runtime = Runtime::start(
+        store.clone(),
+        Arc::new(provider(&server, Duration::from_secs(3))),
+        RuntimeConfig::default(),
+    )
+    .await
+    .unwrap();
+    let first = server.next_request().await;
+    assert!(first.body.get("run_id").is_none() && first.body.get("invocation_id").is_none());
+    assert!(
+        first.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "request_input")
+    );
+    wait_state(&store, &id, AgentState::WaitingInput).await;
+    assert_eq!(server.count(), 1, "parked wait never calls the provider");
+    store
+        .execute(
+            "queued-steer",
+            Command::Steer {
+                target_id: id.clone(),
+                text: "remember tests".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.snapshot(&id).await.unwrap().agent.state,
+        AgentState::WaitingInput
+    );
+    store
+        .execute(
+            "answer",
+            Command::Send {
+                target_id: id.clone(),
+                source_id: None,
+                text: "A".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let second = server.next_request().await;
+    let history = second.body["messages"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "call_input"),
+        "{history:?}"
+    );
+    let tool = history.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool["tool_call_id"], "call_input");
+    assert!(
+        tool["content"].as_str().unwrap().contains("answered"),
+        "{history:?}"
+    );
+    assert!(
+        history.iter().position(|m| m["role"] == "tool").unwrap()
+            < history
+                .iter()
+                .position(|m| m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("remember tests")))
+                .unwrap()
+    );
+    wait_state(&store, &id, AgentState::Idle).await;
+    assert_eq!(store.invocations(&id, 0, 10).await.unwrap().len(), 2);
+    assert_eq!(server.count(), 2);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn production_path_intent_before_request_atomic_result_reopen_and_attention() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("provider.sqlite");

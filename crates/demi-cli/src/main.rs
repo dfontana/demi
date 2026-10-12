@@ -388,6 +388,7 @@ fn state_label(state: AgentState) -> &'static str {
         AgentState::Ready => "ready",
         AgentState::Running => "running",
         AgentState::WaitingInput => "waiting_input",
+        AgentState::WaitingChild => "waiting_child",
         AgentState::Cancelled => "cancelled",
         AgentState::NeedsAttention => "needs_attention",
     }

@@ -18,7 +18,9 @@ use crate::model::{
     Agent, AgentState, Command, Event, Mail, Message, Receipt, SearchHit, Snapshot, Work,
 };
 
+mod delegation;
 mod ledger;
+pub use delegation::RootPolicy;
 
 #[derive(Clone)]
 pub struct Store {
@@ -26,6 +28,16 @@ pub struct Store {
     // Never unlink: a waiting opener may already hold an fd to this inode.
     _lock: Option<Arc<LockLease>>,
     supervisor_running: Arc<AtomicBool>,
+    identity: Arc<()>,
+}
+
+/// Opaque host-only run handle. Never pass it to a provider or model payload.
+/// Public `Work` fields are only a snapshot, not an authorization credential.
+pub struct RunAuthority {
+    identity: Arc<()>,
+    run_id: String,
+    agent_id: String,
+    generation: i64,
 }
 
 // A cancelled call_raw future leaves its already-enqueued SQLite work running. Keep
@@ -110,6 +122,7 @@ impl Store {
             })),
             db,
             supervisor_running: Arc::new(AtomicBool::new(false)),
+            identity: Arc::new(()),
         };
         init(&store.db, false).await?;
         Ok(store)
@@ -122,6 +135,7 @@ impl Store {
             db,
             _lock: None,
             supervisor_running: Arc::new(AtomicBool::new(false)),
+            identity: Arc::new(()),
         })
     }
 
@@ -157,7 +171,45 @@ impl Store {
                     );
                     return Ok(Receipt { agent_id, event_id });
                 }
-                let (agent_id, kind, payload) = apply_command(&tx, command)?;
+                let target = match &command {
+                    Command::CreateRoot { .. } => None,
+                    Command::Spawn { parent_id, .. } => Some(parent_id.as_str()),
+                    Command::SubmitTask { root_id, .. } => Some(root_id.as_str()),
+                    Command::Send { target_id, .. }
+                    | Command::Steer { target_id, .. }
+                    | Command::Cancel { target_id }
+                    | Command::Retry { target_id } => Some(target_id.as_str()),
+                }
+                .map(str::to_owned);
+                let (agent_id, kind, payload) = match apply_command(&tx, command) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tx.rollback()?;
+                        if let Some(target) = target {
+                            let tx = db.transaction()?;
+                            let known: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
+                                [&target],
+                                |r| r.get(0),
+                            )?;
+                            if known {
+                                let code = match error.root_cause().to_string().as_str() {
+                                    "agent_limit" => "agent_limit",
+                                    "depth_limit" => "depth_limit",
+                                    "child_limit" => "child_limit",
+                                    "mail_limit" => "mail_limit",
+                                    "fanout_limit" => "fanout_limit",
+                                    "root_busy" => "root_busy",
+                                    "root_required" => "root_required",
+                                    _ => "rejected",
+                                };
+                                event(&tx, &target, "command_denied", json!({"reason":code}))?;
+                            }
+                            tx.commit()?;
+                        }
+                        return Err(error);
+                    }
+                };
                 let event_id = event(&tx, &agent_id, kind, payload)?;
                 tx.execute(
                     "INSERT INTO commands(id, command, agent_id, event_id) VALUES (?1, ?2, ?3, ?4)",
@@ -248,15 +300,44 @@ impl Store {
         }).await?
     }
 
+    /// Mint a store/run/generation-bound handle inaccessible to a provider.
+    pub async fn claim_authorized(&self, agent_id: &str) -> Result<Option<(Work, RunAuthority)>> {
+        Ok(self.claim(agent_id).await?.map(|work| {
+            let authority = RunAuthority {
+                identity: Arc::clone(&self.identity),
+                run_id: work.run_id.clone(),
+                agent_id: work.agent.id.clone(),
+                generation: work.generation,
+            };
+            (work, authority)
+        }))
+    }
+
     pub async fn claim(&self, agent_id: &str) -> Result<Option<Work>> {
         let id = agent_id.to_owned();
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             let agent = get_agent(&tx, &id)?;
             if agent.state != AgentState::Ready { return Ok(None); }
+            if agent.parent_id.is_some() {
+                let permitted: bool = tx.query_row("SELECT (SELECT count(*) FROM agents WHERE parent_id IS NOT NULL AND state='running') < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM agents WHERE parent_id=?2 AND state='running') < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)", params![agent.root_id,agent.parent_id], |r| r.get(0))?;
+                if !permitted {
+                    delegation::defer_claim(&tx, &id, "child_slot")?;
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            } else {
+                let active_roots: i64 = tx.query_row("SELECT count(*) FROM agents WHERE parent_id IS NULL AND state='running'", [], |r| r.get(0))?;
+                if active_roots > 0 {
+                    delegation::defer_claim(&tx, &id, "root_slot")?;
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            }
+            delegation::flush_deferred(&tx, &id)?;
             let run_id = Uuid::new_v4().to_string();
             tx.execute("UPDATE agents SET state='running', active_run=?2 WHERE id=?1", params![id, run_id])?;
-            tx.execute("INSERT INTO runs(id,agent_id,generation,state) VALUES (?1,?2,?3,'running')",
+            tx.execute("INSERT INTO runs(id,agent_id,generation,state,task_epoch,task_attempt) SELECT ?1,?2,?3,'running',task_epoch,task_attempt FROM agents WHERE id=?2",
                 params![run_id, id, agent.generation])?;
             tx.execute("UPDATE mail SET status='claimed', run_id=?2 WHERE target_id=?1 AND status='pending'", params![id, run_id])?;
             let mut running = agent;
@@ -316,6 +397,7 @@ impl Store {
             tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [&id])?;
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run_id])?;
             event(&tx, &id, "interrupted", json!({"run_id": run_id, "reason": reason}))?;
+            delegation::terminal_task(&tx, &id, Some(&run_id), "", "error")?;
             tx.commit()?;
             Ok(true)
         }).await?
@@ -333,6 +415,7 @@ impl Store {
                 tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [id])?;
                 tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [run])?;
                 event(&tx, id, "interrupted", json!({"run_id": run, "reason": "recovery"}))?;
+                delegation::terminal_task(&tx, id, Some(run), "", "error")?;
             }
             tx.commit()?;
             Ok(running.len())
@@ -348,7 +431,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=3).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=4).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -395,6 +478,47 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                 response TEXT, error TEXT);
                 PRAGMA user_version=3;")?;
         }
+        if version < 4 {
+            if tx.prepare("SELECT task_epoch FROM agents LIMIT 0").is_err() {
+                tx.execute_batch("ALTER TABLE agents ADD COLUMN task_epoch INTEGER NOT NULL DEFAULT 0")?;
+            }
+            if tx.prepare("SELECT task_attempt FROM agents LIMIT 0").is_err() {
+                tx.execute_batch("ALTER TABLE agents ADD COLUMN task_attempt INTEGER NOT NULL DEFAULT 1")?;
+            }
+            if tx.prepare("SELECT task_epoch,task_attempt FROM runs LIMIT 0").is_err() {
+                tx.execute_batch("ALTER TABLE runs ADD COLUMN task_epoch INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE runs ADD COLUMN task_attempt INTEGER NOT NULL DEFAULT 1")?;
+            }
+            if tx.prepare("SELECT deferred_message FROM mail LIMIT 0").is_err() {
+                tx.execute_batch("ALTER TABLE mail ADD COLUMN deferred_message INTEGER NOT NULL DEFAULT 0")?;
+            }
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS root_policy(root_id TEXT PRIMARY KEY REFERENCES agents(id),
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version=1), max_agents INTEGER NOT NULL DEFAULT 64, max_depth INTEGER NOT NULL DEFAULT 4,
+                max_pending_mail INTEGER NOT NULL DEFAULT 128, max_children INTEGER NOT NULL DEFAULT 8,
+                max_child_turns INTEGER NOT NULL DEFAULT 4, max_parent_turns INTEGER NOT NULL DEFAULT 2, max_tool_rounds INTEGER NOT NULL DEFAULT 8);
+                CREATE TABLE IF NOT EXISTS agent_grants(agent_id TEXT PRIMARY KEY REFERENCES agents(id),
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version=1), can_spawn INTEGER NOT NULL DEFAULT 0, can_message_sibling INTEGER NOT NULL DEFAULT 0,
+                remaining_spawns INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS control_calls(agent_id TEXT NOT NULL REFERENCES agents(id), call_id TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version=1), run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, arguments TEXT NOT NULL,
+                task_epoch INTEGER NOT NULL, result TEXT, PRIMARY KEY(agent_id,call_id));
+                CREATE TABLE IF NOT EXISTS waits(agent_id TEXT NOT NULL REFERENCES agents(id),
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version=1), child_id TEXT REFERENCES agents(id), child_epoch INTEGER, child_attempt INTEGER, call_id TEXT NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY(agent_id,child_id), UNIQUE(agent_id,call_id));
+                CREATE TABLE IF NOT EXISTS task_results(agent_id TEXT NOT NULL REFERENCES agents(id), task_epoch INTEGER NOT NULL, task_attempt INTEGER NOT NULL,
+                    run_id TEXT REFERENCES runs(id), generation INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('completed','error','cancelled')),
+                    text TEXT NOT NULL, PRIMARY KEY(agent_id,task_epoch,task_attempt));
+                INSERT OR IGNORE INTO root_policy(root_id) SELECT id FROM agents WHERE parent_id IS NULL;
+                INSERT OR IGNORE INTO agent_grants(agent_id,can_spawn,remaining_spawns) SELECT id, CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END, CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END FROM agents;
+                PRAGMA user_version=4;")?;
+            // A partially present schema must fail the upgrade atomically, even when
+            // legacy fixture databases retained newer tables while rewinding user_version.
+            tx.prepare("SELECT version,max_agents,max_parent_turns FROM root_policy LIMIT 0")?;
+            tx.prepare("SELECT version,can_spawn,remaining_spawns FROM agent_grants LIMIT 0")?;
+            tx.prepare("SELECT version,agent_id,call_id,run_id,task_epoch,result FROM control_calls LIMIT 0")?;
+            tx.prepare("SELECT version,agent_id,child_id,child_epoch,child_attempt,call_id,kind FROM waits LIMIT 0")?;
+            tx.prepare("SELECT agent_id,task_epoch,task_attempt,run_id,generation,status,text FROM task_results LIMIT 0")?;
+        }
         tx.commit()?;
         Ok(())
     }).await?
@@ -438,21 +562,40 @@ fn finish_tx(
         },
         json!({"run_id": run_id, "state": state}),
     )?;
+    if proposed_calls {
+        // A child with an unresolved proposal is terminal for this task, not an
+        // invisible wait that strands its parked parent.
+        delegation::terminal_task(tx, id, Some(run_id), "", "error")?;
+    }
     if !waiting_input && !proposed_calls {
+        let awaited = if state == "idle" {
+            delegation::terminal_task(tx, id, Some(run_id), text, "completed")?
+        } else {
+            false
+        };
         let parent: Option<String> =
             tx.query_row("SELECT parent_id FROM agents WHERE id=?1", [id], |r| {
                 r.get(0)
             })?;
-        if let Some(parent) = parent {
+        if let Some(parent) = parent.filter(|_| !awaited) {
             let summary: String = text.chars().take(2048).collect();
             let notice = format!("Child {id} completed: {summary}");
-            insert_mail(tx, &parent, Some(id), "child_completed", &notice, false)?;
-            message(tx, &parent, "user", &notice)?;
+            // Non-triggering notices must not evade the same pending-mail cap as
+            // owner/model input. If full, retain an audit marker without more mail.
+            let root: String =
+                tx.query_row("SELECT root_id FROM agents WHERE id=?1", [&parent], |r| {
+                    r.get(0)
+                })?;
+            let (pending, limit): (i64, i64) = tx.query_row("SELECT (SELECT count(*) FROM mail m JOIN agents a ON a.id=m.target_id WHERE a.root_id=?1 AND m.status='pending'), max_pending_mail FROM root_policy WHERE root_id=?1", [&root], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if pending < limit {
+                insert_mail(tx, &parent, Some(id), "child_completed", &notice, false)?;
+                message(tx, &parent, "user", &notice)?;
+            }
             event(
                 tx,
                 &parent,
                 "child_completed",
-                json!({"child_id": id, "run_id": run_id}),
+                json!({"child_id": id, "run_id": run_id, "notice_queued": pending < limit}),
             )?;
         }
     }
@@ -516,6 +659,16 @@ fn validate(command: &Command) -> Result<()> {
         Command::Cancel { target_id } | Command::Retry { target_id } => {
             bounded(target_id, 128, "target id")?
         }
+        Command::SubmitTask {
+            root_id,
+            text,
+            fanout,
+            ..
+        } => {
+            bounded(root_id, 128, "root id")?;
+            bounded(text, 65536, "text")?;
+            ensure!(*fanout <= 8, "fanout exceeds hard limit");
+        }
     }
     Ok(())
 }
@@ -526,12 +679,23 @@ fn capped(n: usize, cap: usize) -> i64 {
 fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'static str, Value)> {
     match command {
         Command::CreateRoot { name } => {
+            let roots: i64 = tx.query_row(
+                "SELECT count(*) FROM agents WHERE parent_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(roots < 256, "root_limit");
             let id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO agents(id,root_id,name,state,depth) VALUES (?1,?1,?2,'idle',0)",
                 params![id, name],
             )?;
-            Ok((id, "created", json!({"name": name})))
+            tx.execute("INSERT INTO root_policy(root_id) VALUES (?1)", [&id])?;
+            tx.execute(
+                "INSERT INTO agent_grants(agent_id,can_spawn,remaining_spawns) VALUES (?1,1,1)",
+                [&id],
+            )?;
+            Ok((id, "created", json!({"version":1})))
         }
         Command::Spawn {
             parent_id,
@@ -547,19 +711,14 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                 tx.query_row("SELECT depth FROM agents WHERE id=?1", [&parent_id], |r| {
                     r.get(0)
                 })?;
-            ensure!(depth < 16, "maximum agent depth exceeded");
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM agents WHERE root_id=?1",
-                [&parent.root_id],
-                |r| r.get(0),
-            )?;
-            ensure!(count < 256, "maximum agents per root exceeded");
+            delegation::check_spawn_quota(tx, &parent, depth)?;
             let id = Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO agents(id,parent_id,root_id,name,state,depth) VALUES (?1,?2,?3,?4,'ready',?5)",
+            tx.execute("INSERT INTO agents(id,parent_id,root_id,name,state,depth,task_epoch) VALUES (?1,?2,?3,?4,'ready',?5,1)",
                 params![id,parent_id,parent.root_id,name,depth+1])?;
+            tx.execute("INSERT INTO agent_grants(agent_id) VALUES (?1)", [&id])?;
             insert_mail(tx, &id, Some(&parent_id), "prompt", &prompt, true)?;
             message(tx, &id, "user", &prompt)?;
-            Ok((id, "spawned", json!({"parent_id": parent_id, "name": name})))
+            Ok((id, "spawned", json!({"parent_id": parent_id})))
         }
         Command::Send {
             target_id,
@@ -567,15 +726,11 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
             text,
         } => {
             inbound(tx, &target_id, source_id.as_deref(), &text, "send")?;
-            Ok((
-                target_id,
-                "sent",
-                json!({"source_id": source_id, "text": text}),
-            ))
+            Ok((target_id, "sent", json!({"source_id": source_id})))
         }
         Command::Steer { target_id, text } => {
             inbound(tx, &target_id, None, &text, "steer")?;
-            Ok((target_id, "steered", json!({"text": text})))
+            Ok((target_id, "steered", json!({"queued": true})))
         }
         Command::Cancel { target_id } => {
             get_agent(tx, &target_id)?;
@@ -587,13 +742,31 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                     .collect::<rusqlite::Result<_>>()?
             };
             for id in &ids {
+                let run: Option<String> =
+                    tx.query_row("SELECT active_run FROM agents WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })?;
                 settle_run_invocations(tx, id, true)?;
                 tx.execute("UPDATE runs SET state='cancelled'  WHERE id=(SELECT active_run FROM agents WHERE id=?1)", [id])?;
                 tx.execute("UPDATE agents SET state='cancelled', generation=generation+1, active_run=NULL WHERE id=?1", [id])?;
                 tx.execute("UPDATE mail SET status='pending', run_id=NULL WHERE target_id=?1 AND status='claimed'", [id])?;
                 event(tx, id, "cancelled", json!({"by": target_id}))?;
+                delegation::terminal_task(tx, id, run.as_deref(), "", "cancelled")?;
             }
             Ok((target_id, "cancel_subtree", json!({"count": ids.len()})))
+        }
+        Command::SubmitTask {
+            root_id,
+            text,
+            kind,
+            fanout,
+        } => {
+            delegation::submit_task(tx, &root_id, &text, kind, fanout)?;
+            Ok((
+                root_id,
+                "task_submitted",
+                json!({"kind":kind,"fanout":fanout}),
+            ))
         }
         Command::Retry { target_id } => {
             let agent = get_agent(tx, &target_id)?;
@@ -609,14 +782,18 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
             let proposals: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM provider_turns p JOIN invocations i ON i.id=p.invocation_id
                  WHERE i.agent_id=?1 AND p.response IS NOT NULL
-                   AND json_array_length(json_extract(p.response,'$.tool_calls'))>0)",
+                   AND json_array_length(json_extract(p.response,'$.tool_calls'))>0
+                   AND NOT EXISTS (SELECT 1 FROM control_calls c WHERE c.agent_id=i.agent_id
+                       AND c.run_id=i.run_id AND c.result IS NOT NULL))",
                 [&target_id], |r| r.get(0))?;
             ensure!(
                 !proposals,
                 "unresolved model tool proposals cannot be retried or replayed as executed history"
             );
+            // Retry is a distinct attempt of the SAME owner task: the epoch (and
+            // its finite control-call budget) cannot be reset by acknowledgement.
             tx.execute(
-                "UPDATE agents SET state='ready', generation=generation+1 WHERE id=?1",
+                "UPDATE agents SET state='ready', generation=generation+1, task_attempt=task_attempt+1 WHERE id=?1",
                 [&target_id],
             )?;
             tx.execute("UPDATE mail SET status='pending', run_id=NULL WHERE target_id=?1 AND status='claimed'", [&target_id])?;
@@ -648,11 +825,45 @@ fn inbound(
             "unauthorized source agent"
         );
     }
-    insert_mail(tx, target, source, kind, text, true)?;
-    message(tx, target, "user", text)?;
+    if source.is_none() && kind == "send" && delegation::owner_input(tx, target, text)? {
+        return Ok(());
+    }
+    // Send and steering from an idle owner both begin a new task. Input while
+    // running/parked belongs to the current task and cannot reset its tool budget.
+    if source.is_none() && agent.state == AgentState::Idle {
+        tx.execute(
+            "UPDATE agents SET task_epoch=task_epoch+1, task_attempt=1 WHERE id=?1",
+            [target],
+        )?;
+        if agent.parent_id.is_none() {
+            tx.execute(
+                "UPDATE agent_grants SET remaining_spawns=1 WHERE agent_id=?1 AND can_spawn=1",
+                [target],
+            )?;
+        }
+    }
+    delegation::check_mail_quota(tx, &agent.root_id)?;
+    // Agent-to-agent mail is visible and ordered but never schedules an autonomous
+    // echo turn. Only owner input (or an explicit delegated task) triggers work.
+    insert_mail(tx, target, source, kind, text, source.is_none())?;
+    if matches!(agent.state, AgentState::Running | AgentState::WaitingChild)
+        || (agent.state == AgentState::WaitingInput
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)",
+                [target],
+                |r| r.get::<_, bool>(0),
+            )?)
+    {
+        tx.execute(
+            "UPDATE mail SET deferred_message=1 WHERE id=last_insert_rowid()",
+            [],
+        )?;
+    } else {
+        message(tx, target, "user", text)?;
+    }
     tx.execute(
-        "UPDATE agents SET state='ready' WHERE id=?1 AND state IN ('idle','waiting_input')",
-        [target],
+        "UPDATE agents SET state='ready' WHERE id=?1 AND ?2=1 AND (state='idle' OR (state='waiting_input' AND NOT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)))",
+        params![target, source.is_none()],
     )?;
     Ok(())
 }

@@ -8,4 +8,4 @@ pub mod store;
 
 pub use model::*;
 pub use runtime::{Provider, Runtime, RuntimeConfig, ScriptedProvider, TurnOutcome, TurnResult};
-pub use store::Store;
+pub use store::{RootPolicy, RunAuthority, Store};

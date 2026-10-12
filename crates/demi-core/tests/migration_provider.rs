@@ -16,7 +16,7 @@ async fn reopen(path: &Path) -> Store {
 }
 
 #[tokio::test]
-async fn v2_to_v3_retains_transcript_and_fts() {
+async fn v2_to_v4_retains_transcript_and_fts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v2.sqlite");
     let store = Store::open(&path).await.unwrap();
@@ -66,7 +66,7 @@ async fn v2_to_v3_retains_transcript_and_fts() {
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[tokio::test]

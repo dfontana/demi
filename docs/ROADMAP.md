@@ -6,7 +6,7 @@ Authoritative design: [Architecture](ARCHITECTURE.md), [Security](SECURITY.md), 
 
 ## Current state — Foundation validated
 
-**Phase 0 is complete (scripted scope only).** The implementation now extends the scripted core/TUI with a durable invocation ledger and opt-in OpenAI adapter validated against local streaming fixtures. There is still no authenticated-principal system, model-directed delegation, production Wasmtime host, or coding-tool set. Same-root mail validation is not an authorization ACL; child-completion notifications are stored but do not wake the parent. See the [bootstrap contract](BOOTSTRAP-CONTRACT.md) for exact behavior.
+**Phase 0 is complete (scripted scope only).** The implementation now extends the scripted core/TUI with a durable invocation ledger and opt-in OpenAI adapter validated against local streaming fixtures. Schema-4 adds host-derived model authority, grants, control operations and durable awaited-child wakeup. Native owner APIs are still trusted-local, not authenticated RPC. There is no production Wasmtime host or coding-tool set; ordinary notices never wake parents. See the [bootstrap contract](BOOTSTRAP-CONTRACT.md) for exact behavior.
 
 Tickets `DMI-001`–`DMI-003` are **Done**. Evidence: workspace/MSRV tests, strict Clippy, and a real PTY smoke exercising SIGKILL recovery, explicit retry, user waits, navigation, steering, cancellation, and terminal restoration. See [STATUS.md](../STATUS.md). MVP, Self-host, and Full remain planned.
 
@@ -37,7 +37,7 @@ Gates: first pass the read-only Wasmtime spike before any real unsafe tool; fini
 | [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | Planned |
 | [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Done (Linux library; no tool exposure) |
 | [DMI-010](tickets/DMI-010-approved-write-and-process-tools.md) | Approval-gated edits and process execution | Planned |
-| [DMI-011](tickets/DMI-011-bounded-scheduler-mail-acl.md) | Bounded scheduler, model delegation, mailbox authorization | Planned |
+| [DMI-011](tickets/DMI-011-bounded-scheduler-mail-acl.md) | Bounded scheduler, model delegation, mailbox authorization | Done (local host boundary) |
 | [DMI-012](tickets/DMI-012-context-search-compaction.md) | Searchable contexts and safe compaction | Planned |
 | [DMI-013](tickets/DMI-013-on-demand-skills.md) | On-demand native skill/prompt resources | Planned |
 | [DMI-014](tickets/DMI-014-client-command-event-api.md) | Frontend-neutral command/snapshot/event API | Planned |
@@ -107,7 +107,7 @@ Each ticket states its own dependencies and acceptance evidence; that list is au
 
 ## Next-session handoff
 
-1. Read [STATUS.md](../STATUS.md), then implement `DMI-011` (authorized delegation); the DMI-009 confined-path library is validated but not exposed to models. The DMI-006 provider and DMI-007 ledger gates pass. Wasmtime/Rig spike evidence lives in `research/` and runnable tests in `../spikes/`.
+1. Read [STATUS.md](../STATUS.md), then implement `DMI-008` (audited read-only coding tools). DMI-009 confinement and DMI-011 host-authorized delegation now pass their gates. The DMI-006 provider and DMI-007 ledger gates pass. Wasmtime/Rig spike evidence lives in `research/` and runnable tests in `../spikes/`.
 2. Run the foundation tests first; preserve current crash/recovery/control behavior. Run spike suites on Rust 1.96.1 separately from core MSRV tests.
 3. Check API details against [`model.rs`](../crates/demi-core/src/model.rs), and reconcile the temporary contract when implementation changes.
-4. `DMI-009` (path confinement), `DMI-011` (scheduler/authorization/delegation), and context/skill work are also dependency-ready. Do not bypass their gates to ship unsafe tools.
+4. Context/compaction (`DMI-012`), on-demand skills (`DMI-013`) and client API (`DMI-014`) are also dependency-ready. Do not bypass their gates to ship unsafe tools.

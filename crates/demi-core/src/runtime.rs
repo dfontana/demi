@@ -18,11 +18,12 @@ use tokio::{
 };
 
 use crate::{
-    model::{AgentState, EffectClass, InvocationIntent, Work},
+    model::{Agent, AgentState, EffectClass, InvocationIntent, Work},
     provider::{
-        ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderResponse, ProviderSelection,
+        ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
+        ProviderSelection,
     },
-    store::Store,
+    store::{RunAuthority, Store},
 };
 
 #[async_trait]
@@ -36,6 +37,15 @@ pub trait Provider: Send + Sync + 'static {
         None
     }
     /// Only coarse non-content telemetry enters this bounded transient channel.
+    /// Host-built context contains only granted definitions, never caller credentials.
+    async fn turn_request(
+        &self,
+        work: Work,
+        _request: Option<ProviderRequest>,
+        progress: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<TurnResult, ProviderFailure> {
+        self.turn_typed(work, progress).await
+    }
     async fn turn_typed(
         &self,
         work: Work,
@@ -159,8 +169,15 @@ impl Drop for Runtime {
     }
 }
 
+#[derive(Default)]
+struct SchedulerCursor {
+    root: Option<String>,
+    child: Option<String>,
+}
+
 struct Active {
     work: Work,
+    authority: RunAuthority,
     invocation_id: String,
     provider_selected: bool,
     abort: AbortHandle,
@@ -175,6 +192,7 @@ async fn supervise(
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut active: HashMap<String, Active> = HashMap::new();
+    let mut cursor = SchedulerCursor::default();
     let mut interval = time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let result = loop {
@@ -189,7 +207,7 @@ async fn supervise(
                 }
             }
             _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active, &progress).await {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
@@ -229,6 +247,7 @@ async fn reconcile_and_schedule(
     tasks: &mut JoinSet<std::result::Result<TurnResult, ProviderFailure>>,
     active: &mut HashMap<String, Active>,
     progress: &broadcast::Sender<ProviderProgress>,
+    cursor: &mut SchedulerCursor,
 ) -> Result<()> {
     let agents = store.agents().await.context("list agents for scheduling")?;
     // Do not admit another turn for an agent until its stale provider task is joined.
@@ -249,12 +268,11 @@ async fn reconcile_and_schedule(
         .values()
         .filter(|a| a.work.agent.parent_id.is_none())
         .count();
-    // Root gets an independent slot, regardless of how many children are blocked.
-    for agent in agents
-        .iter()
-        .filter(|a| a.parent_id.is_none())
-        .chain(agents.iter().filter(|a| a.parent_id.is_some()))
-    {
+    // Root gets an independent slot. Rotate each class after the last admitted
+    // agent so an always-ready early row cannot starve a ready peer.
+    let ordered_roots = round_robin(&agents, false, &cursor.root);
+    let ordered_children = round_robin(&agents, true, &cursor.child);
+    for agent in ordered_roots.into_iter().chain(ordered_children) {
         if agent.state != AgentState::Ready || active.contains_key(&agent.id) {
             continue;
         }
@@ -265,8 +283,8 @@ async fn reconcile_and_schedule(
         } else if children >= config.max_workers {
             continue;
         }
-        if let Some(work) = store
-            .claim(&agent.id)
+        if let Some((work, authority)) = store
+            .claim_authorized(&agent.id)
             .await
             .with_context(|| format!("claim {}", agent.id))?
         {
@@ -318,13 +336,36 @@ async fn reconcile_and_schedule(
                 continue;
             }
             let turn_work = work.clone();
+            let request = if let Some(selection) = provider.selection() {
+                match crate::provider::project(&work, selection) {
+                    Ok(mut request) => {
+                        request.invocation_id = invocation_id.clone();
+                        request.tools = store.control_tools(&id).await?;
+                        Some(request)
+                    }
+                    Err(error) => {
+                        store
+                            .fail_provider_invocation(
+                                &invocation_id,
+                                "provider context rejected",
+                                Some(error),
+                            )
+                            .await?;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let provider = Arc::clone(provider);
             let progress = progress.clone();
-            let abort = tasks.spawn(async move { provider.turn_typed(turn_work, progress).await });
+            let abort = tasks
+                .spawn(async move { provider.turn_request(turn_work, request, progress).await });
             active.insert(
                 id,
                 Active {
                     work,
+                    authority,
                     invocation_id,
                     provider_selected,
                     abort,
@@ -332,12 +373,29 @@ async fn reconcile_and_schedule(
             );
             if agent.parent_id.is_none() {
                 roots += 1;
+                cursor.root = Some(agent.id.clone());
             } else {
                 children += 1;
+                cursor.child = Some(agent.id.clone());
             }
         }
     }
     Ok(())
+}
+
+fn round_robin<'a>(agents: &'a [Agent], children: bool, last: &Option<String>) -> Vec<&'a Agent> {
+    let mut group: Vec<_> = agents
+        .iter()
+        .filter(|a| a.parent_id.is_some() == children)
+        .collect();
+    if let Some(position) = group
+        .iter()
+        .position(|a| last.as_deref() == Some(a.id.as_str()))
+    {
+        let len = group.len();
+        group.rotate_left((position + 1) % len);
+    }
+    group
 }
 
 async fn handle_join(
@@ -391,7 +449,13 @@ async fn handle_join(
             } else {
                 // false is the expected outcome of a concurrently cancelled/fenced run.
                 store
-                    .finish_provider_invocation(invocation_id, &text, waiting, result.response)
+                    .finish_authorized_provider_invocation(
+                        &entry.authority,
+                        invocation_id,
+                        &text,
+                        waiting,
+                        result.response,
+                    )
                     .await
                     .with_context(|| format!("finish {agent_id}"))?;
             }
@@ -462,5 +526,38 @@ impl Provider for ScriptedProvider {
                 truncate(input, 64 * 1024 - "Echo: ".len())
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    #[test]
+    fn rotates_roots_and_children_independently() {
+        let agents = ["r1", "r2", "c1", "c2"]
+            .iter()
+            .map(|id| Agent {
+                id: (*id).into(),
+                root_id: "r1".into(),
+                parent_id: id.starts_with('c').then(|| "r1".into()),
+                name: (*id).into(),
+                state: AgentState::Ready,
+                generation: 0,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            round_robin(&agents, false, &Some("r1".into()))
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["r2", "r1"]
+        );
+        assert_eq!(
+            round_robin(&agents, true, &Some("c1".into()))
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c2", "c1"]
+        );
     }
 }

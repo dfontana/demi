@@ -1,7 +1,7 @@
 # DMI-011 — Bounded scheduler, model delegation, and mailbox authorization
 
 - **Phase / priority:** 1 MVP / P0
-- **Status:** Planned
+- **Status:** Done — schema-4 host-authorized control operations, exact task/attempt awaits, finite quotas and typed delegation-first submissions; [evidence/limits](../research/authorized-delegation.md). Native Store remains trusted-local, not authenticated RPC.
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md)
 - **Design:** [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 

@@ -9,6 +9,7 @@ pub enum AgentState {
     Ready,
     Running,
     WaitingInput,
+    WaitingChild,
     Cancelled,
     NeedsAttention,
 }
@@ -52,6 +53,20 @@ pub enum Command {
     Retry {
         target_id: AgentId,
     },
+    /// Trusted local owner only. Coding tasks delegate before the root's first provider call.
+    SubmitTask {
+        root_id: AgentId,
+        text: String,
+        kind: TaskKind,
+        fanout: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    General,
+    Coding,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
