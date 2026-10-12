@@ -18,12 +18,16 @@ use tokio::{
 };
 
 use crate::{
-    model::{AgentState, Work},
+    model::{AgentState, EffectClass, InvocationIntent, Work},
     store::Store,
 };
 
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
+    /// Non-secret provider identity/version/policy for durable audit, not a credential.
+    fn ledger_metadata(&self) -> (&str, &str, &str) {
+        ("provider", "1", "billable-explicit-retry")
+    }
     async fn turn(&self, work: Work) -> Result<TurnOutcome>;
 }
 
@@ -123,6 +127,7 @@ impl Drop for Runtime {
 
 struct Active {
     work: Work,
+    invocation_id: String,
     abort: AbortHandle,
 }
 
@@ -229,10 +234,61 @@ async fn reconcile_and_schedule(
             .with_context(|| format!("claim {}", agent.id))?
         {
             let id = work.agent.id.clone();
+            let invocation_id = format!("provider:{}", work.run_id);
+            let (target, version, policy) = provider.ledger_metadata();
+            let intent = InvocationIntent {
+                id: invocation_id.clone(),
+                run_id: work.run_id.clone(),
+                agent_id: id.clone(),
+                generation: work.generation,
+                class: EffectClass::ProviderBillable,
+                version: version.to_owned(),
+                target: target.to_owned(),
+                scope: work.agent.root_id.clone(),
+                policy: policy.to_owned(),
+                // Provider requests are billable, not recipient-key-idempotent.
+                // Each run is a distinct billable request, not a content-hash claim.
+                operation_fingerprint: work.run_id.clone(),
+                recipient_key: None,
+                retry_of: None,
+            };
+            // Claim happened before this work entered `active`. On every prepare/start
+            // failure, fence that otherwise untracked run before returning or moving on.
+            let dispatch = async {
+                store
+                    .prepare_invocation(intent)
+                    .await
+                    .with_context(|| format!("prepare provider invocation for {id}"))?;
+                let won = store
+                    .start_invocation(&invocation_id)
+                    .await
+                    .with_context(|| format!("start provider invocation for {id}"))?;
+                anyhow::ensure!(won, "provider invocation already dispatched for {id}");
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = dispatch {
+                let interrupted = store
+                    .interrupt(&work, "provider dispatch preparation failed")
+                    .await
+                    .with_context(|| format!("fence untracked claim for {id}"))?;
+                // A concurrent cancellation/recovery can already have fenced this work.
+                if interrupted {
+                    return Err(error);
+                }
+                continue;
+            }
             let turn_work = work.clone();
             let provider = Arc::clone(provider);
             let abort = tasks.spawn(async move { provider.turn(turn_work).await });
-            active.insert(id, Active { work, abort });
+            active.insert(
+                id,
+                Active {
+                    work,
+                    invocation_id,
+                    abort,
+                },
+            );
             if agent.parent_id.is_none() {
                 roots += 1;
             } else {
@@ -257,7 +313,8 @@ async fn handle_join(
         .find(|(_, a)| a.abort.id() == task_id)
         .map(|(id, _)| id.clone())
         .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
-    let work = &active.get(&agent_id).expect("looked up active task").work;
+    let entry = active.get(&agent_id).expect("looked up active task");
+    let invocation_id = &entry.invocation_id;
     match joined {
         Ok((_, Ok(outcome))) => {
             let (text, waiting) = match outcome {
@@ -268,8 +325,8 @@ async fn handle_join(
             // bring down the whole supervisor. Store.finish enforces this limit too.
             if text.len() > 64 * 1024 || text.trim().is_empty() || text.contains('\0') {
                 store
-                    .interrupt(
-                        work,
+                    .fail_invocation(
+                        invocation_id,
                         "provider reply is empty, contains NUL, or exceeds 64 KiB",
                     )
                     .await
@@ -277,7 +334,7 @@ async fn handle_join(
             } else {
                 // false is the expected outcome of a concurrently cancelled/fenced run.
                 store
-                    .finish(work, &text, waiting)
+                    .finish_invocation(invocation_id, &text, waiting)
                     .await
                     .with_context(|| format!("finish {agent_id}"))?;
             }
@@ -290,7 +347,7 @@ async fn handle_join(
             };
             let reason = reason.replace('\0', " ");
             store
-                .interrupt(work, truncate(&reason, 64 * 1024))
+                .fail_invocation(invocation_id, truncate(&reason, 64 * 1024))
                 .await
                 .with_context(|| format!("interrupt {agent_id}: {}", truncate(&reason, 256)))?;
         }

@@ -1,8 +1,11 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use demi_core::{AgentState, Command, Runtime, RuntimeConfig, ScriptedProvider, Snapshot, Store};
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use demi_core::{
+    AgentState, Command, Invocation, Resolution, Runtime, RuntimeConfig, ScriptedProvider,
+    Snapshot, Store,
+};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -34,11 +37,58 @@ enum CliCommand {
     Transcript { agent_id: String },
     /// Search messages in a root agent's tree.
     Search { root_id: String, query: String },
+    /// List invocation effects as JSON Lines (all states for an agent; unresolved only otherwise).
+    Effects {
+        /// Include all invocation states for this agent. Without it, list unresolved effects globally.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Return entries with sequence greater than this cursor.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Maximum page size (1-100).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Explicitly classify interrupted runs; never replays external effects.
+    Recover,
+    /// Reconcile an ambiguous effect using non-secret operator evidence.
+    ResolveEffect {
+        invocation_id: String,
+        #[arg(value_enum)]
+        resolution: CliResolution,
+        /// Non-secret evidence supporting this operator assertion.
+        #[arg(long)]
+        evidence: String,
+        /// Acknowledge that this is operator evidence, not rollback or external verification.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResolution {
+    Succeeded,
+    Failed,
+    #[value(name = "not-started")]
+    NotStarted,
+}
+
+impl From<CliResolution> for Resolution {
+    fn from(value: CliResolution) -> Self {
+        match value {
+            CliResolution::Succeeded => Self::Succeeded,
+            CliResolution::Failed => Self::Failed,
+            CliResolution::NotStarted => Self::NotStarted,
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let CliCommand::Effects { after, limit, .. } = &cli.command {
+        validate_effect_page(*after, *limit)?;
+    }
     prepare_database_parent(&cli.db)?;
     let store = Store::open(&cli.db)
         .await
@@ -50,7 +100,28 @@ async fn main() -> Result<()> {
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
         CliCommand::Search { root_id, query } => print_search(&store, &root_id, &query).await,
+        CliCommand::Effects {
+            agent,
+            after,
+            limit,
+        } => print_effects(&store, agent.as_deref(), after, limit).await,
+        CliCommand::Recover => recover(&store).await,
+        CliCommand::ResolveEffect {
+            invocation_id,
+            resolution,
+            evidence,
+            confirm: _,
+        } => resolve_effect(&store, &invocation_id, resolution.into(), &evidence).await,
     }
+}
+
+fn validate_effect_page(after: i64, limit: usize) -> Result<()> {
+    ensure!(after >= 0, "--after must be nonnegative");
+    ensure!(
+        (1..=100).contains(&limit),
+        "--limit must be between 1 and 100"
+    );
+    Ok(())
 }
 
 fn prepare_database_parent(path: &Path) -> Result<()> {
@@ -142,6 +213,48 @@ async fn print_search(store: &Store, root_id: &str, query: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn print_effects(
+    store: &Store,
+    agent_id: Option<&str>,
+    after: i64,
+    limit: usize,
+) -> Result<()> {
+    let invocations = match agent_id {
+        Some(agent_id) => store.invocations(agent_id, after, limit).await?,
+        None => store.unresolved_invocations(after, limit).await?,
+    };
+    for invocation in invocations {
+        print_invocation(&invocation)?;
+    }
+    Ok(())
+}
+
+fn print_invocation(invocation: &Invocation) -> Result<()> {
+    println!("{}", serde_json::to_string(invocation)?);
+    Ok(())
+}
+
+async fn recover(store: &Store) -> Result<()> {
+    let count = store.recover().await?;
+    println!("Classified {count} interrupted agent run(s); no external effects were replayed.");
+    Ok(())
+}
+
+async fn resolve_effect(
+    store: &Store,
+    invocation_id: &str,
+    resolution: Resolution,
+    evidence: &str,
+) -> Result<()> {
+    eprintln!(
+        "Warning: operator evidence is an assertion only; it does not roll back or externally verify the effect. Do not include credentials or secrets."
+    );
+    let invocation = store
+        .reconcile_invocation(invocation_id, resolution, evidence)
+        .await?;
+    print_invocation(&invocation)
 }
 
 async fn run_demo(store: Store) -> Result<()> {
@@ -254,12 +367,21 @@ fn state_label(state: AgentState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::state_label;
+    use super::{state_label, validate_effect_page};
     use demi_core::AgentState;
 
     #[test]
     fn state_labels_match_contract_wire_names() {
         assert_eq!(state_label(AgentState::WaitingInput), "waiting_input");
         assert_eq!(state_label(AgentState::NeedsAttention), "needs_attention");
+    }
+
+    #[test]
+    fn effect_pages_are_validated_before_database_open() {
+        assert!(validate_effect_page(0, 1).is_ok());
+        assert!(validate_effect_page(0, 100).is_ok());
+        assert!(validate_effect_page(-1, 10).is_err());
+        assert!(validate_effect_page(0, 0).is_err());
+        assert!(validate_effect_page(0, 101).is_err());
     }
 }

@@ -104,6 +104,70 @@ pub struct Work {
     pub mail: Vec<Mail>,
 }
 
+/// Host-declared effect policy; this is not authority granted to a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    ReadOnly,
+    RecipientKeyIdempotent,
+    Reconcilable,
+    Unsafe,
+    ProviderBillable,
+}
+
+/// A committed intent is not permission to dispatch until start_invocation wins.
+/// Metadata must contain only non-secret identifiers (never request bodies or credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvocationIntent {
+    pub id: String,
+    pub run_id: String,
+    pub agent_id: AgentId,
+    pub generation: i64,
+    pub class: EffectClass,
+    pub version: String,
+    pub target: String,
+    pub scope: String,
+    pub policy: String,
+    /// Host-supplied, non-secret fingerprint of the operation's canonical inputs.
+    /// This binds retries locally; it is NOT a verified digest or caller authority.
+    pub operation_fingerprint: String,
+    /// Recipient-recognized key, mandatory for RecipientKeyIdempotent.
+    pub recipient_key: Option<String>,
+    /// Link to a previous unresolved invocation for an explicit retry.
+    pub retry_of: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationState {
+    Intent,
+    Started,
+    NotStarted,
+    Cancelled,
+    Unknown,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invocation {
+    /// Stable monotonically increasing inspection cursor.
+    pub sequence: i64,
+    pub intent: InvocationIntent,
+    pub state: InvocationState,
+    /// Trusted operator's evidence for resolution; no secrets or effect payloads.
+    pub evidence: Option<String>,
+}
+
+/// Only trusted native/operator callers may resolve unknown effects. Not model-facing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Succeeded,
+    Failed,
+    NotStarted,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub message_id: i64,

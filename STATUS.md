@@ -4,7 +4,7 @@
 
 **Phase 0 complete: scripted durable foundation. Not yet a usable coding agent.**
 
-Next: **[DMI-007 invocation/effect ledger](docs/tickets/DMI-007-effect-ledger-crash-matrix.md)**, then DMI-006 provider integration. The Wasmtime and Rig feasibility gates now pass in standalone workspaces; neither is a production dependency yet. The shared spike toolchain is Rust 1.96.1; current core/application MSRV stays 1.89.
+Next: **[DMI-006 verified provider integration](docs/tickets/DMI-006-verified-streaming-provider.md)**. DMI-007's invocation ledger is implemented, reviewed and validated. The Wasmtime and Rig feasibility gates now pass in standalone workspaces; neither is a production dependency yet. The shared spike toolchain is Rust 1.96.1; current core/application MSRV stays 1.89.
 
 Also ready: [DMI-009 path confinement](docs/tickets/DMI-009-workspace-path-confinement.md), [DMI-011 scheduler/authorization/delegation](docs/tickets/DMI-011-bounded-scheduler-mail-acl.md). Follow the [30-ticket roadmap](docs/ROADMAP.md); do not skip safety gates to rush real tools.
 
@@ -17,7 +17,7 @@ Also ready: [DMI-009 path confinement](docs/tickets/DMI-009-workspace-path-confi
 - Real interactive agent navigation, transcript scrolling/follow, input/error preservation, terminal restoration, CLI inspection.
 - Architecture/security documents, four ADRs, Pi extension inventory, 30 dependency-linked tickets, local contributor instructions and CI definition.
 
-[DMI-001](docs/tickets/DMI-001-scripted-durable-kernel.md), [DMI-002](docs/tickets/DMI-002-scripted-ratatui-control.md), and [DMI-003](docs/tickets/DMI-003-foundation-validation.md) are done within their scripted scope. DMI-004/005 are also done as isolated experiments; other tickets remain planned.
+[DMI-001](docs/tickets/DMI-001-scripted-durable-kernel.md), [DMI-002](docs/tickets/DMI-002-scripted-ratatui-control.md), and [DMI-003](docs/tickets/DMI-003-foundation-validation.md) are done within their scripted scope. DMI-004/005 are also done as isolated experiments. DMI-007 is done with provider-turn ledger integration and operator commands; other tickets remain planned.
 
 ## MVP gate evidence — 2026-10-12
 
@@ -26,7 +26,16 @@ Also ready: [DMI-009 path confinement](docs/tickets/DMI-009-workspace-path-confi
 - Review fixed a false-positive disconnect assertion (closed oneshot channel is not proof of HTTP disconnect), added final-error retention tests, ABI-version rejection and table limits. Both spike suites also passed three repeated reviewer runs and parent validation. CI now runs them separately.
 - **Decision:** prefer low-level Rig reuse for DMI-006 rather than reimplement its wire protocol. Its higher MSRV requires an explicit future adapter/application build decision; do not raise the current core silently. Wasmtime remains only a read-only proof, not approval for unsafe tools.
 
-## Validation evidence — 2026-10-12, Linux x86_64
+## Invocation ledger evidence — 2026-10-12
+
+- Schema v1→v2 preserves transcripts/FTS and rejects unsupported versions; migration failure rolls back atomically.
+- Every scripted provider call commits intent and wins dispatch before invocation. Outcome + transcript/mail/FTS commit together. Intermediate effects can complete without ending the turn.
+- Recovery/cancel distinguishes never-started intent from ambiguous started effects. No automatic replay. Unknown unsafe/reconcilable effects block retry; provider retry explicitly acknowledges possible duplicate cost.
+- Recipient keys are bound to non-secret operation metadata/fingerprint, with linked unknown retries only. Fingerprints are host assertions, not cryptographically verified authority.
+- `effects`, `recover`, and confirmed `resolve-effect` commands expose bounded JSONL inspection and audited operator resolution. Read-only inspection does not silently recover/mutate run state.
+- Independent review fixed untracked claims on dispatch preparation failure, late-result/reconciliation conflicts, and recipient-key reuse holes. Parent validated **42 workspace tests** on Rust 1.89 and 1.99, strict Clippy/fmt, build, and real PTY smoke. [Crash matrix and limits](docs/research/effect-ledger.md).
+
+## Foundation validation evidence — 2026-10-12, Linux x86_64
 
 Observed locally (CI workflow added, not remotely executed):
 
@@ -54,10 +63,10 @@ Sol reviewed/fixed the kernel; Luna handled bounded CLI/docs work and follow-up.
 - Completed child mail is durable but does not automatically wake a parent. Explicit awaited-child wakeup, sibling communication policy, quotas/fairness, and delegation-first behavior are DMI-011.
 - Full transcript and mailbox reads are currently unpaginated; snapshots are polled; scheduler scans all agents. Claims freeze current text, but provider-ready causal projections/provenance, context budgets, compaction, and retention remain DMI-012/014. Do not send this naive projection to an LLM unchanged.
 - File locks are cooperative and canonical-path based, not protection against hard-link aliases, hostile path replacement, or other SQLite clients bypassing Demi. Dropping a Store can leave the lock briefly held while the worker drains. Use trusted local paths; close the TUI before CLI inspection.
-- No effects ledger or safe automatic replay of mutations. Interrupted provider work always needs explicit retry, which may duplicate future provider cost. Generation fencing prevents stale DB commits; it does not undo external effects.
+- Ledger metadata and reconciliation are trusted-native/operator assertions, not authenticated authority or proof of a recipient's behavior. Interrupted provider work always needs explicit retry, which may duplicate future provider cost. Generation fencing prevents stale DB commits; it does not undo external effects. No real workspace effects exist yet.
 - Cancellation aborts cooperative async tasks; it cannot stop arbitrary blocking native code. Wasmtime limits/epochs and host I/O deadlines are future requirements. SIGKILL cannot restore terminal modes; `reset` may be needed after killing a real terminal session.
 - UI editor is deliberately primitive (Unicode scalar append/backspace); no Helix, clipboard, multi-line editing, full grapheme semantics, themes or extension system yet. Only the active root's tree is shown; historical roots remain inspectable through CLI.
-- Tests verified on Linux only. Backup/restore, schema upgrades beyond v1, security file permissions, other platforms, release packaging, dependency audit and numeric performance baselines remain outstanding. Licensing is undecided before public distribution.
+- Tests verified on Linux only. Backup/restore, schema upgrades beyond v2, security file permissions, other platforms, release packaging, dependency audit and numeric performance baselines remain outstanding. Licensing is undecided before public distribution.
 
 ## Working agreements
 

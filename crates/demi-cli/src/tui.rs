@@ -29,7 +29,7 @@ use uuid::Uuid;
 const ROOT_NAME: &str = "Demi";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_PAGE_SIZE: u16 = 8;
-const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · End follows · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry · /root · /help · /quit";
+const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · End follows · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry (may duplicate provider cost) · /root · /help · /quit";
 
 pub async fn run(store: Store) -> Result<()> {
     let runtime = Runtime::start(
@@ -208,7 +208,7 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
         InputAction::Quit => return Ok(true),
         InputAction::Help => {
             app.input.clear();
-            app.set_status("Commands: /spawn NAME PROMPT, /steer TEXT, /cancel, /retry, /root, /quit. Plain text sends to the viewed agent.".to_owned());
+            app.set_status("Commands: /spawn NAME PROMPT, /steer TEXT, /cancel, /retry (may duplicate provider cost), /root, /quit. Plain text sends to the viewed agent.".to_owned());
         }
         InputAction::Root => {
             app.input.clear();
@@ -265,7 +265,7 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
                             app.set_status(format!("Cancellation requested for {}.", target_id))
                         }
                         InputAction::Retry => app.set_status(format!(
-                            "Retry requested for {} (may duplicate provider cost).",
+                            "Retry requested for {}. This may duplicate provider cost.",
                             target_id
                         )),
                         InputAction::Root | InputAction::Help | InputAction::Quit => unreachable!(),
@@ -774,7 +774,9 @@ mod tests {
         submit_input,
     };
     use anyhow::anyhow;
-    use demi_core::{Agent, AgentState, Message, Snapshot, Store};
+    use demi_core::{
+        Agent, AgentState, Command, EffectClass, InvocationIntent, Message, Snapshot, Store,
+    };
     use ratatui::{
         Terminal,
         backend::{Backend, TestBackend},
@@ -972,6 +974,66 @@ mod tests {
         assert!(!submit_input(&mut app, &store).await.unwrap());
         assert_eq!(app.input, "/cancel extra");
         assert_eq!(app.status, "/cancel takes no arguments.");
+    }
+
+    #[tokio::test]
+    async fn blocked_unknown_effect_retry_keeps_input_and_warns_about_cost_in_help() {
+        let store = Store::memory().await.unwrap();
+        let root = store
+            .execute(
+                "root",
+                Command::CreateRoot {
+                    name: "root".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let child = store
+            .execute(
+                "child",
+                Command::Spawn {
+                    parent_id: root.agent_id,
+                    name: "worker".to_owned(),
+                    prompt: "seed".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let work = store.claim(&child.agent_id).await.unwrap().unwrap();
+        store
+            .prepare_invocation(InvocationIntent {
+                id: "unknown-write".to_owned(),
+                run_id: work.run_id,
+                agent_id: child.agent_id.clone(),
+                generation: work.generation,
+                class: EffectClass::Unsafe,
+                version: "v1".to_owned(),
+                target: "workspace".to_owned(),
+                scope: "repo".to_owned(),
+                policy: "operator-reconcile".to_owned(),
+                operation_fingerprint: "test-operation".to_owned(),
+                recipient_key: None,
+                retry_of: None,
+            })
+            .await
+            .unwrap();
+        assert!(store.start_invocation("unknown-write").await.unwrap());
+        assert_eq!(store.recover().await.unwrap(), 1);
+
+        let mut app = App::new(child.agent_id.clone());
+        app.selected_id = child.agent_id;
+        app.input = "/retry".to_owned();
+        assert!(!submit_input(&mut app, &store).await.unwrap());
+        assert_eq!(app.input, "/retry");
+        assert!(app.status_error);
+        assert!(
+            app.status
+                .contains("resolve unknown unsafe/reconcilable effects")
+        );
+
+        app.input = "/help".to_owned();
+        assert!(!submit_input(&mut app, &store).await.unwrap());
+        assert!(app.status.contains("/retry (may duplicate provider cost)"));
     }
 
     #[test]

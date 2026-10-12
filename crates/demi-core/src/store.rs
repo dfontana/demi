@@ -18,6 +18,8 @@ use crate::model::{
     Agent, AgentState, Command, Event, Mail, Message, Receipt, SearchHit, Snapshot, Work,
 };
 
+mod ledger;
+
 #[derive(Clone)]
 pub struct Store {
     db: Connection,
@@ -278,31 +280,25 @@ impl Store {
             work.generation,
             text.to_owned(),
         );
-        self.db.call_raw(move |db| -> Result<_> {
-            let tx = db.transaction()?;
-            if !active(&tx, &id, &run_id, generation)? { return Ok(false); }
-            message(&tx, &id, "assistant", &text)?;
-            tx.execute("UPDATE mail SET status='consumed' WHERE target_id=?1 AND status='claimed' AND run_id=?2", params![id, run_id])?;
-            let queued: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mail WHERE target_id=?1 AND status='pending' AND triggering=1)", [&id], |r| r.get(0))?;
-            let state = if queued { "ready" } else if waiting_input { "waiting_input" } else { "idle" };
-            tx.execute("UPDATE agents SET state=?2, active_run=NULL WHERE id=?1", params![id, state])?;
-            tx.execute("UPDATE runs SET state='completed' WHERE id=?1", [&run_id])?;
-            event(&tx, &id, if state == "waiting_input" { "waiting_input" } else { "finished" }, json!({"run_id": run_id, "state": state}))?;
-            if !waiting_input {
-                let parent: Option<String> = tx.query_row("SELECT parent_id FROM agents WHERE id=?1", [&id], |r| r.get(0))?;
-                if let Some(parent) = parent {
-                    // A bounded summary prevents one completed child from inserting unbounded
-                    // synthetic input into its parent's mailbox.
-                    let summary: String = text.chars().take(2048).collect();
-                    let notice = format!("Child {id} completed: {summary}");
-                    insert_mail(&tx, &parent, Some(&id), "child_completed", &notice, false)?;
-                    message(&tx, &parent, "user", &notice)?;
-                    event(&tx, &parent, "child_completed", json!({"child_id": id, "run_id": run_id}))?;
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let tx = db.transaction()?;
+                if !active(&tx, &id, &run_id, generation)? {
+                    return Ok(false);
                 }
-            }
-            tx.commit()?;
-            Ok(true)
-        }).await?
+                ensure!(
+                    !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM invocations WHERE run_id=?1)",
+                        [&run_id],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "legacy finish cannot bypass a ledgered run"
+                );
+                finish_tx(&tx, &id, &run_id, &text, waiting_input)?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?
     }
 
     pub async fn interrupt(&self, work: &Work, reason: &str) -> Result<bool> {
@@ -316,6 +312,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             if !active(&tx, &id, &run_id, generation)? { return Ok(false); }
+            settle_run_invocations(&tx, &id, false)?;
             tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [&id])?;
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run_id])?;
             event(&tx, &id, "interrupted", json!({"run_id": run_id, "reason": reason}))?;
@@ -332,6 +329,7 @@ impl Store {
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
             };
             for (id, run) in &running {
+                settle_run_invocations(&tx, id, false)?;
                 tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [id])?;
                 tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [run])?;
                 event(&tx, id, "interrupted", json!({"run_id": run, "reason": "recovery"}))?;
@@ -350,7 +348,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 1, "unsupported database schema version {version}");
+        ensure!((0..=2).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -380,9 +378,95 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                     agent_id TEXT NOT NULL REFERENCES agents(id), event_id INTEGER NOT NULL REFERENCES events(id));
                 PRAGMA user_version=1;")?;
         }
+        if version < 2 {
+            tx.execute_batch("CREATE TABLE invocations(
+                seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL REFERENCES runs(id),
+                agent_id TEXT NOT NULL REFERENCES agents(id), generation INTEGER NOT NULL,
+                intent TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN
+                    ('intent','started','not_started','cancelled','unknown','succeeded','failed')),
+                evidence TEXT);
+                CREATE INDEX invocations_agent ON invocations(agent_id,seq);")?;
+            tx.pragma_update(None, "user_version", 2)?;
+        }
         tx.commit()?;
         Ok(())
     }).await?
+}
+
+fn finish_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    run_id: &str,
+    text: &str,
+    waiting_input: bool,
+) -> Result<()> {
+    message(tx, id, "assistant", text)?;
+    tx.execute(
+        "UPDATE mail SET status='consumed' WHERE target_id=?1 AND status='claimed' AND run_id=?2",
+        params![id, run_id],
+    )?;
+    let queued: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mail WHERE target_id=?1 AND status='pending' AND triggering=1)", [id], |r| r.get(0))?;
+    let state = if queued {
+        "ready"
+    } else if waiting_input {
+        "waiting_input"
+    } else {
+        "idle"
+    };
+    tx.execute(
+        "UPDATE agents SET state=?2, active_run=NULL WHERE id=?1",
+        params![id, state],
+    )?;
+    tx.execute("UPDATE runs SET state='completed' WHERE id=?1", [run_id])?;
+    event(
+        tx,
+        id,
+        if state == "waiting_input" {
+            "waiting_input"
+        } else {
+            "finished"
+        },
+        json!({"run_id": run_id, "state": state}),
+    )?;
+    if !waiting_input {
+        let parent: Option<String> =
+            tx.query_row("SELECT parent_id FROM agents WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        if let Some(parent) = parent {
+            let summary: String = text.chars().take(2048).collect();
+            let notice = format!("Child {id} completed: {summary}");
+            insert_mail(tx, &parent, Some(id), "child_completed", &notice, false)?;
+            message(tx, &parent, "user", &notice)?;
+            event(
+                tx,
+                &parent,
+                "child_completed",
+                json!({"child_id": id, "run_id": run_id}),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Fence a run's pending dispatches. A started call may already have had an effect.
+fn settle_run_invocations(tx: &Transaction<'_>, agent: &str, cancelled: bool) -> Result<()> {
+    tx.execute(
+        "UPDATE invocations SET state=?2 WHERE agent_id=?1 AND state='intent'",
+        params![
+            agent,
+            if cancelled {
+                "cancelled"
+            } else {
+                "not_started"
+            }
+        ],
+    )?;
+    tx.execute(
+        "UPDATE invocations SET state='unknown' WHERE agent_id=?1 AND state='started'",
+        [agent],
+    )?;
+    Ok(())
 }
 
 fn bounded(s: &str, max: usize, label: &str) -> Result<()> {
@@ -493,7 +577,8 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                     .collect::<rusqlite::Result<_>>()?
             };
             for id in &ids {
-                tx.execute("UPDATE runs SET state='cancelled' WHERE id=(SELECT active_run FROM agents WHERE id=?1)", [id])?;
+                settle_run_invocations(tx, id, true)?;
+                tx.execute("UPDATE runs SET state='cancelled'  WHERE id=(SELECT active_run FROM agents WHERE id=?1)", [id])?;
                 tx.execute("UPDATE agents SET state='cancelled', generation=generation+1, active_run=NULL WHERE id=?1", [id])?;
                 tx.execute("UPDATE mail SET status='pending', run_id=NULL WHERE target_id=?1 AND status='claimed'", [id])?;
                 event(tx, id, "cancelled", json!({"by": target_id}))?;
@@ -505,6 +590,11 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
             ensure!(
                 agent.state == AgentState::NeedsAttention,
                 "only needs_attention agents can retry"
+            );
+            let blocked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE agent_id=?1 AND state='unknown' AND (json_extract(intent,'$.class') IN ('unsafe','reconcilable')))", [&target_id], |r| r.get(0))?;
+            ensure!(
+                !blocked,
+                "resolve unknown unsafe/reconcilable effects before retry"
             );
             tx.execute(
                 "UPDATE agents SET state='ready', generation=generation+1 WHERE id=?1",

@@ -20,7 +20,7 @@ In the TUI:
 - `/spawn worker Explain this repository` creates a child under the viewed agent.
 - **Tab / Shift+Tab / arrows** select an agent; `/root` returns to the main agent.
 - Plain text sends to the viewed agent; `/steer TEXT` queues input for its next turn boundary.
-- `/cancel` cancels the selected subtree; `/retry` explicitly retries interrupted work.
+- `/cancel` cancels the selected subtree; `/retry` explicitly retries interrupted work and may duplicate provider cost.
 - **PageUp / PageDown** scroll; **End** follows new messages.
 - `/quit` or **Ctrl+C** exits. The input editor currently supports append/backspace, not modal editing.
 
@@ -32,11 +32,25 @@ cargo run --locked -- transcript <agent-id>
 cargo run --locked -- search <root-id> "literal phrase"
 ```
 
+### Operator effect recovery
+
+Close the TUI before using these commands; the database permits one Store at a time. Recover explicitly, then inspect unresolved effects globally or every invocation state for one agent. Inspection never performs recovery. `effects` emits JSON Lines with a maximum page size of 100; use the last `sequence` as the next `--after` cursor.
+
+```sh
+cargo run --locked -- recover
+cargo run --locked -- effects --after 0 --limit 50
+cargo run --locked -- effects --agent <agent-id> --after 0 --limit 50
+cargo run --locked -- resolve-effect <invocation-id> <succeeded|failed|not-started> --evidence "non-secret operator evidence" --confirm
+```
+
+`recover` classifies interrupted work but never replays external effects. Reconciliation requires explicit `--confirm`; evidence is an operator assertion, not rollback or external verification. Never include credentials or secrets. Resolve ambiguous unsafe/reconcilable effects before retrying. `/retry` and retrying provider work can duplicate provider cost.
+
 ## What exists
 
 - Transactional agent hierarchy, command deduplication, transcripts, mailboxes, event log, FTS5 search.
 - Bounded in-process provider tasks, one turn per agent, and a reserved root slot.
 - Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
+- Schema-v2 invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
 - Durable child-completion notifications and user request/reply waits.
 - Headless demo, inspection CLI, and interactive Ratatui frontend.
 
@@ -54,7 +68,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The standalone Wasmtime and Rig gates now pass; next is the durable invocation ledger. Spike workspaces under `spikes/` have separate lockfiles and require Rust 1.96.1 for the shared test toolchain; the application/core still support 1.89.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The standalone Wasmtime/Rig gates and durable invocation ledger now pass; next is the real provider adapter. Spike workspaces under `spikes/` have separate lockfiles and require Rust 1.96.1 for the shared test toolchain; the application/core still support 1.89.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)

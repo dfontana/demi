@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use demi_core::Store;
+use demi_core::{EffectClass, InvocationIntent, Store};
+
+const KNOWN_ID: &str = "known-\"result\n1";
 
 struct TempDir(PathBuf);
 
@@ -45,6 +47,18 @@ fn demi(db: &std::path::Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .output()
         .expect("launch demi CLI")
+}
+
+fn demi_wait_unlocked(db: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = demi(db, args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        if !error.contains("already open by another store") || Instant::now() >= deadline {
+            return output;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn stdout(output: &std::process::Output) -> String {
@@ -130,6 +144,262 @@ fn demo_inspection_commands_and_cross_process_lock_smoke() {
     );
     let error = String::from_utf8_lossy(&second_process.stderr);
     assert!(error.contains("already open by another store"), "{error}");
+}
+
+fn effect_intent(work: &demi_core::Work, id: &str, class: EffectClass) -> InvocationIntent {
+    InvocationIntent {
+        id: id.to_owned(),
+        run_id: work.run_id.clone(),
+        agent_id: work.agent.id.clone(),
+        generation: work.generation,
+        class,
+        version: "v1".to_owned(),
+        target: "scripted-provider".to_owned(),
+        scope: "test".to_owned(),
+        policy: "explicit-retry".to_owned(),
+        operation_fingerprint: format!("fingerprint-{id}"),
+        recipient_key: None,
+        retry_of: None,
+    }
+}
+
+async fn seed_effect_history(db: &std::path::Path) -> String {
+    let store = Store::open(db).await.unwrap();
+    let root = store
+        .execute(
+            "seed-root",
+            demi_core::Command::CreateRoot {
+                name: "seed-root".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let child = store
+        .execute(
+            "seed-child",
+            demi_core::Command::Spawn {
+                parent_id: root.agent_id,
+                name: "seed-child".to_owned(),
+                prompt: "initial prompt".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let agent_id = child.agent_id;
+
+    let known = store.claim(&agent_id).await.unwrap().unwrap();
+    store
+        .prepare_invocation(effect_intent(
+            &known,
+            KNOWN_ID,
+            EffectClass::ProviderBillable,
+        ))
+        .await
+        .unwrap();
+    assert!(store.start_invocation(KNOWN_ID).await.unwrap());
+    assert!(
+        store
+            .finish_invocation(KNOWN_ID, "known seeded result", false)
+            .await
+            .unwrap()
+    );
+
+    store
+        .execute(
+            "seed-second-input",
+            demi_core::Command::Send {
+                target_id: agent_id.clone(),
+                source_id: None,
+                text: "second run".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let intent_only = store.claim(&agent_id).await.unwrap().unwrap();
+    store
+        .prepare_invocation(effect_intent(
+            &intent_only,
+            "not-started-result",
+            EffectClass::Unsafe,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .interrupt(&intent_only, "seed intent-only recovery")
+            .await
+            .unwrap()
+    );
+
+    store
+        .execute(
+            "seed-retry",
+            demi_core::Command::Retry {
+                target_id: agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let crashed = store.claim(&agent_id).await.unwrap().unwrap();
+    store
+        .prepare_invocation(effect_intent(
+            &crashed,
+            "crashed-unknown",
+            EffectClass::Unsafe,
+        ))
+        .await
+        .unwrap();
+    assert!(store.start_invocation("crashed-unknown").await.unwrap());
+    drop(store);
+    agent_id
+}
+
+fn json_lines(output: &std::process::Output) -> Vec<serde_json::Value> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout(output)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each effect row is a JSON line"))
+        .collect()
+}
+
+#[tokio::test]
+async fn effects_recover_and_resolve_cli_is_bounded_auditable_and_never_replays() {
+    let temp = TempDir::new();
+    let db = temp.0.join("effects.sqlite");
+    let agent_id = seed_effect_history(&db).await;
+
+    let first_page_output = demi_wait_unlocked(
+        &db,
+        &[
+            "effects", "--agent", &agent_id, "--after", "0", "--limit", "2",
+        ],
+    );
+    assert_eq!(stdout(&first_page_output).lines().count(), 2);
+    let first_page = json_lines(&first_page_output);
+    assert_eq!(first_page.len(), 2);
+    assert_eq!(first_page[0]["intent"]["id"], KNOWN_ID);
+    assert_eq!(first_page[0]["state"], "succeeded");
+    assert_eq!(first_page[1]["intent"]["id"], "not-started-result");
+    assert_eq!(first_page[1]["state"], "not_started");
+
+    let cursor = first_page[1]["sequence"].as_i64().unwrap().to_string();
+    let second_page = demi(
+        &db,
+        &[
+            "effects", "--agent", &agent_id, "--after", &cursor, "--limit", "2",
+        ],
+    );
+    let second_page = json_lines(&second_page);
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0]["intent"]["id"], "crashed-unknown");
+    assert_eq!(second_page[0]["state"], "started");
+
+    // Read-only inspection does not classify a crash or expose a merely-started call
+    // as unresolved. Only explicit recover changes it to unknown.
+    let unresolved_before_recovery = demi(&db, &["effects", "--after", "0", "--limit", "100"]);
+    assert!(unresolved_before_recovery.status.success());
+    assert!(stdout(&unresolved_before_recovery).is_empty());
+
+    let bad_limit = demi(&db, &["effects", "--limit", "101"]);
+    assert!(!bad_limit.status.success());
+    assert!(String::from_utf8_lossy(&bad_limit.stderr).contains("between 1 and 100"));
+
+    let recovery = demi(&db, &["recover"]);
+    assert!(
+        recovery.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovery.stderr)
+    );
+    assert!(stdout(&recovery).contains("Classified 1 interrupted agent run(s)"));
+    assert!(stdout(&recovery).contains("no external effects were replayed"));
+    let repeated_recovery = demi(&db, &["recover"]);
+    assert!(repeated_recovery.status.success());
+    assert!(stdout(&repeated_recovery).contains("Classified 0 interrupted agent run(s)"));
+
+    let unresolved = demi(&db, &["effects", "--limit", "10"]);
+    let unresolved = json_lines(&unresolved);
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0]["intent"]["id"], "crashed-unknown");
+    assert_eq!(unresolved[0]["state"], "unknown");
+
+    let missing_confirmation = demi(
+        &db,
+        &[
+            "resolve-effect",
+            "crashed-unknown",
+            "succeeded",
+            "--evidence",
+            "checked receipt",
+        ],
+    );
+    assert!(!missing_confirmation.status.success());
+    let still_unresolved = json_lines(&demi(&db, &["effects", "--limit", "10"]));
+    assert_eq!(still_unresolved[0]["state"], "unknown");
+
+    let evidence = "checked receipt \"external #42\"\noperator note";
+    let resolved = demi(
+        &db,
+        &[
+            "resolve-effect",
+            "crashed-unknown",
+            "succeeded",
+            "--evidence",
+            evidence,
+            "--confirm",
+        ],
+    );
+    let resolved_json = json_lines(&resolved);
+    assert_eq!(resolved_json.len(), 1);
+    assert_eq!(resolved_json[0]["state"], "succeeded");
+    assert_eq!(resolved_json[0]["evidence"], evidence);
+    assert!(
+        String::from_utf8_lossy(&resolved.stderr)
+            .contains("does not roll back or externally verify")
+    );
+    assert_eq!(
+        stdout(&resolved).lines().count(),
+        1,
+        "JSON Lines escapes newlines"
+    );
+
+    let repeated = demi(
+        &db,
+        &[
+            "resolve-effect",
+            "crashed-unknown",
+            "succeeded",
+            "--evidence",
+            evidence,
+            "--confirm",
+        ],
+    );
+    let repeated_json = json_lines(&repeated);
+    assert_eq!(repeated_json[0]["sequence"], resolved_json[0]["sequence"]);
+    assert_eq!(repeated_json[0]["evidence"], evidence);
+
+    let conflict = demi(
+        &db,
+        &[
+            "resolve-effect",
+            "crashed-unknown",
+            "failed",
+            "--evidence",
+            "contradictory operator evidence",
+            "--confirm",
+        ],
+    );
+    assert!(!conflict.status.success());
+    let after_conflict = demi(&db, &["effects", "--agent", &agent_id, "--limit", "10"]);
+    let after_conflict = json_lines(&after_conflict);
+    assert_eq!(after_conflict.len(), 3);
+    assert_eq!(after_conflict[0]["state"], "succeeded");
+    assert_eq!(after_conflict[1]["state"], "not_started");
+    assert_eq!(after_conflict[2]["state"], "succeeded");
+    assert_eq!(after_conflict[2]["evidence"], evidence);
 }
 
 #[tokio::test]

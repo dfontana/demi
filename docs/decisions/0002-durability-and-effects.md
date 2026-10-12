@@ -9,11 +9,11 @@ SQLite can atomically commit Demi-owned state, but cannot atomically commit a fi
 
 ## Decision
 
-This is the target protocol for real external effects. The current scripted foundation has no real provider/tool effects or invocation ledger; its `needs_attention` state is run recovery, not evidence about a particular external effect.
+This is the target protocol for real external effects. DMI-007 implements a trusted-native invocation ledger for scripted provider turns and host-declared future effects. There is still no real provider/tool host or authenticated caller: this ledger does not make a model or plugin trusted, and `needs_attention` alone is not proof of an external effect.
 
 SQLite is the initial single-process durable store. Each accepted command transactionally records idempotency and relevant state/event/mail/transcript changes. The event stream is an audit/replay cursor with materialized projections; it is not yet promised to reconstruct every table. Keep write transactions short and never cross an external call or approval wait.
 
-Before an external call, persist invocation identity and intent; afterward persist observed result. Record effect class and outcome. A crash in an ambiguous interval becomes `unknown`/`needs_attention` except when the operation's idempotency or reconciliation contract proves retry safe. Provider retry is explicit because billing/completion may have occurred. Final results are fenced by run ID and generation. Cancellation rejects stale results but cannot undo completed effects.
+Before an external call, persist invocation identity and intent, then commit a single-dispatch start winner; afterward persist observed result. Record effect class and outcome. Intent-only calls become `not_started` (or `cancelled` before dispatch); interrupted starts become `unknown`/`needs_attention`; completed outcomes stay known. No class replays automatically. Read-only and recipient-key-idempotent calls allow an explicit retry path (the latter retains its recipient key); unknown unsafe/reconcilable work blocks retry until trusted operator reconciliation with evidence. Provider retry is explicit because billing/completion may have occurred. Intermediate effect success can be committed without ending the run; final results are fenced by run ID and generation and committed with transcript/FTS. A trusted host supplies a non-secret canonical-operation fingerprint; matching it and the recipient key/metadata blocks accidental changed-content retries but does not authenticate the host or independently verify effect content. Cancellation rejects stale run results, may retain late-effect audit evidence, but cannot undo completed effects.
 
 ## Consequences
 

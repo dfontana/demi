@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use demi_core::{
-    AgentState, Command, Provider, Runtime, RuntimeConfig, ScriptedProvider, Store, TurnOutcome,
-    Work,
+    AgentState, Command, InvocationState, Provider, Runtime, RuntimeConfig, ScriptedProvider,
+    Store, TurnOutcome, Work,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -38,6 +38,74 @@ impl Provider for ControlledProvider {
             Answer::Oversize => Ok(TurnOutcome::Reply("x".repeat(65_537))),
         }
     }
+}
+
+// Preparing an invocation must fail before dispatch. The already-claimed run
+// was not added to the supervisor's active task map, so shutdown alone cannot
+// find it unless the scheduling path fences it explicitly.
+struct InvalidMetadataProvider;
+#[async_trait]
+impl Provider for InvalidMetadataProvider {
+    fn ledger_metadata(&self) -> (&str, &str, &str) {
+        (" ", "v1", "test")
+    }
+    async fn turn(&self, _: Work) -> Result<TurnOutcome> {
+        panic!("invalid metadata must not dispatch")
+    }
+}
+
+#[tokio::test]
+async fn failed_prepare_fences_claim_before_supervisor_exits() {
+    let store = Store::memory().await.unwrap();
+    let root = command(
+        &store,
+        Command::CreateRoot {
+            name: "root".into(),
+        },
+    )
+    .await;
+    command(
+        &store,
+        Command::Send {
+            target_id: root.clone(),
+            source_id: None,
+            text: "pending".into(),
+        },
+    )
+    .await;
+    let runtime = Runtime::start(
+        store.clone(),
+        Arc::new(InvalidMetadataProvider),
+        RuntimeConfig::default(),
+    )
+    .await
+    .unwrap();
+    state(&store, &root, AgentState::NeedsAttention).await;
+    let error = timeout(Duration::from_secs(3), runtime.shutdown())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("prepare provider invocation"),
+        "{error:#}"
+    );
+    assert_eq!(
+        store.snapshot(&root).await.unwrap().agent.state,
+        AgentState::NeedsAttention
+    );
+    assert!(store.invocations(&root, 0, 10).await.unwrap().is_empty());
+    assert_eq!(store.recover().await.unwrap(), 0);
+    command(
+        &store,
+        Command::Retry {
+            target_id: root.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        store.snapshot(&root).await.unwrap().agent.state,
+        AgentState::Ready
+    );
 }
 
 type PendingTurn = (Work, oneshot::Sender<Answer>);
@@ -120,6 +188,12 @@ async fn supervisor_bounds_workers_fences_cancellation_and_recovers_explicitly()
         .unwrap();
     let (first, mut first_answer) = next(&mut rx).await;
     let (second, second_answer) = next(&mut rx).await;
+    for work in [&first, &second] {
+        let entries = store.invocations(&work.agent.id, 0, 10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, InvocationState::Started);
+        assert_eq!(entries[0].intent.run_id, work.run_id);
+    }
     assert_ne!(first.agent.id, second.agent.id);
     assert!([a.as_str(), b.as_str()].contains(&first.agent.id.as_str()));
     assert!([a.as_str(), b.as_str()].contains(&second.agent.id.as_str()));
@@ -174,6 +248,10 @@ async fn supervisor_bounds_workers_fences_cancellation_and_recovers_explicitly()
     )
     .await;
     state(&store, &first.agent.id, AgentState::Cancelled).await;
+    assert_eq!(
+        store.unresolved_invocations(0, 10).await.unwrap()[0].state,
+        InvocationState::Unknown
+    );
     timeout(Duration::from_secs(3), first_answer.closed())
         .await
         .unwrap();
@@ -211,6 +289,14 @@ async fn supervisor_bounds_workers_fences_cancellation_and_recovers_explicitly()
     // A provider error is durable needs_attention, with no implicit retry.
     third_answer.send(Answer::Fail).unwrap();
     state(&store, &c, AgentState::NeedsAttention).await;
+    assert!(
+        store
+            .invocations(&c, 0, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| i.state == InvocationState::Unknown)
+    );
     assert!(
         timeout(Duration::from_millis(100), rx.recv())
             .await

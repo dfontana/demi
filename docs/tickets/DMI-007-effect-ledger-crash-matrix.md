@@ -1,7 +1,7 @@
 # DMI-007 — Invocation ledger and ambiguous-effect crash matrix
 
 - **Phase / priority:** 1 MVP safety gate / P0 before effectful tools
-- **Status:** Planned
+- **Status:** Done — schema v2, runtime integration, operator CLI and crash matrix validated; [evidence/limits](../research/effect-ledger.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md)
 - **Design:** [ADR-0002](../decisions/0002-durability-and-effects.md), [Security](../SECURITY.md)
 
