@@ -8,13 +8,13 @@ description = "Handle-pinned, fail-closed Linux workspace file access for Demi h
 
 [dependencies]
 demi-core = { path = "../demi-core" }
+anyhow.workspace = true
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true

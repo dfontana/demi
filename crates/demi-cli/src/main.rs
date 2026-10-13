@@ -38,6 +38,30 @@ enum CliCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Register an explicitly selected read-only workspace (configuration only; no runtime tools).
+    RegisterWorkspace {
+        root: std::path::PathBuf,
+        /// Explicit ignored path prefix (repeatable); .gitignore is not parsed.
+        #[arg(long = "ignore")]
+        ignored: Vec<String>,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Inspect stored workspace scope/root/policy descriptors as JSON (never file contents).
+    ListWorkspaces,
+    /// Grant a registered, revalidated scope to one existing agent (configuration only).
+    GrantWorkspace {
+        agent_id: String,
+        scope: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Revoke an agent's workspace grant; fence pending worker results by epoch.
+    RevokeWorkspace {
+        agent_id: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// List known agents.
     Agents,
     /// Print one agent's transcript and pending mailbox.
@@ -134,6 +158,40 @@ async fn main() -> Result<()> {
                 }
             };
             tui::run(store, chosen).await
+        }
+        CliCommand::RegisterWorkspace {
+            root,
+            ignored,
+            confirm: _,
+        } => {
+            let registration =
+                demi_workspace::registration::register(&store, &root, ignored).await?;
+            println!("{}", serde_json::to_string(&registration)?);
+            Ok(())
+        }
+        CliCommand::ListWorkspaces => {
+            println!(
+                "{}",
+                serde_json::to_string(&store.registered_workspaces().await?)?
+            );
+            Ok(())
+        }
+        CliCommand::GrantWorkspace {
+            agent_id,
+            scope,
+            confirm: _,
+        } => {
+            demi_workspace::registration::grant(&store, &agent_id, &scope).await?;
+            println!("workspace grant configured for {agent_id}");
+            Ok(())
+        }
+        CliCommand::RevokeWorkspace {
+            agent_id,
+            confirm: _,
+        } => {
+            store.revoke_registered_workspace(&agent_id).await?;
+            println!("workspace grant revoked for {agent_id}");
+            Ok(())
         }
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,

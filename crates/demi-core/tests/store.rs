@@ -73,7 +73,7 @@ async fn future_schema_is_rejected_without_downgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.pragma_update(None, "user_version", 7))
+    db.call(|db| db.pragma_update(None, "user_version", 8))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -84,14 +84,14 @@ async fn future_schema_is_rejected_without_downgrade() {
     assert!(
         error
             .to_string()
-            .contains("unsupported database schema version 7")
+            .contains("unsupported database schema version 8")
     );
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     let version: i64 = db
         .call(|db| db.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     db.close().await.unwrap();
 }
 

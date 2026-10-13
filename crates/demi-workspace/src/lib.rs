@@ -10,6 +10,7 @@
 
 pub mod host;
 pub mod readonly;
+pub mod registration;
 
 use std::fmt;
 use std::path::Path;
@@ -62,17 +63,78 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Select a root using a trusted host path. The final component must be a directory,
-    /// not a symlink. Host must separately decide *which* path is authorized; this call
+    /// Linux identity of the actually pinned O_PATH directory, not a preliminary
+    /// pathname stat. Fail closed without birth time, mount identity, or boot ID.
+    pub(crate) fn root_identity(&self) -> Result<registration::RootIdentity> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{AtFlags, StatxFlags, statx};
+            let required =
+                StatxFlags::TYPE | StatxFlags::INO | StatxFlags::BTIME | StatxFlags::MNT_ID;
+            let st = statx(
+                &self.root,
+                "",
+                AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                required,
+            )
+            .map_err(|_| Denied)?;
+            if !registration::supported_identity(
+                st.stx_mask,
+                required.bits(),
+                st.stx_ino,
+                st.stx_mnt_id,
+                st.stx_btime.tv_sec,
+                st.stx_btime.tv_nsec,
+            ) {
+                return Err(Denied);
+            }
+            let boot =
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| Denied)?;
+            let boot = boot.trim();
+            if boot.len() != 36
+                || !boot.bytes().enumerate().all(|(i, c)| {
+                    if [8, 13, 18, 23].contains(&i) {
+                        c == b'-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err(Denied);
+            }
+            Ok(registration::RootIdentity {
+                boot: boot.to_owned(),
+                mount: st.stx_mnt_id,
+                dev_major: st.stx_dev_major,
+                dev_minor: st.stx_dev_minor,
+                inode: st.stx_ino,
+                birth_seconds: st.stx_btime.tv_sec,
+                birth_nanos: st.stx_btime.tv_nsec,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(Denied)
+        }
+    }
+
+    /// Select a root using a trusted host path. All components must be free of symlinks,
+    /// and the target must be a directory. Host must decide *which* path is authorized; this call
     /// pins the opened directory, not a previously checked pathname.
     pub fn open(trusted_root: &Path) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            use rustix::fs::{Mode, OFlags, open, openat2};
-            let root = open(
+            use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, open, openat2};
+            // O_NOFOLLOW alone misses a root symlink when followed by '/' or '/.'.
+            // Resolve the whole trusted path without symlinks in the same operation
+            // that pins the directory. Root selection may cross mounts; accesses
+            // beneath the selected root still enforce NO_XDEV below.
+            let root = openat2(
+                CWD,
                 trusted_root,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
             )
             .map_err(|_| Denied)?;
             // Require the kernel's beneath/no-symlink/no-mount-crossing resolution now;

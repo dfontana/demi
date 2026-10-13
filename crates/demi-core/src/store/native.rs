@@ -259,6 +259,18 @@ fn validate_recovery(row: &RecoveryRow, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn set_grant(tx: &Transaction<'_>, agent: &str, scope: Option<&str>) -> Result<()> {
+    get_agent(tx, agent)?;
+    tx.execute("INSERT INTO workspace_grants(agent_id,scope,epoch) VALUES (?1,?2,1) ON CONFLICT(agent_id) DO UPDATE SET scope=excluded.scope,epoch=epoch+1", params![agent, scope])?;
+    event(
+        tx,
+        agent,
+        "workspace_grant_changed",
+        json!({"enabled":scope.is_some()}),
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Trusted local-owner API. Scope is an opaque host registration key, not a path or model argument.
     /// Re-granting and revocation both increment the epoch, invalidating in-flight results.
@@ -272,14 +284,14 @@ impl Store {
             );
         }
         let (agent, scope) = (agent.to_owned(), scope.map(str::to_owned));
-        self.db.call_raw(move |db| -> Result<()> {
-            let tx=db.transaction()?;
-            get_agent(&tx,&agent)?;
-            tx.execute("INSERT INTO workspace_grants(agent_id,scope,epoch) VALUES (?1,?2,1) ON CONFLICT(agent_id) DO UPDATE SET scope=excluded.scope,epoch=epoch+1",params![agent,scope])?;
-            event(&tx,&agent,"workspace_grant_changed",json!({"enabled":scope.is_some()}))?;
-            tx.commit()?;
-            Ok(())
-        }).await?
+        self.db
+            .call_raw(move |db| -> Result<()> {
+                let tx = db.transaction()?;
+                set_grant(&tx, &agent, scope.as_deref())?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?
     }
 
     /// Advertise reads only when a host is registered; grant possession alone is insufficient.

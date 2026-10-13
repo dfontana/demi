@@ -464,6 +464,7 @@ dependencies = [
  "crossterm",
  "demi-core",
  "demi-provider",
+ "demi-workspace",
  "futures-util",
  "ratatui",
  "serde_json",

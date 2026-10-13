@@ -21,8 +21,10 @@ use crate::model::{
 mod delegation;
 mod ledger;
 mod native;
+mod workspace_registry;
 pub use delegation::RootPolicy;
 pub use native::NativeDispatch;
+pub use workspace_registry::WorkspaceRegistration;
 
 type NativeCapacity = std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>;
 
@@ -458,7 +460,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=6).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=7).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -560,6 +562,15 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
             tx.execute_batch("ALTER TABLE native_calls ADD COLUMN recovery_evidence TEXT;
                 PRAGMA user_version=6;")?;
             tx.prepare("SELECT invocation_id,recovery_evidence FROM native_calls LIMIT 0")?;
+        }
+        if version < 7 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS workspace_registrations(
+                scope TEXT PRIMARY KEY, root TEXT NOT NULL, descriptor TEXT NOT NULL,
+                CHECK(length(scope) BETWEEN 1 AND 128),
+                CHECK(length(root) BETWEEN 1 AND 4096),
+                CHECK(length(descriptor) BETWEEN 1 AND 8192));
+                PRAGMA user_version=7;")?;
+            tx.prepare("SELECT scope,root,descriptor FROM workspace_registrations LIMIT 0")?;
         }
         tx.commit()?;
         Ok(())

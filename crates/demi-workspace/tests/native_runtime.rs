@@ -317,21 +317,42 @@ async fn wait_until_quiet(
 
 #[tokio::test]
 async fn native_reads_are_granted_confined_audited_and_paired_end_to_end() {
+    native_reads_end_to_end(false).await;
+}
+
+#[tokio::test]
+async fn registered_native_reads_use_persisted_grants_and_exact_result_pairs() {
+    native_reads_end_to_end(true).await;
+}
+
+async fn native_reads_end_to_end(registered: bool) {
     let temp = tempfile::tempdir().unwrap();
     let workspace_root = temp.path().join("workspace");
     let outside_file = temp.path().join("outside.txt");
     let database = temp.path().join("state.sqlite");
     create_workspace(&workspace_root, &outside_file);
 
-    let read_only = ReadOnly::new(
-        Workspace::open(&workspace_root).unwrap(),
-        Vec::new(),
-        vec![SOURCE_SECRET.into()],
-    )
-    .unwrap();
-    let host = Arc::new(NativeReadHost::new(SCOPE, read_only).unwrap());
-
     let store = Store::open(&database).await.unwrap();
+    let (scope, host) = if registered {
+        let registration = demi_workspace::registration::register(&store, &workspace_root, vec![])
+            .await
+            .unwrap();
+        let host = demi_workspace::registration::read_host(&store, &registration.scope)
+            .await
+            .unwrap();
+        (registration.scope, Arc::new(host))
+    } else {
+        let read_only = ReadOnly::new(
+            Workspace::open(&workspace_root).unwrap(),
+            Vec::new(),
+            vec![SOURCE_SECRET.into()],
+        )
+        .unwrap();
+        (
+            SCOPE.to_owned(),
+            Arc::new(NativeReadHost::new(SCOPE, read_only).unwrap()),
+        )
+    };
     let root_id = store
         .execute(
             "create-root",
@@ -354,10 +375,16 @@ async fn native_reads_are_granted_confined_audited_and_paired_end_to_end() {
         .await
         .unwrap()
         .agent_id;
-    store
-        .set_workspace_grant(&root_id, Some(SCOPE))
-        .await
-        .unwrap();
+    if registered {
+        demi_workspace::registration::grant(&store, &root_id, &scope)
+            .await
+            .unwrap();
+    } else {
+        store
+            .set_workspace_grant(&root_id, Some(&scope))
+            .await
+            .unwrap();
+    }
     // Deliberately do not inherit the root grant to the child.
     store
         .execute(
@@ -392,10 +419,16 @@ async fn native_reads_are_granted_confined_audited_and_paired_end_to_end() {
     // Root performs read/list/search, then exercises malformed authority injection and both
     // protected and outside paths. The child first receives a paired grant denial.
     wait_until_quiet(&store, &root_id, &child_id, &observations, 7, 2).await;
-    store
-        .set_workspace_grant(&child_id, Some(SCOPE))
-        .await
-        .unwrap();
+    if registered {
+        demi_workspace::registration::grant(&store, &child_id, &scope)
+            .await
+            .unwrap();
+    } else {
+        store
+            .set_workspace_grant(&child_id, Some(&scope))
+            .await
+            .unwrap();
+    }
     store
         .execute(
             "owner-grants-child-task",
@@ -613,5 +646,15 @@ async fn native_reads_are_granted_confined_audited_and_paired_end_to_end() {
             .iter()
             .any(|entry| entry.intent.scope == "ungranted")
     );
-    assert!(child_native.iter().any(|entry| entry.intent.scope == SCOPE));
+    assert!(child_native.iter().any(|entry| entry.intent.scope == scope));
+    if registered {
+        assert_eq!(store.native_tools(&root_id).await.unwrap().len(), 3);
+        assert!(
+            demi_workspace::registration::read_host(&store, &scope)
+                .await
+                .is_ok()
+        );
+        store.revoke_registered_workspace(&root_id).await.unwrap();
+        assert!(store.native_tools(&root_id).await.unwrap().is_empty());
+    }
 }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 demi-core = { path = "../demi-core" }
 demi-provider = { path = "../demi-provider" }
+demi-workspace = { path = "../demi-workspace" }
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true

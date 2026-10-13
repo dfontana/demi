@@ -1,7 +1,7 @@
 # DMI-008 — Audited read-only coding tools
 
 - **Phase / priority:** 1 MVP / P0
-- **Status:** In progress — bounded library integration and explicit interrupted-proposal closure delivered; owner configuration, ignore policy and practical result sizing remain. [Current evidence and next actions](../research/read-tools.md)
+- **Status:** In progress — bounded library integration, explicit interrupted-proposal closure and standalone owner workspace configuration delivered; ignore policy, practical result sizing and CLI/TUI runtime enablement remain. [Current evidence and next actions](../research/read-tools.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [DMI-004](DMI-004-wasmtime-readonly-spike.md)
 
@@ -18,7 +18,7 @@ Provide a small native read-only set (`read_file`, `list_files`, literal `search
 - One native tool call is accepted per provider round and it consumes the same finite per-task tool-round budget as control calls. Child notices/input are projected after the assistant-call/tool-result pair.
 - Runtime workers are bounded by a Store-shared permit set. The first tools-enabled runtime fixes capacity for that Store and clones; a changed capacity is rejected on later runtime starts.
 
-This is a library integration, not an owner-facing workspace configuration workflow or a complete coding agent. A trusted adapter must preserve scope-to-root/policy identity across restarts, or use a fresh scope when that identity changes. No cross-host binding registry currently detects conflicting registrations.
+Schema 7 now persists immutable opaque workspace registrations. The adapter reconstructs pinned roots against saved Linux device/inode/mount/birth-time/boot identity and versioned policy, failing closed on mismatch or unsupported facilities. Standalone confirmed CLI register/list/grant/revoke commands configure the Store without enabling filesystem execution in demo/TUI. Reboot requires fresh registration and deliberate regrant. Raw Store/host-builder APIs remain trusted and unchecked; use the registered adapter workflow for persisted verification. This is not a complete coding agent. Latest parent validation (2026-10-14): 140 workspace tests, 82 core MSRV tests, fmt/strict Clippy/build/PTY pass; final Sol xhigh review CLEAN after three rounds. One intermittent unchanged provider-suite failure passed on focused/full reruns but remains undiagnosed; see the linked evidence.
 
 ## Acceptance
 
@@ -27,7 +27,7 @@ This is a library integration, not an owner-facing workspace configuration workf
 - [x] Durable invocation identity differs from provider call identity; results are paired with the exact call ID and fenced by run/generation/grant epoch. Tool failure/panic does not terminate the supervisor.
 - [x] Outputs are marked untrusted, bounded and redacted according to current policy. Inspection metadata does not include output content.
 - [x] Schema-5 migration rollback and end-to-end failure-isolation/order regressions are covered by deterministic tests.
-- [ ] Add owner-facing workspace registration and grant/revoke configuration with stable opaque scope identity. Do not infer a root from CWD; do not inherit grants.
+- [x] Add owner-facing workspace registration and grant/revoke configuration with stable opaque scope identity. Schema-7 immutable descriptors, pinned-identity reconstruction and confirmed standalone CLI commands require an explicit absolute root, never inherit grants and do not enable runtime tools. Public API, restart, replacement/malformed-policy, migration rollback and registered-runtime tests cover this bounded workflow.
 - [x] Define safe owner recovery for an interrupted native proposal. Schema-6 closure pairs a fixed `interrupted` error, preserves effect ambiguity, separates owner evidence, fences late output and requires explicit Retry. Store API and confirmed `close-native-call` CLI workflow are tested; no replay or automatic scheduling.
 - [ ] Decide and document `.gitignore` behavior before CLI enablement. Current ignores are explicit host prefixes plus protected built-ins; repository `.gitignore` files are not parsed.
 - [ ] Resolve the effective ~4 KiB serialized runtime-result envelope cap under the 12 KiB provider-context budget. Primitive/adapter serialization allows 16 KiB, but the tighter runtime wrapper replaces larger results with a limit error. Decide on bounded pagination or a revised budget before building a coding workflow.

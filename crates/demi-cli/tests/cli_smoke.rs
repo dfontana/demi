@@ -74,6 +74,94 @@ fn field(output: &str, name: &str) -> String {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
+    let temp = TempDir::new();
+    let root = temp.0.join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("visible.txt"), "never print contents").unwrap();
+    let db = temp.0.join("config.sqlite");
+    let root_str = root.to_str().unwrap();
+    let reg = |args: &[&str]| demi_wait_unlocked(&db, args);
+    assert!(!reg(&["register-workspace", root_str]).status.success());
+    assert!(
+        !reg(&["register-workspace", "relative", "--confirm"])
+            .status
+            .success()
+    );
+    assert!(
+        !reg(&[
+            "register-workspace",
+            root_str,
+            "--ignore",
+            "../bad",
+            "--confirm"
+        ])
+        .status
+        .success()
+    );
+    let created = reg(&[
+        "register-workspace",
+        root_str,
+        "--ignore",
+        "ignored",
+        "--confirm",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout(&created)).unwrap();
+    let scope = value["scope"].as_str().unwrap();
+    assert!(scope.starts_with("ws-"));
+    let listed = reg(&["list-workspaces"]);
+    assert!(listed.status.success());
+    let text = stdout(&listed);
+    assert!(text.contains(scope));
+    assert!(!text.contains("never print contents"));
+    let demo = reg(&["demo"]);
+    assert!(
+        demo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&demo.stderr)
+    );
+    let agent = field(&stdout(&demo), "root_id");
+    assert!(!reg(&["grant-workspace", &agent, scope]).status.success());
+    assert!(
+        !reg(&["grant-workspace", "missing-agent", scope, "--confirm"])
+            .status
+            .success()
+    );
+    assert!(
+        !reg(&["grant-workspace", &agent, "unknown", "--confirm"])
+            .status
+            .success()
+    );
+    let grant = reg(&["grant-workspace", &agent, scope, "--confirm"]);
+    assert!(
+        grant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grant.stderr)
+    );
+    fs::rename(&root, temp.0.join("moved")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(
+        !reg(&["grant-workspace", &agent, scope, "--confirm"])
+            .status
+            .success()
+    );
+    assert!(!reg(&["revoke-workspace", &agent]).status.success());
+    assert!(
+        reg(&["revoke-workspace", &agent, "--confirm"])
+            .status
+            .success()
+    );
+    // Configuring and granting alone never installs a host in demo/TUI.
+    assert!(reg(&["demo"]).status.success());
+}
+
+#[test]
 fn opt_in_requires_model_and_environment_key_without_network_or_secret_diagnostic() {
     let temp = TempDir::new();
     let db = temp.0.join("optin.sqlite");

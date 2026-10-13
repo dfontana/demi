@@ -16,7 +16,7 @@ async fn reopen(path: &Path) -> Store {
 }
 
 #[tokio::test]
-async fn v2_to_v6_retains_transcript_and_fts() {
+async fn v2_to_v7_retains_transcript_and_fts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v2.sqlite");
     let store = Store::open(&path).await.unwrap();
@@ -66,7 +66,7 @@ async fn v2_to_v6_retains_transcript_and_fts() {
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[tokio::test]
@@ -130,7 +130,7 @@ async fn malformed_native_schema_fails_v4_to_v5_atomically() {
 }
 
 #[tokio::test]
-async fn v5_to_v6_adds_separate_closure_evidence_without_losing_existing_native_calls() {
+async fn v5_to_v7_adds_separate_closure_evidence_without_losing_existing_native_calls() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5-native.sqlite");
     let store = Store::open(&path).await.unwrap();
@@ -203,7 +203,7 @@ async fn v5_to_v6_adds_separate_closure_evidence_without_losing_existing_native_
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[tokio::test]

@@ -1,0 +1,272 @@
+#![cfg(target_os = "linux")]
+use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
+
+use demi_core::{
+    Command, Store,
+    native::{NativeToolHost, NativeToolResult},
+    provider::ProposedToolCall,
+};
+use demi_workspace::{
+    readonly::{Data, Request},
+    registration,
+};
+use tokio::time::{sleep, timeout};
+
+async fn reopen(path: &Path) -> Store {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match Store::open(path).await {
+                Err(e) if format!("{e:#}").contains("already open") => {
+                    sleep(Duration::from_millis(10)).await
+                }
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn persisted_reconstruction_and_replacement_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("allowed.txt"), "pinned content").unwrap();
+    std::fs::create_dir(root.join("ignored")).unwrap();
+    std::fs::write(root.join("ignored/hidden.txt"), "must remain denied").unwrap();
+    let db = dir.path().join("db.sqlite");
+    let store = Store::open(&db).await.unwrap();
+    let agent = store
+        .execute(
+            "root",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    assert!(
+        registration::register(&store, Path::new("relative"), vec![])
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::register(&store, &root, vec!["../escape".into()])
+            .await
+            .is_err()
+    );
+    let registration = registration::register(&store, &root, vec!["ignored".into()])
+        .await
+        .unwrap();
+    let changed_policy = registration::register(&store, &root, vec!["different".into()])
+        .await
+        .unwrap();
+    assert_ne!(registration.scope, changed_policy.scope);
+    assert!(!registration.descriptor.contains("pinned content"));
+    registration::grant(&store, &agent, &registration.scope)
+        .await
+        .unwrap();
+    drop(store);
+    let store = reopen(&db).await;
+    let host = registration::read_host(&store, &registration.scope)
+        .await
+        .unwrap();
+    let output = host.execute(
+        &registration.scope,
+        "native:restart",
+        &ProposedToolCall {
+            id: "call".into(),
+            name: "read_file".into(),
+            arguments_json: r#"{"path":"allowed.txt","max_bytes":128}"#.into(),
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(output, NativeToolResult::Output(ref text) if text.contains("pinned content"))
+    );
+    let read = registration::reconstruct(&store, &registration.scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.execute(
+            "invocation",
+            Request::ReadFile {
+                path: "allowed.txt".into(),
+                max_bytes: 128
+            },
+            &AtomicBool::new(false)
+        )
+        .unwrap()
+        .data,
+        Data::Text {
+            text: "pinned content".into()
+        }
+    );
+    assert!(
+        read.execute(
+            "ignored-check",
+            Request::ReadFile {
+                path: "ignored/hidden.txt".into(),
+                max_bytes: 128
+            },
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
+    assert_eq!(store.native_tools(&agent).await.unwrap().len(), 3);
+    drop(read);
+    drop(host);
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    assert!(
+        registration::reconstruct(&store, &registration.scope)
+            .await
+            .is_err()
+    );
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("allowed.txt"), "replacement").unwrap();
+    assert!(
+        registration::read_host(&store, &registration.scope)
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::reconstruct(&store, &registration.scope)
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::grant(&store, &agent, &registration.scope)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("moved"), &root).unwrap();
+    assert!(
+        registration::reconstruct(&store, &registration.scope)
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::grant(&store, &agent, &registration.scope)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn root_spelling_cannot_bypass_symlink_replacement_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let store = Store::memory().await.unwrap();
+    let agent = store
+        .execute(
+            "root",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    let mut registrations = Vec::new();
+    for suffix in ["", "/", "/."] {
+        let spelling = format!("{}{suffix}", root.display());
+        let reg = registration::register(&store, Path::new(&spelling), vec![])
+            .await
+            .unwrap();
+        assert!(registration::reconstruct(&store, &reg.scope).await.is_ok());
+        registrations.push(reg);
+    }
+    // Point at exactly the same inode, so only no-symlink resolution (not the
+    // identity comparison) can reject this substitution.
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &root).unwrap();
+    for reg in registrations {
+        assert!(registration::reconstruct(&store, &reg.scope).await.is_err());
+        assert!(registration::read_host(&store, &reg.scope).await.is_err());
+        assert!(
+            registration::grant(&store, &agent, &reg.scope)
+                .await
+                .is_err()
+        );
+        assert!(
+            registration::register(&store, Path::new(&reg.root), vec![])
+                .await
+                .is_err()
+        );
+    }
+    // A symlinked ancestor is rejected as well, not just a final-component link.
+    std::fs::create_dir(moved.join("child")).unwrap();
+    assert!(
+        registration::register(&store, &root.join("child"), vec![])
+            .await
+            .is_err()
+    );
+    assert!(store.native_tools(&agent).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_or_unsupported_saved_policy_never_reconstructs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let db = dir.path().join("db.sqlite");
+    let store = Store::open(&db).await.unwrap();
+    let agent = store
+        .execute(
+            "root",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    let reg = registration::register(&store, &root, vec![]).await.unwrap();
+    let valid: serde_json::Value = serde_json::from_str(&reg.descriptor).unwrap();
+    let mut descriptors = vec!["{".to_owned()];
+    // Keep all other fields valid so each rejection exercises the intended check.
+    for (pointer, replacement) in [
+        ("/version", serde_json::json!(2)),
+        ("/ignored", serde_json::json!(["../escape"])),
+        (
+            "/identity/boot",
+            serde_json::json!("00000000-0000-0000-0000-000000000000"),
+        ),
+        ("/identity/mount", serde_json::json!(0)),
+        ("/identity/inode", serde_json::json!(0)),
+        ("/identity/birth_seconds", serde_json::json!(0)),
+        ("/identity/birth_nanos", serde_json::json!(1_000_000_000)),
+    ] {
+        let mut value = valid.clone();
+        *value.pointer_mut(pointer).unwrap() = replacement;
+        descriptors.push(value.to_string());
+    }
+    let mut unknown_field = valid;
+    unknown_field["secret_tokens"] = serde_json::json!(["synthetic-secret"]);
+    descriptors.push(unknown_field.to_string());
+    for descriptor in descriptors {
+        // The host-neutral Store accepts opaque descriptors. Its public API must
+        // not let malformed or incompatible adapter data bypass reconstruction.
+        let malformed = store
+            .register_workspace(root.to_str().unwrap(), &descriptor)
+            .await
+            .unwrap();
+        assert!(
+            registration::reconstruct(&store, &malformed.scope)
+                .await
+                .is_err()
+        );
+        assert!(
+            registration::grant(&store, &agent, &malformed.scope)
+                .await
+                .is_err()
+        );
+    }
+    assert!(store.native_tools(&agent).await.unwrap().is_empty());
+    assert!(registration::reconstruct(&store, &reg.scope).await.is_ok());
+}

@@ -59,6 +59,19 @@ cargo run --locked -- close-native-call <native-invocation-id> --evidence "non-s
 
 For interrupted calls from the opt-in native library host, `close-native-call` explicitly pairs a missing tool result with an `interrupted` error. Run `recover` first. Closure retains unknown effect state and separate owner evidence; it never runs the tool or retries the agent. Identical evidence is idempotent; conflicting evidence is rejected. Retry remains a separate decision, and cancelled agents stay cancelled. This recovery command does not enable filesystem tools in the CLI/TUI.
 
+### Workspace configuration (does not enable tools)
+
+Close the TUI first. Use the same `--db PATH` for all commands:
+
+```sh
+cargo run --locked -- --db PATH register-workspace /absolute/workspace --ignore private --confirm
+cargo run --locked -- --db PATH list-workspaces
+cargo run --locked -- --db PATH grant-workspace AGENT_ID SCOPE_FROM_REGISTRATION --confirm
+cargo run --locked -- --db PATH revoke-workspace AGENT_ID --confirm
+```
+
+Registration returns a fresh opaque scope with saved root identity and policy; grant revalidates it. No CWD inference or child inheritance. Linux identity checks fail closed on replacement or unsupported facilities; **reboot requires a new registration and explicit regrant**. `.gitignore` is not parsed; only built-in protection and explicit ignored prefixes apply. Configuration alone never enables filesystem tools in demo/TUI. [Library integration and limitations](docs/research/read-tools.md#owner-workspace-configuration--schema-7).
+
 ## What exists
 
 - Transactional agent hierarchy, command deduplication, transcripts, mailboxes, event log, FTS5 search.
@@ -66,11 +79,11 @@ For interrupted calls from the opt-in native library host, `close-native-call` e
 - Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
 - Invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
 - Opt-in bounded OpenAI streaming transport; model selection, usage, structured errors and tool-call identity survive restart.
-- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes; schema-v5 durable workspace grants and native read-call records; schema-v6 explicit interrupted-call closure evidence.
+- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes; schema-v5 durable workspace grants and native read-call records; schema-v6 explicit interrupted-call closure evidence; schema-v7 immutable workspace registrations and standalone owner grant/revoke commands.
 - Durable child-completion notifications and user request/reply waits.
 - Headless demo, inspection CLI, and interactive Ratatui frontend.
 
-**Not yet:** a CLI/TUI-configured filesystem or coding workflow, workspace grant/configuration commands, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. The opt-in library read path is partial; default CLI/TUI do not expose files. Awaited results wake parents exactly once; ordinary notifications do not. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
+**Not yet:** a CLI/TUI filesystem or coding workflow, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. The opt-in library read path is partial; default CLI/TUI do not expose files. Awaited results wake parents exactly once; ordinary notifications do not. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
 
 ## Build and verify
 
@@ -84,7 +97,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux reads are integrated through a partial, opt-in library host; CLI/TUI remain without filesystem exposure. Authorized delegation is validated too; DMI-008 next needs owner workspace configuration, an ignore-policy decision and a practical output budget. Explicit interrupted-proposal closure is available without enabling filesystem tools. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
+Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux reads are integrated through a partial, opt-in library host; CLI/TUI remain without filesystem exposure. Authorized delegation is validated too; DMI-008 next needs an ignore-policy decision and a practical output budget before CLI/TUI read-host enablement. Standalone workspace registration/grant/revoke configuration is available. Explicit interrupted-proposal closure is available without enabling filesystem tools. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)
