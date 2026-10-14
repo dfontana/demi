@@ -233,6 +233,158 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
     assert!(reg(&["demo"]).status.success());
 }
 
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn read_workspace_parser_and_failures_precede_provider_recovery_and_terminal() {
+    use demi_core::Command as AgentCommand;
+    let temp = TempDir::new();
+    let db = temp.0.join("startup.sqlite");
+    let root = temp.0.join("workspace");
+    fs::create_dir(&root).unwrap();
+    let store = Store::open(&db).await.unwrap();
+    let valid = demi_workspace::registration::register(&store, &root, vec![])
+        .await
+        .unwrap();
+    let ready = store
+        .execute(
+            "ready-root",
+            AgentCommand::CreateRoot {
+                name: "ready".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .execute(
+            "ready-send",
+            AgentCommand::Send {
+                target_id: ready.clone(),
+                source_id: None,
+                text: "ready fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let interrupted = store
+        .execute(
+            "interrupted-root",
+            AgentCommand::CreateRoot {
+                name: "interrupted".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .execute(
+            "interrupted-send",
+            AgentCommand::Send {
+                target_id: interrupted.clone(),
+                source_id: None,
+                text: "interrupted fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let claimed = store.claim(&interrupted).await.unwrap().unwrap();
+    store
+        .prepare_invocation(effect_intent(
+            &claimed,
+            "not-yet-recovered",
+            EffectClass::ProviderBillable,
+        ))
+        .await
+        .unwrap();
+    assert!(store.start_invocation("not-yet-recovered").await.unwrap());
+    let unsupported = {
+        let mut descriptor: serde_json::Value = serde_json::from_str(&valid.descriptor).unwrap();
+        descriptor["version"] = serde_json::json!(999);
+        store
+            .register_workspace(valid.root.as_str(), &descriptor.to_string())
+            .await
+            .unwrap()
+            .scope
+    };
+    let initial_events = store.events(0, 100).await.unwrap();
+    drop(store);
+    // Every subprocess explicitly removes the key, without inspecting any real credentials.
+    let launch = |scope: &str| {
+        Command::new(env!("CARGO_BIN_EXE_demi"))
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "tui",
+                "--read-workspace",
+                scope,
+                "--provider",
+                "openai",
+                "--model",
+                "offline-fixture",
+            ])
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap()
+    };
+    let help = demi(&db, &["tui", "--help"]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("--read-workspace"));
+    let missing_argument = demi(&db, &["tui", "--read-workspace"]);
+    assert!(!missing_argument.status.success());
+    let misplaced = demi(&db, &["demo", "--read-workspace", &valid.scope]);
+    assert!(
+        !misplaced.status.success(),
+        "demo never accepts a read host"
+    );
+    let unknown = launch("missing-scope");
+    assert!(!unknown.status.success());
+    assert!(!String::from_utf8_lossy(&unknown.stderr).contains("OPENAI_API_KEY"));
+    let unsupported_output = launch(&unsupported);
+    assert!(!unsupported_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsupported_output.stderr)
+            .contains("unsupported workspace policy")
+    );
+    assert!(!String::from_utf8_lossy(&unsupported_output.stderr).contains("OPENAI_API_KEY"));
+    let valid_output = launch(&valid.scope);
+    assert!(!valid_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&valid_output.stderr).contains("OPENAI_API_KEY"),
+        "a valid reconstructed scope proceeds as far as provider construction"
+    );
+    fs::rename(&root, temp.0.join("moved")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let replaced = launch(&valid.scope);
+    assert!(!replaced.status.success());
+    assert!(!String::from_utf8_lossy(&replaced.stderr).contains("OPENAI_API_KEY"));
+    fs::remove_dir(&root).unwrap();
+    let missing_root = launch(&valid.scope);
+    assert!(!missing_root.status.success());
+    assert!(!String::from_utf8_lossy(&missing_root.stderr).contains("OPENAI_API_KEY"));
+    let store = Store::open(&db).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap(),
+        serde_json::to_value(initial_events).unwrap()
+    );
+    assert_eq!(
+        store.snapshot(&ready).await.unwrap().agent.state,
+        demi_core::AgentState::Ready
+    );
+    assert_eq!(
+        store.snapshot(&interrupted).await.unwrap().agent.state,
+        demi_core::AgentState::Running
+    );
+    assert_eq!(
+        store.invocations(&interrupted, 0, 10).await.unwrap()[0].state,
+        demi_core::InvocationState::Started
+    );
+    assert_eq!(
+        store.agents().await.unwrap().len(),
+        2,
+        "startup failure did not create the frontend root"
+    );
+}
+
 #[test]
 fn opt_in_requires_model_and_environment_key_without_network_or_secret_diagnostic() {
     let temp = TempDir::new();

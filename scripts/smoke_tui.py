@@ -6,6 +6,7 @@ Uses only Python's standard library; never opens your real terminal or database.
 """
 import contextlib
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -23,13 +24,13 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/demi").resolve
 
 
 class Session:
-    def __init__(self, db):
+    def __init__(self, db, *options):
         self.master, self.slave = pty.openpty()
         self.original = termios.tcgetattr(self.slave)
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         self.output = bytearray()
         self.process = subprocess.Popen(
-            [str(BINARY), "--db", str(db), "tui"],
+            [str(BINARY), "--db", str(db), "tui", *options],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             env={**os.environ, "TERM": "xterm-256color"},
         )
@@ -139,7 +140,50 @@ def main():
             session.assert_restored()
         finally:
             session.close()
-    print("PASS: PTY navigation, typed coding delegation, input request/reply, steering, cancellation, SIGKILL recovery, retry, quit and SIGTERM restoration")
+        # Exercise the actual CLI -> registered host -> terminal path, without a
+        # provider endpoint override or fixture-only production flag. Scripted
+        # turns never propose reads; Rust offline fixtures test exact read pairs.
+        if sys.platform == "linux":
+            workspace = Path(directory) / "workspace"
+            workspace.mkdir()
+            registration = subprocess.run(
+                [str(BINARY), "--db", str(db), "register-workspace", str(workspace), "--confirm"],
+                check=True, capture_output=True, text=True, timeout=8,
+            )
+            scope = json.loads(registration.stdout)["scope"]
+            subprocess.run(
+                [str(BINARY), "--db", str(db), "grant-workspace", root, scope, "--confirm"],
+                check=True, capture_output=True, timeout=8,
+            )
+            grants = rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id")
+            session = Session(db, "--read-workspace", scope)
+            try:
+                session.ready()
+                session.send("explicit read host remains scripted")
+                session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content='Echo: explicit read host remains scripted'"), "opt-in scripted reply")
+                session.send("/quit")
+                session.stop()
+                session.assert_restored()
+            finally:
+                session.close()
+            assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
+            workspace.rename(Path(directory) / "moved-workspace")
+            workspace.mkdir()
+            rejected_scope = scope
+        else:
+            # macOS has no confined backend yet; do not imply registered parity.
+            rejected_scope = "missing-scope"
+
+        session = Session(db, "--read-workspace", rejected_scope)
+        try:
+            session.stop()
+            assert session.process.returncode != 0, "invalid scope must reject startup"
+            assert termios.tcgetattr(session.slave) == session.original, "rejection changed terminal settings"
+            assert b"\x1b[?1049h" not in session.output, "rejection entered alternate screen"
+            assert b"Transcript" not in session.output, "rejection drew a frontend frame"
+        finally:
+            session.close()
+    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit read-host startup/rejection")
 
 
 if __name__ == "__main__":

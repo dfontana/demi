@@ -498,6 +498,7 @@ name = "demi-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "crossterm",
  "demi-core",
@@ -506,6 +507,7 @@ dependencies = [
  "futures-util",
  "ratatui",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

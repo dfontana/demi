@@ -14,6 +14,7 @@ use crossterm::{
 use demi_core::{
     Agent, AgentId, AgentState, Command, Provider, Runtime, RuntimeConfig, Snapshot, Store,
 };
+use demi_workspace::host::NativeReadHost;
 use futures_util::StreamExt;
 use ratatui::{
     Frame, Terminal,
@@ -31,10 +32,12 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_PAGE_SIZE: u16 = 8;
 const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · /code TEXT · /fanout N TEXT · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry · /root · /help · /quit";
 
-pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
-    let runtime = Runtime::start(store.clone(), provider, RuntimeConfig::default())
-        .await
-        .context("starting runtime")?;
+pub async fn run(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    host: Option<Arc<NativeReadHost>>,
+) -> Result<()> {
+    let runtime = start_runtime(store.clone(), provider, host).await?;
 
     let frontend = run_frontend(store).await;
     let shutdown = runtime
@@ -42,6 +45,22 @@ pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
         .await
         .context("shutting down scripted runtime");
     combine_frontend_and_shutdown(frontend, shutdown)
+}
+
+// Shared by the real terminal entrypoint and offline startup tests. Only the explicit,
+// already reconstructed host takes the tools-enabled runtime path.
+pub(super) async fn start_runtime(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    host: Option<Arc<NativeReadHost>>,
+) -> Result<Runtime> {
+    match host {
+        Some(host) => {
+            Runtime::start_with_tools(store, provider, RuntimeConfig::default(), host).await
+        }
+        None => Runtime::start(store, provider, RuntimeConfig::default()).await,
+    }
+    .context("starting runtime")
 }
 
 fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> Result<()> {

@@ -9,6 +9,8 @@ use demi_core::{
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod read_host_tests;
 mod tui;
 
 #[derive(Debug, Parser)]
@@ -37,6 +39,9 @@ enum CliCommand {
         /// Required only for --provider openai. Public model identifier, not a credential.
         #[arg(long)]
         model: Option<String>,
+        /// Explicit saved workspace scope for bounded read tools (agents still require grants).
+        #[arg(long = "read-workspace")]
+        read_workspace: Option<String>,
     },
     /// Register an explicitly selected read-only workspace (configuration only; no runtime tools).
     RegisterWorkspace {
@@ -145,7 +150,14 @@ async fn main() -> Result<()> {
 
     match cli.command {
         CliCommand::Demo => run_demo(store).await,
-        CliCommand::Tui { provider, model } => {
+        CliCommand::Tui {
+            provider,
+            model,
+            read_workspace,
+        } => {
+            // Reconstruct before provider construction (including credential access), recovery,
+            // scheduling, root creation, or terminal entry. No implicit CWD or grant changes.
+            let host = prepare_read_host(&store, read_workspace.as_deref()).await?;
             let chosen: Arc<dyn Provider> = match provider {
                 CliProvider::Scripted => {
                     ensure!(model.is_none(), "--model requires --provider openai");
@@ -159,7 +171,7 @@ async fn main() -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)"))?)
                 }
             };
-            tui::run(store, chosen).await
+            tui::run(store, chosen, host).await
         }
         CliCommand::RegisterWorkspace {
             root,
@@ -222,6 +234,18 @@ async fn main() -> Result<()> {
             evidence,
             confirm: _,
         } => resolve_effect(&store, &invocation_id, resolution.into(), &evidence).await,
+    }
+}
+
+async fn prepare_read_host(
+    store: &Store,
+    scope: Option<&str>,
+) -> Result<Option<Arc<demi_workspace::host::NativeReadHost>>> {
+    match scope {
+        Some(scope) => Ok(Some(Arc::new(
+            demi_workspace::registration::read_host(store, scope).await?,
+        ))),
+        None => Ok(None),
     }
 }
 
