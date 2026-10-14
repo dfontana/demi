@@ -89,6 +89,124 @@ async fn fresh_scopes_checked_grants_and_child_no_inheritance() {
 }
 
 #[tokio::test]
+async fn owner_grant_inspection_is_read_only_and_survives_reopen() {
+    use demi_core::store::WorkspaceGrant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("inspection.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    let root = store
+        .execute(
+            "r",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    let child = store
+        .execute(
+            "c",
+            Command::Spawn {
+                parent_id: root.clone(),
+                name: "child".into(),
+                prompt: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    // Keep an interrupted run pending: inspection must not recover or schedule it.
+    let _work = store.claim(&child).await.unwrap().unwrap();
+    let snapshot = serde_json::to_value(store.snapshot(&child).await.unwrap()).unwrap();
+    let events = serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap();
+    let ungranted = WorkspaceGrant {
+        agent_id: child.clone(),
+        scope: None,
+        epoch: 0,
+    };
+    for _ in 0..2 {
+        assert_eq!(store.workspace_grant(&child).await.unwrap(), ungranted);
+    }
+    for invalid in [
+        "".to_owned(),
+        "missing".into(),
+        "a".repeat(129),
+        "\0".into(),
+    ] {
+        assert!(store.workspace_grant(&invalid).await.is_err());
+    }
+    assert_eq!(
+        serde_json::to_value(store.snapshot(&child).await.unwrap()).unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap(),
+        events
+    );
+    // Inspection must also support legacy opaque scopes without looking up a
+    // registration, reconstructing a filesystem capability, or asserting validity.
+    store
+        .set_workspace_grant(&root, Some("legacy-scope"))
+        .await
+        .unwrap();
+    let mut expected = WorkspaceGrant {
+        agent_id: root.clone(),
+        scope: Some("legacy-scope".into()),
+        epoch: 1,
+    };
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    assert_eq!(store.workspace_grant(&child).await.unwrap(), ungranted);
+    store
+        .set_workspace_grant(&root, Some("legacy-scope"))
+        .await
+        .unwrap();
+    expected.epoch = 2;
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    store.revoke_registered_workspace(&root).await.unwrap();
+    expected.scope = None;
+    expected.epoch = 3;
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    drop(store);
+    let store = reopen(&path).await;
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    assert_eq!(store.workspace_grant(&child).await.unwrap(), ungranted);
+    assert_eq!(
+        serde_json::to_value(store.snapshot(&child).await.unwrap()).unwrap(),
+        snapshot
+    );
+    let registration = store
+        .register_workspace(temp.path().to_str().unwrap(), "opaque-policy")
+        .await
+        .unwrap();
+    store
+        .grant_registered_workspace(&root, &registration.scope, "opaque-policy")
+        .await
+        .unwrap();
+    expected.scope = Some(registration.scope);
+    expected.epoch = 4;
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    drop(store);
+    let store = reopen(&path).await;
+    assert_eq!(store.workspace_grant(&root).await.unwrap(), expected);
+    drop(store);
+    let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
+    db.call(move |db| {
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM workspace_grants WHERE agent_id=?1",
+            [&child],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0, "inspection must not create a grant row");
+        Ok::<_, tokio_rusqlite::rusqlite::Error>(())
+    })
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn v6_upgrade_preserves_agents_and_grants_and_malformed_migration_rolls_back() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store.sqlite");

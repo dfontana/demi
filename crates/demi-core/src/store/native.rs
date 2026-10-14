@@ -5,6 +5,15 @@ use crate::{
     provider::{ProposedToolCall, ProviderResponse, ToolDefinition},
 };
 
+/// Read-only owner view of an agent's current workspace grant, not dispatch authority.
+/// No stored grant is represented by `scope: None, epoch: 0`; revocation retains its epoch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceGrant {
+    pub agent_id: String,
+    pub scope: Option<String>,
+    pub epoch: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeDispatch {
     pub invocation_id: String,
@@ -272,6 +281,32 @@ pub(super) fn set_grant(tx: &Transaction<'_>, agent: &str, scope: Option<&str>) 
 }
 
 impl Store {
+    /// Inspect the current grant without changing state or touching the workspace.
+    /// Unknown agents fail; agents without a grant row have a zero epoch. This is
+    /// trusted owner metadata, not proof of a valid registration or a live host.
+    pub async fn workspace_grant(&self, agent: &str) -> Result<WorkspaceGrant> {
+        bounded(agent, 128, "agent id")?;
+        let agent = agent.to_owned();
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                db.query_row(
+                    "SELECT a.id,g.scope,COALESCE(g.epoch,0) FROM agents a
+                     LEFT JOIN workspace_grants g ON g.agent_id=a.id WHERE a.id=?1",
+                    [agent],
+                    |r| {
+                        Ok(WorkspaceGrant {
+                            agent_id: r.get(0)?,
+                            scope: r.get(1)?,
+                            epoch: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?
+                .context("unknown agent")
+            })
+            .await?
+    }
+
     /// Trusted local-owner API. Scope is an opaque host registration key, not a path or model argument.
     /// Re-granting and revocation both increment the epoch, invalidating in-flight results.
     pub async fn set_workspace_grant(&self, agent: &str, scope: Option<&str>) -> Result<()> {

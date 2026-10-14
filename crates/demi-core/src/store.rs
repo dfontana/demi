@@ -23,7 +23,7 @@ mod ledger;
 mod native;
 mod workspace_registry;
 pub use delegation::RootPolicy;
-pub use native::NativeDispatch;
+pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
 
 type NativeCapacity = std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>;

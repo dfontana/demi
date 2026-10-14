@@ -41,7 +41,7 @@ enum CliCommand {
     /// Register an explicitly selected read-only workspace (configuration only; no runtime tools).
     RegisterWorkspace {
         root: std::path::PathBuf,
-        /// Explicit ignored path prefix (repeatable); .gitignore is not parsed.
+        /// Explicit ignored path prefix (repeatable); new registrations also apply .gitignore rules.
         #[arg(long = "ignore")]
         ignored: Vec<String>,
         #[arg(long, required = true)]
@@ -49,6 +49,8 @@ enum CliCommand {
     },
     /// Inspect stored workspace scope/root/policy descriptors as JSON (never file contents).
     ListWorkspaces,
+    /// Inspect one agent's workspace grant as JSON (read-only; no filesystem access).
+    WorkspaceGrant { agent_id: String },
     /// Grant a registered, revalidated scope to one existing agent (configuration only).
     GrantWorkspace {
         agent_id: String,
@@ -173,6 +175,13 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string(&store.registered_workspaces().await?)?
+            );
+            Ok(())
+        }
+        CliCommand::WorkspaceGrant { agent_id } => {
+            println!(
+                "{}",
+                serde_json::to_string(&store.workspace_grant(&agent_id).await?)?
             );
             Ok(())
         }

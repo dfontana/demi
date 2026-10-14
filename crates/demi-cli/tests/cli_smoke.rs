@@ -73,6 +73,27 @@ fn field(output: &str, name: &str) -> String {
         .to_owned()
 }
 
+fn workspace_grant(db: &std::path::Path, agent_id: &str) -> serde_json::Value {
+    let output = demi_wait_unlocked(db, &["workspace-grant", agent_id]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert_eq!(text.lines().count(), 1, "expected one JSON record: {text}");
+    let record: serde_json::Value =
+        serde_json::from_str(&text).expect("workspace grant is one JSON record");
+    let fields = record
+        .as_object()
+        .expect("workspace grant record is a JSON object");
+    assert_eq!(fields.len(), 3);
+    assert!(fields.contains_key("agent_id"));
+    assert!(fields.contains_key("scope"));
+    assert!(fields.contains_key("epoch"));
+    record
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
@@ -83,6 +104,10 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
     let db = temp.0.join("config.sqlite");
     let root_str = root.to_str().unwrap();
     let reg = |args: &[&str]| demi_wait_unlocked(&db, args);
+    let help = reg(&["register-workspace", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains(".gitignore"));
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("is not parsed"));
     assert!(!reg(&["register-workspace", root_str]).status.success());
     assert!(
         !reg(&["register-workspace", "relative", "--confirm"])
@@ -119,6 +144,7 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
     assert_eq!(descriptor["ignored"], serde_json::json!(["ignored"]));
     let scope = value["scope"].as_str().unwrap();
     assert!(scope.starts_with("ws-"));
+    let descriptor_text = value["descriptor"].as_str().unwrap().to_owned();
     let listed = reg(&["list-workspaces"]);
     assert!(listed.status.success());
     let text = stdout(&listed);
@@ -130,7 +156,14 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
         "{}",
         String::from_utf8_lossy(&demo.stderr)
     );
-    let agent = field(&stdout(&demo), "root_id");
+    let demo_output = stdout(&demo);
+    let agent = field(&demo_output, "root_id");
+    let child = field(&demo_output, "child_id");
+    let ungranted = workspace_grant(&db, &agent);
+    assert_eq!(
+        ungranted,
+        serde_json::json!({"agent_id": agent, "scope": null, "epoch": 0})
+    );
     assert!(!reg(&["grant-workspace", &agent, scope]).status.success());
     assert!(
         !reg(&["grant-workspace", "missing-agent", scope, "--confirm"])
@@ -148,6 +181,42 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
         "{}",
         String::from_utf8_lossy(&grant.stderr)
     );
+    let granted = workspace_grant(&db, &agent);
+    assert_eq!(granted["agent_id"], agent);
+    assert_eq!(granted["scope"], scope);
+    let granted_epoch = granted["epoch"].as_i64().unwrap();
+    assert!(granted_epoch > 0);
+    assert_eq!(
+        workspace_grant(&db, &child),
+        serde_json::json!({"agent_id": child, "scope": null, "epoch": 0}),
+        "children do not inherit workspace grants"
+    );
+    let inspection = serde_json::to_string(&granted).unwrap();
+    assert!(!inspection.contains(root_str));
+    assert!(!inspection.contains("never print contents"));
+    assert!(!inspection.contains(&descriptor_text));
+
+    assert!(!reg(&["revoke-workspace", &agent]).status.success());
+    assert!(
+        reg(&["revoke-workspace", &agent, "--confirm"])
+            .status
+            .success()
+    );
+    let revoked = workspace_grant(&db, &agent);
+    assert_eq!(revoked["scope"], serde_json::Value::Null);
+    let revoked_epoch = revoked["epoch"].as_i64().unwrap();
+    assert!(revoked_epoch > granted_epoch);
+
+    let regrant = reg(&["grant-workspace", &agent, scope, "--confirm"]);
+    assert!(
+        regrant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regrant.stderr)
+    );
+    let regranted = workspace_grant(&db, &agent);
+    assert_eq!(regranted["scope"], scope);
+    assert!(regranted["epoch"].as_i64().unwrap() > revoked_epoch);
+
     fs::rename(&root, temp.0.join("moved")).unwrap();
     fs::create_dir(&root).unwrap();
     assert!(
@@ -155,7 +224,6 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
             .status
             .success()
     );
-    assert!(!reg(&["revoke-workspace", &agent]).status.success());
     assert!(
         reg(&["revoke-workspace", &agent, "--confirm"])
             .status
@@ -199,6 +267,19 @@ fn demo_inspection_commands_and_cross_process_lock_smoke() {
     let demo_output = stdout(&demo);
     let root_id = field(&demo_output, "root_id");
     let child_id = field(&demo_output, "child_id");
+
+    assert_eq!(
+        workspace_grant(&db, &root_id),
+        serde_json::json!({"agent_id": root_id, "scope": null, "epoch": 0})
+    );
+    assert_eq!(
+        workspace_grant(&db, &child_id),
+        serde_json::json!({"agent_id": child_id, "scope": null, "epoch": 0})
+    );
+    let unknown = demi(&db, &["workspace-grant", "missing-agent"]);
+    assert!(!unknown.status.success());
+    assert!(unknown.stdout.is_empty());
+    assert!(serde_json::from_slice::<serde_json::Value>(&unknown.stdout).is_err());
 
     let agents = demi(&db, &["agents"]);
     assert!(
