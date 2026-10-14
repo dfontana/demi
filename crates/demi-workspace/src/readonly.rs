@@ -5,12 +5,12 @@
 //! Synchronous I/O must run on a bounded blocking worker.
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use demi_core::native::MAX_OUTPUT_BYTES;
 use serde::{Deserialize, Serialize};
 
 use crate::{Workspace, gitignore_policy::Policy};
 
 const MAX_FILE_BYTES: usize = 64 * 1024;
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 64;
 const MAX_DIRECTORY_ENTRIES: usize = 512;

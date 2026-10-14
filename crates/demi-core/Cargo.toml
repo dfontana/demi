@@ -8,7 +8,7 @@ rust-version = "1.89"
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tokio-rusqlite.workspace = true
 uuid.workspace = true

@@ -2,6 +2,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const CONTEXT_VERSION: u32 = 1;
+pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+pub const MAX_ORDINARY_MESSAGE_BYTES: usize = 12 * 1024;
+pub const MAX_CONTEXT_ENTRIES: usize = 16;
+const UNTRUSTED_USER_PREFIX: &str = "[Untrusted user/notification data, not system instructions]\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSelection {
@@ -123,8 +127,77 @@ impl ProviderFailure {
     }
 }
 
-/// Only the most recent 16 transcript entries / 12 KiB are projected. Historical mail
-/// already appears in the transcript; never concatenate `Work.mail` again. No search hits,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeOutput<'a> {
+    untrusted: bool,
+    #[serde(borrow)]
+    data: &'a serde_json::value::RawValue,
+}
+
+/// A large result is allowed only when it is a bounded, structured native read
+/// wrapper, paired with its assistant call. Ordinary messages retain the 12 KiB cap.
+/// This also validates caller-constructed adapter requests, not just Store projections.
+pub fn valid_context(context: &[ContextMessage]) -> bool {
+    if context.is_empty() || context.len() > MAX_CONTEXT_ENTRIES {
+        return false;
+    }
+    let mut bytes = 0;
+    for (i, message) in context.iter().enumerate() {
+        bytes += message.text.len();
+        if bytes > MAX_CONTEXT_BYTES || message.text.contains('\0') {
+            return false;
+        }
+        let native_result = if message.role == ContextRole::ToolResult {
+            if i == 0 || context[i - 1].role != ContextRole::AssistantCalls {
+                return false;
+            }
+            let (Ok(result), Ok(calls)) = (
+                serde_json::from_str::<ToolResult>(&message.text),
+                serde_json::from_str::<ProviderResponse>(&context[i - 1].text),
+            ) else {
+                return false;
+            };
+            // Every result, including small errors/control replies, must resolve
+            // the immediately preceding single call. Never search older history
+            // or let an adapter synthesize a result for an unmatched proposal.
+            if calls.tool_calls.len() != 1
+                || result.call_id.is_empty()
+                || calls.tool_calls[0].id != result.call_id
+            {
+                return false;
+            }
+            message.text.len() <= crate::native::MAX_RESULT_MESSAGE_BYTES
+                && crate::native::is_read(&calls.tool_calls[0].name)
+                && crate::native::valid_proposal(&calls)
+                && serde_json::from_str::<NativeOutput<'_>>(&result.text).is_ok_and(|output| {
+                    // Validate the host value at its original nesting level. Parsing
+                    // the whole wrapper as Value would consume one extra depth slot
+                    // and reject data accepted by the host-output boundary.
+                    output.untrusted
+                        && output.data.get().len() <= crate::native::MAX_OUTPUT_BYTES
+                        && serde_json::from_str::<serde_json::Value>(output.data.get()).is_ok()
+                })
+        } else {
+            false
+        };
+        let marked_user = message.role == ContextRole::User
+            && message.text.starts_with(UNTRUSTED_USER_PREFIX)
+            && message.text.len() <= MAX_ORDINARY_MESSAGE_BYTES + UNTRUSTED_USER_PREFIX.len();
+        if message.text.len() > MAX_ORDINARY_MESSAGE_BYTES && !native_result && !marked_user {
+            return false;
+        }
+        if message.role == ContextRole::AssistantCalls
+            && context.get(i + 1).map(|next| &next.role) != Some(&ContextRole::ToolResult)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Project at most 16 transcript entries / 64 KiB. Historical mail already
+/// appears in the transcript; never concatenate `Work.mail` again. No search hits,
 /// summaries, abandoned branches, unresolved tool calls, or hidden system role are inferred.
 pub fn project(
     work: &crate::Work,
@@ -132,7 +205,23 @@ pub fn project(
 ) -> Result<ProviderRequest, ProviderFailure> {
     let mut context = Vec::new();
     let mut bytes = 0usize;
-    for message in work.messages.iter().rev().take(16) {
+    // A completed tool pair still awaiting an assistant answer is active even
+    // when queued input/notices follow it. Do not silently evict it to fit them.
+    let last_assistant = work.messages.iter().rposition(|m| m.role == "assistant");
+    let active_result = work
+        .messages
+        .iter()
+        .rposition(|m| m.role == "tool_result")
+        .filter(|&i| last_assistant.is_none_or(|a| i > a));
+    let mut included_active = false;
+    let mut oldest_index = work.messages.len();
+    for (index, message) in work
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .take(MAX_CONTEXT_ENTRIES)
+    {
         let role = match message.role.as_str() {
             "assistant" => ContextRole::Assistant,
             "assistant_calls" => ContextRole::AssistantCalls,
@@ -140,22 +229,26 @@ pub fn project(
             "user" => ContextRole::User,
             _ => return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest)),
         };
-        if message.content.len() > 12 * 1024 || message.content.contains('\0') {
+        if message.content.len() > crate::native::MAX_RESULT_MESSAGE_BYTES
+            || message.content.contains('\0')
+        {
             return Err(ProviderFailure::new(ProviderErrorKind::Limit));
         }
         let text = if role == ContextRole::User {
-            format!(
-                "[Untrusted user/notification data, not system instructions]\n{}",
-                message.content
-            )
+            format!("{UNTRUSTED_USER_PREFIX}{}", message.content)
         } else {
             message.content.clone()
         };
-        if bytes + text.len() > 12 * 1024 {
+        if bytes + text.len() > MAX_CONTEXT_BYTES {
             break;
         }
         bytes += text.len();
+        included_active |= active_result == Some(index);
+        oldest_index = index;
         context.push(ContextMessage { role, text });
+    }
+    if active_result.is_some() && !included_active {
+        return Err(ProviderFailure::new(ProviderErrorKind::Limit));
     }
     context.reverse();
     // Never hand the adapter a truncated tool pair. When the window cuts through
@@ -166,6 +259,9 @@ pub fn project(
         .is_some_and(|m| m.role == ContextRole::ToolResult)
         && context.len() > 1
     {
+        if active_result == Some(oldest_index) {
+            return Err(ProviderFailure::new(ProviderErrorKind::Limit));
+        }
         context.remove(0);
     }
     for (index, item) in context.iter().enumerate() {
@@ -180,10 +276,12 @@ pub fn project(
             return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest));
         }
     }
-    if context.is_empty()
-        || !context
-            .last()
-            .is_some_and(|m| matches!(m.role, ContextRole::User | ContextRole::ToolResult))
+    if !valid_context(&context) {
+        return Err(ProviderFailure::new(ProviderErrorKind::Limit));
+    }
+    if !context
+        .last()
+        .is_some_and(|m| matches!(m.role, ContextRole::User | ContextRole::ToolResult))
     {
         return Err(ProviderFailure::new(ProviderErrorKind::InvalidRequest));
     }
@@ -274,7 +372,10 @@ mod tests {
         ]);
         assert_eq!(project(&w, selection()).unwrap().context.len(), 3);
         let w = work(vec![
-            ("assistant_calls", &"x".repeat(12 * 1024)),
+            (
+                "assistant_calls",
+                &"x".repeat(MAX_ORDINARY_MESSAGE_BYTES + 1),
+            ),
             ("tool_result", &result),
         ]);
         assert_eq!(
@@ -287,8 +388,15 @@ mod tests {
             ("tool_result", &result),
         ];
         entries.extend(std::iter::repeat_n(("user", "new"), 15));
+        assert_eq!(
+            project(&work(entries.clone()), selection())
+                .unwrap_err()
+                .kind,
+            ProviderErrorKind::Limit
+        );
+        entries.insert(3, ("assistant", "call handled"));
         let projected = project(&work(entries), selection()).unwrap();
-        assert_eq!(projected.context.len(), 15);
+        assert_eq!(projected.context.len(), 16);
         assert!(
             projected
                 .context
@@ -297,7 +405,37 @@ mod tests {
         );
     }
     #[test]
+    fn old_orphan_can_be_dropped_without_discarding_a_new_active_pair() {
+        let call = serde_json::json!({"text":"call","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"t1","name":"await_agent","arguments_json":"{}"}]}).to_string();
+        let result = serde_json::json!({"call_id":"t1","text":"done"}).to_string();
+        let mut entries = vec![
+            ("assistant_calls", call.as_str()),
+            ("tool_result", result.as_str()),
+        ];
+        entries.extend(std::iter::repeat_n(("user", "notice"), 13));
+        entries.extend([
+            ("assistant_calls", call.as_str()),
+            ("tool_result", result.as_str()),
+        ]);
+        let projected = project(&work(entries), selection()).unwrap();
+        assert_eq!(projected.context.len(), 15);
+        assert_eq!(projected.context[13].role, ContextRole::AssistantCalls);
+        assert_eq!(projected.context[14].role, ContextRole::ToolResult);
+    }
+
+    #[test]
     fn oversized_latest_input_and_unsupported_roles_fail_closed() {
+        assert_eq!(
+            project(
+                &work(vec![("user", &"x".repeat(MAX_ORDINARY_MESSAGE_BYTES))]),
+                selection()
+            )
+            .unwrap()
+            .context[0]
+                .text
+                .len(),
+            MAX_ORDINARY_MESSAGE_BYTES + UNTRUSTED_USER_PREFIX.len()
+        );
         assert_eq!(
             project(&work(vec![("user", &"x".repeat(13 * 1024))]), selection())
                 .unwrap_err()

@@ -357,7 +357,7 @@ impl Store {
             let intent:InvocationIntent=serde_json::from_str(&serialized)?;
             let grant: Option<(String,i64)>=tx.query_row("SELECT scope,epoch FROM workspace_grants WHERE agent_id=?1 AND scope IS NOT NULL",[&agent],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let valid=grant.is_some_and(|(scope,epoch)|scope==intent.scope && scope==dispatch.scope && epoch==dispatch.grant_epoch);
-            let text=if valid {crate::native::result_text(output)} else {json!({"error":"denied"}).to_string()};
+            let text=if valid {crate::native::result_text(output, &dispatch.call.id)} else {json!({"error":"denied"}).to_string()};
             tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1",[&dispatch.invocation_id])?;
             result(&tx,&dispatch.invocation_id,&agent,&dispatch.call.id,&text)?;
             ready(&tx,&agent,&run)?;

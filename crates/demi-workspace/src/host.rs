@@ -8,14 +8,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use demi_core::native::{NativeToolError, NativeToolHost, NativeToolResult};
+use demi_core::native::{
+    MAX_OUTPUT_BYTES as MAX_SERIALIZED_REPLY_BYTES, NativeToolError, NativeToolHost,
+    NativeToolResult,
+};
 use demi_core::provider::ProposedToolCall;
 use serde::Deserialize;
 
 use crate::readonly::{Error as ReadError, ReadOnly, Request};
 
 const MAX_ARGUMENT_BYTES: usize = 2 * 1024;
-const MAX_SERIALIZED_REPLY_BYTES: usize = 16 * 1024;
 
 /// A scope registration failure that does not include the configured scope string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

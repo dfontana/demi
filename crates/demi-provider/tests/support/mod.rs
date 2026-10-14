@@ -31,6 +31,9 @@ const TEST_DEADLINE: Duration = Duration::from_millis(50);
 struct RequestRecord {
     path: String,
     body: Value,
+    // Deep tool schemas cannot be decoded as a whole-wire Value; retain the
+    // actual bytes for the schema-depth transport regression.
+    raw_body: Vec<u8>,
 }
 
 #[allow(dead_code)]
@@ -189,9 +192,22 @@ async fn read_request(socket: &mut TcpStream) -> std::io::Result<RequestRecord> 
         .to_owned();
     let body_start = header_end + 4;
     let body_end = body_start + content_length;
-    let body = serde_json::from_slice(&bytes[body_start..body_end])
+    let raw_body = bytes[body_start..body_end].to_vec();
+    let body = serde_json::from_slice(&raw_body)
+        .or_else(|_| {
+            // Only the test fixture needs this fallback: preserve the raw schema
+            // for the depth test while continuing to expose shallow fields as Value.
+            let mut fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_slice(&raw_body)?;
+            fields.remove("tools");
+            serde_json::from_slice(&serde_json::to_vec(&fields)?)
+        })
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    Ok(RequestRecord { path, body })
+    Ok(RequestRecord {
+        path,
+        body,
+        raw_body,
+    })
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

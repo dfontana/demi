@@ -1,28 +1,38 @@
 //! A byte budget at the HTTP boundary, before Rig's SSE framer or error-body reader.
 //! This adapter uses reqwest for HTTP and Rig for OpenAI wire framing/decoding.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
 use bytes::Bytes;
+use demi_core::{ContextRole, ProposedToolCall, ProviderRequest, ProviderResponse};
 use futures_util::StreamExt;
 use rig_http::http_client::{
     self, BoxedStream, HeaderMap, HttpClientExt, LazyBody, MultipartForm, Request, Response,
     StreamingResponse, framing::SseFramer,
 };
 use rig_reqwest::reqwest;
+use serde_json::{Value, value::RawValue};
 
 // Includes SSE framing, heartbeats, reasoning and all provider bytes, not just
 // the decoded text deltas. The response is never collected to determine its size.
 const MAX_WIRE_BYTES: usize = 128 * 1024;
+// 64 KiB of projected text may expand 6x for JSON control-character escapes;
+// 16 tools can add 2 KiB of descriptions (also 6x) and 4 KiB of schemas
+// (at most 2x from reserialization) each. Keep this finite and above those
+// combined bounds; never send or repair an over-budget request.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct BoundedHttp {
     client: reqwest::Client,
     over_limit: Arc<AtomicBool>,
     invalid_wire: Arc<AtomicBool>,
+    // Rig truncates and counter-renames historical IDs, including repeated
+    // receipts. Restore by validated pair occurrence, never by a lossy ID map.
+    original_calls: Vec<ProposedToolCall>,
 }
 
 impl BoundedHttp {
@@ -31,7 +41,19 @@ impl BoundedHttp {
             client,
             over_limit: Arc::new(AtomicBool::new(false)),
             invalid_wire: Arc::new(AtomicBool::new(false)),
+            original_calls: Vec::new(),
         }
+    }
+
+    pub(crate) fn preserve_ids(mut self, request: &ProviderRequest) -> Result<Self, ()> {
+        for message in &request.context {
+            if message.role != ContextRole::AssistantCalls {
+                continue;
+            }
+            let response: ProviderResponse = serde_json::from_str(&message.text).map_err(|_| ())?;
+            self.original_calls.extend(response.tool_calls);
+        }
+        Ok(self)
     }
 
     pub(crate) fn exceeded(&self) -> bool {
@@ -151,12 +173,85 @@ impl HttpClientExt for BoundedHttp {
         let client = self.client.clone();
         let over_limit = Arc::clone(&self.over_limit);
         let invalid_wire = Arc::clone(&self.invalid_wire);
+        let original_calls = self.original_calls.clone();
         async move {
             let (parts, body) = req.into_parts();
+            let body: Bytes = body.into();
+            if body.len() > MAX_REQUEST_BYTES {
+                return Err(unsupported());
+            }
+            let body = if !original_calls.is_empty() {
+                // Only decode history: schemas were already validated independently
+                // before Rig built the wire request. Re-decoding the enclosing
+                // document as Value would charge wire nesting to deep schemas.
+                let mut fields: BTreeMap<String, Box<RawValue>> =
+                    serde_json::from_slice(&body).map_err(|_| unsupported())?;
+                let raw_messages = fields.remove("messages").ok_or_else(unsupported)?;
+                let mut messages: Vec<Value> =
+                    serde_json::from_str(raw_messages.get()).map_err(|_| unsupported())?;
+                let mut expected = original_calls.iter();
+                let mut pending: Option<(String, String)> = None;
+                for message in &mut messages {
+                    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+                    {
+                        if pending.is_some() || calls.len() != 1 {
+                            return Err(unsupported());
+                        }
+                        let original = expected.next().ok_or_else(unsupported)?;
+                        let call = &mut calls[0];
+                        let alias = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(unsupported)?
+                            .to_owned();
+                        let arguments = call
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .ok_or_else(unsupported)?;
+                        if call.pointer("/function/name").and_then(Value::as_str)
+                            != Some(original.name.as_str())
+                            || serde_json::from_str::<Value>(arguments)
+                                .map_err(|_| unsupported())?
+                                != serde_json::from_str::<Value>(&original.arguments_json)
+                                    .map_err(|_| unsupported())?
+                        {
+                            return Err(unsupported());
+                        }
+                        call["id"] = Value::String(original.id.clone());
+                        pending = Some((alias, original.id.clone()));
+                    } else if let Some(alias) = message.get("tool_call_id").and_then(Value::as_str)
+                    {
+                        let (expected_alias, original) = pending.take().ok_or_else(unsupported)?;
+                        if alias != expected_alias {
+                            return Err(unsupported());
+                        }
+                        message["tool_call_id"] = Value::String(original);
+                    } else if pending.is_some() {
+                        return Err(unsupported());
+                    }
+                }
+                if pending.is_some() || expected.next().is_some() {
+                    return Err(unsupported());
+                }
+                fields.insert(
+                    "messages".into(),
+                    RawValue::from_string(
+                        serde_json::to_string(&messages).map_err(|_| unsupported())?,
+                    )
+                    .map_err(|_| unsupported())?,
+                );
+                let encoded = serde_json::to_vec(&fields).map_err(|_| unsupported())?;
+                if encoded.len() > MAX_REQUEST_BYTES {
+                    return Err(unsupported());
+                }
+                Bytes::from(encoded)
+            } else {
+                body
+            };
             let reply = client
                 .request(parts.method, parts.uri.to_string())
                 .headers(parts.headers)
-                .body(body.into())
+                .body(body)
                 .send()
                 .await
                 .map_err(http_client::Error::instance)?;
@@ -194,6 +289,52 @@ impl HttpClientExt for BoundedHttp {
             let mut response = Response::builder().status(status);
             *response.headers_mut().ok_or_else(unsupported)? = headers;
             response.body(stream).map_err(http_client::Error::Protocol)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn rejects_wire_over_limit_before_and_after_identity_repair() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let mut http = BoundedHttp::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        http.original_calls.push(ProposedToolCall {
+            id: "i".repeat(128),
+            name: "lookup".into(),
+            arguments_json: "{}".into(),
+        });
+        let base = r#"{"messages":[{"tool_calls":[{"id":"x","function":{"name":"lookup","arguments":"{}"}}]},{"tool_call_id":"x"}],"padding":""}"#;
+        // First body fails the pre-repair guard; the second fits exactly but
+        // the longer original call ID pushes its repaired body over the cap.
+        for size in [MAX_REQUEST_BYTES + 1, MAX_REQUEST_BYTES] {
+            let body = base.replace(
+                "\"padding\":\"\"",
+                &format!("\"padding\":\"{}\"", "a".repeat(size - base.len())),
+            );
+            assert_eq!(body.len(), size);
+            let request = Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .body(Bytes::from(body))
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), http.send_streaming(request))
+                    .await
+                    .unwrap()
+                    .is_err(),
+                "{size}-byte request must be rejected locally"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "rejected request must not reach the network"
+            );
         }
     }
 }

@@ -490,8 +490,7 @@ async fn handle_join(
                     || (host.is_some()
                         && r.tool_calls.len() == 1
                         && crate::native::is_read(&r.tool_calls[0].name)
-                        && (r.tool_calls[0].id.len() > 128
-                            || !serde_json::to_vec(r).is_ok_and(|json| json.len() <= 4096)))
+                        && !crate::native::valid_proposal(r))
             });
             if text.len() > 64 * 1024
                 || text.trim().is_empty()

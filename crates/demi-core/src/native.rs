@@ -4,7 +4,25 @@ use std::sync::atomic::AtomicBool;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::provider::{ProposedToolCall, ToolDefinition};
+use crate::provider::{ProposedToolCall, ProviderResponse, ToolDefinition};
+
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+pub const MAX_PROPOSAL_BYTES: usize = 4096;
+// Preserve validated JSON lexemes: numeric canonicalization can expand far
+// beyond 2x. The transcript serialization can at most double the original JSON's
+// quotes/backslashes (raw JSON whitespace needs at most 2x too). 36 KiB covers
+// 2 * 16 KiB plus wrapper and an actual escaped 128-byte call ID.
+pub const MAX_RESULT_MESSAGE_BYTES: usize = 36 * 1024;
+
+pub(crate) fn valid_proposal(response: &ProviderResponse) -> bool {
+    response.tool_calls.len() == 1
+        && !response.text.trim().is_empty()
+        && !response.text.contains('\0')
+        && response.tool_calls[0].id.len() <= 128
+        && !response.tool_calls[0].id.is_empty()
+        && !response.tool_calls[0].id.chars().any(char::is_control)
+        && serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= MAX_PROPOSAL_BYTES)
+}
 
 pub trait NativeToolHost: Send + Sync + 'static {
     /// Called only on a bounded blocking worker. Scope is resolved by the Store, never the model.
@@ -88,13 +106,18 @@ pub(crate) fn valid(call: &ProposedToolCall) -> bool {
     }
 }
 
-pub(crate) fn result_text(result: NativeToolResult) -> String {
+pub(crate) fn result_text(result: NativeToolResult, call_id: &str) -> String {
     match result {
-        NativeToolResult::Output(output) if output.len() <= 16 * 1024 && serde_json::from_str::<serde_json::Value>(&output).is_ok() => {
-            let wrapped = json!({"untrusted":true,"data":serde_json::from_str::<serde_json::Value>(&output).expect("checked JSON")}).to_string();
-            // A provider projection has a 12 KiB total budget. Reserve space for
-            // the paired call, JSON escaping, and the enclosing tool-result record.
-            if json!({"call_id":"xxxxxxxx-xxxxxxxx-xxxxxxxx-xxxxxxxx","text":wrapped}).to_string().len() > 4096 {
+        NativeToolResult::Output(output) if output.len() <= MAX_OUTPUT_BYTES => {
+            if serde_json::from_str::<serde_json::Value>(&output).is_err() {
+                return json!({"error":"limit"}).to_string();
+            }
+            // Interpolate only after validating the entire JSON value. Keep its
+            // original representation so short exponents cannot expand the budget.
+            let wrapped = format!("{{\"untrusted\":true,\"data\":{output}}}");
+            // Account for the *actual* provider call identity and both escaping
+            // layers. Never return partial success on invalid/oversized host data.
+            if json!({"call_id":call_id,"text":wrapped}).to_string().len() > MAX_RESULT_MESSAGE_BYTES {
                 json!({"error":"limit"}).to_string()
             } else { wrapped }
         },

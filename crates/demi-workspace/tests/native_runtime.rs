@@ -334,6 +334,187 @@ async fn registered_native_reads_use_persisted_grants_and_exact_result_pairs() {
     native_reads_end_to_end(true).await;
 }
 
+struct LargeResultProvider {
+    calls: Vec<ProposedToolCall>,
+    requests: Mutex<Vec<ProviderRequest>>,
+}
+
+#[async_trait]
+impl Provider for LargeResultProvider {
+    fn selection(&self) -> Option<ProviderSelection> {
+        Some(ProviderSelection {
+            provider: "offline".into(),
+            model: "budget-fixture".into(),
+        })
+    }
+
+    async fn turn(&self, _work: Work) -> anyhow::Result<TurnOutcome> {
+        anyhow::bail!("fixture requires typed context")
+    }
+
+    async fn turn_request(
+        &self,
+        _work: Work,
+        request: Option<ProviderRequest>,
+        _progress: broadcast::Sender<ProviderProgress>,
+    ) -> Result<TurnResult, ProviderFailure> {
+        let mut requests = self.requests.lock().unwrap();
+        let call = self.calls.get(requests.len()).cloned();
+        requests.push(request.expect("selected fixture receives projected context"));
+        Ok(NativeFixtureProvider::response(
+            "fixture response",
+            call.into_iter().collect(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn registered_large_read_list_search_results_reach_provider_and_survive_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("files")).unwrap();
+    let content = "let x = \"é\\\\\";\n".repeat(500);
+    fs::write(root.join("large.rs"), &content).unwrap();
+    let line = format!("needle {}", "x".repeat(100));
+    let paths: Vec<_> = (0..40)
+        .map(|i| format!("files/{i:02}-{}.rs", "a".repeat(100)))
+        .collect();
+    for path in &paths {
+        fs::write(root.join(path), &line).unwrap();
+    }
+    let database = temp.path().join("state.sqlite");
+    let store = Store::open(&database).await.unwrap();
+    let registration = demi_workspace::registration::register(&store, &root, vec![])
+        .await
+        .unwrap();
+    let agent = store
+        .execute(
+            "root",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    demi_workspace::registration::grant(&store, &agent, &registration.scope)
+        .await
+        .unwrap();
+    let host = demi_workspace::registration::read_host(&store, &registration.scope)
+        .await
+        .unwrap();
+    let ids: Vec<_> = ["r", "l", "s"].into_iter().map(|s| s.repeat(128)).collect();
+    let provider = Arc::new(LargeResultProvider {
+        calls: vec![
+            NativeFixtureProvider::call(
+                &ids[0],
+                "read_file",
+                json!({"path":"large.rs","max_bytes":16384}),
+            ),
+            NativeFixtureProvider::call(
+                &ids[1],
+                "list_files",
+                json!({"path":"files","max_depth":0}),
+            ),
+            NativeFixtureProvider::call(
+                &ids[2],
+                "search",
+                json!({"path":"files","query":"needle","max_depth":0,"max_hits":64}),
+            ),
+        ],
+        requests: Mutex::new(vec![]),
+    });
+    store
+        .execute(
+            "task",
+            Command::Send {
+                target_id: agent.clone(),
+                source_id: None,
+                text: "inspect fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let runtime = Runtime::start_with_tools(
+        store.clone(),
+        provider.clone(),
+        RuntimeConfig {
+            max_workers: 1,
+            poll_interval: Duration::from_millis(5),
+        },
+        Arc::new(host),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let state = store.snapshot(&agent).await.unwrap().agent.state;
+            assert_ne!(state, AgentState::NeedsAttention);
+            if state == AgentState::Idle {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    runtime.shutdown().await.unwrap();
+    drop(store);
+    let store = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(store) = Store::open(&database).await {
+                break store;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let messages = store.snapshot(&agent).await.unwrap().messages;
+    let (calls, results) = tool_result_ids(&messages);
+    assert_eq!(calls, ids);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (index, id) in ids.iter().enumerate() {
+        let request = &requests[index + 1];
+        assert!(demi_core::provider::valid_context(&request.context));
+        let pair = request
+            .context
+            .windows(2)
+            .find(|pair| {
+                pair[0].role == ContextRole::AssistantCalls
+                    && pair[1].role == ContextRole::ToolResult
+                    && serde_json::from_str::<ToolResult>(&pair[1].text)
+                        .unwrap()
+                        .call_id
+                        == *id
+            })
+            .unwrap();
+        let proposal: ProviderResponse = serde_json::from_str(&pair[0].text).unwrap();
+        assert_eq!(proposal.tool_calls[0].id, *id);
+        let result: ToolResult = serde_json::from_str(&pair[1].text).unwrap();
+        assert_eq!(result, results[id]);
+        assert!(pair[1].text.len() > 4096, "exercise the former hidden cap");
+        let wrapped: Value = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(wrapped["untrusted"], true);
+        assert_eq!(wrapped["data"]["untrusted"], true);
+        let data = &wrapped["data"]["data"];
+        match index {
+            0 => assert_eq!(data["text"], content),
+            1 => assert_eq!(data["paths"], json!(paths)),
+            2 => {
+                let hits = data["hits"].as_array().unwrap();
+                assert_eq!(hits.len(), paths.len());
+                for (hit, path) in hits.iter().zip(&paths) {
+                    assert_eq!(hit, &json!({"path":path,"line":1,"text":line}));
+                }
+                assert_eq!(data["skipped_files"], 0);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 async fn native_reads_end_to_end(registered: bool) {
     let temp = tempfile::tempdir().unwrap();
     let workspace_root = temp.path().join("workspace");

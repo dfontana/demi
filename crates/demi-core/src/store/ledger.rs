@@ -356,6 +356,15 @@ impl Store {
                     && r.tool_calls.iter().all(|c| !c.id.is_empty()),
                 "invalid provider response size or identity"
             );
+            if native_enabled
+                && r.tool_calls.len() == 1
+                && crate::native::is_read(&r.tool_calls[0].name)
+            {
+                ensure!(
+                    crate::native::valid_proposal(r),
+                    "invalid native provider proposal"
+                );
+            }
         }
         let (id, text) = (id.to_owned(), text.to_owned());
         self.db.call_raw(move |db| -> Result<_> {

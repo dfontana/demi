@@ -15,7 +15,7 @@ use demi_core::{
     CONTEXT_VERSION, ContextRole, ProposedToolCall, Provider, ProviderErrorKind as Kind,
     ProviderFailure as Failure, ProviderProgress, ProviderProgressKind, ProviderRequest,
     ProviderResponse, ProviderSelection, ProviderUsage, ToolResult, TurnOutcome, TurnResult, Work,
-    project,
+    project, provider::valid_context,
 };
 use futures_util::StreamExt;
 use rig_core::{
@@ -121,9 +121,8 @@ impl OpenAiProvider {
             || request.run_id.is_empty()
             || request.run_id.len() > 128
             || request.context.is_empty()
-            || request.context.len() > 16
+            || !valid_context(&request.context)
             || request.tools.len() > 16
-            || request.context.iter().map(|m| m.text.len()).sum::<usize>() > 12 * 1024
         {
             return Err(Failure::new(Kind::InvalidRequest));
         }
@@ -180,9 +179,8 @@ impl OpenAiProvider {
                     let result: ToolResult = serde_json::from_str(&m.text)
                         .map_err(|_| Failure::new(Kind::InvalidRequest))?;
                     let call = history
-                        .iter()
-                        .rev()
-                        .find_map(|entry| match entry {
+                        .last()
+                        .and_then(|entry| match entry {
                             Message::Assistant(reply) => {
                                 reply.content.iter().rev().find_map(|part| match part {
                                     rig_core::message::AssistantContent::ToolCall(call)
@@ -220,7 +218,9 @@ impl OpenAiProvider {
                 .ok_or_else(|| Failure::new(Kind::InvalidRequest))?;
             completion = completion.tool(ToolDefinition::new(name, &tool.description, schema));
         }
-        let http = BoundedHttp::new(self.client.clone());
+        let http = BoundedHttp::new(self.client.clone())
+            .preserve_ids(&request)
+            .map_err(|_| Failure::new(Kind::InvalidRequest))?;
         let model = OpenAIConfig::new(&self.key)
             .with_base_url(&self.endpoint)
             .connect(http.clone())
@@ -432,7 +432,7 @@ pub fn completed_tool_result(
         || !valid_id(&call.id)
         || !valid_name(&call.name)
         || call.arguments_json.len() > 16 * 1024
-        || result.text.len() > 16 * 1024
+        || result.text.len() > demi_core::native::MAX_RESULT_MESSAGE_BYTES
         || result.text.contains('\0')
     {
         return Err(Failure::new(Kind::InvalidRequest));
