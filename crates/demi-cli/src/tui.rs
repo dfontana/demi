@@ -103,22 +103,14 @@ async fn run_frontend(store: Store) -> Result<()> {
 }
 
 fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        Ok(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-            }
-            Ok(())
-        })
-    }
-    #[cfg(not(unix))]
-    Ok(async {
-        tokio::signal::ctrl_c().await?;
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
         Ok(())
     })
 }

@@ -194,11 +194,8 @@ async fn reopen_dedupe_lock_and_search_isolation() {
     );
     assert!(Store::open(&db).await.is_err());
     let alias = dir.path().join("alias.db");
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&db, &alias).unwrap();
-        assert!(Store::open(alias).await.is_err());
-    }
+    std::os::unix::fs::symlink(&db, &alias).unwrap();
+    assert!(Store::open(alias).await.is_err());
     let clone = store.clone();
     drop(store);
     assert!(Store::open(&db).await.is_err()); // the clone retains the lock

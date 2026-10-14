@@ -4,6 +4,12 @@ A minimal Rust coding-agent project: a small durable kernel, first-class in-proc
 
 The destination is a delegation-first assistant with SQLite-backed searchable context and capability-scoped Wasmtime extensions for tools, providers, frontends, input, rendering, and skills. Ratatui is the first frontend, not the core architecture.
 
+## Platform scope
+
+**Linux and macOS only. Windows is explicitly out of scope** for implementation, testing and releases; Demi does not maintain Windows-specific code paths. The workspace rejects other host targets at compile time. Upstream dependencies may still list Windows packages in Cargo lockfiles; those are not Demi platform support.
+
+Validation so far is on Linux. The confined filesystem and persisted workspace-identity backend is currently Linux-only; macOS remains in scope but these operations fail closed until a safe native backend is implemented and tested.
+
 ## Try the foundation
 
 Requires Rust **1.96+** (tested on 1.96.1) and a C compiler (SQLite is bundled). The independent kernel still supports Rust 1.89.

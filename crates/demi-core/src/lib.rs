@@ -1,5 +1,9 @@
 //! Demi's frontend-independent durable agent kernel.
 //! No terminal, provider SDK, or extension runtime types cross this boundary.
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("Only Linux and macOS are supported.");
+
 pub mod model;
 pub mod native;
 pub mod provider;

@@ -19,6 +19,12 @@ Demi is a local-first Rust coding agent: a durable, provider-neutral agent kerne
 
 The intended sequence is **Foundation → MVP → Self-host → Full extensibility**. Foundation proves persistence and responsive control; MVP adds a real provider, audited coding tools, and bounded model-directed delegation; Self-host validates the workflow on Demi itself; Full delivers portable components and a replaceable semantic frontend. Provider, ledger, confined-path library and authorized delegation gates are complete; coding tools and full MVP acceptance are not. See the gated [roadmap](ROADMAP.md).
 
+### Host platform scope
+
+Linux and macOS are the only host implementation and release targets. Windows is explicitly out of scope, as are other host OSes; do not maintain compatibility branches or plan Windows implementations. Use shared Unix APIs where possible and Linux/macOS-specific adapters where necessary. Host-neutral kernel/component contracts do not imply support for every host OS, and upstream target-specific lockfile packages are not a support commitment.
+
+Current validation is Linux-only. The confined filesystem and persisted workspace-identity backend currently requires Linux facilities; macOS operations fail closed until an equivalent safe backend is implemented and validated. macOS remains required target work, not delivered filesystem parity.
+
 ### Kernel and clients
 
 - **Kernel owns truth.** The target kernel assigns IDs and event order, validates commands, authorizes callers, schedules turns, owns transcripts/mailboxes, fences late work, and commits observed outcomes. Durable state, fencing, the effect ledger, provider outcomes, host-authorized control dispatch and opt-in native read dispatch exist today. Standalone owner workspace configuration now persists immutable opaque scope/root/policy descriptors. The filesystem adapter verifies pinned Linux identity on reconstruction; kernel descriptors stay host-neutral. Authenticated client transport, CLI/TUI read-host enablement and the complete coding workflow remain planned.

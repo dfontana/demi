@@ -11,7 +11,7 @@
 - Reads are capped at 64 KiB. Traversal caps depth at 8, directories at 64, entries per directory at 512 and returned files at 256. Search charges a conservative 64 KiB per attempted file against 4 MiB, caps hits at 64 and emits at most 200 characters per matching line.
 - Exact configured secret tokens are redacted before output and search matching. Common sensitive assignment lines are replaced; private-key blocks and protected paths are denied. This is not general secret detection: transformed, encoded, unrelated or otherwise unrecognized secrets can remain.
 - Hidden components, common build/dependency directories, credential/private-key names and local database files are protected. Host-configured ignored prefixes can only narrow access and are matched by path component. Current policy is **explicit prefixes plus protected built-ins only**; `.gitignore` files are not parsed.
-- Filesystem access requires Linux `openat2` and verified procfs and fails closed elsewhere. Cancellation is cooperative between operations; it cannot stop an already-blocked filesystem syscall. This is not an atomic snapshot against concurrent workspace changes.
+- Filesystem access currently requires Linux `openat2` and verified procfs. macOS is in scope but fails closed pending a safe native backend; Windows and other host OSes are explicitly out of scope. Cancellation is cooperative between operations; it cannot stop an already-blocked filesystem syscall. This is not an atomic snapshot against concurrent workspace changes.
 
 ### Native host and durable runtime integration
 

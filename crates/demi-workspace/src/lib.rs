@@ -5,7 +5,7 @@
 //! This is NOT a grant/approval system or a model-facing tool. Offload calls from async
 //! runtimes to a blocking worker; even regular-file I/O can stall on slow storage.
 //!
-//! On non-Linux systems, Linux kernels without `openat2`, or hosts without a real
+//! On macOS, Linux kernels without `openat2`, or hosts without a real
 //! `/proc/self/fd` procfs, opening a root fails closed.
 
 pub mod host;
@@ -112,7 +112,7 @@ impl Workspace {
                 birth_nanos: st.stx_btime.tv_nsec,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             Err(Denied)
         }
@@ -158,7 +158,7 @@ impl Workspace {
             require_procfs(&proc_fds)?;
             Ok(Self { root, proc_fds })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             let _ = trusted_root;
             Err(Denied)
@@ -213,7 +213,7 @@ impl Workspace {
                 Err(_) => Err(Denied),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             let _ = relative;
             Err(Denied)
@@ -245,7 +245,7 @@ impl Workspace {
             let file = reopen_regular(&self.proc_fds, &pinned)?;
             checked_read(file, max_bytes, || {})
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             let _ = relative;
             Err(Denied)
@@ -321,7 +321,7 @@ impl Workspace {
             output.sort_unstable_by(|a, b| a.name.cmp(&b.name));
             Ok(output)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             Err(Denied)
         }
@@ -338,8 +338,8 @@ impl Workspace {
 
 fn validate(relative: &str) -> Result<()> {
     // Refuse all percent escapes rather than decoding a second time in another adapter.
-    // Colon also rejects drive letters and Windows alternate data streams; backslash
-    // rejects Windows/UNC separators on Linux. UTF-8 names otherwise remain byte-exact.
+    // Colon and backslash are forbidden by this fixed path grammar, rejecting drive-/UNC-like
+    // syntax independently of the host OS. UTF-8 names otherwise remain byte-exact.
     if relative.is_empty()
         || relative.len() > 4096
         || relative.starts_with('/')

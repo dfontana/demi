@@ -4,6 +4,8 @@ Start with [STATUS.md](../STATUS.md), choose the next dependency-ready ticket, a
 
 Authoritative design: [Architecture](ARCHITECTURE.md), [Security](SECURITY.md), [decisions](decisions/). Current scripted API reference: [BOOTSTRAP-CONTRACT.md](BOOTSTRAP-CONTRACT.md). Ticket format: one numbered file per bounded deliverable in [`tickets/`](tickets/).
 
+**Host scope: Linux and macOS only. Windows is explicitly out of scope** for implementations, CI and releases. macOS filesystem confinement/registered identity is still an implementation gap and must remain fail-closed pending a safe backend; current validation is Linux-only.
+
 ## Current state — Foundation validated
 
 **Phase 0 is complete (scripted scope only).** The implementation extends the scripted core/TUI with a durable invocation ledger and opt-in OpenAI adapter validated against local streaming fixtures. Schema 4 adds host-derived model authority, control operations and durable awaited-child wakeup; schema 5 adds owner-managed per-agent workspace grants and durable native read-call records. Schema 6 adds separate owner evidence for explicit interrupted-call closure, without replay or effect-outcome assertions. Schema 7 adds persisted opaque root/policy registrations and confirmed standalone owner grant/revoke configuration, with fail-closed pinned-identity reconstruction. A bounded read/list/search adapter is available only through the opt-in `Runtime::start_with_tools` library API; default `Runtime::start` and the CLI/TUI do not configure or expose filesystem access. Owner-configuration validation passed on 2026-10-14 with final Sol xhigh review CLEAN; the [handoff](research/read-tools.md#validation-evidence) retains an undiagnosed intermittent provider-test failure from an earlier run. Native owner APIs remain trusted-local, not authenticated RPC. There is no production Wasmtime host or complete coding workflow; ordinary notices never wake parents. See the [bootstrap contract](BOOTSTRAP-CONTRACT.md) for exact behavior.
@@ -35,7 +37,7 @@ Gates: first pass the read-only Wasmtime spike before any real unsafe tool; fini
 | [DMI-006](tickets/DMI-006-verified-streaming-provider.md) | One real provider behind typed streaming adapter | Done (local transport validation; opt-in live access) |
 | [DMI-007](tickets/DMI-007-effect-ledger-crash-matrix.md) | Durable invocation ledger and ambiguous-crash matrix | Done |
 | [DMI-008](tickets/DMI-008-safe-read-tools.md) | Audited read-only coding tools | In progress (library reads, interrupted-call closure and owner configuration delivered; output/ignore policy and CLI/TUI runtime enablement remain) |
-| [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Done (Linux library; opt-in read host consumer) |
+| [DMI-009](tickets/DMI-009-workspace-path-confinement.md) | Workspace/path and symlink confinement | Done (Linux library; opt-in read host consumer); macOS backend outstanding |
 | [DMI-010](tickets/DMI-010-approved-write-and-process-tools.md) | Approval-gated edits and process execution | Planned |
 | [DMI-011](tickets/DMI-011-bounded-scheduler-mail-acl.md) | Bounded scheduler, model delegation, mailbox authorization | Done (local host boundary) |
 | [DMI-012](tickets/DMI-012-context-search-compaction.md) | Searchable contexts and safe compaction | Planned |

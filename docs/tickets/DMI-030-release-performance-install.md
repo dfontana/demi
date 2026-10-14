@@ -11,7 +11,7 @@ Turn measured baselines into declared supported workload/resource budgets, produ
 
 ## Acceptance
 
-- Supported OS/target and install/update/remove paths are explicit; user data is backed up and never silently deleted.
+- Linux/macOS target architectures and install/update/remove paths are explicit; Windows and other host OSes are out of scope. User data is backed up and never silently deleted.
 - Clean install and upgrade tests preserve agent state; component ABI/package update failure rolls back registrations and reports actionable error.
 - Measured startup, DB/search/replay, native and semantic-view rendering latency/overhead, UI responsiveness, bounded agent concurrency, guest CPU/memory and install footprint are reported with environment/workload; only measured values are claimed. Proposed limits are set only after comparing a reproducible workload with DMI-018 baselines.
 - Direct and material transitive Rust dependencies have documented rationale, license, MSRV/platform and maintenance/security posture under ADR-0004; no unreviewed framework/orchestrator enters kernel contracts.

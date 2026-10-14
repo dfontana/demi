@@ -9,6 +9,7 @@
 
 ## Design constraints
 
+- Target Linux and macOS only. Windows is explicitly out of scope: do not add Windows-specific implementations, compatibility branches, CI lanes or packaging. Shared Unix APIs are preferred; OS-specific branches should distinguish Linux from macOS only. Keep missing macOS capabilities fail-closed and document them rather than claiming parity. Upstream lockfile entries for unsupported targets do not imply support.
 - The core must not depend on Ratatui, Rig, Wasmtime, or a specific provider. Use narrow host-neutral contracts. Keep native fallbacks.
 - Agents are durable records and in-process tasks. Never spawn agent subprocesses. Shell tools and MCP stdio servers are distinct, explicitly permissioned future subprocess use cases.
 - SQLite operations stay on the worker thread. Persist intent before external work; never hold a transaction across provider/tool/plugin/user waits. Fence results by run and generation.
