@@ -227,7 +227,7 @@ async fn v6_upgrade_preserves_agents_and_grants_and_malformed_migration_rolls_ba
         .unwrap();
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE workspace_registrations; PRAGMA user_version=6;"))
+    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE workspace_registrations; PRAGMA user_version=6;"))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -247,7 +247,7 @@ async fn v6_upgrade_preserves_agents_and_grants_and_malformed_migration_rolls_ba
     );
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE workspace_registrations; CREATE TABLE workspace_registrations(scope TEXT); PRAGMA user_version=6;")).await.unwrap();
+    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE workspace_registrations; CREATE TABLE workspace_registrations(scope TEXT); PRAGMA user_version=6;")).await.unwrap();
     db.close().await.unwrap();
     let failed = timeout(Duration::from_secs(5), async {
         loop {

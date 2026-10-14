@@ -97,15 +97,37 @@ pub(super) fn lookup(tx: &rusqlite::Connection, id: &str) -> Result<Option<Invoc
     }
     Ok(entry)
 }
+fn approval_bound(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
 fn current(tx: &Transaction<'_>, intent: &InvocationIntent) -> Result<bool> {
     active(tx, &intent.agent_id, &intent.run_id, intent.generation)
 }
 
-// Keep the first late observation. In particular, a later provider error cannot
-// erase evidence that a successful response was already observed.
-fn late_observation(tx: &Transaction<'_>, entry: &Invocation, evidence: &str) -> Result<()> {
+// Preserve the first observation, but make knowledge of success monotonic: an
+// earlier error must not hide later success from reconciliation. At most one
+// success marker is prepended, so repeated notifications cannot grow evidence.
+pub(super) fn late_observation(
+    tx: &Transaction<'_>,
+    entry: &Invocation,
+    evidence: &str,
+) -> Result<()> {
+    let evidence = match entry.evidence.as_deref() {
+        Some(previous)
+            if evidence.starts_with("late successful")
+                && !previous.starts_with("late successful") =>
+        {
+            format!("{evidence}; earlier observation: {previous}")
+        }
+        Some(previous) => previous.to_owned(),
+        None => evidence.to_owned(),
+    };
     tx.execute(
-        "UPDATE invocations SET state='unknown', evidence=coalesce(evidence, ?2) WHERE id=?1 AND state IN ('started','unknown')",
+        "UPDATE invocations SET state='unknown', evidence=?2 WHERE id=?1 AND state IN ('started','unknown')",
         params![entry.intent.id, evidence],
     )?;
     event(
@@ -234,6 +256,10 @@ impl Store {
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;
                 let entry = lookup(&tx, &id)?.context("unknown invocation")?;
+                ensure!(
+                    !approval_bound(&tx, &id)?,
+                    "approval-bound invocation requires approved dispatch"
+                );
                 ensure!(
                     current(&tx, &entry.intent)?,
                     "stale invocation cannot start"
@@ -370,6 +396,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             let entry = lookup(&tx, &id)?.context("unknown invocation")?;
+            ensure!(!approval_bound(&tx, &id)?, "approval-bound invocation requires approved completion");
             if matches!(entry.state, InvocationState::Succeeded | InvocationState::Failed | InvocationState::NotStarted | InvocationState::Cancelled) {
                 return Ok(false); // Never revise an operator's resolution with a late response.
             }
@@ -418,6 +445,10 @@ impl Store {
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;
                 let entry = lookup(&tx, &id)?.context("unknown invocation")?;
+                ensure!(
+                    !approval_bound(&tx, &id)?,
+                    "approval-bound invocation requires approved completion"
+                );
                 if matches!(
                     entry.state,
                     InvocationState::Succeeded

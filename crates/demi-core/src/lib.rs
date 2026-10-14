@@ -13,4 +13,7 @@ pub mod store;
 
 pub use model::*;
 pub use runtime::{Provider, Runtime, RuntimeConfig, ScriptedProvider, TurnOutcome, TurnResult};
-pub use store::{RootPolicy, RunAuthority, Store};
+pub use store::{
+    ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
+    RootPolicy, RunAuthority, Store,
+};

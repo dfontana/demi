@@ -1,7 +1,7 @@
 # DMI-010 — Approval-gated file edits and process execution
 
 - **Phase / priority:** 1 MVP safety gate / P0
-- **Status:** Planned
+- **Status:** In progress — schema-8 trusted-local durable approval gate and inert public-API fixtures implemented; no unsafe executor or UI. Parent validation passes; independent Sol xhigh review CLEAN after one fix round. [Contract, evidence and handoff](../research/approved-effects.md)
 - **Depends on:** [DMI-004](DMI-004-wasmtime-readonly-spike.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-008](DMI-008-safe-read-tools.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [ADR-0002](../decisions/0002-durability-and-effects.md)
 
@@ -16,6 +16,14 @@ Add explicit file-edit and bounded process tools. Writes present target/diff and
 - Workspace resolver is rechecked at commit/use; writes are atomic where safe and reject special files/symlink escape.
 - Process runs with minimal allowlisted environment, bounded output/time, cancellable process group, explicit cwd, and recorded ambiguous outcome. No provider secrets inherited.
 - Denied/aborted approval makes no tool effect; post-effect crash is `unknown`/reconciled, never silently rerun.
+
+## Initial bounded increment
+
+Implemented separate write/process effect grants (never inferred from reads), immutable exact request bytes plus unsafe ledger intent, trusted owner approve/deny, single-winner dispatch and run/grant-fenced intermediate completion. Generic ledger success/start cannot bypass approval-bound IDs. Cancellation, revoke/regrant and recovery preserve ambiguity; late-success evidence blocks contradictory reconciliation. No automatic replay, real writes/processes, typed path/diff/argv validation, parked runtime approval or UI. Trusted Store methods are not authenticated user-consent proof.
+
+Parent observed baseline **162** workspace tests; final Rust 1.96.1 fmt/strict workspace Clippy/**171** tests/build/PTY and Rust 1.89.0 **97** core tests pass. Nine approval fixtures cover exact-byte changes, denial, identity/kind/epoch fences, no child inheritance, malformed/boundary input, single-winner/idempotency, cancellation/late results, recovery and v7→v8 migration rollback/retained data. Independent selector-chosen Sol xhigh review of the complete increment against `47aac8a3` is **CLEAN** (two completed rounds / one fix round). Review R1 fixed an earlier late error masking later success evidence; regression coverage now verifies both observation orders and preserves the reconciliation/Retry block. Full ticket acceptance above remains open.
+
+**Next:** typed bounded file-edit preflight and exact owner-visible target/before-state/replacement/diff binding using the registered workspace capability, with inert tests for changed files, policy/path denials and stale approvals. Then implement audited commit-time-revalidated atomic writes and durable runtime/UI approval; process execution remains separately gated. See [handoff](../research/approved-effects.md).
 
 ## How to test
 

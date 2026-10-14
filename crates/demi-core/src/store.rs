@@ -18,10 +18,14 @@ use crate::model::{
     Agent, AgentState, Command, Event, Mail, Message, Receipt, SearchHit, Snapshot, Work,
 };
 
+mod approval;
 mod delegation;
 mod ledger;
 mod native;
 mod workspace_registry;
+pub use approval::{
+    ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
+};
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
@@ -460,7 +464,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=7).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=8).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -571,6 +575,19 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                 CHECK(length(descriptor) BETWEEN 1 AND 8192));
                 PRAGMA user_version=7;")?;
             tx.prepare("SELECT scope,root,descriptor FROM workspace_registrations LIMIT 0")?;
+        }
+        if version < 8 {
+            tx.execute_batch("CREATE TABLE effect_grants(agent_id TEXT NOT NULL REFERENCES agents(id),
+                    kind TEXT NOT NULL CHECK(kind IN ('write','process')), scope TEXT, epoch INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(agent_id,kind));
+                CREATE TABLE approvals(id TEXT PRIMARY KEY REFERENCES invocations(id),
+                    request BLOB NOT NULL CHECK(length(request) BETWEEN 1 AND 70000),
+                    kind TEXT NOT NULL CHECK(kind IN ('write','process')),
+                    scope TEXT NOT NULL, grant_epoch INTEGER NOT NULL,
+                    decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','approved','denied')));
+                PRAGMA user_version=8;")?;
+            tx.prepare("SELECT agent_id,kind,scope,epoch FROM effect_grants LIMIT 0")?;
+            tx.prepare("SELECT id,request,kind,scope,grant_epoch,decision FROM approvals LIMIT 0")?;
         }
         tx.commit()?;
         Ok(())
