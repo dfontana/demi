@@ -1,6 +1,7 @@
 //! Owner-only registration workflow; never used by the default CLI/TUI runtime.
-//! Stored policy v1 is explicit ignored prefixes plus protected built-ins only.
-//! No .gitignore parsing and no persisted secret redaction tokens.
+//! New registrations use policy v2: explicit ignored prefixes, protected built-ins, and
+//! confined per-operation `.gitignore` rules. V1 retains its original explicit-only semantics.
+//! Neither version persists secret redaction tokens or repository policy-file contents.
 use std::path::Path;
 
 use demi_core::{Store, store::WorkspaceRegistration};
@@ -83,10 +84,10 @@ pub async fn register(
             .to_owned();
         let workspace = Workspace::open(&path)?;
         let identity = workspace.root_identity()?;
-        ReadOnly::new(workspace, ignored.clone(), Vec::new())
+        ReadOnly::with_gitignore(workspace, ignored.clone(), Vec::new())
             .map_err(|_| anyhow::anyhow!("invalid ignored prefixes"))?;
         let descriptor = serde_json::to_string(&Descriptor {
-            version: 1,
+            version: 2,
             identity,
             ignored,
         })?;
@@ -126,7 +127,10 @@ pub async fn grant(store: &Store, agent: &str, scope: &str) -> anyhow::Result<()
 fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {
     let descriptor: Descriptor = serde_json::from_str(&registration.descriptor)
         .map_err(|_| anyhow::anyhow!("invalid workspace descriptor"))?;
-    anyhow::ensure!(descriptor.version == 1, "unsupported workspace policy");
+    anyhow::ensure!(
+        matches!(descriptor.version, 1 | 2),
+        "unsupported workspace policy"
+    );
     let root = Path::new(&registration.root);
     anyhow::ensure!(root.is_absolute(), "workspace root must be absolute");
     let workspace = Workspace::open(root)?;
@@ -135,7 +139,13 @@ fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {
         identity == descriptor.identity,
         "workspace root identity changed"
     );
-    let read_only = ReadOnly::new(workspace, descriptor.ignored, Vec::new())
-        .map_err(|_| anyhow::anyhow!("invalid workspace policy"))?;
+    // Never silently upgrade old scopes. V2 binds dynamic, confined .gitignore
+    // interpretation, not a snapshot of mutable repository rules.
+    let read_only = if descriptor.version == 1 {
+        ReadOnly::new(workspace, descriptor.ignored, Vec::new())
+    } else {
+        ReadOnly::with_gitignore(workspace, descriptor.ignored, Vec::new())
+    }
+    .map_err(|_| anyhow::anyhow!("invalid workspace policy"))?;
     Ok(read_only)
 }

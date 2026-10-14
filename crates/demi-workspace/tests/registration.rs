@@ -7,7 +7,7 @@ use demi_core::{
     provider::ProposedToolCall,
 };
 use demi_workspace::{
-    readonly::{Data, Request},
+    readonly::{Data, Error, Request},
     registration,
 };
 use tokio::time::{sleep, timeout};
@@ -210,6 +210,85 @@ async fn root_spelling_cannot_bypass_symlink_replacement_denial() {
 }
 
 #[tokio::test]
+async fn policy_versions_survive_reopen_without_silent_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("blocked.txt"), "fixture content").unwrap();
+    std::fs::write(root.join(".gitignore"), "blocked.txt\n").unwrap();
+    let db = dir.path().join("db.sqlite");
+    let store = Store::open(&db).await.unwrap();
+    let current = registration::register(&store, &root, vec![]).await.unwrap();
+    let mut descriptor: serde_json::Value = serde_json::from_str(&current.descriptor).unwrap();
+    assert_eq!(descriptor["version"], 2);
+    assert!(!current.descriptor.contains("blocked.txt"));
+    // The old adapter emitted this exact descriptor shape. Use the public Store
+    // API rather than mutating SQLite or relying on internal registration IDs.
+    descriptor["version"] = serde_json::json!(1);
+    let legacy = store
+        .register_workspace(root.to_str().unwrap(), &descriptor.to_string())
+        .await
+        .unwrap();
+    assert_ne!(current.scope, legacy.scope);
+    drop(store);
+    let store = reopen(&db).await;
+    assert_eq!(
+        store
+            .registered_workspace(&legacy.scope)
+            .await
+            .unwrap()
+            .descriptor,
+        legacy.descriptor
+    );
+    assert_eq!(
+        store
+            .registered_workspace(&current.scope)
+            .await
+            .unwrap()
+            .descriptor,
+        current.descriptor
+    );
+    let current_read = registration::reconstruct(&store, &current.scope)
+        .await
+        .unwrap();
+    let legacy_read = registration::reconstruct(&store, &legacy.scope)
+        .await
+        .unwrap();
+    let read = |capability: &demi_workspace::readonly::ReadOnly| {
+        capability.execute(
+            "public-api-call",
+            Request::ReadFile {
+                path: "blocked.txt".into(),
+                max_bytes: 128,
+            },
+            &AtomicBool::new(false),
+        )
+    };
+    assert_eq!(read(&current_read), Err(Error::Denied));
+    assert_eq!(
+        read(&legacy_read).unwrap().data,
+        Data::Text {
+            text: "fixture content".into()
+        }
+    );
+    // V2 intentionally observes repository rules afresh, without rebinding the
+    // opaque scope, changing its descriptor, or mutating grants.
+    std::fs::write(root.join(".gitignore"), "!blocked.txt\n").unwrap();
+    assert!(read(&current_read).is_ok());
+    std::fs::write(root.join(".gitignore"), "[malformed\n").unwrap();
+    assert_eq!(read(&current_read), Err(Error::Limit));
+    assert!(read(&legacy_read).is_ok());
+    assert_eq!(
+        store
+            .registered_workspace(&current.scope)
+            .await
+            .unwrap()
+            .descriptor,
+        current.descriptor
+    );
+}
+
+#[tokio::test]
 async fn malformed_or_unsupported_saved_policy_never_reconstructs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -231,7 +310,7 @@ async fn malformed_or_unsupported_saved_policy_never_reconstructs() {
     let mut descriptors = vec!["{".to_owned()];
     // Keep all other fields valid so each rejection exercises the intended check.
     for (pointer, replacement) in [
-        ("/version", serde_json::json!(2)),
+        ("/version", serde_json::json!(3)),
         ("/ignored", serde_json::json!(["../escape"])),
         (
             "/identity/boot",

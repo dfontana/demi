@@ -113,6 +113,10 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
         String::from_utf8_lossy(&created.stderr)
     );
     let value: serde_json::Value = serde_json::from_str(&stdout(&created)).unwrap();
+    let descriptor: serde_json::Value =
+        serde_json::from_str(value["descriptor"].as_str().unwrap()).unwrap();
+    assert_eq!(descriptor["version"], 2);
+    assert_eq!(descriptor["ignored"], serde_json::json!(["ignored"]));
     let scope = value["scope"].as_str().unwrap();
     assert!(scope.starts_with("ws-"));
     let listed = reg(&["list-workspaces"]);

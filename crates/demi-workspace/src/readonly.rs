@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Workspace;
+use crate::{Workspace, gitignore_policy::Policy};
 
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -81,13 +81,35 @@ pub struct ReadOnly {
     workspace: Workspace,
     ignored: Vec<String>,
     secrets: Vec<String>,
+    gitignore: bool,
 }
 
 impl ReadOnly {
+    /// Legacy v1: protected built-ins and explicit prefixes only; never reads `.gitignore`.
     pub fn new(
         workspace: Workspace,
         ignored: Vec<String>,
         secrets: Vec<String>,
+    ) -> Result<Self, Error> {
+        Self::construct(workspace, ignored, secrets, false)
+    }
+
+    /// V2: additionally applies confined, bounded `.gitignore` files on each execute.
+    /// An ignored parent cannot be re-enabled by a child negation; protected paths,
+    /// explicit ignores and secrets always take precedence. Policy failures fail closed.
+    pub fn with_gitignore(
+        workspace: Workspace,
+        ignored: Vec<String>,
+        secrets: Vec<String>,
+    ) -> Result<Self, Error> {
+        Self::construct(workspace, ignored, secrets, true)
+    }
+
+    fn construct(
+        workspace: Workspace,
+        ignored: Vec<String>,
+        secrets: Vec<String>,
+        gitignore: bool,
     ) -> Result<Self, Error> {
         if ignored.len() > 64
             || secrets.len() > 32
@@ -102,6 +124,7 @@ impl ReadOnly {
             workspace,
             ignored,
             secrets,
+            gitignore,
         })
     }
 
@@ -121,17 +144,20 @@ impl ReadOnly {
             return Err(Error::InvalidArguments);
         }
         check_cancel(cancelled)?;
+        let mut policy = self
+            .gitignore
+            .then(|| Policy::new(&self.workspace, cancelled));
         let data = match request {
             Request::ReadFile { path, max_bytes } => {
                 if max_bytes == 0 || max_bytes > MAX_FILE_BYTES {
                     return Err(Error::InvalidArguments);
                 }
                 Data::Text {
-                    text: self.read(&path, max_bytes)?,
+                    text: self.read(&path, max_bytes, &mut policy)?,
                 }
             }
             Request::ListFiles { path, max_depth } => Data::Files {
-                paths: self.files(&path, max_depth, cancelled)?,
+                paths: self.files(&path, max_depth, cancelled, &mut policy)?,
             },
             Request::Search {
                 path,
@@ -147,7 +173,7 @@ impl ReadOnly {
                 {
                     return Err(Error::InvalidArguments);
                 }
-                let files = self.files(&path, max_depth, cancelled)?;
+                let files = self.files(&path, max_depth, cancelled, &mut policy)?;
                 let mut hits = Vec::new();
                 let mut skipped_files = 0;
                 let mut bytes = 0;
@@ -158,7 +184,7 @@ impl ReadOnly {
                     if bytes > MAX_SCAN_BYTES {
                         return Err(Error::Limit);
                     }
-                    let text = match self.read(&path, MAX_FILE_BYTES) {
+                    let text = match self.read(&path, MAX_FILE_BYTES, &mut policy) {
                         Ok(text) => text,
                         Err(Error::Denied | Error::Binary) => {
                             skipped_files += 1;
@@ -202,8 +228,18 @@ impl ReadOnly {
         Ok(reply)
     }
 
-    fn read(&self, path: &str, max_bytes: usize) -> Result<String, Error> {
+    fn read(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        policy: &mut Option<Policy<'_>>,
+    ) -> Result<String, Error> {
         if !self.allowed(path) {
+            return Err(Error::Denied);
+        }
+        if let Some(policy) = policy
+            && !policy.permits(path, false)?
+        {
             return Err(Error::Denied);
         }
         let bytes = self
@@ -290,11 +326,17 @@ impl ReadOnly {
         start: &str,
         max_depth: usize,
         cancelled: &AtomicBool,
+        policy: &mut Option<Policy<'_>>,
     ) -> Result<Vec<String>, Error> {
         if max_depth > 8 {
             return Err(Error::InvalidArguments);
         }
         if !start.is_empty() && !self.allowed(start) {
+            return Err(Error::Denied);
+        }
+        if let Some(policy) = policy
+            && !policy.permits(start, true)?
+        {
             return Err(Error::Denied);
         }
         let mut directories = vec![(start.to_owned(), 0)];
@@ -305,6 +347,9 @@ impl ReadOnly {
             visited += 1;
             if visited > MAX_DIRECTORIES {
                 return Err(Error::Limit);
+            }
+            if let Some(policy) = policy.as_mut() {
+                policy.load_directory(&directory)?;
             }
             let entries = self
                 .workspace
@@ -317,6 +362,11 @@ impl ReadOnly {
                     format!("{directory}/{}", entry.name)
                 };
                 if !self.allowed(&path) {
+                    continue;
+                }
+                if let Some(policy) = policy.as_mut()
+                    && !policy.permits(&path, entry.directory)?
+                {
                     continue;
                 }
                 if entry.directory {
@@ -339,7 +389,7 @@ impl ReadOnly {
     }
 }
 
-fn check_cancel(cancelled: &AtomicBool) -> Result<(), Error> {
+pub(super) fn check_cancel(cancelled: &AtomicBool) -> Result<(), Error> {
     if cancelled.load(Ordering::Relaxed) {
         Err(Error::Cancelled)
     } else {

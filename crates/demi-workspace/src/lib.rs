@@ -8,6 +8,8 @@
 //! On macOS, Linux kernels without `openat2`, or hosts without a real
 //! `/proc/self/fd` procfs, opening a root fails closed.
 
+mod gitignore_policy;
+
 pub mod host;
 pub mod readonly;
 pub mod registration;

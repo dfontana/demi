@@ -25,6 +25,7 @@ const SCOPE: &str = "workspace-scope";
 const SOURCE_SECRET: &str = "synthetic-workspace-key-do-not-leak";
 const PROTECTED_DATA: &str = "PROTECTED_FILE_SENTINEL_DO_NOT_LEAK";
 const OUTSIDE_DATA: &str = "OUTSIDE_FILE_SENTINEL_DO_NOT_LEAK";
+const GITIGNORE_DENIED_DATA: &str = "GITIGNORE_FILE_SENTINEL_DO_NOT_LEAK";
 
 #[derive(Default)]
 struct ProviderObservations {
@@ -36,6 +37,8 @@ struct NativeFixtureProvider {
     root_id: String,
     child_id: String,
     observations: Arc<ProviderObservations>,
+    registered: bool,
+    root_rounds: usize,
 }
 
 impl NativeFixtureProvider {
@@ -75,12 +78,12 @@ impl NativeFixtureProvider {
                 1 => Self::call(
                     "root-list-1",
                     "list_files",
-                    json!({"path":"src","max_depth":1}),
+                    json!({"path":"","max_depth":2}),
                 ),
                 2 => Self::call(
                     "root-search-1",
                     "search",
-                    json!({"path":"src","query":"needle","max_depth":0,"max_hits":4}),
+                    json!({"path":"","query":"needle","max_depth":2,"max_hits":4}),
                 ),
                 3 => Self::call(
                     "root-scope-injection-1",
@@ -96,6 +99,11 @@ impl NativeFixtureProvider {
                     "root-outside-1",
                     "read_file",
                     json!({"path":"../outside.txt","max_bytes":1024}),
+                ),
+                6 if self.registered => Self::call(
+                    "root-gitignored-1",
+                    "read_file",
+                    json!({"path":"blocked/sentinel.txt","max_bytes":1024}),
                 ),
                 _ => return None,
             })
@@ -161,6 +169,7 @@ impl Provider for NativeFixtureProvider {
             // Keep the child-completion notification out of the middle of the root's
             // assistant-call/tool-result pair; the child remains ungranted either way.
             let root_id = self.root_id.clone();
+            let root_rounds = self.root_rounds;
             let observations = self.observations.clone();
             if timeout(Duration::from_secs(6), async move {
                 loop {
@@ -169,7 +178,7 @@ impl Provider for NativeFixtureProvider {
                         .lock()
                         .expect("provider step lock")
                         .get(&root_id)
-                        .is_some_and(|step| *step >= 7);
+                        .is_some_and(|step| *step >= root_rounds);
                     if root_finished {
                         break;
                     }
@@ -331,6 +340,22 @@ async fn native_reads_end_to_end(registered: bool) {
     let outside_file = temp.path().join("outside.txt");
     let database = temp.path().join("state.sqlite");
     create_workspace(&workspace_root, &outside_file);
+    if registered {
+        fs::write(workspace_root.join(".gitignore"), "*.txt\nblocked/\n").unwrap();
+        fs::write(workspace_root.join("src/.gitignore"), "!allowed.txt\n").unwrap();
+        fs::write(
+            workspace_root.join("src/allowed.txt"),
+            "needle allowed by nested negation\n",
+        )
+        .unwrap();
+        fs::create_dir_all(workspace_root.join("blocked")).unwrap();
+        fs::write(workspace_root.join("blocked/.gitignore"), "!sentinel.txt\n").unwrap();
+        fs::write(
+            workspace_root.join("blocked/sentinel.txt"),
+            format!("needle {GITIGNORE_DENIED_DATA}\n"),
+        )
+        .unwrap();
+    }
 
     let store = Store::open(&database).await.unwrap();
     let (scope, host) = if registered {
@@ -398,11 +423,14 @@ async fn native_reads_end_to_end(registered: bool) {
         .await
         .unwrap();
 
+    let expected_root_rounds = if registered { 8 } else { 7 };
     let observations = Arc::new(ProviderObservations::default());
     let provider = Arc::new(NativeFixtureProvider {
         root_id: root_id.clone(),
         child_id: child_id.clone(),
         observations: observations.clone(),
+        registered,
+        root_rounds: expected_root_rounds,
     });
     let runtime = Runtime::start_with_tools(
         store.clone(),
@@ -417,8 +445,17 @@ async fn native_reads_end_to_end(registered: bool) {
     .unwrap();
 
     // Root performs read/list/search, then exercises malformed authority injection and both
-    // protected and outside paths. The child first receives a paired grant denial.
-    wait_until_quiet(&store, &root_id, &child_id, &observations, 7, 2).await;
+    // protected and outside paths. Registered coverage also probes a gitignored file beneath an
+    // ignored parent. The child first receives a paired grant denial.
+    wait_until_quiet(
+        &store,
+        &root_id,
+        &child_id,
+        &observations,
+        expected_root_rounds,
+        2,
+    )
+    .await;
     if registered {
         demi_workspace::registration::grant(&store, &child_id, &scope)
             .await
@@ -440,7 +477,15 @@ async fn native_reads_end_to_end(registered: bool) {
         )
         .await
         .unwrap();
-    wait_until_quiet(&store, &root_id, &child_id, &observations, 7, 4).await;
+    wait_until_quiet(
+        &store,
+        &root_id,
+        &child_id,
+        &observations,
+        expected_root_rounds,
+        4,
+    )
+    .await;
     runtime.shutdown().await.unwrap();
 
     // Close and reopen the database to prove the invocation ledger and exact tool pairs are
@@ -479,7 +524,8 @@ async fn native_reads_end_to_end(registered: bool) {
 
     let root_results = tool_result_ids(&root_messages).1;
     let child_results = tool_result_ids(&child_messages).1;
-    assert_eq!(root_results.len(), 6);
+    let expected_root_tool_calls = if registered { 7 } else { 6 };
+    assert_eq!(root_results.len(), expected_root_tool_calls);
     assert_eq!(child_results.len(), 2);
     for call_id in ["root-read-1", "root-list-1", "root-search-1"] {
         assert!(
@@ -489,11 +535,31 @@ async fn native_reads_end_to_end(registered: bool) {
         let wrapped: Value = serde_json::from_str(&root_results[call_id].text).unwrap();
         assert!(wrapped["untrusted"].as_bool().unwrap());
     }
+    let expected_visible_paths = if registered {
+        vec!["src/allowed.txt", "src/lib.rs"]
+    } else {
+        vec!["src/lib.rs"]
+    };
     let listed: Value = serde_json::from_str(&root_results["root-list-1"].text).unwrap();
-    assert_eq!(listed["data"]["data"]["paths"][0], "src/lib.rs");
+    assert_eq!(
+        listed["data"]["data"]["paths"],
+        json!(expected_visible_paths),
+        "listing filters ignored files and never exposes .gitignore files"
+    );
     let searched: Value = serde_json::from_str(&root_results["root-search-1"].text).unwrap();
-    assert_eq!(searched["data"]["data"]["hits"][0]["path"], "src/lib.rs");
-    assert_eq!(searched["data"]["data"]["hits"][0]["line"], 1);
+    let expected_search_hits = if registered {
+        json!([
+            {"path":"src/allowed.txt","line":1,"text":"needle allowed by nested negation"},
+            {"path":"src/lib.rs","line":1,"text":"pub fn needle() {}"}
+        ])
+    } else {
+        json!([{"path":"src/lib.rs","line":1,"text":"pub fn needle() {}"}])
+    };
+    assert_eq!(
+        searched["data"]["data"]["hits"], expected_search_hits,
+        "search honors nested negation while pruning ignored parents"
+    );
+    assert_eq!(searched["data"]["data"]["skipped_files"], 0);
     assert_eq!(
         serde_json::from_str::<Value>(&root_results["root-scope-injection-1"].text).unwrap()["error"],
         "invalid_arguments"
@@ -509,6 +575,12 @@ async fn native_reads_end_to_end(registered: bool) {
             "denied"
         );
     }
+    if registered {
+        assert_eq!(
+            serde_json::from_str::<Value>(&root_results["root-gitignored-1"].text).unwrap()["error"],
+            "denied"
+        );
+    }
 
     let observations = observations.requests.lock().unwrap().clone();
     let root_requests: Vec<_> = observations
@@ -521,7 +593,7 @@ async fn native_reads_end_to_end(registered: bool) {
         .collect();
     assert_eq!(
         root_requests.len(),
-        7,
+        expected_root_rounds,
         "failures must not stop the supervisor"
     );
     assert_eq!(child_requests.len(), 4);
@@ -576,10 +648,21 @@ async fn native_reads_end_to_end(registered: bool) {
             "paired failure {call_id} should be present in later provider context"
         );
     }
+    if registered {
+        assert!(
+            result_in_provider_context(&observations, &root_id, "root-gitignored-1").is_some(),
+            "gitignore denial should be paired in provider context"
+        );
+    }
 
     let all_provider_data = serde_json::to_string(&observations).unwrap();
     let all_transcript_data = serde_json::to_string(&[root_messages, child_messages]).unwrap();
-    for denied_data in [SOURCE_SECRET, PROTECTED_DATA, OUTSIDE_DATA] {
+    for denied_data in [
+        SOURCE_SECRET,
+        PROTECTED_DATA,
+        OUTSIDE_DATA,
+        GITIGNORE_DENIED_DATA,
+    ] {
         assert!(!all_provider_data.contains(denied_data));
         assert!(!all_transcript_data.contains(denied_data));
     }
@@ -598,8 +681,27 @@ async fn native_reads_end_to_end(registered: bool) {
         assert_native_reply_invocation_id(&root_results[call_id], &root_invocations);
     }
     assert_native_reply_invocation_id(&child_results["child-granted-1"], &child_invocations);
-    assert_eq!(root_native.len(), 6);
-    for (target, count) in [("read_file", 4), ("list_files", 1), ("search", 1)] {
+    if registered {
+        let ignored_invocation = root_native
+            .iter()
+            .find(|entry| {
+                entry
+                    .native_call
+                    .as_ref()
+                    .is_some_and(|call| call.call_id == "root-gitignored-1")
+            })
+            .expect("gitignored read is recorded in the reopened native ledger");
+        assert_eq!(ignored_invocation.state, InvocationState::Succeeded);
+        let outcome = ignored_invocation.native_call.as_ref().unwrap();
+        assert_eq!(outcome.status, "error");
+        assert_eq!(outcome.error.as_deref(), Some("denied"));
+    }
+    assert_eq!(root_native.len(), expected_root_tool_calls);
+    for (target, count) in [
+        ("read_file", if registered { 5 } else { 4 }),
+        ("list_files", 1),
+        ("search", 1),
+    ] {
         assert_eq!(
             root_native
                 .iter()
@@ -614,7 +716,7 @@ async fn native_reads_end_to_end(registered: bool) {
             .iter()
             .filter(|entry| entry.state == InvocationState::Succeeded)
             .count(),
-        5
+        if registered { 6 } else { 5 }
     );
     assert_eq!(
         root_native
