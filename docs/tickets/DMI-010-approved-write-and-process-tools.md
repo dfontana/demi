@@ -1,7 +1,7 @@
 # DMI-010 — Approval-gated file edits and process execution
 
 - **Phase / priority:** 1 MVP safety gate / P0
-- **Status:** In progress — core-only parked approval/dispatch/result lifecycle is parent-validated and independently reviewed CLEAN (212 workspace / 118 core MSRV tests). Schema-8 preflight/writer remain separately accepted within their narrow contracts. No typed argument mapping, writer/runtime integration, runtime/CLI/model-facing write offer, owner decision UI or process executor. [Contract, evidence and handoff](../research/approved-effects.md)
+- **Status:** In progress — core-only parked approval/dispatch/result lifecycle is parent-validated and independently reviewed CLEAN (212 workspace / 118 core MSRV tests). Schema-8 preflight/writer remain separately accepted within their narrow contracts. The subsequent inert typed proposal mapper/revalidation passes 219 workspace / 118 core MSRV tests and independent Sol xhigh review CLEAN. No writer/runtime integration, runtime/CLI/model-facing write offer, owner decision UI or process executor. [Contract, evidence and handoff](../research/approved-effects.md)
 - **Depends on:** [DMI-004](DMI-004-wasmtime-readonly-spike.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-008](DMI-008-safe-read-tools.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [ADR-0002](../decisions/0002-durability-and-effects.md)
 
@@ -67,7 +67,13 @@ Sol xhigh implemented eight public-API fixtures; parent reproduced and fixed a s
 
 Fresh independent selector-chosen `openai-codex/gpt-6.1-sol` xhigh review of the complete increment against `cbfba2c3`: **CLEAN**, one round / zero fix rounds. No live provider, credentials or macOS execution; unchanged spikes not rerun. This accepts the core-only lifecycle, not the full ticket or runtime writes.
 
-**Next bounded action:** implement trusted-host typed model-argument-to-preflight mapping with fresh revalidation, still inert and unoffered. Then separately connect the writer/result lifecycle and validate runtime scheduling and owner decision UI/integration gates. Keep ordinary atomic-save/no-strict-CAS limits, runtime writes disabled, processes separately consented, and DMI-010 in progress.
+## Inert typed proposal mapping — 2026-10-15 (accepted)
+
+jj change `uqykutpz`, based on `6d0be59e`, adds trusted `file_edit::model::{preflight_proposal, park_proposal, revalidate_parked}`. Host scope/approval ID remain separate from model `path`/`replacement` strings and provider IDs. Strict bounded object parsing, persisted proposal/request correspondence and fresh registered observation are tested without executing a writer, deciding approval or enabling tools. Revalidation remains observation after a fence, not authorization. Public lookup pages precede the parked intent and may scan all earlier history. [Contract](../research/approved-effects.md#trusted-host-typed-file-edit-proposal-mapping-inert-dmi-010-increment).
+
+Sol xhigh implemented five fixtures; parent reproduced/fixed positional-array acceptance at preflight and added two boundary/history/privacy fixtures. Luna max updated behavior docs. Parent baseline **212** workspace tests; final Rust 1.96.1 fmt/strict Clippy/**219** workspace tests/build/PTY and Rust 1.89.0 **118** core tests pass. Independent selector-chosen `openai-codex/gpt-6.1-sol` xhigh review against `6d0be59e`: **CLEAN**, one round / zero fixes. No live provider, credentials, macOS execution or unchanged spike reruns. Historical provider intermittency was not observed or diagnosed. [Evidence](../../STATUS.md#inert-typed-proposal-mapping--2026-10-15-accepted).
+
+**Next bounded action:** separately connect the writer/parked-result lifecycle in a library-only increment; then validate runtime scheduling and owner decision UI/integration gates. Keep ordinary atomic-save/no-strict-CAS limits, runtime writes disabled, processes separately consented, and DMI-010 in progress.
 
 ## How to test
 

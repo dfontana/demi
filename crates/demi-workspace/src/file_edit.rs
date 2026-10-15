@@ -5,6 +5,10 @@
 //! of a pinned Linux root only, existing nonempty UTF-8 single-link regular files,
 //! plain mode/ownership and no extended attributes. No create/delete, nested edit,
 //! patch, process execution, runtime model offer or frontend is installed.
+
+/// Trusted-host mapping of a single untrusted provider proposal to an inert edit.
+/// No model-facing definition or runtime dispatch is installed.
+pub mod model;
 #[cfg(target_os = "linux")]
 use demi_core::EffectKind;
 use demi_core::{ApprovalRequest, ApprovedDispatch, Store};
@@ -24,6 +28,7 @@ use std::{io::Write, os::fd::OwnedFd};
 pub const MAX_EDIT_BYTES: usize = 512;
 pub const MAX_APPROVAL_BYTES: usize = 16 * 1024;
 pub const VERSION: &str = "demi-file-replace-v1";
+const OPERATION: &str = "replace_existing_file";
 
 /// Caller-supplied proposal. Scope is intentionally absent: it must come from a saved
 /// registration and cannot be taken from an arbitrary ReadOnly capability.
@@ -114,7 +119,7 @@ fn valid_target(path: &str) -> bool {
 fn decode(request: &ApprovalRequest) -> anyhow::Result<Parameters> {
     anyhow::ensure!(
         request.kind == EffectKind::Write
-            && request.operation == "replace_existing_file"
+            && request.operation == OPERATION
             && request.version == VERSION
             && valid_field(&request.scope)
             && valid_field(&request.invocation_id)
@@ -194,7 +199,7 @@ pub async fn preflight(
             let request = ApprovalRequest {
                 invocation_id: edit.invocation_id,
                 kind: EffectKind::Write,
-                operation: "replace_existing_file".into(),
+                operation: OPERATION.into(),
                 target: edit.path,
                 parameters: serde_json::to_vec(&params)?,
                 version: VERSION.into(),
