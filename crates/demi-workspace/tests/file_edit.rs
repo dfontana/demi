@@ -86,6 +86,356 @@ async fn reopen(path: &Path) -> Store {
     .unwrap()
 }
 
+async fn grant_write(store: &Store, scope: &str) {
+    let agent = store
+        .execute(
+            "preflight-agent",
+            Command::CreateRoot {
+                name: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .set_effect_grant(&agent, EffectKind::Write, Some(scope))
+        .await
+        .unwrap();
+}
+async fn dispatch(
+    store: &Store,
+    scope: &str,
+    authority: &RunAuthority,
+    id: &str,
+    path: &str,
+    content: &[u8],
+) -> demi_core::ApprovedDispatch {
+    let request = edit(store, scope, id, path, content).await;
+    store
+        .prepare_approval(authority, request.clone())
+        .await
+        .unwrap();
+    store
+        .decide_approval(authority, id, ApprovalDecision::Approved)
+        .await
+        .unwrap();
+    store
+        .start_approved_effect(authority, &request)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn atomic_writer_consumes_receipt_and_preserves_simple_mode() {
+    let (_temp, root, store, scope, authority) = fixture().await;
+    let file = root.join("file");
+    fs::write(&file, b"before").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    grant_write(&store, &scope).await;
+    let request = edit(
+        &store,
+        &scope,
+        "non-conventional invocation ID",
+        "file",
+        b"after",
+    )
+    .await;
+    store
+        .prepare_approval(&authority, request.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .start_approved_effect(&authority, &request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .decide_approval(
+            &authority,
+            &request.invocation_id,
+            ApprovalDecision::Approved,
+        )
+        .await
+        .unwrap();
+    let receipt = store
+        .start_approved_effect(&authority, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.approved_dispatch_live(&receipt).await.unwrap());
+    file_edit::write_approved(&store, receipt).await.unwrap();
+    unchanged(&root, "file", b"after");
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        store
+            .approval(&request.invocation_id)
+            .await
+            .unwrap()
+            .invocation_state,
+        InvocationState::Succeeded
+    );
+    assert!(
+        store
+            .start_approved_effect(&authority, &request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn writer_rejects_stale_grants_cancel_and_changed_file_or_policy() {
+    for scenario in [
+        "revoke", "cancel", "content", "policy", "root", "mode", "nested",
+    ] {
+        let (temp, root, store, scope, authority) = fixture().await;
+        let target = if scenario == "nested" {
+            fs::create_dir(root.join("sub")).unwrap();
+            "sub/file"
+        } else {
+            "file"
+        };
+        fs::write(root.join(target), b"before").unwrap();
+        grant_write(&store, &scope).await;
+        let receipt = dispatch(&store, &scope, &authority, "unique-id", target, b"after").await;
+        match scenario {
+            "revoke" => {
+                let agent = store
+                    .execute(
+                        "preflight-agent",
+                        Command::CreateRoot {
+                            name: "fixture".into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .agent_id;
+                store
+                    .set_effect_grant(&agent, EffectKind::Write, Some(&scope))
+                    .await
+                    .unwrap();
+                assert!(!store.approved_dispatch_live(&receipt).await.unwrap());
+            }
+            "cancel" => {
+                let agent = store
+                    .execute(
+                        "preflight-agent",
+                        Command::CreateRoot {
+                            name: "fixture".into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .agent_id;
+                store
+                    .execute("cancel-writer", Command::Cancel { target_id: agent })
+                    .await
+                    .unwrap();
+            }
+            "content" => fs::write(root.join(target), b"changed!").unwrap(),
+            "policy" => fs::write(root.join(".gitignore"), b"file\n").unwrap(),
+            "root" => {
+                fs::rename(&root, temp.path().join("moved-root")).unwrap();
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join(target), b"before").unwrap();
+            }
+            "mode" => {
+                fs::set_permissions(root.join(target), fs::Permissions::from_mode(0o444)).unwrap()
+            }
+            _ => {}
+        }
+        let error = file_edit::write_approved(&store, receipt)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "approved write failed; outcome unknown",
+            "{scenario}"
+        );
+        unchanged(
+            &root,
+            target,
+            if scenario == "content" {
+                b"changed!"
+            } else {
+                b"before"
+            },
+        );
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".demi-write-"))
+                .count(),
+            0
+        );
+        assert_eq!(
+            store.approval("unique-id").await.unwrap().invocation_state,
+            InvocationState::Unknown
+        );
+    }
+}
+
+#[tokio::test]
+async fn writer_requires_exact_write_receipt_and_started_recovery_remains_unknown() {
+    let (temp, root, store, scope, authority) = fixture().await;
+    fs::write(root.join("f"), b"before").unwrap();
+    let request = edit(&store, &scope, "denied", "f", b"after").await;
+    store
+        .prepare_approval(&authority, request.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .decide_approval(&authority, "denied", ApprovalDecision::Approved)
+            .await
+            .is_err()
+    );
+    store
+        .decide_approval(&authority, "denied", ApprovalDecision::Denied)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .start_approved_effect(&authority, &request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    grant_write(&store, &scope).await;
+    let receipt = dispatch(&store, &scope, &authority, "fresh", "f", b"after").await;
+    let other = Store::open(&temp.path().join("other.sqlite"))
+        .await
+        .unwrap();
+    assert!(other.approved_dispatch_live(&receipt).await.is_err());
+    assert!(other.fail_approved_effect(&receipt).await.is_err());
+    assert!(file_edit::write_approved(&other, receipt).await.is_err());
+    drop(other);
+    // Receipt consumed without effect; restart still treats durable start as unknown.
+    drop(authority);
+    drop(store);
+    let store = reopen(&temp.path().join("store.sqlite")).await;
+    store.recover().await.unwrap();
+    assert_eq!(
+        store.approval("fresh").await.unwrap().invocation_state,
+        InvocationState::Unknown
+    );
+    unchanged(&root, "f", b"before");
+}
+
+#[tokio::test]
+async fn writer_rejects_replaced_targets_and_unsupported_mode_without_effect() {
+    for scenario in ["new-inode", "symlink", "special-mode"] {
+        let (_temp, root, store, scope, authority) = fixture().await;
+        let path = root.join("f");
+        fs::write(&path, b"before").unwrap();
+        grant_write(&store, &scope).await;
+        let receipt = dispatch(&store, &scope, &authority, "mutated", "f", b"after").await;
+        match scenario {
+            "new-inode" => {
+                fs::rename(&path, root.join("old")).unwrap();
+                fs::write(&path, b"before").unwrap();
+            }
+            "symlink" => {
+                fs::rename(&path, root.join("old")).unwrap();
+                symlink("old", &path).unwrap();
+            }
+            _ => fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap(),
+        }
+        assert!(
+            file_edit::write_approved(&store, receipt).await.is_err(),
+            "{scenario}"
+        );
+        unchanged(&root, "f", b"before");
+        assert_eq!(
+            store.approval("mutated").await.unwrap().invocation_state,
+            InvocationState::Unknown
+        );
+    }
+    // A specially-moded target is not silently normalized by the writer.
+    let (_temp, root, store, scope, authority) = fixture().await;
+    fs::write(root.join("f"), b"before").unwrap();
+    fs::set_permissions(root.join("f"), fs::Permissions::from_mode(0o4755)).unwrap();
+    grant_write(&store, &scope).await;
+    let receipt = dispatch(&store, &scope, &authority, "special", "f", b"after").await;
+    assert!(file_edit::write_approved(&store, receipt).await.is_err());
+    unchanged(&root, "f", b"before");
+}
+
+#[tokio::test]
+async fn writer_rejects_extended_metadata_when_available() {
+    let (_temp, root, store, scope, authority) = fixture().await;
+    let path = root.join("f");
+    fs::write(&path, b"before").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    if rustix::fs::fsetxattr(
+        &file,
+        "user.demi.fixture",
+        b"owner-metadata",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_err()
+    {
+        return; // Fixture filesystem lacks user xattrs; metadata rejection still applies.
+    }
+    grant_write(&store, &scope).await;
+    let receipt = dispatch(&store, &scope, &authority, "metadata", "f", b"after").await;
+    assert!(file_edit::write_approved(&store, receipt).await.is_err());
+    unchanged(&root, "f", b"before");
+    assert_eq!(
+        store.approval("metadata").await.unwrap().invocation_state,
+        InvocationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn process_receipt_cannot_be_used_as_a_write_receipt() {
+    let (_temp, root, store, scope, authority) = fixture().await;
+    fs::write(root.join("f"), b"before").unwrap();
+    let mut forged = edit(&store, &scope, "not-a-write", "f", b"after").await;
+    forged.kind = EffectKind::Process;
+    let agent = store
+        .execute(
+            "preflight-agent",
+            Command::CreateRoot {
+                name: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .set_effect_grant(&agent, EffectKind::Process, Some(&scope))
+        .await
+        .unwrap();
+    store
+        .prepare_approval(&authority, forged.clone())
+        .await
+        .unwrap();
+    store
+        .decide_approval(
+            &authority,
+            &forged.invocation_id,
+            ApprovalDecision::Approved,
+        )
+        .await
+        .unwrap();
+    let receipt = store
+        .start_approved_effect(&authority, &forged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(file_edit::write_approved(&store, receipt).await.is_err());
+    unchanged(&root, "f", b"before");
+}
+
 #[tokio::test]
 async fn exact_bytes_diff_and_inert_core_gate_across_reopen() {
     let (temp, root, store, scope, prep_authority) = fixture().await;

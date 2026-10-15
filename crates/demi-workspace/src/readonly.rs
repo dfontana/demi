@@ -311,6 +311,16 @@ impl ReadOnly {
             .map_err(|_| Error::Denied)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_writer_root(&self) -> crate::Result<std::os::fd::OwnedFd> {
+        self.workspace.edit_directory()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_supported_mode(&self, path: &str) -> crate::Result<(u32, u32, u32)> {
+        self.workspace.edit_supported_mode(path)
+    }
+
     fn allowed(&self, path: &str) -> bool {
         if crate::validate(path).is_err() {
             return false;

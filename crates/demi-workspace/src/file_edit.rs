@@ -1,18 +1,22 @@
-//! Trusted-local, inert file-edit observation for schema-8 approvals. No file writes,
-//! approval decisions, dispatch, or grant checks occur here. Only existing UTF-8
-//! single-link regular files with nonempty before/after content can be replaced;
-//! creation, deletion, empty/non-UTF-8 edits, patches, mode changes and processes
-//! are unsupported. The caller must separately
-//! enforce the core write grant, decision and run fence. Revalidation is an observation,
-//! NOT an atomic commit guarantee; a future writer must recheck at commit time.
+//! Trusted-local file-edit preflight and library-only approved writer. Preflight
+//! and revalidation are inert observations, never authority to write. The writer
+//! consumes the single winning dispatch and rechecks live approval, registration,
+//! policy and exact before-state before atomic rename. It supports direct children
+//! of a pinned Linux root only, existing nonempty UTF-8 single-link regular files,
+//! plain mode/ownership and no extended attributes. No create/delete, nested edit,
+//! patch, process execution, runtime model offer or frontend is installed.
 #[cfg(target_os = "linux")]
 use demi_core::EffectKind;
-use demi_core::{ApprovalRequest, Store};
+use demi_core::{ApprovalRequest, ApprovedDispatch, Store};
 #[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 use crate::{EditIdentity, registration};
+#[cfg(target_os = "linux")]
+use demi_core::store::WorkspaceRegistration;
+#[cfg(target_os = "linux")]
+use std::{io::Write, os::fd::OwnedFd};
 
 /// Exact before/replacement byte ceiling EACH (not characters). The full serialized
 /// ApprovalRequest is additionally capped at 16 KiB, including JSON byte-array and
@@ -257,3 +261,365 @@ pub async fn revalidate(
         anyhow::bail!("file edit revalidation unavailable")
     }
 }
+
+/// Apply one winning approved receipt. Only a direct child of the saved Linux root
+/// is supported (preflight can inspect nested targets, but the writer rejects them).
+/// Errors expose no target, bytes or OS diagnostics. Any started failure is unknown;
+/// never retry or infer a pre-rename failure was durably not-started. A success means
+/// rename and directory fsync succeeded and the core accepted fenced completion.
+/// This is NOT filesystem CAS: an external edit in the final check-to-rename gap
+/// remains possible under the trusted-local, non-hostile-concurrent-writer model.
+pub async fn write_approved(store: &Store, dispatch: ApprovedDispatch) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (store, dispatch);
+        anyhow::bail!("approved write unavailable")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        write_approved_with_barriers(
+            store,
+            dispatch,
+            || Ok(()),
+            std::future::ready(()),
+            #[cfg(test)]
+            || {},
+        )
+        .await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+async fn write_approved_with_hook(
+    store: &Store,
+    dispatch: ApprovedDispatch,
+    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    write_approved_with_barriers(
+        store,
+        dispatch,
+        before_rename,
+        std::future::ready(()),
+        || {},
+    )
+    .await
+}
+
+#[cfg(all(test, target_os = "linux"))]
+async fn write_approved_with_test_barriers(
+    store: &Store,
+    dispatch: ApprovedDispatch,
+    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    after_stage: impl Future<Output = ()> + Send + 'static,
+    on_cleanup: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
+    write_approved_with_barriers(store, dispatch, before_rename, after_stage, on_cleanup).await
+}
+
+#[cfg(target_os = "linux")]
+async fn write_approved_with_barriers(
+    store: &Store,
+    dispatch: ApprovedDispatch,
+    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    after_stage: impl Future<Output = ()> + Send + 'static,
+    #[cfg(test)] on_cleanup: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
+    // Once polled, the task owns the receipt and Store through filesystem commit
+    // AND ledger finalization. Dropping the caller cannot strand a late rename
+    // without its success observation. A runtime/process shutdown remains unknown.
+    let store = store.clone();
+    let task = tokio::spawn(async move {
+        let result = write_linux(
+            &store,
+            &dispatch,
+            before_rename,
+            after_stage,
+            #[cfg(test)]
+            on_cleanup,
+        )
+        .await;
+        if result.is_err() {
+            // A failed directory fsync, late fence or blocking worker failure may
+            // follow a successful rename. Do not roll back an uncertain effect.
+            let _ = store.fail_approved_effect(&dispatch).await;
+        }
+        result
+    });
+    task.await
+        .map_err(|_| anyhow::anyhow!("approved write failed; outcome unknown"))?
+        .map_err(|_| anyhow::anyhow!("approved write failed; outcome unknown"))
+}
+
+#[cfg(target_os = "linux")]
+fn writer_request(request: &ApprovalRequest) -> anyhow::Result<Parameters> {
+    let params = decode(request)?;
+    anyhow::ensure!(!request.target.contains('/'), "nested write unsupported");
+    Ok(params)
+}
+
+#[cfg(target_os = "linux")]
+fn current_file(
+    reg: WorkspaceRegistration,
+    request: &ApprovalRequest,
+    params: &Parameters,
+) -> anyhow::Result<(OwnedFd, u32, u32)> {
+    anyhow::ensure!(
+        reg.scope == request.scope
+            && reg.root == params.registration_root
+            && reg.descriptor == params.registration_descriptor,
+        "registration changed"
+    );
+    let cap = registration::checked(reg)?;
+    let (before, identity) = cap
+        .edit_before(&request.target, MAX_EDIT_BYTES)
+        .map_err(|_| anyhow::anyhow!("target or policy changed"))?;
+    anyhow::ensure!(
+        before == params.before && identity == params.identity,
+        "target changed"
+    );
+    let (mode, uid, gid) = cap
+        .edit_supported_mode(&request.target)
+        .map_err(|_| anyhow::anyhow!("unsupported target metadata"))?;
+    anyhow::ensure!(mode == params.identity.permissions(), "target mode changed");
+    Ok((cap.edit_writer_root()?, uid, gid))
+}
+
+#[cfg(target_os = "linux")]
+struct Staged {
+    directory: OwnedFd,
+    name: String,
+    file: OwnedFd,
+    cleanup: bool,
+    #[cfg(test)]
+    cleanup_hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Staged {
+    // Inspect the name without opening it for I/O: an unrelated FIFO/device must
+    // neither block validation nor have open-time effects. All I/O uses our fd.
+    fn checked_metadata(&self) -> anyhow::Result<rustix::fs::Stat> {
+        let named = rustix::fs::statat(
+            &self.directory,
+            self.name.as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        let owned = rustix::fs::fstat(&self.file)?;
+        anyhow::ensure!(
+            (named.st_dev, named.st_ino) == (owned.st_dev, owned.st_ino),
+            "staged file replaced"
+        );
+        Ok(owned)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.cleanup {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.cleanup_hook.take() {
+            hook();
+        }
+        // Never unlink another file (or a symlink) moved into our staging name.
+        // Best effort only: a hostile concurrent rename between stat and unlink
+        // is outside the trusted-local directory model, not a filesystem CAS.
+        if self.checked_metadata().is_ok() {
+            let _ = rustix::fs::unlinkat(
+                &self.directory,
+                self.name.as_str(),
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stage(
+    reg: WorkspaceRegistration,
+    request: &ApprovalRequest,
+    params: &Parameters,
+) -> anyhow::Result<Staged> {
+    use rustix::fs::{Mode, OFlags, fchmod, fsync, openat};
+    let (directory, uid, gid) = current_file(reg, request, params)?;
+    // Per-process monotonic suffix plus O_EXCL prevents accidental reuse; this
+    // is not a hostile same-UID directory isolation mechanism. Bound collisions.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..8 {
+        let name = format!(
+            ".demi-write-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let Ok(file) = openat(
+            &directory,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) else {
+            continue;
+        };
+        let staged = Staged {
+            directory,
+            name,
+            file,
+            cleanup: true,
+            #[cfg(test)]
+            cleanup_hook: None,
+        };
+        let mode = Mode::from_bits(params.identity.permissions())
+            .ok_or_else(|| anyhow::anyhow!("unsupported mode"))?;
+        let mut output = std::fs::File::from(staged.file.try_clone()?);
+        output.write_all(&params.replacement)?;
+        fchmod(&output, mode)?;
+        // On ACL-inheriting filesystems a new file may acquire xattrs. Deny
+        // unsupported metadata rather than silently install altered security state.
+        let metadata = staged.checked_metadata()?;
+        anyhow::ensure!(
+            (metadata.st_uid, metadata.st_gid) == (uid, gid)
+                && metadata.st_mode as u32 & 0o777 == params.identity.permissions(),
+            "unsupported ownership or mode"
+        );
+        let extended = rustix::fs::statx(
+            &staged.file,
+            "",
+            rustix::fs::AtFlags::EMPTY_PATH | rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            rustix::fs::StatxFlags::BASIC_STATS,
+        )?;
+        anyhow::ensure!(
+            extended.stx_attributes.is_empty(),
+            "unsupported staged metadata"
+        );
+        let mut attrs = [0u8; 1];
+        anyhow::ensure!(
+            rustix::fs::flistxattr(&staged.file, &mut attrs[..])? == 0,
+            "unsupported staged metadata"
+        );
+        fsync(&staged.file)?;
+        return Ok(staged);
+    }
+    anyhow::bail!("unable to stage write")
+}
+
+#[cfg(target_os = "linux")]
+fn commit_stage(
+    mut staged: Staged,
+    reg: WorkspaceRegistration,
+    request: &ApprovalRequest,
+    params: &Parameters,
+    before_rename: impl FnOnce() -> anyhow::Result<()>,
+    after_rename: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use rustix::fs::{fsync, renameat};
+    let (directory, uid, gid) = current_file(reg, request, params)?;
+    let metadata = staged.checked_metadata()?;
+    anyhow::ensure!(
+        (metadata.st_uid, metadata.st_gid) == (uid, gid),
+        "ownership changed"
+    );
+    let a = rustix::fs::fstat(&directory)?;
+    let b = rustix::fs::fstat(&staged.directory)?;
+    anyhow::ensure!((a.st_dev, a.st_ino) == (b.st_dev, b.st_ino), "root changed");
+    before_rename()?;
+    // No portable compare-and-swap of the checked destination. Other processes
+    // changing it right here are explicitly outside this writer's guarantee.
+    renameat(
+        &staged.directory,
+        staged.name.as_str(),
+        &directory,
+        request.target.as_str(),
+    )?;
+    // The staging name is no longer ours after rename; never unlink a new
+    // file another caller subsequently creates at that name.
+    staged.cleanup = false;
+    after_rename()?;
+    fsync(&directory)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn write_linux(
+    store: &Store,
+    dispatch: &ApprovedDispatch,
+    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    after_stage: impl Future<Output = ()> + Send + 'static,
+    #[cfg(test)] on_cleanup: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
+    let request = dispatch.request();
+    let params = writer_request(request)?;
+    anyhow::ensure!(
+        store.approved_dispatch_live(dispatch).await?,
+        "stale dispatch"
+    );
+    revalidate(store, request).await?;
+    let reg = store.registered_workspace(&request.scope).await?;
+    let request_for_stage = request.clone();
+    let stage_params = decode(request)?;
+    let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let request_for_commit = request.clone();
+    // The blocking worker owns Staged from creation through commit or cleanup.
+    // In particular, failed DB checks, cancelled tasks and dropped handoff senders
+    // cannot run the inode check/unlink from an async destructor. A lost receiver
+    // merely closes the channel, so the worker drops the staged file on its thread.
+    let worker = tokio::task::spawn_blocking(move || {
+        let staged = stage(reg, &request_for_stage, &stage_params)?;
+        #[cfg(test)]
+        let mut staged = staged;
+        #[cfg(test)]
+        {
+            staged.cleanup_hook = Some(Box::new(on_cleanup));
+        }
+        staged_tx
+            .send(())
+            .map_err(|_| anyhow::anyhow!("staging handoff lost"))?;
+        let reg = commit_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("commit authorization lost"))?;
+        commit_stage(
+            staged,
+            reg,
+            &request_for_commit,
+            &params,
+            before_rename,
+            || Ok(()),
+        )
+    });
+    staged_rx.await?;
+    // DB authority is rechecked after staging, not merely at dispatch. No SQLite
+    // transaction spans disk I/O. A grant/run change before this point denies commit.
+    let decision = async {
+        after_stage.await;
+        anyhow::ensure!(
+            store.approved_dispatch_live(dispatch).await?,
+            "stale dispatch"
+        );
+        store.registered_workspace(&request.scope).await
+    }
+    .await;
+    match decision {
+        Ok(reg) => {
+            if commit_tx.send(reg).is_err() {
+                let _ = worker.await;
+                anyhow::bail!("commit worker lost");
+            }
+            worker.await??;
+        }
+        Err(error) => {
+            drop(commit_tx); // wake the worker; it owns inode-aware cleanup
+            let _ = worker.await; // do not report failure before cleanup has finished
+            return Err(error);
+        }
+    }
+    anyhow::ensure!(
+        store.complete_approved_effect(dispatch).await?,
+        "completion fenced"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "file_edit_writer_tests.rs"]
+mod writer_tests;

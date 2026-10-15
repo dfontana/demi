@@ -297,6 +297,58 @@ impl Workspace {
         Ok((bytes, before))
     }
 
+    /// Open the pinned root for root-relative staging. Writers are restricted to
+    /// direct children, so no movable nested parent descriptor can escape the root.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_directory(&self) -> Result<std::os::fd::OwnedFd> {
+        use rustix::fs::{Mode, OFlags, openat2};
+        openat2(
+            &self.root,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolution(),
+        )
+        .map_err(|_| Denied)
+    }
+
+    /// This writer preserves only ordinary Unix permission bits. Reject inherited
+    /// special mode bits and any xattrs (including ACL/security labels) rather than
+    /// silently dropping metadata when replacing the inode.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_supported_mode(&self, relative: &str) -> Result<(u32, u32, u32)> {
+        use rustix::fs::{Mode, OFlags, flistxattr, openat2};
+        let pinned = openat2(
+            &self.root,
+            relative,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolution(),
+        )
+        .map_err(|_| Denied)?;
+        let file = reopen_regular(&self.proc_fds, &pinned)?;
+        let stat = regular_stat(&file)?;
+        let extended = rustix::fs::statx(
+            &file,
+            "",
+            rustix::fs::AtFlags::EMPTY_PATH | rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            rustix::fs::StatxFlags::BASIC_STATS,
+        )
+        .map_err(|_| Denied)?;
+        if !extended.stx_attributes.is_empty() {
+            return Err(Denied);
+        }
+        let mode = stat.st_mode as u32;
+        if mode & 0o7000 != 0 {
+            return Err(Denied);
+        }
+        let mut attrs = [0u8; 1];
+        if flistxattr(&file, &mut attrs[..]).map_err(|_| Denied)? != 0 {
+            return Err(Denied);
+        }
+        Ok((mode & 0o777, stat.st_uid, stat.st_gid))
+    }
+
     /// Enumerate one directory with a hard entry budget (including skipped names).
     /// Empty `relative` denotes the granted root; dot/absolute paths remain invalid.
     /// No symlink, special-file, multi-link-file, non-UTF8 or invalid name is returned.
@@ -400,6 +452,10 @@ pub(crate) struct EditIdentity {
 
 #[cfg(target_os = "linux")]
 impl EditIdentity {
+    pub(crate) fn permissions(&self) -> u32 {
+        self.mode & 0o777
+    }
+
     fn from_fd(fd: &std::os::fd::OwnedFd) -> Result<Self> {
         use rustix::fs::{AtFlags, FileType, StatxFlags, statx};
         let st = regular_stat(fd)?;

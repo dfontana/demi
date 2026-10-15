@@ -64,7 +64,6 @@ pub struct PendingApproval {
 }
 /// Non-constructible dispatch receipt; runner may execute at most once after winning start.
 /// A started external effect cannot be rolled back by cancellation/revocation.
-#[derive(Clone)]
 pub struct ApprovedDispatch {
     identity: Arc<()>,
     request: ApprovalRequest,
@@ -76,6 +75,19 @@ pub struct ApprovedDispatch {
 impl ApprovedDispatch {
     pub fn request(&self) -> &ApprovalRequest {
         &self.request
+    }
+
+    // Only internal DB closures duplicate receipt fields; callers cannot duplicate
+    // the winning authority to run a second OS effect.
+    fn snapshot(&self) -> Self {
+        Self {
+            identity: Arc::clone(&self.identity),
+            request: self.request.clone(),
+            agent_id: self.agent_id.clone(),
+            run_id: self.run_id.clone(),
+            generation: self.generation,
+            grant_epoch: self.grant_epoch,
+        }
     }
 }
 
@@ -354,8 +366,8 @@ impl Store {
             })
             .await?
     }
-    /// Atomic ledger single-winner start. `Some` is the only authorization to call
-    /// the inert fixture (or a future separately audited host). Changed bytes fail.
+    /// Atomic ledger single-winner start. Only `Some` authorizes the separately
+    /// audited host to execute this exact operation. Changed bytes fail.
     pub async fn start_approved_effect(
         &self,
         authority: &RunAuthority,
@@ -423,14 +435,73 @@ impl Store {
             })
             .await?
     }
-    /// Record a fixture observation. False means stale: do not publish success.
+    /// Check the receipt against the persisted exact request, live run and current
+    /// write/process grant. This is a point-in-time check, not a filesystem lock.
+    pub async fn approved_dispatch_live(&self, dispatch: &ApprovedDispatch) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let tx = db.transaction()?;
+                let p = lookup(&tx, &d.request.invocation_id)?;
+                ensure!(
+                    p.request == d.request
+                        && p.agent_id == d.agent_id
+                        && p.run_id == d.run_id
+                        && p.grant_epoch == d.grant_epoch,
+                    "invalid approved dispatch"
+                );
+                let (scope, epoch) = grant(&tx, &d.agent_id, d.request.kind)?;
+                Ok(p.decision == Some(ApprovalDecision::Approved)
+                    && p.invocation_state == crate::InvocationState::Started
+                    && active(&tx, &d.agent_id, &d.run_id, d.generation)?
+                    && scope.as_deref() == Some(d.request.scope.as_str())
+                    && epoch == d.grant_epoch)
+            })
+            .await?
+    }
+
+    /// A started writer failure is conservatively unknown, including failures before
+    /// rename: the durable start cannot be asserted not-started. The fixed reason
+    /// contains no path or content. A later successful observation is still possible.
+    pub async fn fail_approved_effect(&self, dispatch: &ApprovedDispatch) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let p = lookup(db, &d.request.invocation_id)?;
+                ensure!(
+                    p.request == d.request
+                        && p.agent_id == d.agent_id
+                        && p.run_id == d.run_id
+                        && p.grant_epoch == d.grant_epoch,
+                    "invalid approved dispatch"
+                );
+                Ok(())
+            })
+            .await??;
+        self.fail_invocation(
+            &dispatch.request.invocation_id,
+            "approved effect failed; outcome unknown",
+        )
+        .await
+    }
+
+    /// Record an approved effect observation. False means stale or duplicate:
+    /// do not publish success.
     /// External effects may have happened; leave `unknown` for operator reconciliation.
     pub async fn complete_approved_effect(&self, dispatch: &ApprovedDispatch) -> Result<bool> {
         ensure!(
             Arc::ptr_eq(&self.identity, &dispatch.identity),
             "wrong_store_dispatch"
         );
-        let d = dispatch.clone();
+        let d = dispatch.snapshot();
         self.db
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;

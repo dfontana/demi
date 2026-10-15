@@ -393,6 +393,51 @@ async fn restart_before_and_after_dispatch_never_replays() {
     }
 }
 #[tokio::test]
+async fn approved_failure_remains_unknown_and_late_success_stays_visible() {
+    let s = Store::memory().await.unwrap();
+    let (id, a) = run(&s, "failure").await;
+    s.set_effect_grant(&id, EffectKind::Write, Some("opaque-scope"))
+        .await
+        .unwrap();
+    let r = req("arbitrary-failure-id", EffectKind::Write);
+    s.prepare_approval(&a, r.clone()).await.unwrap();
+    s.decide_approval(&a, &r.invocation_id, Decision::Approved)
+        .await
+        .unwrap();
+    let receipt = s.start_approved_effect(&a, &r).await.unwrap().unwrap();
+    assert!(s.approved_dispatch_live(&receipt).await.unwrap());
+    assert!(s.fail_approved_effect(&receipt).await.unwrap());
+    assert!(!s.approved_dispatch_live(&receipt).await.unwrap());
+    assert_eq!(
+        s.invocations(&id, 0, 10).await.unwrap()[0].state,
+        InvocationState::Unknown
+    );
+    assert_eq!(
+        s.snapshot(&id).await.unwrap().agent.state,
+        demi_core::AgentState::NeedsAttention
+    );
+    assert!(!s.fail_approved_effect(&receipt).await.unwrap());
+    // A late positive observation is never suppressed by the first error.
+    assert!(!s.complete_approved_effect(&receipt).await.unwrap());
+    assert!(
+        s.invocations(&id, 0, 10).await.unwrap()[0]
+            .evidence
+            .as_deref()
+            .unwrap()
+            .starts_with("late successful")
+    );
+    assert!(
+        s.reconcile_invocation(
+            &r.invocation_id,
+            demi_core::Resolution::NotStarted,
+            "incorrect no-effect assertion"
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn late_success_retains_evidence_and_blocks_contradictory_reconciliation() {
     for (fence, error_first) in [
         ("cancel", false),
