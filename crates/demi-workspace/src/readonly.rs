@@ -286,6 +286,31 @@ impl ReadOnly {
         Ok(redacted)
     }
 
+    /// Apply the same versioned path policy as reads, but return raw pinned bytes:
+    /// redaction is a display rule and must never define an edit's before-state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_before(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, crate::EditIdentity), Error> {
+        if !self.allowed(path) {
+            return Err(Error::Denied);
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut policy = self
+            .gitignore
+            .then(|| Policy::new(&self.workspace, &cancelled));
+        if let Some(policy) = policy.as_mut()
+            && !policy.permits(path, false)?
+        {
+            return Err(Error::Denied);
+        }
+        self.workspace
+            .edit_snapshot(path, max_bytes)
+            .map_err(|_| Error::Denied)
+    }
+
     fn allowed(&self, path: &str) -> bool {
         if crate::validate(path).is_err() {
             return false;

@@ -10,6 +10,7 @@
 
 mod gitignore_policy;
 
+pub mod file_edit;
 pub mod host;
 pub mod readonly;
 pub mod registration;
@@ -254,6 +255,48 @@ impl Workspace {
         }
     }
 
+    /// Snapshot an existing regular single-link target through the same pinned inode.
+    /// This is only an observation for preflight, never permission to write later.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_snapshot(
+        &self,
+        relative: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, EditIdentity)> {
+        self.edit_snapshot_with(relative, max_bytes, || {})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn edit_snapshot_with(
+        &self,
+        relative: &str,
+        max_bytes: usize,
+        after_stat: impl FnOnce(),
+    ) -> Result<(Vec<u8>, EditIdentity)> {
+        use rustix::fs::{Mode, OFlags, openat2};
+        validate(relative)?;
+        if max_bytes > MAX_READ_BYTES {
+            return Err(Denied);
+        }
+        let pinned = openat2(
+            &self.root,
+            relative,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolution(),
+        )
+        .map_err(|_| Denied)?;
+        let file = reopen_regular(&self.proc_fds, &pinned)?;
+        let before = EditIdentity::from_fd(&file)?;
+        after_stat();
+        let bytes = checked_read(file.try_clone().map_err(|_| Denied)?, max_bytes, || {})?;
+        let after = EditIdentity::from_fd(&file)?;
+        if before != after || bytes.len() as u64 != before.size {
+            return Err(Denied);
+        }
+        Ok((bytes, before))
+    }
+
     /// Enumerate one directory with a hard entry budget (including skipped names).
     /// Empty `relative` denotes the granted root; dot/absolute paths remain invalid.
     /// No symlink, special-file, multi-link-file, non-UTF8 or invalid name is returned.
@@ -335,6 +378,67 @@ impl Workspace {
             return Err(Denied);
         }
         self.read(&target.relative, max_bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditIdentity {
+    dev: u64,
+    ino: u64,
+    mount: u64,
+    birth_seconds: i64,
+    birth_nanos: u32,
+    mode: u32,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: u64,
+    ctime: i64,
+    ctime_nsec: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl EditIdentity {
+    fn from_fd(fd: &std::os::fd::OwnedFd) -> Result<Self> {
+        use rustix::fs::{AtFlags, FileType, StatxFlags, statx};
+        let st = regular_stat(fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_nlink != 1 {
+            return Err(Denied);
+        }
+        let size = st.st_size.try_into().map_err(|_| Denied)?;
+        let required = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::BTIME | StatxFlags::MNT_ID;
+        let birth = statx(
+            fd,
+            "",
+            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+            required,
+        )
+        .map_err(|_| Denied)?;
+        if !registration::supported_identity(
+            birth.stx_mask,
+            required.bits(),
+            birth.stx_ino,
+            birth.stx_mnt_id,
+            birth.stx_btime.tv_sec,
+            birth.stx_btime.tv_nsec,
+        ) || birth.stx_ino != st.st_ino as u64
+        {
+            return Err(Denied);
+        }
+        Ok(Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mount: birth.stx_mnt_id,
+            birth_seconds: birth.stx_btime.tv_sec,
+            birth_nanos: birth.stx_btime.tv_nsec,
+            mode: st.st_mode as u32,
+            size,
+            mtime: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as u64,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as u64,
+        })
     }
 }
 
@@ -488,6 +592,30 @@ mod tests {
         let fd = reopen_regular(&gate.proc_fds, &pinned).unwrap();
         assert_eq!(checked_read(fd, 10, || {}).unwrap(), b"safe");
         assert_eq!(gate.read("file", 20).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn edit_snapshot_rejects_changed_metadata_during_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, b"abc").unwrap();
+        let gate = Workspace::open(temp.path()).unwrap();
+        assert_eq!(
+            gate.edit_snapshot_with("file", 512, || {
+                fs::write(&path, b"longer").unwrap();
+            }),
+            Err(Denied)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"longer");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            gate.edit_snapshot_with("file", 512, || {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+            }),
+            Err(Denied)
+        );
+        assert_eq!(fs::read(path).unwrap(), b"longer");
     }
 
     #[test]

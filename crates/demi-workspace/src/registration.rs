@@ -124,7 +124,7 @@ pub async fn grant(store: &Store, agent: &str, scope: &str) -> anyhow::Result<()
         .await
 }
 
-fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {
+pub(crate) fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {
     let descriptor: Descriptor = serde_json::from_str(&registration.descriptor)
         .map_err(|_| anyhow::anyhow!("invalid workspace descriptor"))?;
     anyhow::ensure!(
