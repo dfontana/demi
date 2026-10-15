@@ -196,6 +196,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             ensure!(current(&tx, &intent)?, "stale invocation cannot prepare");
+            ensure!(!approval_calls::pending_for_run(&tx, &intent.run_id)?, "parked call must be paired before another invocation");
             if let Some(existing) = lookup(&tx, &intent.id)? {
                 ensure!(existing.intent == intent && existing.provider_turn.as_ref().map(|t| &t.selection) == selection.as_ref(), "invocation id reused with different content");
                 return Ok(existing);
@@ -511,6 +512,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             let entry = lookup(&tx, &id)?.context("unknown invocation")?;
+            ensure!(!approval_calls::bound(&tx, &id)?, "parked approval requires receipt-bound failure");
             if matches!(entry.state, InvocationState::Succeeded | InvocationState::Failed | InvocationState::NotStarted | InvocationState::Cancelled) {
                 return Ok(false); // Operator resolution is final, even for a late error.
             }

@@ -27,7 +27,7 @@ mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
 };
-pub use approval_calls::ParkedApproval;
+pub use approval_calls::{ParkedApproval, ParkedDispatch};
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
@@ -354,20 +354,11 @@ impl Store {
             let tx = db.transaction()?;
             let agent = get_agent(&tx, &id)?;
             if agent.state != AgentState::Ready { return Ok(None); }
-            if agent.parent_id.is_some() {
-                let permitted: bool = tx.query_row("SELECT (SELECT count(*) FROM agents WHERE parent_id IS NOT NULL AND state='running') < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM agents WHERE parent_id=?2 AND state='running') < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)", params![agent.root_id,agent.parent_id], |r| r.get(0))?;
-                if !permitted {
-                    delegation::defer_claim(&tx, &id, "child_slot")?;
-                    tx.commit()?;
-                    return Ok(None);
-                }
-            } else {
-                let active_roots: i64 = tx.query_row("SELECT count(*) FROM agents WHERE parent_id IS NULL AND state='running'", [], |r| r.get(0))?;
-                if active_roots > 0 {
-                    delegation::defer_claim(&tx, &id, "root_slot")?;
-                    tx.commit()?;
-                    return Ok(None);
-                }
+            if !turn_slot_available(&tx, &agent)? {
+                let reason = if agent.parent_id.is_some() { "child_slot" } else { "root_slot" };
+                delegation::defer_claim(&tx, &id, reason)?;
+                tx.commit()?;
+                return Ok(None);
             }
             delegation::flush_deferred(&tx, &id)?;
             let run_id = Uuid::new_v4().to_string();
@@ -1046,6 +1037,23 @@ fn mail(db: &rusqlite::Connection, id: &str, status: &str) -> Result<Vec<Mail>> 
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
+// Shared admission for new provider turns and explicitly resumed parked effects.
+// Callers perform the state transition in the same transaction as this check.
+fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
+    if let Some(parent) = &agent.parent_id {
+        Ok(tx.query_row(
+            "SELECT (SELECT count(*) FROM agents WHERE parent_id IS NOT NULL AND state='running') < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM agents WHERE parent_id=?2 AND state='running') < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)",
+            params![agent.root_id, parent], |r| r.get(0),
+        )?)
+    } else {
+        Ok(tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE parent_id IS NULL AND state='running')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+}
+
 fn active(tx: &Transaction<'_>, id: &str, run: &str, generation: i64) -> Result<bool> {
     Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN runs r ON r.id=a.active_run WHERE a.id=?1 AND a.state='running' AND a.generation=?3 AND r.id=?2 AND r.generation=?3 AND r.state='running')",
         params![id,run,generation], |r| r.get(0))?)

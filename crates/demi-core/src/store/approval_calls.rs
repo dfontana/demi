@@ -1,4 +1,4 @@
-//! Inert, trusted-local parked write proposal. No dispatch or approval-start path exists.
+//! Trusted-local parked write lifecycle. No method here performs an OS effect.
 use super::*;
 use crate::{
     model::{EffectClass, InvocationIntent, InvocationState},
@@ -16,11 +16,48 @@ pub struct ParkedApproval {
     pub recovery_evidence: Option<String>,
 }
 
+/// A single winning, non-Clone parked dispatch. Distinct from `ApprovedDispatch`:
+/// the schema-8 library writer cannot consume this receipt before a separately
+/// validated trusted-host integration maps model arguments to typed preflight.
+/// Holding it does not authorize a second start or imply the OS effect succeeded.
+pub struct ParkedDispatch {
+    identity: Arc<()>,
+    request: ApprovalRequest,
+    agent_id: String,
+    run_id: String,
+    generation: i64,
+    grant_epoch: i64,
+}
+impl ParkedDispatch {
+    pub fn request(&self) -> &ApprovalRequest {
+        &self.request
+    }
+
+    // Duplicate fields only inside the DB closure; no caller can duplicate the receipt.
+    fn snapshot(&self) -> Self {
+        Self {
+            identity: Arc::clone(&self.identity),
+            request: self.request.clone(),
+            agent_id: self.agent_id.clone(),
+            run_id: self.run_id.clone(),
+            generation: self.generation,
+            grant_epoch: self.grant_epoch,
+        }
+    }
+}
+
 pub(super) fn bound(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM approval_calls WHERE approval_id=?1)",
         [id],
         |r| r.get(0),
+    )?)
+}
+
+pub(super) fn pending_for_run(tx: &Transaction<'_>, run: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approval_calls ac JOIN invocations i ON i.id=ac.approval_id WHERE i.run_id=?1 AND ac.result IS NULL)",
+        [run], |r| r.get(0),
     )?)
 }
 
@@ -39,9 +76,9 @@ fn lookup(db: &rusqlite::Connection, id: &str) -> Result<ParkedApproval> {
 }
 
 fn original(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<()> {
-    let (agent, run, generation, state, response): (String,String,i64,String,Option<String>) = tx.query_row(
-        "SELECT i.agent_id,i.run_id,i.generation,i.state,p.response FROM provider_turns p JOIN invocations i ON i.id=p.invocation_id WHERE i.id=?1",
-        [&row.provider_invocation_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    let (agent, run, generation, state, response, call_agent): (String,String,i64,String,Option<String>,String) = tx.query_row(
+        "SELECT i.agent_id,i.run_id,i.generation,i.state,p.response,c.agent_id FROM approval_calls c JOIN provider_turns p ON p.invocation_id=c.provider_invocation_id JOIN invocations i ON i.id=p.invocation_id WHERE c.approval_id=?1",
+        [&row.approval.request.invocation_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional()?.context("missing provider proposal")?;
     let response: ProviderResponse = serde_json::from_str(
         response
@@ -50,6 +87,7 @@ fn original(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<()> {
     )?;
     ensure!(
         agent == row.approval.agent_id
+            && call_agent == agent
             && run == row.approval.run_id
             && state == "succeeded"
             && response.tool_calls.len() == 1
@@ -69,13 +107,80 @@ fn original(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<()> {
     Ok(())
 }
 
+// Check task identity across the parked wait AND the resumed run. A run ID
+// alone must not make an earlier task/attempt current after a state transition.
+fn task_current(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<bool> {
+    let (run_agent, run_generation, epoch, attempt): (String, i64, i64, i64) = tx.query_row(
+        "SELECT agent_id,generation,task_epoch,task_attempt FROM runs WHERE id=?1",
+        [&row.approval.run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let (generation, current_epoch, current_attempt): (i64, i64, i64) = tx.query_row(
+        "SELECT generation,task_epoch,task_attempt FROM agents WHERE id=?1",
+        [&row.approval.agent_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(run_agent == row.approval.agent_id
+        && run_generation == generation
+        && epoch == current_epoch
+        && attempt == current_attempt)
+}
+
+// A parked wait does not own a worker, even across reopen/recovery.
+fn waiting(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<bool> {
+    let (run_state, agent_state, active_run): (String, String, Option<String>) = tx.query_row(
+        "SELECT r.state,a.state,a.active_run FROM runs r JOIN agents a ON a.id=r.agent_id WHERE r.id=?1",
+        [&row.approval.run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(run_state == "waiting_approval"
+        && agent_state == "waiting_approval"
+        && active_run.as_deref() == Some(row.approval.run_id.as_str())
+        && task_current(tx, row)?)
+}
+
+fn matching_grant(tx: &Transaction<'_>, row: &ParkedApproval) -> Result<bool> {
+    let (scope, epoch) = approval::grant(tx, &row.approval.agent_id, row.approval.request.kind)?;
+    Ok(
+        scope.as_deref() == Some(row.approval.request.scope.as_str())
+            && epoch == row.approval.grant_epoch,
+    )
+}
+
+fn receipt(tx: &Transaction<'_>, dispatch: &ParkedDispatch) -> Result<ParkedApproval> {
+    let row = lookup(tx, &dispatch.request.invocation_id)?;
+    original(tx, &row)?;
+    ensure!(
+        row.approval.request == dispatch.request
+            && row.approval.agent_id == dispatch.agent_id
+            && row.approval.run_id == dispatch.run_id
+            && row.approval.grant_epoch == dispatch.grant_epoch,
+        "invalid parked dispatch"
+    );
+    let generation: i64 = tx.query_row(
+        "SELECT generation FROM invocations WHERE id=?1",
+        [&dispatch.request.invocation_id],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        generation == dispatch.generation,
+        "invalid parked generation"
+    );
+    Ok(row)
+}
+
 fn pair(
     tx: &Transaction<'_>,
     row: &ParkedApproval,
     code: &str,
     evidence: Option<&str>,
 ) -> Result<()> {
-    let text = json!({"error":code}).to_string();
+    let text = if code == "succeeded" {
+        json!({"ok":true})
+    } else {
+        json!({"error":code})
+    }
+    .to_string();
     ensure!(tx.execute(
         "UPDATE approval_calls SET result=?2,recovery_evidence=?3 WHERE approval_id=?1 AND result IS NULL AND recovery_evidence IS NULL",
         params![row.approval.request.invocation_id,text,evidence],
@@ -97,6 +202,170 @@ fn pair(
 }
 
 impl Store {
+    /// Owner-only approval of the exact parked request. No worker or OS effect
+    /// starts here. An approved wait remains parked across restart/recovery.
+    pub async fn approve_parked_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ParkedApproval> {
+        approval::validate(request)?;
+        let request = request.clone();
+        self.db.call_raw(move |db| -> Result<_> {
+            let tx = db.transaction()?;
+            let row = lookup(&tx, &request.invocation_id)?;
+            original(&tx, &row)?;
+            ensure!(row.approval.request == request, "approval request changed");
+            ensure!(row.result.is_none() && waiting(&tx, &row)? && matching_grant(&tx, &row)?,
+                "parked approval is no longer live or grant changed");
+            if let Some(decision) = row.approval.decision {
+                ensure!(decision == ApprovalDecision::Approved, "conflicting approval decision");
+                return Ok(row);
+            }
+            ensure!(row.approval.invocation_state == InvocationState::Intent, "approval no longer pending");
+            ensure!(tx.execute("UPDATE approvals SET decision='approved' WHERE id=?1 AND decision='pending'",
+                [&request.invocation_id])? == 1, "approval decision lost");
+            event(&tx, &row.approval.agent_id, "approval_decided",
+                json!({"id":request.invocation_id,"decision":"approved"}))?;
+            tx.commit()?;
+            lookup(db, &request.invocation_id)
+        }).await?
+    }
+
+    /// Only the winning receipt permits a trusted host to start external work.
+    /// A saturated root/child turn slot returns None without changing the parked wait.
+    /// No automatic dispatch occurs after reopening, approving, or recovering.
+    pub async fn start_parked_effect(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<Option<ParkedDispatch>> {
+        approval::validate(request)?;
+        let request = request.clone();
+        let identity = Arc::clone(&self.identity);
+        self.db.call_raw(move |db| -> Result<_> {
+            let tx = db.transaction()?;
+            let row = lookup(&tx, &request.invocation_id)?;
+            original(&tx, &row)?;
+            ensure!(row.approval.request == request, "approval request changed");
+            if row.approval.decision == Some(ApprovalDecision::Approved)
+                && matches!(
+                    row.approval.invocation_state,
+                    InvocationState::Started
+                        | InvocationState::Unknown
+                        | InvocationState::Succeeded
+                        | InvocationState::Failed
+                )
+            {
+                return Ok(None); // a durable start or its resolved outcome is never replayed
+            }
+            ensure!(row.result.is_none() && row.approval.decision == Some(ApprovalDecision::Approved)
+                && row.approval.invocation_state == InvocationState::Intent && waiting(&tx, &row)?
+                && matching_grant(&tx, &row)?, "parked effect cannot start");
+            let agent = get_agent(&tx, &row.approval.agent_id)?;
+            if !turn_slot_available(&tx, &agent)? { return Ok(None); }
+            let generation: i64 = tx.query_row("SELECT generation FROM invocations WHERE id=?1",
+                [&request.invocation_id], |r| r.get(0))?;
+            ensure!(tx.execute("UPDATE invocations SET state='started' WHERE id=?1 AND state='intent'",
+                [&request.invocation_id])? == 1, "dispatch lost");
+            ensure!(tx.execute("UPDATE agents SET state='running' WHERE id=?1 AND state='waiting_approval' AND active_run=?2",
+                params![row.approval.agent_id,row.approval.run_id])? == 1, "parked agent changed");
+            ensure!(tx.execute("UPDATE runs SET state='running' WHERE id=?1 AND state='waiting_approval'",
+                [&row.approval.run_id])? == 1, "parked run changed");
+            event(&tx, &row.approval.agent_id, "invocation_started",
+                json!({"id":request.invocation_id}))?;
+            tx.commit()?;
+            Ok(Some(ParkedDispatch { identity, request, agent_id:row.approval.agent_id,
+                run_id:row.approval.run_id, generation, grant_epoch:row.approval.grant_epoch }))
+        }).await?
+    }
+
+    /// Point-in-time recheck at each host boundary, not a filesystem lock.
+    pub async fn parked_dispatch_live(&self, dispatch: &ParkedDispatch) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let tx = db.transaction()?;
+                let row = receipt(&tx, &d)?;
+                Ok(row.result.is_none()
+                    && row.approval.decision == Some(ApprovalDecision::Approved)
+                    && row.approval.invocation_state == InvocationState::Started
+                    && active(&tx, &d.agent_id, &d.run_id, d.generation)?
+                    && task_current(&tx, &row)?
+                    && matching_grant(&tx, &row)?)
+            })
+            .await?
+    }
+
+    /// Commit a fixed bounded result and the exact call-ID pair in the same
+    /// transaction as ledger success and run completion. A late success is evidence
+    /// only: it cannot ready a fenced run or be reconciled as not-started/failed.
+    pub async fn complete_parked_effect(&self, dispatch: &ParkedDispatch) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db.call_raw(move |db| -> Result<_> {
+            let tx = db.transaction()?;
+            let row = receipt(&tx, &d)?;
+            if !matches!(row.approval.invocation_state, InvocationState::Started|InvocationState::Unknown) {
+                return Ok(false);
+            }
+            if !active(&tx, &d.agent_id, &d.run_id, d.generation)? || !task_current(&tx, &row)? || !matching_grant(&tx, &row)? {
+                let entry = ledger::lookup(&tx, &d.request.invocation_id)?.context("missing parked effect")?;
+                ledger::late_observation(&tx, &entry, "late successful parked effect observed after fence")?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            if row.result.is_some() || row.approval.invocation_state != InvocationState::Started { return Ok(false); }
+            ensure!(tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1 AND state='started'",
+                [&d.request.invocation_id])? == 1, "effect outcome changed");
+            pair(&tx, &row, "succeeded", None)?;
+            ensure!(tx.execute("UPDATE runs SET state='completed' WHERE id=?1 AND state='running'", [&d.run_id])? == 1, "effect run changed");
+            tx.execute("UPDATE mail SET status='consumed' WHERE target_id=?1 AND status='claimed' AND run_id=?2",
+                params![d.agent_id,d.run_id])?;
+            ensure!(tx.execute("UPDATE agents SET state='ready',active_run=NULL WHERE id=?1 AND active_run=?2 AND state='running'",
+                params![d.agent_id,d.run_id])? == 1, "effect run changed");
+            event(&tx, &d.agent_id, "invocation_succeeded",json!({"id":d.request.invocation_id}))?;
+            tx.commit()?;
+            Ok(true)
+        }).await?
+    }
+
+    /// A started failure is unknown even if the fixture reports error before I/O.
+    /// No paired success, retry, or wakeup is invented. Repeated/late reports are inert.
+    pub async fn fail_parked_effect(&self, dispatch: &ParkedDispatch) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db.call_raw(move |db| -> Result<_> {
+            let tx = db.transaction()?;
+            let row = receipt(&tx, &d)?;
+            if !matches!(row.approval.invocation_state, InvocationState::Started|InvocationState::Unknown) {
+                return Ok(false);
+            }
+            let entry = ledger::lookup(&tx, &d.request.invocation_id)?.context("missing parked effect")?;
+            if !active(&tx, &d.agent_id, &d.run_id, d.generation)? || !task_current(&tx, &row)? || !matching_grant(&tx, &row)? {
+                ledger::late_observation(&tx, &entry, "late parked effect error after fence; outcome unknown")?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            if row.result.is_some() || row.approval.invocation_state != InvocationState::Started { return Ok(false); }
+            settle_run_invocations(&tx, &d.agent_id, false)?;
+            tx.execute("UPDATE agents SET state='needs_attention',active_run=NULL,generation=generation+1 WHERE id=?1", [&d.agent_id])?;
+            tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&d.run_id])?;
+            event(&tx, &d.agent_id, "invocation_error",json!({"id":d.request.invocation_id,"reason":"parked effect failed; outcome unknown"}))?;
+            delegation::terminal_task(&tx, &d.agent_id, Some(&d.run_id), "", "error")?;
+            tx.commit()?;
+            Ok(true)
+        }).await?
+    }
+
     /// Commit a single bounded Write proposal and its *unstarted* unsafe intent,
     /// exactly after the started provider invocation. Does not execute or consent.
     pub async fn park_approval_proposal(
@@ -203,13 +472,8 @@ impl Store {
                 ensure!(row.result.as_deref()==Some(r#"{"error":"denied"}"#) && row.recovery_evidence.is_none(),"approval already closed differently");
                 return Ok(row);
             }
-            let (run_generation,run_epoch,run_attempt,run_state): (i64,i64,i64,String) = tx.query_row("SELECT generation,task_epoch,task_attempt,state FROM runs WHERE id=?1",[&row.approval.run_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-            let (current_generation,current_epoch,current_attempt,active_run,agent_state): (i64,i64,i64,Option<String>,String) = tx.query_row("SELECT generation,task_epoch,task_attempt,active_run,state FROM agents WHERE id=?1",[&row.approval.agent_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
             ensure!(row.approval.decision.is_none() && row.approval.invocation_state==InvocationState::Intent
-                && run_state=="waiting_approval" && agent_state=="waiting_approval"
-                && active_run.as_deref()==Some(row.approval.run_id.as_str())
-                && run_generation==current_generation && run_epoch==current_epoch && run_attempt==current_attempt,
-                "parked approval is no longer pending");
+                && waiting(&tx, &row)?, "parked approval is no longer pending");
             tx.execute("UPDATE approvals SET decision='denied' WHERE id=?1",[&id])?;
             tx.execute("UPDATE invocations SET state='not_started' WHERE id=?1",[&id])?;
             pair(&tx,&row,"denied",None)?;
@@ -246,7 +510,9 @@ impl Store {
             ensure!(matches!(run_state.as_str(),"interrupted"|"cancelled") && active_run.is_none()
                 && matches!(agent_state.as_str(),"needs_attention"|"cancelled")
                 && generation < agent_generation && epoch==agent_epoch && attempt==agent_attempt
-                && matches!(row.approval.invocation_state,InvocationState::NotStarted|InvocationState::Cancelled),
+                && (matches!(row.approval.invocation_state,InvocationState::NotStarted|InvocationState::Cancelled|InvocationState::Unknown)
+                    || (matches!(row.approval.invocation_state,InvocationState::Succeeded|InvocationState::Failed)
+                        && ledger::lookup(&tx, &id)?.is_some_and(|v| v.evidence.is_some()))),
                 "approval run is not durably fenced for this task");
             pair(&tx,&row,"interrupted",Some(&evidence))?;
             tx.commit()?;

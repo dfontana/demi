@@ -253,6 +253,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx=db.transaction()?;
             ensure!(active(&tx,&authority.1,&authority.0,authority.2)?,"stale approval run");
+            ensure!(!approval_calls::pending_for_run(&tx, &authority.0)?, "parked call must be paired before another approval");
             let bytes=serde_json::to_vec(&request)?;
             if ledger::lookup(&tx,&request.invocation_id)?.is_some() {
                 let existing=lookup(&tx,&request.invocation_id)?;
