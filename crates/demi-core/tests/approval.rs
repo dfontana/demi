@@ -682,7 +682,7 @@ async fn genuine_v7_upgrade_and_failure_rollback_preserve_data() {
     drop(s);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {
-        db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; PRAGMA user_version=7;")
+        db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; PRAGMA user_version=7;")
     })
     .await
     .unwrap();
@@ -699,7 +699,7 @@ async fn genuine_v7_upgrade_and_failure_rollback_preserve_data() {
     );
     drop(s);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; CREATE TABLE approvals(x TEXT); PRAGMA user_version=7;")).await.unwrap();
+    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; CREATE TABLE approvals(x TEXT); PRAGMA user_version=7;")).await.unwrap();
     db.close().await.unwrap();
     let error = timeout(Duration::from_secs(5), async {
         loop {

@@ -43,7 +43,7 @@ async fn v2_to_v8_retains_transcript_and_fts() {
         .unwrap();
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; PRAGMA user_version=2;"))
+    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; PRAGMA user_version=2;"))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -66,7 +66,7 @@ async fn v2_to_v8_retains_transcript_and_fts() {
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[tokio::test]
@@ -86,7 +86,7 @@ async fn malformed_native_schema_fails_v4_to_v5_atomically() {
         .agent_id;
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; CREATE TABLE native_calls(invocation_id TEXT, agent_id TEXT, call_id TEXT, name TEXT, arguments TEXT, grant_epoch INTEGER, result TEXT); PRAGMA user_version=4;"))
+    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; CREATE TABLE native_calls(invocation_id TEXT, agent_id TEXT, call_id TEXT, name TEXT, arguments TEXT, grant_epoch INTEGER, result TEXT); PRAGMA user_version=4;"))
         .await.unwrap();
     db.close().await.unwrap();
     let error = timeout(Duration::from_secs(3), async {
@@ -156,7 +156,7 @@ async fn v5_to_v8_adds_separate_closure_evidence_without_losing_existing_native_
     .to_string();
     db.call(move |db| {
         db.execute_batch(
-            "DROP TABLE approvals; DROP TABLE effect_grants; ALTER TABLE native_calls RENAME TO native_calls_v6;
+            "DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; ALTER TABLE native_calls RENAME TO native_calls_v6;
             DROP INDEX native_calls_agent;
             CREATE TABLE native_calls(invocation_id TEXT PRIMARY KEY REFERENCES invocations(id),
                 agent_id TEXT NOT NULL REFERENCES agents(id), call_id TEXT NOT NULL,
@@ -203,7 +203,7 @@ async fn v5_to_v8_adds_separate_closure_evidence_without_losing_existing_native_
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[tokio::test]
@@ -223,7 +223,7 @@ async fn failed_v5_to_v6_rolls_back_version_and_keeps_agent_data() {
         .agent_id;
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; PRAGMA user_version=5;"))
+    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; PRAGMA user_version=5;"))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -275,7 +275,7 @@ async fn failed_v2_to_v3_rolls_back_version_and_data() {
         .agent_id;
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; CREATE TABLE provider_turns(x TEXT); PRAGMA user_version=2;"))
+    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; CREATE TABLE provider_turns(x TEXT); PRAGMA user_version=2;"))
         .await.unwrap();
     db.close().await.unwrap();
     let error = timeout(Duration::from_secs(3), async {

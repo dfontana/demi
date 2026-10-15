@@ -19,6 +19,7 @@ use crate::model::{
 };
 
 mod approval;
+mod approval_calls;
 mod delegation;
 mod ledger;
 mod native;
@@ -26,6 +27,7 @@ mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
 };
+pub use approval_calls::ParkedApproval;
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
@@ -464,7 +466,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=8).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=9).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -588,6 +590,17 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                 PRAGMA user_version=8;")?;
             tx.prepare("SELECT agent_id,kind,scope,epoch FROM effect_grants LIMIT 0")?;
             tx.prepare("SELECT id,request,kind,scope,grant_epoch,decision FROM approvals LIMIT 0")?;
+        }
+        if version < 9 {
+            tx.execute_batch("CREATE TABLE approval_calls(
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id),
+                provider_invocation_id TEXT NOT NULL UNIQUE REFERENCES provider_turns(invocation_id),
+                agent_id TEXT NOT NULL REFERENCES agents(id), call_id TEXT NOT NULL,
+                result TEXT, recovery_evidence TEXT,
+                UNIQUE(agent_id,call_id));
+                CREATE INDEX approval_calls_agent ON approval_calls(agent_id,call_id);
+                PRAGMA user_version=9;")?;
+            tx.prepare("SELECT approval_id,provider_invocation_id,agent_id,call_id,result,recovery_evidence FROM approval_calls LIMIT 0")?;
         }
         tx.commit()?;
         Ok(())
@@ -857,7 +870,8 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                        AND c.run_id=i.run_id AND c.result IS NOT NULL)
                    AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.agent_id=i.agent_id
                        AND n.invocation_id IN (SELECT id FROM invocations WHERE run_id=i.run_id)
-                       AND n.result IS NOT NULL))",
+                       AND n.result IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM approval_calls ac WHERE ac.provider_invocation_id=i.id AND ac.result IS NOT NULL))",
                 [&target_id], |r| r.get(0))?;
             ensure!(
                 !proposals,
@@ -940,7 +954,7 @@ fn project_inbound(tx: &Transaction<'_>, target: &str, text: &str) -> Result<()>
             |r| r.get::<_, bool>(0),
         )?;
     let open_native_pair: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND result IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND result IS NULL UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND result IS NULL)",
         [target],
         |r| r.get(0),
     )?;

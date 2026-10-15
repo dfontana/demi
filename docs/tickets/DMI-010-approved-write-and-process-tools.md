@@ -1,7 +1,7 @@
 # DMI-010 — Approval-gated file edits and process execution
 
 - **Phase / priority:** 1 MVP safety gate / P0
-- **Status:** In progress — approval/preflight and Linux library-only writer validated; writer review is CLEAN for the library-only contract. Parent checks pass (192 workspace / 98 core MSRV tests). No runtime/CLI/model-facing write offer, owner UI or process executor. [Contract, evidence and handoff](../research/approved-effects.md)
+- **Status:** In progress — schema-8 approval/preflight and Linux library-only writer are accepted within their narrow contracts; schema-9 inert park/deny/interrupted-closure is parent-validated and independently reviewed CLEAN (201 workspace / 107 core MSRV tests). No approve/resume/dispatch lifecycle, runtime/CLI/model-facing write offer, owner decision UI or process executor. [Contract, evidence and handoff](../research/approved-effects.md)
 - **Depends on:** [DMI-004](DMI-004-wasmtime-readonly-spike.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-008](DMI-008-safe-read-tools.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [ADR-0002](../decisions/0002-durability-and-effects.md)
 
@@ -17,7 +17,7 @@ Add explicit file-edit and bounded process tools. Writes present target/diff and
 - Process runs with minimal allowlisted environment, bounded output/time, cancellable process group, explicit cwd, and recorded ambiguous outcome. No provider secrets inherited.
 - Denied/aborted approval makes no tool effect; post-effect crash is `unknown`/reconciled, never silently rerun.
 
-## Initial bounded increment
+## Initial schema-8 bounded increment — historical (2026-10-14)
 
 Implemented separate write/process effect grants (never inferred from reads), immutable exact request bytes plus unsafe ledger intent, trusted owner approve/deny, single-winner dispatch and run/grant-fenced intermediate completion. Generic ledger success/start cannot bypass approval-bound IDs. Cancellation, revoke/regrant and recovery preserve ambiguity; late-success evidence blocks contradictory reconciliation. No automatic replay, real writes/processes, typed path/diff/argv validation, parked runtime approval or UI. Trusted Store methods are not authenticated user-consent proof.
 
@@ -35,9 +35,9 @@ Implemented `write_approved(&Store, ApprovedDispatch)` with a consumed non-Clone
 
 Parent baseline **180** tests; final Rust 1.96.1 fmt/strict workspace Clippy/**191** locked tests/build/PTY and Rust 1.89.0 **98** core tests pass. Independent selector-chosen Sol xhigh reviewed the complete increment against `89dea04c` in **three rounds / two fix rounds**, final **CHANGES_REQUIRED**. Fixed lost late-success evidence after caller drop, deletion of replaced staging names, and unsafe pathname reopening of staged files (parent reproduced FIFO timeout before repair). The final report-only R1 remains: post-staging denial/error drops `Staged` and performs filesystem cleanup on the async executor. [Evidence and limitations](../research/approved-effects.md#writer-validation-and-unresolved-review--2026-10-15).
 
-**Action at that checkpoint (superseded):** move post-staging denial/error cleanup to a blocking worker and add post-stage cancel/revoke coverage. The follow-up below records the fix and clean review. Then implement parked runtime approval/exact result pairing; keep runtime writes disabled until owner UI and integration review. Process execution remains separately gated. DMI-010 stays partial.
+**Action at that checkpoint (superseded):** move post-staging denial/error cleanup to a blocking worker and add post-stage cancel/revoke coverage. The follow-up below records the fix and clean review. The later schema-9 increment also implemented and validated inert parking/denial/interrupted closure; the current next action is recorded in the accepted schema-9 checkpoint below. Runtime writes remain disabled, and process execution remains separately gated.
 
-## Library-only writer async-cleanup follow-up — 2026-10-15
+## Library-only writer async-cleanup follow-up — 2026-10-15 (historical base-writer checkpoint)
 
 Sol xhigh (`openai-codex/gpt-6-sol`) implemented the R1 fix. A blocking worker retains `Staged` throughout the stage-ready/commit-authorization handshake. When the post-staging run/grant check fails, the async caller closes authorization and awaits the worker's cleanup; cleanup does not run on the executor. The current-thread deterministic regression exercises both cancellation and grant revocation after staging, with delayed cleanup: independent executor work progresses, the target remains unchanged, the temporary file is eventually removed, and the ledger remains unknown. Sol reports that this regression was demonstrated under a temporary old async-drop path; the parent did not directly observe the pre-fix failure.
 
@@ -45,9 +45,19 @@ Parent inspected the implementation and observed the focused workspace crate's *
 
 During validation, one full workspace run failed four unchanged provider loopback tests (fragmented calls/connection reset, Rig request channel closed, and two request-count assertions); the focused 17-test provider rerun passed. The next full run failed unchanged `transport::tests::rejects_wire_over_limit_before_and_after_identity_repair` at `transport.rs:332` (`rejected request must not reach the network`); a focused transport rerun and subsequent full workspace run passed. These failures are undiagnosed; no stability fix is claimed. No live provider/real credentials/macOS execution; unchanged Wasmtime/Rig spikes were not rerun.
 
-This review accepts only the narrow Linux library-only ordinary atomic-save/no-strict-CAS implementation. Direct-child/existing-file and byte/mode/metadata restrictions remain; the final check-to-rename gap is not strict CAS or concurrent-editor exclusion. No runtime/CLI/model-facing write offer, parked approval/result flow, owner UI or process executor is enabled. DMI-010 remains in progress.
+This review accepts only the narrow Linux library-only ordinary atomic-save/no-strict-CAS implementation. Direct-child/existing-file and byte/mode/metadata restrictions remain; the final check-to-rename gap is not strict CAS or concurrent-editor exclusion. At this base-writer checkpoint there was no runtime/CLI/model-facing write offer, parked proposal, owner UI or process executor. The subsequent schema-9 increment adds inert parking and denial/interrupted closure only; DMI-010 remains in progress.
 
-**Next bounded action:** design and implement parked durable runtime approval/exact result pairing. First specify and test cancellation, restart recovery, exact proposal/result pairing, and grant/revocation behavior. Keep this unavailable to CLI/model-facing write offers; do not enable runtime writes until owner UI and integration review are complete. Process execution remains a later separately consented capability.
+## Schema-9 inert parked-proposal increment — 2026-10-15 (accepted checkpoint)
+
+Based on `f0f3402d`, schema 9 adds a core-only durable park/deny/interrupted-closure subset. A single bounded Write proposal can be parked as `waiting_approval`; pending state survives reopen/recovery and does not consume a worker or become runnable. Provider invocation, approval/unsafe-invocation and provider call IDs are independent and correlation is checked. `ApprovalRequest` bytes remain private owner-inspection data outside transcript/events/FTS/provider context, while the original model proposal and arguments remain ordinary potentially sensitive conversation context. Core correlation does not prove that provider arguments semantically map to the exact typed preflight request; that remains trusted-host responsibility.
+
+The only completion paths are fixed denial pairing (before deferred mail) or explicit interrupted-pair closure with separate bounded evidence. Cancellation and Write-grant mutation fence the park; missing pairs block Retry. The CLI/TUI only render the `waiting_approval` label. There is no approve/resume/dispatch, successful or ambiguous effect-result lifecycle, runtime/model/CLI write offer, owner decision UI or process executor. DMI-010 remains partial.
+
+Parent observed the 192-test workspace baseline and all final checks pass: Rust 1.96.1 fmt, strict workspace Clippy, **201** locked workspace tests, build and Unix PTY smoke; Rust 1.89.0 **107** core tests pass. Nine new core tests were added (seven worker-authored, two parent-authored; parent expanded one worker projection case). Parent integration coverage also checks that the provider-context projection retains the exact call ID but excludes private request bytes, pending-park startup/shutdown with independent-root progress, and native/control/approval collisions plus wrong-run/wrong-provider cases. Schema-8→9 migration and rollback preserve prior data; no schema-8 feature was dropped.
+
+Independent selector-chosen `openai-codex/gpt-6.1-sol` xhigh review against `f0f3402d` returned **CLEAN**, one round / zero fix rounds. No provider/transport intermittency was observed in this increment. Earlier writer-validation provider/transport failures remain historical and undiagnosed; no stability fix is claimed. No credentials, live provider or macOS execution; Wasmtime/Rig spikes were unchanged and not rerun.
+
+**Next bounded action:** implement core-only approve/resume/single-winner execution and exact success/ambiguous result lifecycle for parked requests using inert fixtures, including cancellation, restart and grant fences. Then separately establish trusted-host mapping from model arguments to the exact preflight request and runtime/owner-UI integration gates. Do not enable runtime writes before every gate; keep process execution separately consented and DMI-010 in progress.
 
 ## How to test
 

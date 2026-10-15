@@ -91,7 +91,7 @@ impl ApprovedDispatch {
     }
 }
 
-fn validate(r: &ApprovalRequest) -> Result<()> {
+pub(super) fn validate(r: &ApprovalRequest) -> Result<()> {
     for (label, text, max) in [
         ("approval id", r.invocation_id.as_str(), 128),
         ("operation", r.operation.as_str(), 128),
@@ -111,7 +111,7 @@ fn validate(r: &ApprovalRequest) -> Result<()> {
     );
     Ok(())
 }
-fn grant(
+pub(super) fn grant(
     db: &rusqlite::Connection,
     agent: &str,
     kind: EffectKind,
@@ -132,7 +132,7 @@ fn check_authority(store: &Store, authority: &RunAuthority) -> Result<()> {
     );
     Ok(())
 }
-fn lookup(db: &rusqlite::Connection, id: &str) -> Result<PendingApproval> {
+pub(super) fn lookup(db: &rusqlite::Connection, id: &str) -> Result<PendingApproval> {
     let (request, decision, epoch, agent, run, state, sequence): (Vec<u8>,String,i64,String,String,String,i64) = db.query_row(
         "SELECT a.request,a.decision,a.grant_epoch,i.agent_id,i.run_id,i.state,i.seq FROM approvals a JOIN invocations i ON i.id=a.id WHERE a.id=?1",
         [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))
@@ -200,10 +200,13 @@ impl Store {
                 // does not rehabilitate it; fence its run and preserve ambiguity.
                 let run: Option<String> = tx.query_row(
                     "SELECT i.run_id FROM approvals a JOIN invocations i ON i.id=a.id
-                     WHERE i.agent_id=?1 AND a.kind=?2 AND i.state='started' LIMIT 1",
+                     JOIN agents actor ON actor.id=i.agent_id AND actor.active_run=i.run_id
+                     WHERE i.agent_id=?1 AND a.kind=?2 AND actor.state IN ('running','waiting_approval')
+                     AND (i.state='started' OR (i.state='intent' AND EXISTS(
+                         SELECT 1 FROM approval_calls ac WHERE ac.approval_id=a.id AND ac.result IS NULL))) LIMIT 1",
                     params![agent,kind.as_str()], |r| r.get(0)).optional()?;
                 if let Some(run) = run {
-                    let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND active_run=?2 AND state='running')",
+                    let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND active_run=?2 AND state IN ('running','waiting_approval'))",
                         params![agent,run], |r| r.get(0))?;
                     if live {
                         settle_run_invocations(&tx,&agent,false)?;
@@ -324,6 +327,10 @@ impl Store {
                 let tx = db.transaction()?;
                 let p = lookup(&tx, &id)?;
                 ensure!(
+                    !approval_calls::bound(&tx, &id)?,
+                    "parked approval cannot be decided here"
+                );
+                ensure!(
                     p.agent_id == agent
                         && p.run_id == run
                         && active(&tx, &agent, &run, generation)?,
@@ -386,6 +393,10 @@ impl Store {
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;
                 let p = lookup(&tx, &request.invocation_id)?;
+                ensure!(
+                    !approval_calls::bound(&tx, &request.invocation_id)?,
+                    "parked approval cannot be started"
+                );
                 ensure!(
                     matches_authority(
                         &tx,

@@ -64,7 +64,7 @@ pub(super) fn commit(
     let call = &response.tool_calls[0];
     let actor = get_agent(tx, &entry.agent_id)?;
     let id = format!("native:{}", entry.run_id);
-    let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM control_calls WHERE agent_id=?1 AND call_id=?2)", params![actor.id,call.id], |r|r.get(0))?;
+    let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM control_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND call_id=?2)", params![actor.id,call.id], |r|r.get(0))?;
     if used {
         // No orphaned projected proposal when an identity has already been used.
         tx.execute(

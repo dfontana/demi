@@ -505,6 +505,7 @@ fn state_label(state: AgentState) -> &'static str {
         AgentState::Running => "running",
         AgentState::WaitingInput => "waiting_input",
         AgentState::WaitingChild => "waiting_child",
+        AgentState::WaitingApproval => "waiting_approval",
         AgentState::Cancelled => "cancelled",
         AgentState::NeedsAttention => "needs_attention",
     }
@@ -518,6 +519,7 @@ mod tests {
     #[test]
     fn state_labels_match_contract_wire_names() {
         assert_eq!(state_label(AgentState::WaitingInput), "waiting_input");
+        assert_eq!(state_label(AgentState::WaitingApproval), "waiting_approval");
         assert_eq!(state_label(AgentState::NeedsAttention), "needs_attention");
     }
 

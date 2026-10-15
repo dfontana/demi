@@ -644,7 +644,7 @@ pub(super) fn commit_calls(
     // IDs are per-agent across *all* tool families. Reject before projecting
     // a question or dispatching any control side effect.
     let native_used: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2)",
+        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND call_id=?2)",
         params![actor.id, call.id],
         |r| r.get(0),
     )?;

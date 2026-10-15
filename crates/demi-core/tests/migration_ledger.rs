@@ -61,7 +61,7 @@ async fn failed_v1_to_v2_migration_rolls_back_schema_and_version_without_losing_
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     db.call(|db| {
         db.execute_batch(
-            "DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations;
+            "DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations;
         PRAGMA user_version=1; CREATE INDEX invocations_agent ON agents(id);",
         )
     })

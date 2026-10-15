@@ -10,6 +10,7 @@ pub enum AgentState {
     Running,
     WaitingInput,
     WaitingChild,
+    WaitingApproval,
     Cancelled,
     NeedsAttention,
 }
