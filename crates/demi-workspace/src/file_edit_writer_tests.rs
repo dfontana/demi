@@ -1,8 +1,332 @@
 use super::*;
 use std::{fs, time::Duration};
 
-use demi_core::{ApprovalDecision, Command, EffectKind, InvocationState, Resolution};
+use demi_core::{
+    ApprovalDecision, Command, EffectClass, EffectKind, InvocationIntent, InvocationState,
+    ParkedDispatch, ProposedToolCall, ProviderResponse, ProviderSelection, ProviderUsage,
+    Resolution,
+};
 use tokio::time::timeout;
+
+// The same private barrier machinery drives both receipt variants. These tests
+// exercise the parked route specifically rather than inferring it from schema 8.
+async fn parked_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Store,
+    String,
+    ParkedDispatch,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"before").unwrap();
+    let store = Store::open(&dir.path().join("db.sqlite")).await.unwrap();
+    let scope = registration::register(&store, &root, vec![])
+        .await
+        .unwrap()
+        .scope;
+    let agent = store
+        .execute(
+            "create",
+            Command::CreateRoot {
+                name: "parked writer".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .execute(
+            "send",
+            Command::Send {
+                target_id: agent.clone(),
+                source_id: None,
+                text: "start".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .set_effect_grant(&agent, EffectKind::Write, Some(&scope))
+        .await
+        .unwrap();
+    let (work, auth) = store.claim_authorized(&agent).await.unwrap().unwrap();
+    store
+        .prepare_provider_invocation(
+            InvocationIntent {
+                id: "provider parked".into(),
+                run_id: work.run_id,
+                agent_id: agent.clone(),
+                generation: work.generation,
+                class: EffectClass::ProviderBillable,
+                version: "fixture-v1".into(),
+                target: "model".into(),
+                scope: "provider".into(),
+                policy: "selected".into(),
+                operation_fingerprint: "provider parked".into(),
+                recipient_key: None,
+                retry_of: None,
+            },
+            Some(ProviderSelection {
+                provider: "fixture".into(),
+                model: "fixture".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.start_invocation("provider parked").await.unwrap());
+    let response = ProviderResponse {
+        text: "proposal".into(),
+        response_id: None,
+        usage: ProviderUsage {
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+        },
+        tool_calls: vec![ProposedToolCall {
+            id: "original call".into(),
+            name: "replace_existing_file".into(),
+            arguments_json: r#"{"path":"file","replacement":"after"}"#.into(),
+        }],
+    };
+    let parked = model::park_proposal(
+        &store,
+        &auth,
+        "provider parked",
+        response,
+        &scope,
+        "effect parked",
+    )
+    .await
+    .unwrap();
+    store
+        .approve_parked_approval(&parked.approval.request)
+        .await
+        .unwrap();
+    let dispatch = store
+        .start_parked_effect(&parked.approval.request)
+        .await
+        .unwrap()
+        .unwrap();
+    (dir, root, store, agent, dispatch)
+}
+
+#[tokio::test]
+async fn parked_caller_drop_records_late_success_or_unknown_failure() {
+    for scenario in ["success", "cancel", "failure", "cancel_failure"] {
+        let (_dir, root, store, agent, dispatch) = parked_fixture().await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_store = store.clone();
+        let caller = tokio::spawn(async move {
+            write_parked_with_test_barriers(
+                &writer_store,
+                dispatch,
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    if scenario.ends_with("failure") {
+                        anyhow::bail!("injected failure")
+                    }
+                    Ok(())
+                },
+                std::future::ready(()),
+                || {},
+            )
+            .await
+        });
+        timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        if scenario.starts_with("cancel") {
+            store
+                .execute(
+                    "cancel",
+                    Command::Cancel {
+                        target_id: agent.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let parked = store.parked_approval("effect parked").await.unwrap();
+                let entry = store
+                    .invocations(&agent, 0, 10)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|i| i.intent.id == "effect parked")
+                    .unwrap();
+                let done = match scenario {
+                    "success" => {
+                        parked.result.as_deref() == Some(r#"{"ok":true}"#)
+                            && entry.state == InvocationState::Succeeded
+                    }
+                    "failure" => entry.state == InvocationState::Unknown,
+                    "cancel_failure" => {
+                        entry.state == InvocationState::Unknown
+                            && entry
+                                .evidence
+                                .as_deref()
+                                .is_some_and(|e| e.contains("late parked effect error"))
+                    }
+                    _ => {
+                        entry
+                            .evidence
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("late successful"))
+                            && entry.state == InvocationState::Unknown
+                    }
+                };
+                if done {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("file")).unwrap(),
+            if scenario.ends_with("failure") {
+                b"before".as_slice()
+            } else {
+                b"after".as_slice()
+            }
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        if scenario != "success" {
+            assert!(
+                store
+                    .parked_approval("effect parked")
+                    .await
+                    .unwrap()
+                    .result
+                    .is_none()
+            );
+        }
+        if scenario == "cancel" {
+            for resolution in [Resolution::NotStarted, Resolution::Failed] {
+                assert!(
+                    store
+                        .reconcile_invocation("effect parked", resolution, "contradicts commit")
+                        .await
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn parked_post_stage_cancel_and_revoke_cleanup_off_executor_without_pair() {
+    for scenario in ["cancel", "revoke"] {
+        let (_dir, root, store, agent, dispatch) = parked_fixture().await;
+        let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
+        let (stage_release_tx, stage_release_rx) = tokio::sync::oneshot::channel();
+        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::channel();
+        let (cleanup_release_tx, cleanup_release_rx) = std::sync::mpsc::channel();
+        let writer_store = store.clone();
+        let writer = tokio::spawn(async move {
+            write_parked_with_test_barriers(
+                &writer_store,
+                dispatch,
+                || Ok(()),
+                async move {
+                    staged_tx.send(()).unwrap();
+                    stage_release_rx.await.unwrap();
+                },
+                move || {
+                    cleanup_tx.send(()).unwrap();
+                    cleanup_release_rx.recv().unwrap();
+                },
+            )
+            .await
+        });
+        timeout(Duration::from_secs(5), staged_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        if scenario == "cancel" {
+            store
+                .execute(
+                    "cancel",
+                    Command::Cancel {
+                        target_id: agent.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            store
+                .set_effect_grant(&agent, EffectKind::Write, None)
+                .await
+                .unwrap();
+        }
+        let (progress_gate_tx, progress_gate_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            progress_gate_rx.await.unwrap();
+            let _ = progress_tx.send(());
+        });
+        let (watch_tx, watch_rx) = tokio::sync::oneshot::channel();
+        let check_root = root.clone();
+        let watchdog = std::thread::spawn(move || {
+            let entered = cleanup_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let unchanged = fs::read(check_root.join("file")).unwrap() == b"before";
+            let stage_present = fs::read_dir(&check_root).unwrap().count() == 2;
+            if entered {
+                let _ = progress_gate_tx.send(());
+            }
+            let progressed = entered && progress_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let _ = cleanup_release_tx.send(()); // even a stalled executor must eventually release
+            let _ = watch_tx.send((entered, unchanged, stage_present, progressed));
+        });
+        stage_release_tx.send(()).unwrap();
+        let (entered, unchanged, stage_present, progressed) =
+            timeout(Duration::from_secs(10), watch_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        watchdog.join().unwrap();
+        assert!(entered && unchanged && stage_present && progressed);
+        assert_eq!(
+            timeout(Duration::from_secs(5), writer)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
+            "parked write failed; outcome unknown"
+        );
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"before");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert!(
+            store
+                .parked_approval("effect parked")
+                .await
+                .unwrap()
+                .result
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .approval("effect parked")
+                .await
+                .unwrap()
+                .invocation_state,
+            InvocationState::Unknown
+        );
+    }
+}
 
 #[tokio::test]
 async fn dropped_writer_records_commit_result_after_cancel_or_caller_drop() {
