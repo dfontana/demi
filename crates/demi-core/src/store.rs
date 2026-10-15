@@ -159,6 +159,16 @@ impl Store {
         Arc::clone(&self.supervisor_running)
     }
 
+    /// A prior read-host supervisor may have detached blocking native calls on
+    /// shutdown. Their permits remain owned until their external work stops.
+    pub(crate) fn native_workers_active(&self) -> bool {
+        self.native_capacity
+            .lock()
+            .expect("native capacity poisoned")
+            .as_ref()
+            .is_some_and(|(size, permits)| permits.available_permits() < *size)
+    }
+
     pub(crate) fn native_worker_capacity(
         &self,
         size: usize,

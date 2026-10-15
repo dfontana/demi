@@ -12,19 +12,19 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use tokio::{
-    sync::{broadcast, oneshot},
+    sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, Id, JoinHandle, JoinSet},
     time,
 };
 
 use crate::{
-    model::{Agent, AgentState, EffectClass, InvocationIntent, Work},
+    model::{Agent, AgentState, EffectClass, InvocationIntent, InvocationState, Work},
     native::{NativeToolError, NativeToolHost, NativeToolResult},
     provider::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
         ProviderSelection,
     },
-    store::{RunAuthority, Store},
+    store::{ApprovalDecision, ApprovalRequest, ParkedDispatch, RunAuthority, Store},
 };
 
 #[async_trait]
@@ -90,6 +90,19 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Trusted native Write executor, installed only by `start_with_approved_writes`.
+/// It receives a Store-bound receipt by reference; the supervisor exclusively records
+/// the fixed success pair or conservative failure. The host must not call the
+/// receipt's completion/failure methods itself. It must check liveness at
+/// each external boundary and must not return (including on error) until *all* its
+/// external work and cleanup have stopped. In particular it must join blocking work,
+/// not detach it on future drop. A non-cooperative host can delay shutdown forever;
+/// cancellation is a fence, not termination or rollback. No model tool is offered.
+#[async_trait]
+pub trait ApprovedWriteHost: Send + Sync + 'static {
+    async fn execute(&self, store: &Store, dispatch: &ParkedDispatch) -> Result<()>;
+}
+
 // Clones of a Store share a lease, but unrelated stores can supervise concurrently.
 struct SupervisorLease(Arc<AtomicBool>);
 impl SupervisorLease {
@@ -111,6 +124,7 @@ pub struct Runtime {
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<Result<()>>>,
     progress: broadcast::Sender<ProviderProgress>,
+    writes: Option<mpsc::Sender<WriteCommand>>,
 }
 
 impl Runtime {
@@ -119,7 +133,7 @@ impl Runtime {
         provider: Arc<dyn Provider>,
         config: RuntimeConfig,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, None).await
+        Self::start_inner(store, provider, config, None, None).await
     }
 
     /// Opt-in native reads. The host is not authority: each agent still needs an owner grant.
@@ -129,7 +143,35 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn NativeToolHost>,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, Some(host)).await
+        Self::start_inner(store, provider, config, Some(host), None).await
+    }
+
+    /// Trusted-native opt-in for already parked, separately owner-approved Writes.
+    /// This does not advertise a write tool, map proposals, or approve requests.
+    pub async fn start_with_approved_writes(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        host: Arc<dyn ApprovedWriteHost>,
+    ) -> Result<Self> {
+        Self::start_inner(store, provider, config, None, Some(host)).await
+    }
+
+    /// Explicitly submit the *exact* owner-approved request to this supervisor.
+    /// `true` means one durable start won and the worker was admitted, not that
+    /// the external effect succeeded. Inspect Store for its final outcome.
+    /// A dropped response receiver does not cancel a start already won.
+    pub async fn dispatch_approved_write(&self, request: ApprovalRequest) -> Result<bool> {
+        let writes = self
+            .writes
+            .as_ref()
+            .ok_or_else(|| anyhow!("write host unavailable"))?;
+        let (reply, response) = oneshot::channel();
+        writes
+            .send(WriteCommand { request, reply })
+            .await
+            .map_err(|_| anyhow!("runtime stopped"))?;
+        response.await.map_err(|_| anyhow!("runtime stopped"))?
     }
 
     async fn start_inner(
@@ -137,6 +179,7 @@ impl Runtime {
         provider: Arc<dyn Provider>,
         config: RuntimeConfig,
         host: Option<Arc<dyn NativeToolHost>>,
+        write_host: Option<Arc<dyn ApprovedWriteHost>>,
     ) -> Result<Self> {
         if config.max_workers == 0 || config.max_workers > 256 || config.poll_interval.is_zero() {
             return Err(anyhow!(
@@ -144,6 +187,11 @@ impl Runtime {
             ));
         }
         let lease = SupervisorLease::acquire(&store)?;
+        // Older read-host supervisors may have detached blocking calls that still
+        // hold native permits. Do not launch a Write runtime over their live work.
+        if write_host.is_some() && store.native_workers_active() {
+            return Err(anyhow!("native workers still active for this Store"));
+        }
         // The first runtime fixes capacity for the Store's lifetime. Changing it on a
         // restart could bypass detached blocking workers still holding old permits.
         let permits = host
@@ -156,16 +204,26 @@ impl Runtime {
             .await
             .context("recover incomplete provider runs")?;
         let (stop, stop_rx) = oneshot::channel();
+        let (writes, write_rx) = if write_host.is_some() {
+            let (tx, rx) = mpsc::channel(16);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (progress, _) = broadcast::channel(32);
         let stream = progress.clone();
         let supervisor = tokio::spawn(async move {
             let _lease = lease; // Retain ownership through abort/join/interruption.
-            supervise(store, provider, config, host, permits, stop_rx, stream).await
+            supervise(
+                store, provider, config, host, permits, write_host, write_rx, stop_rx, stream,
+            )
+            .await
         });
         Ok(Self {
             stop: Some(stop),
             supervisor: Some(supervisor),
             progress,
+            writes,
         })
     }
 
@@ -173,8 +231,10 @@ impl Runtime {
         self.progress.subscribe()
     }
 
-    /// Stop scheduling, abort and join workers, then durably interrupt unfinished runs.
-    /// Database/supervisor errors are returned rather than detached.
+    /// Stop scheduling, fence Writes immediately and join their workers before
+    /// releasing Store ownership. Provider tasks are aborted; existing native-read
+    /// blocking calls retain their Store capacity permit across shutdown/restart.
+    /// Database/supervisor errors are returned rather than silently discarded.
     pub async fn shutdown(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -189,8 +249,8 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // A forgotten shutdown cannot leave provider tasks running forever. Explicit
-        // shutdown must be used to receive errors and wait for durable cleanup.
+        // Request the same fenced shutdown, but only explicit shutdown observes
+        // errors and waits. A non-cooperative trusted host can block the lease.
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -213,22 +273,38 @@ struct Active {
     native_pending: bool,
 }
 
+struct WriteCommand {
+    request: ApprovalRequest,
+    reply: oneshot::Sender<Result<bool>>,
+}
+
+struct ActiveWrite {
+    dispatch: Arc<ParkedDispatch>,
+    agent_id: String,
+    is_child: bool,
+}
+
 enum WorkerResult {
     Provider(std::result::Result<TurnResult, ProviderFailure>),
     Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
+    Write(Result<()>),
 }
 
+#[allow(clippy::too_many_arguments)] // One supervisor owns provider/native/write admission and their shutdown lease.
 async fn supervise(
     store: Store,
     provider: Arc<dyn Provider>,
     config: RuntimeConfig,
     host: Option<Arc<dyn NativeToolHost>>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
+    write_host: Option<Arc<dyn ApprovedWriteHost>>,
+    mut write_rx: Option<mpsc::Receiver<WriteCommand>>,
     mut stop: oneshot::Receiver<()>,
     progress: broadcast::Sender<ProviderProgress>,
 ) -> Result<()> {
     let mut tasks: JoinSet<WorkerResult> = JoinSet::new();
     let mut active: HashMap<String, Active> = HashMap::new();
+    let mut effects: HashMap<Id, ActiveWrite> = HashMap::new();
     let mut cursor = SchedulerCursor::default();
     let mut interval = time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -237,15 +313,30 @@ async fn supervise(
             biased;
             _ = &mut stop => break Ok(()),
             joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
-                if let Some(joined) = joined
-                    && let Err(error) = handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), joined).await
-                {
+                if let Some(joined) = joined {
+                    let id = match &joined { Ok((id, _)) => *id, Err(e) => e.id() };
+                    let handled = if let Some(effect) = effects.remove(&id) {
+                        finish_write(&store, &effect.dispatch, joined).await
+                    } else {
+                        handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), joined).await
+                    };
+                    if let Err(error) = handled { break Err(error); }
+                }
+            }
+            // An elapsed tick precedes commands so a replenished dispatch queue
+            // cannot starve provider admission or cancellation reconciliation.
+            _ = interval.tick() => {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
-            _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, &mut tasks, &mut active, &progress, &mut cursor).await {
-                    break Err(error);
+            Some(command) = async { write_rx.as_mut()?.recv().await }, if write_rx.is_some() => {
+                // A request abandoned *before* admission must not start an effect.
+                // Once the durable start wins, a dropped caller cannot undo it.
+                if !command.reply.is_closed() {
+                    let answer = admit_write(&store, &config, &active, &mut effects, &mut tasks,
+                        write_host.as_ref().expect("write channel has host"), command.request).await;
+                    let _ = command.reply.send(answer);
                 }
             }
         }
@@ -255,16 +346,38 @@ async fn supervise(
     for entry in active.values() {
         entry.cancelled.store(true, Ordering::Release);
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    // Fence immediately; do not abort an approved Write future or its blocking work.
+    // Keep this Store's supervisor lease until *every* effect worker has joined.
     let mut cleanup_errors = Vec::new();
-    for entry in active.into_values() {
+    for effect in effects.values() {
+        if let Err(error) = store.fail_parked_effect(&effect.dispatch).await {
+            cleanup_errors.push(format!("effect fence: {error:#}"));
+        }
+    }
+    for entry in active.values() {
+        // Existing native-read blocking workers retain their Store semaphore permits
+        // after the outer task is aborted; Write workers are never aborted.
+        entry.abort.abort();
         if let Err(error) = store
             .interrupt(&entry.work, "runtime shutdown interrupted provider turn")
             .await
         {
             cleanup_errors.push(format!("{}: {error:#}", entry.work.agent.id));
         }
+    }
+    while let Some(joined) = tasks.join_next_with_id().await {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(e) => e.id(),
+        };
+        if let Some(effect) = effects.remove(&id)
+            && let Err(error) = finish_write(&store, &effect.dispatch, joined).await
+        {
+            cleanup_errors.push(format!("effect observation: {error:#}"));
+        }
+        // Discard provider/read results during shutdown, as before. In particular,
+        // a provider that finished just before stop must not dispatch control calls
+        // or start another native worker while we drain approved effects.
     }
     match (result, cleanup_errors.is_empty()) {
         (Ok(()), true) => Ok(()),
@@ -286,6 +399,7 @@ async fn reconcile_and_schedule(
     provider: &Arc<dyn Provider>,
     config: &RuntimeConfig,
     host: &Option<Arc<dyn NativeToolHost>>,
+    effects: &HashMap<Id, ActiveWrite>,
     tasks: &mut JoinSet<WorkerResult>,
     active: &mut HashMap<String, Active>,
     progress: &broadcast::Sender<ProviderProgress>,
@@ -311,12 +425,17 @@ async fn reconcile_and_schedule(
         .values()
         .filter(|a| a.work.agent.parent_id.is_none())
         .count();
+    children += effects.values().filter(|e| e.is_child).count();
+    roots += effects.values().filter(|e| !e.is_child).count();
     // Root gets an independent slot. Rotate each class after the last admitted
     // agent so an always-ready early row cannot starve a ready peer.
     let ordered_roots = round_robin(&agents, false, &cursor.root);
     let ordered_children = round_robin(&agents, true, &cursor.child);
     for agent in ordered_roots.into_iter().chain(ordered_children) {
-        if agent.state != AgentState::Ready || active.contains_key(&agent.id) {
+        if agent.state != AgentState::Ready
+            || active.contains_key(&agent.id)
+            || effects.values().any(|e| e.agent_id == agent.id)
+        {
             continue;
         }
         if agent.parent_id.is_none() {
@@ -427,6 +546,100 @@ async fn reconcile_and_schedule(
                 children += 1;
                 cursor.child = Some(agent.id.clone());
             }
+        }
+    }
+    Ok(())
+}
+
+// All admissions (provider and parked Write) pass through this supervisor and
+// the Store's transactional root/child/per-parent admission. Keep active effects
+// counted even after their DB run has been fenced by cancel or grant revocation.
+async fn admit_write(
+    store: &Store,
+    config: &RuntimeConfig,
+    active: &HashMap<String, Active>,
+    effects: &mut HashMap<Id, ActiveWrite>,
+    tasks: &mut JoinSet<WorkerResult>,
+    host: &Arc<dyn ApprovedWriteHost>,
+    request: ApprovalRequest,
+) -> Result<bool> {
+    let parked = store.parked_approval(&request.invocation_id).await?;
+    anyhow::ensure!(
+        parked.approval.request == request,
+        "approval request changed"
+    );
+    if parked.approval.decision == Some(ApprovalDecision::Approved)
+        && matches!(
+            parked.approval.invocation_state,
+            InvocationState::Started
+                | InvocationState::Unknown
+                | InvocationState::Succeeded
+                | InvocationState::Failed
+        )
+    {
+        return Ok(false); // no second worker, even after a DB fence
+    }
+    anyhow::ensure!(
+        parked.result.is_none()
+            && parked.approval.decision == Some(ApprovalDecision::Approved)
+            && parked.approval.invocation_state == InvocationState::Intent,
+        "parked write not approved or no longer pending"
+    );
+    let agent_id = parked.approval.agent_id;
+    let agent = store
+        .agents()
+        .await?
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| anyhow!("unknown parked agent"))?;
+    let is_child = agent.parent_id.is_some();
+    let occupied = active
+        .values()
+        .filter(|a| a.work.agent.parent_id.is_some() == is_child)
+        .count()
+        + effects.values().filter(|e| e.is_child == is_child).count();
+    if occupied >= if is_child { config.max_workers } else { 1 } {
+        return Ok(false);
+    }
+    let Some(dispatch) = store.start_parked_effect(&request).await? else {
+        return Ok(false);
+    };
+    let dispatch = Arc::new(dispatch);
+    let worker_dispatch = Arc::clone(&dispatch);
+    let worker_store = store.clone();
+    let worker_host = Arc::clone(host);
+    let abort = tasks.spawn(async move {
+        WorkerResult::Write(worker_host.execute(&worker_store, &worker_dispatch).await)
+    });
+    effects.insert(
+        abort.id(),
+        ActiveWrite {
+            dispatch,
+            agent_id,
+            is_child,
+        },
+    );
+    Ok(true)
+}
+
+async fn finish_write(
+    store: &Store,
+    dispatch: &ParkedDispatch,
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
+) -> Result<()> {
+    match joined {
+        Ok((_, WorkerResult::Write(Ok(())))) => {
+            // False after a fence still records late-success evidence, not a pair.
+            if let Err(error) = store.complete_parked_effect(dispatch).await {
+                // No ambiguous result becomes success if recording fails. Best-effort
+                // conservative fence; a broken DB still requires restart recovery.
+                store.fail_parked_effect(dispatch).await?;
+                return Err(error);
+            }
+        }
+        _ => {
+            // Never persist host error or panic content; started failures are unknown.
+            store.fail_parked_effect(dispatch).await?;
         }
     }
     Ok(())
