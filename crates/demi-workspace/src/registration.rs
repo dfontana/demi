@@ -4,7 +4,7 @@
 //! Neither version persists secret redaction tokens or repository policy-file contents.
 use std::path::Path;
 
-use demi_core::{Store, store::WorkspaceRegistration};
+use demi_core::{EffectKind, Store, store::WorkspaceRegistration};
 use serde::{Deserialize, Serialize};
 
 use crate::{Workspace, host::NativeReadHost, readonly::ReadOnly};
@@ -122,6 +122,21 @@ pub async fn grant(store: &Store, agent: &str, scope: &str) -> anyhow::Result<()
     store
         .grant_registered_workspace(agent, scope, &descriptor)
         .await
+}
+
+/// Configure a separate per-agent Write scope after checking the saved registration.
+/// This point-in-time validation is not a filesystem lock, per-request approval, or
+/// process/network permission. It neither reads target files nor evaluates .gitignore.
+/// Every grant, including the same scope, advances the core's Write epoch and fences
+/// affected approvals. Registration/read grants alone never imply Write consent.
+/// Trusted local-owner API, not an authenticated boundary against arbitrary Rust callers.
+pub async fn grant_write(store: &Store, agent: &str, scope: &str) -> anyhow::Result<()> {
+    let pinned = reconstruct(store, scope).await?;
+    let result = store
+        .set_effect_grant(agent, EffectKind::Write, Some(scope))
+        .await;
+    drop(pinned);
+    result
 }
 
 pub(crate) fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {

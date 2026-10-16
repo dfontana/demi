@@ -2,7 +2,7 @@
 use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
 use demi_core::{
-    Command, Store,
+    Command, EffectKind, Store,
     native::{NativeToolHost, NativeToolResult},
     provider::ProposedToolCall,
 };
@@ -124,6 +124,11 @@ async fn persisted_reconstruction_and_replacement_fail_closed() {
             .await
             .is_err()
     );
+    assert!(
+        registration::grant_write(&store, &agent, &registration.scope)
+            .await
+            .is_err()
+    );
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("allowed.txt"), "replacement").unwrap();
     assert!(
@@ -141,8 +146,27 @@ async fn persisted_reconstruction_and_replacement_fail_closed() {
             .await
             .is_err()
     );
+    let before = store.effect_grant(&agent, EffectKind::Write).await.unwrap();
+    assert!(
+        registration::grant_write(&store, &agent, &registration.scope)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.effect_grant(&agent, EffectKind::Write).await.unwrap(),
+        before
+    );
     std::fs::remove_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(dir.path().join("moved"), &root).unwrap();
+    assert!(
+        registration::grant_write(&store, &agent, &registration.scope)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.effect_grant(&agent, EffectKind::Write).await.unwrap(),
+        before
+    );
     assert!(
         registration::reconstruct(&store, &registration.scope)
             .await
@@ -189,6 +213,11 @@ async fn root_spelling_cannot_bypass_symlink_replacement_denial() {
         assert!(registration::reconstruct(&store, &reg.scope).await.is_err());
         assert!(registration::read_host(&store, &reg.scope).await.is_err());
         assert!(
+            registration::grant_write(&store, &agent, &reg.scope)
+                .await
+                .is_err()
+        );
+        assert!(
             registration::grant(&store, &agent, &reg.scope)
                 .await
                 .is_err()
@@ -218,6 +247,16 @@ async fn policy_versions_survive_reopen_without_silent_upgrade() {
     std::fs::write(root.join(".gitignore"), "blocked.txt\n").unwrap();
     let db = dir.path().join("db.sqlite");
     let store = Store::open(&db).await.unwrap();
+    let agent = store
+        .execute(
+            "root",
+            Command::CreateRoot {
+                name: "root".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
     let current = registration::register(&store, &root, vec![]).await.unwrap();
     let mut descriptor: serde_json::Value = serde_json::from_str(&current.descriptor).unwrap();
     assert_eq!(descriptor["version"], 2);
@@ -271,6 +310,20 @@ async fn policy_versions_survive_reopen_without_silent_upgrade() {
             text: "fixture content".into()
         }
     );
+    for scope in [&legacy.scope, &current.scope] {
+        registration::grant_write(&store, &agent, scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .effect_grant(&agent, EffectKind::Write)
+                .await
+                .unwrap()
+                .scope
+                .as_ref(),
+            Some(scope)
+        );
+    }
     // V2 intentionally observes repository rules afresh, without rebinding the
     // opaque scope, changing its descriptor, or mutating grants.
     std::fs::write(root.join(".gitignore"), "!blocked.txt\n").unwrap();
@@ -278,6 +331,10 @@ async fn policy_versions_survive_reopen_without_silent_upgrade() {
     std::fs::write(root.join(".gitignore"), "[malformed\n").unwrap();
     assert_eq!(read(&current_read), Err(Error::Limit));
     assert!(read(&legacy_read).is_ok());
+    // Configuration validates descriptors, not target contents or mutable repository rules.
+    registration::grant_write(&store, &agent, &current.scope)
+        .await
+        .unwrap();
     assert_eq!(
         store
             .registered_workspace(&current.scope)
@@ -306,6 +363,31 @@ async fn malformed_or_unsupported_saved_policy_never_reconstructs() {
         .unwrap()
         .agent_id;
     let reg = registration::register(&store, &root, vec![]).await.unwrap();
+    registration::grant_write(&store, &agent, &reg.scope)
+        .await
+        .unwrap();
+    let before = store.effect_grant(&agent, EffectKind::Write).await.unwrap();
+    assert!(
+        store
+            .register_workspace("relative", &reg.descriptor)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.effect_grant(&agent, EffectKind::Write).await.unwrap(),
+        before
+    );
+    for scope in ["", "unknown", "bad\x1b[31m", &"x".repeat(129)] {
+        assert!(
+            registration::grant_write(&store, &agent, scope)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.effect_grant(&agent, EffectKind::Write).await.unwrap(),
+            before
+        );
+    }
     let valid: serde_json::Value = serde_json::from_str(&reg.descriptor).unwrap();
     let mut descriptors = vec!["{".to_owned()];
     // Keep all other fields valid so each rejection exercises the intended check.
@@ -339,6 +421,15 @@ async fn malformed_or_unsupported_saved_policy_never_reconstructs() {
             registration::reconstruct(&store, &malformed.scope)
                 .await
                 .is_err()
+        );
+        assert!(
+            registration::grant_write(&store, &agent, &malformed.scope)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.effect_grant(&agent, EffectKind::Write).await.unwrap(),
+            before
         );
         assert!(
             registration::grant(&store, &agent, &malformed.scope)
