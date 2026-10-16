@@ -10,12 +10,12 @@ use tokio::time::timeout;
 
 // The same private barrier machinery drives both receipt variants. These tests
 // exercise the parked route specifically rather than inferring it from schema 8.
-async fn parked_fixture() -> (
+pub(super) async fn parked_wait_fixture() -> (
     tempfile::TempDir,
     std::path::PathBuf,
     Store,
     String,
-    ParkedDispatch,
+    ApprovalRequest,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -104,11 +104,18 @@ async fn parked_fixture() -> (
         .approve_parked_approval(&parked.approval.request)
         .await
         .unwrap();
-    let dispatch = store
-        .start_parked_effect(&parked.approval.request)
-        .await
-        .unwrap()
-        .unwrap();
+    (dir, root, store, agent, parked.approval.request)
+}
+
+async fn parked_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Store,
+    String,
+    ParkedDispatch,
+) {
+    let (dir, root, store, agent, request) = parked_wait_fixture().await;
+    let dispatch = store.start_parked_effect(&request).await.unwrap().unwrap();
     (dir, root, store, agent, dispatch)
 }
 

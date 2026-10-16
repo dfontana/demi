@@ -1,6 +1,6 @@
-//! Trusted-local file-edit preflight and library-only approved/parked writer.
+//! Trusted-local file-edit preflight and library-only approved/parked writers.
 //! Preflight and revalidation are inert observations, never authority to write.
-//! The writer consumes a single winning dispatch and rechecks live approval,
+//! The writers borrow or consume a single winning dispatch and recheck live approval,
 //! registration, policy and exact before-state before atomic rename. It supports direct children
 //! of a pinned Linux root only, existing nonempty UTF-8 single-link regular files,
 //! plain mode/ownership and no extended attributes. No create/delete, nested edit,
@@ -11,7 +11,7 @@
 pub mod model;
 #[cfg(target_os = "linux")]
 use demi_core::EffectKind;
-use demi_core::{ApprovalRequest, ApprovedDispatch, ParkedDispatch, Store};
+use demi_core::{ApprovalRequest, ApprovedDispatch, ApprovedWriteHost, ParkedDispatch, Store};
 #[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +267,58 @@ pub async fn revalidate(
     }
 }
 
+/// Explicit library-only adapter for `Runtime::start_with_approved_writes`.
+/// Borrows the exact receipt, joins all filesystem work/cleanup before returning,
+/// and never finalizes it: only the runtime (or a direct caller) records the outcome.
+/// Success means rename AND directory fsync, even if the run was fenced meanwhile.
+/// No model-facing offer, proposal routing or frontend is installed. Linux only;
+/// macOS fails closed. The same narrow atomic-save/no-CAS limits as `write_parked` apply.
+///
+/// Direct trait callers must await execution and finalize their receipt explicitly.
+/// Dropping/aborting this borrowed future can detach blocking work and lose its
+/// outcome observation; unlike the owned writer wrappers it is not cancellation-safe.
+/// The runtime retains admitted workers through fenced shutdown and joins them.
+#[derive(Default)]
+pub struct ApprovedFileWriteHost {
+    #[cfg(all(test, target_os = "linux"))]
+    hooks: std::sync::Mutex<Option<WriteHooks>>,
+}
+
+#[async_trait::async_trait]
+impl ApprovedWriteHost for ApprovedFileWriteHost {
+    async fn execute(&self, store: &Store, dispatch: &ParkedDispatch) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (store, dispatch);
+            anyhow::bail!("parked write unavailable")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(test)]
+            let hooks = self.hooks.lock().unwrap().take().unwrap_or_default();
+            write_linux(
+                store,
+                WriteReceipt::Parked(dispatch),
+                #[cfg(test)]
+                hooks,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("parked write failed; outcome unknown"))
+        }
+    }
+}
+
+// Private deterministic barriers, absent from non-test builds and public APIs.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Default)]
+struct WriteHooks {
+    before_handoff: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
+    before_rename: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>,
+    after_stage: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+    on_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    after_effect: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
 /// Apply a winning parked proposal after verifying its *persisted original* model
 /// proposal maps to this exact receipt, and rechecking the live dispatch. Live
 /// success pairs the fixed result to the original provider call; any started Linux
@@ -283,10 +335,8 @@ pub async fn write_parked(store: &Store, dispatch: ParkedDispatch) -> anyhow::Re
         write_with_barriers(
             store,
             WriteDispatch::Parked(dispatch),
-            || Ok(()),
-            std::future::ready(()),
             #[cfg(test)]
-            || {},
+            WriteHooks::default(),
         )
         .await
     }
@@ -310,10 +360,8 @@ pub async fn write_approved(store: &Store, dispatch: ApprovedDispatch) -> anyhow
         write_with_barriers(
             store,
             WriteDispatch::Approved(dispatch),
-            || Ok(()),
-            std::future::ready(()),
             #[cfg(test)]
-            || {},
+            WriteHooks::default(),
         )
         .await
     }
@@ -330,9 +378,12 @@ async fn write_parked_with_test_barriers(
     write_with_barriers(
         store,
         WriteDispatch::Parked(dispatch),
-        before_rename,
-        after_stage,
-        on_cleanup,
+        WriteHooks {
+            before_rename: Some(Box::new(before_rename)),
+            after_stage: Some(Box::pin(after_stage)),
+            on_cleanup: Some(Box::new(on_cleanup)),
+            ..WriteHooks::default()
+        },
     )
     .await
 }
@@ -346,9 +397,10 @@ async fn write_approved_with_hook(
     write_with_barriers(
         store,
         WriteDispatch::Approved(dispatch),
-        before_rename,
-        std::future::ready(()),
-        || {},
+        WriteHooks {
+            before_rename: Some(Box::new(before_rename)),
+            ..WriteHooks::default()
+        },
     )
     .await
 }
@@ -364,9 +416,12 @@ async fn write_approved_with_test_barriers(
     write_with_barriers(
         store,
         WriteDispatch::Approved(dispatch),
-        before_rename,
-        after_stage,
-        on_cleanup,
+        WriteHooks {
+            before_rename: Some(Box::new(before_rename)),
+            after_stage: Some(Box::pin(after_stage)),
+            on_cleanup: Some(Box::new(on_cleanup)),
+            ..WriteHooks::default()
+        },
     )
     .await
 }
@@ -382,6 +437,45 @@ enum WriteDispatch {
 
 #[cfg(target_os = "linux")]
 impl WriteDispatch {
+    fn receipt(&self) -> WriteReceipt<'_> {
+        match self {
+            Self::Approved(d) => WriteReceipt::Approved(d),
+            Self::Parked(d) => WriteReceipt::Parked(d),
+        }
+    }
+
+    async fn complete(&self, store: &Store) -> anyhow::Result<bool> {
+        match self {
+            Self::Approved(d) => store.complete_approved_effect(d).await,
+            Self::Parked(d) => store.complete_parked_effect(d).await,
+        }
+    }
+
+    async fn fail(&self, store: &Store) -> anyhow::Result<bool> {
+        match self {
+            Self::Approved(d) => store.fail_approved_effect(d).await,
+            Self::Parked(d) => store.fail_parked_effect(d).await,
+        }
+    }
+
+    fn error(&self) -> &'static str {
+        match self {
+            Self::Approved(_) => "approved write failed; outcome unknown",
+            Self::Parked(_) => "parked write failed; outcome unknown",
+        }
+    }
+}
+
+// Borrow the receipt itself, never clone or convert it. Filesystem execution has
+// no finalization methods; the owned wrappers and runtime retain that responsibility.
+#[cfg(target_os = "linux")]
+enum WriteReceipt<'a> {
+    Approved(&'a ApprovedDispatch),
+    Parked(&'a ParkedDispatch),
+}
+
+#[cfg(target_os = "linux")]
+impl WriteReceipt<'_> {
     fn request(&self) -> &ApprovalRequest {
         match self {
             Self::Approved(d) => d.request(),
@@ -412,36 +506,13 @@ impl WriteDispatch {
             Self::Parked(d) => store.parked_dispatch_live(d).await,
         }
     }
-
-    async fn complete(&self, store: &Store) -> anyhow::Result<bool> {
-        match self {
-            Self::Approved(d) => store.complete_approved_effect(d).await,
-            Self::Parked(d) => store.complete_parked_effect(d).await,
-        }
-    }
-
-    async fn fail(&self, store: &Store) -> anyhow::Result<bool> {
-        match self {
-            Self::Approved(d) => store.fail_approved_effect(d).await,
-            Self::Parked(d) => store.fail_parked_effect(d).await,
-        }
-    }
-
-    fn error(&self) -> &'static str {
-        match self {
-            Self::Approved(_) => "approved write failed; outcome unknown",
-            Self::Parked(_) => "parked write failed; outcome unknown",
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
 async fn write_with_barriers(
     store: &Store,
     dispatch: WriteDispatch,
-    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
-    after_stage: impl Future<Output = ()> + Send + 'static,
-    #[cfg(test)] on_cleanup: impl FnOnce() + Send + 'static,
+    #[cfg(test)] hooks: WriteHooks,
 ) -> anyhow::Result<()> {
     // Once polled, the task owns the receipt and Store through filesystem commit
     // AND ledger finalization. Dropping the caller cannot strand a late rename
@@ -449,14 +520,17 @@ async fn write_with_barriers(
     let store = store.clone();
     let error = dispatch.error();
     let task = tokio::spawn(async move {
-        let result = write_linux(
-            &store,
-            &dispatch,
-            before_rename,
-            after_stage,
-            #[cfg(test)]
-            on_cleanup,
-        )
+        let result: anyhow::Result<()> = async {
+            write_linux(
+                &store,
+                dispatch.receipt(),
+                #[cfg(test)]
+                hooks,
+            )
+            .await?;
+            anyhow::ensure!(dispatch.complete(&store).await?, "completion fenced");
+            Ok(())
+        }
         .await;
         if result.is_err() {
             // A failed directory fsync, late fence or blocking worker failure may
@@ -660,10 +734,8 @@ fn commit_stage(
 #[cfg(target_os = "linux")]
 async fn write_linux(
     store: &Store,
-    dispatch: &WriteDispatch,
-    before_rename: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
-    after_stage: impl Future<Output = ()> + Send + 'static,
-    #[cfg(test)] on_cleanup: impl FnOnce() + Send + 'static,
+    dispatch: WriteReceipt<'_>,
+    #[cfg(test)] hooks: WriteHooks,
 ) -> anyhow::Result<()> {
     let request = dispatch.request();
     let params = writer_request(request)?;
@@ -684,7 +756,14 @@ async fn write_linux(
         let mut staged = staged;
         #[cfg(test)]
         {
-            staged.cleanup_hook = Some(Box::new(on_cleanup));
+            staged.cleanup_hook = hooks.on_cleanup;
+            if let Some(hook) = hooks.before_handoff
+                && let Err(error) = hook()
+            {
+                // Simulate a failed stage-ready handoff while cleanup still runs.
+                drop(staged_tx);
+                return Err(error);
+            }
         }
         staged_tx
             .send(())
@@ -697,19 +776,34 @@ async fn write_linux(
             reg,
             &request_for_commit,
             &params,
-            before_rename,
+            || {
+                #[cfg(test)]
+                if let Some(hook) = hooks.before_rename {
+                    return hook();
+                }
+                Ok(())
+            },
             || Ok(()),
         )
     });
-    staged_rx.await?;
-    // DB authority is rechecked after staging, not merely at dispatch. No SQLite
-    // transaction spans disk I/O. A grant/run change before this point denies commit.
-    let decision = async {
-        after_stage.await;
-        anyhow::ensure!(dispatch.live(store).await?, "stale dispatch");
-        store.registered_workspace(&request.scope).await
-    }
-    .await;
+    // Even a stage failure/panic or lost notification must join the worker: it
+    // may still be unwinding and cleaning up. Never `?` out of this handoff.
+    let decision = match staged_rx.await {
+        Ok(()) => {
+            async {
+                #[cfg(test)]
+                if let Some(hook) = hooks.after_stage {
+                    hook.await;
+                }
+                // No SQLite transaction spans disk I/O. Recheck the run/grant after
+                // staging before authorizing the blocking worker's final checks.
+                anyhow::ensure!(dispatch.live(store).await?, "stale dispatch");
+                store.registered_workspace(&request.scope).await
+            }
+            .await
+        }
+        Err(error) => Err(error.into()),
+    };
     match decision {
         Ok(reg) => {
             if commit_tx.send(reg).is_err() {
@@ -724,10 +818,19 @@ async fn write_linux(
             return Err(error);
         }
     }
-    anyhow::ensure!(dispatch.complete(store).await?, "completion fenced");
+    #[cfg(test)]
+    if let Some(hook) = hooks.after_effect {
+        hook.await;
+    }
+    // A fence during an already authorized rename cannot erase observed success.
+    // The runtime/owned wrapper, not filesystem execution, finalizes the receipt.
     Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "file_edit_writer_tests.rs"]
 mod writer_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "file_edit_runtime_tests.rs"]
+mod runtime_tests;

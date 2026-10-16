@@ -7,15 +7,13 @@ license = "MIT OR Apache-2.0"
 description = "Handle-pinned, fail-closed Linux workspace file access for Demi host adapters"
 
 [dependencies]
+async-trait.workspace = true
 demi-core = { path = "../demi-core" }
 ignore.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-async-trait.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
