@@ -9,6 +9,7 @@ use demi_core::{
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+mod approval_review;
 #[cfg(test)]
 mod read_host_tests;
 mod tui;
@@ -69,6 +70,8 @@ enum CliCommand {
         #[arg(long, required = true)]
         confirm: bool,
     },
+    /// Privately review and approve/deny one parked file edit; never execute or schedule it.
+    ReviewFileEdit { approval_id: String },
     /// List known agents.
     Agents,
     /// Print one agent's transcript and pending mailbox.
@@ -139,14 +142,36 @@ enum CliProvider {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        // clap can echo malformed untrusted arguments. This sensitive command's errors
+        // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
+        let review = std::env::args_os().any(|arg| arg == "review-file-edit");
+        if review
+            && !matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            )
+        {
+            eprintln!("invalid review-file-edit arguments; use review-file-edit --help");
+            std::process::exit(2);
+        }
+        error.exit()
+    });
     if let CliCommand::Effects { after, limit, .. } = &cli.command {
         validate_effect_page(*after, *limit)?;
     }
-    prepare_database_parent(&cli.db)?;
-    let store = Store::open(&cli.db)
-        .await
-        .with_context(|| format!("opening database {}", cli.db.display()))?;
+    let opening = async {
+        prepare_database_parent(&cli.db)?;
+        Store::open(&cli.db)
+            .await
+            .with_context(|| format!("opening database {}", cli.db.display()))
+    }
+    .await;
+    let store = if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
+    } else {
+        opening?
+    };
 
     match cli.command {
         CliCommand::Demo => run_demo(store).await,
@@ -213,6 +238,9 @@ async fn main() -> Result<()> {
             store.revoke_registered_workspace(&agent_id).await?;
             println!("workspace grant revoked for {agent_id}");
             Ok(())
+        }
+        CliCommand::ReviewFileEdit { approval_id } => {
+            approval_review::run(&store, &approval_id).await
         }
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
