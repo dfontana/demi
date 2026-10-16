@@ -25,6 +25,43 @@ pub async fn inspect(store: &Store, agent: &str) -> Result<()> {
     output(text).await
 }
 
+/// Inspect proposed configuration only, not startup readiness or durable authorization.
+/// The optional Read scope is an ID comparison, not a query or change to the Read grant.
+/// Reconstruction pins/checks the full registration without reading targets or .gitignore.
+/// No second reconstruction is needed for an identical proposed Read scope.
+pub async fn check(
+    store: &Store,
+    agent: &str,
+    scope: &str,
+    read_scope: Option<&str>,
+) -> Result<()> {
+    let unavailable = || anyhow::anyhow!("write workspace check unavailable");
+    if read_scope.is_some_and(|read| read != scope) {
+        return Err(unavailable());
+    }
+    let grant = store
+        .effect_grant(agent, EffectKind::Write)
+        .await
+        .map_err(|_| unavailable())?;
+    let pinned = demi_workspace::registration::reconstruct(store, scope)
+        .await
+        .map_err(|_| unavailable())?;
+    let mut text = serde_json::to_string(&serde_json::json!({
+        "agent_id": grant.agent_id,
+        "write_scope": scope,
+        "read_scope": read_scope,
+        "write_grant_matches": grant.scope.as_deref() == Some(scope),
+        "write_epoch": grant.epoch,
+        "product_write_enabled": false,
+    }))
+    .map_err(|_| unavailable())?;
+    drop(pinned);
+    text.push('\n');
+    output(text)
+        .await
+        .map_err(|_| anyhow::anyhow!("write workspace check output unavailable"))
+}
+
 pub async fn grant(store: &Store, agent: &str, scope: &str) -> Result<()> {
     demi_workspace::registration::grant_write(store, agent, scope)
         .await

@@ -189,9 +189,9 @@ The implementation adds no provider or credential construction, recovery, schedu
 
 ### Planned ordered operational gate (not yet product acceptance)
 
-The offline grant commands do not close DMI-010's operational gate. Keep model-facing product Write offers and CLI/TUI dispatch disabled until these steps are designed, implemented, validated offline, and independently reviewed:
+The offline grant and proposed-configuration check commands do not close DMI-010's operational gate. Keep model-facing product Write offers and CLI/TUI dispatch disabled until these steps are designed, implemented, validated offline, and independently reviewed:
 
-1. **Define explicit startup scope and ordering.** Select one explicit Write scope and reconstruct/validate it before provider credential construction, recovery, scheduling, or terminal entry. Define how the matching per-agent Write grant controls operation advertising and how this opt-in interacts with the existing `--read-workspace` flag. The product default remains off.
+1. **Implement and validate explicit startup scope and ordering.** Select one explicit Write scope and reconstruct/validate it before provider/model/credential construction, recovery, scheduling, or terminal entry. Advertise only for an exact current per-agent Write-grant match, require identical opaque IDs if Read is also selected, and keep Write-only opt-in from enabling model-facing reads. Prove the scope compatibility and failure ordering; the offline checker below does not do this. The product default remains off.
 2. **Prove the real CLI review handoff.** Use existing `effects --agent AGENT_ID` discovery to find the exact approval/invocation ID; stop the runtime, review the request through the existing private CLI surface, then reopen and prove that review/approval remains parked and inert. A TUI decision action is optional, not a prerequisite.
 3. **Expose bounded parked-pair closure for owners.** The core already has `close_interrupted_approval`; the existing `close-native-call` command handles native reads only and does not close parked approval pairs. Add/validate an owner-facing closure path before claiming interrupted-pair recoverability. Closure is not effect reconciliation and is not Retry; each remains a separate explicit action.
 4. **Add exact, owner-triggered dispatch.** Dispatch only the exact previously approved request on an explicit owner action. Do not approve or dispatch on startup, auto-dispatch approved waits, or put rejected active-capacity work into a replay queue. Avoid starting an operation in a way that also schedules unrelated ready provider turns inadvertently.
@@ -199,7 +199,35 @@ The offline grant commands do not close DMI-010's operational gate. Keep model-f
 
 A combined proposal/write runtime, general capability registry, or new UI framework is not a prerequisite; keep the operational boundary narrow. Process execution remains later work with separately defined consent and argv/cwd/environment/output/deadline/cancellation constraints. This gate adds no claim that product Write paths are enabled or that DMI-010 is complete.
 
-**Next bounded action:** follow the ordered operational gate above, beginning with explicit single-scope startup/advertising policy. Product model Write offers and CLI/TUI dispatch remain disabled until the complete gate passes. Process execution is later and separately consented; DMI-010 remains partial.
+**Next bounded action:** implement and validate the actual single-scope startup/advertising policy and its failure ordering; the offline checker below is not startup readiness or advertising proof. Then complete the real owner review handoff, owner-facing parked-pair closure, exact explicit dispatch, and cross-process workflow acceptance/review. Product model Write offers and CLI/TUI dispatch remain disabled until the complete gate passes. Process execution is later and separately consented; DMI-010 remains partial.
+
+<a id="offline-write-workspace-check-2026-10-16"></a>
+
+### Offline proposed Write-workspace check (DMI-010; configuration preflight only)
+
+`demi --db PATH check-write-workspace AGENT_ID WRITE_SCOPE [--read-workspace READ_SCOPE]` performs a point-in-time inspection of a proposed configuration. Close the TUI or other process using the database first because Store ownership is exclusive. Normal Store open/database creation/migrations happen before the command operation, as with other CLI commands.
+
+```sh
+cargo run --locked -- --db PATH check-write-workspace AGENT_ID WRITE_SCOPE [--read-workspace READ_SCOPE]
+```
+
+If `--read-workspace READ_SCOPE` is supplied, the command compares the opaque ID exactly to `WRITE_SCOPE` **before root reconstruction**. Different IDs fail even if their registrations refer to the same physical root. This is only an ID comparison: it neither queries nor changes the Read grant. It reuses `demi_workspace::registration::reconstruct` for the proposed Write scope and reads the existing `Store::effect_grant(AGENT_ID, EffectKind::Write)`. A missing, differently scoped, or revoked Write grant is a successful inspection with a false match; it does not prevent the owner from checking the proposed registration. Unknown agent/scope, malformed or unsupported registration/policy, root-identity failure, database failure, malformed arguments (including invalid UTF-8), and output failure return fixed safe text. Parser and operation errors do not echo untrusted values or optional backtraces.
+
+Successful output is exactly one JSON object/line containing only:
+
+```json
+{"agent_id":"AGENT_ID","write_scope":"WRITE_SCOPE","read_scope":null,"write_grant_matches":false,"write_epoch":0,"product_write_enabled":false}
+```
+
+`read_scope` is the supplied ID or JSON `null`; `write_grant_matches` compares the current Write grant's exact scope to the proposed scope, and `write_epoch` is the current grant epoch. The output contains no before-state, diff, root descriptor or target contents. The operation does not read targets or evaluate dynamic `.gitignore` rules. The operation does not mutate application records; isolated current-schema fixtures remain byte-identical after checks and reopen. Ordinary Store open can create/migrate/checkpoint a database, so process startup is not universally free of database writes. The command constructs no provider/model/credential, runtime, recovery or scheduler; it does not create roots, mutate grants, review/approve, dispatch, or install a tool offer. macOS saved-registration reconstruction fails closed; the fixture is unexecuted there, so Linux behavior makes no platform-parity claim.
+
+**Accepted diagnostic evidence:** jj change `xturrqkz` preserves offline grants at `c890b4b1`. Sol xhigh implemented six Linux-executed subprocess fixtures plus one unexecuted macOS fixture; parent added the seventh Linux-executed fixture. Luna max updated behavior docs; parent inspected all changes. Baseline **281** and initial required checks **287** pass. Independent Sol xhigh R1 found a new test-helper lock-probe/open race; parent reproduced it on repeated run 10, changed only the helper to bounded typed-`WouldBlock`-only async Store-open retry, and added a current-thread contention/progress regression. Seven focused tests and **50 default-parallel repeated suite runs** pass. Fresh independent selector-chosen `openai-codex/gpt-6.1-sol` xhigh round 2 against `c890b4b1` returned exact **CLEAN**: two reviews / one fix round. Parent final Rust 1.96.1 fmt/strict workspace Clippy/**288 locked workspace tests**/build/Unix PTY and Rust 1.89.0 **141 core tests** pass. No core/runtime/provider/TUI/workspace implementation, schema, dependency or lockfile changes; no credentials/live provider/macOS execution or unchanged spike reruns. Historical provider intermittency remains undiagnosed, not fixed by this fixture change. This accepts the diagnostic only, not startup/advertising or the product operational gate. [Self-contained evidence and next action](../../STATUS.md#offline-write-workspace-check--accepted).
+
+#### Conservative product policy (planned, not implemented)
+
+This preflight is not an actual Write-enabled startup check, an advertising proof, a durable authorization receipt, or a capability. The future default remains Write-off even when grants exist. A future product opt-in selects exactly one explicit Write scope. Per-agent Write advertising is allowed only when that agent's current Write grant exactly matches the selected reconstructed scope; Read, Process, and parent-agent grants are not substitutes. Actual run/dispatch authorization checks remain required. Write-only selection does not enable model-facing reads; private before-state observation remains host-private preflight data, not provider context. If Read is also selected, the Read and Write opaque scope IDs must be exactly equal. Existing Read advertising behavior for mixed-scope grants is unchanged by this planned Write policy.
+
+No working TUI `--write-workspace` flag exists. It remains unavailable until the full product gate passes; this checker does not establish startup ordering or advertising correctness. The planned product startup order is: parse arguments → open Store/run normal migrations → validate scope compatibility and fully reconstruct the selected registration → construct provider/model and access credentials → recovery/scheduling → root creation/terminal entry. Failure-order and actual startup/advertising behavior still require implementation and proof. The remaining ordered operational gate is listed above in the [offline Write-grant handoff](#offline-write-workspace-grants-2026-10-16).
 
 <a id="standalone-parked-file-edit-review-command-dmi-010-partial"></a>
 

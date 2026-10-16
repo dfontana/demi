@@ -88,6 +88,15 @@ enum CliCommand {
         #[arg(long, required = true)]
         confirm: bool,
     },
+    /// Check-only proposed Write configuration; no effect, grant, approval or runtime enabled.
+    /// Close TUI first. This is not an authorization receipt or Write-enabled startup check.
+    CheckWriteWorkspace {
+        agent_id: String,
+        write_scope: String,
+        /// Proposed Read scope, if any; must be the exact same opaque ID as WRITE_SCOPE.
+        #[arg(long = "read-workspace", value_name = "READ_SCOPE")]
+        read_workspace: Option<String>,
+    },
     /// Privately review and approve/deny one parked file edit; never execute or schedule it.
     ReviewFileEdit { approval_id: String },
     /// List known agents.
@@ -164,12 +173,13 @@ async fn main() -> Result<()> {
         // clap can echo malformed untrusted arguments. This sensitive command's errors
         // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
         let review = std::env::args_os().any(|arg| arg == "review-file-edit");
+        let write_check = std::env::args_os().any(|arg| arg == "check-write-workspace");
         let write_grant = std::env::args_os().any(|arg| {
             arg == "write-workspace-grant"
                 || arg == "grant-write-workspace"
                 || arg == "revoke-write-workspace"
         });
-        if (review || write_grant)
+        if (review || write_grant || write_check)
             && !matches!(
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
@@ -177,8 +187,12 @@ async fn main() -> Result<()> {
         {
             if write_grant {
                 eprintln!("invalid write workspace grant arguments; use --help");
-            } else {
+            } else if review {
                 eprintln!("invalid review-file-edit arguments; use review-file-edit --help");
+            } else {
+                eprintln!(
+                    "invalid check-write-workspace arguments; use check-write-workspace --help"
+                );
             }
             std::process::exit(2);
         }
@@ -190,8 +204,9 @@ async fn main() -> Result<()> {
             | CliCommand::GrantWriteWorkspace { .. }
             | CliCommand::RevokeWriteWorkspace { .. }
     );
+    let write_check = matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. });
     let result = run_command(cli).await;
-    if write_grant {
+    if write_grant || write_check {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
         // run_command has already dropped its Store; committed mutations are not retried.
@@ -223,6 +238,8 @@ async fn run_command(cli: Cli) -> Result<()> {
             | CliCommand::RevokeWriteWorkspace { .. }
     ) {
         opening.map_err(|_| anyhow::anyhow!("write workspace grant database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("write workspace check database unavailable"))?
     } else if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
         opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
     } else {
@@ -307,6 +324,11 @@ async fn run_command(cli: Cli) -> Result<()> {
             agent_id,
             confirm: _,
         } => write_grants::revoke(&store, &agent_id).await,
+        CliCommand::CheckWriteWorkspace {
+            agent_id,
+            write_scope,
+            read_workspace,
+        } => write_grants::check(&store, &agent_id, &write_scope, read_workspace.as_deref()).await,
         CliCommand::ReviewFileEdit { approval_id } => {
             approval_review::run(&store, &approval_id).await
         }
