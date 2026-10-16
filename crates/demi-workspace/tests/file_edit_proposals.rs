@@ -167,6 +167,7 @@ struct Offline {
     calls: AtomicUsize,
     response: ProviderResponse,
     requests: mpsc::UnboundedSender<ProviderRequest>,
+    offered_agents: Vec<String>,
 }
 #[async_trait]
 impl Provider for Offline {
@@ -183,10 +184,18 @@ impl Provider for Offline {
         _: broadcast::Sender<demi_core::ProviderProgress>,
     ) -> std::result::Result<TurnResult, demi_core::ProviderFailure> {
         let req = request.unwrap();
-        assert!(req.tools.iter().all(|t| !matches!(
-            t.name.as_str(),
-            "replace_existing_file" | "read_file" | "list_files" | "search"
-        )));
+        assert!(
+            req.tools
+                .iter()
+                .all(|t| !matches!(t.name.as_str(), "read_file" | "list_files" | "search"))
+        );
+        assert_eq!(
+            req.tools
+                .iter()
+                .filter(|t| t.name == "replace_existing_file")
+                .count(),
+            usize::from(self.offered_agents.contains(&req.agent_id)),
+        );
         let _ = self.requests.send(req);
         let mut r = self.response.clone();
         if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -200,12 +209,19 @@ impl Provider for Offline {
     }
 }
 fn provider(r: ProviderResponse) -> (Arc<Offline>, mpsc::UnboundedReceiver<ProviderRequest>) {
+    provider_with_offers(r, vec![])
+}
+fn provider_with_offers(
+    r: ProviderResponse,
+    offered_agents: Vec<String>,
+) -> (Arc<Offline>, mpsc::UnboundedReceiver<ProviderRequest>) {
     let (requests, rx) = mpsc::unbounded_channel();
     (
         Arc::new(Offline {
             calls: AtomicUsize::new(0),
             response: r,
             requests,
+            offered_agents,
         }),
         rx,
     )
@@ -556,4 +572,220 @@ async fn standalone_owner_review_and_explicit_writer_remain_separately_composabl
         .unwrap();
     assert_eq!(parked.result.as_deref(), Some(r#"{"ok":true}"#));
     assert_eq!(parked.approval.invocation_state, InvocationState::Succeeded);
+}
+
+#[tokio::test]
+async fn prepared_library_requests_offer_only_exact_agent_write_grants_without_read_inheritance() {
+    let f = fixture().await;
+    grant(&f).await;
+    let other = registration::register(&f.store, &f.root, vec![])
+        .await
+        .unwrap();
+    let mut children = Vec::new();
+    for case in 0..6 {
+        let id = f
+            .store
+            .execute(
+                &format!("spawn-{case}"),
+                Command::Spawn {
+                    parent_id: f.agent.clone(),
+                    name: format!("child-{case}"),
+                    prompt: "begin".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        match case {
+            0 => {} // parent Write grant must not be inherited
+            1 => f
+                .store
+                .set_workspace_grant(&id, Some(&f.scope))
+                .await
+                .unwrap(),
+            2 => f
+                .store
+                .set_effect_grant(&id, EffectKind::Process, Some(&f.scope))
+                .await
+                .unwrap(),
+            3 => {
+                f.store
+                    .set_effect_grant(&id, EffectKind::Write, Some(&f.scope))
+                    .await
+                    .unwrap();
+                f.store
+                    .set_effect_grant(&id, EffectKind::Write, None)
+                    .await
+                    .unwrap();
+            }
+            4 => f
+                .store
+                .set_effect_grant(&id, EffectKind::Write, Some(&other.scope))
+                .await
+                .unwrap(),
+            5 => f
+                .store
+                .set_effect_grant(&id, EffectKind::Write, Some(&f.scope))
+                .await
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        children.push(id);
+    }
+    let mut reply = response();
+    reply.tool_calls.clear();
+    let (p, mut requests) = provider_with_offers(reply, vec![f.agent.clone(), children[5].clone()]);
+    let prepared = demi_workspace::startup::prepare(&f.store, None, Some(&f.scope), || {
+        Ok(p.clone() as Arc<dyn Provider>)
+    })
+    .await
+    .unwrap();
+    assert!(prepared.read_host.is_none());
+    let rt = Runtime::start_with_write_proposals(
+        f.store.clone(),
+        prepared.provider,
+        config(),
+        prepared.write_proposal_host.unwrap(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..7 {
+        let req = received(&mut requests).await;
+        let projected = serde_json::to_string(&req).unwrap();
+        assert!(!projected.contains(&f.scope));
+        assert!(!projected.contains(&other.scope));
+        private_projection(&f.store, &req.agent_id, &projected).await;
+        until_state(&f.store, &req.agent_id, AgentState::Idle).await;
+    }
+    rt.shutdown().await.unwrap();
+    unchanged(&f);
+}
+
+#[tokio::test]
+async fn prepared_advertised_real_proposal_parks_private_unsafe_intent_and_restart_is_inert() {
+    for approve in [false, true] {
+        let f = fixture().await;
+        grant(&f).await;
+        let (p, mut requests) = provider_with_offers(response(), vec![f.agent.clone()]);
+        let prepared = demi_workspace::startup::prepare(&f.store, None, Some(&f.scope), || {
+            Ok(p.clone() as Arc<dyn Provider>)
+        })
+        .await
+        .unwrap();
+        assert!(prepared.read_host.is_none());
+        let rt = Runtime::start_with_write_proposals(
+            f.store.clone(),
+            prepared.provider,
+            config(),
+            prepared.write_proposal_host.unwrap(),
+        )
+        .await
+        .unwrap();
+        let req = received(&mut requests).await;
+        let projected = serde_json::to_string(&req).unwrap();
+        assert!(!projected.contains(&f.scope));
+        until_state(&f.store, &f.agent, AgentState::WaitingApproval).await;
+        let row = f.store.approvals(&f.agent, 0, 100).await.unwrap().remove(0);
+        assert_eq!(row.decision, None);
+        assert_eq!(row.invocation_state, InvocationState::Intent);
+        let entries = f.store.invocations(&f.agent, 0, 100).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].state, InvocationState::Succeeded);
+        assert_eq!(entries[1].intent.class, EffectClass::Unsafe);
+        assert_eq!(entries[1].state, InvocationState::Intent);
+        assert!(
+            rt.dispatch_approved_write(row.request.clone())
+                .await
+                .is_err()
+        );
+        let parked = f
+            .store
+            .parked_approval(&row.request.invocation_id)
+            .await
+            .unwrap();
+        assert_eq!(parked.call_id, CALL);
+        assert_eq!(parked.result, None);
+        assert_ne!(parked.provider_invocation_id, row.request.invocation_id);
+        let review = file_edit::inspect(&row.request).unwrap();
+        assert_eq!(review.before, BEFORE.as_bytes());
+        assert_eq!(review.replacement, AFTER.as_bytes());
+        private_projection(&f.store, &f.agent, &projected).await;
+        unchanged(&f);
+        rt.shutdown().await.unwrap();
+        if approve {
+            f.store.approve_parked_approval(&row.request).await.unwrap();
+        }
+        let expected = f
+            .store
+            .parked_approval(&row.request.invocation_id)
+            .await
+            .unwrap();
+        let Fixture {
+            dir,
+            root,
+            store,
+            agent,
+            scope,
+        } = f;
+        drop(store);
+        let store = reopen(&dir.path().join("db")).await;
+        let independent = store
+            .execute(
+                "independent-root",
+                Command::CreateRoot {
+                    name: "independent".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        store
+            .execute(
+                "independent-send",
+                Command::Send {
+                    target_id: independent.clone(),
+                    source_id: None,
+                    text: "begin".into(),
+                },
+            )
+            .await
+            .unwrap();
+        // Its request is a scheduler-progress barrier: the parked agent must not
+        // start provider work or dispatch while an independent root completes.
+        let (p, mut requests) = provider({
+            let mut r = response();
+            r.tool_calls.clear();
+            r
+        });
+        let prepared = demi_workspace::startup::prepare(&store, None, Some(&scope), || {
+            Ok(p.clone() as Arc<dyn Provider>)
+        })
+        .await
+        .unwrap();
+        let rt = Runtime::start_with_write_proposals(
+            store.clone(),
+            prepared.provider,
+            config(),
+            prepared.write_proposal_host.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received(&mut requests).await.agent_id, independent);
+        until_state(&store, &independent, AgentState::Idle).await;
+        rt.shutdown().await.unwrap();
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.snapshot(&agent).await.unwrap().agent.state,
+            AgentState::WaitingApproval
+        );
+        assert_eq!(
+            store
+                .parked_approval(&row.request.invocation_id)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(root.join("file")).unwrap(), BEFORE.as_bytes());
+        private_projection(&store, &agent, "").await;
+    }
 }

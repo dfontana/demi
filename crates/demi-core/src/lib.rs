@@ -14,7 +14,7 @@ pub mod store;
 pub use model::*;
 pub use runtime::{
     ApprovedWriteHost, Provider, Runtime, RuntimeConfig, ScriptedProvider, TurnOutcome, TurnResult,
-    WriteProposalHost,
+    WriteProposalAdvertisement, WriteProposalHost,
 };
 pub use store::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, ParkedApproval,

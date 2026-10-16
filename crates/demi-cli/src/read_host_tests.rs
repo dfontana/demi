@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use demi_core::{
-    AgentState, Command, ContextRole, ProposedToolCall, Provider, ProviderErrorKind,
+    AgentState, Command, ContextRole, EffectKind, ProposedToolCall, Provider, ProviderErrorKind,
     ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse, ProviderSelection,
     ProviderUsage, Store, ToolResult, TurnOutcome, TurnResult, Work,
 };
@@ -18,7 +18,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{prepare_read_host, tui};
+use crate::tui;
 
 const SELECTED: &str = "SELECTED_SCOPE_ONLY_needle";
 const OTHER: &str = "OTHER_SCOPE_MUST_NOT_LEAK_needle";
@@ -195,6 +195,10 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
     demi_workspace::registration::grant(&store, &mixed, &other_scope)
         .await
         .unwrap();
+    store
+        .set_effect_grant(&selected, EffectKind::Write, Some(&scope))
+        .await
+        .unwrap();
     let grants = [selected.clone(), mixed.clone(), child.clone()];
     let before = futures_grants(&store, &grants).await;
     for (id, target) in [("ready-selected", &selected), ("ready-mixed", &mixed)] {
@@ -210,21 +214,35 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
             .await
             .unwrap();
     }
-    // The same function called by the CLI's Tui branch reconstructs before runtime startup.
-    let host = prepare_read_host(&store, Some(&scope)).await.unwrap();
+    // Exercise the same reconstruction/provider boundary as the CLI Tui branch.
     let observed = Arc::new(Observed::default());
-    let runtime = tui::start_runtime(
-        store.clone(),
-        Arc::new(FixtureProvider {
+    let prepared = demi_workspace::startup::prepare(&store, Some(&scope), None, || {
+        Ok(Arc::new(FixtureProvider {
             selected: selected.clone(),
             mixed: mixed.clone(),
             child: child.clone(),
             observed: observed.clone(),
-        }),
-        host,
-    )
+        }) as Arc<dyn Provider>)
+    })
     .await
     .unwrap();
+    assert!(
+        prepared.write_proposal_host.is_none(),
+        "TUI startup never installs a Write proposal host"
+    );
+    assert_eq!(
+        store
+            .effect_grant(&selected, EffectKind::Write)
+            .await
+            .unwrap()
+            .scope
+            .as_deref(),
+        Some(scope.as_str()),
+        "the regression fixture has a saved Write grant"
+    );
+    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host)
+        .await
+        .unwrap();
     timeout(Duration::from_secs(8), async {
         loop {
             let snapshots = [
@@ -296,6 +314,16 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
         assert!(!text.contains(OTHER));
     }
     let requests = observed.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .flat_map(|request| &request.tools)
+            .all(|tool| {
+                let name = tool.name.to_ascii_lowercase();
+                !name.contains("write") && !name.contains("edit")
+            }),
+        "TUI provider requests must not advertise Write tools, even with a saved Write grant"
+    );
     let child_request = requests.iter().find(|r| r.agent_id == child).unwrap();
     assert!(
         child_request
@@ -378,19 +406,21 @@ async fn absent_opt_in_keeps_granted_agent_without_read_definitions() {
         .await
         .unwrap();
     let observed = Arc::new(Observed::default());
-    assert!(prepare_read_host(&store, None).await.unwrap().is_none());
-    let runtime = tui::start_runtime(
-        store.clone(),
-        Arc::new(FixtureProvider {
+    let prepared = demi_workspace::startup::prepare(&store, None, None, || {
+        Ok(Arc::new(FixtureProvider {
             selected: "unmatched".into(),
             mixed: "unmatched".into(),
             child: "unmatched".into(),
             observed: observed.clone(),
-        }),
-        None,
-    )
+        }) as Arc<dyn Provider>)
+    })
     .await
     .unwrap();
+    assert!(prepared.read_host.is_none());
+    assert!(prepared.write_proposal_host.is_none());
+    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host)
+        .await
+        .unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             if store.snapshot(&selected).await.unwrap().agent.state == AgentState::Idle {

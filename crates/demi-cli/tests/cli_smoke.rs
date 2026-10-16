@@ -343,7 +343,7 @@ async fn read_workspace_parser_and_failures_precede_provider_recovery_and_termin
     assert!(!unsupported_output.status.success());
     assert!(
         String::from_utf8_lossy(&unsupported_output.stderr)
-            .contains("unsupported workspace policy")
+            .contains("workspace startup validation failed")
     );
     assert!(!String::from_utf8_lossy(&unsupported_output.stderr).contains("OPENAI_API_KEY"));
     let valid_output = launch(&valid.scope);

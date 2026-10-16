@@ -14,6 +14,7 @@ pub mod file_edit;
 pub mod host;
 pub mod readonly;
 pub mod registration;
+pub mod startup;
 
 use std::fmt;
 use std::path::Path;

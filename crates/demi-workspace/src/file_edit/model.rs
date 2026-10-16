@@ -7,17 +7,19 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use demi_core::{
     ApprovalRequest, EffectClass, InvocationState, ParkedApproval, ProposedToolCall,
-    ProviderResponse, RunAuthority, Store, WriteProposal, WriteProposalHost,
+    ProviderResponse, RunAuthority, Store, ToolDefinition, WriteProposal,
+    WriteProposalAdvertisement, WriteProposalHost,
 };
 use serde::Deserialize;
 
 const MAX_ARGUMENT_BYTES: usize = 2048; // The core's parked argument limit.
 
-/// Explicit single-registered-scope, observation-only runtime adapter. It offers
-/// no tools, makes no decisions and never executes/finalizes a write. The runtime
+/// Explicit single-registered-scope, observation-only runtime adapter. Offers are
+/// opt-in; it makes no decisions and never executes/finalizes a write. The runtime
 /// retains its task until the existing preflight's blocking worker has joined.
 pub struct FileWriteProposalHost {
     scope: String,
+    advertised: bool,
 }
 impl FileWriteProposalHost {
     pub fn new(scope: impl Into<String>) -> Result<Self> {
@@ -26,13 +28,30 @@ impl FileWriteProposalHost {
             !scope.trim().is_empty() && scope.len() <= 128 && !scope.chars().any(char::is_control),
             "invalid proposal scope"
         );
-        Ok(Self { scope })
+        Ok(Self {
+            scope,
+            advertised: false,
+        })
+    }
+
+    /// Opt in to one approval-request definition. The runtime filters this offer
+    /// against each agent's exact current Write scope; it is not execution consent.
+    pub fn with_advertisement(mut self) -> Self {
+        self.advertised = true;
+        self
     }
 }
 #[async_trait::async_trait]
 impl WriteProposalHost for FileWriteProposalHost {
     fn operation(&self) -> &str {
         OPERATION
+    }
+
+    fn advertisement(&self) -> Option<WriteProposalAdvertisement> {
+        self.advertised.then(|| WriteProposalAdvertisement {
+            scope: self.scope.clone(),
+            definition: definition(),
+        })
     }
 
     async fn preflight(&self, store: &Store, proposal: &WriteProposal) -> Result<ApprovalRequest> {
@@ -51,6 +70,24 @@ impl WriteProposalHost for FileWriteProposalHost {
         )
         .await
         .map_err(|_| anyhow::anyhow!("file proposal preflight failed"))
+    }
+}
+
+// Keep the fixed model offer beside its strict parser: no scope, IDs, before
+// state, diff, or registration metadata is model-controlled or projected.
+fn definition() -> ToolDefinition {
+    ToolDefinition {
+        name: OPERATION.into(),
+        description: "Request owner approval to replace one existing nonempty UTF-8 file. This only proposes a change; it does not execute it. Replacement is limited to 512 UTF-8 bytes.".into(),
+        parameters_json: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 128},
+                "replacement": {"type": "string", "minLength": 1, "maxLength": MAX_EDIT_BYTES}
+            },
+            "required": ["path", "replacement"],
+            "additionalProperties": false
+        }).to_string(),
     }
 }
 

@@ -253,23 +253,49 @@ async fn run_command(cli: Cli) -> Result<()> {
             model,
             read_workspace,
         } => {
-            // Reconstruct before provider construction (including credential access), recovery,
-            // scheduling, root creation, or terminal entry. No implicit CWD or grant changes.
-            let host = prepare_read_host(&store, read_workspace.as_deref()).await?;
-            let chosen: Arc<dyn Provider> = match provider {
-                CliProvider::Scripted => {
-                    ensure!(model.is_none(), "--model requires --provider openai");
-                    Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
-                }
-                CliProvider::Openai => {
-                    let model = model.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("--provider openai requires --model MODEL")
-                    })?;
-                    Arc::new(demi_provider::OpenAiProvider::from_env(model)
-                        .map_err(|_| anyhow::anyhow!("OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)"))?)
+            // Validate and reconstruct before provider construction (including credential access),
+            // recovery, scheduling, root creation, or terminal entry. TUI never opts into Write.
+            // The synchronous factory has only fixed safe CLI errors. Retain those
+            // actionable messages without exposing arbitrary factory errors in the shared API.
+            let mut provider_error = None;
+            let preparation = demi_workspace::startup::prepare(
+                &store,
+                read_workspace.as_deref(),
+                None,
+                || -> Result<Arc<dyn Provider>> {
+                    let result = (|| {
+                        let chosen: Arc<dyn Provider> = match provider {
+                            CliProvider::Scripted => {
+                                ensure!(model.is_none(), "--model requires --provider openai");
+                                Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
+                            }
+                            CliProvider::Openai => {
+                                let model = model.as_deref().ok_or_else(|| {
+                                    anyhow::anyhow!("--provider openai requires --model MODEL")
+                                })?;
+                                Arc::new(demi_provider::OpenAiProvider::from_env(model)
+                                    .map_err(|_| anyhow::anyhow!("OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)"))?)
+                            }
+                        };
+                        Ok(chosen)
+                    })();
+                    if let Err(error) = &result {
+                        provider_error = Some(error.to_string());
+                    }
+                    result
+                },
+            )
+            .await;
+            let prepared = match preparation {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if let Some(message) = provider_error {
+                        return Err(anyhow::anyhow!(message));
+                    }
+                    return Err(error);
                 }
             };
-            tui::run(store, chosen, host).await
+            tui::run(store, prepared.provider, prepared.read_host).await
         }
         CliCommand::RegisterWorkspace {
             root,
@@ -352,18 +378,6 @@ async fn run_command(cli: Cli) -> Result<()> {
             evidence,
             confirm: _,
         } => resolve_effect(&store, &invocation_id, resolution.into(), &evidence).await,
-    }
-}
-
-async fn prepare_read_host(
-    store: &Store,
-    scope: Option<&str>,
-) -> Result<Option<Arc<demi_workspace::host::NativeReadHost>>> {
-    match scope {
-        Some(scope) => Ok(Some(Arc::new(
-            demi_workspace::registration::read_host(store, scope).await?,
-        ))),
-        None => Ok(None),
     }
 }
 

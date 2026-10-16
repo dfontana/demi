@@ -5,12 +5,13 @@ use demi_core::{
     AgentState, ApprovalRequest, Command, EffectClass, EffectKind, InvocationIntent,
     InvocationState, ProposedToolCall, Provider, ProviderRequest, ProviderResponse,
     ProviderSelection, ProviderUsage, RootPolicy, RunAuthority, Runtime, RuntimeConfig, Store,
-    TurnOutcome, TurnResult, Work, WriteProposal, WriteProposalHost,
+    ToolDefinition, TurnOutcome, TurnResult, Work, WriteProposal, WriteProposalAdvertisement,
+    WriteProposalHost,
 };
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -989,4 +990,310 @@ async fn malformed_unsupported_multiple_and_control_results_keep_conservative_ex
         no_approval(&s, &id).await;
         rt.shutdown().await.unwrap();
     }
+}
+
+fn advertisement() -> WriteProposalAdvertisement {
+    WriteProposalAdvertisement {
+        scope: "scope".into(),
+        definition: ToolDefinition {
+            name: "replace_file".into(),
+            description: "Request approval, never execute".into(),
+            parameters_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#
+                .into(),
+        },
+    }
+}
+struct AdvertisedHost {
+    inner: Arc<Host>,
+    selected: Mutex<WriteProposalAdvertisement>,
+    snapshots: AtomicUsize,
+}
+#[async_trait]
+impl WriteProposalHost for AdvertisedHost {
+    fn operation(&self) -> &str {
+        "replace_file"
+    }
+    fn advertisement(&self) -> Option<WriteProposalAdvertisement> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Some(self.selected.lock().unwrap().clone())
+    }
+    async fn preflight(&self, s: &Store, p: &WriteProposal) -> Result<ApprovalRequest> {
+        self.inner.preflight(s, p).await
+    }
+}
+fn advertised() -> (Arc<AdvertisedHost>, mpsc::UnboundedReceiver<String>) {
+    let (inner, entered) = host(Outcome::Success);
+    (
+        Arc::new(AdvertisedHost {
+            inner,
+            selected: Mutex::new(advertisement()),
+            snapshots: AtomicUsize::new(0),
+        }),
+        entered,
+    )
+}
+struct CapturedProvider {
+    requests: mpsc::UnboundedSender<ProviderRequest>,
+    release: Option<Arc<Semaphore>>,
+    propose: bool,
+}
+#[async_trait]
+impl Provider for CapturedProvider {
+    fn selection(&self) -> Option<ProviderSelection> {
+        Some(selection())
+    }
+    async fn turn(&self, _: Work) -> Result<TurnOutcome> {
+        unreachable!()
+    }
+    async fn turn_request(
+        &self,
+        _: Work,
+        request: Option<ProviderRequest>,
+        _: broadcast::Sender<demi_core::ProviderProgress>,
+    ) -> std::result::Result<TurnResult, demi_core::ProviderFailure> {
+        self.requests.send(request.unwrap()).unwrap();
+        if let Some(release) = &self.release {
+            release.acquire().await.unwrap().forget();
+        }
+        let mut r = response();
+        if !self.propose {
+            r.tool_calls.clear();
+        }
+        Ok(TurnResult {
+            outcome: TurnOutcome::Reply(r.text.clone()),
+            response: Some(r),
+        })
+    }
+}
+fn captured(
+    propose: bool,
+    release: Option<Arc<Semaphore>>,
+) -> (Arc<dyn Provider>, mpsc::UnboundedReceiver<ProviderRequest>) {
+    let (requests, rx) = mpsc::unbounded_channel();
+    (
+        Arc::new(CapturedProvider {
+            requests,
+            release,
+            propose,
+        }),
+        rx,
+    )
+}
+async fn captured_request(rx: &mut mpsc::UnboundedReceiver<ProviderRequest>) -> ProviderRequest {
+    timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+fn offers(request: &ProviderRequest) -> usize {
+    assert!(
+        request
+            .tools
+            .iter()
+            .all(|t| !matches!(t.name.as_str(), "read_file" | "list_files" | "search"))
+    );
+    request
+        .tools
+        .iter()
+        .filter(|t| t.name == "replace_file")
+        .count()
+}
+
+#[tokio::test]
+async fn invalid_advertisement_is_safe_and_precedes_all_recovery_or_scheduling() {
+    let s = Store::memory().await.unwrap();
+    let running = root(&s, "running", true).await;
+    let _authority = started(
+        &s,
+        &running,
+        "started-provider",
+        EffectClass::ProviderBillable,
+        true,
+    )
+    .await;
+    let ready = root(&s, "ready", true).await;
+    let before = format!(
+        "{:?}{:?}{:?}{:?}",
+        s.agents().await.unwrap(),
+        s.events(0, 100).await.unwrap(),
+        s.invocations(&running, 0, 100).await.unwrap(),
+        s.snapshot(&ready).await.unwrap()
+    );
+    let (h, _) = advertised();
+    let (p, mut requests) = captured(false, None);
+    let mut invalid = Vec::new();
+    for scope in ["", "   ", "bad\n", &"s".repeat(129)] {
+        let mut a = advertisement();
+        a.scope = scope.into();
+        invalid.push(a);
+    }
+    for name in ["other", "request_input", "read_file"] {
+        let mut a = advertisement();
+        a.definition.name = name.into();
+        invalid.push(a);
+    }
+    for description in ["", "\0private", &"d".repeat(2049)] {
+        let mut a = advertisement();
+        a.definition.description = description.into();
+        invalid.push(a);
+    }
+    for schema in [
+        "{private",
+        "[]",
+        "true",
+        "{}",
+        r#"{"type":"string"}"#,
+        r#"{"type":"object"} trailing"#,
+        &" ".repeat(4097),
+    ] {
+        let mut a = advertisement();
+        a.definition.parameters_json = schema.into();
+        invalid.push(a);
+    }
+    for a in invalid {
+        *h.selected.lock().unwrap() = a;
+        let error = Runtime::start_with_write_proposals(s.clone(), p.clone(), config(), h.clone())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(format!("{error:#}"), "invalid write proposal advertisement");
+        assert_eq!(
+            before,
+            format!(
+                "{:?}{:?}{:?}{:?}",
+                s.agents().await.unwrap(),
+                s.events(0, 100).await.unwrap(),
+                s.invocations(&running, 0, 100).await.unwrap(),
+                s.snapshot(&ready).await.unwrap()
+            )
+        );
+    }
+    assert!(requests.try_recv().is_err());
+    assert_eq!(h.inner.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn actual_requests_filter_exact_noninherited_write_grants_each_turn_and_default_off() {
+    for mode in 0..3 {
+        // default runtime, compatible unadvertised host, explicit offer
+        let s = Store::memory().await.unwrap();
+        let parent = root(&s, "parent", true).await;
+        grant(&s, &parent).await;
+        let mut ids = Vec::new();
+        for case in 0..6 {
+            let id = child(&s, &parent, &format!("case-{case}")).await;
+            match case {
+                0 => {}
+                1 => s.set_workspace_grant(&id, Some("scope")).await.unwrap(),
+                2 => s
+                    .set_effect_grant(&id, EffectKind::Process, Some("scope"))
+                    .await
+                    .unwrap(),
+                3 => {
+                    grant(&s, &id).await;
+                    s.set_effect_grant(&id, EffectKind::Write, None)
+                        .await
+                        .unwrap();
+                }
+                4 => s
+                    .set_effect_grant(&id, EffectKind::Write, Some("other-scope"))
+                    .await
+                    .unwrap(),
+                5 => grant(&s, &id).await,
+                _ => unreachable!(),
+            }
+            ids.push(id);
+        }
+        let (h, _) = advertised();
+        let (p, mut requests) = captured(false, None);
+        let rt = match mode {
+            0 => Runtime::start(s.clone(), p, config()).await,
+            1 => Runtime::start_with_write_proposals(s.clone(), p, config(), h.inner.clone()).await,
+            _ => Runtime::start_with_write_proposals(s.clone(), p, config(), h.clone()).await,
+        }
+        .unwrap();
+        for _ in 0..7 {
+            let r = captured_request(&mut requests).await;
+            let allowed = mode == 2 && (r.agent_id == parent || r.agent_id == ids[5]);
+            assert_eq!(offers(&r), usize::from(allowed));
+            if allowed {
+                assert_eq!(r.tools.last().unwrap(), &advertisement().definition);
+            }
+            until_state(&s, &r.agent_id, AgentState::Idle).await;
+        }
+        if mode == 2 {
+            // The snapshot is immutable, but grants must be queried on every turn.
+            h.selected.lock().unwrap().scope = "other-scope".into();
+            s.set_effect_grant(&parent, EffectKind::Write, None)
+                .await
+                .unwrap();
+            grant(&s, &ids[0]).await;
+            for id in [&parent, &ids[0]] {
+                s.execute(
+                    &format!("again-{id}"),
+                    Command::Send {
+                        target_id: id.clone(),
+                        source_id: None,
+                        text: "again".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            for _ in 0..2 {
+                let r = captured_request(&mut requests).await;
+                assert_eq!(offers(&r), usize::from(r.agent_id == ids[0]));
+                until_state(&s, &r.agent_id, AgentState::Idle).await;
+            }
+            assert_eq!(h.snapshots.load(Ordering::SeqCst), 1);
+        }
+        rt.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn changed_grant_after_offer_is_rejected_before_host_preflight() {
+    for scope in [Some("other-scope"), None] {
+        let s = Store::memory().await.unwrap();
+        let id = root(&s, "one", true).await;
+        grant(&s, &id).await;
+        let (h, mut entered) = advertised();
+        let release = Arc::new(Semaphore::new(0));
+        let (p, mut requests) = captured(true, Some(release.clone()));
+        let rt = Runtime::start_with_write_proposals(s.clone(), p, config(), h.clone())
+            .await
+            .unwrap();
+        assert_eq!(offers(&captured_request(&mut requests).await), 1);
+        // Provider-response barrier: the original scope stays selected even if
+        // the host's advertisement mutates to agree with the unauthorized grant.
+        h.selected.lock().unwrap().scope = "other-scope".into();
+        s.set_effect_grant(&id, EffectKind::Write, scope)
+            .await
+            .unwrap();
+        release.add_permits(1);
+        until_state(&s, &id, AgentState::NeedsAttention).await;
+        rt.shutdown().await.unwrap();
+        assert_eq!(h.inner.calls.load(Ordering::SeqCst), 0);
+        assert!(entered.try_recv().is_err());
+        no_approval(&s, &id).await;
+    }
+}
+
+#[tokio::test]
+async fn advertised_preflight_retains_captured_epoch_and_cannot_park_after_regrant() {
+    let s = Store::memory().await.unwrap();
+    let id = root(&s, "one", true).await;
+    grant(&s, &id).await;
+    let (h, mut entered) = advertised();
+    let (p, mut requests) = captured(true, None);
+    let rt = Runtime::start_with_write_proposals(s.clone(), p, config(), h.clone())
+        .await
+        .unwrap();
+    assert_eq!(offers(&captured_request(&mut requests).await), 1);
+    recv(&mut entered).await; // deterministic host-preflight barrier
+    grant(&s, &id).await;
+    h.inner.release.add_permits(1);
+    until_state(&s, &id, AgentState::NeedsAttention).await;
+    rt.shutdown().await.unwrap();
+    no_approval(&s, &id).await;
 }

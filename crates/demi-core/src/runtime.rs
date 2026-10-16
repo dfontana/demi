@@ -22,10 +22,11 @@ use crate::{
     native::{NativeToolError, NativeToolHost, NativeToolResult},
     provider::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
-        ProviderSelection,
+        ProviderSelection, ToolDefinition,
     },
     store::{
-        ApprovalDecision, ApprovalRequest, ParkedDispatch, RunAuthority, Store, WriteProposal,
+        ApprovalDecision, ApprovalRequest, EffectKind, ParkedDispatch, RunAuthority, Store,
+        WriteProposal,
     },
 };
 
@@ -105,8 +106,47 @@ pub trait ApprovedWriteHost: Send + Sync + 'static {
     async fn execute(&self, store: &Store, dispatch: &ParkedDispatch) -> Result<()>;
 }
 
-/// Trusted observation-only mapper for one operation. No definitions are offered
-/// and no read/execution host is installed. Check `write_proposal_live` before
+/// Optional single-scope model offer. Scope is host-private authorization metadata;
+/// only the definition is projected, and only for an exact current Write grant.
+/// Startup requires a nonempty/control-free scope of at most 128 bytes, the host's
+/// operation name, a nonempty description of at most 2048 bytes, and a JSON object
+/// schema (`type: object`) of at most 4096 bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteProposalAdvertisement {
+    pub scope: String,
+    pub definition: ToolDefinition,
+}
+impl WriteProposalAdvertisement {
+    fn validate(&self, operation: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.scope.trim().is_empty()
+                && self.scope.len() <= 128
+                && !self.scope.chars().any(char::is_control)
+                && self.definition.name == operation
+                && !self.definition.description.trim().is_empty()
+                && self.definition.description.len() <= 2048
+                && !self.definition.description.contains('\0')
+                && self.definition.parameters_json.len() <= 4096,
+            "invalid write proposal advertisement"
+        );
+        let schema: serde_json::Value = serde_json::from_str(&self.definition.parameters_json)
+            .map_err(|_| anyhow!("invalid write proposal advertisement"))?;
+        anyhow::ensure!(
+            schema.is_object() && schema.get("type").and_then(|v| v.as_str()) == Some("object"),
+            "invalid write proposal advertisement"
+        );
+        Ok(())
+    }
+}
+
+struct RegisteredWriteProposalHost {
+    operation: String,
+    advertisement: Option<WriteProposalAdvertisement>,
+    host: Arc<dyn WriteProposalHost>,
+}
+
+/// Trusted observation-only mapper for one operation. Definitions are off unless
+/// explicitly advertised; no read/execution host is installed. Check `write_proposal_live` before
 /// filesystem observation; return the exact typed request with the token's ID and
 /// scope. Do not approve, dispatch or finalize. Join ALL external/blocking work
 /// before returning, including errors. Runtime fences but never aborts this stage:
@@ -116,6 +156,12 @@ pub trait ApprovedWriteHost: Send + Sync + 'static {
 #[async_trait]
 pub trait WriteProposalHost: Send + Sync + 'static {
     fn operation(&self) -> &str;
+    /// Compatibility hosts stay unadvertised. An explicit offer is snapshotted and
+    /// validated once at startup, then filtered by the current grant every turn.
+    /// Advertising is discovery only, never approval or execution authority.
+    fn advertisement(&self) -> Option<WriteProposalAdvertisement> {
+        None
+    }
     async fn preflight(&self, store: &Store, proposal: &WriteProposal) -> Result<ApprovalRequest>;
 }
 
@@ -174,8 +220,9 @@ impl Runtime {
     }
 
     /// Proposal-only library opt-in: map a single matching provider proposal to
-    /// typed preflight and durable parking. Never offers, approves or dispatches a
-    /// Write; existing control handling and conservative unsupported calls remain.
+    /// typed preflight and durable parking. A host may explicitly advertise one
+    /// definition for exact current Write-grant matches. Never approves or dispatches;
+    /// existing control handling and conservative unsupported calls remain.
     pub async fn start_with_write_proposals(
         store: Store,
         provider: Arc<dyn Provider>,
@@ -183,8 +230,20 @@ impl Runtime {
         host: Arc<dyn WriteProposalHost>,
     ) -> Result<Self> {
         let operation = host.operation().to_owned();
-        WriteProposal::validate_operation(&operation)?; // before recovery/scheduling
-        Self::start_inner(store, provider, config, None, None, Some((operation, host))).await
+        WriteProposal::validate_operation(&operation)
+            .map_err(|_| anyhow!("invalid write proposal host"))?;
+        // Snapshot once, before recovery/scheduling. Later host mutation cannot
+        // change the selected scope or the definition authorized by this runtime.
+        let advertisement = host.advertisement();
+        if let Some(advertisement) = &advertisement {
+            advertisement.validate(&operation)?;
+        }
+        let registered = RegisteredWriteProposalHost {
+            operation,
+            advertisement,
+            host,
+        };
+        Self::start_inner(store, provider, config, None, None, Some(registered)).await
     }
 
     /// Explicitly submit the *exact* owner-approved request to this supervisor.
@@ -210,7 +269,7 @@ impl Runtime {
         config: RuntimeConfig,
         host: Option<Arc<dyn NativeToolHost>>,
         write_host: Option<Arc<dyn ApprovedWriteHost>>,
-        proposal_host: Option<(String, Arc<dyn WriteProposalHost>)>,
+        proposal_host: Option<RegisteredWriteProposalHost>,
     ) -> Result<Self> {
         if config.max_workers == 0 || config.max_workers > 256 || config.poll_interval.is_zero() {
             return Err(anyhow!(
@@ -345,7 +404,7 @@ async fn supervise(
     host: Option<Arc<dyn NativeToolHost>>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
     write_host: Option<Arc<dyn ApprovedWriteHost>>,
-    proposal_host: Option<(String, Arc<dyn WriteProposalHost>)>,
+    proposal_host: Option<RegisteredWriteProposalHost>,
     mut write_rx: Option<mpsc::Receiver<WriteCommand>>,
     mut stop: oneshot::Receiver<()>,
     progress: broadcast::Sender<ProviderProgress>,
@@ -374,7 +433,7 @@ async fn supervise(
             // An elapsed tick precedes commands so a replenished dispatch queue
             // cannot starve provider admission or cancellation reconciliation.
             _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
+                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, proposal_host.as_ref().and_then(|h| h.advertisement.as_ref()), &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
@@ -450,6 +509,7 @@ async fn reconcile_and_schedule(
     provider: &Arc<dyn Provider>,
     config: &RuntimeConfig,
     host: &Option<Arc<dyn NativeToolHost>>,
+    advertisement: Option<&WriteProposalAdvertisement>,
     effects: &HashMap<Id, ActiveWrite>,
     tasks: &mut JoinSet<WorkerResult>,
     active: &mut HashMap<String, Active>,
@@ -567,6 +627,16 @@ async fn reconcile_and_schedule(
                         request.tools = store.control_tools(&id).await?;
                         if host.is_some() {
                             request.tools.extend(store.native_tools(&id).await?);
+                        }
+                        if let Some(advertisement) = advertisement
+                            && store
+                                .effect_grant(&id, EffectKind::Write)
+                                .await?
+                                .scope
+                                .as_deref()
+                                == Some(advertisement.scope.as_str())
+                        {
+                            request.tools.push(advertisement.definition.clone());
                         }
                         Some(request)
                     }
@@ -729,7 +799,7 @@ async fn handle_join(
     tasks: &mut JoinSet<WorkerResult>,
     host: &Option<Arc<dyn NativeToolHost>>,
     permits: Option<&Arc<tokio::sync::Semaphore>>,
-    proposal_host: &Option<(String, Arc<dyn WriteProposalHost>)>,
+    proposal_host: &Option<RegisteredWriteProposalHost>,
     joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
 ) -> Result<()> {
     let task_id = match &joined {
@@ -808,10 +878,10 @@ async fn handle_join(
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
-                if let Some((operation, mapper)) = proposal_host
+                if let Some(registered) = proposal_host
                     && let Some(response) = result.response.as_ref()
                     && response.tool_calls.len() == 1
-                    && response.tool_calls[0].name == *operation
+                    && response.tool_calls[0].name == registered.operation
                 {
                     // Admission is pure Store work; the potentially blocking host
                     // runs as the next stage under the SAME root/child active slot.
@@ -820,10 +890,27 @@ async fn handle_join(
                         .await
                     {
                         Ok(proposal) => {
+                            // The grant may have changed since the offer. Reject a
+                            // different selected scope before invoking any host code.
+                            if registered
+                                .advertisement
+                                .as_ref()
+                                .is_some_and(|a| a.scope != proposal.scope())
+                            {
+                                store
+                                    .fail_provider_invocation(
+                                        invocation_id,
+                                        "write proposal scope rejected",
+                                        None,
+                                    )
+                                    .await?;
+                                active.remove(&agent_id);
+                                return Ok(());
+                            }
                             let proposal = Arc::new(proposal);
                             let worker_proposal = Arc::clone(&proposal);
                             let worker_store = store.clone();
-                            let mapper = Arc::clone(mapper);
+                            let mapper = Arc::clone(&registered.host);
                             let abort = tasks.spawn(async move {
                                 let mapped = async {
                                     anyhow::ensure!(
