@@ -46,6 +46,97 @@ impl ParkedDispatch {
     }
 }
 
+/// Opaque, Store-bound permission to *observe* one bounded provider proposal.
+/// This is not approval or dispatch authority. It captures the current Write grant
+/// epoch before observation; neither IDs nor a later same-scope regrant replace it.
+/// Only the original proposal, host-minted ID and actual granted scope are exposed.
+pub struct WriteProposal {
+    authority: RunAuthority,
+    provider_id: String,
+    response: ProviderResponse,
+    approval_id: String,
+    scope: String,
+    grant_epoch: i64,
+}
+impl WriteProposal {
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+    pub fn response(&self) -> &ProviderResponse {
+        &self.response
+    }
+
+    pub(crate) fn validate_operation(operation: &str) -> Result<()> {
+        bounded(operation, 128, "write operation")?;
+        ensure!(
+            !operation.chars().any(char::is_control)
+                && !delegation::is_control(operation)
+                && !crate::native::is_read(operation),
+            "invalid write operation"
+        );
+        Ok(())
+    }
+}
+
+fn validate_proposal(response: &ProviderResponse) -> Result<()> {
+    ensure!(
+        crate::native::valid_proposal(response),
+        "invalid write proposal"
+    );
+    let call = &response.tool_calls[0];
+    WriteProposal::validate_operation(&call.name)?;
+    ensure!(
+        call.arguments_json.len() <= 2048
+            && serde_json::from_str::<Value>(&call.arguments_json).is_ok_and(|v| v.is_object()),
+        "invalid parked arguments"
+    );
+    Ok(())
+}
+
+// Shared by pre-observation admission, live rechecks and transactional parking.
+// Check genuine provider/run/task identity, all call families and finite budget.
+fn proposal_live(
+    tx: &Transaction<'_>,
+    agent: &str,
+    run: &str,
+    generation: i64,
+    provider_id: &str,
+    response: &ProviderResponse,
+) -> Result<bool> {
+    if !active(tx, agent, run, generation)? {
+        return Ok(false);
+    }
+    let task: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs r JOIN agents a ON a.id=r.agent_id WHERE r.id=?1 AND r.agent_id=?2 AND r.task_epoch=a.task_epoch AND r.task_attempt=a.task_attempt)",
+        params![run,agent], |r| r.get(0))?;
+    let provider = ledger::lookup(tx, provider_id)?.context("unknown provider invocation")?;
+    if !task
+        || provider.state != InvocationState::Started
+        || provider.intent.class != EffectClass::ProviderBillable
+        || provider.intent.run_id != run
+        || provider.intent.agent_id != agent
+        || provider.intent.generation != generation
+        || !provider
+            .provider_turn
+            .as_ref()
+            .is_some_and(|t| t.response.is_none() && t.error.is_none())
+    {
+        return Ok(false);
+    }
+    let outstanding: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocations WHERE run_id=?1 AND id<>?2 AND state IN ('intent','started'))",
+        params![run,provider_id], |r| r.get(0))?;
+    let reused: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM control_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND call_id=?2)",
+        params![agent,response.tool_calls[0].id], |r| r.get(0))?;
+    let (epoch,limit): (i64,i64) = tx.query_row("SELECT a.task_epoch,p.max_tool_rounds FROM agents a JOIN root_policy p ON p.root_id=a.root_id WHERE a.id=?1", [agent], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let rounds: i64 = tx.query_row("SELECT count(*) FROM provider_turns p JOIN invocations i ON i.id=p.invocation_id JOIN runs r ON r.id=i.run_id WHERE r.agent_id=?1 AND r.task_epoch=?2 AND json_array_length(json_extract(p.response,'$.tool_calls'))>0",params![agent,epoch],|r|r.get(0))?;
+    Ok(!outstanding && !reused && rounds < limit)
+}
+
 pub(super) fn bound(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM approval_calls WHERE approval_id=?1)",
@@ -366,6 +457,112 @@ impl Store {
         }).await?
     }
 
+    /// Admit observation before any filesystem access. IDs/prefixes and public
+    /// Work snapshots are not authority. No approval/effect intent is persisted.
+    pub async fn begin_write_proposal(
+        &self,
+        authority: &RunAuthority,
+        provider_invocation_id: &str,
+        response: ProviderResponse,
+    ) -> Result<WriteProposal> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &authority.identity),
+            "wrong_store_authority"
+        );
+        bounded(provider_invocation_id, 128, "provider invocation id")?;
+        validate_proposal(&response)?;
+        let authority = RunAuthority {
+            identity: Arc::clone(&authority.identity),
+            run_id: authority.run_id.clone(),
+            agent_id: authority.agent_id.clone(),
+            generation: authority.generation,
+        };
+        let provider_id = provider_invocation_id.to_owned();
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let tx = db.transaction()?;
+                ensure!(
+                    proposal_live(
+                        &tx,
+                        &authority.agent_id,
+                        &authority.run_id,
+                        authority.generation,
+                        &provider_id,
+                        &response
+                    )?,
+                    "write proposal is not live"
+                );
+                let (scope, grant_epoch) =
+                    approval::grant(&tx, &authority.agent_id, EffectKind::Write)?;
+                let scope = scope.context("write grant absent")?;
+                let approval_id = loop {
+                    let id = Uuid::new_v4().to_string();
+                    if id != provider_id
+                        && id != response.tool_calls[0].id
+                        && ledger::lookup(&tx, &id)?.is_none()
+                    {
+                        break id;
+                    }
+                };
+                Ok(WriteProposal {
+                    authority,
+                    provider_id,
+                    response,
+                    approval_id,
+                    scope,
+                    grant_epoch,
+                })
+            })
+            .await?
+    }
+
+    /// Fresh point-in-time check for a proposal host, not a filesystem lock.
+    pub async fn write_proposal_live(&self, proposal: &WriteProposal) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &proposal.authority.identity),
+            "wrong_store_proposal"
+        );
+        let (agent, run, generation, provider_id, response, scope, epoch) = (
+            proposal.authority.agent_id.clone(),
+            proposal.authority.run_id.clone(),
+            proposal.authority.generation,
+            proposal.provider_id.clone(),
+            proposal.response.clone(),
+            proposal.scope.clone(),
+            proposal.grant_epoch,
+        );
+        self.db
+            .call_raw(move |db| -> Result<_> {
+                let tx = db.transaction()?;
+                let grant = approval::grant(&tx, &agent, EffectKind::Write)?;
+                Ok(grant == (Some(scope), epoch)
+                    && proposal_live(&tx, &agent, &run, generation, &provider_id, &response)?)
+            })
+            .await?
+    }
+
+    /// Park the exact host mapping under the pre-observation grant epoch. The
+    /// epoch comparison and all durable writes share one transaction. Repeats may
+    /// inspect an already persisted row, but never rehabilitate a fenced run.
+    pub async fn park_write_proposal(
+        &self,
+        proposal: &WriteProposal,
+        request: ApprovalRequest,
+    ) -> Result<ParkedApproval> {
+        ensure!(
+            request.invocation_id == proposal.approval_id && request.scope == proposal.scope,
+            "write proposal request changed"
+        );
+        self.park_proposal_inner(
+            &proposal.authority,
+            &proposal.provider_id,
+            proposal.response.clone(),
+            request,
+            Some(proposal.grant_epoch),
+        )
+        .await
+    }
+
     /// Commit a single bounded Write proposal and its *unstarted* unsafe intent,
     /// exactly after the started provider invocation. Does not execute or consent.
     pub async fn park_approval_proposal(
@@ -375,28 +572,28 @@ impl Store {
         response: ProviderResponse,
         request: ApprovalRequest,
     ) -> Result<ParkedApproval> {
+        self.park_proposal_inner(authority, provider_invocation_id, response, request, None)
+            .await
+    }
+
+    async fn park_proposal_inner(
+        &self,
+        authority: &RunAuthority,
+        provider_invocation_id: &str,
+        response: ProviderResponse,
+        request: ApprovalRequest,
+        expected_epoch: Option<i64>,
+    ) -> Result<ParkedApproval> {
         approval::validate(&request)?;
         bounded(provider_invocation_id, 128, "provider invocation id")?;
         ensure!(
             Arc::ptr_eq(&self.identity, &authority.identity),
             "wrong_store_authority"
         );
+        validate_proposal(&response)?;
         ensure!(
-            request.kind == EffectKind::Write
-                && response.tool_calls.len() == 1
-                && response.tool_calls[0].name == request.operation
-                && !delegation::is_control(&request.operation)
-                && !crate::native::is_read(&request.operation)
-                && crate::native::valid_proposal(&response)
-                && response.text.len() <= 65536
-                && serde_json::to_vec(&response)?.len() <= 65536,
+            request.kind == EffectKind::Write && response.tool_calls[0].name == request.operation,
             "invalid parked write proposal"
-        );
-        let call = &response.tool_calls[0];
-        ensure!(
-            call.arguments_json.len() <= 2048
-                && serde_json::from_str::<Value>(&call.arguments_json).is_ok_and(|v| v.is_object()),
-            "invalid parked arguments"
         );
         let (run, agent, generation, provider_id) = (
             authority.run_id.clone(),
@@ -413,27 +610,18 @@ impl Store {
                 let original_response: Option<String> = tx.query_row("SELECT response FROM provider_turns WHERE invocation_id=?1", [&provider_id], |r| r.get(0)).optional()?.flatten();
                 ensure!(prior.approval.request == request && prior.approval.agent_id == agent
                     && prior.approval.run_id == run && prior.provider_invocation_id == provider_id
-                    && prior.call_id == response.tool_calls[0].id && original_response.as_deref() == Some(response_bytes.as_str()),
+                    && prior.call_id == response.tool_calls[0].id && original_response.as_deref() == Some(response_bytes.as_str())
+                    && expected_epoch.is_none_or(|epoch| epoch == prior.approval.grant_epoch),
                     "parked proposal changed");
                 return Ok(prior);
             }
-            ensure!(active(&tx,&agent,&run,generation)?, "stale approval run");
-            let provider = ledger::lookup(&tx, &provider_id)?.context("unknown provider invocation")?;
-            ensure!(provider.state == InvocationState::Started && provider.intent.class == EffectClass::ProviderBillable
-                && provider.intent.run_id == run && provider.intent.agent_id == agent && provider.intent.generation == generation
-                && provider.provider_turn.as_ref().is_some_and(|t| t.response.is_none() && t.error.is_none()),
-                "provider invocation is not an active started turn");
-            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE run_id=?1 AND id<>?2 AND state IN ('intent','started'))",
-                params![run,provider_id], |r| r.get::<_,bool>(0))?, "another effect is outstanding");
+            ensure!(proposal_live(&tx, &agent, &run, generation, &provider_id, &response)?,
+                "write proposal is not live");
             ensure!(ledger::lookup(&tx,&request.invocation_id)?.is_none(), "approval id already used");
-            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM control_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM native_calls WHERE agent_id=?1 AND call_id=?2 UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND call_id=?2)",
-                params![agent,response.tool_calls[0].id], |r| r.get::<_,bool>(0))?, "call id reused");
             let actor = get_agent(&tx, &agent)?;
-            let (epoch,limit): (i64,i64) = tx.query_row("SELECT a.task_epoch,p.max_tool_rounds FROM agents a JOIN root_policy p ON p.root_id=a.root_id WHERE a.id=?1", [&agent], |r| Ok((r.get(0)?,r.get(1)?)))?;
-            let rounds: i64 = tx.query_row("SELECT count(*) FROM provider_turns p JOIN invocations i ON i.id=p.invocation_id JOIN runs r ON r.id=i.run_id WHERE r.agent_id=?1 AND r.task_epoch=?2 AND json_array_length(json_extract(p.response,'$.tool_calls'))>0",params![agent,epoch],|r|r.get(0))?;
-            ensure!(rounds < limit, "tool round limit");
             let (scope,grant_epoch) = approval::grant(&tx,&agent,request.kind)?;
-            ensure!(scope.as_deref() == Some(request.scope.as_str()), "write grant absent or changed");
+            ensure!(scope.as_deref() == Some(request.scope.as_str())
+                && expected_epoch.is_none_or(|epoch| epoch == grant_epoch), "write grant absent or changed");
             let intent=InvocationIntent { id:request.invocation_id.clone(),run_id:run.clone(),agent_id:agent.clone(),generation,
                 class:EffectClass::Unsafe,version:request.version.clone(),target:request.target.clone(),scope:request.scope.clone(),
                 policy:"approval-v1".into(),operation_fingerprint:request.invocation_id.clone(),recipient_key:None,retry_of:None };

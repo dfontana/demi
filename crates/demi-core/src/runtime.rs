@@ -24,7 +24,9 @@ use crate::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
         ProviderSelection,
     },
-    store::{ApprovalDecision, ApprovalRequest, ParkedDispatch, RunAuthority, Store},
+    store::{
+        ApprovalDecision, ApprovalRequest, ParkedDispatch, RunAuthority, Store, WriteProposal,
+    },
 };
 
 #[async_trait]
@@ -103,6 +105,20 @@ pub trait ApprovedWriteHost: Send + Sync + 'static {
     async fn execute(&self, store: &Store, dispatch: &ParkedDispatch) -> Result<()>;
 }
 
+/// Trusted observation-only mapper for one operation. No definitions are offered
+/// and no read/execution host is installed. Check `write_proposal_live` before
+/// filesystem observation; return the exact typed request with the token's ID and
+/// scope. Do not approve, dispatch or finalize. Join ALL external/blocking work
+/// before returning, including errors. Runtime fences but never aborts this stage:
+/// a non-cooperative host can block shutdown. Direct callers must await the future;
+/// process/runtime teardown can still lose observations. Host logs/panic hooks are
+/// outside the runtime's sanitized durable-error boundary.
+#[async_trait]
+pub trait WriteProposalHost: Send + Sync + 'static {
+    fn operation(&self) -> &str;
+    async fn preflight(&self, store: &Store, proposal: &WriteProposal) -> Result<ApprovalRequest>;
+}
+
 // Clones of a Store share a lease, but unrelated stores can supervise concurrently.
 struct SupervisorLease(Arc<AtomicBool>);
 impl SupervisorLease {
@@ -133,7 +149,7 @@ impl Runtime {
         provider: Arc<dyn Provider>,
         config: RuntimeConfig,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, None, None).await
+        Self::start_inner(store, provider, config, None, None, None).await
     }
 
     /// Opt-in native reads. The host is not authority: each agent still needs an owner grant.
@@ -143,7 +159,7 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn NativeToolHost>,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, Some(host), None).await
+        Self::start_inner(store, provider, config, Some(host), None, None).await
     }
 
     /// Trusted-native opt-in for already parked, separately owner-approved Writes.
@@ -154,7 +170,21 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn ApprovedWriteHost>,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, None, Some(host)).await
+        Self::start_inner(store, provider, config, None, Some(host), None).await
+    }
+
+    /// Proposal-only library opt-in: map a single matching provider proposal to
+    /// typed preflight and durable parking. Never offers, approves or dispatches a
+    /// Write; existing control handling and conservative unsupported calls remain.
+    pub async fn start_with_write_proposals(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        host: Arc<dyn WriteProposalHost>,
+    ) -> Result<Self> {
+        let operation = host.operation().to_owned();
+        WriteProposal::validate_operation(&operation)?; // before recovery/scheduling
+        Self::start_inner(store, provider, config, None, None, Some((operation, host))).await
     }
 
     /// Explicitly submit the *exact* owner-approved request to this supervisor.
@@ -180,6 +210,7 @@ impl Runtime {
         config: RuntimeConfig,
         host: Option<Arc<dyn NativeToolHost>>,
         write_host: Option<Arc<dyn ApprovedWriteHost>>,
+        proposal_host: Option<(String, Arc<dyn WriteProposalHost>)>,
     ) -> Result<Self> {
         if config.max_workers == 0 || config.max_workers > 256 || config.poll_interval.is_zero() {
             return Err(anyhow!(
@@ -189,7 +220,7 @@ impl Runtime {
         let lease = SupervisorLease::acquire(&store)?;
         // Older read-host supervisors may have detached blocking calls that still
         // hold native permits. Do not launch a Write runtime over their live work.
-        if write_host.is_some() && store.native_workers_active() {
+        if (write_host.is_some() || proposal_host.is_some()) && store.native_workers_active() {
             return Err(anyhow!("native workers still active for this Store"));
         }
         // The first runtime fixes capacity for the Store's lifetime. Changing it on a
@@ -215,7 +246,16 @@ impl Runtime {
         let supervisor = tokio::spawn(async move {
             let _lease = lease; // Retain ownership through abort/join/interruption.
             supervise(
-                store, provider, config, host, permits, write_host, write_rx, stop_rx, stream,
+                store,
+                provider,
+                config,
+                host,
+                permits,
+                write_host,
+                proposal_host,
+                write_rx,
+                stop_rx,
+                stream,
             )
             .await
         });
@@ -231,8 +271,8 @@ impl Runtime {
         self.progress.subscribe()
     }
 
-    /// Stop scheduling, fence Writes immediately and join their workers before
-    /// releasing Store ownership. Provider tasks are aborted; existing native-read
+    /// Stop scheduling, fence Writes/proposal mapping immediately and join those
+    /// workers before releasing Store ownership. Provider tasks are aborted; existing native-read
     /// blocking calls retain their Store capacity permit across shutdown/restart.
     /// Database/supervisor errors are returned rather than silently discarded.
     pub async fn shutdown(mut self) -> Result<()> {
@@ -270,7 +310,13 @@ struct Active {
     provider_selected: bool,
     abort: AbortHandle,
     cancelled: Arc<AtomicBool>,
-    native_pending: bool,
+    stage: WorkerStage,
+}
+
+enum WorkerStage {
+    Provider,
+    Native,
+    Proposal(Arc<WriteProposal>),
 }
 
 struct WriteCommand {
@@ -288,6 +334,7 @@ enum WorkerResult {
     Provider(std::result::Result<TurnResult, ProviderFailure>),
     Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
     Write(Result<()>),
+    Proposal(Result<ApprovalRequest>),
 }
 
 #[allow(clippy::too_many_arguments)] // One supervisor owns provider/native/write admission and their shutdown lease.
@@ -298,6 +345,7 @@ async fn supervise(
     host: Option<Arc<dyn NativeToolHost>>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
     write_host: Option<Arc<dyn ApprovedWriteHost>>,
+    proposal_host: Option<(String, Arc<dyn WriteProposalHost>)>,
     mut write_rx: Option<mpsc::Receiver<WriteCommand>>,
     mut stop: oneshot::Receiver<()>,
     progress: broadcast::Sender<ProviderProgress>,
@@ -318,7 +366,7 @@ async fn supervise(
                     let handled = if let Some(effect) = effects.remove(&id) {
                         finish_write(&store, &effect.dispatch, joined).await
                     } else {
-                        handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), joined).await
+                        handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), &proposal_host, joined).await
                     };
                     if let Err(error) = handled { break Err(error); }
                 }
@@ -346,8 +394,8 @@ async fn supervise(
     for entry in active.values() {
         entry.cancelled.store(true, Ordering::Release);
     }
-    // Fence immediately; do not abort an approved Write future or its blocking work.
-    // Keep this Store's supervisor lease until *every* effect worker has joined.
+    // Fence immediately; do not abort a Write or proposal future or its blocking
+    // work. Keep this Store's lease until every retained worker has joined.
     let mut cleanup_errors = Vec::new();
     for effect in effects.values() {
         if let Err(error) = store.fail_parked_effect(&effect.dispatch).await {
@@ -356,8 +404,10 @@ async fn supervise(
     }
     for entry in active.values() {
         // Existing native-read blocking workers retain their Store semaphore permits
-        // after the outer task is aborted; Write workers are never aborted.
-        entry.abort.abort();
+        // after the outer task is aborted; Write/proposal workers are never aborted.
+        if !matches!(entry.stage, WorkerStage::Proposal(_)) {
+            entry.abort.abort();
+        }
         if let Err(error) = store
             .interrupt(&entry.work, "runtime shutdown interrupted provider turn")
             .await
@@ -377,7 +427,8 @@ async fn supervise(
         }
         // Discard provider/read results during shutdown, as before. In particular,
         // a provider that finished just before stop must not dispatch control calls
-        // or start another native worker while we drain approved effects.
+        // or start another worker while we drain. Mapping outputs are discarded too:
+        // shutdown never parks a late typed request.
     }
     match (result, cleanup_errors.is_empty()) {
         (Ok(()), true) => Ok(()),
@@ -414,7 +465,18 @@ async fn reconcile_and_schedule(
                 && agent.generation == entry.work.generation
         }) {
             entry.cancelled.store(true, Ordering::Release);
-            entry.abort.abort();
+            if !matches!(entry.stage, WorkerStage::Proposal(_)) {
+                entry.abort.abort();
+            }
+        }
+        if let WorkerStage::Proposal(proposal) = &entry.stage
+            && !entry.cancelled.load(Ordering::Acquire)
+            && !store.write_proposal_live(proposal).await?
+        {
+            entry.cancelled.store(true, Ordering::Release);
+            store
+                .interrupt(&entry.work, "write proposal fenced during preflight")
+                .await?;
         }
     }
     let mut children = active
@@ -536,7 +598,7 @@ async fn reconcile_and_schedule(
                     provider_selected,
                     abort,
                     cancelled: Arc::new(AtomicBool::new(false)),
-                    native_pending: false,
+                    stage: WorkerStage::Provider,
                 },
             );
             if agent.parent_id.is_none() {
@@ -660,12 +722,14 @@ fn round_robin<'a>(agents: &'a [Agent], children: bool, last: &Option<String>) -
     group
 }
 
+#[allow(clippy::too_many_arguments)] // Shared supervisor stages and their hosts.
 async fn handle_join(
     store: &Store,
     active: &mut HashMap<String, Active>,
     tasks: &mut JoinSet<WorkerResult>,
     host: &Option<Arc<dyn NativeToolHost>>,
     permits: Option<&Arc<tokio::sync::Semaphore>>,
+    proposal_host: &Option<(String, Arc<dyn WriteProposalHost>)>,
     joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
 ) -> Result<()> {
     let task_id = match &joined {
@@ -679,6 +743,30 @@ async fn handle_join(
         .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
+    if let WorkerStage::Proposal(proposal) = &entry.stage {
+        // No output is trusted until the host future (and its joined work) exits.
+        // A fence cannot free this active slot early, nor can a late mapping park.
+        let parked = if let Ok((_, WorkerResult::Proposal(Ok(request)))) = joined {
+            if entry.cancelled.load(Ordering::Acquire) {
+                false
+            } else {
+                store.park_write_proposal(proposal, request).await.is_ok()
+            }
+        } else {
+            false
+        };
+        if !parked {
+            store
+                .fail_provider_invocation(
+                    invocation_id,
+                    "write proposal preflight failed or fenced",
+                    None,
+                )
+                .await?;
+        }
+        active.remove(&agent_id);
+        return Ok(());
+    }
     match joined {
         Ok((_, WorkerResult::Native(result))) => {
             // Native failures are typed, bounded per-agent results, not supervisor failures.
@@ -720,6 +808,51 @@ async fn handle_join(
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
+                if let Some((operation, mapper)) = proposal_host
+                    && let Some(response) = result.response.as_ref()
+                    && response.tool_calls.len() == 1
+                    && response.tool_calls[0].name == *operation
+                {
+                    // Admission is pure Store work; the potentially blocking host
+                    // runs as the next stage under the SAME root/child active slot.
+                    match store
+                        .begin_write_proposal(&entry.authority, invocation_id, response.clone())
+                        .await
+                    {
+                        Ok(proposal) => {
+                            let proposal = Arc::new(proposal);
+                            let worker_proposal = Arc::clone(&proposal);
+                            let worker_store = store.clone();
+                            let mapper = Arc::clone(mapper);
+                            let abort = tasks.spawn(async move {
+                                let mapped = async {
+                                    anyhow::ensure!(
+                                        worker_store.write_proposal_live(&worker_proposal).await?,
+                                        "write proposal fenced"
+                                    );
+                                    mapper.preflight(&worker_store, &worker_proposal).await
+                                }
+                                .await;
+                                WorkerResult::Proposal(mapped)
+                            });
+                            let current = active.get_mut(&agent_id).expect("active");
+                            current.abort = abort;
+                            current.stage = WorkerStage::Proposal(proposal);
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            store
+                                .fail_provider_invocation(
+                                    invocation_id,
+                                    "write proposal admission rejected",
+                                    None,
+                                )
+                                .await?;
+                            active.remove(&agent_id);
+                            return Ok(());
+                        }
+                    }
+                }
                 // false is the expected outcome of a concurrently cancelled/fenced run.
                 if host.is_some() {
                     store
@@ -794,13 +927,13 @@ async fn handle_join(
                     });
                     let current = active.get_mut(&agent_id).expect("active");
                     current.abort = abort;
-                    current.native_pending = true;
+                    current.stage = WorkerStage::Native;
                     return Ok(());
                 }
             }
         }
         other => {
-            if entry.native_pending {
+            if matches!(entry.stage, WorkerStage::Native) {
                 // An unexpected worker failure cannot prove whether dispatch began.
                 store.interrupt(&entry.work, "native worker failed").await?;
                 active.remove(&agent_id);

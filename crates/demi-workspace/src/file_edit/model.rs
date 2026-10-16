@@ -7,11 +7,52 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use demi_core::{
     ApprovalRequest, EffectClass, InvocationState, ParkedApproval, ProposedToolCall,
-    ProviderResponse, RunAuthority, Store,
+    ProviderResponse, RunAuthority, Store, WriteProposal, WriteProposalHost,
 };
 use serde::Deserialize;
 
 const MAX_ARGUMENT_BYTES: usize = 2048; // The core's parked argument limit.
+
+/// Explicit single-registered-scope, observation-only runtime adapter. It offers
+/// no tools, makes no decisions and never executes/finalizes a write. The runtime
+/// retains its task until the existing preflight's blocking worker has joined.
+pub struct FileWriteProposalHost {
+    scope: String,
+}
+impl FileWriteProposalHost {
+    pub fn new(scope: impl Into<String>) -> Result<Self> {
+        let scope = scope.into();
+        ensure!(
+            !scope.trim().is_empty() && scope.len() <= 128 && !scope.chars().any(char::is_control),
+            "invalid proposal scope"
+        );
+        Ok(Self { scope })
+    }
+}
+#[async_trait::async_trait]
+impl WriteProposalHost for FileWriteProposalHost {
+    fn operation(&self) -> &str {
+        OPERATION
+    }
+
+    async fn preflight(&self, store: &Store, proposal: &WriteProposal) -> Result<ApprovalRequest> {
+        // Reject mismatched/foreign/fenced tokens before registration lookup or
+        // filesystem observation. Neither CWD nor model JSON chooses a scope.
+        ensure!(proposal.scope() == self.scope, "proposal scope mismatch");
+        ensure!(
+            store.write_proposal_live(proposal).await?,
+            "write proposal fenced"
+        );
+        preflight_proposal(
+            store,
+            &self.scope,
+            proposal.approval_id(),
+            proposal.response(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("file proposal preflight failed"))
+    }
+}
 
 /// The complete model-controlled schema. serde rejects duplicate keys (including
 /// escaped spellings), unknown keys, wrong types and trailing JSON. `parse` also

@@ -27,7 +27,7 @@ mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
 };
-pub use approval_calls::{ParkedApproval, ParkedDispatch};
+pub use approval_calls::{ParkedApproval, ParkedDispatch, WriteProposal};
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
