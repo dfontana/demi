@@ -164,7 +164,12 @@ async fn reopen(path: &Path) -> Store {
         loop {
             match Store::open(path).await {
                 Ok(store) => return store,
-                Err(e) if e.to_string().contains("already open") => {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ) =>
+                {
                     sleep(Duration::from_millis(2)).await
                 }
                 Err(e) => panic!("reopen: {e:#}"),
@@ -232,6 +237,178 @@ fn check_pair(request: &ProviderRequest) -> usize {
         1
     );
     index
+}
+
+#[tokio::test]
+async fn provider_free_real_write_reopens_pairs_privately_and_leaves_all_followups_unscheduled() {
+    let Fixture {
+        dir,
+        root,
+        store,
+        agent,
+        request,
+    } = fixture(false).await;
+    store.approve_parked_approval(&request).await.unwrap();
+    store
+        .execute(
+            "deferred-owner",
+            Command::Steer {
+                target_id: agent.clone(),
+                text: "deferred owner input".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let other = store
+        .execute(
+            "other-root",
+            Command::CreateRoot {
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    store
+        .execute(
+            "other-ready",
+            Command::Send {
+                target_id: other.clone(),
+                source_id: None,
+                text: "must not schedule".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let child = store
+        .execute(
+            "other-child",
+            Command::Spawn {
+                parent_id: other.clone(),
+                name: "retained running child".into(),
+                prompt: "must not recover".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .agent_id;
+    let _held_work = store.claim(&child).await.unwrap().unwrap();
+    let unrelated = serde_json::json!([
+        store.snapshot(&other).await.unwrap(),
+        store.snapshot(&child).await.unwrap(),
+    ]);
+    let path = dir.path().join("db.sqlite");
+    drop(store);
+    let store = reopen(&path).await;
+    let before = store.parked_approval(EFFECT).await.unwrap();
+    let runtime = Runtime::start_write_dispatch(store.clone(), config(), host())
+        .await
+        .unwrap();
+    let mut changed = request.clone();
+    changed.parameters.push(b' ');
+    // This response is also an inert supervisor barrier before explicit admission.
+    assert!(runtime.dispatch_approved_write(changed).await.is_err());
+    assert_eq!(store.parked_approval(EFFECT).await.unwrap(), before);
+    assert_eq!(fs::read(root.join("file")).unwrap(), BEFORE.as_bytes());
+    no_stage(&root);
+    assert!(
+        runtime
+            .dispatch_approved_write(request.clone())
+            .await
+            .unwrap()
+    );
+    until_state(&store, &agent, AgentState::Ready).await;
+    assert!(
+        !runtime
+            .dispatch_approved_write(request.clone())
+            .await
+            .unwrap()
+    );
+    runtime.shutdown().await.unwrap();
+    assert_eq!(fs::read(root.join("file")).unwrap(), AFTER.as_bytes());
+    no_stage(&root);
+    assert_eq!(
+        store.approval(EFFECT).await.unwrap().invocation_state,
+        InvocationState::Succeeded
+    );
+    assert_eq!(
+        serde_json::json!([
+            store.snapshot(&other).await.unwrap(),
+            store.snapshot(&child).await.unwrap(),
+        ]),
+        unrelated,
+    );
+    for id in [&other, &child] {
+        assert!(store.invocations(id, 0, 100).await.unwrap().is_empty());
+    }
+    assert_eq!(store.invocations(&agent, 0, 100).await.unwrap().len(), 2);
+    let snapshot = store.snapshot(&agent).await.unwrap();
+    // Projection is a pure public API, not a provider turn or an authority token.
+    let projected = demi_core::provider::project(
+        &Work {
+            run_id: "projection-only".into(),
+            generation: snapshot.agent.generation,
+            agent: snapshot.agent.clone(),
+            messages: snapshot.messages.clone(),
+            mail: snapshot.mailbox.clone(),
+        },
+        ProviderSelection {
+            provider: "fixture".into(),
+            model: "offline".into(),
+        },
+    )
+    .unwrap();
+    let pair_index = check_pair(&projected);
+    assert!(
+        projected
+            .context
+            .iter()
+            .position(|m| m.text.contains("deferred owner input"))
+            .unwrap()
+            > pair_index
+    );
+    let projections = format!(
+        "{projected:?}{snapshot:?}{:?}",
+        store.events(0, 1000).await.unwrap(),
+    );
+    for private in [
+        "private-before-only-173",
+        root.to_str().unwrap(),
+        "registration_descriptor",
+        "--- ",
+    ] {
+        assert!(
+            !projections.contains(private),
+            "private owner data projected"
+        );
+    }
+    assert!(
+        store
+            .search(&agent, "private-before-only-173", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let completed = store.parked_approval(EFFECT).await.unwrap();
+    let events = store.events(0, 1000).await.unwrap();
+    drop(store);
+    let store = reopen(&path).await;
+    let runtime = Runtime::start_write_dispatch(store.clone(), config(), host())
+        .await
+        .unwrap();
+    assert!(!runtime.dispatch_approved_write(request).await.unwrap());
+    runtime.shutdown().await.unwrap();
+    assert_eq!(store.parked_approval(EFFECT).await.unwrap(), completed);
+    assert_eq!(
+        serde_json::to_value(store.events(0, 1000).await.unwrap()).unwrap(),
+        serde_json::to_value(events).unwrap()
+    );
+    assert_eq!(
+        store.snapshot(&agent).await.unwrap().agent.state,
+        AgentState::Ready
+    );
+    assert_eq!(fs::read(root.join("file")).unwrap(), AFTER.as_bytes());
+    no_stage(&root);
 }
 
 #[tokio::test]

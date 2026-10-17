@@ -1,5 +1,5 @@
-//! Bounded, in-process provider supervisor. SQLite owns the authoritative run state;
-//! tasks only hold fenced `Work` snapshots and never write replies directly.
+//! Bounded, in-process provider/approved-Write supervisor. SQLite owns authoritative
+//! run state; workers hold fenced snapshots/receipts and never write replies directly.
 use std::{
     collections::HashMap,
     sync::{
@@ -93,7 +93,8 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// Trusted native Write executor, installed only by `start_with_approved_writes`.
+/// Trusted native Write executor, explicitly installed by `start_with_approved_writes`
+/// or the provider-free `start_write_dispatch`.
 /// It receives a Store-bound receipt by reference; the supervisor exclusively records
 /// the fixed success pair or conservative failure. The host must not call the
 /// receipt's completion/failure methods itself. It must check liveness at
@@ -195,7 +196,7 @@ impl Runtime {
         provider: Arc<dyn Provider>,
         config: RuntimeConfig,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, None, None, None).await
+        Self::start_inner(store, Some(provider), config, None, None, None).await
     }
 
     /// Opt-in native reads. The host is not authority: each agent still needs an owner grant.
@@ -205,7 +206,7 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn NativeToolHost>,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, Some(host), None, None).await
+        Self::start_inner(store, Some(provider), config, Some(host), None, None).await
     }
 
     /// Trusted-native opt-in for already parked, separately owner-approved Writes.
@@ -216,7 +217,22 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn ApprovedWriteHost>,
     ) -> Result<Self> {
-        Self::start_inner(store, provider, config, None, Some(host), None).await
+        Self::start_inner(store, Some(provider), config, None, Some(host), None).await
+    }
+
+    /// Provider-free, explicit dispatch of already parked, separately approved Writes.
+    /// Starts idle: no recovery, ready-agent scheduling, proposal mapping, approval,
+    /// automatic dispatch or replay. The owner must recover crashed runs separately;
+    /// preserved running work still counts against transactional Store admission.
+    /// Success readies the agent but never schedules its follow-up provider turn.
+    /// Uses the same bounded command queue, worker capacity, lease and joined drain
+    /// as `start_with_approved_writes`, without constructing or retaining a Provider.
+    pub async fn start_write_dispatch(
+        store: Store,
+        config: RuntimeConfig,
+        host: Arc<dyn ApprovedWriteHost>,
+    ) -> Result<Self> {
+        Self::start_inner(store, None, config, None, Some(host), None).await
     }
 
     /// Proposal-only library opt-in: map a single matching provider proposal to
@@ -243,7 +259,7 @@ impl Runtime {
             advertisement,
             host,
         };
-        Self::start_inner(store, provider, config, None, None, Some(registered)).await
+        Self::start_inner(store, Some(provider), config, None, None, Some(registered)).await
     }
 
     /// Explicitly submit the *exact* owner-approved request to this supervisor.
@@ -265,7 +281,7 @@ impl Runtime {
 
     async fn start_inner(
         store: Store,
-        provider: Arc<dyn Provider>,
+        provider: Option<Arc<dyn Provider>>,
         config: RuntimeConfig,
         host: Option<Arc<dyn NativeToolHost>>,
         write_host: Option<Arc<dyn ApprovedWriteHost>>,
@@ -288,11 +304,14 @@ impl Runtime {
             .as_ref()
             .map(|_| store.native_worker_capacity(config.max_workers.saturating_add(1)))
             .transpose()?;
-        // Incomplete remote requests may already have been billed. Never replay them.
-        store
-            .recover()
-            .await
-            .context("recover incomplete provider runs")?;
+        // Provider-backed startup keeps its conservative recovery semantics.
+        // Dispatch-only startup must leave unrelated running work unchanged.
+        if provider.is_some() {
+            store
+                .recover()
+                .await
+                .context("recover incomplete provider runs")?;
+        }
         let (stop, stop_rx) = oneshot::channel();
         let (writes, write_rx) = if write_host.is_some() {
             let (tx, rx) = mpsc::channel(16);
@@ -399,7 +418,7 @@ enum WorkerResult {
 #[allow(clippy::too_many_arguments)] // One supervisor owns provider/native/write admission and their shutdown lease.
 async fn supervise(
     store: Store,
-    provider: Arc<dyn Provider>,
+    provider: Option<Arc<dyn Provider>>,
     config: RuntimeConfig,
     host: Option<Arc<dyn NativeToolHost>>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
@@ -432,8 +451,10 @@ async fn supervise(
             }
             // An elapsed tick precedes commands so a replenished dispatch queue
             // cannot starve provider admission or cancellation reconciliation.
-            _ = interval.tick() => {
-                if let Err(error) = reconcile_and_schedule(&store, &provider, &config, &host, proposal_host.as_ref().and_then(|h| h.advertisement.as_ref()), &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
+            _ = interval.tick(), if provider.is_some() => {
+                // No provider means no agent enumeration, claim or scheduling.
+                let provider = provider.as_ref().expect("provider scheduling enabled");
+                if let Err(error) = reconcile_and_schedule(&store, provider, &config, &host, proposal_host.as_ref().and_then(|h| h.advertisement.as_ref()), &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
