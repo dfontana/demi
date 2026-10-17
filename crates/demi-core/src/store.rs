@@ -20,6 +20,7 @@ use crate::model::{
 
 mod approval;
 mod approval_calls;
+mod context;
 mod delegation;
 mod ledger;
 mod native;
@@ -323,26 +324,42 @@ impl Store {
             .await?
     }
 
+    /// Compatibility first-page retrieval. Like the original API, a missing or
+    /// non-root ID matches no root scope; `search_page` validates scopes strictly.
     pub async fn search(&self, root_id: &str, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         bounded(root_id, 128, "root id")?;
         ensure!(
             query.len() <= 512 && !query.contains('\0'),
             "search query must be at most 512 bytes without NUL"
         );
-        let root = root_id.to_owned();
-        if query.trim().is_empty() || limit == 0 {
+        if limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        // Search for literal text, not user-supplied FTS5 operators. A quote
-        // inside the query must be doubled in an FTS5 quoted phrase.
-        let query = format!("\"{}\"", query.replace('"', "\"\""));
-        let limit = capped(limit, 100);
-        self.db.call_raw(move |db| -> Result<_> {
-            let mut stmt = db.prepare("SELECT m.id,m.agent_id,m.content FROM message_fts f JOIN messages m ON m.id=f.rowid JOIN agents a ON a.id=m.agent_id WHERE message_fts MATCH ?1 AND a.root_id=?2 ORDER BY m.id LIMIT ?3")?;
-            Ok(stmt.query_map(params![query, root, limit], |r| Ok(SearchHit {
-                message_id: r.get(0)?, agent_id: r.get(1)?, content: r.get(2)?,
-            }))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).await?
+        let root = root_id.to_owned();
+        let exists = self
+            .db
+            .call_raw(move |db| -> Result<bool> {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND parent_id IS NULL)",
+                    [&root],
+                    |r| r.get(0),
+                )?)
+            })
+            .await??;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .search_page(crate::context::SearchRequest {
+                root_id: root_id.into(),
+                agent_id: None,
+                query: query.into(),
+                after: 0,
+                through: None,
+                limit: limit.min(100),
+            })
+            .await?
+            .hits)
     }
 
     /// Mint a store/run/generation-bound handle inaccessible to a provider.
@@ -467,7 +484,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=9).contains(&version), "unsupported database schema version {version}");
+        ensure!((0..=10).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -603,6 +620,9 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
                 PRAGMA user_version=9;")?;
             tx.prepare("SELECT approval_id,provider_invocation_id,agent_id,call_id,result,recovery_evidence FROM approval_calls LIMIT 0")?;
         }
+        if version < 10 {
+            context::migrate(&tx)?;
+        }
         tx.commit()?;
         Ok(())
     }).await?
@@ -706,7 +726,7 @@ fn settle_run_invocations(tx: &Transaction<'_>, agent: &str, cancelled: bool) ->
     Ok(())
 }
 
-fn bounded(s: &str, max: usize, label: &str) -> Result<()> {
+pub(crate) fn bounded(s: &str, max: usize, label: &str) -> Result<()> {
     ensure!(
         !s.trim().is_empty() && s.len() <= max && !s.contains('\0'),
         "{label} must be nonempty, at most {max} bytes, without NUL"

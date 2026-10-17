@@ -671,7 +671,7 @@ async fn reconcile_and_schedule(
             }
             let turn_work = work.clone();
             let request = if let Some(selection) = provider.selection() {
-                match crate::provider::project(&work, selection) {
+                match store.project_context(&work, selection).await {
                     Ok(mut request) => {
                         request.invocation_id = invocation_id.clone();
                         request.tools = store.control_tools(&id).await?;

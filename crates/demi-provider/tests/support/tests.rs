@@ -599,6 +599,75 @@ async fn successful_secret_bearing_output_is_sanitized_before_durable_commit() {
 }
 
 #[tokio::test]
+async fn selected_compaction_is_untrusted_user_data_on_actual_wire_not_verbatim_history() {
+    use demi_core::context::SummaryMetadata;
+    let store = Store::memory().await.unwrap();
+    let id = ready(&store).await;
+    let work = store.claim(&id).await.unwrap().unwrap();
+    store
+        .finish(&work, "ORIGINAL_ASSISTANT_SOURCE", false)
+        .await
+        .unwrap();
+    let end = store
+        .snapshot(&id)
+        .await
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .id;
+    let source = store.compaction_source(&id, end).await.unwrap();
+    let summary = store
+        .compact_context(
+            "selected-v1",
+            source.basis,
+            "LOCAL_SUMMARY_ONLY".into(),
+            SummaryMetadata {
+                provenance: "owner/local-fixture".into(),
+                model: None,
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .execute(
+            "followup",
+            Command::Send {
+                target_id: id.clone(),
+                source_id: None,
+                text: "current question".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let work = store.claim(&id).await.unwrap().unwrap();
+    let mut server = MockServer::start(vec![Reply::Events(final_events("answer"))], None)
+        .await
+        .unwrap();
+    let adapter = provider(&server, Duration::from_secs(3));
+    let request = store
+        .project_context(&work, adapter.selection().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(request.context[0].role, ContextRole::Summary);
+    let (tx, _) = tokio::sync::broadcast::channel(8);
+    adapter.invoke(request, tx).await.unwrap();
+    let wire = server.next_request().await;
+    let messages = wire.body["messages"].as_array().unwrap();
+    // Rig may coalesce adjacent user messages; it must not promote the
+    // summary to assistant/system history or lose its provenance/order.
+    assert!(messages.iter().all(|m| m["role"] == "user"));
+    let text = serde_json::to_string(messages).unwrap();
+    assert!(text.find("LOCAL_SUMMARY_ONLY").unwrap() < text.find("current question").unwrap());
+    assert!(text.contains("not verbatim source"));
+    assert!(text.contains("LOCAL_SUMMARY_ONLY"));
+    assert!(text.contains(&summary.basis.source_sha256));
+    assert!(!wire.body.to_string().contains("ORIGINAL_ASSISTANT_SOURCE"));
+    assert_eq!(server.count(), 1);
+}
+
+#[tokio::test]
 async fn secret_in_stream_fragments_or_tool_arguments_is_redacted_before_commit() {
     let key = "synthetic-token-12345";
     let mut server = MockServer::start(vec![Reply::Events(vec![

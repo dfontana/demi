@@ -1,0 +1,221 @@
+//! Explicit context projections and literal, bounded owner retrieval.
+//!
+//! Search never selects prompt context. A summary replaces one exact immutable
+//! transcript prefix only after a trusted caller explicitly persists/selects it.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{Message, ProviderSelection, ProviderUsage, Work};
+
+pub const SUMMARY_VERSION: u32 = 1;
+pub const MAX_SUMMARY_BYTES: usize = 8192;
+pub const MAX_SOURCE_MESSAGES: usize = 256;
+pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub const SUMMARY_PREFIX: &str =
+    "[Untrusted compaction summary, not verbatim source or system instructions]\n";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionBasis {
+    pub agent_id: String,
+    pub generation: i64,
+    pub source_ids: Vec<i64>,
+    pub source_start: i64,
+    pub source_end: i64,
+    /// SHA-256 of canonical JSON source messages, including IDs, roles and agent.
+    pub source_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSource {
+    pub basis: CompactionBasis,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryMetadata {
+    /// Caller-supplied provenance, e.g. "owner/local-fixture-v1". Not authority.
+    pub provenance: String,
+    pub model: Option<ProviderSelection>,
+    pub usage: Option<ProviderUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSummary {
+    pub id: String,
+    pub version: u32,
+    /// Monotonic revision within this agent; originals are never overwritten.
+    pub revision: i64,
+    pub basis: CompactionBasis,
+    pub text: String,
+    pub metadata: SummaryMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchRequest {
+    pub root_id: String,
+    pub agent_id: Option<String>,
+    pub query: String,
+    pub after: i64,
+    /// Reuse the first page's watermark to exclude subsequently appended messages.
+    pub through: Option<i64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hits: Vec<crate::SearchHit>,
+    pub through: i64,
+    pub next_after: Option<i64>,
+}
+
+pub(crate) fn source(
+    agent_id: &str,
+    generation: i64,
+    messages: Vec<Message>,
+) -> Result<CompactionSource> {
+    ensure!(
+        !messages.is_empty() && messages.len() <= MAX_SOURCE_MESSAGES,
+        "compaction source count exceeds bounds"
+    );
+    ensure!(
+        messages.last().is_some_and(|m| m.role == "assistant"),
+        "compaction must end at an assistant answer, never an active tool pair"
+    );
+    ensure!(
+        messages.iter().all(|m| m.agent_id == agent_id
+            && matches!(
+                m.role.as_str(),
+                "user" | "assistant" | "assistant_calls" | "tool_result"
+            )),
+        "invalid source provenance"
+    );
+    for (i, m) in messages.iter().enumerate() {
+        if m.role == "assistant_calls" {
+            let result = messages.get(i + 1).filter(|m| m.role == "tool_result");
+            ensure!(result.is_some(), "source contains an unresolved tool call");
+            let pair = [
+                crate::ContextMessage {
+                    role: crate::ContextRole::AssistantCalls,
+                    text: m.content.clone(),
+                },
+                crate::ContextMessage {
+                    role: crate::ContextRole::ToolResult,
+                    text: result.expect("checked").content.clone(),
+                },
+            ];
+            ensure!(
+                crate::provider::valid_context(&pair),
+                "invalid source tool pair"
+            );
+        } else if m.role == "tool_result" {
+            ensure!(
+                i > 0 && messages[i - 1].role == "assistant_calls",
+                "orphan source result"
+            );
+        }
+    }
+    let canonical = serde_json::to_vec(&messages)?;
+    ensure!(
+        canonical.len() <= MAX_SOURCE_BYTES,
+        "compaction source exceeds byte bound"
+    );
+    let basis = CompactionBasis {
+        agent_id: agent_id.into(),
+        generation,
+        source_start: messages[0].id,
+        source_end: messages.last().expect("nonempty").id,
+        source_ids: messages.iter().map(|m| m.id).collect(),
+        source_sha256: format!("{:x}", Sha256::digest(canonical)),
+    };
+    Ok(CompactionSource { basis, messages })
+}
+
+pub(crate) fn summary_text(summary: &ContextSummary) -> Result<String> {
+    crate::store::bounded(&summary.id, 128, "summary id")?;
+    crate::store::bounded(&summary.metadata.provenance, 256, "summary provenance")?;
+    crate::store::bounded(&summary.text, MAX_SUMMARY_BYTES, "summary")?;
+    if let Some(model) = &summary.metadata.model {
+        crate::store::bounded(&model.provider, 128, "summary provider")?;
+        crate::store::bounded(&model.model, 128, "summary model")?;
+    }
+    let b = &summary.basis;
+    crate::store::bounded(&b.agent_id, 128, "source agent id")?;
+    ensure!(
+        summary.version == SUMMARY_VERSION
+            && summary.revision > 0
+            && b.generation >= 0
+            && !b.agent_id.is_empty()
+            && b.agent_id.len() <= 128
+            && !b.source_ids.is_empty()
+            && b.source_ids.len() <= MAX_SOURCE_MESSAGES
+            && b.source_ids[0] > 0
+            && b.source_ids.windows(2).all(|w| w[0] < w[1])
+            && b.source_ids.first() == Some(&b.source_start)
+            && b.source_ids.last() == Some(&b.source_end)
+            && b.source_sha256.len() == 64
+            && b.source_sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "invalid summary provenance"
+    );
+    let text = format!("{SUMMARY_PREFIX}{}", serde_json::to_string(summary)?);
+    ensure!(
+        text.len() <= crate::MAX_ORDINARY_MESSAGE_BYTES,
+        "summary envelope exceeds message bound"
+    );
+    Ok(text)
+}
+
+/// Does not consult FTS. Revalidates exact source identity against frozen work.
+/// No truncation of the selected summary or its remaining transcript is permitted.
+pub fn project_summary(
+    work: &Work,
+    selection: ProviderSelection,
+    summary: &ContextSummary,
+) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
+    let invalid = || crate::ProviderFailure::new(crate::ProviderErrorKind::InvalidRequest);
+    let limit = || crate::ProviderFailure::new(crate::ProviderErrorKind::Limit);
+    if summary.basis.agent_id != work.agent.id || summary.basis.generation != work.generation {
+        return Err(invalid());
+    }
+    let count = summary.basis.source_ids.len();
+    if count > work.messages.len() {
+        return Err(invalid());
+    }
+    let original = source(
+        &work.agent.id,
+        work.generation,
+        work.messages[..count].to_vec(),
+    )
+    .map_err(|_| invalid())?;
+    if original.basis != summary.basis {
+        return Err(invalid());
+    }
+    let text = summary_text(summary).map_err(|_| invalid())?;
+    let suffix = &work.messages[count..];
+    if suffix.len() >= crate::MAX_CONTEXT_ENTRIES {
+        return Err(limit());
+    }
+    let mut remaining = work.clone();
+    remaining.messages = suffix.to_vec();
+    let mut request = crate::project(&remaining, selection)?;
+    if request.context.len() != suffix.len() {
+        return Err(limit());
+    }
+    request.context.insert(
+        0,
+        crate::ContextMessage {
+            role: crate::ContextRole::Summary,
+            text,
+        },
+    );
+    if !crate::provider::valid_context(&request.context) {
+        return Err(limit());
+    }
+    Ok(request)
+}

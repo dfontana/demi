@@ -141,7 +141,7 @@ impl OpenAiProvider {
         let mut history = Vec::new();
         for m in &request.context {
             history.push(match m.role {
-                ContextRole::User => Message::User {
+                ContextRole::User | ContextRole::Summary => Message::User {
                     content: vec![rig_core::message::UserContent::Text(Text::new(&m.text))],
                 },
                 ContextRole::Assistant => {
