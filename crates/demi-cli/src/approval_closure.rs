@@ -8,7 +8,7 @@ use demi_core::Store;
 /// Recognize the first known subcommand, not its name used as legacy data or DB path.
 /// Unknown prefixes must not expose arguments through clap's diagnostic renderer.
 /// The only value-taking top-level option is --db; clap still owns all validation.
-pub fn requested() -> bool {
+pub fn requested(name: &str) -> bool {
     let cli = <super::Cli as clap::CommandFactory>::command();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -18,7 +18,7 @@ pub fn requested() -> bool {
             .get_subcommands()
             .find(|command| arg == command.get_name())
         {
-            return command.get_name() == "close-approval-call";
+            return command.get_name() == name;
         }
     }
     false

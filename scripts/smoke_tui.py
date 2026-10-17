@@ -167,6 +167,31 @@ def main():
             finally:
                 session.close()
             assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
+            # Product Write selection installs only the inert proposal route. Exercise
+            # Write-only and identical-scope Read+Write terminal startup/restoration;
+            # projected proposals/real dispatch are covered by offline Rust fixtures.
+            subprocess.run(
+                [str(BINARY), "--db", str(db), "grant-write-workspace", root, scope, "--confirm"],
+                check=True, capture_output=True, timeout=8,
+            )
+            effect_grants = rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind")
+            for options, marker in [
+                (("--write-workspace", scope), "explicit write-only remains scripted"),
+                (("--read-workspace", scope, "--write-workspace", scope), "explicit read-write remains scripted"),
+            ]:
+                session = Session(db, *options)
+                try:
+                    session.ready()
+                    session.send(marker)
+                    session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content=?", ("Echo: " + marker,)), marker)
+                    session.send("/quit")
+                    session.stop()
+                    session.assert_restored()
+                finally:
+                    session.close()
+                assert not rows(db, "SELECT id FROM agents WHERE state='waiting_approval'")
+                assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
+                assert rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind") == effect_grants
             workspace.rename(Path(directory) / "moved-workspace")
             workspace.mkdir()
             rejected_scope = scope
@@ -174,16 +199,22 @@ def main():
             # macOS has no confined backend yet; do not imply registered parity.
             rejected_scope = "missing-scope"
 
-        session = Session(db, "--read-workspace", rejected_scope)
-        try:
-            session.stop()
-            assert session.process.returncode != 0, "invalid scope must reject startup"
-            assert termios.tcgetattr(session.slave) == session.original, "rejection changed terminal settings"
-            assert b"\x1b[?1049h" not in session.output, "rejection entered alternate screen"
-            assert b"Transcript" not in session.output, "rejection drew a frontend frame"
-        finally:
-            session.close()
-    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit read-host startup/rejection")
+        for options in [
+            ("--read-workspace", rejected_scope),
+            ("--write-workspace", rejected_scope),
+            ("--read-workspace", rejected_scope, "--write-workspace", rejected_scope),
+            ("--read-workspace", "different-scope", "--write-workspace", rejected_scope),
+        ]:
+            session = Session(db, *options)
+            try:
+                session.stop()
+                assert session.process.returncode != 0, "invalid scope must reject startup"
+                assert termios.tcgetattr(session.slave) == session.original, "rejection changed terminal settings"
+                assert b"\x1b[?1049h" not in session.output, "rejection entered alternate screen"
+                assert b"Transcript" not in session.output, "rejection drew a frontend frame"
+            finally:
+                session.close()
+    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit Read/Write proposal startup/rejection")
 
 
 if __name__ == "__main__":

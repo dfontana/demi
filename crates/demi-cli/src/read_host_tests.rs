@@ -228,7 +228,7 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
     .unwrap();
     assert!(
         prepared.write_proposal_host.is_none(),
-        "TUI startup never installs a Write proposal host"
+        "Read-only TUI startup never installs a Write proposal host"
     );
     assert_eq!(
         store
@@ -240,7 +240,7 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
         Some(scope.as_str()),
         "the regression fixture has a saved Write grant"
     );
-    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host)
+    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host, None)
         .await
         .unwrap();
     timeout(Duration::from_secs(8), async {
@@ -322,7 +322,7 @@ async fn actual_tui_startup_path_pairs_selected_reads_and_denies_other_scopes_af
                 let name = tool.name.to_ascii_lowercase();
                 !name.contains("write") && !name.contains("edit")
             }),
-        "TUI provider requests must not advertise Write tools, even with a saved Write grant"
+        "Read-only TUI provider requests must not advertise Write tools, even with a saved Write grant"
     );
     let child_request = requests.iter().find(|r| r.agent_id == child).unwrap();
     assert!(
@@ -418,7 +418,7 @@ async fn absent_opt_in_keeps_granted_agent_without_read_definitions() {
     .unwrap();
     assert!(prepared.read_host.is_none());
     assert!(prepared.write_proposal_host.is_none());
-    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host)
+    let runtime = tui::start_runtime(store.clone(), prepared.provider, prepared.read_host, None)
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {

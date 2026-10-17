@@ -14,7 +14,7 @@ use crossterm::{
 use demi_core::{
     Agent, AgentId, AgentState, Command, Provider, Runtime, RuntimeConfig, Snapshot, Store,
 };
-use demi_workspace::host::NativeReadHost;
+use demi_workspace::{file_edit::model::FileWriteProposalHost, host::NativeReadHost};
 use futures_util::StreamExt;
 use ratatui::{
     Frame, Terminal,
@@ -36,8 +36,9 @@ pub async fn run(
     store: Store,
     provider: Arc<dyn Provider>,
     host: Option<Arc<NativeReadHost>>,
+    proposal_host: Option<Arc<FileWriteProposalHost>>,
 ) -> Result<()> {
-    let runtime = start_runtime(store.clone(), provider, host).await?;
+    let runtime = start_runtime(store.clone(), provider, host, proposal_host).await?;
 
     let frontend = run_frontend(store).await;
     let shutdown = runtime
@@ -47,20 +48,40 @@ pub async fn run(
     combine_frontend_and_shutdown(frontend, shutdown)
 }
 
-// Shared by the real terminal entrypoint and offline startup tests. Only the explicit,
-// already reconstructed host takes the tools-enabled runtime path.
+// Shared by the real terminal entrypoint and offline startup tests. Only explicit,
+// already reconstructed selections enable reads/proposals. No branch installs a writer.
 pub(super) async fn start_runtime(
     store: Store,
     provider: Arc<dyn Provider>,
     host: Option<Arc<NativeReadHost>>,
+    proposal_host: Option<Arc<FileWriteProposalHost>>,
 ) -> Result<Runtime> {
-    match host {
-        Some(host) => {
+    match (host, proposal_host) {
+        (Some(host), Some(proposals)) => {
+            Runtime::start_with_tools_and_write_proposals(
+                store,
+                provider,
+                RuntimeConfig::default(),
+                host,
+                proposals,
+            )
+            .await
+        }
+        (Some(host), None) => {
             Runtime::start_with_tools(store, provider, RuntimeConfig::default(), host).await
         }
-        None => Runtime::start(store, provider, RuntimeConfig::default()).await,
+        (None, Some(proposals)) => {
+            Runtime::start_with_write_proposals(
+                store,
+                provider,
+                RuntimeConfig::default(),
+                proposals,
+            )
+            .await
+        }
+        (None, None) => Runtime::start(store, provider, RuntimeConfig::default()).await,
     }
-    .context("starting runtime")
+    .map_err(|_| anyhow!("runtime startup unavailable"))
 }
 
 fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> Result<()> {
@@ -121,7 +142,7 @@ async fn run_frontend(store: Store) -> Result<()> {
     Ok(())
 }
 
-fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
+pub(super) fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;

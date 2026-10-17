@@ -1,5 +1,5 @@
-//! Explicit registered-workspace startup boundary, shared by product Read startup
-//! and library-only Write proposal callers. Preparation is inert: no runtime,
+//! Explicit registered-workspace startup boundary, shared by product and library
+//! Read/Write-proposal callers. Preparation is inert: no runtime,
 //! recovery, scheduling, grants, target reads or dynamic policy evaluation.
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use demi_core::{Provider, Store};
 use crate::{file_edit::model::FileWriteProposalHost, host::NativeReadHost, registration};
 
 /// Validated selections plus the subsequently constructed provider. Both hosts
-/// may be prepared for the same scope; this does not provide a combined runtime.
+/// may be prepared for the same scope; preparation does not start a runtime.
 pub struct PreparedStartup {
     pub provider: Arc<dyn Provider>,
     pub read_host: Option<Arc<NativeReadHost>>,

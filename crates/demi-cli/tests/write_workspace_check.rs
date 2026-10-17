@@ -137,7 +137,7 @@ async fn fixture_open_waits_for_definite_lock_contention_without_blocking_the_ex
 }
 
 #[test]
-fn parser_is_safe_check_only_and_tui_write_flag_remains_unavailable() {
+fn parser_is_safe_check_only_and_tui_write_flag_requires_registered_scope() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("must-not-create/private-db\x1b[31m");
@@ -190,8 +190,16 @@ fn parser_is_safe_check_only_and_tui_write_flag_remains_unavailable() {
             .unwrap(),
         "invalid review-file-edit arguments; use review-file-edit --help\n",
     );
-    let output = command(&db)
-        .args([
+    assert!(
+        !db.parent().unwrap().exists(),
+        "checker parser never opens Store"
+    );
+    // The checker stays inert/product_write_enabled:false; the separate product
+    // flag is now accepted, but must reconstruct before provider configuration.
+    let startup_db = temp.path().join("startup-db");
+    for optional_read in [false, true] {
+        let mut launch = command(&startup_db);
+        launch.args([
             "tui",
             "--write-workspace",
             "scope",
@@ -199,16 +207,16 @@ fn parser_is_safe_check_only_and_tui_write_flag_remains_unavailable() {
             "openai",
             "--model",
             "offline",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("unexpected argument '--write-workspace'")
-    );
+        ]);
+        if optional_read {
+            launch.args(["--read-workspace", "scope"]);
+        }
+        failure(
+            launch.output().unwrap(),
+            "Error: workspace startup validation failed\n",
+        );
+    }
+    assert!(startup_db.exists());
     assert!(!db.parent().unwrap().exists());
 }
 

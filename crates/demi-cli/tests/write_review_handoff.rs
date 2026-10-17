@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Offline real-process library proposal -> owner CLI -> explicit provider-free real writer.
-//! No product Write activation. Agents remain in-process tasks in the helper executable.
+//! Product dispatch reuses the accepted fixture separately; proposal-only product startup
+//! is covered in src/write_host_tests.rs. Agents are in-process tasks, never subprocesses.
 //! Wrapper barriers prove before-execute/after-execute boundaries, NOT internal staging.
 use std::{
     fs::{self, File},
@@ -28,6 +29,9 @@ use demi_workspace::{
     registration, startup,
 };
 use serde_json::{Value, json};
+
+#[path = "support/product_write.rs"]
+mod product_write;
 
 const MARKER: &str = "private-offline-write-review-handoff-v1";
 const ROOT: &str = "privateRootHandoffSentinel941-é\u{202e}\x1b\x7f";
@@ -162,8 +166,7 @@ impl Fixture {
         report
     }
 
-    fn cli_output(&self, args: &[&str], input: &[u8]) -> Output {
-        wait_unlocked(&self.db);
+    fn cli_command(&self, args: &[&str]) -> ProcessCommand {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_demi"));
         command
             .env_clear()
@@ -171,7 +174,30 @@ impl Fixture {
             .arg("--db")
             .arg(&self.db)
             .args(args);
-        run(command, input)
+        if matches!(args.first(), Some(&"dispatch-file-edit" | &"tui")) {
+            command
+                .env("RUST_BACKTRACE", "1")
+                .env("RUST_LIB_BACKTRACE", "1");
+        }
+        command
+    }
+
+    fn cli_output(&self, args: &[&str], input: &[u8]) -> Output {
+        wait_unlocked(&self.db);
+        run(self.cli_command(args), input)
+    }
+
+    fn product_dispatch(&self, id: &str) -> Output {
+        self.cli_output(
+            &[
+                "dispatch-file-edit",
+                id,
+                "--write-workspace",
+                &self.scope,
+                "--confirm",
+            ],
+            b"",
+        )
     }
 
     fn cli(&self, args: &[&str], input: &[u8]) -> String {
@@ -324,17 +350,23 @@ struct Running {
     stderr: thread::JoinHandle<Vec<u8>>,
 }
 impl Running {
-    fn spawn(mut command: ProcessCommand, input: &[u8]) -> Self {
+    fn spawn(command: ProcessCommand, input: &[u8]) -> Self {
+        Self::spawn_with_stdout(command, input, Stdio::piped())
+    }
+    fn spawn_with_stdout(mut command: ProcessCommand, input: &[u8], stdout: Stdio) -> Self {
         let mut child = KillOnDrop(
             command
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(stdout)
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
         // BOTH pipes drain concurrently, also while the parent waits at a crash barrier.
-        let stdout = drain(child.0.stdout.take().unwrap());
+        let stdout = match child.0.stdout.take() {
+            Some(pipe) => drain(pipe),
+            None => drain(std::io::empty()),
+        };
         let stderr = drain(child.0.stderr.take().unwrap());
         child.0.stdin.take().unwrap().write_all(input).unwrap();
         Self {
@@ -1936,6 +1968,16 @@ async fn joined_real_host_live_fences_retain_capacity_and_late_success_constrain
 
 #[tokio::test]
 async fn subprocess_proposal_review_inert_restarts_explicit_real_dispatch_and_provider_followup() {
+    dispatch_and_followup(false).await;
+}
+
+#[tokio::test]
+async fn real_product_dispatch_preserves_unrelated_ready_running_and_exact_pair_before_separate_followup()
+ {
+    dispatch_and_followup(true).await;
+}
+
+async fn dispatch_and_followup(product: bool) {
     let f = Fixture::new().await;
     let mut captured = f.helper("propose", &f.agent);
     f.unchanged_file();
@@ -2149,7 +2191,14 @@ async fn subprocess_proposal_review_inert_restarts_explicit_real_dispatch_and_pr
     }
     f.unchanged_file();
     drop(store);
-    assert_eq!(f.dispatch("dispatch-success")["accepted"], true);
+    if product {
+        assert_eq!(
+            success(f.product_dispatch(&discovered)),
+            "File edit succeeded; follow-up requires a separate provider start.\n"
+        );
+    } else {
+        assert_eq!(f.dispatch("dispatch-success")["accepted"], true);
+    }
     let store = open(&f.db).await;
     let completed = store.parked_approval(&discovered).await.unwrap();
     assert_eq!(
@@ -2194,7 +2243,14 @@ async fn subprocess_proposal_review_inert_restarts_explicit_real_dispatch_and_pr
     assert_eq!(fs::read(f.root.join(TARGET)).unwrap(), AFTER.as_bytes());
     let completed_records = records(&store, &f.agent).await;
     drop(store);
-    assert_eq!(f.dispatch("dispatch-resubmit")["host_calls"], 0);
+    if product {
+        assert_eq!(
+            success(f.product_dispatch(&discovered)),
+            "File edit already completed; no effect repeated.\n"
+        );
+    } else {
+        assert_eq!(f.dispatch("dispatch-resubmit")["host_calls"], 0);
+    }
     let store = open(&f.db).await;
     assert_eq!(records(&store, &f.agent).await, completed_records);
     for (id, before) in &running_before {

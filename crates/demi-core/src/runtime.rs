@@ -145,11 +145,29 @@ struct RegisteredWriteProposalHost {
     advertisement: Option<WriteProposalAdvertisement>,
     host: Arc<dyn WriteProposalHost>,
 }
+impl RegisteredWriteProposalHost {
+    fn new(host: Arc<dyn WriteProposalHost>) -> Result<Self> {
+        let operation = host.operation().to_owned();
+        WriteProposal::validate_operation(&operation)
+            .map_err(|_| anyhow!("invalid write proposal host"))?;
+        // Snapshot once, before recovery/scheduling. Later host mutation cannot
+        // change the selected scope or the definition authorized by this runtime.
+        let advertisement = host.advertisement();
+        if let Some(advertisement) = &advertisement {
+            advertisement.validate(&operation)?;
+        }
+        Ok(Self {
+            operation,
+            advertisement,
+            host,
+        })
+    }
+}
 
 /// Trusted observation-only mapper for one operation. Definitions are off unless
-/// explicitly advertised; no read/execution host is installed. Check `write_proposal_live` before
-/// filesystem observation; return the exact typed request with the token's ID and
-/// scope. Do not approve, dispatch or finalize. Join ALL external/blocking work
+/// explicitly advertised; this mapper installs no read/execution host. Check
+/// `write_proposal_live` before filesystem observation; return the exact typed
+/// request with the token's ID and scope. Do not approve, dispatch or finalize. Join ALL external/blocking work
 /// before returning, including errors. Runtime fences but never aborts this stage:
 /// a non-cooperative host can block shutdown. Direct callers must await the future;
 /// process/runtime teardown can still lose observations. Host logs/panic hooks are
@@ -245,21 +263,32 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn WriteProposalHost>,
     ) -> Result<Self> {
-        let operation = host.operation().to_owned();
-        WriteProposal::validate_operation(&operation)
-            .map_err(|_| anyhow!("invalid write proposal host"))?;
-        // Snapshot once, before recovery/scheduling. Later host mutation cannot
-        // change the selected scope or the definition authorized by this runtime.
-        let advertisement = host.advertisement();
-        if let Some(advertisement) = &advertisement {
-            advertisement.validate(&operation)?;
-        }
-        let registered = RegisteredWriteProposalHost {
-            operation,
-            advertisement,
-            host,
-        };
+        let registered = RegisteredWriteProposalHost::new(host)?;
         Self::start_inner(store, Some(provider), config, None, None, Some(registered)).await
+    }
+
+    /// Explicit native reads plus proposal-only mapping under the same supervisor.
+    /// Each route retains its independent per-agent grants and fencing. Installs no
+    /// Write executor, approves nothing and never dispatches or replays a Write.
+    /// The application must validate any Read/Write scope compatibility: the opaque
+    /// native host exposes no scope metadata for the core to compare.
+    pub async fn start_with_tools_and_write_proposals(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        read_host: Arc<dyn NativeToolHost>,
+        proposal_host: Arc<dyn WriteProposalHost>,
+    ) -> Result<Self> {
+        let registered = RegisteredWriteProposalHost::new(proposal_host)?;
+        Self::start_inner(
+            store,
+            Some(provider),
+            config,
+            Some(read_host),
+            None,
+            Some(registered),
+        )
+        .await
     }
 
     /// Explicitly submit the *exact* owner-approved request to this supervisor.

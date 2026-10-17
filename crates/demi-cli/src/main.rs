@@ -14,7 +14,10 @@ mod approval_review;
 #[cfg(test)]
 mod read_host_tests;
 mod tui;
+mod write_dispatch;
 mod write_grants;
+#[cfg(test)]
+mod write_host_tests;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +48,10 @@ enum CliCommand {
         /// Explicit saved workspace scope for bounded read tools (agents still require grants).
         #[arg(long = "read-workspace")]
         read_workspace: Option<String>,
+        /// Explicit saved scope for approval-only file-edit proposals; never approves or writes.
+        /// Optional Read must use the identical scope. Agents still require separate Write grants.
+        #[arg(long = "write-workspace")]
+        write_workspace: Option<String>,
     },
     /// Save an inert workspace registration for separate grants; grants/enables nothing itself.
     RegisterWorkspace {
@@ -100,6 +107,15 @@ enum CliCommand {
     },
     /// Privately review and approve/deny one parked file edit; never execute or schedule it.
     ReviewFileEdit { approval_id: String },
+    /// Submit one separately approved file edit offline. Close TUI first; no provider or recovery.
+    /// Admission is not completion. Never automatically retry an unknown effect.
+    DispatchFileEdit {
+        approval_id: String,
+        #[arg(long = "write-workspace", value_name = "SCOPE")]
+        write_workspace: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// List known agents.
     Agents,
     /// Print one agent's transcript and pending mailbox.
@@ -183,7 +199,9 @@ enum CliProvider {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        let approval_closure = approval_closure::requested();
+        let approval_closure = approval_closure::requested("close-approval-call");
+        let write_dispatch = approval_closure::requested("dispatch-file-edit");
+        let tui = approval_closure::requested("tui");
         // clap can echo malformed untrusted arguments. This sensitive command's errors
         // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
         let review = std::env::args_os().any(|arg| arg == "review-file-edit");
@@ -193,13 +211,17 @@ async fn main() -> Result<()> {
                 || arg == "grant-write-workspace"
                 || arg == "revoke-write-workspace"
         });
-        if (approval_closure || review || write_grant || write_check)
+        if (approval_closure || write_dispatch || tui || review || write_grant || write_check)
             && !matches!(
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             )
         {
-            if approval_closure {
+            if write_dispatch {
+                eprintln!("invalid dispatch-file-edit arguments; use dispatch-file-edit --help");
+            } else if tui {
+                eprintln!("invalid tui arguments; use tui --help");
+            } else if approval_closure {
                 eprintln!("invalid close-approval-call arguments; use close-approval-call --help");
             } else if write_grant {
                 eprintln!("invalid write workspace grant arguments; use --help");
@@ -222,8 +244,10 @@ async fn main() -> Result<()> {
     );
     let write_check = matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. });
     let approval_closure = matches!(&cli.command, CliCommand::CloseApprovalCall { .. });
+    let write_dispatch = matches!(&cli.command, CliCommand::DispatchFileEdit { .. });
+    let tui = matches!(&cli.command, CliCommand::Tui { .. });
     let result = run_command(cli).await;
-    if write_grant || write_check || approval_closure {
+    if write_grant || write_check || approval_closure || write_dispatch || tui {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
         // run_command has already dropped its Store; committed mutations are not retried.
@@ -259,6 +283,10 @@ async fn run_command(cli: Cli) -> Result<()> {
         opening.map_err(|_| anyhow::anyhow!("write workspace check database unavailable"))?
     } else if matches!(&cli.command, CliCommand::CloseApprovalCall { .. }) {
         opening.map_err(|_| anyhow::anyhow!("approval call closure database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::DispatchFileEdit { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("file-edit dispatch database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::Tui { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("TUI database unavailable"))?
     } else if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
         opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
     } else {
@@ -271,16 +299,17 @@ async fn run_command(cli: Cli) -> Result<()> {
             provider,
             model,
             read_workspace,
+            write_workspace,
         } => {
             // Validate and reconstruct before provider construction (including credential access),
-            // recovery, scheduling, root creation, or terminal entry. TUI never opts into Write.
+            // recovery, scheduling, root creation, or terminal entry. No writer is installed.
             // The synchronous factory has only fixed safe CLI errors. Retain those
             // actionable messages without exposing arbitrary factory errors in the shared API.
             let mut provider_error = None;
             let preparation = demi_workspace::startup::prepare(
                 &store,
                 read_workspace.as_deref(),
-                None,
+                write_workspace.as_deref(),
                 || -> Result<Arc<dyn Provider>> {
                     let result = (|| {
                         let chosen: Arc<dyn Provider> = match provider {
@@ -314,7 +343,14 @@ async fn run_command(cli: Cli) -> Result<()> {
                     return Err(error);
                 }
             };
-            tui::run(store, prepared.provider, prepared.read_host).await
+            tui::run(
+                store,
+                prepared.provider,
+                prepared.read_host,
+                prepared.write_proposal_host,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("TUI unavailable"))
         }
         CliCommand::RegisterWorkspace {
             root,
@@ -377,6 +413,11 @@ async fn run_command(cli: Cli) -> Result<()> {
         CliCommand::ReviewFileEdit { approval_id } => {
             approval_review::run(&store, &approval_id).await
         }
+        CliCommand::DispatchFileEdit {
+            approval_id,
+            write_workspace,
+            confirm: _,
+        } => write_dispatch::run(&store, &approval_id, &write_workspace).await,
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
         CliCommand::Search { root_id, query } => print_search(&store, &root_id, &query).await,
