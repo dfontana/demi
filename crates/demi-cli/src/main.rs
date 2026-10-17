@@ -3,8 +3,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use demi_core::{
-    AgentState, Command, Invocation, Provider, Resolution, Runtime, RuntimeConfig,
-    ScriptedProvider, Snapshot, Store,
+    AgentState, Invocation, Provider, Resolution, Runtime, RuntimeConfig, ScriptedProvider,
+    Snapshot, Store, client::ClientCommand as Command,
 };
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -471,7 +471,7 @@ fn command_id() -> String {
 }
 
 async fn print_agents(store: &Store) -> Result<()> {
-    let agents = store.agents().await?;
+    let agents = store.local_client().agents().await?;
     if agents.is_empty() {
         println!("No agents.");
         return Ok(());
@@ -491,10 +491,11 @@ async fn print_agents(store: &Store) -> Result<()> {
 
 async fn print_transcript(store: &Store, agent_id: &str) -> Result<()> {
     let snapshot = store
+        .local_client()
         .snapshot(agent_id)
         .await
         .with_context(|| format!("loading agent {agent_id}"))?;
-    print_snapshot(&snapshot);
+    print_snapshot(&snapshot.snapshot);
     Ok(())
 }
 
@@ -532,7 +533,7 @@ fn print_snapshot(snapshot: &Snapshot) {
 }
 
 async fn print_search(store: &Store, root_id: &str, query: &str) -> Result<()> {
-    let hits = store.search(root_id, query, 50).await?;
+    let hits = store.local_client().search(root_id, query, 50).await?;
     if hits.is_empty() {
         println!("No matches under root {root_id:?} for {query:?}.");
         return Ok(());
@@ -623,25 +624,27 @@ async fn run_demo(store: Store) -> Result<()> {
 }
 
 async fn demo_scenario(store: &Store) -> Result<()> {
+    let client = store.local_client();
     // Runtime::start performs conservative recovery before this inspection. It never
     // automatically retries a provider call that may have completed or incurred cost.
-    let needs_attention = store
+    let needs_attention = client
         .agents()
         .await?
         .iter()
         .filter(|agent| agent.state == AgentState::NeedsAttention)
         .count();
 
-    let root = store
-        .execute(
+    let root = client
+        .submit(
             &command_id(),
             Command::CreateRoot {
                 name: "demo-root".to_owned(),
             },
         )
         .await?;
-    let child = store
-        .execute(
+    let client = client.for_root(&root.agent_id).await?;
+    let child = client
+        .submit(
             &command_id(),
             Command::Spawn {
                 parent_id: root.agent_id.clone(),
@@ -653,8 +656,8 @@ async fn demo_scenario(store: &Store) -> Result<()> {
 
     let (child_snapshot, root_snapshot) = timeout(Duration::from_secs(15), async {
         loop {
-            let child_snapshot = store.snapshot(&child.agent_id).await?;
-            let root_snapshot = store.snapshot(&root.agent_id).await?;
+            let child_snapshot = client.snapshot(&child.agent_id).await?.snapshot;
+            let root_snapshot = client.snapshot(&root.agent_id).await?.snapshot;
             let has_reply = child_snapshot
                 .messages
                 .iter()
@@ -669,7 +672,7 @@ async fn demo_scenario(store: &Store) -> Result<()> {
     .await
     .context("timed out waiting for scripted child completion and parent mailbox")??;
 
-    let hits = store.search(&root.agent_id, "milestone", 20).await?;
+    let hits = client.search(&root.agent_id, "milestone", 20).await?;
     println!("root_id={}", root.agent_id);
     println!("child_id={}", child.agent_id);
     println!("child_state={}", state_label(child_snapshot.agent.state));

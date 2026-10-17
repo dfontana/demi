@@ -20,6 +20,7 @@ use crate::model::{
 
 mod approval;
 mod approval_calls;
+mod client;
 mod delegation;
 mod ledger;
 mod native;
@@ -189,13 +190,33 @@ impl Store {
     }
 
     pub async fn execute(&self, command_id: &str, command: Command) -> Result<Receipt> {
+        self.execute_as(command_id, command, None).await
+    }
+
+    async fn execute_as(
+        &self,
+        command_id: &str,
+        command: Command,
+        scope: Option<crate::client::Scope>,
+    ) -> Result<Receipt> {
         bounded(command_id, 128, "command id")?;
         validate(&command)?;
-        let key = command_id.to_owned();
+        let key = match &scope {
+            None => command_id.to_owned(),
+            Some(crate::client::Scope::LocalOwner) => {
+                serde_json::to_string(&("client-v1", "owner", command_id))?
+            }
+            Some(crate::client::Scope::Root(root)) => {
+                serde_json::to_string(&("client-v1", "root", root, command_id))?
+            }
+        };
         let serialized = serde_json::to_string(&command)?;
         self.db
             .call_raw(move |db| -> Result<Receipt> {
                 let tx = db.transaction()?;
+                if let Some(scope) = &scope {
+                    client::authorize_command(&tx, scope, &command)?;
+                }
                 if let Some((old, agent_id, event_id)) = tx
                     .query_row(
                         "SELECT command, agent_id, event_id FROM commands WHERE id=?1",

@@ -205,6 +205,7 @@ pub struct Runtime {
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<Result<()>>>,
     progress: broadcast::Sender<ProviderProgress>,
+    store_identity: Arc<()>,
     writes: Option<mpsc::Sender<WriteCommand>>,
 }
 
@@ -350,6 +351,7 @@ impl Runtime {
         };
         let (progress, _) = broadcast::channel(32);
         let stream = progress.clone();
+        let store_identity = store.client_identity();
         let supervisor = tokio::spawn(async move {
             let _lease = lease; // Retain ownership through abort/join/interruption.
             supervise(
@@ -370,8 +372,19 @@ impl Runtime {
             stop: Some(stop),
             supervisor: Some(supervisor),
             progress,
+            store_identity,
             writes,
         })
+    }
+
+    pub(crate) fn client_progress(
+        &self,
+        store: &Store,
+    ) -> Result<broadcast::Receiver<ProviderProgress>> {
+        if !Arc::ptr_eq(&self.store_identity, &store.client_identity()) {
+            return Err(anyhow!("wrong Store for client progress"));
+        }
+        Ok(self.progress.subscribe())
     }
 
     pub fn subscribe_progress(&self) -> broadcast::Receiver<ProviderProgress> {
