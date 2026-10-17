@@ -1,7 +1,7 @@
 # DMI-010 — Approval-gated file edits and process execution
 
 - **Phase / priority:** 1 MVP safety gate / P0
-- **Status:** In progress — bounded default-off Linux product Write activation **accepted (2026-10-17)** after parent validation and independent Sol xhigh CLEAN review. The process request/consent contract and executor remain unimplemented; this is not full DMI-010 completion. See the [accepted product evidence](../../STATUS.md#product-write-activation), [contract](../research/approved-effects.md#product-write-activation-dmi-010), and separately scoped [historical test-only checkpoint](../../STATUS.md#offline-subprocess-write-acceptance).
+- **Status:** In progress — bounded default-off Linux product Write activation **accepted (2026-10-17)** after parent validation and independent Sol xhigh CLEAN review. The process request/consent design is accepted; its executor and product workflow remain unimplemented. This is not full DMI-010 completion. See the [accepted product evidence](../../STATUS.md#product-write-activation), [contract](../research/approved-effects.md#product-write-activation-dmi-010), and separately scoped [historical test-only checkpoint](../../STATUS.md#offline-subprocess-write-acceptance).
 - **Depends on:** [DMI-004](DMI-004-wasmtime-readonly-spike.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-008](DMI-008-safe-read-tools.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
 - **Design:** [Security](../SECURITY.md), [ADR-0002](../decisions/0002-durability-and-effects.md)
 
@@ -174,6 +174,16 @@ The accepted test-only offline gate does not enable product activation or comple
 5. **Accepted Linux product Write activation:** default-off TUI proposal startup and exact provider-free CLI dispatch pass parent validation and independent Sol xhigh CLEAN review; see the [accepted evidence](../../STATUS.md#product-write-activation) and [contract](../research/approved-effects.md#product-write-activation-dmi-010). The accepted offline subprocess checkpoint remains separate.
 
 A combined runtime/general capability registry/new UI framework is not required. Preserve writer limits and macOS fail-closed behavior. DMI-010 remains partial. **Next bounded action:** final Linux product Write activation is complete within its accepted scope; now define the inert bounded process request/consent contract for argv, cwd, environment, output, deadline, cancellation and durability before any real executor. Write consent never implies process/network authorization. Do not bypass this P0 gate for lower-priority DMI-012.
+
+## Remaining Process MVP — accepted contract, not implementation
+
+The [bounded native process contract](../research/process-execution.md) is accepted before executor implementation after independent Sol xhigh exact **CLEAN** in review round 3, with two documentation fix rounds. The fixes prohibit std `execvp` shell fallback and preserve parked `Intent` across recovery. Quota-blocked launches produced no verdict and are excluded from the review count. This is design only: no process executor, owner commands, schema change or executed acceptance matrix is claimed. The accepted Linux Write checkpoint remains unchanged; DMI-010 remains partial.
+
+The proposed MVP reuses the existing approval/correlation ledger and supervisor with a small kind-aware generalization, not a second Process ledger or Write framework. One `run_process` proposal binds an absolute pinned executable, literal argv, registered-root initial cwd, explicit minimal environment, bounded capture/deadline and current independent Process grant/run fences. Proposal, private owner review, exact approval, provider-free dispatch and later provider follow-up remain separate. Pending/approved waits never execute on restart; ambiguous spawn/crash outcomes remain Unknown and are never automatically replayed.
+
+**This is not a sandbox:** build scripts/tests/children retain same-user filesystem and network authority outside cwd, even with `env_clear`. Every exact Process approval separately acknowledges ambient authority, unrestricted process network access and potentially sensitive provider-visible output. Write consent authorizes none of these. Unsupported confinement/no-network restrictions fail closed. Linux process-group termination/drain/reap is required, with honest group-escape/orphan/uninterruptible-work limitations; macOS execution stays fail-closed pending its backend.
+
+**Next action:** implement the accepted canonical types, limits, compatibility and deterministic/subprocess crash matrix as the cohesive library/executor/offline-acceptance and product-owner/startup vertical in one or two increments, preserving existing Write behavior. Only observed implementation validation and independent integration review can promote Process or full DMI-010 acceptance; this accepted design does neither.
 
 ## How to test
 
