@@ -1,0 +1,17 @@
+[package]
+name = "demi-resources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Explicit, confined native skill and Markdown prompt resources for Demi"
+
+[dependencies]
+demi-workspace = { path = "../demi-workspace" }
+serde.workspace = true
+serde_yaml_ng.workspace = true
+# Reuse serde_yaml_ng's exact parser backend for an early streaming complexity guard.
+unsafe-libyaml = "=0.2.11"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
