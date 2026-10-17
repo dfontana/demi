@@ -45,7 +45,7 @@ async fn next_runtime(store: &Store) -> Runtime {
 }
 // A second real proposal in the same Store proves supervisor root capacity remains
 // occupied even after the first run's durable database admission has been fenced.
-async fn second_wait(store: &Store, original: &ApprovalRequest) -> ApprovalRequest {
+pub(super) async fn second_wait(store: &Store, original: &ApprovalRequest) -> ApprovalRequest {
     let agent = store
         .execute(
             "create-second",

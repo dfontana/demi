@@ -427,16 +427,18 @@ async fn child_capacity_and_parent_db_limit_are_both_enforced() {
     s.approve_parked_approval(&r1).await.unwrap();
     s.approve_parked_approval(&r2).await.unwrap();
     let (h, mut rx) = host(Outcome::Success);
+    // Park all synthetic proposals before provider-enabled startup can claim
+    // their Ready agents. This test controls dispatch, not provider timing.
+    let separate = root(&s, "separate", true).await;
+    let root_request = request("independent-root");
+    park(&s, &separate, &root_request, "provider-root", "call-root").await;
+    s.approve_parked_approval(&root_request).await.unwrap();
     let runtime = Runtime::start_with_approved_writes(s.clone(), provider(), config(), h.clone())
         .await
         .unwrap();
     assert!(runtime.dispatch_approved_write(r1.clone()).await.unwrap());
     begun(&mut rx).await;
     assert!(!runtime.dispatch_approved_write(r2.clone()).await.unwrap());
-    let separate = root(&s, "separate", true).await;
-    let root_request = request("independent-root");
-    park(&s, &separate, &root_request, "provider-root", "call-root").await;
-    s.approve_parked_approval(&root_request).await.unwrap();
     assert!(runtime.dispatch_approved_write(root_request).await.unwrap());
     begun(&mut rx).await;
     s.execute(

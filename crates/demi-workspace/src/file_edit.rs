@@ -834,3 +834,7 @@ mod writer_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "file_edit_runtime_tests.rs"]
 mod runtime_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "file_edit_subprocess_tests.rs"]
+mod subprocess_tests;
