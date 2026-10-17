@@ -9,6 +9,7 @@ use demi_core::{
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+mod approval_closure;
 mod approval_review;
 #[cfg(test)]
 mod read_host_tests;
@@ -129,6 +130,18 @@ enum CliCommand {
         #[arg(long, required = true)]
         confirm: bool,
     },
+    /// Close one durably fenced parked approval's missing result; no recovery or dispatch.
+    /// Close TUI first. Local owner argv is trusted, not authenticated identity or presence.
+    CloseApprovalCall {
+        /// Exact approval/unsafe invocation ID, not the provider invocation or call ID.
+        invocation_id: String,
+        /// Non-secret closure evidence; this does not assert an effect outcome or make Retry safe.
+        #[arg(long)]
+        evidence: String,
+        /// Acknowledge closure only: no reconciliation, grant/decision change, or agent retry.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// Reconcile an ambiguous effect using non-secret operator evidence.
     ResolveEffect {
         invocation_id: String,
@@ -170,6 +183,7 @@ enum CliProvider {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
+        let approval_closure = approval_closure::requested();
         // clap can echo malformed untrusted arguments. This sensitive command's errors
         // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
         let review = std::env::args_os().any(|arg| arg == "review-file-edit");
@@ -179,13 +193,15 @@ async fn main() -> Result<()> {
                 || arg == "grant-write-workspace"
                 || arg == "revoke-write-workspace"
         });
-        if (review || write_grant || write_check)
+        if (approval_closure || review || write_grant || write_check)
             && !matches!(
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             )
         {
-            if write_grant {
+            if approval_closure {
+                eprintln!("invalid close-approval-call arguments; use close-approval-call --help");
+            } else if write_grant {
                 eprintln!("invalid write workspace grant arguments; use --help");
             } else if review {
                 eprintln!("invalid review-file-edit arguments; use review-file-edit --help");
@@ -205,8 +221,9 @@ async fn main() -> Result<()> {
             | CliCommand::RevokeWriteWorkspace { .. }
     );
     let write_check = matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. });
+    let approval_closure = matches!(&cli.command, CliCommand::CloseApprovalCall { .. });
     let result = run_command(cli).await;
-    if write_grant || write_check {
+    if write_grant || write_check || approval_closure {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
         // run_command has already dropped its Store; committed mutations are not retried.
@@ -240,6 +257,8 @@ async fn run_command(cli: Cli) -> Result<()> {
         opening.map_err(|_| anyhow::anyhow!("write workspace grant database unavailable"))?
     } else if matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. }) {
         opening.map_err(|_| anyhow::anyhow!("write workspace check database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::CloseApprovalCall { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("approval call closure database unavailable"))?
     } else if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
         opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
     } else {
@@ -372,6 +391,11 @@ async fn run_command(cli: Cli) -> Result<()> {
             evidence,
             confirm: _,
         } => close_native_call(&store, &invocation_id, &evidence).await,
+        CliCommand::CloseApprovalCall {
+            invocation_id,
+            evidence,
+            confirm: _,
+        } => approval_closure::run(&store, &invocation_id, &evidence).await,
         CliCommand::ResolveEffect {
             invocation_id,
             resolution,
