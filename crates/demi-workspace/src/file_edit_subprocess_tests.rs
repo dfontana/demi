@@ -692,18 +692,39 @@ async fn drain_fence(dir: &Path, store: &Store, request: ApprovalRequest, mode: 
     stage_tx.send(()).unwrap();
     timeout(WAIT, cleanup_rx).await.unwrap().unwrap();
     barrier(dir, "cleanup-probed").await;
-    // This is genuine Store+executor work after blocking cleanup entered. A
-    // successful root claim also proves the DB admission slot has been freed.
+    // Genuine Store+executor work progresses during blocking cleanup, but the
+    // fenced effect still owns shared SQL root capacity. A child uses the separate
+    // child class without weakening the retained root quota.
     let progress_store = store.clone();
-    timeout(
+    let progress_root = timeout(
         WAIT,
         tokio::spawn(async move {
             let other = ready_root(&progress_store, "cleanup-progress").await;
-            let (work, _authority) = progress_store
-                .claim_authorized(&other)
+            assert!(
+                progress_store
+                    .claim_authorized(&other)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "fenced effect retains shared SQL root capacity until join"
+            );
+            let child = progress_store
+                .execute(
+                    "cleanup-progress-child",
+                    Command::Spawn {
+                        parent_id: other.clone(),
+                        name: "cleanup-child".into(),
+                        prompt: "work".into(),
+                    },
+                )
                 .await
                 .unwrap()
-                .expect("fenced DB root slot is free");
+                .agent_id;
+            let (work, _authority) = progress_store
+                .claim_authorized(&child)
+                .await
+                .unwrap()
+                .expect("independent child class still progresses");
             assert!(
                 progress_store
                     .finish(&work, "independent cleanup progress", false)
@@ -711,9 +732,10 @@ async fn drain_fence(dir: &Path, store: &Store, request: ApprovalRequest, mode: 
                     .unwrap()
             );
             assert_eq!(
-                progress_store.snapshot(&other).await.unwrap().agent.state,
+                progress_store.snapshot(&child).await.unwrap().agent.state,
                 AgentState::Idle
             );
+            other
         }),
     )
     .await
@@ -730,7 +752,7 @@ async fn drain_fence(dir: &Path, store: &Store, request: ApprovalRequest, mode: 
                 .dispatch_approved_write(second.clone())
                 .await
                 .unwrap(),
-            "active capacity remains retained after DB slot frees"
+            "active and shared SQL capacity remain retained during cleanup"
         );
     }
     if let Some(shutdown) = &shutdown {
@@ -798,6 +820,17 @@ async fn drain_fence(dir: &Path, store: &Store, request: ApprovalRequest, mode: 
             .unwrap()
     );
     state(store, &second, InvocationState::Intent).await;
+    let work = store
+        .claim(&progress_root)
+        .await
+        .unwrap()
+        .expect("joined cleanup released SQL root quota");
+    assert!(
+        store
+            .finish(&work, "joined cleanup progress", false)
+            .await
+            .unwrap()
+    );
     if matches!(mode, "cancel" | "revoke" | "regrant") {
         assert!(
             runtime

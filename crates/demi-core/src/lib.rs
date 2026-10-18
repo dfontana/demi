@@ -8,6 +8,11 @@ pub mod client;
 pub mod context;
 pub mod model;
 pub mod native;
+pub mod process;
+pub use process::{
+    ApprovedProcessHost, ProcessArguments, ProcessObservation, ProcessStop, ProcessStream,
+    ProcessTermination,
+};
 pub mod provider;
 pub use provider::*;
 pub mod runtime;
@@ -15,10 +20,12 @@ pub mod store;
 
 pub use model::*;
 pub use runtime::{
-    ApprovedWriteHost, Provider, Runtime, RuntimeConfig, ScriptedProvider, TurnOutcome, TurnResult,
-    WriteProposalAdvertisement, WriteProposalHost,
+    ApprovalProposalAdvertisement, ApprovalProposalHost, ApprovedWriteHost, Provider, Runtime,
+    RuntimeConfig, ScriptedProvider, TurnOutcome, TurnResult, WriteProposalAdvertisement,
+    WriteProposalHost,
 };
 pub use store::{
-    ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, ParkedApproval,
-    ParkedDispatch, PendingApproval, RootPolicy, RunAuthority, Store, WriteProposal,
+    ApprovalDecision, ApprovalProposal, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind,
+    ParkedApproval, ParkedDispatch, PendingApproval, RootPolicy, RunAuthority, Store,
+    WriteProposal,
 };

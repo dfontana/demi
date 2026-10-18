@@ -452,10 +452,32 @@ async fn denied_revoked_regranted_and_cancelled_requests_never_start() {
 
 #[tokio::test]
 async fn root_and_child_active_capacity_denials_are_not_replayed_after_fenced_worker_joins() {
-    for children in [false, true] {
+    // Include shared SQL quotas below max_workers, not only the local active bound.
+    for (children, store_limit, global) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path().join("capacity.db")).await.unwrap();
         let parent = root(&s, "parent", false).await;
+        if store_limit {
+            s.set_root_policy(
+                &parent,
+                RootPolicy {
+                    max_agents: 32,
+                    max_depth: 4,
+                    max_pending_mail: 128,
+                    max_children: 8,
+                    max_child_turns: if global { 1 } else { 4 },
+                    max_parent_turns: if global { 4 } else { 1 },
+                    max_tool_rounds: 8,
+                },
+            )
+            .await
+            .unwrap();
+        }
         let (a, b) = if children {
             (child(&s, &parent, "a").await, child(&s, &parent, "b").await)
         } else {
@@ -463,10 +485,22 @@ async fn root_and_child_active_capacity_denials_are_not_replayed_after_fenced_wo
         };
         let first = approved(&s, &a, "violet", "m1", "call-one").await;
         let second = approved(&s, &b, "silver", "m2", "call-two").await;
+        let ready = if children {
+            child(&s, &parent, "ready").await
+        } else {
+            root(&s, "ready", true).await
+        };
         let (h, mut rx) = host(Outcome::Success);
-        let runtime = Runtime::start_write_dispatch(s.clone(), config(), h.clone())
-            .await
-            .unwrap();
+        let runtime = Runtime::start_write_dispatch(
+            s.clone(),
+            RuntimeConfig {
+                max_workers: if store_limit { 2 } else { 1 },
+                ..config()
+            },
+            h.clone(),
+        )
+        .await
+        .unwrap();
         assert!(
             runtime
                 .dispatch_approved_write(first.clone())
@@ -488,7 +522,11 @@ async fn root_and_child_active_capacity_denials_are_not_replayed_after_fenced_wo
         )
         .await
         .unwrap();
-        // The DB slot has freed, but this supervisor retains the fenced worker slot.
+        // The Running row has gone, but shared SQL and runtime capacity remain held.
+        if !children || store_limit {
+            assert!(s.start_parked_effect(&second).await.unwrap().is_none());
+            assert!(s.claim(&ready).await.unwrap().is_none());
+        }
         assert!(
             !runtime
                 .dispatch_approved_write(second.clone())
@@ -516,6 +554,7 @@ async fn root_and_child_active_capacity_denials_are_not_replayed_after_fenced_wo
         until_state(&s, &b, AgentState::Ready).await;
         runtime.shutdown().await.unwrap();
         assert_eq!(h.calls.load(Ordering::SeqCst), 2);
+        assert!(s.claim(&ready).await.unwrap().is_some());
     }
 }
 

@@ -20,13 +20,14 @@ use tokio::{
 use crate::{
     model::{Agent, AgentState, EffectClass, InvocationIntent, InvocationState, Work},
     native::{NativeToolError, NativeToolHost, NativeToolResult},
+    process::{ApprovedProcessHost, ProcessCompletionFailure, ProcessObservation, ProcessStop},
     provider::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
         ProviderSelection, ToolDefinition,
     },
     store::{
-        ApprovalDecision, ApprovalRequest, EffectKind, ParkedDispatch, RunAuthority, Store,
-        WriteProposal,
+        ApprovalDecision, ApprovalProposal, ApprovalRequest, EffectKind, ParkedDispatch,
+        RunAuthority, Store, WriteProposal,
     },
 };
 
@@ -140,27 +141,130 @@ impl WriteProposalAdvertisement {
     }
 }
 
-struct RegisteredWriteProposalHost {
-    operation: String,
-    advertisement: Option<WriteProposalAdvertisement>,
-    host: Arc<dyn WriteProposalHost>,
+/// Immutable kind/scope metadata stays private; only the granted definition is offered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalProposalAdvertisement {
+    pub kind: EffectKind,
+    pub scope: String,
+    pub definition: ToolDefinition,
 }
-impl RegisteredWriteProposalHost {
-    fn new(host: Arc<dyn WriteProposalHost>) -> Result<Self> {
+
+#[async_trait]
+pub trait ApprovalProposalHost: Send + Sync + 'static {
+    fn kind(&self) -> EffectKind;
+    fn operation(&self) -> &str;
+    fn advertisement(&self) -> Option<ApprovalProposalAdvertisement> {
+        None
+    }
+    /// Observation only. Check token liveness before external work and join it on
+    /// every path. No approval, execution, or receipt finalization is permitted.
+    async fn preflight(
+        &self,
+        store: &Store,
+        proposal: &ApprovalProposal,
+    ) -> Result<ApprovalRequest>;
+}
+
+struct WriteHostAdapter(Arc<dyn WriteProposalHost>);
+#[async_trait]
+impl ApprovalProposalHost for WriteHostAdapter {
+    fn kind(&self) -> EffectKind {
+        EffectKind::Write
+    }
+    fn operation(&self) -> &str {
+        self.0.operation()
+    }
+    fn advertisement(&self) -> Option<ApprovalProposalAdvertisement> {
+        self.0
+            .advertisement()
+            .map(|a| ApprovalProposalAdvertisement {
+                kind: EffectKind::Write,
+                scope: a.scope,
+                definition: a.definition,
+            })
+    }
+    async fn preflight(
+        &self,
+        store: &Store,
+        proposal: &ApprovalProposal,
+    ) -> Result<ApprovalRequest> {
+        anyhow::ensure!(
+            proposal.kind() == EffectKind::Write,
+            "write proposal required"
+        );
+        self.0.preflight(store, proposal).await
+    }
+}
+
+struct RegisteredApprovalProposalHost {
+    kind: EffectKind,
+    operation: String,
+    advertisement: Option<ApprovalProposalAdvertisement>,
+    host: Arc<dyn ApprovalProposalHost>,
+}
+impl RegisteredApprovalProposalHost {
+    fn write(host: Arc<dyn WriteProposalHost>) -> Result<Self> {
+        Self::new(Arc::new(WriteHostAdapter(host)), EffectKind::Write)
+    }
+    fn new(host: Arc<dyn ApprovalProposalHost>, expected: EffectKind) -> Result<Self> {
+        let kind = host.kind();
         let operation = host.operation().to_owned();
-        WriteProposal::validate_operation(&operation)
-            .map_err(|_| anyhow!("invalid write proposal host"))?;
-        // Snapshot once, before recovery/scheduling. Later host mutation cannot
-        // change the selected scope or the definition authorized by this runtime.
+        anyhow::ensure!(kind == expected, "invalid approval proposal host");
+        match kind {
+            EffectKind::Write => WriteProposal::validate_operation(&operation)
+                .map_err(|_| anyhow!("invalid write proposal host"))?,
+            EffectKind::Process => anyhow::ensure!(
+                operation == crate::process::OPERATION,
+                "invalid approval proposal host"
+            ),
+        }
+        // Snapshot kind, operation, definition and scope before recovery.
         let advertisement = host.advertisement();
-        if let Some(advertisement) = &advertisement {
-            advertisement.validate(&operation)?;
+        if let Some(a) = &advertisement {
+            anyhow::ensure!(a.kind == kind, "invalid approval proposal advertisement");
+            WriteProposalAdvertisement {
+                scope: a.scope.clone(),
+                definition: a.definition.clone(),
+            }
+            .validate(&operation)?;
         }
         Ok(Self {
+            kind,
             operation,
             advertisement,
             host,
         })
+    }
+}
+
+#[derive(Default)]
+struct ProposalRoutes {
+    write: Option<RegisteredApprovalProposalHost>,
+    process: Option<RegisteredApprovalProposalHost>,
+}
+impl ProposalRoutes {
+    fn hosts(&self) -> impl Iterator<Item = &RegisteredApprovalProposalHost> {
+        self.write.iter().chain(self.process.iter())
+    }
+    fn find(&self, operation: &str) -> Option<&RegisteredApprovalProposalHost> {
+        self.hosts().find(|h| h.operation == operation)
+    }
+    fn is_empty(&self) -> bool {
+        self.write.is_none() && self.process.is_none()
+    }
+}
+
+#[derive(Clone)]
+enum EffectHost {
+    Write(Arc<dyn ApprovedWriteHost>),
+    Process(Arc<dyn ApprovedProcessHost>),
+}
+impl EffectHost {
+    fn kind(&self) -> EffectKind {
+        match self {
+            Self::Write(_) => EffectKind::Write,
+            Self::Process(_) => EffectKind::Process,
+        }
     }
 }
 
@@ -264,7 +368,7 @@ impl Runtime {
         config: RuntimeConfig,
         host: Arc<dyn WriteProposalHost>,
     ) -> Result<Self> {
-        let registered = RegisteredWriteProposalHost::new(host)?;
+        let registered = RegisteredApprovalProposalHost::write(host)?;
         Self::start_inner(store, Some(provider), config, None, None, Some(registered)).await
     }
 
@@ -280,7 +384,7 @@ impl Runtime {
         read_host: Arc<dyn NativeToolHost>,
         proposal_host: Arc<dyn WriteProposalHost>,
     ) -> Result<Self> {
-        let registered = RegisteredWriteProposalHost::new(proposal_host)?;
+        let registered = RegisteredApprovalProposalHost::write(proposal_host)?;
         Self::start_inner(
             store,
             Some(provider),
@@ -292,18 +396,74 @@ impl Runtime {
         .await
     }
 
+    /// Explicit closed Read/Write/Process proposal routes. Process grants remain
+    /// independent; this constructor installs no executor and approves nothing.
+    pub async fn start_with_process_proposals(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        read_host: Option<Arc<dyn NativeToolHost>>,
+        write_host: Option<Arc<dyn WriteProposalHost>>,
+        process_host: Arc<dyn ApprovalProposalHost>,
+    ) -> Result<Self> {
+        let routes = ProposalRoutes {
+            write: write_host
+                .map(RegisteredApprovalProposalHost::write)
+                .transpose()?,
+            process: Some(RegisteredApprovalProposalHost::new(
+                process_host,
+                EffectKind::Process,
+            )?),
+        };
+        Self::start_all(store, Some(provider), config, read_host, None, routes).await
+    }
+
+    /// Starts idle without a Provider, recover, Ready enumeration or follow-up.
+    pub async fn start_process_dispatch(
+        store: Store,
+        config: RuntimeConfig,
+        host: Arc<dyn ApprovedProcessHost>,
+    ) -> Result<Self> {
+        Self::start_all(
+            store,
+            None,
+            config,
+            None,
+            Some(EffectHost::Process(host)),
+            ProposalRoutes::default(),
+        )
+        .await
+    }
+
+    pub async fn dispatch_approved_process(&self, request: ApprovalRequest) -> Result<bool> {
+        self.dispatch_effect(request, EffectKind::Process).await
+    }
+
     /// Explicitly submit the *exact* owner-approved request to this supervisor.
     /// `true` means one durable start won and the worker was admitted, not that
     /// the external effect succeeded. Inspect Store for its final outcome.
     /// A dropped response receiver does not cancel a start already won.
     pub async fn dispatch_approved_write(&self, request: ApprovalRequest) -> Result<bool> {
+        self.dispatch_effect(request, EffectKind::Write).await
+    }
+
+    async fn dispatch_effect(
+        &self,
+        request: ApprovalRequest,
+        expected: EffectKind,
+    ) -> Result<bool> {
+        anyhow::ensure!(request.kind == expected, "effect kind mismatch");
         let writes = self
             .writes
             .as_ref()
             .ok_or_else(|| anyhow!("write host unavailable"))?;
         let (reply, response) = oneshot::channel();
         writes
-            .send(WriteCommand { request, reply })
+            .send(WriteCommand {
+                request,
+                expected,
+                reply,
+            })
             .await
             .map_err(|_| anyhow!("runtime stopped"))?;
         response.await.map_err(|_| anyhow!("runtime stopped"))?
@@ -315,7 +475,29 @@ impl Runtime {
         config: RuntimeConfig,
         host: Option<Arc<dyn NativeToolHost>>,
         write_host: Option<Arc<dyn ApprovedWriteHost>>,
-        proposal_host: Option<RegisteredWriteProposalHost>,
+        proposal_host: Option<RegisteredApprovalProposalHost>,
+    ) -> Result<Self> {
+        Self::start_all(
+            store,
+            provider,
+            config,
+            host,
+            write_host.map(EffectHost::Write),
+            ProposalRoutes {
+                write: proposal_host,
+                process: None,
+            },
+        )
+        .await
+    }
+
+    async fn start_all(
+        store: Store,
+        provider: Option<Arc<dyn Provider>>,
+        config: RuntimeConfig,
+        host: Option<Arc<dyn NativeToolHost>>,
+        write_host: Option<EffectHost>,
+        proposal_host: ProposalRoutes,
     ) -> Result<Self> {
         if config.max_workers == 0 || config.max_workers > 256 || config.poll_interval.is_zero() {
             return Err(anyhow!(
@@ -325,7 +507,7 @@ impl Runtime {
         let lease = SupervisorLease::acquire(&store)?;
         // Older read-host supervisors may have detached blocking calls that still
         // hold native permits. Do not launch a Write runtime over their live work.
-        if (write_host.is_some() || proposal_host.is_some()) && store.native_workers_active() {
+        if (write_host.is_some() || !proposal_host.is_empty()) && store.native_workers_active() {
             return Err(anyhow!("native workers still active for this Store"));
         }
         // The first runtime fixes capacity for the Store's lifetime. Changing it on a
@@ -436,16 +618,18 @@ struct Active {
 enum WorkerStage {
     Provider,
     Native,
-    Proposal(Arc<WriteProposal>),
+    Proposal(Arc<ApprovalProposal>),
 }
 
 struct WriteCommand {
     request: ApprovalRequest,
+    expected: EffectKind,
     reply: oneshot::Sender<Result<bool>>,
 }
 
 struct ActiveWrite {
     dispatch: Arc<ParkedDispatch>,
+    stop: Option<ProcessStop>,
     agent_id: String,
     is_child: bool,
 }
@@ -454,6 +638,7 @@ enum WorkerResult {
     Provider(std::result::Result<TurnResult, ProviderFailure>),
     Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
     Write(Result<()>),
+    Process(Result<ProcessObservation>),
     Proposal(Result<ApprovalRequest>),
 }
 
@@ -464,8 +649,8 @@ async fn supervise(
     config: RuntimeConfig,
     host: Option<Arc<dyn NativeToolHost>>,
     permits: Option<Arc<tokio::sync::Semaphore>>,
-    write_host: Option<Arc<dyn ApprovedWriteHost>>,
-    proposal_host: Option<RegisteredWriteProposalHost>,
+    write_host: Option<EffectHost>,
+    proposal_host: ProposalRoutes,
     mut write_rx: Option<mpsc::Receiver<WriteCommand>>,
     mut stop: oneshot::Receiver<()>,
     progress: broadcast::Sender<ProviderProgress>,
@@ -474,6 +659,8 @@ async fn supervise(
     let mut active: HashMap<String, Active> = HashMap::new();
     let mut effects: HashMap<Id, ActiveWrite> = HashMap::new();
     let mut cursor = SchedulerCursor::default();
+    let mut process_interval = time::interval(Duration::from_millis(25));
+    process_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut interval = time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let result = loop {
@@ -484,19 +671,33 @@ async fn supervise(
                 if let Some(joined) = joined {
                     let id = match &joined { Ok((id, _)) => *id, Err(e) => e.id() };
                     let handled = if let Some(effect) = effects.remove(&id) {
-                        finish_write(&store, &effect.dispatch, joined).await
+                        finish_joined_effect(&store, &effect, joined).await
                     } else {
                         handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), &proposal_host, joined).await
                     };
                     if let Err(error) = handled { break Err(error); }
                 }
             }
+            _ = process_interval.tick(), if effects.values().any(|e| e.stop.is_some()) => {
+                // Provider-free dispatch must observe fences without a scheduling tick.
+                let checked: Result<()> = async {
+                    for effect in effects.values() {
+                        if let Some(stop) = &effect.stop
+                            && !store.parked_dispatch_live(&effect.dispatch).await?
+                        {
+                            stop.request();
+                        }
+                    }
+                    Ok(())
+                }.await;
+                if let Err(error) = checked { break Err(error); }
+            }
             // An elapsed tick precedes commands so a replenished dispatch queue
             // cannot starve provider admission or cancellation reconciliation.
             _ = interval.tick(), if provider.is_some() => {
                 // No provider means no agent enumeration, claim or scheduling.
                 let provider = provider.as_ref().expect("provider scheduling enabled");
-                if let Err(error) = reconcile_and_schedule(&store, provider, &config, &host, proposal_host.as_ref().and_then(|h| h.advertisement.as_ref()), &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
+                if let Err(error) = reconcile_and_schedule(&store, provider, &config, &host, &proposal_host, &effects, &mut tasks, &mut active, &progress, &mut cursor).await {
                     break Err(error);
                 }
             }
@@ -505,7 +706,7 @@ async fn supervise(
                 // Once the durable start wins, a dropped caller cannot undo it.
                 if !command.reply.is_closed() {
                     let answer = admit_write(&store, &config, &active, &mut effects, &mut tasks,
-                        write_host.as_ref().expect("write channel has host"), command.request).await;
+                        write_host.as_ref().expect("effect channel has host"), command.request, command.expected).await;
                     let _ = command.reply.send(answer);
                 }
             }
@@ -518,6 +719,13 @@ async fn supervise(
     }
     // Fence immediately; do not abort a Write or proposal future or its blocking
     // work. Keep this Store's lease until every retained worker has joined.
+    // Request every stop before awaiting ANY Store operation. A blocked/erroring
+    // fence for one worker must not delay the other workers' cooperative flags.
+    for effect in effects.values() {
+        if let Some(stop) = &effect.stop {
+            stop.request();
+        }
+    }
     let mut cleanup_errors = Vec::new();
     for effect in effects.values() {
         if let Err(error) = store.fail_parked_effect(&effect.dispatch).await {
@@ -543,7 +751,7 @@ async fn supervise(
             Err(e) => e.id(),
         };
         if let Some(effect) = effects.remove(&id)
-            && let Err(error) = finish_write(&store, &effect.dispatch, joined).await
+            && let Err(error) = finish_joined_effect(&store, &effect, joined).await
         {
             cleanup_errors.push(format!("effect observation: {error:#}"));
         }
@@ -572,7 +780,7 @@ async fn reconcile_and_schedule(
     provider: &Arc<dyn Provider>,
     config: &RuntimeConfig,
     host: &Option<Arc<dyn NativeToolHost>>,
-    advertisement: Option<&WriteProposalAdvertisement>,
+    routes: &ProposalRoutes,
     effects: &HashMap<Id, ActiveWrite>,
     tasks: &mut JoinSet<WorkerResult>,
     active: &mut HashMap<String, Active>,
@@ -594,7 +802,7 @@ async fn reconcile_and_schedule(
         }
         if let WorkerStage::Proposal(proposal) = &entry.stage
             && !entry.cancelled.load(Ordering::Acquire)
-            && !store.write_proposal_live(proposal).await?
+            && !store.approval_proposal_live(proposal).await?
         {
             entry.cancelled.store(true, Ordering::Release);
             store
@@ -691,15 +899,17 @@ async fn reconcile_and_schedule(
                         if host.is_some() {
                             request.tools.extend(store.native_tools(&id).await?);
                         }
-                        if let Some(advertisement) = advertisement
-                            && store
-                                .effect_grant(&id, EffectKind::Write)
-                                .await?
-                                .scope
-                                .as_deref()
-                                == Some(advertisement.scope.as_str())
-                        {
-                            request.tools.push(advertisement.definition.clone());
+                        for registered in routes.hosts() {
+                            if let Some(advertisement) = &registered.advertisement
+                                && store
+                                    .effect_grant(&id, registered.kind)
+                                    .await?
+                                    .scope
+                                    .as_deref()
+                                    == Some(advertisement.scope.as_str())
+                            {
+                                request.tools.push(advertisement.definition.clone());
+                            }
                         }
                         Some(request)
                     }
@@ -749,15 +959,21 @@ async fn reconcile_and_schedule(
 // All admissions (provider and parked Write) pass through this supervisor and
 // the Store's transactional root/child/per-parent admission. Keep active effects
 // counted even after their DB run has been fenced by cancel or grant revocation.
+#[allow(clippy::too_many_arguments)] // Shared closed effect admission and its kind fence.
 async fn admit_write(
     store: &Store,
     config: &RuntimeConfig,
     active: &HashMap<String, Active>,
     effects: &mut HashMap<Id, ActiveWrite>,
     tasks: &mut JoinSet<WorkerResult>,
-    host: &Arc<dyn ApprovedWriteHost>,
+    host: &EffectHost,
     request: ApprovalRequest,
+    expected: EffectKind,
 ) -> Result<bool> {
+    anyhow::ensure!(
+        host.kind() == expected && request.kind == expected,
+        "effect kind mismatch"
+    );
     let parked = store.parked_approval(&request.invocation_id).await?;
     anyhow::ensure!(
         parked.approval.request == request,
@@ -796,20 +1012,40 @@ async fn admit_write(
     if occupied >= if is_child { config.max_workers } else { 1 } {
         return Ok(false);
     }
-    let Some(dispatch) = store.start_parked_effect(&request).await? else {
+    let Some(dispatch) = store.start_retained_parked_effect(&request).await? else {
         return Ok(false);
     };
     let dispatch = Arc::new(dispatch);
     let worker_dispatch = Arc::clone(&dispatch);
     let worker_store = store.clone();
-    let worker_host = Arc::clone(host);
+    let worker_host = host.clone();
+    let stop = matches!(host, EffectHost::Process(_)).then(ProcessStop::new);
+    let worker_stop = stop.clone();
     let abort = tasks.spawn(async move {
-        WorkerResult::Write(worker_host.execute(&worker_store, &worker_dispatch).await)
+        match worker_host {
+            EffectHost::Write(host) => {
+                WorkerResult::Write(host.execute(&worker_store, &worker_dispatch).await)
+            }
+            EffectHost::Process(host) => {
+                let stop = worker_stop.expect("process stop");
+                let result = async {
+                    anyhow::ensure!(
+                        !stop.is_requested()
+                            && worker_store.parked_dispatch_live(&worker_dispatch).await?,
+                        "process fenced"
+                    );
+                    host.execute(&worker_store, &worker_dispatch, stop).await
+                }
+                .await;
+                WorkerResult::Process(result)
+            }
+        }
     });
     effects.insert(
         abort.id(),
         ActiveWrite {
             dispatch,
+            stop,
             agent_id,
             is_child,
         },
@@ -817,12 +1053,63 @@ async fn admit_write(
     Ok(true)
 }
 
+async fn finish_joined_effect(
+    store: &Store,
+    effect: &ActiveWrite,
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
+) -> Result<()> {
+    // Join proves external cleanup stopped; result-recording failure must not
+    // skip releasing its ephemeral admission hold. Preserve either/both errors.
+    let finalized = finish_write(store, &effect.dispatch, effect.stop.as_ref(), joined).await;
+    let released = store.release_parked_worker(&effect.dispatch).await;
+    match (finalized, released) {
+        (Ok(()), release) => release,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(release)) => {
+            Err(error.context(format!("effect capacity release: {release:#}")))
+        }
+    }
+}
+
 async fn finish_write(
     store: &Store,
     dispatch: &ParkedDispatch,
+    stop: Option<&ProcessStop>,
     joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
 ) -> Result<()> {
     match joined {
+        Ok((_, WorkerResult::Process(result))) => {
+            let (observation, fence_only) = match result {
+                Ok(observation) => (observation, false),
+                Err(error) => match error.downcast::<ProcessCompletionFailure>() {
+                    Ok(failure) => (failure.into_observation(), true),
+                    Err(_) => {
+                        store.fail_parked_effect(dispatch).await?;
+                        return Ok(());
+                    }
+                },
+            };
+            if fence_only || stop.is_some_and(ProcessStop::is_requested) {
+                // A monitor/shutdown Store error may have prevented the first
+                // durable fence. Never publish after a cooperative stop request:
+                // retry the conservative fence before recording evidence only.
+                store.fail_parked_effect(dispatch).await?;
+            }
+            if observation.validate().is_err() {
+                // Malformed host capture is a per-effect unknown, not raw JSON.
+                store.fail_parked_effect(dispatch).await?;
+            } else if let Err(error) = store
+                .complete_parked_process(dispatch, observation.clone())
+                .await
+            {
+                // The result transaction rolled back, not the observed execution.
+                // Fence FIRST, then reuse the existing monotonic late-observation
+                // ledger path; never retry publication, pair output or wake a run.
+                store.fail_parked_effect(dispatch).await?;
+                store.complete_parked_process(dispatch, observation).await?;
+                return Err(error);
+            }
+        }
         Ok((_, WorkerResult::Write(Ok(())))) => {
             // False after a fence still records late-success evidence, not a pair.
             if let Err(error) = store.complete_parked_effect(dispatch).await {
@@ -862,7 +1149,7 @@ async fn handle_join(
     tasks: &mut JoinSet<WorkerResult>,
     host: &Option<Arc<dyn NativeToolHost>>,
     permits: Option<&Arc<tokio::sync::Semaphore>>,
-    proposal_host: &Option<RegisteredWriteProposalHost>,
+    proposal_host: &ProposalRoutes,
     joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
 ) -> Result<()> {
     let task_id = match &joined {
@@ -883,7 +1170,10 @@ async fn handle_join(
             if entry.cancelled.load(Ordering::Acquire) {
                 false
             } else {
-                store.park_write_proposal(proposal, request).await.is_ok()
+                store
+                    .park_bound_approval_proposal(proposal, request)
+                    .await
+                    .is_ok()
             }
         } else {
             false
@@ -941,15 +1231,19 @@ async fn handle_join(
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
-                if let Some(registered) = proposal_host
-                    && let Some(response) = result.response.as_ref()
+                if let Some(response) = result.response.as_ref()
                     && response.tool_calls.len() == 1
-                    && response.tool_calls[0].name == registered.operation
+                    && let Some(registered) = proposal_host.find(&response.tool_calls[0].name)
                 {
                     // Admission is pure Store work; the potentially blocking host
                     // runs as the next stage under the SAME root/child active slot.
                     match store
-                        .begin_write_proposal(&entry.authority, invocation_id, response.clone())
+                        .begin_approval_proposal(
+                            &entry.authority,
+                            invocation_id,
+                            response.clone(),
+                            registered.kind,
+                        )
                         .await
                     {
                         Ok(proposal) => {
@@ -977,7 +1271,9 @@ async fn handle_join(
                             let abort = tasks.spawn(async move {
                                 let mapped = async {
                                     anyhow::ensure!(
-                                        worker_store.write_proposal_live(&worker_proposal).await?,
+                                        worker_store
+                                            .approval_proposal_live(&worker_proposal)
+                                            .await?,
                                         "write proposal fenced"
                                     );
                                     mapper.preflight(&worker_store, &worker_proposal).await

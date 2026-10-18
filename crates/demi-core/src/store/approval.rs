@@ -10,7 +10,7 @@ pub enum EffectKind {
     Process,
 }
 impl EffectKind {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Write => "write",
             Self::Process => "process",
@@ -92,6 +92,10 @@ impl ApprovedDispatch {
 }
 
 pub(super) fn validate(r: &ApprovalRequest) -> Result<()> {
+    ensure!(
+        r.operation != crate::process::OPERATION || r.kind == EffectKind::Process,
+        "process operation reserved"
+    );
     for (label, text, max) in [
         ("approval id", r.invocation_id.as_str(), 128),
         ("operation", r.operation.as_str(), 128),

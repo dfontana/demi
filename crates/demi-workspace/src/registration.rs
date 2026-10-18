@@ -139,6 +139,22 @@ pub async fn grant_write(store: &Store, agent: &str, scope: &str) -> anyhow::Res
     result
 }
 
+/// Configure independent Process eligibility only after fresh saved-root validation.
+/// This grants no ambient/network/output consent, approves nothing, and enables no
+/// runtime. Every mutation advances only the Process epoch, including same-scope grants.
+/// macOS reconstruction remains fail-closed.
+pub async fn grant_process(store: &Store, agent: &str, scope: &str) -> anyhow::Result<()> {
+    let pinned = reconstruct(store, scope)
+        .await
+        .map_err(|_| anyhow::anyhow!("process workspace validation failed"))?;
+    let result = store
+        .set_effect_grant(agent, EffectKind::Process, Some(scope))
+        .await
+        .map_err(|_| anyhow::anyhow!("process workspace grant failed"));
+    drop(pinned);
+    result
+}
+
 pub(crate) fn checked(registration: WorkspaceRegistration) -> anyhow::Result<ReadOnly> {
     let descriptor: Descriptor = serde_json::from_str(&registration.descriptor)
         .map_err(|_| anyhow::anyhow!("invalid workspace descriptor"))?;

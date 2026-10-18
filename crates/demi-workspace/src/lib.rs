@@ -12,6 +12,7 @@ mod gitignore_policy;
 
 pub mod file_edit;
 pub mod host;
+pub mod process;
 pub mod readonly;
 pub mod registration;
 pub mod startup;

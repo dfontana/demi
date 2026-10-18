@@ -184,17 +184,21 @@ pub fn valid_context(context: &[ContextMessage]) -> bool {
             {
                 return false;
             }
-            message.text.len() <= crate::native::MAX_RESULT_MESSAGE_BYTES
-                && crate::native::is_read(&calls.tool_calls[0].name)
-                && crate::native::valid_proposal(&calls)
-                && serde_json::from_str::<NativeOutput<'_>>(&result.text).is_ok_and(|output| {
-                    // Validate the host value at its original nesting level. Parsing
-                    // the whole wrapper as Value would consume one extra depth slot
-                    // and reject data accepted by the host-output boundary.
-                    output.untrusted
-                        && output.data.get().len() <= crate::native::MAX_OUTPUT_BYTES
-                        && serde_json::from_str::<serde_json::Value>(output.data.get()).is_ok()
-                })
+            let process_result = message.text.len() <= crate::process::MAX_RESULT_MESSAGE_BYTES
+                && crate::process::valid_proposal(&calls)
+                && crate::process::valid_result(&result.text);
+            process_result
+                || (message.text.len() <= crate::native::MAX_RESULT_MESSAGE_BYTES
+                    && crate::native::is_read(&calls.tool_calls[0].name)
+                    && crate::native::valid_proposal(&calls)
+                    && serde_json::from_str::<NativeOutput<'_>>(&result.text).is_ok_and(|output| {
+                        // Validate the host value at its original nesting level. Parsing
+                        // the whole wrapper as Value would consume one extra depth slot
+                        // and reject data accepted by the host-output boundary.
+                        output.untrusted
+                            && output.data.get().len() <= crate::native::MAX_OUTPUT_BYTES
+                            && serde_json::from_str::<serde_json::Value>(output.data.get()).is_ok()
+                    }))
         } else {
             false
         };

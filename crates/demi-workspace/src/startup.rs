@@ -6,7 +6,12 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, ensure};
 use demi_core::{Provider, Store};
 
-use crate::{file_edit::model::FileWriteProposalHost, host::NativeReadHost, registration};
+use crate::{
+    file_edit::model::FileWriteProposalHost,
+    host::NativeReadHost,
+    process::{self, NativeProcessProposalHost, ProcessPolicyV1},
+    registration,
+};
 
 /// Validated selections plus the subsequently constructed provider. Both hosts
 /// may be prepared for the same scope; preparation does not start a runtime.
@@ -30,12 +35,62 @@ pub async fn prepare<F>(
 where
     F: FnOnce() -> Result<Arc<dyn Provider>>,
 {
-    if let (Some(read), Some(write)) = (read_scope, write_scope) {
-        ensure!(read == write, "workspace startup scopes must match");
-    }
+    Ok(
+        prepare_internal(store, read_scope, write_scope, None, make_provider)
+            .await?
+            .startup,
+    )
+}
+
+/// Source-compatible wrapper: the old PreparedStartup remains unchanged.
+pub struct PreparedProcessStartup {
+    pub startup: PreparedStartup,
+    pub process_proposal_host: Option<Arc<NativeProcessProposalHost>>,
+}
+
+/// Explicit Process selection is a scope/policy pair. All selected opaque IDs
+/// must match exactly before any reconstruction or provider/credential factory.
+/// Policy is a previously strict-loaded owner snapshot; no config is inherited.
+pub async fn prepare_with_process<F>(
+    store: &Store,
+    read_scope: Option<&str>,
+    write_scope: Option<&str>,
+    process: Option<(&str, &ProcessPolicyV1)>,
+    make_provider: F,
+) -> Result<PreparedProcessStartup>
+where
+    F: FnOnce() -> Result<Arc<dyn Provider>>,
+{
+    prepare_internal(store, read_scope, write_scope, process, make_provider).await
+}
+
+async fn prepare_internal<F>(
+    store: &Store,
+    read_scope: Option<&str>,
+    write_scope: Option<&str>,
+    process_selection: Option<(&str, &ProcessPolicyV1)>,
+    make_provider: F,
+) -> Result<PreparedProcessStartup>
+where
+    F: FnOnce() -> Result<Arc<dyn Provider>>,
+{
+    let selected = read_scope
+        .or(write_scope)
+        .or(process_selection.map(|(scope, _)| scope));
+    ensure!(
+        [
+            read_scope,
+            write_scope,
+            process_selection.map(|(scope, _)| scope)
+        ]
+        .into_iter()
+        .flatten()
+        .all(|scope| Some(scope) == selected),
+        "workspace startup scopes must match"
+    );
     // Identical IDs share exactly one full reconstruction. In the Write-only
     // case keep the pinned capability alive through host/factory construction.
-    let mut pinned = match read_scope.or(write_scope) {
+    let mut pinned = match selected {
         Some(scope) => Some(
             registration::reconstruct(store, scope)
                 .await
@@ -58,11 +113,27 @@ where
         )),
         None => None,
     };
+    let process_proposal_host = match process_selection {
+        Some((scope, policy)) => {
+            process::validate_policy(store, scope, policy)
+                .await
+                .map_err(|_| anyhow!("workspace startup validation failed"))?;
+            Some(Arc::new(
+                NativeProcessProposalHost::new(scope, policy.clone())
+                    .map_err(|_| anyhow!("workspace startup validation failed"))?
+                    .with_advertisement(),
+            ))
+        }
+        None => None,
+    };
     let provider = make_provider().map_err(|_| anyhow!("provider startup failed"))?;
     drop(pinned);
-    Ok(PreparedStartup {
-        provider,
-        read_host,
-        write_proposal_host,
+    Ok(PreparedProcessStartup {
+        startup: PreparedStartup {
+            provider,
+            read_host,
+            write_proposal_host,
+        },
+        process_proposal_host,
     })
 }

@@ -565,6 +565,7 @@ dependencies = [
  "async-trait",
  "demi-core",
  "ignore",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

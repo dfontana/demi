@@ -29,7 +29,7 @@ mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
 };
-pub use approval_calls::{ParkedApproval, ParkedDispatch, WriteProposal};
+pub use approval_calls::{ApprovalProposal, ParkedApproval, ParkedDispatch, WriteProposal};
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
 pub use workspace_registry::WorkspaceRegistration;
@@ -645,6 +645,12 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
             context::migrate(&tx)?;
         }
         tx.commit()?;
+        // Ephemeral worker ownership, not durable effect state. Fences can change
+        // agents/runs before external cleanup joins; retain their admission identity
+        // on this Store's single worker connection without touching the main schema.
+        db.execute_batch("CREATE TEMP TABLE effect_worker_holds(
+            run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+            root_id TEXT NOT NULL, parent_id TEXT)")?;
         Ok(())
     }).await?
 }
@@ -1091,14 +1097,23 @@ fn mail(db: &rusqlite::Connection, id: &str, status: &str) -> Result<Vec<Mail>> 
 // Shared admission for new provider turns and explicitly resumed parked effects.
 // Callers perform the state transition in the same transaction as this check.
 fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
+    // UNION counts a live run plus its hold once, but retains a fenced old run
+    // independently of any new run for the same agent. Parent/root identities in
+    // the hold are frozen at start, never inferred from a later active_run.
+    let occupied = "WITH occupied AS (
+        SELECT active_run AS run_id,id AS agent_id,root_id,parent_id FROM agents WHERE state='running'
+        UNION SELECT run_id,agent_id,root_id,parent_id FROM temp.effect_worker_holds
+    )";
     if let Some(parent) = &agent.parent_id {
         Ok(tx.query_row(
-            "SELECT (SELECT count(*) FROM agents WHERE parent_id IS NOT NULL AND state='running') < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM agents WHERE parent_id=?2 AND state='running') < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)",
+            &format!("{occupied} SELECT (SELECT count(*) FROM occupied WHERE parent_id IS NOT NULL) < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM occupied WHERE parent_id=?2) < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)"),
             params![agent.root_id, parent], |r| r.get(0),
         )?)
     } else {
         Ok(tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE parent_id IS NULL AND state='running')",
+            &format!(
+                "{occupied} SELECT NOT EXISTS(SELECT 1 FROM occupied WHERE parent_id IS NULL)"
+            ),
             [],
             |r| r.get(0),
         )?)

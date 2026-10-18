@@ -1,4 +1,4 @@
-//! Trusted-local parked write lifecycle. No method here performs an OS effect.
+//! Trusted-local parked Write/Process lifecycle. No method here performs an OS effect.
 use super::*;
 use crate::{
     model::{EffectClass, InvocationIntent, InvocationState},
@@ -47,10 +47,11 @@ impl ParkedDispatch {
 }
 
 /// Opaque, Store-bound permission to *observe* one bounded provider proposal.
-/// This is not approval or dispatch authority. It captures the current Write grant
+/// This is not approval or dispatch authority. It captures the selected kind's grant
 /// epoch before observation; neither IDs nor a later same-scope regrant replace it.
 /// Only the original proposal, host-minted ID and actual granted scope are exposed.
-pub struct WriteProposal {
+pub struct ApprovalProposal {
+    kind: EffectKind,
     authority: RunAuthority,
     provider_id: String,
     response: ProviderResponse,
@@ -58,7 +59,12 @@ pub struct WriteProposal {
     scope: String,
     grant_epoch: i64,
 }
-impl WriteProposal {
+/// Compatibility name; legacy Store entrypoints explicitly require Write.
+pub type WriteProposal = ApprovalProposal;
+impl ApprovalProposal {
+    pub fn kind(&self) -> EffectKind {
+        self.kind
+    }
     pub fn scope(&self) -> &str {
         &self.scope
     }
@@ -74,20 +80,27 @@ impl WriteProposal {
         ensure!(
             !operation.chars().any(char::is_control)
                 && !delegation::is_control(operation)
-                && !crate::native::is_read(operation),
+                && !crate::native::is_read(operation)
+                && operation != crate::process::OPERATION,
             "invalid write operation"
         );
         Ok(())
     }
 }
 
-fn validate_proposal(response: &ProviderResponse) -> Result<()> {
+fn validate_proposal(response: &ProviderResponse, kind: EffectKind) -> Result<()> {
     ensure!(
         crate::native::valid_proposal(response),
         "invalid write proposal"
     );
     let call = &response.tool_calls[0];
-    WriteProposal::validate_operation(&call.name)?;
+    match kind {
+        EffectKind::Write => ApprovalProposal::validate_operation(&call.name)?,
+        EffectKind::Process => ensure!(
+            crate::process::valid_proposal(response),
+            "invalid process proposal"
+        ),
+    }
     ensure!(
         call.arguments_json.len() <= 2048
             && serde_json::from_str::<Value>(&call.arguments_json).is_ok_and(|v| v.is_object()),
@@ -272,6 +285,16 @@ fn pair(
         json!({"error":code})
     }
     .to_string();
+    pair_text(tx, row, code, &text, evidence)
+}
+
+fn pair_text(
+    tx: &Transaction<'_>,
+    row: &ParkedApproval,
+    code: &str,
+    text: &str,
+    evidence: Option<&str>,
+) -> Result<()> {
     ensure!(tx.execute(
         "UPDATE approval_calls SET result=?2,recovery_evidence=?3 WHERE approval_id=?1 AND result IS NULL AND recovery_evidence IS NULL",
         params![row.approval.request.invocation_id,text,evidence],
@@ -329,6 +352,23 @@ impl Store {
         &self,
         request: &ApprovalRequest,
     ) -> Result<Option<ParkedDispatch>> {
+        self.start_parked_effect_inner(request, false).await
+    }
+
+    // Runtime-owned external work retains shared SQL admission until actual join.
+    // The durable start and ephemeral hold must win in the same transaction.
+    pub(crate) async fn start_retained_parked_effect(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<Option<ParkedDispatch>> {
+        self.start_parked_effect_inner(request, true).await
+    }
+
+    async fn start_parked_effect_inner(
+        &self,
+        request: &ApprovalRequest,
+        retain: bool,
+    ) -> Result<Option<ParkedDispatch>> {
         approval::validate(request)?;
         let request = request.clone();
         let identity = Arc::clone(&self.identity);
@@ -363,10 +403,34 @@ impl Store {
                 [&row.approval.run_id])? == 1, "parked run changed");
             event(&tx, &row.approval.agent_id, "invocation_started",
                 json!({"id":request.invocation_id}))?;
+            if retain {
+                tx.execute("INSERT INTO temp.effect_worker_holds(run_id,agent_id,root_id,parent_id) VALUES (?1,?2,?3,?4)",
+                    params![row.approval.run_id,agent.id,agent.root_id,agent.parent_id])?;
+            }
             tx.commit()?;
             Ok(Some(ParkedDispatch { identity, request, agent_id:row.approval.agent_id,
                 run_id:row.approval.run_id, generation, grant_epoch:row.approval.grant_epoch }))
         }).await?
+    }
+
+    // Only the supervisor calls this, AFTER the external-work future has joined,
+    // including panic, shutdown and result-recording errors. Never release on a
+    // run/grant fence or by receipt Drop: those do not prove cleanup has stopped.
+    pub(crate) async fn release_parked_worker(&self, dispatch: &ParkedDispatch) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &dispatch.identity),
+            "wrong_store_dispatch"
+        );
+        let d = dispatch.snapshot();
+        self.db
+            .call_raw(move |db| -> Result<()> {
+                db.execute(
+                    "DELETE FROM temp.effect_worker_holds WHERE run_id=?1 AND agent_id=?2",
+                    params![d.run_id, d.agent_id],
+                )?;
+                Ok(())
+            })
+            .await?
     }
 
     /// Point-in-time recheck at each host boundary, not a filesystem lock.
@@ -395,6 +459,34 @@ impl Store {
     /// only: it cannot ready a fenced run or be reconciled as not-started/failed.
     pub async fn complete_parked_effect(&self, dispatch: &ParkedDispatch) -> Result<bool> {
         ensure!(
+            dispatch.request.kind == EffectKind::Write,
+            "write receipt required"
+        );
+        self.complete_parked_result(dispatch, None).await
+    }
+
+    /// Commit a completely observed Process outcome, including nonzero/timeout.
+    /// Ledger success means observed execution, never command success or rollback.
+    pub async fn complete_parked_process(
+        &self,
+        dispatch: &ParkedDispatch,
+        observation: crate::process::ProcessObservation,
+    ) -> Result<bool> {
+        ensure!(
+            dispatch.request.kind == EffectKind::Process,
+            "process receipt required"
+        );
+        observation.validate()?;
+        self.complete_parked_result(dispatch, Some(observation))
+            .await
+    }
+
+    async fn complete_parked_result(
+        &self,
+        dispatch: &ParkedDispatch,
+        observation: Option<crate::process::ProcessObservation>,
+    ) -> Result<bool> {
+        ensure!(
             Arc::ptr_eq(&self.identity, &dispatch.identity),
             "wrong_store_dispatch"
         );
@@ -407,14 +499,26 @@ impl Store {
             }
             if !active(&tx, &d.agent_id, &d.run_id, d.generation)? || !task_current(&tx, &row)? || !matching_grant(&tx, &row)? {
                 let entry = ledger::lookup(&tx, &d.request.invocation_id)?.context("missing parked effect")?;
-                ledger::late_observation(&tx, &entry, "late successful parked effect observed after fence")?;
+                // The ledger's historic `late successful` marker means completed
+                // execution evidence. For Process this includes nonzero/timeout;
+                // it must prevent contradictory no-execution reconciliation.
+                let evidence = if observation.is_some() {
+                    "late successful process observation after fence; execution observed, not command success"
+                } else {
+                    "late successful parked effect observed after fence"
+                };
+                ledger::late_observation(&tx, &entry, evidence)?;
                 tx.commit()?;
                 return Ok(false);
             }
             if row.result.is_some() || row.approval.invocation_state != InvocationState::Started { return Ok(false); }
             ensure!(tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1 AND state='started'",
                 [&d.request.invocation_id])? == 1, "effect outcome changed");
-            pair(&tx, &row, "succeeded", None)?;
+            let text = match &observation {
+                Some(observation) => crate::process::result_text(observation, &row.call_id)?,
+                None => r#"{"ok":true}"#.to_owned(),
+            };
+            pair_text(&tx, &row, "succeeded", &text, None)?;
             ensure!(tx.execute("UPDATE runs SET state='completed' WHERE id=?1 AND state='running'", [&d.run_id])? == 1, "effect run changed");
             tx.execute("UPDATE mail SET status='consumed' WHERE target_id=?1 AND status='claimed' AND run_id=?2",
                 params![d.agent_id,d.run_id])?;
@@ -465,12 +569,28 @@ impl Store {
         provider_invocation_id: &str,
         response: ProviderResponse,
     ) -> Result<WriteProposal> {
+        self.begin_approval_proposal(
+            authority,
+            provider_invocation_id,
+            response,
+            EffectKind::Write,
+        )
+        .await
+    }
+
+    pub async fn begin_approval_proposal(
+        &self,
+        authority: &RunAuthority,
+        provider_invocation_id: &str,
+        response: ProviderResponse,
+        kind: EffectKind,
+    ) -> Result<ApprovalProposal> {
         ensure!(
             Arc::ptr_eq(&self.identity, &authority.identity),
             "wrong_store_authority"
         );
         bounded(provider_invocation_id, 128, "provider invocation id")?;
-        validate_proposal(&response)?;
+        validate_proposal(&response, kind)?;
         let authority = RunAuthority {
             identity: Arc::clone(&authority.identity),
             run_id: authority.run_id.clone(),
@@ -492,8 +612,7 @@ impl Store {
                     )?,
                     "write proposal is not live"
                 );
-                let (scope, grant_epoch) =
-                    approval::grant(&tx, &authority.agent_id, EffectKind::Write)?;
+                let (scope, grant_epoch) = approval::grant(&tx, &authority.agent_id, kind)?;
                 let scope = scope.context("write grant absent")?;
                 let approval_id = loop {
                     let id = Uuid::new_v4().to_string();
@@ -504,7 +623,8 @@ impl Store {
                         break id;
                     }
                 };
-                Ok(WriteProposal {
+                Ok(ApprovalProposal {
+                    kind,
                     authority,
                     provider_id,
                     response,
@@ -519,9 +639,18 @@ impl Store {
     /// Fresh point-in-time check for a proposal host, not a filesystem lock.
     pub async fn write_proposal_live(&self, proposal: &WriteProposal) -> Result<bool> {
         ensure!(
+            proposal.kind == EffectKind::Write,
+            "write proposal required"
+        );
+        self.approval_proposal_live(proposal).await
+    }
+
+    pub async fn approval_proposal_live(&self, proposal: &ApprovalProposal) -> Result<bool> {
+        ensure!(
             Arc::ptr_eq(&self.identity, &proposal.authority.identity),
             "wrong_store_proposal"
         );
+        let kind = proposal.kind;
         let (agent, run, generation, provider_id, response, scope, epoch) = (
             proposal.authority.agent_id.clone(),
             proposal.authority.run_id.clone(),
@@ -534,7 +663,7 @@ impl Store {
         self.db
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;
-                let grant = approval::grant(&tx, &agent, EffectKind::Write)?;
+                let grant = approval::grant(&tx, &agent, kind)?;
                 Ok(grant == (Some(scope), epoch)
                     && proposal_live(&tx, &agent, &run, generation, &provider_id, &response)?)
             })
@@ -550,7 +679,21 @@ impl Store {
         request: ApprovalRequest,
     ) -> Result<ParkedApproval> {
         ensure!(
-            request.invocation_id == proposal.approval_id && request.scope == proposal.scope,
+            proposal.kind == EffectKind::Write && request.kind == EffectKind::Write,
+            "write proposal required"
+        );
+        self.park_bound_approval_proposal(proposal, request).await
+    }
+
+    pub async fn park_bound_approval_proposal(
+        &self,
+        proposal: &ApprovalProposal,
+        request: ApprovalRequest,
+    ) -> Result<ParkedApproval> {
+        ensure!(
+            request.kind == proposal.kind
+                && request.invocation_id == proposal.approval_id
+                && request.scope == proposal.scope,
             "write proposal request changed"
         );
         self.park_proposal_inner(
@@ -563,7 +706,7 @@ impl Store {
         .await
     }
 
-    /// Commit a single bounded Write proposal and its *unstarted* unsafe intent,
+    /// Commit a single bounded host-selected proposal and its *unstarted* unsafe intent,
     /// exactly after the started provider invocation. Does not execute or consent.
     pub async fn park_approval_proposal(
         &self,
@@ -590,9 +733,9 @@ impl Store {
             Arc::ptr_eq(&self.identity, &authority.identity),
             "wrong_store_authority"
         );
-        validate_proposal(&response)?;
+        validate_proposal(&response, request.kind)?;
         ensure!(
-            request.kind == EffectKind::Write && response.tool_calls[0].name == request.operation,
+            response.tool_calls[0].name == request.operation,
             "invalid parked write proposal"
         );
         let (run, agent, generation, provider_id) = (
@@ -628,7 +771,7 @@ impl Store {
             ensure!(tx.execute("UPDATE provider_turns SET response=?2 WHERE invocation_id=?1 AND response IS NULL",params![provider_id,response_bytes])? == 1,"provider response already recorded");
             ensure!(tx.execute("UPDATE invocations SET state='succeeded' WHERE id=?1 AND state='started'",[&provider_id])? == 1,"provider completion lost");
             tx.execute("INSERT INTO invocations(id,run_id,agent_id,generation,intent,state) VALUES (?1,?2,?3,?4,?5,'intent')",params![request.invocation_id,run,agent,generation,serde_json::to_string(&intent)?])?;
-            tx.execute("INSERT INTO approvals(id,request,kind,scope,grant_epoch) VALUES (?1,?2,'write',?3,?4)",params![request.invocation_id,bytes,request.scope,grant_epoch])?;
+            tx.execute("INSERT INTO approvals(id,request,kind,scope,grant_epoch) VALUES (?1,?2,?3,?4,?5)",params![request.invocation_id,bytes,request.kind.as_str(),request.scope,grant_epoch])?;
             tx.execute("INSERT INTO approval_calls(approval_id,provider_invocation_id,agent_id,call_id) VALUES (?1,?2,?3,?4)",params![request.invocation_id,provider_id,agent,response.tool_calls[0].id])?;
             message(&tx,&actor.id,"assistant_calls",&serde_json::to_string(&response)?)?;
             ensure!(tx.execute("UPDATE agents SET state='waiting_approval' WHERE id=?1 AND state='running' AND active_run=?2",params![agent,run])? == 1,"run changed");
