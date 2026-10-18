@@ -5,15 +5,13 @@
 //! Wrapper barriers prove before-execute/after-execute boundaries, NOT internal staging.
 use std::{
     fs::{self, File},
-    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command as ProcessCommand, Output, Stdio},
+    process::{Command as ProcessCommand, Output},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -292,140 +290,10 @@ impl Fixture {
     }
 }
 
-// An actual Store open can race its previous worker close. Retry ONLY the typed,
-// definite pre-operation lock failure; a lock probe never reserves a Store open.
-async fn open(db: &Path) -> Store {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match Store::open(db).await {
-            Ok(store) => return store,
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<std::fs::TryLockError>(),
-                    Some(std::fs::TryLockError::WouldBlock)
-                ) && Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            Err(error) => panic!("fixture Store open: {error:#}"),
-        }
-    }
-}
-
-// Used only after all owning handles are dropped and before a subprocess launch.
-// The lock is retained through the SQLite worker's final checkpoint/close.
-fn wait_unlocked(db: &Path) {
-    let mut name = db.as_os_str().to_os_string();
-    name.push(".lock");
-    let file = File::options().read(true).write(true).open(name).unwrap();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return,
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => panic!("fixture worker close: {error}"),
-        }
-    }
-}
-
-struct KillOnDrop(Child);
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.take(128 * 1024 + 1).read_to_end(&mut bytes).unwrap();
-        bytes
-    })
-}
-struct Running {
-    child: KillOnDrop,
-    stdout: thread::JoinHandle<Vec<u8>>,
-    stderr: thread::JoinHandle<Vec<u8>>,
-}
-impl Running {
-    fn spawn(command: ProcessCommand, input: &[u8]) -> Self {
-        Self::spawn_with_stdout(command, input, Stdio::piped())
-    }
-    fn spawn_with_stdout(mut command: ProcessCommand, input: &[u8], stdout: Stdio) -> Self {
-        let mut child = KillOnDrop(
-            command
-                .stdin(Stdio::piped())
-                .stdout(stdout)
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        // BOTH pipes drain concurrently, also while the parent waits at a crash barrier.
-        let stdout = match child.0.stdout.take() {
-            Some(pipe) => drain(pipe),
-            None => drain(std::io::empty()),
-        };
-        let stderr = drain(child.0.stderr.take().unwrap());
-        child.0.stdin.take().unwrap().write_all(input).unwrap();
-        Self {
-            child,
-            stdout,
-            stderr,
-        }
-    }
-    fn finish(mut self) -> Output {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            if let Some(status) = self.child.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "fixture subprocess timed out");
-            thread::sleep(Duration::from_millis(2));
-        };
-        let output = Output {
-            status,
-            stdout: self.stdout.join().unwrap(),
-            stderr: self.stderr.join().unwrap(),
-        };
-        assert!(output.stdout.len() + output.stderr.len() <= 64 * 1024);
-        output
-    }
-    fn sigkill(mut self, barrier: &Path) {
-        let deadline = Instant::now() + WAIT;
-        while !barrier.exists() {
-            assert!(
-                self.child.0.try_wait().unwrap().is_none(),
-                "helper exited before barrier"
-            );
-            assert!(Instant::now() < deadline, "helper barrier timed out");
-            thread::sleep(Duration::from_millis(2));
-        }
-        // Child::kill is SIGKILL on the supported Unix test host, not cooperative shutdown.
-        self.child.0.kill().unwrap();
-        let output = self.finish();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(output.status.signal(), Some(9));
-        assert!(output.stderr.is_empty());
-    }
-}
-fn run(command: ProcessCommand, input: &[u8]) -> Output {
-    Running::spawn(command, input).finish()
-}
-fn success(output: Output) -> String {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
+#[allow(dead_code)]
+#[path = "support/owner_cli.rs"]
+mod owner_cli;
+use owner_cli::{Running, open, run, success, wait_unlocked};
 
 async fn ready_root(store: &Store, label: &str) -> String {
     let id = store

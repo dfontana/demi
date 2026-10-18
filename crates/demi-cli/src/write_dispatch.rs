@@ -7,18 +7,17 @@ use std::{
     time::Duration,
 };
 
+use super::effect_dispatch::{self, Kind};
 use anyhow::{Result, ensure};
 use demi_core::{
-    ApprovalDecision, EffectKind, InvocationState, ParkedApproval, ProviderResponse, Runtime,
-    RuntimeConfig, Store, ToolResult,
+    ApprovalDecision, EffectKind, InvocationState, ParkedApproval, Runtime, RuntimeConfig, Store,
 };
 use demi_workspace::file_edit::{self, ApprovedFileWriteHost, model};
-use tokio::time::{Instant, interval, sleep_until};
 
 const SUCCESS: &[u8] = b"File edit succeeded; follow-up requires a separate provider start.\n";
 const COMPLETED: &[u8] = b"File edit already completed; no effect repeated.\n";
-const POLL: Duration = Duration::from_millis(25);
 const DEADLINE: Duration = Duration::from_secs(30);
+#[cfg(test)]
 const FIXED_RESULT: &str = r#"{"ok":true}"#;
 
 fn unavailable() -> anyhow::Error {
@@ -90,50 +89,15 @@ async fn dispatch_lifecycle(
     signal: impl Future,
     deadline_duration: Duration,
 ) -> Result<()> {
-    let request = &original.approval.request;
-    let id = &request.invocation_id;
-    tokio::pin!(signal);
-    let admission = tokio::select! {
-        biased;
-        _ = &mut signal => Err(unknown()),
-        result = runtime.dispatch_approved_write(request.clone()) => result.map_err(|_| unknown()),
-    };
-    // Acceptance is not completion. Do not shutdown/fence a healthy admitted write
-    // until a durable terminal outcome is observed. Timeout/signals fence AND drain;
-    // the drain is deliberately not time-limited (a noncooperative host can block it).
-    if matches!(admission, Ok(true)) {
-        let mut poll = interval(POLL);
-        let deadline = sleep_until(Instant::now() + deadline_duration);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut signal => break,
-                _ = &mut deadline => break,
-                _ = poll.tick() => {
-                    match store.parked_approval(id).await {
-                        Ok(row) if matches!(row.approval.invocation_state,
-                            InvocationState::Intent | InvocationState::Started) => {},
-                        _ => break,
-                    }
-                }
-            }
-        }
-    }
-    // Every path after creation reaches this joined shutdown, including admission
-    // failure and failed Store polling. Inspect final state only after the drain.
-    let shutdown = runtime.shutdown().await;
-    let final_row = store.parked_approval(id).await.map_err(|_| unknown())?;
-    shutdown.map_err(|_| unknown())?;
-    if successful_pair(store, original, &final_row).await? {
-        return Ok(());
-    }
-    if matches!(admission, Ok(false)) && &final_row == original {
-        anyhow::bail!(
-            "file-edit dispatch not admitted; no automatic replay; submit explicitly only after inspecting capacity"
-        )
-    }
-    Err(unknown())
+    effect_dispatch::lifecycle(
+        Kind::Write,
+        store,
+        original,
+        runtime,
+        signal,
+        deadline_duration,
+    )
+    .await
 }
 
 async fn successful_pair(
@@ -141,35 +105,7 @@ async fn successful_pair(
     original: &ParkedApproval,
     row: &ParkedApproval,
 ) -> Result<bool> {
-    if row.approval.request != original.approval.request
-        || row.provider_invocation_id != original.provider_invocation_id
-        || row.call_id != original.call_id
-        || row.approval.decision != Some(ApprovalDecision::Approved)
-        || row.approval.invocation_state != InvocationState::Succeeded
-        || row.result.as_deref() != Some(FIXED_RESULT)
-    {
-        return Ok(false);
-    }
-    let snapshot = store
-        .snapshot(&row.approval.agent_id)
-        .await
-        .map_err(|_| unknown())?;
-    Ok(snapshot.messages.windows(2).any(|pair| {
-        if pair[0].role != "assistant_calls" || pair[1].role != "tool_result" {
-            return false;
-        }
-        let Ok(response) = serde_json::from_str::<ProviderResponse>(&pair[0].content) else {
-            return false;
-        };
-        let Ok(result) = serde_json::from_str::<ToolResult>(&pair[1].content) else {
-            return false;
-        };
-        response.tool_calls.len() == 1
-            && response.tool_calls[0].id == row.call_id
-            && response.tool_calls[0].name == row.approval.request.operation
-            && result.call_id == row.call_id
-            && result.text == FIXED_RESULT
-    }))
+    effect_dispatch::paired(Kind::Write, store, original, row).await
 }
 
 async fn output(message: &'static [u8]) -> Result<()> {
@@ -193,7 +129,8 @@ mod tests {
     use async_trait::async_trait;
     use demi_core::{
         AgentState, ApprovalRequest, ApprovedWriteHost, Command, EffectClass, InvocationIntent,
-        ParkedDispatch, ProposedToolCall, ProviderSelection, ProviderUsage,
+        ParkedDispatch, ProposedToolCall, ProviderResponse, ProviderSelection, ProviderUsage,
+        ToolResult,
     };
     use std::{
         future::{pending, poll_fn, ready},

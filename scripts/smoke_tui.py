@@ -192,14 +192,71 @@ def main():
                 assert not rows(db, "SELECT id FROM agents WHERE state='waiting_approval'")
                 assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
                 assert rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind") == effect_grants
+            # Process selection remains proposal-only even with an eligibility grant.
+            # Use an explicitly selected real ELF and deliberately non-secret HOME/cache.
+            process_home = workspace / "process-home"
+            process_home.mkdir()
+            policy_path = Path(directory) / "owner-process-policy.json"
+            policy = {
+                "version": 1, "executables": ["/usr/bin/true"], "path": ["/usr/bin"],
+                "home": str(process_home), "cargo_home": str(process_home),
+                "tmpdir": str(process_home), "authority": "same-user-unconfined",
+                "network": "ambient-unrestricted", "output": "provider-context",
+            }
+            policy_path.write_text(json.dumps(policy))
+            subprocess.run(
+                [str(BINARY), "--db", str(db), "grant-process-workspace", root, scope, "--confirm"],
+                check=True, capture_output=True, timeout=8,
+            )
+            effect_grants = rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind")
+            for options, marker in [
+                (("--process-workspace", scope, "--process-policy", str(policy_path)), "explicit process-only remains scripted"),
+                (("--read-workspace", scope, "--write-workspace", scope, "--process-workspace", scope, "--process-policy", str(policy_path)), "explicit read-write-process remains scripted"),
+            ]:
+                session = Session(db, *options)
+                try:
+                    session.ready()
+                    session.send(marker)
+                    session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content=?", ("Echo: " + marker,)), marker)
+                    session.send("/quit")
+                    session.stop()
+                    session.assert_restored()
+                finally:
+                    session.close()
+                assert not rows(db, "SELECT id FROM agents WHERE state='waiting_approval'")
+                assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
+                assert rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind") == effect_grants
+            other_scope = json.loads(subprocess.run(
+                [str(BINARY), "--db", str(db), "register-workspace", str(workspace), "--confirm"],
+                check=True, capture_output=True, text=True, timeout=8,
+            ).stdout)["scope"]
+            assert scope != other_scope  # same physical root is NOT the same opaque ID
+            bad_policy = Path(directory) / "unsupported-private-policy.json"
+            bad_policy.write_text(json.dumps({**policy, "network": "no-network"}))
+            process_rejections = [
+                ("--process-workspace", scope),
+                ("--process-policy", str(policy_path)),
+                ("--process-workspace", "missing-scope", "--process-policy", str(policy_path)),
+                ("--process-workspace", scope, "--process-policy", str(bad_policy)),
+                ("--process-workspace", scope, "--process-policy", "relative-private-policy"),
+                ("--read-workspace", other_scope, "--process-workspace", scope, "--process-policy", str(policy_path)),
+                ("--write-workspace", other_scope, "--process-workspace", scope, "--process-policy", str(policy_path)),
+                ("--read-workspace", scope, "--write-workspace", scope, "--process-workspace", other_scope, "--process-policy", str(policy_path)),
+                ("--process-workspace", scope, "--process-policy", str(policy_path)),  # root replaced below
+            ]
             workspace.rename(Path(directory) / "moved-workspace")
             workspace.mkdir()
             rejected_scope = scope
         else:
             # macOS has no confined backend yet; do not imply registered parity.
             rejected_scope = "missing-scope"
+            process_rejections = [
+                ("--process-workspace", "missing-scope", "--process-policy", "/missing-policy.json"),
+                ("--process-workspace", "missing-scope"),
+                ("--process-policy", "/missing-policy.json"),
+            ]
 
-        for options in [
+        for options in process_rejections + [
             ("--read-workspace", rejected_scope),
             ("--write-workspace", rejected_scope),
             ("--read-workspace", rejected_scope, "--write-workspace", rejected_scope),
@@ -214,7 +271,7 @@ def main():
                 assert b"Transcript" not in session.output, "rejection drew a frontend frame"
             finally:
                 session.close()
-    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit Read/Write proposal startup/rejection")
+    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit Read/Write/Process proposal startup/rejection")
 
 
 if __name__ == "__main__":

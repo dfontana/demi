@@ -109,7 +109,7 @@ pub async fn run(store: &Store, approval_id: &str) -> Result<()> {
     .map_err(|_| anyhow::anyhow!("review status output unavailable; inspect persisted decision"))
 }
 
-fn same_proposal(before: &ParkedApproval, after: &ParkedApproval) -> bool {
+pub(super) fn same_proposal(before: &ParkedApproval, after: &ParkedApproval) -> bool {
     before.approval.request == after.approval.request
         && before.approval.sequence == after.approval.sequence
         && before.approval.agent_id == after.approval.agent_id
@@ -119,18 +119,18 @@ fn same_proposal(before: &ParkedApproval, after: &ParkedApproval) -> bool {
         && before.call_id == after.call_id
 }
 
-struct ReviewText(String);
-impl ReviewText {
-    fn push(&mut self, text: &str) -> Result<()> {
+pub(super) struct ReviewText<const LIMIT: usize = MAX_REVIEW_BYTES>(pub(super) String);
+impl<const LIMIT: usize> ReviewText<LIMIT> {
+    pub(super) fn push(&mut self, text: &str) -> Result<()> {
         ensure!(
-            self.0.len() + text.len() <= MAX_REVIEW_BYTES - STATUS_RESERVE,
+            self.0.len() + text.len() <= LIMIT - STATUS_RESERVE,
             "review exceeds output bound; no decision recorded"
         );
         self.0.push_str(text);
         Ok(())
     }
 
-    fn field(&mut self, name: &str, value: &str) -> Result<()> {
+    pub(super) fn field(&mut self, name: &str, value: &str) -> Result<()> {
         self.push(name)?;
         self.push(": \"")?;
         // Rust-style visible escapes, including ALL non-ASCII, DEL, ANSI and bidi.
@@ -151,7 +151,7 @@ fn render(
     root: Option<&str>,
     fresh: bool,
 ) -> Result<String> {
-    let mut out = ReviewText(String::new());
+    let mut out = ReviewText::<MAX_REVIEW_BYTES>(String::new());
     out.push("WARNING: PRIVATE, SENSITIVE, UNREDACTED whole-file owner review.\nThis output may contain secrets. Send it only to your selected private stdout.\nSame-user CLI/stdin is trusted, not proof of physical user presence.\nApproval is not execution. No runtime/provider is started by this command.\n\nStored proposal metadata (not fresh filesystem or authorization evidence):\n")?;
     let approval = &parked.approval;
     let request = &approval.request;
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn metadata_is_visibly_escaped_and_budget_failure_does_not_truncate() {
-        let mut text = ReviewText(String::new());
+        let mut text = ReviewText::<MAX_REVIEW_BYTES>(String::new());
         text.field("field", "a\n\r\t\x1b\x7f\u{202e}é\"\\").unwrap();
         assert_eq!(
             text.0,

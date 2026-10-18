@@ -15,7 +15,10 @@ use demi_core::{
     Agent, AgentId, AgentState, Provider, Runtime, RuntimeConfig, Snapshot, Store,
     client::{Client, ClientCommand as Command, Cursor, MAX_EVENT_BATCH},
 };
-use demi_workspace::{file_edit::model::FileWriteProposalHost, host::NativeReadHost};
+use demi_workspace::{
+    file_edit::model::FileWriteProposalHost, host::NativeReadHost,
+    process::NativeProcessProposalHost,
+};
 use futures_util::StreamExt;
 use ratatui::{
     Frame, Terminal,
@@ -38,8 +41,11 @@ pub async fn run(
     provider: Arc<dyn Provider>,
     host: Option<Arc<NativeReadHost>>,
     proposal_host: Option<Arc<FileWriteProposalHost>>,
+    process_host: Option<Arc<NativeProcessProposalHost>>,
 ) -> Result<()> {
-    let runtime = start_runtime(store.clone(), provider, host, proposal_host).await?;
+    let runtime =
+        start_runtime_with_process(store.clone(), provider, host, proposal_host, process_host)
+            .await?;
 
     let frontend = run_frontend(store).await;
     let shutdown = runtime
@@ -47,6 +53,29 @@ pub async fn run(
         .await
         .context("shutting down scripted runtime");
     combine_frontend_and_shutdown(frontend, shutdown)
+}
+
+pub(super) async fn start_runtime_with_process(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    read: Option<Arc<NativeReadHost>>,
+    write: Option<Arc<FileWriteProposalHost>>,
+    process: Option<Arc<NativeProcessProposalHost>>,
+) -> Result<Runtime> {
+    if let Some(process) = process {
+        Runtime::start_with_process_proposals(
+            store,
+            provider,
+            RuntimeConfig::default(),
+            read.map(|host| host as Arc<dyn demi_core::native::NativeToolHost>),
+            write.map(|host| host as Arc<dyn demi_core::WriteProposalHost>),
+            process,
+        )
+        .await
+        .map_err(|_| anyhow!("runtime startup unavailable"))
+    } else {
+        start_runtime(store, provider, read, write).await
+    }
 }
 
 // Shared by the real terminal entrypoint and offline startup tests. Only explicit,

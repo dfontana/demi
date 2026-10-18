@@ -12,6 +12,14 @@ use uuid::Uuid;
 mod approval_closure;
 mod approval_review;
 mod context;
+mod effect_dispatch;
+mod process_dispatch;
+#[cfg(test)]
+mod process_dispatch_tests;
+mod process_grants;
+#[cfg(test)]
+mod process_host_tests;
+mod process_review;
 #[cfg(test)]
 mod read_host_tests;
 mod resources;
@@ -54,6 +62,12 @@ enum CliCommand {
         /// Optional Read must use the identical scope. Agents still require separate Write grants.
         #[arg(long = "write-workspace")]
         write_workspace: Option<String>,
+        /// Explicit Process proposal scope; requires --process-policy. No approval or execution.
+        #[arg(long = "process-workspace")]
+        process_workspace: Option<String>,
+        /// Absolute owner-selected strict policy file; requires --process-workspace.
+        #[arg(long = "process-policy")]
+        process_policy: Option<std::path::PathBuf>,
     },
     /// Save an inert workspace registration for separate grants; grants/enables nothing itself.
     RegisterWorkspace {
@@ -115,6 +129,32 @@ enum CliCommand {
         approval_id: String,
         #[arg(long = "write-workspace", value_name = "SCOPE")]
         write_workspace: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Inspect one agent's independent Process eligibility as JSON. Close TUI first.
+    ProcessWorkspaceGrant { agent_id: String },
+    /// Grant a freshly validated registered Process scope, not per-request consent.
+    GrantProcessWorkspace {
+        agent_id: String,
+        scope: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Revoke Process only, even with a missing root; advances only its epoch.
+    RevokeProcessWorkspace {
+        agent_id: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Private offline review with three separate required acknowledgments. Close TUI first.
+    ReviewProcess { approval_id: String },
+    /// Dispatch one exact approved Process offline; no provider or recovery. Close TUI first.
+    /// No automatic retry, follow-up, or rollback; output may contain sensitive untrusted data.
+    DispatchProcess {
+        approval_id: String,
+        #[arg(long = "process-workspace", value_name = "SCOPE")]
+        process_workspace: String,
         #[arg(long, required = true)]
         confirm: bool,
     },
@@ -224,6 +264,15 @@ async fn main() -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         let approval_closure = approval_closure::requested("close-approval-call");
         let write_dispatch = approval_closure::requested("dispatch-file-edit");
+        let process = [
+            "process-workspace-grant",
+            "grant-process-workspace",
+            "revoke-process-workspace",
+            "review-process",
+            "dispatch-process",
+        ]
+        .into_iter()
+        .any(approval_closure::requested);
         let tui = approval_closure::requested("tui");
         let context = approval_closure::requested("context");
         let resources = approval_closure::requested("resources");
@@ -245,13 +294,16 @@ async fn main() -> Result<()> {
             || search
             || review
             || write_grant
-            || write_check)
+            || write_check
+            || process)
             && !matches!(
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             )
         {
-            if write_dispatch {
+            if process {
+                eprintln!("invalid process arguments; use --help");
+            } else if write_dispatch {
                 eprintln!("invalid dispatch-file-edit arguments; use dispatch-file-edit --help");
             } else if tui {
                 eprintln!("invalid tui arguments; use tui --help");
@@ -282,6 +334,8 @@ async fn main() -> Result<()> {
             | CliCommand::GrantWriteWorkspace { .. }
             | CliCommand::RevokeWriteWorkspace { .. }
     );
+    let process = is_process_command(&cli.command);
+    let review = matches!(&cli.command, CliCommand::ReviewFileEdit { .. });
     let write_check = matches!(&cli.command, CliCommand::CheckWriteWorkspace { .. });
     let approval_closure = matches!(&cli.command, CliCommand::CloseApprovalCall { .. });
     let write_dispatch = matches!(&cli.command, CliCommand::DispatchFileEdit { .. });
@@ -299,6 +353,8 @@ async fn main() -> Result<()> {
         || tui
         || context_or_search
         || resources
+        || process
+        || review
     {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
@@ -330,7 +386,9 @@ async fn run_command(cli: Cli) -> Result<()> {
             .with_context(|| format!("opening database {}", cli.db.display()))
     }
     .await;
-    let store = if matches!(
+    let store = if is_process_command(&cli.command) {
+        opening.map_err(|_| anyhow::anyhow!("process command database unavailable"))?
+    } else if matches!(
         &cli.command,
         CliCommand::WriteWorkspaceGrant { .. }
             | CliCommand::GrantWriteWorkspace { .. }
@@ -369,16 +427,20 @@ async fn run_command(cli: Cli) -> Result<()> {
             model,
             read_workspace,
             write_workspace,
+            process_workspace,
+            process_policy,
         } => {
             // Validate and reconstruct before provider construction (including credential access),
             // recovery, scheduling, root creation, or terminal entry. No writer is installed.
             // The synchronous factory has only fixed safe CLI errors. Retain those
             // actionable messages without exposing arbitrary factory errors in the shared API.
             let mut provider_error = None;
-            let preparation = demi_workspace::startup::prepare(
+            let preparation = prepare_tui(
                 &store,
                 read_workspace.as_deref(),
                 write_workspace.as_deref(),
+                process_workspace.as_deref(),
+                process_policy.as_deref(),
                 || -> Result<Arc<dyn Provider>> {
                     let result = (|| {
                         let chosen: Arc<dyn Provider> = match provider {
@@ -414,9 +476,10 @@ async fn run_command(cli: Cli) -> Result<()> {
             };
             tui::run(
                 store,
-                prepared.provider,
-                prepared.read_host,
-                prepared.write_proposal_host,
+                prepared.startup.provider,
+                prepared.startup.read_host,
+                prepared.startup.write_proposal_host,
+                prepared.process_proposal_host,
             )
             .await
             .map_err(|_| anyhow::anyhow!("TUI unavailable"))
@@ -487,6 +550,26 @@ async fn run_command(cli: Cli) -> Result<()> {
             write_workspace,
             confirm: _,
         } => write_dispatch::run(&store, &approval_id, &write_workspace).await,
+        CliCommand::ProcessWorkspaceGrant { agent_id } => {
+            process_grants::inspect(&store, &agent_id).await
+        }
+        CliCommand::GrantProcessWorkspace {
+            agent_id,
+            scope,
+            confirm: _,
+        } => process_grants::grant(&store, &agent_id, &scope).await,
+        CliCommand::RevokeProcessWorkspace {
+            agent_id,
+            confirm: _,
+        } => process_grants::revoke(&store, &agent_id).await,
+        CliCommand::ReviewProcess { approval_id } => {
+            process_review::run(&store, &approval_id).await
+        }
+        CliCommand::DispatchProcess {
+            approval_id,
+            process_workspace,
+            confirm: _,
+        } => process_dispatch::run(&store, &approval_id, &process_workspace).await,
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
         CliCommand::Search {
@@ -534,6 +617,60 @@ async fn run_command(cli: Cli) -> Result<()> {
             confirm: _,
         } => resolve_effect(&store, &invocation_id, resolution.into(), &evidence).await,
     }
+}
+
+fn is_process_command(command: &CliCommand) -> bool {
+    matches!(
+        command,
+        CliCommand::ProcessWorkspaceGrant { .. }
+            | CliCommand::GrantProcessWorkspace { .. }
+            | CliCommand::RevokeProcessWorkspace { .. }
+            | CliCommand::ReviewProcess { .. }
+            | CliCommand::DispatchProcess { .. }
+    )
+}
+
+/// Actual TUI startup preparation, shared with offline tests. Compare opaque IDs
+/// BEFORE loading even the owner policy file, then reuse the accepted shared API.
+async fn prepare_tui<F>(
+    store: &Store,
+    read: Option<&str>,
+    write: Option<&str>,
+    process: Option<&str>,
+    policy_path: Option<&Path>,
+    factory: F,
+) -> Result<demi_workspace::startup::PreparedProcessStartup>
+where
+    F: FnOnce() -> Result<Arc<dyn Provider>>,
+{
+    ensure!(
+        process.is_some() == policy_path.is_some(),
+        "Process startup requires both --process-workspace and --process-policy"
+    );
+    let selected = read.or(write).or(process);
+    ensure!(
+        [read, write, process]
+            .into_iter()
+            .flatten()
+            .all(|id| Some(id) == selected),
+        "workspace startup scopes must match"
+    );
+    let policy = match policy_path {
+        Some(path) => Some(
+            demi_workspace::process::load_policy(path)
+                .await
+                .map_err(|_| anyhow::anyhow!("process startup policy unavailable"))?,
+        ),
+        None => None,
+    };
+    demi_workspace::startup::prepare_with_process(
+        store,
+        read,
+        write,
+        process.zip(policy.as_ref()),
+        factory,
+    )
+    .await
 }
 
 fn validate_effect_page(after: i64, limit: usize) -> Result<()> {
