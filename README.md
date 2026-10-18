@@ -23,6 +23,8 @@ These default commands need no credentials or network model calls. The scripted 
 
 **Accepted bounded increments:** DMI-012/013/014 are Done within their documented Linux context/search, native resource API, and in-process Client scopes. Fresh independent Sol xhigh review of the merged integration (`uqtozrup`, against `ff0eefbe`) returned exact CLEAN in round 1 with zero integration fixes. Parent validation passed 425 workspace / 189 core MSRV tests, fmt, strict Clippy, build and Unix PTY; 20 repetitions each of five focused binaries also passed (100 suite runs / 1,280 checks). See [accepted scope and evidence](STATUS.md#mvp-context-resources-client-integration). These increments do not complete DMI-010's Process product workflow, the DMI-015 manual/automated MVP gate, or the full coding workflow.
 
+**Current combined baseline:** the accepted Linux Process library implementation and explicit resource-consumer CLI are now on one automatically merged revision. Parent validation passed fmt, strict Clippy, 491 workspace tests (10 ignored), build/PTY and 228 Rust 1.89 core tests. This is not a new merged code review: each parent has its own review/evidence. Resource application is explicit owner User input, not automatic provider-context injection. See the [integration handoff](docs/research/resource-consumer.md#combined-parent-integration-baseline).
+
 ### Opt in to OpenAI
 
 Set `OPENAI_API_KEY` through your environment/secret manager, then select an available Chat Completions model explicitly:
@@ -90,7 +92,38 @@ One original-message prefix per agent is supported (at most 256 entries / 1 MiB)
 
 ### Native skill and prompt resource API (DMI-013)
 
-There is no resource CLI or automatic provider-context injection. Trusted host code configures absolute roots and explicitly selects resources; discovery returns bounded metadata, and selected text always includes provenance and an untrusted marker:
+A separate explicit owner CLI now consumes the native resource API; there is still no automatic provider-context injection. The owner supplies a strict JSON file naming absolute source roots (no home, CWD, repository, or `.pi` discovery), then lists metadata or applies exactly one selected resource. For example, source configuration may contain:
+
+```json
+{
+  "include_untrusted_sources": false,
+  "sources": [
+    {
+      "id": "owner-skills",
+      "kind": "skill",
+      "scope": "global",
+      "trust": "trusted",
+      "root": "/absolute/owner/skills",
+      "enabled": true
+    }
+  ]
+}
+```
+
+Use the absolute config path for either command; the prompt variables file is also an absolute JSON object mapping identifiers to string values:
+
+```sh
+cargo run --locked -- --db PATH resources list --sources /absolute/owner/sources.json
+cargo run --locked -- --db PATH resources apply COMMAND_ID AGENT_ID \
+  --sources /absolute/owner/sources.json --skill review --confirm
+cargo run --locked -- --db PATH resources apply COMMAND_ID AGENT_ID \
+  --sources /absolute/owner/sources.json --prompt inspect \
+  --variables /absolute/owner/variables.json --confirm
+```
+
+Apply sends exactly one selected skill or rendered prompt, including provenance and an untrusted marker, as ordinary User input through the local Client. It never reads companion references automatically, starts a provider, recovers/schedules turns, changes grants, or silently truncates: the whole encoded message must fit 12 KiB. Submitted text is durable and searchable and may reach a provider only after a separate later provider start. `SourceTrust` is caller-declared, not authenticated safety. See the [consumer command contract and evidence](docs/research/resource-consumer.md) and its [combined-baseline handoff](docs/research/resource-consumer.md#combined-parent-integration-baseline).
+
+The native Rust API remains separately available for trusted host code; discovery returns bounded metadata, and selected text always includes provenance and an untrusted marker:
 
 ```rust,ignore
 let catalog = ResourceCatalog::load(

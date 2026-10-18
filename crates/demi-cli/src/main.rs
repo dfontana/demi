@@ -14,6 +14,7 @@ mod approval_review;
 mod context;
 #[cfg(test)]
 mod read_host_tests;
+mod resources;
 mod tui;
 mod write_dispatch;
 mod write_grants;
@@ -139,6 +140,11 @@ enum CliCommand {
         #[command(subcommand)]
         command: context::ContextCommand,
     },
+    /// Discover or explicitly send one bounded native resource as untrusted owner input.
+    Resources {
+        #[command(subcommand)]
+        command: resources::ResourcesCommand,
+    },
     /// List invocation effects as JSON Lines (all states for an agent; unresolved only otherwise).
     Effects {
         /// Include all invocation states for this agent. Without it, list unresolved effects globally.
@@ -220,6 +226,7 @@ async fn main() -> Result<()> {
         let write_dispatch = approval_closure::requested("dispatch-file-edit");
         let tui = approval_closure::requested("tui");
         let context = approval_closure::requested("context");
+        let resources = approval_closure::requested("resources");
         let search = approval_closure::requested("search");
         // clap can echo malformed untrusted arguments. This sensitive command's errors
         // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
@@ -234,6 +241,7 @@ async fn main() -> Result<()> {
             || write_dispatch
             || tui
             || context
+            || resources
             || search
             || review
             || write_grant
@@ -251,6 +259,8 @@ async fn main() -> Result<()> {
                 eprintln!("invalid close-approval-call arguments; use close-approval-call --help");
             } else if context {
                 eprintln!("invalid context arguments; use context --help");
+            } else if resources {
+                eprintln!("invalid resources arguments; use resources --help");
             } else if search {
                 eprintln!("invalid search arguments; use search --help");
             } else if write_grant {
@@ -280,8 +290,15 @@ async fn main() -> Result<()> {
         &cli.command,
         CliCommand::Context { .. } | CliCommand::Search { .. }
     );
+    let resources = matches!(&cli.command, CliCommand::Resources { .. });
     let result = run_command(cli).await;
-    if write_grant || write_check || approval_closure || write_dispatch || tui || context_or_search
+    if write_grant
+        || write_check
+        || approval_closure
+        || write_dispatch
+        || tui
+        || context_or_search
+        || resources
     {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
@@ -297,6 +314,12 @@ async fn main() -> Result<()> {
 }
 
 async fn run_command(cli: Cli) -> Result<()> {
+    if let CliCommand::Resources {
+        command: resources::ResourcesCommand::List { sources },
+    } = &cli.command
+    {
+        return resources::list(sources.clone()).await;
+    }
     if let CliCommand::Effects { after, limit, .. } = &cli.command {
         validate_effect_page(*after, *limit)?;
     }
@@ -326,6 +349,13 @@ async fn run_command(cli: Cli) -> Result<()> {
         opening.map_err(|_| anyhow::anyhow!("context database unavailable"))?
     } else if matches!(&cli.command, CliCommand::Search { .. }) {
         opening.map_err(|_| anyhow::anyhow!("search database unavailable"))?
+    } else if matches!(
+        &cli.command,
+        CliCommand::Resources {
+            command: resources::ResourcesCommand::Apply { .. }
+        }
+    ) {
+        opening.map_err(|_| anyhow::anyhow!("resource consumer database unavailable"))?
     } else if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
         opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
     } else {
@@ -480,6 +510,7 @@ async fn run_command(cli: Cli) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("search operation failed")),
         CliCommand::Context { command } => context::run(&store, command).await,
+        CliCommand::Resources { command } => resources::apply(&store, command).await,
         CliCommand::Effects {
             agent,
             after,
