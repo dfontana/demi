@@ -1,7 +1,7 @@
 # DMI-015 — Usable MVP coding workflow gate
 
 - **Phase / priority:** 1 MVP exit gate / P0
-- **Status:** In progress — the five-test offline automated workflow gate is accepted after fresh independent review and parent validation. The separately owner-authorized configured-real-provider/disposable-repository manual gate is pending and has not been authorized or run. This is not MVP completion.
+- **Status:** In progress — the five-test offline automated workflow gate is accepted after fresh independent review and parent validation. The manual gate has bounded provider/disposable-fixture authorization but is blocked because `OPENAI_API_KEY` is missing from the agent-launch environment; exact edit and Process approvals remain separate. It has not been run. This is not MVP completion; see the [current authorization/blocker record](../research/mvp-workflow.md#current-authorization-and-blocker--2026-10-18).
 - **Depends on:** [DMI-006](DMI-006-verified-streaming-provider.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-008](DMI-008-safe-read-tools.md), [DMI-009](DMI-009-workspace-path-confinement.md), [DMI-010](DMI-010-approved-write-and-process-tools.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md), [DMI-012](DMI-012-context-search-compaction.md), [DMI-013](DMI-013-on-demand-skills.md), [DMI-014](DMI-014-client-command-event-api.md)
 - **Design:** [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
@@ -27,7 +27,7 @@ The current root adds `crates/demi-cli/tests/mvp_workflow.rs` and `tests/support
 
 The worker-observed focused run passed five tests (one helper ignored), 20 focused repetitions (100 active checks), and focused formatting/Clippy; these remain separately scoped worker evidence, not parent repetitions. Fresh independent Sol xhigh review of the integrated code/tests/docs against `d6608e92` returned exact CLEAN in round 2 after one test-only review-fix round; see the [review finding and correction](../research/process-product.md#review-and-acceptance-evidence). The parent then reran Rust 1.96.1 fmt, strict workspace Clippy, 523 locked workspace tests (17 ignored), locked build, real Unix PTY smoke, and Rust 1.89.0 core tests (228), all passing. Parent's final 20x focused repetitions are recorded in [STATUS](../../STATUS.md#process-product-and-offline-mvp-acceptance): 180 nonempty suite runs / 2,720 checks across nine suites, including this workflow suite (5 × 20). See the [self-contained accepted handoff](../research/mvp-workflow.md), [Process product handoff](../research/process-product.md), and [current STATUS/remaining gate](../../STATUS.md#process-product-and-offline-mvp-acceptance).
 
-**Manual MVP gate remains pending and unauthorized.** It requires a separately explicit owner authorization for one configured real provider, the specific network/billing exposure, and a disposable repository copy. No credentials or real user workspace may be inspected or used without that authorization. Do not promote DMI-015 to Done or claim MVP completion based on these fixtures. Preserve the accepted Process implementation's evidence gaps; this offline gate does not fill the shell-fallback sentinel, actual disk-commit, read/wait/fd-capability, escaped-group, or complete native-capacity matrix.
+**Manual MVP gate remains pending and blocked.** Bounded owner authorization covers the provider/model, network/billing exposure, and a fresh disposable repository. The launch environment lacks `OPENAI_API_KEY`; no live call or manual-gate test has run (0 provider turns/effects). Exact edit approval and Process policy/three acknowledgments/dispatch remain separately unauthorized. Follow the [current authorization/blocker record](../research/mvp-workflow.md#current-authorization-and-blocker--2026-10-18) for safe remediation. Do not promote DMI-015 to Done or claim MVP completion based on these fixtures. Preserve the accepted Process implementation's evidence gaps; this offline gate does not fill the shell-fallback sentinel, actual disk-commit, read/wait/fd-capability, escaped-group, or complete native-capacity matrix.
 
 ## Bounded isolated contribution: explicit owner resource consumer
 
@@ -70,7 +70,7 @@ success case, 33-unique-ID count failure, and exactly-two-matching-ID duplicate
 failure; Linux-only success coverage stays cfg-gated and the macOS fail-closed
 fixture remains conditional. No production-code review fixes were needed.
 
-This resource-consumer increment was accepted within its bounded Linux/offline owner-input scope. **At that checkpoint** DMI-015 remained Planned; it did not supply the complete read/delegate/edit/process workflow or manual owner-authorized provider smoke, and it predated the later Process product path. DMI-015 is currently In progress because its accepted offline workflow is followed by the separately authorized manual gate; neither offline acceptance alone nor this resource consumer establishes MVP acceptance.
+This resource-consumer increment was accepted within its bounded Linux/offline owner-input scope. **At that checkpoint** DMI-015 remained Planned; it did not supply the complete read/delegate/edit/process workflow or manual owner-authorized provider smoke, and it predated the later Process product path. DMI-015 is currently In progress because its accepted offline workflow is followed by the manual gate; the current bounded authorization and blocker are recorded in the [workflow handoff](../research/mvp-workflow.md#current-authorization-and-blocker--2026-10-18). Neither offline acceptance alone nor this resource consumer establishes MVP acceptance.
 
 ## Accepted combined-parent baseline (before the current product/workflow gates)
 
@@ -87,5 +87,5 @@ This accepted baseline predates the later Process product and workflow gates. Th
 still has no automatic provider consumer; the CLI is an explicit owner-input
 action whose stored, searchable content may reach a provider on a separate later
 start. The five-test offline vertical is now accepted within its automated scope;
-its manual owner-authorized MVP gate remains pending and unauthorized. See the
+the manual gate's current bounded authorization and blocker are recorded in the
 [current acceptance and remaining gate](../research/mvp-workflow.md).
