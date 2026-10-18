@@ -503,6 +503,7 @@ dependencies = [
  "crossterm",
  "demi-core",
  "demi-provider",
+ "demi-resources",
  "demi-workspace",
  "futures-util",
  "ratatui",

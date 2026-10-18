@@ -20,3 +20,50 @@ One documented, reproducible vertical workflow: ask the real provider to inspect
 ## How to test
 
 Automated end-to-end test uses mock provider/tool/process/approval with scripted failpoints and delayed children; cover parent wakeup/restart, request-input/resume, quota rejection, and no notification echo. Manual smoke with a real opt-in provider and disposable repo documents setup and sanitized outcomes. Do not record benchmarks or mark MVP done without observed test results.
+
+## Bounded isolated contribution: explicit owner resource consumer
+
+A separate offline CLI consumer now exposes `resources list --sources ABSOLUTE_JSON` and
+`resources apply COMMAND_ID AGENT_ID --sources ABSOLUTE_JSON (--skill NAME | --prompt NAME --variables ABSOLUTE_JSON) --confirm`.
+It reuses `demi-resources` discovery/selection and the DMI-014 local-owner Client;
+there is no ambient root scan, provider-context role/version change, automatic
+selection, tool grant, approval, dispatch, or provider startup. Selected content
+and complete provenance are compact JSON in one ordinary User message, remain
+marked untrusted, and fail as a whole above the 12 KiB message limit. See the
+[consumer contract and isolated evidence](../research/resource-consumer.md).
+
+Isolated tests cover metadata-only listing, strict bounded source/variable
+JSON, path/diagnostic privacy, disabled and untrusted source policy, selected-only
+provenance, literal-once template interpolation, exact/over 12 KiB behavior,
+Client idempotency/conflict across CLI reopen, snapshot/FTS and actual
+`provider::project` User-untrusted projection, unchanged grants/no invocation,
+and post-commit output failure. Linux success cases are gated to Linux; portable
+parser/config/database errors remain covered, and a macOS-conditional apply test
+expects the fixed fail-closed error with the transcript unchanged. Serde-built
+source-boundary fixtures first assert valid JSON, then prove 32 distinct disabled
+sources succeed without roots, 33 unique IDs fail the count limit, and exactly
+two matching IDs fail duplicate validation. On Linux, **12 focused tests passed**,
+then passed **20 default-parallel repetitions (240 checks)**. Rust 1.96.1 fmt,
+strict workspace Clippy, the locked workspace suite (**437 tests**), locked
+workspace build and Unix PTY smoke passed; the full suite used two build jobs
+with dev/test debug info and incremental compilation disabled to limit disk
+pressure. These settings affect debug symbols/build artifacts, not runtime
+behavior. The macOS conditional fixture was not executed (Linux host; only the
+Linux Rust target installed), and no target installation or network was used.
+Parent also passed **189 Rust 1.89.0 `demi-core` tests**. No live provider,
+credentials, external network, actual user resource roots, or user database
+were used. The projection fixture proves the actual existing context function,
+not a live provider call.
+
+Fresh independent Sol review of the complete source and documentation returned
+exact **CLEAN in round 2**, after one test-only fix round. The fix corrected the
+source-boundary fixtures to use valid JSON and distinguish the 32-source
+success case, 33-unique-ID count failure, and exactly-two-matching-ID duplicate
+failure; Linux-only success coverage stays cfg-gated and the macOS fail-closed
+fixture remains conditional. No production-code review fixes were needed.
+
+This increment is accepted in isolation within its bounded Linux/offline
+owner-input scope, but DMI-015 remains Planned. It does not supply the complete
+read/delegate/edit/process workflow or manual owner-authorized provider smoke,
+and does not claim integration into the current Process/P0 product path, merge,
+or MVP acceptance.
