@@ -50,6 +50,14 @@ pub struct Entry {
     pub directory: bool,
 }
 
+/// A bounded prefix from a confined regular, single-link file.
+/// `truncated` means bytes remained after the returned prefix at read time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPrefix {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
 /// A validated relative name bound to its root, not an open parent directory or a
 /// permission to use a past check. Re-resolved at every use, including after rename/swap.
 pub struct PreparedTarget<'root> {
@@ -248,6 +256,35 @@ impl Workspace {
             .map_err(|_| Denied)?;
             let file = reopen_regular(&self.proc_fds, &pinned)?;
             checked_read(file, max_bytes, || {})
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = relative;
+            Err(Denied)
+        }
+    }
+
+    /// Read at most `max_bytes` from the start of a confined regular, single-link file.
+    /// Unlike `read`, this is intended for bounded metadata discovery: it does not read
+    /// or allocate the remainder. The complete file must still be at most `MAX_READ_BYTES`.
+    pub fn read_prefix(&self, relative: &str, max_bytes: usize) -> Result<ReadPrefix> {
+        validate(relative)?;
+        if max_bytes == 0 || max_bytes > MAX_READ_BYTES {
+            return Err(Denied);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, OFlags, openat2};
+            let pinned = openat2(
+                &self.root,
+                relative,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                resolution(),
+            )
+            .map_err(|_| Denied)?;
+            let file = reopen_regular(&self.proc_fds, &pinned)?;
+            checked_read_prefix(file, max_bytes)
         }
         #[cfg(target_os = "macos")]
         {
@@ -578,6 +615,29 @@ fn reopen_regular(
 }
 
 #[cfg(target_os = "linux")]
+fn checked_read_prefix(fd: std::os::fd::OwnedFd, max_bytes: usize) -> Result<ReadPrefix> {
+    use std::io::Read;
+    let initial_size = regular_size(&fd)?;
+    if max_bytes > MAX_READ_BYTES || initial_size > MAX_READ_BYTES as u64 {
+        return Err(Denied);
+    }
+    let file = std::fs::File::from(fd);
+    let mut bytes = Vec::with_capacity(max_bytes.min(initial_size as usize));
+    (&file)
+        .take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Denied)?;
+    let final_size = file.metadata().map_err(|_| Denied)?.len();
+    if final_size > MAX_READ_BYTES as u64 {
+        return Err(Denied);
+    }
+    Ok(ReadPrefix {
+        truncated: initial_size > bytes.len() as u64 || final_size > bytes.len() as u64,
+        bytes,
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn checked_read(
     fd: std::os::fd::OwnedFd,
     max_bytes: usize,
@@ -603,6 +663,20 @@ fn checked_read(
 mod tests {
     use super::*;
     use std::{fs, io::Write, os::fd::OwnedFd, sync::mpsc, thread};
+
+    #[test]
+    fn prefix_read_returns_only_bounded_bytes_and_reports_truncation() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("file"), b"metadata\nSECRET-BODY").unwrap();
+        let workspace = Workspace::open(temp.path()).unwrap();
+        let prefix = workspace.read_prefix("file", 9).unwrap();
+        assert_eq!(prefix.bytes, b"metadata\n");
+        assert!(prefix.truncated);
+        let complete = workspace.read_prefix("file", 64).unwrap();
+        assert_eq!(complete.bytes, b"metadata\nSECRET-BODY");
+        assert!(!complete.truncated);
+        assert!(workspace.read_prefix("file", 0).is_err());
+    }
 
     #[test]
     fn growth_after_size_check_is_not_a_truncated_success() {

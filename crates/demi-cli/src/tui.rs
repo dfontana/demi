@@ -12,7 +12,8 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use demi_core::{
-    Agent, AgentId, AgentState, Command, Provider, Runtime, RuntimeConfig, Snapshot, Store,
+    Agent, AgentId, AgentState, Provider, Runtime, RuntimeConfig, Snapshot, Store,
+    client::{Client, ClientCommand as Command, Cursor, MAX_EVENT_BATCH},
 };
 use demi_workspace::{file_edit::model::FileWriteProposalHost, host::NativeReadHost};
 use futures_util::StreamExt;
@@ -96,9 +97,11 @@ fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> 
 }
 
 async fn run_frontend(store: Store) -> Result<()> {
-    let root_id = find_or_create_root(&store).await?;
+    let owner = store.local_client();
+    let root_id = find_or_create_root(&owner).await?;
+    let client = owner.for_root(&root_id).await?;
     let mut app = App::new(root_id.clone());
-    app.refresh(&store).await?;
+    app.refresh(&client).await?;
 
     // Register synchronously before entering raw mode or drawing the first frame.
     // An async fn would register only on its first poll, leaving a SIGTERM race.
@@ -123,14 +126,14 @@ async fn run_frontend(store: Store) -> Result<()> {
                 break;
             }
             _ = refresh.tick() => {
-                if let Err(error) = app.refresh(&store).await {
+                if let Err(error) = app.refresh_events(&client).await {
                     app.set_error(format!("refresh failed: {error:#}"));
                 }
             }
             event = events.next() => {
                 match event {
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        quit = handle_key(key, &mut app, &store).await?;
+                        quit = handle_key(key, &mut app, &client).await?;
                     }
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(error).context("reading terminal input"),
@@ -155,7 +158,7 @@ pub(super) fn shutdown_signal() -> Result<impl std::future::Future<Output = Resu
     })
 }
 
-async fn find_or_create_root(store: &Store) -> Result<AgentId> {
+async fn find_or_create_root(store: &Client) -> Result<AgentId> {
     if let Some(root) = store.agents().await?.into_iter().find(|agent| {
         agent.parent_id.is_none() && agent.name == ROOT_NAME && agent.state != AgentState::Cancelled
     }) {
@@ -163,7 +166,7 @@ async fn find_or_create_root(store: &Store) -> Result<AgentId> {
     }
 
     let receipt = store
-        .execute(
+        .submit(
             &Uuid::new_v4().to_string(),
             Command::CreateRoot {
                 name: ROOT_NAME.to_owned(),
@@ -173,7 +176,7 @@ async fn find_or_create_root(store: &Store) -> Result<AgentId> {
     Ok(receipt.agent_id)
 }
 
-async fn handle_key(key: KeyEvent, app: &mut App, store: &Store) -> Result<bool> {
+async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(true);
     }
@@ -212,13 +215,13 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Store) -> Result<bool>
     Ok(false)
 }
 
-async fn refresh_after_navigation(app: &mut App, store: &Store) {
+async fn refresh_after_navigation(app: &mut App, store: &Client) {
     if let Err(error) = app.refresh(store).await {
         app.set_error(format!("refresh failed: {error:#}"));
     }
 }
 
-async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
+async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
     if app.input.trim().is_empty() {
         app.input.clear();
         return Ok(false);
@@ -250,7 +253,6 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
             let command = match &action {
                 InputAction::Send(text) => Command::Send {
                     target_id: target_id.clone(),
-                    source_id: None,
                     text: text.clone(),
                 },
                 InputAction::Spawn { name, prompt } => Command::Spawn {
@@ -276,7 +278,7 @@ async fn submit_input(app: &mut App, store: &Store) -> Result<bool> {
                 },
                 InputAction::Root | InputAction::Help | InputAction::Quit => unreachable!(),
             };
-            match store.execute(&Uuid::new_v4().to_string(), command).await {
+            match store.submit(&Uuid::new_v4().to_string(), command).await {
                 Ok(receipt) => {
                     app.input.clear();
                     match action {
@@ -405,6 +407,7 @@ struct App {
     selected_id: AgentId,
     agents: Vec<Agent>,
     snapshot: Option<Snapshot>,
+    cursor: Cursor,
     input: String,
     status: String,
     status_error: bool,
@@ -421,6 +424,7 @@ impl App {
             root_id,
             agents: Vec::new(),
             snapshot: None,
+            cursor: Cursor(0),
             input: String::new(),
             status: STARTUP_STATUS.to_owned(),
             status_error: false,
@@ -431,9 +435,20 @@ impl App {
         }
     }
 
-    async fn refresh(&mut self, store: &Store) -> Result<()> {
-        let all_agents = store.agents().await?;
-        self.agents = order_tree(&all_agents, &self.root_id);
+    async fn refresh_events(&mut self, client: &Client) -> Result<()> {
+        let batch = client.replay(self.cursor, MAX_EVENT_BATCH).await?;
+        if batch.events.is_empty() {
+            self.cursor = batch.cursor;
+            Ok(())
+        } else {
+            // Refreshing a full atomic snapshot subsumes any remaining replay pages.
+            self.refresh(client).await
+        }
+    }
+
+    async fn refresh(&mut self, store: &Client) -> Result<()> {
+        let view = store.snapshot(&self.selected_id).await?;
+        self.agents = order_tree(&view.agents, &self.root_id);
         if self.agents.is_empty() {
             return Err(anyhow!("root agent {} no longer exists", self.root_id));
         }
@@ -442,7 +457,8 @@ impl App {
             self.transcript_follow = true;
             self.transcript_scroll = 0;
         }
-        self.snapshot = Some(store.snapshot(&self.selected_id).await?);
+        self.cursor = view.cursor;
+        self.snapshot = Some(view.snapshot);
         self.sync_agent_list_selection();
         Ok(())
     }
@@ -835,8 +851,8 @@ impl Drop for TerminalRestore {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, InputAction, MAX_INPUT_BYTES, combine_frontend_and_shutdown, parse_command, render,
-        submit_input,
+        App, InputAction, MAX_INPUT_BYTES, combine_frontend_and_shutdown, find_or_create_root,
+        parse_command, render, submit_input,
     };
     use anyhow::anyhow;
     use demi_core::{
@@ -1044,6 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn submit_errors_preserve_the_input_for_correction() {
         let store = Store::memory().await.unwrap();
+        let store = store.local_client();
         let mut app = App::new("missing-root".to_owned());
         app.selected_id = "missing-agent".to_owned();
         app.input = "please keep this prompt".to_owned();
@@ -1101,6 +1118,7 @@ mod tests {
         assert!(store.start_invocation("unknown-write").await.unwrap());
         assert_eq!(store.recover().await.unwrap(), 1);
 
+        let store = store.local_client();
         let mut app = App::new(child.agent_id.clone());
         app.selected_id = child.agent_id;
         app.input = "/retry".to_owned();
@@ -1115,6 +1133,59 @@ mod tests {
         app.input = "/help".to_owned();
         assert!(!submit_input(&mut app, &store).await.unwrap());
         assert!(app.status.contains("/retry (may duplicate provider cost)"));
+    }
+
+    #[tokio::test]
+    async fn frontend_adapter_uses_scoped_atomic_snapshots_and_durable_replay() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = find_or_create_root(&owner).await.unwrap();
+        owner
+            .submit(
+                "hidden-root",
+                demi_core::client::ClientCommand::CreateRoot {
+                    name: "other root".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let client = owner.for_root(&root).await.unwrap();
+        let mut app = App::new(root.clone());
+        app.refresh(&client).await.unwrap();
+        assert_eq!(app.agents.len(), 1);
+        let initial = app.cursor;
+        app.input = "/spawn worker durable prompt".into();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert_eq!(app.agents.len(), 2);
+        assert_ne!(app.selected_id, root);
+        assert!(app.cursor > initial);
+        let work = store.claim(&app.selected_id).await.unwrap().unwrap();
+        store
+            .finish(&work, "final after missed progress", false)
+            .await
+            .unwrap();
+        app.refresh_events(&client).await.unwrap();
+        assert!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|message| message.content == "final after missed progress")
+        );
+        let cursor = app.cursor;
+        app.refresh_events(&client).await.unwrap();
+        assert_eq!(app.cursor, cursor);
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .messages
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .count(),
+            1
+        );
     }
 
     #[test]

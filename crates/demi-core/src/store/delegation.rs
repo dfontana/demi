@@ -5,7 +5,7 @@ use crate::{
     model::TaskKind,
     provider::{ProposedToolCall, ProviderResponse, ToolDefinition},
 };
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 pub(super) fn defer_claim(tx: &Transaction<'_>, id: &str, reason: &str) -> Result<()> {
     let latest: Option<String> = tx
@@ -429,25 +429,27 @@ pub(super) fn dispatch(
     }
     Ok(())
 }
+fn argument(value: &str) -> Result<&str> {
+    ensure!(
+        !value.is_empty() && value.len() <= 65536 && !value.contains('\0'),
+        "invalid_arguments"
+    );
+    Ok(value)
+}
+
 fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result<Option<String>> {
-    let args: Value = serde_json::from_str(&call.arguments_json).context("invalid_arguments")?;
-    let obj = args.as_object().context("invalid_arguments")?;
-    let string = |key: &str| -> Result<&str> {
-        obj.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 65536 && !s.contains('\0'))
-            .context("invalid_arguments")
-    };
-    match call.name.as_str() {
-        "spawn_agent" => {
+    use crate::client::ModelControl;
+    let control = ModelControl::from_proposal(call).context("invalid_arguments")?;
+    match control {
+        ModelControl::SpawnAgent { name, prompt } => {
             let allowed: bool = tx.query_row(
                 "SELECT can_spawn=1 AND remaining_spawns>0 FROM agent_grants WHERE agent_id=?1",
                 [&actor.id],
                 |r| r.get(0),
             )?;
             ensure!(allowed, "spawn_denied");
-            let name = string("name")?;
-            let prompt = string("prompt")?;
+            let name = argument(&name)?;
+            let prompt = argument(&prompt)?;
             bounded(name, 256, "invalid_arguments")?;
             ensure!(prompt.len() <= 4096, "invalid_arguments");
             let depth: i64 =
@@ -475,8 +477,12 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
                     .to_string(),
             ))
         }
-        "await_agent" => {
-            let child = string("child_id")?;
+        ModelControl::AwaitAgent {
+            child_id,
+            task_epoch,
+            task_attempt,
+        } => {
+            let child = argument(&child_id)?;
             let target = get_agent(tx, child).context("child_required")?;
             ensure!(
                 target.parent_id.as_deref() == Some(&actor.id),
@@ -493,16 +499,10 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
                 [child],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let named = obj.contains_key("task_epoch") || obj.contains_key("task_attempt");
+            let named = task_epoch.is_some() || task_attempt.is_some();
             let (epoch, attempt) = if named {
-                let epoch = obj
-                    .get("task_epoch")
-                    .and_then(Value::as_i64)
-                    .context("invalid_arguments")?;
-                let attempt = obj
-                    .get("task_attempt")
-                    .and_then(Value::as_i64)
-                    .context("invalid_arguments")?;
+                let epoch = task_epoch.context("invalid_arguments")?;
+                let attempt = task_attempt.context("invalid_arguments")?;
                 ensure!(epoch > 0 && attempt > 0, "invalid_arguments");
                 (epoch, attempt)
             } else {
@@ -538,8 +538,8 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             )?;
             Ok(None)
         }
-        "message_agent" => {
-            let target = get_agent(tx, string("target_id")?).context("route_denied")?;
+        ModelControl::MessageAgent { target_id, text } => {
+            let target = get_agent(tx, argument(&target_id)?).context("route_denied")?;
             let sibling: bool = tx.query_row(
                 "SELECT can_message_sibling FROM agent_grants WHERE agent_id=?1",
                 [&actor.id],
@@ -556,15 +556,15 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
                 "route_denied"
             );
             ensure!(target.state != AgentState::Cancelled, "target_cancelled");
-            let text = string("text")?;
+            let text = argument(&text)?;
             ensure!(text.len() <= 4096, "invalid_arguments");
             inbound(tx, &target.id, Some(&actor.id), text, "agent_message")?;
             Ok(Some(
                 json!({"status":"accepted","target_id":target.id}).to_string(),
             ))
         }
-        "request_input" => {
-            ensure!(string("question")?.len() <= 4096, "invalid_arguments");
+        ModelControl::RequestInput { question } => {
+            ensure!(argument(&question)?.len() <= 4096, "invalid_arguments");
             ensure!(
                 !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)",
@@ -584,7 +584,6 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             event(tx, &actor.id, "waiting_input", json!({"call_id":call.id}))?;
             Ok(None)
         }
-        _ => bail!("unknown_control"),
     }
 }
 

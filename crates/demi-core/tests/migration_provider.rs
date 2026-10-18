@@ -66,7 +66,7 @@ async fn v2_to_v8_retains_transcript_and_fts() {
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[tokio::test]
@@ -203,7 +203,7 @@ async fn v5_to_v8_adds_separate_closure_evidence_without_losing_existing_native_
         .call(|db| db.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[tokio::test]

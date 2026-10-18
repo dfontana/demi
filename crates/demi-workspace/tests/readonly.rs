@@ -107,6 +107,63 @@ fn protected_and_ignored_paths_cannot_be_reenabled_by_request_arguments() {
 }
 
 #[test]
+fn shared_builtin_path_filter_matches_reads_and_leaves_owner_narrowing_intact() {
+    use demi_workspace::readonly::permits_unprotected_path;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = [
+        (".env", false),
+        ("secrets.txt", false),
+        ("id_rsa", false),
+        ("private.key", false),
+        ("ID_ED25519", false),
+        ("Credentials.json", false),
+        ("refs/.hidden/guide.md", false),
+        ("target/guide.md", false),
+        ("node_modules/guide.md", false),
+        ("dist/guide.md", false),
+        ("vendor/guide.md", false),
+        ("refs/cert.pem", false),
+        ("refs/bundle.p12", false),
+        ("refs/bundle.pfx", false),
+        ("refs/cache.sqlite", false),
+        ("refs/state.db", false),
+        ("refs/guide.md", true),
+        ("ordinary.txt", true),
+        ("prefix-secrets.txt", true),
+    ];
+    for (path, _) in paths {
+        let file = temp.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "ordinary fixture content").unwrap();
+    }
+    let tools = ReadOnly::new(Workspace::open(temp.path()).unwrap(), vec![], vec![]).unwrap();
+    for (path, allowed) in paths {
+        assert_eq!(permits_unprotected_path(path), allowed, "{path}");
+        assert_eq!(call(&tools, read(path)).is_ok(), allowed, "{path}");
+    }
+    for invalid in [
+        "",
+        ".",
+        "../ordinary.txt",
+        "/ordinary.txt",
+        "refs//guide.md",
+        "%2eenv",
+    ] {
+        assert!(!permits_unprotected_path(invalid));
+    }
+    let narrowed = ReadOnly::new(
+        Workspace::open(temp.path()).unwrap(),
+        vec!["refs".into()],
+        vec!["ordinary".into()],
+    )
+    .unwrap();
+    for path in ["refs/guide.md", "ordinary.txt"] {
+        assert!(permits_unprotected_path(path));
+        assert_eq!(call(&narrowed, read(path)), Err(Error::Denied));
+    }
+}
+
+#[test]
 fn read_and_search_only_return_sanitized_data_with_literal_query_semantics() {
     let temp = tempfile::tempdir().unwrap();
     let secret = "synthetic-secret-0123456789";

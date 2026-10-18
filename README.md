@@ -21,6 +21,8 @@ cargo run --locked -- tui
 
 These default commands need no credentials or network model calls. The scripted provider echoes input after a short delay; `ask: Which language?` demonstrates a durable user-input wait.
 
+**Accepted bounded increments:** DMI-012/013/014 are Done within their documented Linux context/search, native resource API, and in-process Client scopes. Fresh independent Sol xhigh review of the merged integration (`uqtozrup`, against `ff0eefbe`) returned exact CLEAN in round 1 with zero integration fixes. Parent validation passed 425 workspace / 189 core MSRV tests, fmt, strict Clippy, build and Unix PTY; 20 repetitions each of five focused binaries also passed (100 suite runs / 1,280 checks). See [accepted scope and evidence](STATUS.md#mvp-context-resources-client-integration). These increments do not complete DMI-010 Process execution, the DMI-015 manual/automated MVP gate, or the full coding workflow.
+
 ### Opt in to OpenAI
 
 Set `OPENAI_API_KEY` through your environment/secret manager, then select an available Chat Completions model explicitly:
@@ -52,6 +54,70 @@ cargo run --locked -- agents
 cargo run --locked -- transcript <agent-id>
 cargo run --locked -- search <root-id> "literal phrase"
 ```
+
+### Bounded search and explicit manual context summaries (DMI-012)
+
+Search is literal retrieval, not prompt assembly. The CLI emits a JSON page with `through` (append watermark), `hits`, and optional `next_after`; pass both cursors to continue without including later appends:
+
+```sh
+cargo run --locked -- --db PATH search ROOT_ID 'café' --agent AGENT_ID --limit 20
+cargo run --locked -- --db PATH search ROOT_ID 'café' --agent AGENT_ID \
+  --after NEXT_AFTER --through WATERMARK --limit 20
+```
+
+Summary creation is offline and explicit. Inspect the exact source export, author a local summary yourself, then commit it against the source basis. `compact` never invokes a model; it selects the saved summary, which remains labeled untrusted and non-verbatim in provider context:
+
+```sh
+cargo run --locked -- --db PATH context source AGENT_ID THROUGH_ASSISTANT_ID > source.json
+# Write summary.txt after inspecting source.json; keep private data out of summaries.
+cargo run --locked -- --db PATH context compact COMMAND_ID --source source.json \
+  --summary summary.txt --provenance owner/manual-v1 --confirm
+cargo run --locked -- --db PATH context selected AGENT_ID
+cargo run --locked -- --db PATH context state AGENT_ID
+# Explicitly select an existing version or clear the selection:
+cargo run --locked -- --db PATH context select COMMAND_ID AGENT_ID GENERATION \
+  --summary SUMMARY_ID --confirm
+cargo run --locked -- --db PATH context select COMMAND_ID AGENT_ID GENERATION --confirm
+```
+
+One original-message prefix per agent is supported (at most 256 entries / 1 MiB); summary text is capped at 8 KiB and the remaining transcript suffix must fit the current 16-entry / 64 KiB projection. Search-only retention does not erase source messages. See the [DMI-012 contract and current evidence](docs/research/context-compaction.md).
+
+### Native skill and prompt resource API (DMI-013)
+
+There is no resource CLI or automatic provider-context injection. Trusted host code configures absolute roots and explicitly selects resources; discovery returns bounded metadata, and selected text always includes provenance and an untrusted marker:
+
+```rust,ignore
+let catalog = ResourceCatalog::load(
+    vec![SourceConfig::new(
+        "global-skills",
+        ResourceKind::Skill,
+        ResourceScope::Global,
+        SourceTrust::Trusted,
+        global_skills_root, // explicit absolute PathBuf; no CWD discovery
+    )],
+    DiscoveryPolicy::exclude_untrusted(),
+)?;
+let descriptions = catalog.resources();
+let skill = catalog.select_skill("review")?;
+let instructions = skill.instructions();
+let checklist = skill.read_reference("references/checklist.md")?; // separate explicit read
+```
+
+A `PromptTemplate` is separately selected with `select_prompt_template`, then rendered by literal named-variable substitution; it is not executable code. Source trust is caller-configured, not authenticated identity. The native implementation is Linux-only today and fails closed on macOS. See the [`demi-resources` contract and limits](docs/research/native-resources.md).
+
+### Host-derived local Client API (DMI-014)
+
+The TUI, CLI inspection and demo use the host-neutral in-process Client. Native integrations can derive an owner capability from `Store`, attenuate it to one root, submit typed commands, and bootstrap durable events from an atomic snapshot cursor:
+
+```rust,ignore
+let owner = store.local_client(); // trusted native bootstrap, not RPC authentication
+let client = owner.for_root(root_id).await?;
+let view = client.snapshot(agent_id).await?;
+let mut follower = client.follow(view.cursor, 128)?;
+let batch = follower.next_batch().await?; // pull-based bounded durable replay
+```
+
+To submit owner input, call `client.submit("send-001", ClientCommand::Send { target_id: agent_id.to_owned(), text: "Please inspect this task".into() }).await?`; keys are idempotent within the same capability scope. Persist a replay cursor with its database identity and scope, and checkpoint only after consuming the whole batch. Progress telemetry is separately bounded/lossy; snapshots are currently unpaginated. `Client::search_page` applies the same root capability on the SQLite worker, including for empty queries. See the [accepted DMI-014 contract and evidence](docs/research/client-api.md). The Client is not an authenticated remote transport.
 
 ### Operator effect recovery
 
@@ -200,10 +266,11 @@ cargo test --locked -p demi-cli --test approval_review
 - Frozen turn input, generation-fenced results, subtree cancellation, and explicit crash recovery.
 - Invocation intent/start/outcome ledger, conservative unknown-effect handling and confirmed operator reconciliation.
 - Opt-in bounded OpenAI streaming transport; model selection, usage, structured errors and tool-call identity survive restart.
-- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes; schema-v5 durable workspace grants and native read-call records; schema-v6 explicit interrupted-call closure evidence; schema-v7 immutable workspace registrations and standalone owner grant/revoke commands. A bounded `close-approval-call` CLI wrapper now closes an eligible interrupted parked-approval pair; parent validation and independent Sol xhigh CLEAN review pass.
+- Schema-v4 host-authorized spawn/await/message/input controls, finite grants/quotas and immutable task/attempt outcomes; schema-v5 durable workspace grants and native read-call records; schema-v6 explicit interrupted-call closure evidence; schema-v7 immutable workspace registrations; schema-v8 approvals; schema-v9 parked Write calls; schema-v10 explicit context summaries and filtered search index. DMI-012/013/014 are accepted and Done within bounded Linux/native API contracts after fresh merged Sol xhigh CLEAN review; see the [acceptance checkpoint](STATUS.md#mvp-context-resources-client-integration).
 - Linux-only owned library writers for approved atomic replacement of supported existing files; each consumes a single-winner receipt. The concrete borrowed-receipt runtime adapter below adds explicit library runtime execution, not a model/UI workflow. See the [approval handoff](docs/research/approved-effects.md#library-only-parked-writer-connection--2026-10-15-accepted) for evidence and limits.
-- The core-only parked Write lifecycle exposes trusted-local `approve_parked_approval(exact_request)` and explicit `start_parked_effect(exact_request)`. Approval leaves the run in `waiting_approval`, including across restart; only an explicit start can win a non-Clone `ParkedDispatch`, transition the run to `running`, and consume root/child admission. It remains a distinct receipt from `ApprovedDispatch`. The host can point-check `parked_dispatch_live`; successful completion records fixed `{"ok":true}` under the original provider call ID before deferred mail, while started failures remain unknown and require explicit fenced closure/reconciliation. No automatic dispatch or replay occurs. Trusted-host mapping/revalidation, the library writer, and `ApprovedFileWriteHost` are separately accepted within their library boundaries. The standalone `review-file-edit APPROVAL_ID` command can privately review and approve/deny one persisted request but never executes it; same-user stdin is trusted, not proof of physical presence. The [accepted explicit Linux product activation](STATUS.md#product-write-activation) lets the TUI park proposal-only edits and the separate `dispatch-file-edit` command explicitly execute an approved file edit. The TUI remains label-only for approval and never writes. No process executor or full DMI-010 completion is claimed.
+- The core-only parked Write lifecycle exposes trusted-local `approve_parked_approval(exact_request)` and explicit `start_parked_effect(exact_request)`. Approval leaves the run in `waiting_approval`, including across restart; only an explicit start can win a non-Clone `ParkedDispatch`, transition the run to `running`, and consume root/child admission. It remains a distinct receipt from `ApprovedDispatch`. The host can point-check `parked_dispatch_live`; successful completion records fixed `{"ok":true}` under the original provider call ID before deferred mail, while started failures remain unknown and require explicit fenced closure/reconciliation. No automatic dispatch or replay occurs. Trusted-host mapping/revalidation, the library writer, and `ApprovedFileWriteHost` are separately accepted within their library boundaries. The standalone `review-file-edit APPROVAL_ID` command can privately review and approve/deny one persisted request but never executes it; same-user stdin is trusted, not proof of physical presence. The [accepted explicit Linux product activation](STATUS.md#product-write-activation) lets the TUI park proposal-only edits and the separate `dispatch-file-edit` command explicitly execute an approved file edit. The TUI remains label-only for approval and never writes. DMI-010's bounded Process request/consent contract is accepted design-only; no executor or product process workflow exists, and DMI-010 remains partial. See the [accepted Process design](docs/research/process-execution.md).
 - Durable child-completion notifications and user request/reply waits.
+- Native `demi-resources` skill/prompt catalog and the host-derived local Client API (not an RPC/authenticated transport).
 - Headless demo, inspection CLI, and interactive Ratatui frontend.
 
 **Not yet:** a complete coding workflow, production Wasmtime host, MCP, Helix input, package management, or a production security boundary. The explicit single-scope TUI read path is partial; default CLI/TUI do not expose files. Awaited results wake parents exactly once; ordinary notifications do not. Interrupted requests require explicit retry; external effects will never be advertised as exactly-once.
@@ -220,7 +287,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Start at **[STATUS.md](STATUS.md)**. The [roadmap](docs/ROADMAP.md) contains **30 implementation tickets** from foundation → MVP → self-hosting → full extension surface. The Wasmtime/Rig gates, invocation ledger and provider adapter now pass. Confined Linux reads are integrated through a partial, opt-in host; the TUI has an explicit single-scope `--read-workspace` flag, while default TUI/demo remain tools-disabled. DMI-008's documented Linux read-only acceptance and independent review pass. DMI-010's exact-operation approval, typed preflight and Linux library-only writer are present; the base writer's checks and fresh independent review apply to that library capability only. Its ordinary atomic-save/no-strict-CAS contract and platform/target limits remain. The current parked lifecycle and inert typed mapping/revalidation have separately recorded parent checks and CLEAN reviews, scoped in the [approval handoff](docs/research/approved-effects.md#trusted-host-typed-file-edit-proposal-mapping-inert-dmi-010-increment). The library-only `write_parked` connection joins the parked receipt to the writer/result lifecycle and has a separate accepted validation/review checkpoint; see the [approval handoff](docs/research/approved-effects.md#library-only-parked-writer-connection--2026-10-15-accepted). The historical schema-9 park/deny/interrupted-closure checkpoint remains accepted; private request bytes stay outside provider context while the original model proposal remains ordinary conversation context. The bounded host-neutral runtime contract supplies exact-request dispatch with retained capacity/Store ownership through drain and no automatic replay. The standalone `review-file-edit APPROVAL_ID` command reviews/approves/denies persisted requests but does not execute them. The concrete `ApprovedFileWriteHost` enables actual Linux writes for explicit trusted library callers; its separate validation/review is accepted. The library startup helper and exact-grant proposal advertisement are present. The bounded Linux product activation is accepted with TUI proposal-only startup and separate `dispatch-file-edit` CLI dispatch. The test-only subprocess fixture and the accepted **334 workspace / 156 core MSRV** checkpoint remain scoped to their earlier gate, separate from product acceptance. See the [accepted activation handoff](docs/research/approved-effects.md#product-write-activation-dmi-010), [subprocess fixture](crates/demi-cli/tests/write_review_handoff.rs), and [current STATUS](STATUS.md#product-write-activation). The bounded `close-approval-call` command wraps core closure for interrupted parked approvals; `close-native-call` remains native-read-only. There is no process executor; DMI-010 remains in progress. See the [ordered operational gate](docs/research/approved-effects.md#offline-write-workspace-grants-2026-10-16). Next define the inert bounded process request/consent contract for argv, cwd, environment, output, deadline, cancellation and durability before any real executor. Write consent never implies process/network authorization. Authorized delegation, standalone workspace registration/grant/revoke configuration, per-agent grant inspection, and trusted core closure API remain available; the CLI closure path does not enable Write or execute effects. See the [read-tool details](docs/research/read-tools.md) for policy and limitations. Spike workspaces under `spikes/` have separate lockfiles; test them on Rust 1.96.1. Test kernel compatibility with `cargo +1.89.0 test -p demi-core --locked`.
+Start at **[STATUS.md](STATUS.md)** and the [30-ticket roadmap](docs/ROADMAP.md). DMI-010's bounded Linux product Write path is accepted; its unsandboxed Process request/consent contract is accepted design-only, with the cohesive Process core/native executor and owner product activation still to implement and review. Then proceed to DMI-015's offline automated and owner-authorized manual MVP gate. DMI-012/013/014 are accepted and Done within bounded scopes after fresh combined Sol xhigh CLEAN review; see the [evidence checkpoint](STATUS.md#mvp-context-resources-client-integration) and their [context](docs/research/context-compaction.md), [resource](docs/research/native-resources.md), and [client API](docs/research/client-api.md) contracts. They do not imply full MVP completion, automatic provider skill integration, authenticated RPC, or Wasm support. Linux filesystem operations remain fail-closed on macOS. No live provider or real credentials were used; run independent `demi-core` MSRV checks with `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/decisions/README.md)
 - [Security and trust model](docs/SECURITY.md)

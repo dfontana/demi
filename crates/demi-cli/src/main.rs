@@ -3,14 +3,15 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use demi_core::{
-    AgentState, Command, Invocation, Provider, Resolution, Runtime, RuntimeConfig,
-    ScriptedProvider, Snapshot, Store,
+    AgentState, Invocation, Provider, Resolution, Runtime, RuntimeConfig, ScriptedProvider,
+    Snapshot, Store, client::ClientCommand as Command,
 };
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 mod approval_closure;
 mod approval_review;
+mod context;
 #[cfg(test)]
 mod read_host_tests;
 mod tui;
@@ -121,7 +122,23 @@ enum CliCommand {
     /// Print one agent's transcript and pending mailbox.
     Transcript { agent_id: String },
     /// Search messages in a root agent's tree.
-    Search { root_id: String, query: String },
+    Search {
+        root_id: String,
+        query: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long)]
+        through: Option<i64>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Explicit offline compaction/selection and search-only retention. No provider.
+    Context {
+        #[command(subcommand)]
+        command: context::ContextCommand,
+    },
     /// List invocation effects as JSON Lines (all states for an agent; unresolved only otherwise).
     Effects {
         /// Include all invocation states for this agent. Without it, list unresolved effects globally.
@@ -202,6 +219,8 @@ async fn main() -> Result<()> {
         let approval_closure = approval_closure::requested("close-approval-call");
         let write_dispatch = approval_closure::requested("dispatch-file-edit");
         let tui = approval_closure::requested("tui");
+        let context = approval_closure::requested("context");
+        let search = approval_closure::requested("search");
         // clap can echo malformed untrusted arguments. This sensitive command's errors
         // must remain fixed ASCII too, including invalid UTF-8 and unexpected options.
         let review = std::env::args_os().any(|arg| arg == "review-file-edit");
@@ -211,7 +230,14 @@ async fn main() -> Result<()> {
                 || arg == "grant-write-workspace"
                 || arg == "revoke-write-workspace"
         });
-        if (approval_closure || write_dispatch || tui || review || write_grant || write_check)
+        if (approval_closure
+            || write_dispatch
+            || tui
+            || context
+            || search
+            || review
+            || write_grant
+            || write_check)
             && !matches!(
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
@@ -223,6 +249,10 @@ async fn main() -> Result<()> {
                 eprintln!("invalid tui arguments; use tui --help");
             } else if approval_closure {
                 eprintln!("invalid close-approval-call arguments; use close-approval-call --help");
+            } else if context {
+                eprintln!("invalid context arguments; use context --help");
+            } else if search {
+                eprintln!("invalid search arguments; use search --help");
             } else if write_grant {
                 eprintln!("invalid write workspace grant arguments; use --help");
             } else if review {
@@ -246,8 +276,13 @@ async fn main() -> Result<()> {
     let approval_closure = matches!(&cli.command, CliCommand::CloseApprovalCall { .. });
     let write_dispatch = matches!(&cli.command, CliCommand::DispatchFileEdit { .. });
     let tui = matches!(&cli.command, CliCommand::Tui { .. });
+    let context_or_search = matches!(
+        &cli.command,
+        CliCommand::Context { .. } | CliCommand::Search { .. }
+    );
     let result = run_command(cli).await;
-    if write_grant || write_check || approval_closure || write_dispatch || tui {
+    if write_grant || write_check || approval_closure || write_dispatch || tui || context_or_search
+    {
         // Only fixed, sanitized errors leave these command arms. Display (not anyhow's
         // Debug) also prevents optional environment-enabled backtraces from escaping.
         // run_command has already dropped its Store; committed mutations are not retried.
@@ -287,6 +322,10 @@ async fn run_command(cli: Cli) -> Result<()> {
         opening.map_err(|_| anyhow::anyhow!("file-edit dispatch database unavailable"))?
     } else if matches!(&cli.command, CliCommand::Tui { .. }) {
         opening.map_err(|_| anyhow::anyhow!("TUI database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::Context { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("context database unavailable"))?
+    } else if matches!(&cli.command, CliCommand::Search { .. }) {
+        opening.map_err(|_| anyhow::anyhow!("search database unavailable"))?
     } else if matches!(&cli.command, CliCommand::ReviewFileEdit { .. }) {
         opening.map_err(|_| anyhow::anyhow!("file-edit review database unavailable"))?
     } else {
@@ -420,7 +459,27 @@ async fn run_command(cli: Cli) -> Result<()> {
         } => write_dispatch::run(&store, &approval_id, &write_workspace).await,
         CliCommand::Agents => print_agents(&store).await,
         CliCommand::Transcript { agent_id } => print_transcript(&store, &agent_id).await,
-        CliCommand::Search { root_id, query } => print_search(&store, &root_id, &query).await,
+        CliCommand::Search {
+            root_id,
+            query,
+            agent,
+            after,
+            through,
+            limit,
+        } => print_search(
+            &store,
+            demi_core::context::SearchRequest {
+                root_id,
+                query,
+                agent_id: agent,
+                after,
+                through,
+                limit,
+            },
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("search operation failed")),
+        CliCommand::Context { command } => context::run(&store, command).await,
         CliCommand::Effects {
             agent,
             after,
@@ -471,7 +530,7 @@ fn command_id() -> String {
 }
 
 async fn print_agents(store: &Store) -> Result<()> {
-    let agents = store.agents().await?;
+    let agents = store.local_client().agents().await?;
     if agents.is_empty() {
         println!("No agents.");
         return Ok(());
@@ -491,10 +550,11 @@ async fn print_agents(store: &Store) -> Result<()> {
 
 async fn print_transcript(store: &Store, agent_id: &str) -> Result<()> {
     let snapshot = store
+        .local_client()
         .snapshot(agent_id)
         .await
         .with_context(|| format!("loading agent {agent_id}"))?;
-    print_snapshot(&snapshot);
+    print_snapshot(&snapshot.snapshot);
     Ok(())
 }
 
@@ -531,18 +591,13 @@ fn print_snapshot(snapshot: &Snapshot) {
     }
 }
 
-async fn print_search(store: &Store, root_id: &str, query: &str) -> Result<()> {
-    let hits = store.search(root_id, query, 50).await?;
-    if hits.is_empty() {
-        println!("No matches under root {root_id:?} for {query:?}.");
-        return Ok(());
-    }
-    for hit in hits {
-        println!(
-            "message_id={} agent_id={} {}",
-            hit.message_id, hit.agent_id, hit.content
-        );
-    }
+async fn print_search(store: &Store, request: demi_core::context::SearchRequest) -> Result<()> {
+    use std::io::Write;
+    let page = store.local_client().search_page(request).await?;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &page)?;
+    writeln!(out)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -623,25 +678,27 @@ async fn run_demo(store: Store) -> Result<()> {
 }
 
 async fn demo_scenario(store: &Store) -> Result<()> {
+    let client = store.local_client();
     // Runtime::start performs conservative recovery before this inspection. It never
     // automatically retries a provider call that may have completed or incurred cost.
-    let needs_attention = store
+    let needs_attention = client
         .agents()
         .await?
         .iter()
         .filter(|agent| agent.state == AgentState::NeedsAttention)
         .count();
 
-    let root = store
-        .execute(
+    let root = client
+        .submit(
             &command_id(),
             Command::CreateRoot {
                 name: "demo-root".to_owned(),
             },
         )
         .await?;
-    let child = store
-        .execute(
+    let client = client.for_root(&root.agent_id).await?;
+    let child = client
+        .submit(
             &command_id(),
             Command::Spawn {
                 parent_id: root.agent_id.clone(),
@@ -653,8 +710,8 @@ async fn demo_scenario(store: &Store) -> Result<()> {
 
     let (child_snapshot, root_snapshot) = timeout(Duration::from_secs(15), async {
         loop {
-            let child_snapshot = store.snapshot(&child.agent_id).await?;
-            let root_snapshot = store.snapshot(&root.agent_id).await?;
+            let child_snapshot = client.snapshot(&child.agent_id).await?.snapshot;
+            let root_snapshot = client.snapshot(&root.agent_id).await?.snapshot;
             let has_reply = child_snapshot
                 .messages
                 .iter()
@@ -669,7 +726,7 @@ async fn demo_scenario(store: &Store) -> Result<()> {
     .await
     .context("timed out waiting for scripted child completion and parent mailbox")??;
 
-    let hits = store.search(&root.agent_id, "milestone", 20).await?;
+    let hits = client.search(&root.agent_id, "milestone", 20).await?;
     println!("root_id={}", root.agent_id);
     println!("child_id={}", child.agent_id);
     println!("child_state={}", state_label(child_snapshot.agent.state));

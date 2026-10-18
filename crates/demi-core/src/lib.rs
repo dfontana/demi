@@ -4,6 +4,8 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("Only Linux and macOS are supported.");
 
+pub mod client;
+pub mod context;
 pub mod model;
 pub mod native;
 pub mod provider;

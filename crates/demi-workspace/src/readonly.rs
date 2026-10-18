@@ -322,7 +322,7 @@ impl ReadOnly {
     }
 
     fn allowed(&self, path: &str) -> bool {
-        if crate::validate(path).is_err() {
+        if !permits_unprotected_path(path) {
             return false;
         }
         if self.secrets.iter().any(|s| path.contains(s)) {
@@ -336,24 +336,7 @@ impl ReadOnly {
         }) {
             return false;
         }
-        !path.split('/').any(|part| {
-            let name = part.to_ascii_lowercase();
-            name.starts_with('.')
-                || [
-                    "target",
-                    "node_modules",
-                    "dist",
-                    "vendor",
-                    "id_rsa",
-                    "id_ed25519",
-                ]
-                .contains(&name.as_str())
-                || name.starts_with("credentials")
-                || name.starts_with("secrets")
-                || [".pem", ".key", ".p12", ".pfx", ".sqlite", ".db"]
-                    .iter()
-                    .any(|s| name.ends_with(s))
-        })
+        true
     }
 
     fn files(
@@ -422,6 +405,32 @@ impl ReadOnly {
         files.sort_unstable();
         Ok(files)
     }
+}
+
+/// Shared built-in path filter for read adapters and native resources. Checks the workspace
+/// relative-path grammar and excludes hidden, generated/dependency, and secret-like names in
+/// every component. This is not authorization, content redaction, an owner ignore policy, or
+/// a filesystem check; callers must still resolve through `Workspace` at use time.
+pub fn permits_unprotected_path(path: &str) -> bool {
+    crate::validate(path).is_ok()
+        && !path.split('/').any(|part| {
+            let name = part.to_ascii_lowercase();
+            name.starts_with('.')
+                || [
+                    "target",
+                    "node_modules",
+                    "dist",
+                    "vendor",
+                    "id_rsa",
+                    "id_ed25519",
+                ]
+                .contains(&name.as_str())
+                || name.starts_with("credentials")
+                || name.starts_with("secrets")
+                || [".pem", ".key", ".p12", ".pfx", ".sqlite", ".db"]
+                    .iter()
+                    .any(|s| name.ends_with(s))
+        })
 }
 
 pub(super) fn check_cancel(cancelled: &AtomicBool) -> Result<(), Error> {

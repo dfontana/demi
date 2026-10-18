@@ -1,7 +1,8 @@
 //! Host-neutral provider protocol. Provider data is untrusted; no call here executes tools.
 use serde::{Deserialize, Serialize};
 
-pub const CONTEXT_VERSION: u32 = 1;
+/// Version 2 adds explicitly selected, source-backed Summary entries.
+pub const CONTEXT_VERSION: u32 = 2;
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 pub const MAX_ORDINARY_MESSAGE_BYTES: usize = 12 * 1024;
 pub const MAX_CONTEXT_ENTRIES: usize = 16;
@@ -20,6 +21,8 @@ pub enum ContextRole {
     Assistant,
     AssistantCalls,
     ToolResult,
+    /// Explicit source-backed compaction, never verbatim assistant history.
+    Summary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +151,20 @@ pub fn valid_context(context: &[ContextMessage]) -> bool {
         if bytes > MAX_CONTEXT_BYTES || message.text.contains('\0') {
             return false;
         }
+        if message.role == ContextRole::Summary {
+            let Some(json) = message.text.strip_prefix(crate::context::SUMMARY_PREFIX) else {
+                return false;
+            };
+            let Ok(summary) = serde_json::from_str::<crate::context::ContextSummary>(json) else {
+                return false;
+            };
+            if i != 0
+                || context.len() == 1
+                || crate::context::summary_text(&summary).ok().as_deref() != Some(&message.text)
+            {
+                return false;
+            }
+        }
         let native_result = if message.role == ContextRole::ToolResult {
             if i == 0 || context[i - 1].role != ContextRole::AssistantCalls {
                 return false;
@@ -198,7 +215,8 @@ pub fn valid_context(context: &[ContextMessage]) -> bool {
 
 /// Project at most 16 transcript entries / 64 KiB. Historical mail already
 /// appears in the transcript; never concatenate `Work.mail` again. No search hits,
-/// summaries, abandoned branches, unresolved tool calls, or hidden system role are inferred.
+/// abandoned branches, unresolved tool calls, or hidden system role are inferred.
+/// For explicit selected summaries use `Store::project_context` instead.
 pub fn project(
     work: &crate::Work,
     selection: ProviderSelection,
