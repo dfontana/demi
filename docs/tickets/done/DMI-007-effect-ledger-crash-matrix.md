@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-007 — Invocation ledger and ambiguous-effect crash matrix
 
 - **Phase / priority:** 1 MVP safety gate / P0 before effectful tools
-- **Status:** Done — schema v2, runtime integration, operator CLI and crash matrix validated; [evidence/limits](../research/effect-ledger.md)
+- **Status:** Done — schema v2, runtime integration, operator CLI and crash matrix validated; [evidence/limits](../../research/effect-ledger.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md)
-- **Design:** [ADR-0002](../decisions/0002-durability-and-effects.md), [Security](../SECURITY.md)
+- **Design:** [ADR-0002](../../decisions/0002-durability-and-effects.md), [Security](../../SECURITY.md)
 
 ## Deliver
 

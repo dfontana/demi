@@ -1,5 +1,15 @@
 # DMI-010 bounded native process execution contract
 
+## Supersession: legacy Process design, not the target shell
+
+[ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) supersedes this document's **native policy and product design**, including registration/eligibility grants, separate three-term approval/review/dispatch, fixed allowlisted argv/environment, mandatory bounded deadline/capture, startup scheduling and mandatory operator closure/reconciliation. The detailed requirements and implementation sequence below preserve the originally accepted design and still-shipped legacy contract; they are **not prerequisites or normative law for its replacement**. Later bounded library/product acceptance is in [process-implementation.md](process-implementation.md) and [process-product.md](process-product.md).
+
+The target executes ordinary Unix shell text in the assigned cwd, with an optional agent timeout in **seconds**; omission means **no deadline**. It fully inherits the launch environment (including credentials there), without unrelated open DB/provider descriptors. Full stdout/stderr is captured in private temporary files with **no harness log-size cap**; capture/write/disk-full failures must be surfaced. Bounded first/last excerpts, deterministic omission markers and file locations reach the model/TUI; bounded results and observed outcomes are durable, full logs ephemeral. Missing artifacts do not make a recorded outcome uncertain, and surviving logs do not prove unrecorded completion. No deadline/unbounded disk use are deliberate risks, not resource-safety guarantees. Cancellation/timeout requests termination, never rollback or guaranteed containment of escaped descendants.
+
+Ordinary native authority is not confinement or a grant to guests, extensions, RPC or MCP. Persist intent before external work, preserve known observations/provenance/ordering and generation fences, reopen paused, never blindly replay uncertainty, and offer explicit user Retry as a **new linked attempt**, Stop or agent-led recovery without mandatory evidence-string repair. No exactly-once claim is introduced. Old pending approvals must be migrated/explicitly handled, never auto-executed under the new policy. No runtime change or live/credential authorization is made here.
+
+## Original accepted design checkpoint
+
 **Status: accepted design (2026-10-17); not accepted implementation.**
 Based on accepted product Write checkpoint `ff0eefbe`. Fresh independent Sol xhigh
 review returned exact **CLEAN** in round 3, after two documentation fix rounds:
@@ -9,14 +19,14 @@ are not counted as reviews. The coordinator accepts this contract before executo
 implementation. No executor, process tool, owner command, schema change or executed
 acceptance matrix is delivered here. Existing Write acceptance does not accept Process.
 
-This is the canonical accepted design/API handoff for the remaining DMI-010
-process vertical. [DMI-010](../tickets/DMI-010-approved-write-and-process-tools.md)
-remains partial. Read this alongside [security](../SECURITY.md),
+At this historical checkpoint this was the canonical design/API handoff for the remaining DMI-010
+process vertical. [DMI-010](../tickets/done/DMI-010-approved-write-and-process-tools.md)
+was partial then; later acceptance completed its bounded Linux legacy scope, not the ADR-0005 replacement. Read this alongside [security](../SECURITY.md),
 [ADR-0002](../decisions/0002-durability-and-effects.md),
 [ADR-0003](../decisions/0003-wasm-capability-boundary.md), and the accepted
 [Write lifecycle](approved-effects.md#product-write-activation-dmi-010).
-No new ADR is needed: this is a bounded native adapter under those decisions, not
-a new isolation boundary or the production Wasmtime/WIT host.
+The original decision treated this as a bounded native adapter, not a new isolation boundary
+or production Wasmtime/WIT host. ADR-0005 subsequently changed the native product policy.
 
 ## 1. Scope and authority: useful, explicitly unsandboxed
 

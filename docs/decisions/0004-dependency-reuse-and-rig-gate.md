@@ -1,7 +1,11 @@
 # ADR-0004: Reuse small libraries; Rig adoption requires a bounded low-level spike
 
-- **Status:** Accepted; DMI-005 passes the low-level Rig gate for a future isolated provider adapter
-- **Related:** [Architecture](../ARCHITECTURE.md), [DMI-005](../tickets/DMI-005-rig-low-level-spike.md), [DMI-006](../tickets/DMI-006-verified-streaming-provider.md)
+- **Status:** Accepted; DMI-005 gate completed and superseded operationally by the production DMI-006 adapter
+- **Related:** [Architecture](../ARCHITECTURE.md), [DMI-005](../tickets/done/DMI-005-rig-low-level-spike.md), [DMI-006](../tickets/done/DMI-006-verified-streaming-provider.md)
+
+## Current scope and retained evidence
+
+[ADR-0005](0005-low-friction-tui-and-native-execution.md) keeps the provider-neutral small kernel and narrow reuse policy. The standalone Rig source/CI lane is retired after production supersession; retained [Rig research](../research/rig-spike.md) is historical evidence, not a still-runnable source requirement. The original gate and candidate wording below record the decision sequence. Production adapter fixtures, not rerunning the retired spike, validate the current integration. Its OpenAI support does not imply support for every Pi provider/model; the target eligible pool must contain only genuinely supported/usable identities, with ordinary default/cheap selection, explicit user choices and advisor escalation as ADR-0005 specifies.
 
 ## Context
 
@@ -17,7 +21,7 @@ No spike blocks the scripted foundation. The native provider adapter is behind D
 
 ## DMI-005 outcome — low-level Rig passes; isolate the adapter
 
-The standalone spike pinned `rig-core` 0.44.0 and exercised its low-level OpenAI Chat Completions stream against a loopback SSE server. It reconstructed partial text and tool arguments, preserved provider call IDs and usage, converted a tool result under the same ID, surfaced structured HTTP/SSE errors (including errors retained at `finish()`), observed cancellation/deadline by dropping the stream and a verified client disconnect, and confirmed no hidden retry or tool loop in the tested path. A test-only in-memory journal demonstrated intent-before-network and caller-owned commit ordering; it is not the production effect ledger. Details and commands: [Rig spike research](../research/rig-spike.md).
+The standalone spike pinned `rig-core` 0.44.0 and exercised its low-level OpenAI Chat Completions stream against a loopback SSE server. It reconstructed partial text and tool arguments, preserved provider call IDs and usage, converted a tool result under the same ID, surfaced structured HTTP/SSE errors (including errors retained at `finish()`), observed cancellation/deadline by dropping the stream and a verified client disconnect, and confirmed no hidden retry or tool loop in the tested path. A test-only in-memory journal demonstrated intent-before-network and caller-owned commit ordering; it is not the production effect ledger. Retained historical evidence: [Rig spike research](../research/rig-spike.md).
 
 **Adopt the low-level Rig API as the DMI-006 candidate**, not Rig's agent runner. All exercised functional gates pass. Rejecting it solely to preserve the *current* core's Rust 1.89 MSRV would trade a maintained stream/wire-normalization library for a custom parser; the future Wasmtime integration already needs Rust >=1.96. Rig 0.44.0 (`rig-core`, `rig-http`, `rig-reqwest`) requires Rust >=1.95, so a **future standalone provider adapter must declare a minimum Rust 1.96** if combined with the planned Wasmtime-capable application. The kernel remains 1.89 today; do not silently bump its MSRV or add Rig to the current workspace in this spike. DMI-006 must explicitly decide the application/adapter build layout and toolchain, audit the 178-package standalone graph and transport, pin and test the actual integration, and preserve Demi-owned intents, retries, tool policy, cancellation and results. If integration cannot satisfy these boundaries, use a narrow direct adapter and record that concrete failure. This is a go for bounded reuse, not a production dependency approval or a claim of cross-provider coverage.
 
@@ -27,4 +31,4 @@ The production `demi-provider` crate pins `rig-core`, `rig-http` and `rig-reqwes
 
 ## Decision gate / acceptance
 
-`DMI-005` must demonstrate: partial text/tool-call stream reconstruction; stable call IDs and tool results; cancellation; request/usage/error metadata; a deliberate no-retry policy; and a test proving Demi can persist intent before invocation and commit the final result itself. If the experiment is inconclusive, default to the narrow adapter and document the unresolved point rather than adding an opaque runner. `DMI-030` records dependency-policy compliance and a version/license/security inventory at release.
+The completed `DMI-005` gate required: partial text/tool-call stream reconstruction; stable call IDs and tool results; cancellation; request/usage/error metadata; a deliberate no-retry policy; and a test proving Demi can persist intent before invocation and commit the final result itself. If the experiment is inconclusive, default to the narrow adapter and document the unresolved point rather than adding an opaque runner. `DMI-030` records dependency-policy compliance and a version/license/security inventory at release.

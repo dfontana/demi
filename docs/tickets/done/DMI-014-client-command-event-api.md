@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-014 — Frontend-neutral commands and replayable events
 
 - **Phase / priority:** 1 MVP / P0
 - **Status:** Done — accepted bounded host-derived in-process Client API; not authenticated RPC or full MVP completion
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
-- **Design:** [ADR-0001](../decisions/0001-kernel-boundary.md), [Architecture](../ARCHITECTURE.md)
+- **Design:** [ADR-0001](../../decisions/0001-kernel-boundary.md), [Architecture](../../ARCHITECTURE.md)
 
 ## Deliver
 
@@ -23,7 +25,7 @@ Contract test both scripted TUI adapter and in-process fake client; race event w
 
 ## Accepted implementation
 
-See [the exact local client contract](../research/client-api.md). This implementation is integrated with DMI-012 and DMI-013. Fresh independent Sol xhigh review of the merged integration (`uqtozrup`, against `ff0eefbe`) returned exact CLEAN in round 1 with zero integration fixes; parent-observed combined validation passes at 425 workspace / 189 core MSRV tests plus fmt, strict Clippy, build and Unix PTY. `Store::local_client`
+See [the exact local client contract](../../research/client-api.md). This implementation is integrated with DMI-012 and DMI-013. Fresh independent Sol xhigh review of the merged integration (`uqtozrup`, against `ff0eefbe`) returned exact CLEAN in round 1 with zero integration fixes; parent-observed combined validation passes at 425 workspace / 189 core MSRV tests plus fmt, strict Clippy, build and Unix PTY. `Store::local_client`
 provides trusted native bootstrap; `Client::for_root` attenuates to one root.
 Typed commands cannot supply an actor, and command keys are stable per capability
 scope. SQLite-worker authorization precedes duplicate lookup/application.

@@ -1,5 +1,7 @@
 # Local frontend command, snapshot and replay contract (DMI-014)
 
+**Current in-process contract, not target public CLI.** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) replaces public scheduler/admin/search/repair workflows with a conversation-first TUI, not the durable acceptance/replay/provenance invariants below. Internal task/control/search APIs may remain; foreground conversation must not await an entire worker task. Target ordinary native access is inherited by workers independently of the emissary palette and does not broaden this Client to authenticated RPC, guests, extensions or MCP. Reopen paused, without auto-scheduling; preserve known outcomes/ordering and old uncertainty through harness-owned repair and new linked explicit user retries, never blind replay. Branch navigation/automatic source-bound compaction remain replacement work, not delivered by this API. DMI-031–042/rebaselined DMI-015 track that work; historical evidence stays scoped.
+
 Accepted bounded DMI-014 contract: the merged DMI-012/013/014 integration (`uqtozrup`, against `ff0eefbe`) received fresh independent Sol xhigh exact CLEAN in round 1 with zero integration fixes. Parent-observed combined validation passes at 425 workspace / 189 core MSRV tests plus fmt, strict Clippy, build and Unix PTY. This is an in-process local contract, not an authenticated RPC implementation, new scheduler, event-sourced projection rebuild, or semantic UI framework.
 
 ## Authority and commands

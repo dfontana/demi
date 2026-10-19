@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-002 — Responsive scripted Ratatui control surface
 
 - **Phase / priority:** 0 Foundation / P0
-- **Status:** Done — unit/render tests and real PTY control/restart/restoration smoke; see [evidence](../../STATUS.md)
+- **Status:** Done — unit/render tests and real PTY control/restart/restoration smoke; see [evidence](../../../STATUS.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md)
-- **Design:** [Architecture](../ARCHITECTURE.md), [bootstrap contract](../BOOTSTRAP-CONTRACT.md)
+- **Design:** [Architecture](../../ARCHITECTURE.md), [bootstrap contract](../../BOOTSTRAP-CONTRACT.md)
 
 ## Deliver
 

@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-003 — Foundation contract and recovery validation
 
 - **Phase / priority:** 0 Foundation / P0
-- **Status:** Done — workspace/MSRV, CLI, locking, migration, search, and PTY crash/restart checks; see [evidence](../../STATUS.md)
+- **Status:** Done — workspace/MSRV, CLI, locking, migration, search, and PTY crash/restart checks; see [evidence](../../../STATUS.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md)
-- **Design:** [bootstrap contract](../BOOTSTRAP-CONTRACT.md), [Architecture](../ARCHITECTURE.md)
+- **Design:** [bootstrap contract](../../BOOTSTRAP-CONTRACT.md), [Architecture](../../ARCHITECTURE.md)
 
 ## Deliver
 

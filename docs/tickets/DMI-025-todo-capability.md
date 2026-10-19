@@ -2,12 +2,12 @@
 
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
-- **Depends on:** [DMI-014](DMI-014-client-command-event-api.md), [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md)
-- **Design:** [extension requirements](../research/extension-requirements.md)
+- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md), [DMI-037](DMI-037-conversation-tree.md)
+- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [extension requirements](../research/extension-requirements.md)
 
 ## Deliver
 
-Implement a branch/agent-scoped durable task-list capability with atomic batch changes, queryable snapshots, compact UI widget/status and explicit model-context injection only when requested. Persist host-owned data; component reload must not lose it.
+Implement a conversation-branch/agent-scoped durable task-list capability with atomic batch changes, queryable snapshots, compact UI widget/status and explicit model-context injection only when requested. Persist host-owned data; component reload must not lose it. Conversation branches remain distinct from jj workspaces and do not restore files or external effects.
 
 ## Acceptance
 

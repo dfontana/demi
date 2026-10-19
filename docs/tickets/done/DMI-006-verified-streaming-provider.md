@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-006 — One real provider with verified streaming
 
 - **Phase / priority:** 1 MVP / P0
-- **Status:** Done — opt-in OpenAI/Rig adapter, schema-v3 results and 14 local transport tests; [evidence/limits](../research/provider-adapter.md). No live-provider test run.
+- **Status:** Done — opt-in OpenAI/Rig adapter, schema-v3 results and 14 local transport tests; [evidence/limits](../../research/provider-adapter.md). No live-provider test run.
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-005](DMI-005-rig-low-level-spike.md), [DMI-007](DMI-007-effect-ledger-crash-matrix.md)
-- **Design:** [Architecture](../ARCHITECTURE.md), [ADR-0004](../decisions/0004-dependency-reuse-and-rig-gate.md)
+- **Design:** [Architecture](../../ARCHITECTURE.md), [ADR-0004](../../decisions/0004-dependency-reuse-and-rig-gate.md)
 
 ## Deliver
 

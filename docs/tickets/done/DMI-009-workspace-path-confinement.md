@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-009 — Workspace path and symlink confinement
 
 - **Phase / priority:** 1 MVP security gate / P0
-- **Status:** Done for the Linux library slice — handle-relative read/inspection capability; [evidence/limits](../research/workspace-confinement.md). Consumed by the opt-in DMI-008 library read host; no writes. macOS confinement and registered-identity backend remains outstanding and fails closed.
+- **Status:** Done for the Linux library slice — handle-relative read/inspection capability; [evidence/limits](../../research/workspace-confinement.md). Consumed by the opt-in DMI-008 library read host; no writes. macOS confinement and registered-identity backend remains outstanding and fails closed.
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-004](DMI-004-wasmtime-readonly-spike.md)
-- **Design:** [Security](../SECURITY.md)
+- **Design:** [Security](../../SECURITY.md)
 
 ## Deliver
 

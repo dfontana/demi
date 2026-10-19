@@ -1,5 +1,7 @@
 # DMI-008 read tools — implementation and handoff
 
+**Legacy implementation reference.** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) supersedes native registration/grant/no-inheritance, explicit-only startup and manual call-closure policy as target design. Their exact current behavior and acceptance evidence below remain valid until replaced. Target ordinary OS-user file access includes outside cwd; workers inherit task authority independently of the read/status-only emissary palette, not by regranting each child. Cwd/`.gitignore` are not confinement, and native access does not broaden guest/RPC/extension/MCP authority. Preserve bounded truthful model results, intent/provenance/ordering, known observations, generation fences and no blind replay; paused reopen plus harness-owned bookkeeping and a new linked explicit user retry replace manual repair, without exactly-once or rollback claims.
+
 **Status: DMI-008 done for the documented Linux read-only scope.** Bounded native reads, owner configuration/inspection, versioned `.gitignore` policy, interrupted-call closure and the explicit single-scope TUI opt-in are implemented. Default TUI/demo remain tools-disabled. The bounded allocation (not pagination) and wire-depth fix were independently reviewed; current frontend evidence is below. Configuration commands alone never install a tool host. Explicit owner closure preserves effect ambiguity and never replays work.
 
 ## Delivered
@@ -96,7 +98,7 @@ Tests cover intent-only and started interruption, cancellation, reconciliation b
 
 ## Remaining work / next actions
 
-The explicit TUI integration passes parent-observed checks and independent Sol xhigh review below; the operational gate is closed. Next priority is DMI-010's durable exact-operation approval contract and inert-executor tests, not immediate unsafe effects. Preserve all prior authorization/recovery/limit tests. Reads remain Linux-only, bounded and without paging; macOS confinement/identity, broader context management and approved mutations are not implemented by this ticket.
+The explicit TUI integration passes parent-observed checks and independent Sol xhigh review below; the operational gate is closed. The historical next priority was DMI-010's exact-operation approval contract, now completed within its bounded Linux legacy scope. Current replacement work is DMI-031–042 and rebaselined DMI-015 under ADR-0005, not preserving that approval UX as a prerequisite. Preserve all prior authorization/recovery/limit tests. Reads remain Linux-only, bounded and without paging; macOS confinement/identity, broader context management and approved mutations are not implemented by this ticket.
 
 ## Operational acceptance before runtime opt-in
 

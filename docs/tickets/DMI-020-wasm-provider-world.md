@@ -2,12 +2,12 @@
 
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
-- **Depends on:** [DMI-006](DMI-006-verified-streaming-provider.md), [DMI-019](DMI-019-versioned-wit-tool-host.md)
-- **Design:** [ADR-0003](../decisions/0003-wasm-capability-boundary.md), [ADR-0004](../decisions/0004-dependency-reuse-and-rig-gate.md)
+- **Depends on:** [DMI-006](done/DMI-006-verified-streaming-provider.md), [DMI-019](DMI-019-versioned-wit-tool-host.md)
+- **Design:** [ADR-0003](../decisions/0003-wasm-capability-boundary.md), [ADR-0004](../decisions/0004-dependency-reuse-and-rig-gate.md), [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md)
 
 ## Deliver
 
-Define and implement a separate versioned WIT provider world mapping to Demi's normalized streaming API. Host mediates network/provider identities, credentials, request limits and usage. The component does not own retries, context assembly or transcript persistence.
+Define and implement a separate versioned WIT provider world mapping to Demi's normalized streaming API. Host mediates network/provider identities, credentials, request limits and usage. The component does not own retries, context assembly or transcript persistence. ADR-0005's trusted native tool authority does not extend to this guest world; provider identity, credentials, network access, and effect handling remain host-mediated and explicitly scoped.
 
 ## Acceptance
 

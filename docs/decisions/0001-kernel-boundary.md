@@ -1,7 +1,7 @@
 # ADR-0001: Demi owns the durable agent kernel
 
-- **Status:** Accepted
-- **Related:** [Architecture](../ARCHITECTURE.md), [bootstrap contract](../BOOTSTRAP-CONTRACT.md), [DMI-001](../tickets/DMI-001-scripted-durable-kernel.md)
+- **Status:** Accepted; native workflow refined by [ADR-0005](0005-low-friction-tui-and-native-execution.md)
+- **Related:** [Architecture](../ARCHITECTURE.md), [bootstrap contract](../BOOTSTRAP-CONTRACT.md), [DMI-001](../tickets/done/DMI-001-scripted-durable-kernel.md)
 
 ## Context
 
@@ -9,9 +9,9 @@ Demi needs an interactive coding-agent workflow with persistent root/child agent
 
 ## Decision
 
-The target small Rust kernel owns identities, command validation/idempotency, SQLite state, event order, transcripts, mailboxes, scheduling, authorization, effect records and cancellation fencing. Agents are durable records and bounded in-process workers. Provider, tool, component host and frontend code are adapters. No adapter writes the store or decides whether an external effect is authorized. **Implementation status:** the scripted foundation has command IDs, state, mail and fencing but no caller/principal model, capability grants, authorization checks, or external-effect ledger; its same-root source check is only a routing constraint.
+The target small Rust kernel owns identities, command validation/idempotency, SQLite state, event order, transcripts, mailboxes, scheduling, authorization, effect records and cancellation fencing. Agents are durable records and bounded in-process workers. Provider, tool, component host and frontend code are adapters. No adapter writes the store or decides whether an external effect is authorized. **Historical foundation status:** the original scripted slice had command IDs, state, mail and fencing but no caller/principal model, grants or effect ledger; its same-root check was only routing. Current legacy host-derived controls, native grants and invocation ledger are described in the [bootstrap contract](../BOOTSTRAP-CONTRACT.md); native Store APIs are still trusted, not authenticated RPC.
 
-The initial public types are in `crates/demi-core/src/model.rs`; the bootstrap surface is provisional and changes require updating its contract. The TUI is a client. All user-visible agent control is addressed by stable ID, not by a nested call stack.
+The initial public types are in `crates/demi-core/src/model.rs`; the bootstrap surface is provisional and changes require updating its contract. The TUI is a client. Agent/task identity is durable, not a nested call stack. ADR-0005 replaces scheduler/admin UX with a conversational emissary and background work: the foreground must not wait for a whole child task. Its read/status-only palette (including no jj writes) does not restrict inherited worker task authority; advisors have full tools with a read-only instruction only. Native session authority replaces individual grants/approvals, without broadening future guest/RPC/extension/MCP authority or changing kernel ownership.
 
 ## Consequences
 

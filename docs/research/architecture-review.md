@@ -1,5 +1,7 @@
 # Demi architecture review
 
+**Historical proposal, not current native policy.** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) supersedes this proposal's native approval/confinement/prerequisite sequence, foreground whole-child waiting, startup/reconciliation, manual context and resource assumptions. Target emissary remains conversationally available with read/status tools only (no jj writes), workers inherit ordinary native task authority, and advisors have full tools with a read-only instruction rather than enforced isolation. Target shell has optional seconds/no omitted deadline, full launch environment and uncapped ephemeral full logs plus durable bounded excerpts/outcomes. Native authority does not broaden the future no-ambient guest/RPC/extension/MCP boundary. Durable intent, known observations, ordering, provenance, fencing and no blind replay/exactly-once remain. DMI-031–042/rebaselined DMI-015, not the original sequence below, direct next implementation/offline gates. Preserve this research as provenance; it claims no redesign delivery or live/credential authorization.
+
 ## Recommendation (proposed, not yet an implementation decision)
 
 Build a **single-process, local-first Rust supervisor** with a small durable scheduler, a provider-neutral turn driver, a SQLite store, and a Ratatui client. The kernel owns identities, conversation projection, scheduling, authorization, durable effects, and cancellation. Plugins contribute capabilities; they do **not** own the run loop or database. Wasmtime **components with versioned WIT** are the eventual extension boundary for tools, providers, UI views/input actions, renderers, and skill loaders. Ship a native default for each indispensable path first (one model provider, basic tools, skill-file reader, Ratatui shell); prove the WIT boundary early with one Wasm tool. Avoid making the bootstrap dependent on six half-designed plugin interfaces.
@@ -47,7 +49,7 @@ Rig is worth a **bounded spike** for provider adapters, normalized tool calling 
 - **Extension surface can swamp the kernel.** Agree on action/render-tree and WIT compatibility/versioning before adding Wasm UI/provider variants; keep a native fallback. Provider streaming and UI input have different latency/lifecycle requirements from tools.
 - **Security is policy plus isolation.** Decide local trust model, guest capabilities, credential handling, workspace mutation approvals and retention/redaction rules. Skills are instructions and can be prompt-injection vectors, not automatically trusted code.
 - **Context fidelity and responsiveness need tests.** Specify branch/compaction projections, mailbox ordering and child cancellation cascade; bound worker concurrency, event buffering, output size and per-plugin CPU/memory to prevent a busy child from starving its parent.
-- **Rig integration is research, not a settled dependency.** Spike low-level streaming, tool-call/result conversion, cancellation and usage accounting against one provider before selecting it.
+- **Historical Rig question (resolved):** the bounded low-level gate led to production `demi-provider`; retained [research](rig-spike.md) records the retired spike's evidence, not a still-runnable source prerequisite. The durable loop remains Demi-owned.
 
 ### Research basis (not commitments to vendor-specific APIs)
 

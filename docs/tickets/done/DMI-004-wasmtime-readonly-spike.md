@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-004 — Early read-only Wasmtime component spike
 
 - **Phase / priority:** 1 MVP gate / P0 before unsafe tools
-- **Status:** Done — isolated read-only proof, 9 passing tests; [evidence and production gaps](../research/wasmtime-spike.md)
+- **Status:** Done — isolated read-only proof, 9 passing tests; [evidence and production gaps](../../research/wasmtime-spike.md)
 - **Depends on:** [DMI-001](DMI-001-scripted-durable-kernel.md), [DMI-003](DMI-003-foundation-validation.md)
-- **Design:** [ADR-0003](../decisions/0003-wasm-capability-boundary.md), [Security](../SECURITY.md)
+- **Design:** [ADR-0003](../../decisions/0003-wasm-capability-boundary.md), [Security](../../SECURITY.md)
 
 ## Deliver
 

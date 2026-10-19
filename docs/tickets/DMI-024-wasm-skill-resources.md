@@ -3,11 +3,11 @@
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
 - **Depends on:** [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md)
-- **Design:** [Architecture](../ARCHITECTURE.md), [DMI-013](DMI-013-on-demand-skills.md)
+- **Design:** [Architecture](../ARCHITECTURE.md), [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [DMI-013](done/DMI-013-on-demand-skills.md), [DMI-040](DMI-040-lazy-skills-and-prompts.md)
 
 ## Deliver
 
-Allow a component to provide discoverable skill/prompt/resource metadata separately from tool execution. Host resolves resource references under granted roots, records provider identity/version and loads instruction text only on request. Imported instructions remain untrusted.
+Allow a Wasm component to provide discoverable skill/prompt/resource metadata separately from tool execution. Host resolves guest resource references under explicit guest-granted roots, records provider identity/version and loads instruction text only on request. This is distinct from DMI-040's automatic native discovery of text-only user/project skills and prompts: native discovery does not grant a component root, execute code, or bypass guest grants. Imported instructions remain untrusted.
 
 ## Acceptance
 

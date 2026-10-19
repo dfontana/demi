@@ -1,9 +1,11 @@
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence.
+
 # DMI-001 — Scripted durable kernel
 
 - **Phase / priority:** 0 Foundation / P0
-- **Status:** Done — scripted scope validated; see [evidence and limitations](../../STATUS.md)
+- **Status:** Done — scripted scope validated; see [evidence and limitations](../../../STATUS.md)
 - **Depends on:** none
-- **Design:** [ADR-0001](../decisions/0001-kernel-boundary.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [bootstrap contract](../BOOTSTRAP-CONTRACT.md)
+- **Design:** [ADR-0001](../../decisions/0001-kernel-boundary.md), [ADR-0002](../../decisions/0002-durability-and-effects.md), [bootstrap contract](../../BOOTSTRAP-CONTRACT.md)
 
 ## Deliver
 

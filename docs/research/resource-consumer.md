@@ -1,5 +1,7 @@
 # Explicit owner resource consumer (DMI-013 → DMI-015 isolated increment)
 
+**Shipped legacy consumer, not target UX.** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) replaces the COMMAND_ID/AGENT_ID/JSON-file `resources` workflow with automatic text-only user/project discovery, lazy skill instructions/explicit selection and prompt expansion into user input, without a project trust prompt. Preserve provenance and untrusted-context distinctions; this authorizes no executable extensions, package installation, guest imports or MCP. The exact CLI/API and bounded evidence below remain valid until replacement; they do not require future consumers to remain explicit-only. Rebaselined DMI-015 follows redesign implementation/offline fixtures, not resuming the historical missing-key manual gate or fresh live/credential access.
+
 This document records the bounded CLI consumer of the existing `demi-resources`
 native API, independently accepted within its Linux/offline owner-input scope.
 It is not acceptance of DMI-015 or a claim that the MVP workflow is complete.
@@ -178,9 +180,8 @@ installed; no target was installed or network used. No credentials, external
 network, actual user resource roots, or user database were used.
 
 This consumer is accepted only within the bounded Linux/offline owner-input
-scope. It does not integrate with the Process/P0 product path. The remaining
-DMI-015 automated workflow and owner-authorized manual-provider gate remain
-pending; no full MVP acceptance is implied. The subsequent combined-parent
+scope. It does not integrate with the Process/P0 product path. At this isolated checkpoint, the remaining
+DMI-015 automated workflow and manual-provider gate were pending; the legacy offline gate later passed, while ADR-0005 now holds/rebaselines the manual gate. No full MVP acceptance is implied. The subsequent combined-parent
 validation and its no-new-merged-review limitation are recorded below.
 
 ## Combined-parent integration baseline
@@ -202,4 +203,4 @@ The source parents retain separate evidence, not additive merged-review claims:
 
 No live provider, credentials, external network, user resource roots/database, macOS execution, or standalone spike execution was used. The macOS-conditional resource failure fixture was not run. No performance claim is made.
 
-At this accepted integration baseline, DMI-010 Process had no product CLI/TUI flags, independent grant command, owner review recording the three acknowledgments, or product dispatch. The later Linux product path is now accepted within DMI-010's bounded Linux contract; fresh independent review returned CLEAN and parent validation passed. See [process-product.md](process-product.md) and [current acceptance/evidence](../../STATUS.md#process-product-and-offline-mvp-acceptance). The offline DMI-015 workflow gate is accepted within its automated scope; its configured-real-provider/disposable-repository manual gate remains pending and unauthorized. This resource consumer is one bounded DMI-015 contribution, not the complete read/delegate/edit/process workflow or MVP acceptance.
+At this accepted integration baseline, DMI-010 Process had no product CLI/TUI flags, independent grant command, owner review recording the three acknowledgments, or product dispatch. The later Linux product path is now accepted within DMI-010's bounded Linux contract; fresh independent review returned CLEAN and parent validation passed. See [process-product.md](process-product.md) and [current acceptance/evidence](../../STATUS.md#process-product-and-offline-mvp-acceptance). The offline DMI-015 workflow gate is accepted within its automated scope; its former configured-provider manual gate is historical and held under ADR-0005, with redesign implementation/offline fixtures next. This resource consumer is one bounded DMI-015 contribution, not the complete read/delegate/edit/process workflow or MVP acceptance.
