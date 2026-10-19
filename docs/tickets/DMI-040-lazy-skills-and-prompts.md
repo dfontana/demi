@@ -1,7 +1,7 @@
 # DMI-040 — Automatic discovery of lazy skills and prompt templates
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** Planned
+- **Status:** In progress
 - **Depends on:** [DMI-013](done/DMI-013-on-demand-skills.md), [DMI-032](DMI-032-emissary-delegation-and-advisors.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
@@ -10,6 +10,10 @@
 Replace the current resources administration/apply workflow with automatic discovery of text-only user/project skills and prompt templates, without a project trust prompt. Use the Agent Skills format where appropriate. Advertise skill name and description; load full instructions and companion files lazily when relevant, and permit explicit skill selection. Prompt templates expand into ordinary user input, not hidden system/developer context. Define conventional locations, user/project overrides, collisions, reload behavior, and relative companion-file resolution.
 
 Treat discovered text as potentially hostile instructions. Preserve source/provenance and clearly distinguish untrusted skill/prompt content from trusted host policy. Automatic text discovery does **not** authorize installing packages, starting MCP servers, loading executable extensions, broadening guest imports, or granting native tools. Do not revive the old owner/agent/command JSON registration flow.
+
+## Implementation progress — 2026-10-19
+
+Conventional resource-discovery implementation work has started, but no DMI-040 functionality is yet reported as delivered. Existing DMI-013 explicit resource APIs/consumer are historical bounded behavior and do not satisfy this ticket. Keep In progress until implementation, review, and validation evidence are available.
 
 ## Acceptance
 

@@ -1,7 +1,7 @@
 # DMI-041 — Contextual slash-command discovery
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** Planned
+- **Status:** In progress
 - **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../ARCHITECTURE.md)
 
@@ -12,6 +12,10 @@ Add a command popover above the input only when `/` is the first input character
 Provide contextual key handling: while completion is open it owns Tab/arrows; dismissal cannot accidentally cancel work or enter transcript history navigation. Define literal leading-slash entry, unknown-command behavior, filtering/matching, duplicate command/template/skill names, and selection dismissal. Include implemented built-ins, skills, and prompt templates only when available. Future commands appear when delivered, not as placeholders; do not expose `/code`, `/fanout`, or `/spawn` as product entry points. Reserve the host-owned double-Escape gesture so completion cannot consume it; verify full tree/editor/modal layering when DMI-037 is delivered, without depending on that implementation here.
 
 This ticket is deliberately independently startable against the existing command catalog and input APIs. Later work can register new available commands (including direct-work and optional `/compact`) without blocking the picker implementation or advertising unavailable behavior.
+
+## Implementation progress — 2026-10-19
+
+The contextual slash picker is implemented in the current revision, and the TUI exposes its current mode and input target. Parent acceptance/review is still pending; keep this ticket In progress until that evidence is complete. The integrated workflow and DMI-015 gate remain open.
 
 ## Acceptance
 

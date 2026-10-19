@@ -13,6 +13,7 @@ mod approval_closure;
 mod approval_review;
 mod context;
 mod effect_dispatch;
+mod model_config;
 mod process_dispatch;
 #[cfg(test)]
 mod process_dispatch_tests;
@@ -47,27 +48,32 @@ struct Cli {
 enum CliCommand {
     /// Run a scripted child-agent and mailbox scenario (no real model provider).
     Demo,
-    /// Open the interactive Ratatui frontend with the scripted provider (no real model).
+    /// Open the interactive Ratatui frontend; the built-in scripted provider remains the default.
     Tui {
         /// Opt-in real provider; default is the deterministic fixture.
         #[arg(long, value_enum, default_value_t = CliProvider::Scripted)]
         provider: CliProvider,
-        /// Required only for --provider openai. Public model identifier, not a credential.
+        /// Explicit canonical/fuzzy model identity (overrides --model-preset); otherwise use that configured preset.
         #[arg(long)]
         model: Option<String>,
-        /// Explicit saved workspace scope for bounded read tools (agents still require grants).
-        #[arg(long = "read-workspace")]
-        read_workspace: Option<String>,
-        /// Explicit saved scope for approval-only file-edit proposals; never approves or writes.
-        /// Optional Read must use the identical scope. Agents still require separate Write grants.
-        #[arg(long = "write-workspace")]
-        write_workspace: Option<String>,
-        /// Explicit Process proposal scope; requires --process-policy. No approval or execution.
-        #[arg(long = "process-workspace")]
-        process_workspace: Option<String>,
-        /// Absolute owner-selected strict policy file; requires --process-workspace.
-        #[arg(long = "process-policy")]
-        process_policy: Option<std::path::PathBuf>,
+        /// User JSON model pool and default/cheap presets (default: $XDG_CONFIG_HOME/demi/models.json or $HOME/.config/demi/models.json).
+        #[arg(long = "model-config")]
+        model_config: Option<std::path::PathBuf>,
+        /// Session-only default-preset override; never rewrites model configuration.
+        #[arg(long = "session-default-model")]
+        session_default_model: Option<String>,
+        /// Session-only cheap-preset override; never rewrites model configuration.
+        #[arg(long = "session-cheap-model")]
+        session_cheap_model: Option<String>,
+        /// Select the default or explicitly configured cheap preset for this TUI startup.
+        #[arg(long = "model-preset", value_enum, default_value_t = CliModelPreset::Default)]
+        model_preset: CliModelPreset,
+        /// Require an exact adapter-supported thinking mode; never silently downgrade.
+        #[arg(long, value_enum)]
+        thinking: Option<CliThinkingLevel>,
+        /// Require configured model context metadata at least this many tokens.
+        #[arg(long = "minimum-context-window")]
+        minimum_context_window: Option<u32>,
     },
     /// Save an inert workspace registration for separate grants; grants/enables nothing itself.
     RegisterWorkspace {
@@ -259,6 +265,47 @@ enum CliProvider {
     Openai,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliModelPreset {
+    Default,
+    Cheap,
+}
+
+impl From<CliModelPreset> for demi_provider::model_pool::ModelPreset {
+    fn from(value: CliModelPreset) -> Self {
+        match value {
+            CliModelPreset::Default => Self::Default,
+            CliModelPreset::Cheap => Self::Cheap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[value(name = "xhigh")]
+    Xhigh,
+    Max,
+}
+
+impl From<CliThinkingLevel> for demi_provider::model_pool::ThinkingLevel {
+    fn from(value: CliThinkingLevel) -> Self {
+        match value {
+            CliThinkingLevel::Off => Self::Off,
+            CliThinkingLevel::Minimal => Self::Minimal,
+            CliThinkingLevel::Low => Self::Low,
+            CliThinkingLevel::Medium => Self::Medium,
+            CliThinkingLevel::High => Self::High,
+            CliThinkingLevel::Xhigh => Self::Xhigh,
+            CliThinkingLevel::Max => Self::Max,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
@@ -425,64 +472,56 @@ async fn run_command(cli: Cli) -> Result<()> {
         CliCommand::Tui {
             provider,
             model,
-            read_workspace,
-            write_workspace,
-            process_workspace,
-            process_policy,
+            model_config,
+            session_default_model,
+            session_cheap_model,
+            model_preset,
+            thinking,
+            minimum_context_window,
         } => {
-            // Validate and reconstruct before provider construction (including credential access),
-            // recovery, scheduling, root creation, or terminal entry. No writer is installed.
-            // The synchronous factory has only fixed safe CLI errors. Retain those
-            // actionable messages without exposing arbitrary factory errors in the shared API.
-            let mut provider_error = None;
-            let preparation = prepare_tui(
-                &store,
-                read_workspace.as_deref(),
-                write_workspace.as_deref(),
-                process_workspace.as_deref(),
-                process_policy.as_deref(),
-                || -> Result<Arc<dyn Provider>> {
-                    let result = (|| {
-                        let chosen: Arc<dyn Provider> = match provider {
-                            CliProvider::Scripted => {
-                                ensure!(model.is_none(), "--model requires --provider openai");
-                                Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
-                            }
-                            CliProvider::Openai => {
-                                let model = model.as_deref().ok_or_else(|| {
-                                    anyhow::anyhow!("--provider openai requires --model MODEL")
-                                })?;
-                                Arc::new(demi_provider::OpenAiProvider::from_env(model)
-                                    .map_err(|_| anyhow::anyhow!("OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)"))?)
-                            }
-                        };
-                        Ok(chosen)
-                    })();
-                    if let Err(error) = &result {
-                        provider_error = Some(error.to_string());
-                    }
-                    result
-                },
-            )
-            .await;
-            let prepared = match preparation {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    if let Some(message) = provider_error {
-                        return Err(anyhow::anyhow!(message));
-                    }
-                    return Err(error);
+            let provider: Arc<dyn Provider> = match provider {
+                CliProvider::Scripted => {
+                    ensure!(
+                        model.is_none()
+                            && model_config.is_none()
+                            && session_default_model.is_none()
+                            && session_cheap_model.is_none()
+                            && model_preset == CliModelPreset::Default
+                            && thinking.is_none()
+                            && minimum_context_window.is_none(),
+                        "model configuration options require --provider openai"
+                    );
+                    Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
+                }
+                CliProvider::Openai => {
+                    let available = std::env::var_os("OPENAI_API_KEY").is_some();
+                    ensure!(
+                        available,
+                        "--provider openai requires --model or configured default/cheap presets from --model-config, plus OPENAI_API_KEY (credential values are never printed)"
+                    );
+                    let router = model_config::prepare_session_router(
+                        model_config.as_deref(),
+                        demi_provider::model_pool::ProviderAvailability { openai: available },
+                        session_default_model.as_deref(),
+                        session_cheap_model.as_deref(),
+                    )
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    let selection = model_config::select_startup_model(
+                        &router,
+                        model_preset.into(),
+                        model.as_deref(),
+                        thinking.map(Into::into),
+                        minimum_context_window,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    Arc::new(
+                        demi_provider::OpenAiProvider::from_env(selection.model_id()).map_err(
+                            |_| anyhow::anyhow!("OpenAI provider configuration unavailable; verify OPENAI_API_KEY without sharing its value"),
+                        )?,
+                    )
                 }
             };
-            tui::run(
-                store,
-                prepared.startup.provider,
-                prepared.startup.read_host,
-                prepared.startup.write_proposal_host,
-                prepared.process_proposal_host,
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("TUI unavailable"))
+            tui::run(store, provider).await
         }
         CliCommand::RegisterWorkspace {
             root,
@@ -630,8 +669,9 @@ fn is_process_command(command: &CliCommand) -> bool {
     )
 }
 
-/// Actual TUI startup preparation, shared with offline tests. Compare opaque IDs
-/// BEFORE loading even the owner policy file, then reuse the accepted shared API.
+/// Legacy registered-workspace startup helper retained only for isolated library
+/// regression tests while DMI-042 retires those product paths.
+#[cfg(test)]
 async fn prepare_tui<F>(
     store: &Store,
     read: Option<&str>,
@@ -935,7 +975,11 @@ fn state_label(state: AgentState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{state_label, validate_effect_page};
+    use super::{
+        Cli, CliCommand, CliModelPreset, CliProvider, CliThinkingLevel, state_label,
+        validate_effect_page,
+    };
+    use clap::Parser;
     use demi_core::AgentState;
 
     #[test]
@@ -952,5 +996,62 @@ mod tests {
         assert!(validate_effect_page(-1, 10).is_err());
         assert!(validate_effect_page(0, 0).is_err());
         assert!(validate_effect_page(0, 101).is_err());
+    }
+
+    #[test]
+    fn tui_parser_exposes_session_model_configuration_without_changing_scripted_defaults() {
+        let parsed = Cli::try_parse_from([
+            "demi",
+            "tui",
+            "--provider",
+            "openai",
+            "--model-config",
+            "/tmp/models.json",
+            "--session-default-model",
+            "pro",
+            "--session-cheap-model",
+            "lite",
+            "--model-preset",
+            "cheap",
+            "--thinking",
+            "high",
+            "--minimum-context-window",
+            "128000",
+        ])
+        .unwrap();
+        let CliCommand::Tui {
+            provider,
+            model_config,
+            session_default_model,
+            session_cheap_model,
+            model_preset,
+            thinking,
+            minimum_context_window,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected TUI command");
+        };
+        assert_eq!(provider, CliProvider::Openai);
+        assert_eq!(
+            model_config.unwrap(),
+            std::path::PathBuf::from("/tmp/models.json")
+        );
+        assert_eq!(session_default_model.as_deref(), Some("pro"));
+        assert_eq!(session_cheap_model.as_deref(), Some("lite"));
+        assert_eq!(model_preset, CliModelPreset::Cheap);
+        assert_eq!(thinking, Some(CliThinkingLevel::High));
+        assert_eq!(minimum_context_window, Some(128_000));
+
+        let scripted = Cli::try_parse_from(["demi", "tui"]).unwrap();
+        assert!(matches!(
+            scripted.command,
+            CliCommand::Tui {
+                provider: CliProvider::Scripted,
+                model_preset: CliModelPreset::Default,
+                model: None,
+                ..
+            }
+        ));
     }
 }

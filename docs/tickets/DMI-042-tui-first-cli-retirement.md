@@ -7,23 +7,23 @@
 
 ## Deliver
 
-Make the public product TUI-first: retain launch/resume and essential configuration options, not a headless runner or flat database-administration API. As usable TUI replacements land, retire the normal public CLI `demo`, `context`, `search`, `resources`, workspace grant/check/registration, review/dispatch, `close-*-call`, and raw effect/recovery/reconciliation workflows. Put agent/transcript navigation, model/session defaults, task/work status, meaningful execution history, skill/prompt selection, and interruption decisions in the TUI. Internal storage, search, effects, migration, and developer diagnostics may remain where needed.
+Make the public product TUI-first: retain launch/resume and essential configuration options, not a headless runner or flat database-administration API. As usable TUI replacements land, retire the normal public CLI `demo`, `context`, `search`, `resources`, workspace grant/check/registration, review/dispatch, `close-*-call`, and raw effect/recovery/reconciliation workflows. Put agent/transcript navigation, model/session defaults, task/work status, meaningful execution history, skill/prompt selection, and interruption decisions in the TUI. Internal storage, search, effect machinery, and developer diagnostics may remain where needed.
 
-Define database/state migration and compatibility behavior before removing controls. Existing pending approvals, interrupted effects, registrations, and saved grants must not execute, broaden, or become approved merely because the new policy is selected. Preserve readable errors for retired commands and actionable guidance to the replacement. Remove an old public command only after its new behavior is usable; do not merely hide legacy policy behind a new flag or claim completion before migration works.
+The MVP explicitly accepts breaking changes: old CLI/API/database/config compatibility, compatibility shims, migrations, and old-schema conversion are not deliverables or acceptance gates. Unsupported older state may be rejected with fixed, useful guidance that new disposable state may be required. Never automatically delete user files/databases or reinterpret old approvals/grants as authorization under the replacement policy. Preserve same-version paused-reopen, durable outcome/provenance, fencing, and no-blind-replay guarantees; this is restart correctness, not migration.
 
 ## Acceptance
 
 - Normal launch/resume and essential database/provider/model configuration remain usable; no new headless runner or flat DB administration API is added.
-- Each retired command family has a delivered TUI replacement before retirement, with a documented compatibility message and no accidental side effect on invocation.
-- Old databases reopen through explicit migration/compatibility handling. Pending approvals, grants, interrupted/unknown effects and historical calls remain inert and inspectable; no auto-approval, broadened authority, replay, or loss of known evidence occurs.
+- The TUI provides the intended launch/resume, conversation, configuration, work-status, resource, and recovery paths; obsolete CLI commands/APIs need not preserve their old syntax or behavior.
+- No old-database/config migration, conversion, or backward-compatibility gate is required. Unsupported older state may require new disposable state, but is never automatically deleted; old approvals/grants never become new authorization. Same-version reopen preserves known evidence and never auto-approves or replays ambiguous effects.
 - Legacy public command surface is removed from normal discovery/help only at the appropriate dependency-ready point. Necessary internal durable mechanisms and safe developer diagnostics are not deleted gratuitously.
-- CLI smoke and TUI tests cover launch/resume, essential configuration, old DB upgrade, retired-command guidance, paused recovery, tree navigation, resources/skills, history/status, and no provider/tool execution during migration.
-- No live provider, credentials, external network, or real-user database/workspace is used for migration tests.
+- CLI/TUI tests cover launch/resume, essential configuration, paused recovery, tree navigation, resources/skills, history/status, and no provider/tool execution merely on same-version reopen. Old-schema upgrades and retired-command compatibility guidance are not required.
+- No live provider, credentials, external network, or real-user database/workspace is used for implementation tests.
 
 ## How to test
 
-Build old-schema and current-schema disposable database fixtures containing pending/approved/unknown work, grants, transcripts, summaries, and resource provenance. Reopen/migrate and assert state/outcomes are retained but inert. Exercise each former command family for safe compatibility guidance, and verify its TUI replacement works before removing normal CLI discovery. Use no actual user data.
+Use disposable current-version database/config fixtures and crash/reopen scenarios to verify the replacement workflow and same-version durability, paused recovery, provenance, and fencing. Do not build or test old-schema conversion as an acceptance gate. Verify unsupported-format handling never deletes user files/databases or promotes old approvals/grants to authority. Use no actual user data.
 
 ## Non-goals
 
-No daemon/headless product mode, general database admin API, silent approval/grant migration, automatic effect replay, deletion of durable effect machinery, or removal of controls before replacements are usable.
+No daemon/headless product mode, general database admin API, legacy migration/compatibility shim, silent approval/grant promotion, automatic effect replay, or deletion of durable effect machinery needed for same-version correctness.

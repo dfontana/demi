@@ -175,14 +175,19 @@ pub struct Invocation {
     pub evidence: Option<String>,
     /// Schema-v3 provider metadata. Absent on legacy/scripted invocations.
     pub provider_turn: Option<crate::provider::ProviderTurn>,
-    /// Non-content native read outcome; raw workspace output is only in the transcript.
+    /// Non-content native outcome. Ordinary-native late observations can be
+    /// inspected privately without publishing a stale transcript pair.
     pub native_call: Option<NativeCallOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeCallOutcome {
     pub call_id: String,
+    /// True only when the original call has a durable transcript result pair.
+    /// False for an ordinary-native observation retained after a run fence.
+    pub published: bool,
     /// `pending`, `output`, or `error`; consult invocation state for ambiguity.
+    /// An observed ordinary-native outcome after a fence is NOT a transcript pair.
     pub status: String,
     /// Allowlisted error code, never raw file content.
     pub error: Option<String>,

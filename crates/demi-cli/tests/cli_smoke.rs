@@ -234,17 +234,11 @@ fn workspace_configuration_requires_confirmation_and_never_enables_runtime() {
 }
 
 #[tokio::test]
-#[cfg(target_os = "linux")]
-async fn read_workspace_parser_and_failures_precede_provider_recovery_and_terminal() {
+async fn legacy_workspace_flags_are_not_tui_startup_compatibility_paths() {
     use demi_core::Command as AgentCommand;
     let temp = TempDir::new();
     let db = temp.0.join("startup.sqlite");
-    let root = temp.0.join("workspace");
-    fs::create_dir(&root).unwrap();
     let store = Store::open(&db).await.unwrap();
-    let valid = demi_workspace::registration::register(&store, &root, vec![])
-        .await
-        .unwrap();
     let ready = store
         .execute(
             "ready-root",
@@ -266,143 +260,142 @@ async fn read_workspace_parser_and_failures_precede_provider_recovery_and_termin
         )
         .await
         .unwrap();
-    let interrupted = store
-        .execute(
-            "interrupted-root",
-            AgentCommand::CreateRoot {
-                name: "interrupted".into(),
-            },
-        )
-        .await
-        .unwrap()
-        .agent_id;
-    store
-        .execute(
-            "interrupted-send",
-            AgentCommand::Send {
-                target_id: interrupted.clone(),
-                source_id: None,
-                text: "interrupted fixture".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let claimed = store.claim(&interrupted).await.unwrap().unwrap();
-    store
-        .prepare_invocation(effect_intent(
-            &claimed,
-            "not-yet-recovered",
-            EffectClass::ProviderBillable,
-        ))
-        .await
-        .unwrap();
-    assert!(store.start_invocation("not-yet-recovered").await.unwrap());
-    let unsupported = {
-        let mut descriptor: serde_json::Value = serde_json::from_str(&valid.descriptor).unwrap();
-        descriptor["version"] = serde_json::json!(999);
-        store
-            .register_workspace(valid.root.as_str(), &descriptor.to_string())
-            .await
-            .unwrap()
-            .scope
-    };
-    let initial_events = store.events(0, 100).await.unwrap();
+    let events_before = serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap();
     drop(store);
-    // Every subprocess explicitly removes the key, without inspecting any real credentials.
-    let launch = |scope: &str| {
-        Command::new(env!("CARGO_BIN_EXE_demi"))
-            .arg("--db")
-            .arg(&db)
-            .args([
-                "tui",
-                "--read-workspace",
-                scope,
-                "--provider",
-                "openai",
-                "--model",
-                "offline-fixture",
-            ])
-            .env_remove("OPENAI_API_KEY")
-            .output()
-            .unwrap()
-    };
+
     let help = demi(&db, &["tui", "--help"]);
     assert!(help.status.success());
-    assert!(stdout(&help).contains("--read-workspace"));
-    let missing_argument = demi(&db, &["tui", "--read-workspace"]);
-    assert!(!missing_argument.status.success());
-    let misplaced = demi(&db, &["demo", "--read-workspace", &valid.scope]);
-    assert!(
-        !misplaced.status.success(),
-        "demo never accepts a read host"
-    );
-    let unknown = launch("missing-scope");
-    assert!(!unknown.status.success());
-    assert!(!String::from_utf8_lossy(&unknown.stderr).contains("OPENAI_API_KEY"));
-    let unsupported_output = launch(&unsupported);
-    assert!(!unsupported_output.status.success());
-    assert!(
-        String::from_utf8_lossy(&unsupported_output.stderr)
-            .contains("workspace startup validation failed")
-    );
-    assert!(!String::from_utf8_lossy(&unsupported_output.stderr).contains("OPENAI_API_KEY"));
-    let valid_output = launch(&valid.scope);
-    assert!(!valid_output.status.success());
-    assert!(
-        String::from_utf8_lossy(&valid_output.stderr).contains("OPENAI_API_KEY"),
-        "a valid reconstructed scope proceeds as far as provider construction"
-    );
-    fs::rename(&root, temp.0.join("moved")).unwrap();
-    fs::create_dir(&root).unwrap();
-    let replaced = launch(&valid.scope);
-    assert!(!replaced.status.success());
-    assert!(!String::from_utf8_lossy(&replaced.stderr).contains("OPENAI_API_KEY"));
-    fs::remove_dir(&root).unwrap();
-    let missing_root = launch(&valid.scope);
-    assert!(!missing_root.status.success());
-    assert!(!String::from_utf8_lossy(&missing_root.stderr).contains("OPENAI_API_KEY"));
+    let help = stdout(&help);
+    for retired in [
+        "--read-workspace",
+        "--write-workspace",
+        "--process-workspace",
+    ] {
+        assert!(
+            !help.contains(retired),
+            "obsolete TUI option advertised: {retired}"
+        );
+    }
+    for options in [
+        vec!["tui", "--read-workspace", "private-scope"],
+        vec!["tui", "--write-workspace", "private-scope"],
+        vec![
+            "tui",
+            "--process-workspace",
+            "private-scope",
+            "--process-policy",
+            "private-policy",
+        ],
+    ] {
+        let rejected = demi(&db, &options);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid tui arguments"));
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("private-scope"));
+    }
+
     let store = Store::open(&db).await.unwrap();
-    assert_eq!(
-        serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap(),
-        serde_json::to_value(initial_events).unwrap()
-    );
+    assert_eq!(store.agents().await.unwrap().len(), 1);
     assert_eq!(
         store.snapshot(&ready).await.unwrap().agent.state,
         demi_core::AgentState::Ready
     );
     assert_eq!(
-        store.snapshot(&interrupted).await.unwrap().agent.state,
-        demi_core::AgentState::Running
-    );
-    assert_eq!(
-        store.invocations(&interrupted, 0, 10).await.unwrap()[0].state,
-        demi_core::InvocationState::Started
-    );
-    assert_eq!(
-        store.agents().await.unwrap().len(),
-        2,
-        "startup failure did not create the frontend root"
+        serde_json::to_value(store.events(0, 100).await.unwrap()).unwrap(),
+        events_before
     );
 }
 
 #[test]
-fn opt_in_requires_model_and_environment_key_without_network_or_secret_diagnostic() {
+fn openai_opt_in_allows_configured_presets_and_reports_safe_key_requirements() {
     let temp = TempDir::new();
     let db = temp.0.join("optin.sqlite");
-    let missing_model = demi(&db, &["tui", "--provider", "openai"]);
-    assert!(!missing_model.status.success());
-    assert!(String::from_utf8_lossy(&missing_model.stderr).contains("requires --model"));
     let missing_key = Command::new(env!("CARGO_BIN_EXE_demi"))
+        .env_clear()
         .arg("--db")
-        .arg(temp.0.join("without-key.sqlite"))
-        .args(["tui", "--provider", "openai", "--model", "gpt-test"])
-        .env_remove("OPENAI_API_KEY")
+        .arg(&db)
+        .args(["tui", "--provider", "openai"])
         .output()
         .unwrap();
     assert!(!missing_key.status.success());
     let diagnostic = String::from_utf8_lossy(&missing_key.stderr);
+    assert!(diagnostic.contains("configured default/cheap presets from --model-config"));
+    assert!(diagnostic.contains("plus OPENAI_API_KEY"));
+    assert!(!diagnostic.contains("requires --model MODEL"));
+
+    let explicit_model_without_key = Command::new(env!("CARGO_BIN_EXE_demi"))
+        .env_clear()
+        .arg("--db")
+        .arg(temp.0.join("explicit.sqlite"))
+        .args(["tui", "--provider", "openai", "--model", "gpt-test"])
+        .output()
+        .unwrap();
+    assert!(!explicit_model_without_key.status.success());
+    let diagnostic = String::from_utf8_lossy(&explicit_model_without_key.stderr);
     assert!(diagnostic.contains("OPENAI_API_KEY"));
     assert!(!diagnostic.contains("synthetic-token"));
+}
+
+#[tokio::test]
+async fn configured_model_selection_precedes_provider_construction_without_startup_side_effects() {
+    let temp = TempDir::new();
+    let db = temp.0.join("configured-model.sqlite");
+    let config = temp.0.join("models.json");
+    let valid_config = br#"{
+        "version":1,
+        "models":[
+            {"model":"openai/model-primary","aliases":["primary"]},
+            {"model":"openai/model-cheap","aliases":["cheap"]}
+        ],
+        "default":"primary",
+        "cheap":"cheap"
+    }"#;
+    fs::write(&config, valid_config).unwrap();
+
+    let launch = || {
+        Command::new(env!("CARGO_BIN_EXE_demi"))
+            .env_clear()
+            // Deliberately malformed test-only value: availability is deterministic, and the
+            // adapter rejects this before constructing an HTTP client or making any request.
+            .env("OPENAI_API_KEY", "synthetic-test-key!")
+            .arg("--db")
+            .arg(&db)
+            .args(["tui", "--provider", "openai", "--model-config"])
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+
+    let configured = launch();
+    assert!(!configured.status.success());
+    assert_eq!(
+        configured.stderr,
+        b"Error: OpenAI provider configuration unavailable; verify OPENAI_API_KEY without sharing its value\n",
+        "the configured default is selected even when --model is omitted"
+    );
+    assert!(!String::from_utf8_lossy(&configured.stderr).contains("synthetic-test-key"));
+    let store = Store::open(&db).await.unwrap();
+    assert!(store.agents().await.unwrap().is_empty());
+    assert!(store.events(0, 100).await.unwrap().is_empty());
+    drop(store);
+
+    let invalid_config = br#"{
+        "version":1,
+        "models":[{"model":"openai/model-primary"},{"model":"openai/model-cheap"}],
+        "default":"not-configured",
+        "cheap":"openai/model-cheap"
+    }"#;
+    fs::write(&config, invalid_config).unwrap();
+    let rejected = launch();
+    assert!(!rejected.status.success());
+    assert_eq!(
+        rejected.stderr,
+        b"Error: model reference \"not-configured\" is not in the eligible configured model pool\n"
+    );
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("synthetic-test-key"));
+    assert_eq!(fs::read(&config).unwrap(), invalid_config);
+    let store = Store::open(&db).await.unwrap();
+    assert!(store.agents().await.unwrap().is_empty());
+    assert!(store.events(0, 100).await.unwrap().is_empty());
 }
 
 #[test]

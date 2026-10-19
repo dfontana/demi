@@ -22,7 +22,13 @@ pub struct NativeDispatch {
     pub grant_epoch: i64,
 }
 
-fn result(tx: &Transaction<'_>, id: &str, agent: &str, call: &str, text: &str) -> Result<()> {
+pub(super) fn result(
+    tx: &Transaction<'_>,
+    id: &str,
+    agent: &str,
+    call: &str,
+    text: &str,
+) -> Result<()> {
     ensure!(
         tx.execute(
             "UPDATE native_calls SET result=?2 WHERE invocation_id=?1 AND result IS NULL",
@@ -45,7 +51,7 @@ fn result(tx: &Transaction<'_>, id: &str, agent: &str, call: &str, text: &str) -
     Ok(())
 }
 
-fn ready(tx: &Transaction<'_>, agent: &str, run: &str) -> Result<()> {
+pub(super) fn ready(tx: &Transaction<'_>, agent: &str, run: &str) -> Result<()> {
     tx.execute("UPDATE runs SET state='completed' WHERE id=?1", [run])?;
     tx.execute(
         "UPDATE mail SET status='consumed' WHERE target_id=?1 AND status='claimed' AND run_id=?2",

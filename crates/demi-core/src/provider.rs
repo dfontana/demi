@@ -138,7 +138,16 @@ struct NativeOutput<'a> {
     data: &'a serde_json::value::RawValue,
 }
 
-/// A large result is allowed only when it is a bounded, structured native read
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTaskOutput<'a> {
+    untrusted: bool,
+    native_task: bool,
+    #[serde(borrow)]
+    data: &'a serde_json::value::RawValue,
+}
+
+/// A large result is allowed only when it is a bounded, structured native
 /// wrapper, paired with its assistant call. Ordinary messages retain the 12 KiB cap.
 /// This also validates caller-constructed adapter requests, not just Store projections.
 pub fn valid_context(context: &[ContextMessage]) -> bool {
@@ -199,6 +208,17 @@ pub fn valid_context(context: &[ContextMessage]) -> bool {
                             && output.data.get().len() <= crate::native::MAX_OUTPUT_BYTES
                             && serde_json::from_str::<serde_json::Value>(output.data.get()).is_ok()
                     }))
+                || (message.text.len() <= crate::native::MAX_RESULT_MESSAGE_BYTES
+                    && crate::native_policy::valid_proposal(&calls)
+                    && serde_json::from_str::<NativeTaskOutput<'_>>(&result.text).is_ok_and(
+                        |output| {
+                            output.untrusted
+                                && output.native_task
+                                && output.data.get().len() <= crate::native::MAX_OUTPUT_BYTES
+                                && serde_json::from_str::<serde_json::Value>(output.data.get())
+                                    .is_ok()
+                        },
+                    ))
         } else {
             false
         };
@@ -225,6 +245,24 @@ pub fn project(
     work: &crate::Work,
     selection: ProviderSelection,
 ) -> Result<ProviderRequest, ProviderFailure> {
+    project_reserved(work, selection, 0, 0)
+}
+
+/// Leave room for host guidance/summary before selecting history. The same
+/// active-pair and orphan checks apply to this smaller window.
+pub(crate) fn project_reserved(
+    work: &crate::Work,
+    selection: ProviderSelection,
+    reserved_entries: usize,
+    reserved_bytes: usize,
+) -> Result<ProviderRequest, ProviderFailure> {
+    let limit = || ProviderFailure::new(ProviderErrorKind::Limit);
+    let max_entries = MAX_CONTEXT_ENTRIES
+        .checked_sub(reserved_entries)
+        .ok_or_else(limit)?;
+    let max_bytes = MAX_CONTEXT_BYTES
+        .checked_sub(reserved_bytes)
+        .ok_or_else(limit)?;
     let mut context = Vec::new();
     let mut bytes = 0usize;
     // A completed tool pair still awaiting an assistant answer is active even
@@ -237,13 +275,7 @@ pub fn project(
         .filter(|&i| last_assistant.is_none_or(|a| i > a));
     let mut included_active = false;
     let mut oldest_index = work.messages.len();
-    for (index, message) in work
-        .messages
-        .iter()
-        .enumerate()
-        .rev()
-        .take(MAX_CONTEXT_ENTRIES)
-    {
+    for (index, message) in work.messages.iter().enumerate().rev().take(max_entries) {
         let role = match message.role.as_str() {
             "assistant" => ContextRole::Assistant,
             "assistant_calls" => ContextRole::AssistantCalls,
@@ -261,7 +293,7 @@ pub fn project(
         } else {
             message.content.clone()
         };
-        if bytes + text.len() > MAX_CONTEXT_BYTES {
+        if bytes + text.len() > max_bytes {
             break;
         }
         bytes += text.len();
@@ -426,6 +458,31 @@ mod tests {
                 .all(|m| m.role != ContextRole::ToolResult)
         );
     }
+    #[test]
+    fn reserved_guidance_budget_cannot_evict_an_active_pair() {
+        let call = serde_json::json!({"text":"call","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"t1","name":"await_agent","arguments_json":"{}"}]}).to_string();
+        let result = serde_json::json!({"call_id":"t1","text":"done"}).to_string();
+        let mut entries = vec![
+            ("assistant_calls", call.as_str()),
+            ("tool_result", result.as_str()),
+        ];
+        entries.extend(std::iter::repeat_n(("user", "queued input"), 14));
+        let w = work(entries);
+        assert!(project(&w, selection()).is_ok());
+        assert_eq!(
+            project_reserved(&w, selection(), 1, 0).unwrap_err().kind,
+            ProviderErrorKind::Limit
+        );
+        let pair = work(vec![("assistant_calls", &call), ("tool_result", &result)]);
+        assert!(project(&pair, selection()).is_ok());
+        assert_eq!(
+            project_reserved(&pair, selection(), 1, MAX_CONTEXT_BYTES - result.len())
+                .unwrap_err()
+                .kind,
+            ProviderErrorKind::Limit
+        );
+    }
+
     #[test]
     fn old_orphan_can_be_dropped_without_discarding_a_new_active_pair() {
         let call = serde_json::json!({"text":"call","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"t1","name":"await_agent","arguments_json":"{}"}]}).to_string();

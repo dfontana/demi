@@ -178,6 +178,16 @@ pub fn project_summary(
     selection: ProviderSelection,
     summary: &ContextSummary,
 ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
+    project_summary_reserved(work, selection, summary, 0, 0)
+}
+
+pub(crate) fn project_summary_reserved(
+    work: &Work,
+    selection: ProviderSelection,
+    summary: &ContextSummary,
+    reserved_entries: usize,
+    reserved_bytes: usize,
+) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
     let invalid = || crate::ProviderFailure::new(crate::ProviderErrorKind::InvalidRequest);
     let limit = || crate::ProviderFailure::new(crate::ProviderErrorKind::Limit);
     if summary.basis.agent_id != work.agent.id || summary.basis.generation != work.generation {
@@ -198,12 +208,17 @@ pub fn project_summary(
     }
     let text = summary_text(summary).map_err(|_| invalid())?;
     let suffix = &work.messages[count..];
-    if suffix.len() >= crate::MAX_CONTEXT_ENTRIES {
+    if suffix.len() >= crate::MAX_CONTEXT_ENTRIES.saturating_sub(reserved_entries) {
         return Err(limit());
     }
     let mut remaining = work.clone();
     remaining.messages = suffix.to_vec();
-    let mut request = crate::project(&remaining, selection)?;
+    let mut request = crate::provider::project_reserved(
+        &remaining,
+        selection,
+        reserved_entries + 1,
+        reserved_bytes + text.len(),
+    )?;
     if request.context.len() != suffix.len() {
         return Err(limit());
     }

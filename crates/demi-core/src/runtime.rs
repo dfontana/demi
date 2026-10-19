@@ -20,6 +20,7 @@ use tokio::{
 use crate::{
     model::{Agent, AgentState, EffectClass, InvocationIntent, InvocationState, Work},
     native::{NativeToolError, NativeToolHost, NativeToolResult},
+    native_policy::{NativePolicy, NativeRun, NativeStop, NativeTaskHost, NativeToolDispatch},
     process::{ApprovedProcessHost, ProcessCompletionFailure, ProcessObservation, ProcessStop},
     provider::{
         ProviderErrorKind, ProviderFailure, ProviderProgress, ProviderRequest, ProviderResponse,
@@ -237,10 +238,16 @@ impl RegisteredApprovalProposalHost {
     }
 }
 
+struct NativeRoute {
+    policy: NativePolicy,
+    host: Arc<dyn NativeTaskHost>,
+}
+
 #[derive(Default)]
 struct ProposalRoutes {
     write: Option<RegisteredApprovalProposalHost>,
     process: Option<RegisteredApprovalProposalHost>,
+    native: Option<NativeRoute>,
 }
 impl ProposalRoutes {
     fn hosts(&self) -> impl Iterator<Item = &RegisteredApprovalProposalHost> {
@@ -250,7 +257,7 @@ impl ProposalRoutes {
         self.hosts().find(|h| h.operation == operation)
     }
     fn is_empty(&self) -> bool {
-        self.write.is_none() && self.process.is_none()
+        self.write.is_none() && self.process.is_none() && self.native.is_none()
     }
 }
 
@@ -320,6 +327,35 @@ impl Runtime {
         config: RuntimeConfig,
     ) -> Result<Self> {
         Self::start_inner(store, Some(provider), config, None, None, None).await
+    }
+
+    /// Ordinary-native task route, initially PAUSED. The host must explicitly call
+    /// `policy.activate()` to schedule Ready work in this root. Interrupted work
+    /// is fenced by recovery, never replayed; pending legacy approvals remain inert.
+    /// Tool roles are frozen from actual claims, not model payloads or saved grants.
+    pub async fn start_with_native_policy(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        config: RuntimeConfig,
+        policy: NativePolicy,
+        host: Arc<dyn NativeTaskHost>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&store.client_identity(), &policy.identity),
+            "wrong_store_authority"
+        );
+        Self::start_all(
+            store,
+            Some(provider),
+            config,
+            None,
+            None,
+            ProposalRoutes {
+                native: Some(NativeRoute { policy, host }),
+                ..ProposalRoutes::default()
+            },
+        )
+        .await
     }
 
     /// Opt-in native reads. The host is not authority: each agent still needs an owner grant.
@@ -414,6 +450,7 @@ impl Runtime {
                 process_host,
                 EffectKind::Process,
             )?),
+            native: None,
         };
         Self::start_all(store, Some(provider), config, read_host, None, routes).await
     }
@@ -486,6 +523,7 @@ impl Runtime {
             ProposalRoutes {
                 write: proposal_host,
                 process: None,
+                native: None,
             },
         )
         .await
@@ -610,6 +648,7 @@ struct Active {
     authority: RunAuthority,
     invocation_id: String,
     provider_selected: bool,
+    native_run: Option<NativeRun>,
     abort: AbortHandle,
     cancelled: Arc<AtomicBool>,
     stage: WorkerStage,
@@ -619,6 +658,7 @@ enum WorkerStage {
     Provider,
     Native,
     Proposal(Arc<ApprovalProposal>),
+    NativeTask(Arc<NativeToolDispatch>),
 }
 
 struct WriteCommand {
@@ -637,6 +677,7 @@ struct ActiveWrite {
 enum WorkerResult {
     Provider(std::result::Result<TurnResult, ProviderFailure>),
     Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
+    NativeTask(Result<NativeToolResult>),
     Write(Result<()>),
     Process(Result<ProcessObservation>),
     Proposal(Result<ApprovalRequest>),
@@ -734,8 +775,11 @@ async fn supervise(
     }
     for entry in active.values() {
         // Existing native-read blocking workers retain their Store semaphore permits
-        // after the outer task is aborted; Write/proposal workers are never aborted.
-        if !matches!(entry.stage, WorkerStage::Proposal(_)) {
+        // after the outer task is aborted; retained native/effect workers are never aborted.
+        if !matches!(
+            entry.stage,
+            WorkerStage::Proposal(_) | WorkerStage::NativeTask(_)
+        ) {
             entry.abort.abort();
         }
         if let Err(error) = store
@@ -750,10 +794,21 @@ async fn supervise(
             Ok((id, _)) => *id,
             Err(e) => e.id(),
         };
-        if let Some(effect) = effects.remove(&id)
-            && let Err(error) = finish_joined_effect(&store, &effect, joined).await
+        if let Some(effect) = effects.remove(&id) {
+            if let Err(error) = finish_joined_effect(&store, &effect, joined).await {
+                cleanup_errors.push(format!("effect observation: {error:#}"));
+            }
+        } else if let Some(key) = active
+            .iter()
+            .find(|(_, a)| a.abort.id() == id)
+            .map(|(key, _)| key.clone())
+            && let Some(entry) = active.remove(&key)
+            && let WorkerStage::NativeTask(dispatch) = entry.stage
+            && let Err(error) = store
+                .finish_joined_native_tool(&dispatch, native_task_output(joined), true)
+                .await
         {
-            cleanup_errors.push(format!("effect observation: {error:#}"));
+            cleanup_errors.push(format!("native task observation: {error:#}"));
         }
         // Discard provider/read results during shutdown, as before. In particular,
         // a provider that finished just before stop must not dispatch control calls
@@ -796,7 +851,10 @@ async fn reconcile_and_schedule(
                 && agent.generation == entry.work.generation
         }) {
             entry.cancelled.store(true, Ordering::Release);
-            if !matches!(entry.stage, WorkerStage::Proposal(_)) {
+            if !matches!(
+                entry.stage,
+                WorkerStage::Proposal(_) | WorkerStage::NativeTask(_)
+            ) {
                 entry.abort.abort();
             }
         }
@@ -825,7 +883,9 @@ async fn reconcile_and_schedule(
     let ordered_roots = round_robin(&agents, false, &cursor.root);
     let ordered_children = round_robin(&agents, true, &cursor.child);
     for agent in ordered_roots.into_iter().chain(ordered_children) {
-        if agent.state != AgentState::Ready
+        if routes.native.as_ref().is_some_and(|r| {
+            !r.policy.activated.load(Ordering::Acquire) || agent.root_id != r.policy.root
+        }) || agent.state != AgentState::Ready
             || active.contains_key(&agent.id)
             || effects.values().any(|e| e.agent_id == agent.id)
         {
@@ -876,28 +936,44 @@ async fn reconcile_and_schedule(
                     .await
                     .with_context(|| format!("start provider invocation for {id}"))?;
                 anyhow::ensure!(won, "provider invocation already dispatched for {id}");
-                Ok::<(), anyhow::Error>(())
+                let native_run = match &routes.native {
+                    Some(route) => Some(store.bind_native_run(&route.policy, &authority).await?),
+                    None => None,
+                };
+                Ok::<_, anyhow::Error>(native_run)
             }
             .await;
-            if let Err(error) = dispatch {
-                let interrupted = store
-                    .interrupt(&work, "provider dispatch preparation failed")
-                    .await
-                    .with_context(|| format!("fence untracked claim for {id}"))?;
-                // A concurrent cancellation/recovery can already have fenced this work.
-                if interrupted {
-                    return Err(error);
+            let native_run = match dispatch {
+                Ok(run) => run,
+                Err(error) => {
+                    let interrupted = store
+                        .interrupt(&work, "provider dispatch preparation failed")
+                        .await
+                        .with_context(|| format!("fence untracked claim for {id}"))?;
+                    // A concurrent cancellation/recovery can already have fenced this work.
+                    if interrupted {
+                        return Err(error);
+                    }
+                    continue;
                 }
-                continue;
-            }
+            };
             let turn_work = work.clone();
             let request = if let Some(selection) = provider.selection() {
-                match store.project_context(&work, selection).await {
+                let guidance = native_run
+                    .as_ref()
+                    .and_then(|run| run.context().role.instruction());
+                match store
+                    .project_context_with_guidance(&work, selection, guidance)
+                    .await
+                {
                     Ok(mut request) => {
                         request.invocation_id = invocation_id.clone();
                         request.tools = store.control_tools(&id).await?;
                         if host.is_some() {
                             request.tools.extend(store.native_tools(&id).await?);
+                        }
+                        if let Some(run) = &native_run {
+                            request.tools.extend(run.tools());
                         }
                         for registered in routes.hosts() {
                             if let Some(advertisement) = &registered.advertisement
@@ -939,6 +1015,7 @@ async fn reconcile_and_schedule(
                     authority,
                     invocation_id,
                     provider_selected,
+                    native_run,
                     abort,
                     cancelled: Arc::new(AtomicBool::new(false)),
                     stage: WorkerStage::Provider,
@@ -1142,6 +1219,15 @@ fn round_robin<'a>(agents: &'a [Agent], children: bool, last: &Option<String>) -
     group
 }
 
+fn native_task_output(
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
+) -> Option<NativeToolResult> {
+    match joined {
+        Ok((_, WorkerResult::NativeTask(Ok(output)))) => Some(output),
+        _ => None, // Error/panic details never enter durable state.
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Shared supervisor stages and their hosts.
 async fn handle_join(
     store: &Store,
@@ -1163,6 +1249,22 @@ async fn handle_join(
         .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
+    if matches!(entry.stage, WorkerStage::NativeTask(_)) {
+        // The worker is already joined, even if recording its output fails. Do
+        // not leave an active entry whose JoinSet result has been consumed.
+        let entry = active.remove(&agent_id).expect("joined native task");
+        let WorkerStage::NativeTask(dispatch) = entry.stage else {
+            unreachable!()
+        };
+        store
+            .finish_joined_native_tool(
+                &dispatch,
+                native_task_output(joined),
+                entry.cancelled.load(Ordering::Acquire),
+            )
+            .await?;
+        return Ok(());
+    }
     if let WorkerStage::Proposal(proposal) = &entry.stage {
         // No output is trusted until the host future (and its joined work) exits.
         // A fence cannot free this active slot early, nor can a late mapping park.
@@ -1231,6 +1333,54 @@ async fn handle_join(
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
+                if let (Some(run), Some(response), Some(route)) = (
+                    &entry.native_run,
+                    result.response.as_ref(),
+                    &proposal_host.native,
+                ) && response.tool_calls.len() == 1
+                    && !crate::store::is_control_operation(&response.tool_calls[0].name)
+                {
+                    if !crate::native_policy::valid_proposal(response) {
+                        store
+                            .fail_provider_invocation(
+                                invocation_id,
+                                "invalid native proposal",
+                                Some(ProviderFailure::new(ProviderErrorKind::Limit)),
+                            )
+                            .await?;
+                    } else if store
+                        .finish_native_task_provider(run, invocation_id, response.clone())
+                        .await?
+                        && let Some(dispatch) = store.start_native_tool(run).await?
+                    {
+                        let dispatch = Arc::new(dispatch);
+                        let worker_dispatch = Arc::clone(&dispatch);
+                        let host = Arc::clone(&route.host);
+                        let worker_store = store.clone();
+                        let stop = NativeStop(Arc::clone(&entry.cancelled));
+                        let abort = tasks.spawn(async move {
+                            if stop.is_requested()
+                                || !worker_store
+                                    .native_tool_live(&worker_dispatch)
+                                    .await
+                                    .unwrap_or(false)
+                            {
+                                return WorkerResult::NativeTask(Err(anyhow!(
+                                    "native task fenced"
+                                )));
+                            }
+                            WorkerResult::NativeTask(
+                                host.execute(&worker_store, &worker_dispatch, stop).await,
+                            )
+                        });
+                        let entry = active.get_mut(&agent_id).expect("active native task");
+                        entry.abort = abort;
+                        entry.stage = WorkerStage::NativeTask(dispatch);
+                        return Ok(());
+                    }
+                    active.remove(&agent_id);
+                    return Ok(());
+                }
                 if let Some(response) = result.response.as_ref()
                     && response.tool_calls.len() == 1
                     && let Some(registered) = proposal_host.find(&response.tool_calls[0].name)

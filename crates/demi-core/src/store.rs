@@ -25,6 +25,7 @@ mod context;
 mod delegation;
 mod ledger;
 mod native;
+mod native_policy;
 mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
@@ -32,6 +33,7 @@ pub use approval::{
 pub use approval_calls::{ApprovalProposal, ParkedApproval, ParkedDispatch, WriteProposal};
 pub use delegation::RootPolicy;
 pub use native::{NativeDispatch, WorkspaceGrant};
+pub(crate) use native_policy::is_control_operation;
 pub use workspace_registry::WorkspaceRegistration;
 
 type NativeCapacity = std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>;
@@ -54,6 +56,7 @@ pub struct RunAuthority {
     run_id: String,
     agent_id: String,
     generation: i64,
+    native_role: std::sync::Mutex<Option<crate::native_policy::NativeRole>>,
 }
 
 // A cancelled call_raw future leaves its already-enqueued SQLite work running. Keep
@@ -391,6 +394,7 @@ impl Store {
                 run_id: work.run_id.clone(),
                 agent_id: work.agent.id.clone(),
                 generation: work.generation,
+                native_role: std::sync::Mutex::new(None),
             };
             (work, authority)
         }))
@@ -918,7 +922,8 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                        AND c.run_id=i.run_id AND c.result IS NOT NULL)
                    AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.agent_id=i.agent_id
                        AND n.invocation_id IN (SELECT id FROM invocations WHERE run_id=i.run_id)
-                       AND n.result IS NOT NULL)
+                       AND n.result IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM messages m WHERE m.agent_id=n.agent_id AND m.role='tool_result' AND json_extract(m.content,'$.call_id')=n.call_id))
                    AND NOT EXISTS (SELECT 1 FROM approval_calls ac WHERE ac.provider_invocation_id=i.id AND ac.result IS NOT NULL))",
                 [&target_id], |r| r.get(0))?;
             ensure!(
@@ -1002,7 +1007,7 @@ fn project_inbound(tx: &Transaction<'_>, target: &str, text: &str) -> Result<()>
             |r| r.get::<_, bool>(0),
         )?;
     let open_native_pair: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_calls WHERE agent_id=?1 AND result IS NULL UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND result IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM native_calls n JOIN invocations i ON i.id=n.invocation_id WHERE n.agent_id=?1 AND (n.result IS NULL OR (json_extract(i.intent,'$.version')='ordinary-native-v1' AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.agent_id=n.agent_id AND m.role='tool_result' AND json_extract(m.content,'$.call_id')=n.call_id))) UNION SELECT 1 FROM approval_calls WHERE agent_id=?1 AND result IS NULL)",
         [target],
         |r| r.get(0),
     )?;

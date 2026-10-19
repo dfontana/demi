@@ -1,20 +1,21 @@
-//! Host-owned, synchronous workspace path gate (DMI-009).
+//! Native filesystem adapters for Demi.
 //!
-//! Only a trusted host can select a root. Model/guest input is a strictly relative UTF-8
-//! path; adapters must not bypass this gate or reopen a returned ambient pathname.
-//! This is NOT a grant/approval system or a model-facing tool. Offload calls from async
-//! runtimes to a blocking worker; even regular-file I/O can stall on slow storage.
-//!
-//! On macOS, Linux kernels without `openat2`, or hosts without a real
-//! `/proc/self/fd` procfs, opening a root fails closed.
+//! `readonly`, `registration`, and `file_edit` retain the older handle-pinned confined
+//! workspace contract and may fail closed where platform primitives are unavailable.
+//! `native_files` is the ADR-0005 ordinary OS-user adapter: cwd is only a starting context,
+//! absolute/outside paths are allowed, and it is not confinement or a sandbox. Keep these
+//! APIs and their authority claims distinct. Filesystem I/O is offloaded from async workers.
 
 mod gitignore_policy;
 
 pub mod file_edit;
 pub mod host;
+pub mod native_files;
+pub mod native_tools;
 pub mod process;
 pub mod readonly;
 pub mod registration;
+pub mod shell;
 pub mod startup;
 
 use std::fmt;

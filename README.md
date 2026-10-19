@@ -1,15 +1,17 @@
 # Demi
 
-Demi is a local-first Rust agent project with a durable, provider-neutral core and a Ratatui interface. **The current executable is a scripted foundation with an opt-in OpenAI adapter and explicit, bounded native-tool paths. A different conversation-first product direction has been accepted, but is not implemented.** This is not yet the redesigned coding workflow or a production security boundary.
+Demi is a local-first Rust agent project with a durable, provider-neutral core and a Ratatui interface. **The replacement TUI now starts paused with ordinary native inspection available by default; direct mode enables ordinary native file/shell work for subsequent turns.** This implementation is partial and awaiting review/acceptance; it is not yet the integrated coding workflow or a production security boundary.
 
 ## What works today
 
-- The default `tui` (and legacy `demo`) use a deterministic scripted provider. They need no API credentials and make no model-network calls.
-- OpenAI is an explicit provider opt-in. It sends conversation context to OpenAI and may incur cost. The adapter uses `OPENAI_API_KEY` from the launch environment; keys are not command-line arguments.
-- Filesystem and process features are off by default. Current Linux native paths use explicit workspace registration/grants; Write and Process also have separate review/dispatch steps. Agents and their workers are durable records and in-process tasks, **not agent subprocesses**.
-- When the OpenAI-backed TUI starts, it schedules **all Ready agents in the selected database**, not only the currently visible agent. Existing Ready work may therefore make network calls and incur cost. Use a separate database if you do not want to send existing conversations. The accepted paused-on-reopen behavior is not implemented yet.
+- The default `tui` and legacy `demo` use a deterministic scripted provider and make no model-network calls. The scripted provider does not propose tools, so it does not exercise native tool routes.
+- The product TUI opens **PAUSED**. Opening alone schedules no Ready work; user input to the visible target or explicit `/resume` activates that conversation. `/direct` is session-only and changes the role for subsequent turns. Other Ready conversations are not scheduled merely because the current product TUI opened.
+- Ordinary native inspection is available by default. The emissary role is inspection-only; `/direct` enables file mutation and shell tools for subsequent turns. This uses the launching user's ambient OS authority: cwd is not confinement, and shell inherits the launch environment, including variables that may contain credentials; no credential-stripping guarantee is made. No per-operation approval or per-agent workspace registration/grant is required by this replacement path.
+- OpenAI is a separate provider opt-in that sends conversation context and may incur cost. Its adapter reads `OPENAI_API_KEY` from the launch environment; keys are not command-line arguments. Model-pool/default/cheap preset configuration is implemented, but per-assignment TUI selection, model-router and orchestration wiring are not yet in place; a TUI session still uses one selected provider/model.
+- The slash picker inserts a suggestion and requires a later submission; the TUI shows the current mode and input target. `/code`, `/fanout`, and `/spawn`, and the old TUI `--read-workspace`, `--write-workspace`, and `--process-*` flags are retired. Legacy owner CLI configuration/review/dispatch commands remain pending DMI-042; they do not activate the current native TUI route. Agents/workers remain in-process tasks, not agent subprocesses.
+- Native policy, file/shell tools, model-pool configuration, and slash picker are in progress; DMI-040 resource discovery has started. Parent review/required validation and integrated DMI-015 acceptance remain open. See [STATUS](STATUS.md) for current evidence and gaps.
 
-For current CLI commands, workspace registration/grants, review/dispatch steps, and library workflows, see the [current-implementation legacy guide](docs/LEGACY-CLI.md). That guide describes the existing interface; it does not imply that the redesign has landed.
+For historical CLI/TUI option and owner-workflow details, see the [legacy guide](docs/LEGACY-CLI.md). It labels retired TUI flags and slash controls as historical, non-runnable examples. Current product behavior and implementation status are summarized here and in [STATUS](STATUS.md).
 
 ## Run, build, and test offline
 
@@ -27,16 +29,12 @@ The scripted demo/TUI do not make live provider calls. This documentation task d
 
 ## Platform and trust limits
 
-Demi targets **Linux and macOS**; Windows is out of scope. Current validation is Linux-only. macOS remains a target, but registered-workspace identity and native filesystem/Process operations are not implemented there and fail closed; do not infer macOS parity from Linux support.
+Demi targets **Linux and macOS**; Windows is out of scope. Current validation is Linux-only. Legacy registered-workspace identity and confined filesystem/Process routes fail closed on macOS; the replacement native file/shell path has not established macOS parity. Do not infer macOS support from Linux evidence.
 
-The accepted native-execution direction—and the current opt-in Linux Process path—is **not a sandbox**. Native commands and their children run with the launching user's ordinary OS authority, which can include files outside the project, credentials, network access, and local services. A working directory or jj workspace is context, not confinement. The planned ordinary shell also inherits the launch environment. If isolation is required, run the whole harness inside an externally managed sandbox, container, or VM; Demi does not provide that boundary.
+The current native file/shell path is **not a sandbox**. Tools run with the launching user's ordinary OS authority, which can include files outside the project, credentials, network access, and local services. A working directory or jj workspace is context, not confinement. The shell inherits the launch environment. If isolation is required, run the whole harness inside an externally managed sandbox, container, or VM; Demi does not provide that boundary. Do not infer macOS parity from Linux evidence.
 
-## Accepted direction (not implemented)
+## Replacement status and remaining work
 
-[ADR-0005](docs/decisions/0005-low-friction-tui-and-native-execution.md) replaces the command-heavy product direction with a conversation-first TUI: a foreground emissary remains available while durable background workers perform delegated work in the same Demi process. Reopening should restore work paused rather than schedule it automatically. By default the emissary routes substantive work to workers and chooses their reuse/parallelism; a session-only direct-work mode lets it work locally instead.
+[ADR-0005](docs/decisions/0005-low-friction-tui-and-native-execution.md) defines the conversation-first TUI target. The current partial path provides paused startup, input/resume activation, emissary inspection, session-only direct mode, and ordinary native file/shell tools. The old slash scheduler commands and TUI workspace/process flags have been removed as a breaking change. This is not the full emissary/worker workflow: DMI-032 orchestration and TUI per-assignment model routing are not wired, automatic skills/prompts are not delivered, and conversation-tree/automatic-compaction/interruption-recovery work remains open.
 
-Normal native coding is intended not to require the current workspace registration/grant dance, per-operation approvals, standalone review/dispatch, or manual effect-recovery commands. Slash-driven `/code`, `/fanout`, and `/spawn` are current legacy controls, not the target UX. **Those controls and flows remain in the code until replacements are implemented; this README does not claim they are gone or that new modes exist.**
-
-Ordinary same-user authority is a deliberate trust choice, not confinement or a spending guarantee. The working directory and jj workspaces do not protect credentials or other user-accessible files; externally managed OS isolation remains the user's responsibility. Agents remain in-process tasks, not subprocesses.
-
-See the [accepted decision](docs/decisions/0005-low-friction-tui-and-native-execution.md), [roadmap](docs/ROADMAP.md), and [ticket index](docs/tickets/README.md) for direction and implementation status. For current architecture and security limits, see [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
+The native implementation is still under review and validation. No redesign tickets have been accepted as Done, and DMI-015 remains the integrated deterministic acceptance gate. Do not infer backward compatibility, old-schema migration, macOS parity, or live-provider authorization. See the [roadmap](docs/ROADMAP.md), [ticket index](docs/tickets/README.md), and [current evidence/gaps](STATUS.md). For detailed architecture and security limits, see [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).

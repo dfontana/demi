@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Unix PTY smoke test: real input, SIGKILL/recovery, and terminal restoration.
+"""Unix PTY smoke test for paused native TUI startup, input, and crash behavior.
 
 Run after `cargo build --locked`: python3 scripts/smoke_tui.py
-Uses only Python's standard library; never opens your real terminal or database.
+Uses disposable SQLite/workspace fixtures and Python's standard library only.
 """
 import contextlib
 import fcntl
-import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import sqlite3
@@ -21,10 +21,13 @@ import termios
 import time
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/demi").resolve()
+COMMANDS_WITH_PICKER_INSERT = {
+    "/cancel", "/direct", "/help", "/quit", "/resume", "/retry", "/root"
+}
 
 
 class Session:
-    def __init__(self, db, *options):
+    def __init__(self, db, *options, cwd):
         self.master, self.slave = pty.openpty()
         self.original = termios.tcgetattr(self.slave)
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
@@ -32,12 +35,16 @@ class Session:
         self.process = subprocess.Popen(
             [str(BINARY), "--db", str(db), "tui", *options],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
+            cwd=cwd,
             env={**os.environ, "TERM": "xterm-256color"},
         )
 
     def drain(self):
         while select.select([self.master], [], [], 0)[0]:
-            self.output.extend(os.read(self.master, 65536))
+            try:
+                self.output.extend(os.read(self.master, 65536))
+            except OSError:
+                break
 
     def wait(self, predicate, label):
         deadline = time.monotonic() + 8
@@ -51,11 +58,26 @@ class Session:
             time.sleep(0.01)
         raise AssertionError(f"timeout: {label}; terminal: {self.output[-2000:]!r}")
 
+    def plain_output(self):
+        return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", self.output)
+
     def ready(self):
-        self.wait(lambda: b"Transcript" in self.output, "initial frame")
+        self.wait(
+            lambda: b"Transcript" in self.output
+            and b"PAUSED" in self.output
+            and b"EMISSARY" in self.output
+            and b"target:Demi" in self.plain_output(),
+            "paused emissary frame and visible input target",
+        )
 
     def send(self, text):
         os.write(self.master, text.encode() + b"\r")
+        if text in COMMANDS_WITH_PICKER_INSERT:
+            # First Enter inserts the selected suggestion; the next submits it.
+            os.write(self.master, b"\r")
+
+    def key(self, data):
+        os.write(self.master, data)
 
     def stop(self, sig=None):
         if sig:
@@ -86,192 +108,218 @@ def rows(db, sql, args=()):
         return []
 
 
+def scalar(db, sql, args=()):
+    result = rows(db, sql, args)
+    return result[0][0] if result else None
+
+
+def field(output, name):
+    prefix = name + "="
+    return next(line[len(prefix):] for line in output.splitlines() if line.startswith(prefix))
+
+
+def scripted_demo(db):
+    result = subprocess.run(
+        [str(BINARY), "--db", str(db), "demo"],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    return field(result.stdout, "root_id"), field(result.stdout, "child_id")
+
+
+def claimed_count(db, root):
+    return scalar(
+        db,
+        "SELECT count(*) FROM events WHERE kind='claimed' AND agent_id IN "
+        "(SELECT id FROM agents WHERE root_id=?)",
+        (root,),
+    )
+
+
+def assert_quiet_while_paused(session, db, root, child, other_root, label):
+    before = claimed_count(db, root)
+    time.sleep(0.4)
+    session.drain()
+    assert claimed_count(db, root) == before, f"{label}: selected conversation scheduled while paused"
+    assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
+    assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="demi-tui-") as directory:
-        db = Path(directory) / "state.sqlite"
-        session = Session(db)
+        cwd = Path(directory)
+        db = cwd / "state.sqlite"
+        root, child = scripted_demo(db)
+        other_root, _other_child = scripted_demo(db)
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            # Reuse only deterministic records from the public scripted fixture. The
+            # test-only state adjustments make a selected Ready task and another root
+            # observable; no production fault command or real workspace is involved.
+            connection.execute("UPDATE agents SET name='Demi',state='idle',active_run=NULL WHERE id=?", (root,))
+            connection.execute("UPDATE agents SET state='ready',active_run=NULL WHERE id=?", (child,))
+            connection.execute("UPDATE agents SET state='ready',active_run=NULL WHERE id=?", (other_root,))
+            connection.commit()
+
+        # Opening is paused even with Ready work in the selected tree and another root.
+        session = Session(db, cwd=cwd)
         try:
             session.ready()
-            root = rows(db, "SELECT id FROM agents WHERE parent_id IS NULL")[0][0]
-            session.send("/spawn worker ask: Which language?")
-            session.wait(lambda: rows(db, "SELECT id FROM agents WHERE state='waiting_input'"), "child input request")
-            child = rows(db, "SELECT id FROM agents WHERE parent_id=?", (root,))[0][0]
+            assert_quiet_while_paused(session, db, root, child, other_root, "initial open")
+            session.send("/direct")
+            session.wait(lambda: b"DIRECT" in session.output, "direct-mode toggle")
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
+            session.send("/direct")
+            session.wait(lambda: b"Emissary mode restored" in session.output, "emissary-mode restore")
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
+
+            # Tab changes the visible input target. User input (not startup) activates
+            # this conversation; it asks the child for input while the root stays usable.
+            session.key(b"\t")
+            session.send("ask: Which language?")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='waiting_input'", (child,)),
+                "child input request",
+            )
             session.send("/root")
             session.send("root remains available")
-            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: root remains available'", (root,)), "root reply during child wait")
-            os.write(session.master, b"\t")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: root remains available'", (root,)),
+                "root reply while child waits",
+            )
+            session.key(b"\t")
             session.send("Rust")
-            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: Rust'", (child,)), "child reply")
-            session.send("/steer add tests")
-            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: add tests'", (child,)), "steered reply")
-            session.send("/cancel")
-            session.wait(lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='cancelled'", (child,)), "child cancellation")
-            session.send("/root")
-            session.send("/code implement typed work")
-            session.wait(lambda: rows(db, "SELECT id FROM events WHERE agent_id=? AND kind='delegation_wait'", (root,)), "typed coding delegation")
-            delegation = rows(db, "SELECT id FROM events WHERE agent_id=? AND kind='delegation_wait' ORDER BY id DESC LIMIT 1", (root,))[0][0]
-            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: implement typed work'", (root,)), "root continuation after delegated child")
-            child_done = rows(db, "SELECT MIN(e.id) FROM events e JOIN agents a ON a.id=e.agent_id WHERE a.parent_id=? AND e.id>? AND e.kind='finished'", (root, delegation))[0][0]
-            root_claim = rows(db, "SELECT MIN(id) FROM events WHERE agent_id=? AND id>? AND kind='claimed'", (root, delegation))[0][0]
-            assert child_done is not None and root_claim is not None and child_done < root_claim, "root worked before coding delegation"
-            session.send("crash recovery marker")
-            session.wait(lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='running'", (root,)), "persisted running intent")
-            session.stop(signal.SIGKILL)
-        finally:
-            session.close()
+            session.wait(
+                lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: Rust'", (child,)),
+                "child reply",
+            )
 
-        session = Session(db)
-        try:
-            session.ready()
-            session.wait(lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='needs_attention'", (root,)), "conservative crash recovery")
-            assert not rows(db, "SELECT id FROM messages WHERE content='Echo: crash recovery marker'")
-            session.send("/retry")
-            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content='Echo: crash recovery marker'"), "explicit retry")
+            # Steering is accepted during a live child turn; explicit cancellation
+            # then fences it. No slash scheduler primitives are used.
+            session.send("task needing steering")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='running'", (child,)),
+                "child running before steering",
+            )
+            session.send("/steer add tests")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='add tests'", (child,)),
+                "steering message persisted",
+            )
+            session.send("/cancel")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='cancelled'", (child,)),
+                "child cancellation",
+            )
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+
             session.send("/quit")
             session.stop()
             session.assert_restored()
         finally:
             session.close()
 
-        session = Session(db)
+        # Explicit /resume activates a Ready task only after the user asks. Keep the
+        # other root Ready to prove the runtime's native policy is conversation-scoped.
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            connection.execute("UPDATE agents SET state='ready',active_run=NULL WHERE id=?", (root,))
+            connection.commit()
+        session = Session(db, cwd=cwd)
         try:
             session.ready()
+            assert_quiet_while_paused(session, db, root, root, other_root, "restart before resume")
+            claims_before = claimed_count(db, root)
+            replies_before = scalar(
+                db,
+                "SELECT count(*) FROM messages WHERE agent_id=? AND role='assistant'",
+                (root,),
+            )
+            session.send("/resume")
+            session.wait(
+                lambda: claimed_count(db, root) > claims_before,
+                "resume schedules selected conversation",
+            )
+            session.wait(
+                lambda: scalar(
+                    db,
+                    "SELECT count(*) FROM messages WHERE agent_id=? AND role='assistant'",
+                    (root,),
+                ) > replies_before,
+                "resumed provider reply",
+            )
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='idle'", (root,)),
+                "completed explicit resume",
+            )
+            session.send("/quit")
+            session.stop()
+            session.assert_restored()
+        finally:
+            session.close()
+
+        # A distinct user message starts a provider turn, then SIGKILL exercises
+        # same-version recovery without any automatic replay of its Started call.
+        session = Session(db, cwd=cwd)
+        try:
+            session.ready()
+            claims_before = claimed_count(db, root)
+            time.sleep(0.35)
+            session.drain()
+            assert claimed_count(db, root) == claims_before
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+            session.send("crash recovery marker")
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='running'", (root,))
+                and rows(db, "SELECT id FROM invocations WHERE agent_id=? AND state='started'", (root,)),
+                "persisted running provider intent",
+            )
+            session.stop(signal.SIGKILL)
+        finally:
+            session.close()
+
+        # Same-version reopen classifies the interrupted provider call but does not
+        # schedule it. Explicit /resume only activates Ready work; it is not the
+        # unfinished DMI-039 Retry/Stop/agent-directed uncertainty UI.
+        session = Session(db, cwd=cwd)
+        try:
+            session.ready()
+            session.wait(
+                lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='needs_attention'", (root,)),
+                "conservative crash recovery",
+            )
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+            assert not rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: crash recovery marker'", (root,))
+            invocation_count = scalar(db, "SELECT count(*) FROM invocations WHERE agent_id=?", (root,))
+            claim_count = claimed_count(db, root)
+            time.sleep(0.4)
+            session.drain()
+            assert claimed_count(db, root) == claim_count, "reopen replayed an interrupted turn"
+            session.send("/resume")
+            time.sleep(0.4)
+            session.drain()
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (root,)) == "needs_attention"
+            assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+            assert scalar(db, "SELECT count(*) FROM invocations WHERE agent_id=?", (root,)) == invocation_count
+            assert claimed_count(db, root) == claim_count
+            assert not rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: crash recovery marker'", (root,))
+            session.send("/quit")
+            session.stop()
+            session.assert_restored()
+        finally:
+            session.close()
+
+        session = Session(db, cwd=cwd)
+        try:
+            session.ready()
+            time.sleep(0.35)
             session.stop(signal.SIGTERM)
             session.assert_restored()
         finally:
             session.close()
-        # Exercise the actual CLI -> registered host -> terminal path, without a
-        # provider endpoint override or fixture-only production flag. Scripted
-        # turns never propose reads; Rust offline fixtures test exact read pairs.
-        if sys.platform == "linux":
-            workspace = Path(directory) / "workspace"
-            workspace.mkdir()
-            registration = subprocess.run(
-                [str(BINARY), "--db", str(db), "register-workspace", str(workspace), "--confirm"],
-                check=True, capture_output=True, text=True, timeout=8,
-            )
-            scope = json.loads(registration.stdout)["scope"]
-            subprocess.run(
-                [str(BINARY), "--db", str(db), "grant-workspace", root, scope, "--confirm"],
-                check=True, capture_output=True, timeout=8,
-            )
-            grants = rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id")
-            session = Session(db, "--read-workspace", scope)
-            try:
-                session.ready()
-                session.send("explicit read host remains scripted")
-                session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content='Echo: explicit read host remains scripted'"), "opt-in scripted reply")
-                session.send("/quit")
-                session.stop()
-                session.assert_restored()
-            finally:
-                session.close()
-            assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
-            # Product Write selection installs only the inert proposal route. Exercise
-            # Write-only and identical-scope Read+Write terminal startup/restoration;
-            # projected proposals/real dispatch are covered by offline Rust fixtures.
-            subprocess.run(
-                [str(BINARY), "--db", str(db), "grant-write-workspace", root, scope, "--confirm"],
-                check=True, capture_output=True, timeout=8,
-            )
-            effect_grants = rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind")
-            for options, marker in [
-                (("--write-workspace", scope), "explicit write-only remains scripted"),
-                (("--read-workspace", scope, "--write-workspace", scope), "explicit read-write remains scripted"),
-            ]:
-                session = Session(db, *options)
-                try:
-                    session.ready()
-                    session.send(marker)
-                    session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content=?", ("Echo: " + marker,)), marker)
-                    session.send("/quit")
-                    session.stop()
-                    session.assert_restored()
-                finally:
-                    session.close()
-                assert not rows(db, "SELECT id FROM agents WHERE state='waiting_approval'")
-                assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
-                assert rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind") == effect_grants
-            # Process selection remains proposal-only even with an eligibility grant.
-            # Use an explicitly selected real ELF and deliberately non-secret HOME/cache.
-            process_home = workspace / "process-home"
-            process_home.mkdir()
-            policy_path = Path(directory) / "owner-process-policy.json"
-            policy = {
-                "version": 1, "executables": ["/usr/bin/true"], "path": ["/usr/bin"],
-                "home": str(process_home), "cargo_home": str(process_home),
-                "tmpdir": str(process_home), "authority": "same-user-unconfined",
-                "network": "ambient-unrestricted", "output": "provider-context",
-            }
-            policy_path.write_text(json.dumps(policy))
-            subprocess.run(
-                [str(BINARY), "--db", str(db), "grant-process-workspace", root, scope, "--confirm"],
-                check=True, capture_output=True, timeout=8,
-            )
-            effect_grants = rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind")
-            for options, marker in [
-                (("--process-workspace", scope, "--process-policy", str(policy_path)), "explicit process-only remains scripted"),
-                (("--read-workspace", scope, "--write-workspace", scope, "--process-workspace", scope, "--process-policy", str(policy_path)), "explicit read-write-process remains scripted"),
-            ]:
-                session = Session(db, *options)
-                try:
-                    session.ready()
-                    session.send(marker)
-                    session.wait(lambda: rows(db, "SELECT id FROM messages WHERE content=?", ("Echo: " + marker,)), marker)
-                    session.send("/quit")
-                    session.stop()
-                    session.assert_restored()
-                finally:
-                    session.close()
-                assert not rows(db, "SELECT id FROM agents WHERE state='waiting_approval'")
-                assert rows(db, "SELECT agent_id,scope,epoch FROM workspace_grants ORDER BY agent_id") == grants
-                assert rows(db, "SELECT agent_id,kind,scope,epoch FROM effect_grants ORDER BY agent_id,kind") == effect_grants
-            other_scope = json.loads(subprocess.run(
-                [str(BINARY), "--db", str(db), "register-workspace", str(workspace), "--confirm"],
-                check=True, capture_output=True, text=True, timeout=8,
-            ).stdout)["scope"]
-            assert scope != other_scope  # same physical root is NOT the same opaque ID
-            bad_policy = Path(directory) / "unsupported-private-policy.json"
-            bad_policy.write_text(json.dumps({**policy, "network": "no-network"}))
-            process_rejections = [
-                ("--process-workspace", scope),
-                ("--process-policy", str(policy_path)),
-                ("--process-workspace", "missing-scope", "--process-policy", str(policy_path)),
-                ("--process-workspace", scope, "--process-policy", str(bad_policy)),
-                ("--process-workspace", scope, "--process-policy", "relative-private-policy"),
-                ("--read-workspace", other_scope, "--process-workspace", scope, "--process-policy", str(policy_path)),
-                ("--write-workspace", other_scope, "--process-workspace", scope, "--process-policy", str(policy_path)),
-                ("--read-workspace", scope, "--write-workspace", scope, "--process-workspace", other_scope, "--process-policy", str(policy_path)),
-                ("--process-workspace", scope, "--process-policy", str(policy_path)),  # root replaced below
-            ]
-            workspace.rename(Path(directory) / "moved-workspace")
-            workspace.mkdir()
-            rejected_scope = scope
-        else:
-            # macOS has no confined backend yet; do not imply registered parity.
-            rejected_scope = "missing-scope"
-            process_rejections = [
-                ("--process-workspace", "missing-scope", "--process-policy", "/missing-policy.json"),
-                ("--process-workspace", "missing-scope"),
-                ("--process-policy", "/missing-policy.json"),
-            ]
 
-        for options in process_rejections + [
-            ("--read-workspace", rejected_scope),
-            ("--write-workspace", rejected_scope),
-            ("--read-workspace", rejected_scope, "--write-workspace", rejected_scope),
-            ("--read-workspace", "different-scope", "--write-workspace", rejected_scope),
-        ]:
-            session = Session(db, *options)
-            try:
-                session.stop()
-                assert session.process.returncode != 0, "invalid scope must reject startup"
-                assert termios.tcgetattr(session.slave) == session.original, "rejection changed terminal settings"
-                assert b"\x1b[?1049h" not in session.output, "rejection entered alternate screen"
-                assert b"Transcript" not in session.output, "rejection drew a frontend frame"
-            finally:
-                session.close()
-    print("PASS: PTY navigation, delegation, input, steering, cancellation, crash/retry, restoration and explicit Read/Write/Process proposal startup/rejection")
+    print(
+        "PASS: PTY input navigation/targeting, picker-safe /direct and /resume, paused startup, "
+        "conversation-only scheduling, steering/cancel, crash reopen without replay, and terminal restoration"
+    )
 
 
 if __name__ == "__main__":

@@ -1,12 +1,18 @@
 # Demi implementation tickets
 
-This index separates current implementation work from archived, completed tickets. Ticket status is authoritative in each ticket and changes only after implementation and validation. Start with [STATUS.md](../../STATUS.md), then select a dependency-ready item. The accepted target contract is [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md); it describes direction, not delivered runtime behavior.
+This index separates current implementation work from archived, completed tickets. Ticket status is authoritative in each ticket: mark work In progress when implementation begins, and mark Done only after observed implementation and validation evidence. Start with [STATUS.md](../../STATUS.md), then select a dependency-ready item. [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) defines the accepted target contract; the current partial implementation and acceptance state are recorded in STATUS, not implied by the design.
 
 ## Active — In progress
 
 | Ticket | Work | Status |
 |---|---|---|
 | [DMI-015](DMI-015-mvp-coding-workflow.md) | Rebased MVP gate: deliver and test the ADR-0005 vertical workflow | In progress |
+| [DMI-031](DMI-031-native-tool-trust-policy.md) | Native core trust/role policy | In progress |
+| [DMI-033](DMI-033-model-pool-and-session-defaults.md) | Eligible model pool and session defaults | In progress |
+| [DMI-035](DMI-035-native-file-tools.md) | Useful native file tools | In progress |
+| [DMI-036](DMI-036-unix-shell-and-output-artifacts.md) | Ordinary Unix shell and ephemeral output artifacts | In progress |
+| [DMI-040](DMI-040-lazy-skills-and-prompts.md) | Automatic lazy skills and prompt discovery | In progress |
+| [DMI-041](DMI-041-slash-command-discovery.md) | Contextual slash-command discovery | In progress |
 
 The previously accepted offline workflow and resource-consumer evidence remains historical evidence for its original implementation. The old missing-key manual-provider gate is not the next action and does not authorize live testing of the redesigned workflow. DMI-015 requires a new deterministic end-to-end vertical test after DMI-031–042 land; any later live-provider smoke requires separate, current authorization.
 
@@ -14,20 +20,14 @@ The previously accepted offline workflow and resource-consumer evidence remains 
 
 | Ticket | Work | Status |
 |---|---|---|
-| [DMI-031](DMI-031-native-tool-trust-policy.md) | Native tool trust policy and transition boundary | Planned |
 | [DMI-032](DMI-032-emissary-delegation-and-advisors.md) | Foreground emissary, delegation, advisors, worker limits | Planned |
-| [DMI-033](DMI-033-model-pool-and-session-defaults.md) | Eligible model pool and session defaults | Planned |
 | [DMI-034](DMI-034-jj-workspace-coordination.md) | jj workspace coordination | Planned |
-| [DMI-035](DMI-035-native-file-tools.md) | Useful native file tools | Planned |
-| [DMI-036](DMI-036-unix-shell-and-output-artifacts.md) | Ordinary Unix shell and ephemeral output artifacts | Planned |
 | [DMI-037](DMI-037-conversation-tree.md) | Branch-aware conversation tree | Planned |
 | [DMI-038](DMI-038-automatic-context-compaction.md) | Automatic branch-relative compaction | Planned |
 | [DMI-039](DMI-039-interruption-recovery-ui.md) | Paused-session interruption/recovery UI | Planned |
-| [DMI-040](DMI-040-lazy-skills-and-prompts.md) | Automatic lazy skills and prompt discovery | Planned |
-| [DMI-041](DMI-041-slash-command-discovery.md) | Contextual slash-command discovery | Planned |
 | [DMI-042](DMI-042-tui-first-cli-retirement.md) | TUI-first CLI and legacy workflow retirement | Planned |
 
-DMI-033 (model registry/defaults) and DMI-041 (command picker) are independently startable against existing APIs. DMI-015 depends on all DMI-031–042 and is the integration/acceptance gate, not a prerequisite for their implementation. The dependency summary is:
+DMI-031, DMI-033, DMI-035, DMI-036, DMI-040, and DMI-041 are in progress. The native policy/files/shell and command-picker implementations are present but still need parent review/acceptance; DMI-040 work has started but no delivery is claimed. DMI-033 preset configuration is implemented, but per-assignment TUI routing/orchestration is not wired. DMI-032, DMI-034, DMI-037–039, and DMI-042 remain planned. DMI-015 depends on all DMI-031–042 and is the integration/acceptance gate, not a prerequisite for their implementation. The dependency summary is:
 
 ```text
 031 -> 032

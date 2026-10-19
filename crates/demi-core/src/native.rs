@@ -49,6 +49,8 @@ pub enum NativeToolError {
     Cancelled,
     Limit,
     Unavailable,
+    Permission,
+    Io,
 }
 
 pub(crate) fn is_read(name: &str) -> bool {
@@ -124,7 +126,7 @@ pub(crate) fn result_text(result: NativeToolResult, call_id: &str) -> String {
         NativeToolResult::Output(_) => json!({"error":"limit"}).to_string(),
         NativeToolResult::Error(error) => json!({"error":match error {
             NativeToolError::Denied => "denied", NativeToolError::InvalidArguments => "invalid_arguments",
-            NativeToolError::Cancelled => "cancelled", NativeToolError::Limit => "limit", NativeToolError::Unavailable => "unavailable",
+            NativeToolError::Cancelled => "cancelled", NativeToolError::Limit => "limit", NativeToolError::Unavailable => "unavailable", NativeToolError::Permission => "permission", NativeToolError::Io => "io",
         }}).to_string(),
     }
 }

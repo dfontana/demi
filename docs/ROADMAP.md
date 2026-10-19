@@ -1,16 +1,21 @@
 # Demi roadmap and work index
 
-Read [STATUS.md](../STATUS.md), then the selected ticket and its design references. [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) is the accepted replacement product contract; [architecture](ARCHITECTURE.md) and [security](SECURITY.md) distinguish that target from shipped behavior. [BOOTSTRAP-CONTRACT.md](BOOTSTRAP-CONTRACT.md) and [LEGACY-CLI.md](LEGACY-CLI.md) remain current-code references, not requirements to preserve obsolete administration UX.
+Read [STATUS.md](../STATUS.md), then the selected ticket and its design references. [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) is the accepted replacement product contract; [architecture](ARCHITECTURE.md) and [security](SECURITY.md) distinguish that target from shipped behavior. [BOOTSTRAP-CONTRACT.md](BOOTSTRAP-CONTRACT.md) describes legacy implementation behavior; [LEGACY-CLI.md](LEGACY-CLI.md) preserves historical commands and explicitly marks retired TUI flags as non-runnable. Neither is a requirement to preserve obsolete administration UX.
 
-**This revision changes planning/documentation and removes a redundant experiment, not runtime behavior.** The native trust policy, emissary, useful shell/file tools, tree, paused reopen, and automatic compaction are not yet implemented. Phase 1 remains open. No new live provider or credential authorization is implied.
+**Historical scope:** the 2026-10-18 cleanup revision changed planning/documentation and removed a redundant experiment, not runtime behavior. A later implementation wave has since added partial ADR-0005 product behavior and native tools; see the current status below. Phase 1 remains open. No new live-provider or credential authorization is implied.
 
-**Host scope: Linux and macOS only. Windows is out of scope.** Current native filesystem/Process validation is Linux-only; existing macOS gaps remain fail-closed until their replacement adapters are implemented and tested. Core MSRV remains Rust 1.89; application/adapters and the retained Wasmtime workspace are validated on 1.96.1.
+**Host scope: Linux and macOS only. Windows is out of scope.** Historical registered-workspace filesystem/Process validation is Linux-only; replacement native file/shell behavior on macOS is unvalidated, with no parity claim. Core MSRV remains Rust 1.89; application/adapters and the retained Wasmtime workspace are validated on 1.96.1.
 
-## Current state — Foundation validated
+## Current state — ADR-0005 implementation in progress
 
 - **DMI-001–014: Done and [archived](tickets/done/README.md)** for their original bounded scopes. Durable SQLite intent/results, in-process scheduling, provider plumbing, tool-call pairing, native read/edit/Process experiments, explicit summaries/resources, and local Client APIs are delivered foundations—not the redesigned MVP.
-- **DMI-015: In progress.** Its prior five-test offline workflow gate remains historical evidence. The ticket now validates the ADR-0005 vertical after DMI-031–042; the old missing-key/manual approval workflow is held, not the next action.
-- **DMI-031–042: Planned.** These are the bounded implementation path, with design contracts and deterministic offline acceptance before redesigned live acceptance.
+- **DMI-015: In progress.** Its prior offline workflow gate remains historical. The redesigned integrated workflow and acceptance are still open; the old missing-key/manual approval workflow is held, not the next action.
+- **DMI-031: In progress.** Native role/policy implementation is present. Worker-reported R1–R3 fixes and 254 core tests are not parent-observed validation; adapter review fixes remain pending: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback.
+- **DMI-035 and DMI-036: In progress.** Ordinary native file and shell implementations are present; parent review and acceptance are pending.
+- **DMI-033: In progress.** Eligible-model pool/default-cheap preset configuration is implemented, but TUI per-assignment routing/orchestration is not wired; the CLI uses one fixed provider/model selection.
+- **DMI-041: In progress.** The contextual slash picker and visible mode/input target are implemented; parent acceptance remains pending.
+- **DMI-040: In progress.** Conventional resource-discovery work has started; no delivered DMI-040 implementation is claimed yet.
+- **DMI-032, DMI-034, DMI-037–039, DMI-042: Planned.** DMI-032 has not started. The TUI-specific legacy workspace/process flags and `/code`, `/fanout`, `/spawn` parser paths have been removed as part of the breaking replacement; this is not completion of DMI-042, whose legacy owner CLI retirement remains open. DMI-015 is the integrated gate and remains In progress.
 - **DMI-016–030: Planned.** Their contracts/dependencies have been reconciled with the new native policy; alternative clients, self-hosting and production extensions remain later work.
 - Rig's standalone source, lockfile and CI lane are retired after comparison with production provider fixtures; [findings](research/rig-spike.md) remain historical. The [Wasmtime proof](research/wasmtime-spike.md) and its CI lane remain because no production component host supersedes them.
 
@@ -22,29 +27,29 @@ See the [ticket index](tickets/README.md) for the complete active/archive split 
 
 Original DMI-001–003 delivered a reproducible scripted kernel/TUI and crash/control validation. DMI-004–014 extended that foundation within explicitly bounded contracts. Their Done status is preserved; replacement work is tracked separately rather than rewriting completed acceptance.
 
-**Archive:** [DMI-001–014](tickets/done/README.md). Historical native permissions, approval dispatch and operator closure are current implementation details to migrate safely, not the intended user interaction.
+**Archive:** [DMI-001–014](tickets/done/README.md). Historical native permissions, approval dispatch and operator closure remain shipped implementation details, not the intended user interaction or compatibility requirements for the replacement.
 
 ### 1. MVP — low-friction TUI coding agent (in progress)
 
-The foreground emissary stays conversationally available while in-process workers perform substantive tasks. Ordinary native work uses the OS user's authority without per-action approvals; the default emissary's restricted palette is a role boundary, not a sandbox. Direct-work mode and model/worker-limit overrides are session-only. Preserve durable intent, honest uncertainty, ordering and fencing while replacing operator rituals.
+The foreground emissary stays conversationally available while in-process workers perform substantive tasks. Ordinary native work uses the OS user's authority without per-action approvals; the default emissary's restricted palette is a role boundary, not a sandbox. Direct-work mode and model/worker-limit overrides are session-only. Preserve durable intent, honest uncertainty, ordering and fencing while replacing operator rituals. This is a breaking MVP replacement: old CLI/API/database/config compatibility and migration are not gates; unsupported old formats may require new disposable state, never automatic deletion or reinterpretation of old approvals as authorization.
 
 | Ticket | Bounded work | Status |
 |---|---|---|
-| [DMI-031](tickets/DMI-031-native-tool-trust-policy.md) | Native trust/role policy and safe legacy transition | Planned |
-| [DMI-033](tickets/DMI-033-model-pool-and-session-defaults.md) | Eligible models, explicit default/cheap presets and TUI overrides | Planned |
+| [DMI-031](tickets/DMI-031-native-tool-trust-policy.md) | Native trust/role policy | In progress |
+| [DMI-033](tickets/DMI-033-model-pool-and-session-defaults.md) | Eligible models, explicit default/cheap presets and TUI overrides | In progress |
 | [DMI-032](tickets/DMI-032-emissary-delegation-and-advisors.md) | Available foreground, worker reuse, full-tool advisors and admission limits | Planned |
-| [DMI-035](tickets/DMI-035-native-file-tools.md) | Useful ordinary-authority read/create/edit/search tools | Planned |
-| [DMI-036](tickets/DMI-036-unix-shell-and-output-artifacts.md) | Unix shell, inherited environment, optional deadline and uncapped ephemeral logs | Planned |
+| [DMI-035](tickets/DMI-035-native-file-tools.md) | Useful ordinary-authority read/create/edit/search tools | In progress |
+| [DMI-036](tickets/DMI-036-unix-shell-and-output-artifacts.md) | Unix shell, inherited environment, optional deadline and uncapped ephemeral logs | In progress |
 | [DMI-034](tickets/DMI-034-jj-workspace-coordination.md) | Delegated jj-only workspace ownership/integration | Planned |
 | [DMI-037](tickets/DMI-037-conversation-tree.md) | Branch navigation and execution-activation fencing | Planned |
 | [DMI-038](tickets/DMI-038-automatic-context-compaction.md) | Automatic source-bound compaction and `/compact` | Planned |
 | [DMI-039](tickets/DMI-039-interruption-recovery-ui.md) | Paused reopen; Retry, Stop or agent-led investigation | Planned |
-| [DMI-040](tickets/DMI-040-lazy-skills-and-prompts.md) | Automatic text discovery, lazy skill bodies and editor templates | Planned |
-| [DMI-041](tickets/DMI-041-slash-command-discovery.md) | Contextual slash picker with insert-before-execute behavior | Planned |
+| [DMI-040](tickets/DMI-040-lazy-skills-and-prompts.md) | Automatic text discovery, lazy skill bodies and editor templates | In progress |
+| [DMI-041](tickets/DMI-041-slash-command-discovery.md) | Contextual slash picker with insert-before-execute behavior | In progress |
 | [DMI-042](tickets/DMI-042-tui-first-cli-retirement.md) | Retire public administration only after TUI replacements work | Planned |
 | [DMI-015](tickets/DMI-015-mvp-coding-workflow.md) | Integrated redesigned coding/delegation/recovery acceptance | In progress — implementation dependencies open |
 
-**MVP exit:** deterministic TUI/runtime fixtures prove the integrated inspect → delegate/edit → shell/test → report workflow, conversational foreground availability, limits, branches, compaction and interruption recovery. No native grant/approval/dispatch/ledger-ID/call-repair rituals in normal use. Preserve old uncertainty when retrying as a new attempt. Run any later live acceptance only with fresh bounded authorization and disposable data; no live/key gate is authorized by this cleanup. See DMI-015 for the actual gate.
+**MVP exit:** deterministic TUI/runtime fixtures prove the integrated inspect → delegate/edit → shell/test → report workflow, conversational foreground availability, limits, branches, compaction and interruption recovery. No native grant/approval/dispatch/ledger-ID/call-repair rituals in normal use. Preserve old uncertainty when retrying as a new attempt. Backward compatibility with old CLI/API/database/config formats and old-schema conversion are not MVP gates; unsupported old state may require new disposable state, but is never automatically deleted or treated as authorization. Any later live acceptance requires fresh bounded authorization and disposable data. See DMI-015 for the actual gate.
 
 ### 2. Self-host — dogfood Demi on Demi (planned; after MVP)
 
@@ -94,11 +99,12 @@ Ticket-level dependency lists are authoritative; the complete graph is acyclic. 
 018,028,029 -> 030
 ```
 
-DMI-031 and DMI-033 can start now; DMI-041 can proceed independently. Tooling and orchestration may be split across disjoint ownership after shared contracts settle. Preserve foreground capacity; advisors count toward worker/fan-out limits. Separate jj workspaces require an existing jj repository and are not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.
+DMI-031/033/035/036/040/041 are in progress; DMI-032, DMI-034, DMI-037–039, and DMI-042 remain planned. The native tools/policy implementation needs parent review and validation before acceptance; DMI-032 has not started and must wire model assignment/routing rather than treating preset configuration as orchestration. DMI-040 has started but has no delivered implementation claim. Preserve foreground capacity; advisors count toward worker/fan-out limits. Separate jj workspaces require an existing jj repository and are not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.
 
 ## Next-session handoff
 
-1. Read [STATUS](../STATUS.md), [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md), [DMI-031](tickets/DMI-031-native-tool-trust-policy.md) and its architecture/security references. Start with a bounded native policy/role/migration design and implementation slice, including deterministic migration tests proving pending legacy approvals/interrupted work never execute automatically.
-2. DMI-033/model configuration and DMI-041/slash discovery are independent parallel candidates. Do not implement the whole redesign in one revision.
-3. Use Rust 1.96.1 workspace validation, independent Rust 1.89 core tests, disposable fixtures and the retained Wasmtime suite where affected. Never run live providers, inspect credentials or operate on a real user workspace without explicit authorization.
-4. Update tickets, this roadmap and STATUS together after observed evidence. The former DMI-015 key remediation/manual smoke is held history, not the next action. Do not advance Self-host or claim MVP completion until the redesigned acceptance passes.
+1. Finish the DMI-031 adapter review fixes (R1 FIFO handling, R2 permissions, R3 file-descriptor fallback), then perform parent review and validation for DMI-031/035/036. Worker test/review reports are not parent evidence.
+2. Start DMI-032 and wire DMI-033's eligible model pool/presets into TUI assignment and routing; complete and review the DMI-040 conventional-resource implementation. Keep DMI-041 In progress until parent acceptance.
+3. Continue DMI-034, DMI-037–039, and DMI-042 as planned. DMI-015 remains the integrated acceptance gate and must validate the full deterministic offline workflow after its dependencies land.
+4. Use Rust 1.96.1 workspace validation, independent Rust 1.89 core tests, disposable fixtures and the retained Wasmtime suite where affected. Never run live providers, inspect credentials or operate on a real user workspace without explicit authorization. Validate same-version restart/recovery correctness; do not add legacy migration or compatibility gates.
+5. Keep roadmap and STATUS aligned with observed implementation evidence. The former DMI-015 key remediation/manual smoke is historical, not the next action. Do not advance Self-host or claim MVP completion until the redesigned acceptance passes.

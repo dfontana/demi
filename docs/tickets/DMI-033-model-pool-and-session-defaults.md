@@ -1,7 +1,7 @@
 # DMI-033 — Eligible model pool and session defaults
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** Planned
+- **Status:** In progress
 - **Depends on:** [DMI-006](done/DMI-006-verified-streaming-provider.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0004](../decisions/0004-dependency-reuse-and-rig-gate.md), [Architecture](../ARCHITECTURE.md)
 
@@ -12,6 +12,10 @@ Provide a host-owned snapshot of models Demi can actually use, and explicit conf
 Resolve canonical or fuzzy user-requested model identities against the eligible snapshot. Support requested thinking and minimum-context constraints where the selected adapter/model supports them. An explicit model request must be honored exactly within those constraints or receive a clear unavailable/unsatisfied result; never invent a model or silently substitute an expensive fallback. Automatic ordinary delegation uses only the configured default or cheap preset. A session-default change applies to subsequent emissary turns and future workers assigned the default; existing workers keep their chosen model and in-flight requests do not change.
 
 Ranking based on model IDs may be used only as a documented heuristic for relative selection, not measured quality or price. The cheap preset is explicit configuration, not a relative `lower` ranking query. Define fallback behavior for unfamiliar IDs and keep provider support honest.
+
+## Implementation progress — 2026-10-19
+
+The eligible model-pool and configured default/cheap preset support is implemented. The model CLI test mismatch was fixed. The TUI does not yet use the pool for per-assignment model selection or model-router/orchestration behavior; the current CLI TUI launch selects one fixed provider/model. DMI-032 has not started. Keep DMI-033 In progress until the required TUI/session/assignment behavior is wired and parent-validated.
 
 ## Acceptance
 

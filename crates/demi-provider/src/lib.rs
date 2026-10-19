@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions transport via Rig's low-level stream/fold only.
 //! No Rig agent, tool executor, retry loop, database access, or arbitrary endpoint in production.
 mod json;
+pub mod model_pool;
 mod transport;
 
 use std::{

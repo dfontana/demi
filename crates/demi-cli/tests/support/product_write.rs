@@ -360,22 +360,9 @@ async fn output_failure_can_follow_real_product_commit_and_does_not_authorize_re
 }
 
 #[tokio::test]
-async fn actual_tui_write_startup_reconstructs_compatible_registration_before_provider_and_recovery()
- {
+async fn tui_rejects_retired_scope_flags_without_recovering_or_reinterpreting_saved_effects() {
     let f = Fixture::new().await;
     let store = open(&f.db).await;
-    let same_root_other = registration::register(&store, &f.root, vec![])
-        .await
-        .unwrap()
-        .scope;
-    let reg = store.registered_workspace(&f.scope).await.unwrap();
-    let mut bad: Value = serde_json::from_str(&reg.descriptor).unwrap();
-    bad["version"] = json!(999);
-    let unsupported = store
-        .register_workspace(&reg.root, &bad.to_string())
-        .await
-        .unwrap()
-        .scope;
     let running = ready_root(&store, "not-recovered").await;
     let work = store.claim(&running).await.unwrap().unwrap();
     store
@@ -402,60 +389,38 @@ async fn actual_tui_write_startup_reconstructs_compatible_registration_before_pr
         .start_invocation("independent provider running @87")
         .await
         .unwrap();
-    let before = json!({"agents":store.agents().await.unwrap(), "events":store.events(0,1000).await.unwrap(), "records":records(&store,&running).await});
+    let before = json!({
+        "agents": store.agents().await.unwrap(),
+        "events": store.events(0, 1000).await.unwrap(),
+        "records": records(&store, &running).await
+    });
     drop(store);
-    let startup = |write: &str, read: Option<&str>, provider_args: &[&str]| {
-        let mut args = vec!["tui", "--write-workspace", write];
-        if let Some(read) = read {
-            args.extend(["--read-workspace", read]);
-        }
-        args.extend(provider_args);
-        f.cli_output(&args, b"")
-    };
+
     for args in [
-        vec!["--provider", "openai"],
-        vec!["--provider", "openai", "--model", "offline"],
-        vec!["--model", "private-model\x1b[31m"],
+        vec!["tui", "--read-workspace", "private-scope"],
+        vec!["tui", "--write-workspace", "private-scope"],
+        vec![
+            "tui",
+            "--process-workspace",
+            "private-scope",
+            "--process-policy",
+            "private-policy",
+        ],
     ] {
-        for (write, read) in [
-            ("unknown-private-scope", None),
-            (unsupported.as_str(), None),
-            (f.scope.as_str(), Some(same_root_other.as_str())),
-        ] {
-            let expected = if read.is_some() {
-                "Error: workspace startup scopes must match\n"
-            } else {
-                "Error: workspace startup validation failed\n"
-            };
-            failure(startup(write, read, &args), expected);
-        }
+        failure(
+            f.cli_output(&args, b""),
+            "invalid tui arguments; use tui --help\n",
+        );
     }
-    failure(
-        startup(&f.scope, None, &["--provider", "openai"]),
-        "Error: --provider openai requires --model MODEL\n",
-    );
-    failure(
-        startup(
-            &f.scope,
-            Some(&f.scope),
-            &["--provider", "openai", "--model", "offline"],
-        ),
-        "Error: OpenAI configuration unavailable: set OPENAI_API_KEY and a valid --model (no credential is printed)\n",
-    );
-    fs::rename(&f.root, f.temp.path().join("moved-root")).unwrap();
-    fs::create_dir(&f.root).unwrap();
-    failure(
-        startup(
-            &f.scope,
-            None,
-            &["--provider", "openai", "--model", "offline"],
-        ),
-        "Error: workspace startup validation failed\n",
-    );
+
     let store = open(&f.db).await;
     assert_eq!(
-        json!({"agents":store.agents().await.unwrap(), "events":store.events(0,1000).await.unwrap(), "records":records(&store,&running).await}),
+        json!({
+            "agents": store.agents().await.unwrap(),
+            "events": store.events(0, 1000).await.unwrap(),
+            "records": records(&store, &running).await
+        }),
         before,
-        "no recovery, scheduling or frontend root creation before startup validation/provider construction"
+        "retired options do not open a runtime, recover, schedule, create a TUI root, or adopt legacy effects"
     );
 }

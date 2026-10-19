@@ -13,6 +13,7 @@ fn native_outcome(db: &rusqlite::Connection, id: &str) -> Result<Option<NativeCa
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let published = db.query_row("SELECT EXISTS(SELECT 1 FROM native_calls n JOIN messages m ON m.agent_id=n.agent_id WHERE n.invocation_id=?1 AND m.role='tool_result' AND json_extract(m.content,'$.call_id')=n.call_id)",[id],|r|r.get::<_,bool>(0))?;
     Ok(row.map(|(call_id, result, recovery_evidence)| {
         let error = result
             .as_deref()
@@ -26,12 +27,15 @@ fn native_outcome(db: &rusqlite::Connection, id: &str) -> Result<Option<NativeCa
                         | "cancelled"
                         | "limit"
                         | "unavailable"
+                        | "permission"
+                        | "io"
                         | "tool_round_limit"
                         | "interrupted"
                 )
             });
         NativeCallOutcome {
             call_id,
+            published,
             status: if result.is_none() {
                 "pending"
             } else if error.is_some() {
@@ -320,6 +324,7 @@ impl Store {
                 authority.generation,
             )),
             false,
+            None,
         )
         .await
     }
@@ -348,8 +353,24 @@ impl Store {
                 authority.generation,
             )),
             true,
+            None,
         )
         .await
+    }
+
+    pub(super) async fn finish_native_task_provider_inner(
+        &self,
+        run: crate::native_policy::NativeRun,
+        id: &str,
+        response: ProviderResponse,
+    ) -> Result<bool> {
+        ensure!(
+            crate::native_policy::valid_proposal(&response),
+            "invalid native proposal"
+        );
+        let text = response.text.clone();
+        self.finish_provider_inner(id, &text, false, Some(response), None, false, Some(run))
+            .await
     }
 
     /// Trusted native compatibility API. It cannot dispatch model control proposals.
@@ -360,10 +381,11 @@ impl Store {
         waiting_input: bool,
         response: Option<ProviderResponse>,
     ) -> Result<bool> {
-        self.finish_provider_inner(id, text, waiting_input, response, None, false)
+        self.finish_provider_inner(id, text, waiting_input, response, None, false, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)] // Closed legacy and ordinary-native routes share atomic provider finalization.
     async fn finish_provider_inner(
         &self,
         id: &str,
@@ -372,6 +394,7 @@ impl Store {
         response: Option<ProviderResponse>,
         authority: Option<(String, String, i64)>,
         native_enabled: bool,
+        native_run: Option<crate::native_policy::NativeRun>,
     ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(text, 65536, "reply")?;
@@ -426,6 +449,9 @@ impl Store {
                 ensure!(authority.as_ref().is_some_and(|(run,agent,generation)| run == &entry.intent.run_id && agent == &entry.intent.agent_id && *generation == entry.intent.generation), "run_authority_required");
                 ensure!(!waiting_input, "native call cannot request legacy input");
                 native::commit(&tx, &entry.intent, r)?;
+            } else if let (Some(run), Some(response)) = (&native_run, &response) {
+                ensure!(!waiting_input && entry.intent.class == EffectClass::ProviderBillable, "native provider invocation required");
+                native_policy::commit(&tx, &entry.intent, response, run)?;
             } else {
                 finish_tx(&tx, &entry.intent.agent_id, &entry.intent.run_id, &text, waiting_input,
                     response.as_ref().is_some_and(|r| !r.tool_calls.is_empty()))?;

@@ -410,7 +410,8 @@ impl Store {
                             identity: Arc::clone(&identity),
                             run_id: run.clone(),
                             agent_id: agent.clone(),
-                            generation
+                            generation,
+                            native_role: std::sync::Mutex::new(None),
                         }
                     )?,
                     "stale approval run"

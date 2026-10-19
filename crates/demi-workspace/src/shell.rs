@@ -1,0 +1,1431 @@
+//! Ordinary Unix shell execution for trusted native worker tasks.
+//!
+//! Commands run as `/bin/sh -c` with the launcher's complete environment and the
+//! host-assigned cwd. This is ambient OS-user authority, not a sandbox. Output is
+//! captured without a size cap into mode-0600 files in a mode-0700 `/tmp` directory.
+//! The model receives stdout then stderr, not a claim of cross-stream ordering; live
+//! bytes are not forwarded. Each stream returns up to 512 raw bytes from each edge,
+//! with `... [N bytes omitted] ...` between them when more than 1024 bytes were
+//! captured. Short streams appear once and snippets use UTF-8-lossy decoding. Omitted
+//! timeout means no deadline. Cancellation/timeout sends TERM, then KILL after 250 ms;
+//! neither rolls back effects nor guarantees cleanup of escaped descendants.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::anyhow;
+use async_trait::async_trait;
+use demi_core::{
+    Store,
+    native::{MAX_OUTPUT_BYTES, NativeToolError, NativeToolResult},
+    native_policy::{
+        MAX_PROPOSAL_BYTES, NativeAccess, NativeStop, NativeTaskHost, NativeTool,
+        NativeToolDispatch,
+    },
+    provider::{ProposedToolCall, ToolDefinition},
+};
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+const TOOL_NAME: &str = "shell";
+const MAX_ARGUMENT_BYTES: usize = 4 * 1024;
+// Leaves room in the core's 8 KiB full-proposal envelope for JSON escaping and metadata.
+const MAX_COMMAND_BYTES: usize = 512;
+/// Per edge, per stream. A short stream (at most twice this) is returned once.
+const EXCERPT_EDGE_BYTES: usize = 512;
+const EXCERPT_SHORT_BYTES: usize = EXCERPT_EDGE_BYTES * 2;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const LIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const TERM_GRACE: Duration = Duration::from_millis(250);
+const STOP_NONE: u8 = 0;
+const STOP_CANCELLED: u8 = 1;
+const STOP_FENCED: u8 = 2;
+const STOP_STORE_UNAVAILABLE: u8 = 3;
+
+#[cfg(all(test, target_os = "linux"))]
+static FORCE_CLOSE_RANGE_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Executes shell commands only in this explicitly assigned directory.
+pub struct ShellHost {
+    cwd: PathBuf,
+}
+
+impl ShellHost {
+    /// Construct a host for a fixed assigned cwd; model arguments cannot rebind it.
+    pub fn new(cwd: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let cwd = fs::canonicalize(cwd.into())
+            .map_err(|_| anyhow!("shell working directory unavailable"))?;
+        if !cwd.is_dir() {
+            return Err(anyhow!("shell working directory unavailable"));
+        }
+        Ok(Self { cwd })
+    }
+
+    /// The ordinary shell tool is always Work: the emissary cannot receive it.
+    pub fn tools() -> Vec<NativeTool> {
+        vec![NativeTool {
+            definition: ToolDefinition {
+                name: TOOL_NAME.into(),
+                description: format!("Run ordinary /bin/sh command text (up to 512 UTF-8 bytes) in the host-assigned cwd. The complete provider proposal is also limited by the core to {MAX_PROPOSAL_BYTES} bytes, including its JSON envelope and escaping. The full launch environment is inherited. This is ambient user authority, not a sandbox. Optional timeout_seconds has no default."),
+                parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","maxLength":512},"timeout_seconds":{"type":"integer","minimum":1}},"required":["command"]}"#.into(),
+            },
+            access: NativeAccess::Work,
+        }]
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellArguments {
+    command: String,
+    timeout_seconds: Option<u64>,
+}
+
+fn parse_arguments(call: &ProposedToolCall) -> Result<ShellArguments, NativeToolError> {
+    if call.name != TOOL_NAME || call.arguments_json.len() > MAX_ARGUMENT_BYTES {
+        return Err(NativeToolError::InvalidArguments);
+    }
+    let arguments: ShellArguments = serde_json::from_str(&call.arguments_json)
+        .map_err(|_| NativeToolError::InvalidArguments)?;
+    if arguments.command.len() > MAX_COMMAND_BYTES
+        || arguments.command.contains('\0')
+        || arguments.timeout_seconds == Some(0)
+    {
+        return Err(NativeToolError::InvalidArguments);
+    }
+    Ok(arguments)
+}
+
+#[async_trait]
+impl NativeTaskHost for ShellHost {
+    async fn execute(
+        &self,
+        store: &Store,
+        dispatch: &NativeToolDispatch,
+        stop: NativeStop,
+    ) -> anyhow::Result<NativeToolResult> {
+        let arguments = match parse_arguments(dispatch.call()) {
+            Ok(arguments) => arguments,
+            Err(error) => return Ok(NativeToolResult::Error(error)),
+        };
+        if stop.is_requested() {
+            return Ok(NativeToolResult::Error(NativeToolError::Cancelled));
+        }
+        match store.native_tool_live(dispatch).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(NativeToolResult::Error(NativeToolError::Denied)),
+            Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
+        }
+
+        // This join guard is deliberately not a Tokio spawn_blocking handle: dropping
+        // the host future requests process cleanup and synchronously joins the worker.
+        let requested_stop = Arc::new(AtomicU8::new(STOP_NONE));
+        let worker_stop = Arc::clone(&requested_stop);
+        let native_stop = stop.clone();
+        let command = arguments.command;
+        let timeout_seconds = arguments.timeout_seconds;
+        let cwd = self.cwd.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let join = match thread::Builder::new()
+            .name("demi-shell-runner".into())
+            .spawn(move || {
+                let check_stop = || {
+                    if native_stop.is_requested() {
+                        Some(StopRequest::Cancelled)
+                    } else {
+                        stop_request(worker_stop.load(Ordering::Acquire))
+                    }
+                };
+                let result = run_shell_blocking(&cwd, &command, timeout_seconds, check_stop);
+                let _ = sender.send(result);
+            }) {
+            Ok(join) => join,
+            Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
+        };
+        let mut worker = JoinableWorker {
+            join: Some(join),
+            receiver,
+            requested_stop,
+        };
+
+        let mut next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
+        loop {
+            match worker.receiver.try_recv() {
+                Ok(result) => {
+                    if !worker.join() {
+                        return Err(anyhow!("shell worker failed"));
+                    }
+                    return match result {
+                        Ok(result) => Ok(result.into_native_result()),
+                        Err(ShellError::BeforeStart(error)) => {
+                            Ok(NativeToolResult::Error(map_io_error(&error)))
+                        }
+                        Err(ShellError::UnknownOutcome) => {
+                            Err(anyhow!("shell outcome could not be observed"))
+                        }
+                    };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let joined = worker.join();
+                    if !joined {
+                        return Err(anyhow!("shell worker failed"));
+                    }
+                    return Err(anyhow!("shell worker returned no observation"));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+
+            if stop.is_requested() {
+                worker.request(StopRequest::Cancelled);
+            }
+            if Instant::now() >= next_live_check {
+                next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
+                match store.native_tool_live(dispatch).await {
+                    Ok(true) => {}
+                    Ok(false) => worker.request(StopRequest::Fenced),
+                    Err(_) => worker.request(StopRequest::StoreUnavailable),
+                }
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+struct JoinableWorker {
+    join: Option<JoinHandle<()>>,
+    receiver: Receiver<Result<ShellResult, ShellError>>,
+    requested_stop: Arc<AtomicU8>,
+}
+
+impl JoinableWorker {
+    fn request(&self, request: StopRequest) {
+        let value = request.code();
+        let _ = self.requested_stop.compare_exchange(
+            STOP_NONE,
+            value,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn join(&mut self) -> bool {
+        self.join.take().is_none_or(|join| join.join().is_ok())
+    }
+}
+
+impl Drop for JoinableWorker {
+    fn drop(&mut self) {
+        self.request(StopRequest::Cancelled);
+        // Never detach a child or capture pump when the runtime aborts this future.
+        let _ = self.join();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopRequest {
+    Cancelled,
+    Fenced,
+    StoreUnavailable,
+    Timeout,
+    CaptureFailure,
+}
+
+impl StopRequest {
+    fn code(self) -> u8 {
+        match self {
+            Self::Cancelled => STOP_CANCELLED,
+            Self::Fenced => STOP_FENCED,
+            Self::StoreUnavailable => STOP_STORE_UNAVAILABLE,
+            Self::Timeout | Self::CaptureFailure => STOP_NONE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Fenced => "fenced",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::Timeout => "timeout",
+            Self::CaptureFailure => "capture_failure",
+        }
+    }
+}
+
+fn stop_request(code: u8) -> Option<StopRequest> {
+    match code {
+        STOP_CANCELLED => Some(StopRequest::Cancelled),
+        STOP_FENCED => Some(StopRequest::Fenced),
+        STOP_STORE_UNAVAILABLE => Some(StopRequest::StoreUnavailable),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum ShellError {
+    BeforeStart(io::Error),
+    UnknownOutcome,
+}
+
+fn map_io_error(error: &io::Error) -> NativeToolError {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => NativeToolError::Permission,
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+            NativeToolError::InvalidArguments
+        }
+        io::ErrorKind::Interrupted => NativeToolError::Cancelled,
+        _ => NativeToolError::Io,
+    }
+}
+
+struct CaptureFiles {
+    directory: TempDir,
+    stdout: File,
+    stderr: File,
+}
+
+fn create_capture_files() -> io::Result<CaptureFiles> {
+    // `/tmp` is the standard shared Unix temp root; TempDir creates a private 0700
+    // directory, and each file is explicitly created with 0600 permissions.
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::Builder::new()
+        .prefix("demi-shell-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let stdout = create_private_file(&directory.path().join("stdout.log"))?;
+    let stderr = create_private_file(&directory.path().join("stderr.log"))?;
+    Ok(CaptureFiles {
+        directory,
+        stdout,
+        stderr,
+    })
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpError {
+    Read,
+    Write,
+    Sync,
+    Thread,
+}
+
+impl PumpError {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Sync => "sync",
+            Self::Thread => "capture_worker",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PumpResult {
+    bytes_seen: u64,
+    error: Option<PumpError>,
+}
+
+/// Keep draining after a capture write failure so the child cannot block forever on a full pipe.
+fn pump_stream(reader: impl Read, mut writer: impl Write) -> PumpResult {
+    let mut reader = reader;
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut bytes_seen = 0_u64;
+    let mut failure = None;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes_seen = bytes_seen.saturating_add(count as u64);
+                if failure.is_none() && writer.write_all(&buffer[..count]).is_err() {
+                    failure = Some(PumpError::Write);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                failure.get_or_insert(PumpError::Read);
+                break;
+            }
+        }
+    }
+    if failure.is_none() && writer.flush().is_err() {
+        failure = Some(PumpError::Write);
+    }
+    PumpResult {
+        bytes_seen,
+        error: failure,
+    }
+}
+
+fn pump_file(reader: impl Read, mut file: File) -> PumpResult {
+    let mut result = pump_stream(reader, &mut file);
+    if result.error.is_none() && file.sync_all().is_err() {
+        result.error = Some(PumpError::Sync);
+    }
+    result
+}
+
+fn spawn_pump<R: Read + Send + 'static>(
+    name: &'static str,
+    reader: R,
+    file: File,
+) -> io::Result<JoinHandle<PumpResult>> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || pump_file(reader, file))
+}
+
+fn join_pump(handle: Option<JoinHandle<PumpResult>>) -> PumpResult {
+    match handle {
+        Some(handle) => handle.join().unwrap_or(PumpResult {
+            bytes_seen: 0,
+            error: Some(PumpError::Thread),
+        }),
+        None => PumpResult {
+            bytes_seen: 0,
+            error: Some(PumpError::Thread),
+        },
+    }
+}
+
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn pid(&self) -> libc::pid_t {
+        self.child.id() as libc::pid_t
+    }
+
+    fn signal_group(&self, signal: libc::c_int) {
+        if self.reaped {
+            return;
+        }
+        // A missing process group is expected after all its members exit. Never log
+        // command text, environment values, paths, or raw OS error chains.
+        // SAFETY: negative pid selects the child's own process group.
+        unsafe {
+            libc::kill(-self.pid(), signal);
+        }
+    }
+
+    /// Observe exit without reaping so the process-group ID cannot be reused before
+    /// timeout/cancellation cleanup has sent its final signal.
+    fn exited_unreaped(&mut self) -> io::Result<bool> {
+        loop {
+            // SAFETY: siginfo is zero-initialized and waitid writes it for P_PID.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: this waits only for our directly spawned child and uses WNOWAIT.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: waitid initialized siginfo on success.
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                // A process-wide reaper violated exclusive ownership; never signal
+                // this numeric process-group ID after ownership has been lost.
+                self.reaped = true;
+            }
+            return Err(error);
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self.child.wait() {
+            Ok(status) => {
+                self.reaped = true;
+                Ok(status)
+            }
+            Err(error) => {
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    // Do not signal a PID that another process-wide reaper may have reused.
+                    self.reaped = true;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.signal_group(libc::SIGKILL);
+        let _ = self.wait();
+    }
+}
+
+struct ProcessGuard {
+    child: ChildGuard,
+    stdout: Option<JoinHandle<PumpResult>>,
+    stderr: Option<JoinHandle<PumpResult>>,
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        // On every early return/panic, kill the tracked group and join every pump.
+        self.child.kill_and_reap();
+        if let Some(stdout) = self.stdout.take() {
+            let _ = stdout.join();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
+    }
+}
+
+fn ensure_child_reaper() -> io::Result<()> {
+    // A process-wide SIGCHLD handler or SA_NOCLDWAIT can reap our child behind the
+    // adapter, making process-group identity unsafe to signal. Fail before spawning.
+    // SAFETY: sigaction writes an initialized structure and does not change disposition.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: null input requests the current SIGCHLD disposition.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive child wait unavailable",
+        ));
+    }
+    Ok(())
+}
+
+fn descriptor_scan_bound() -> io::Result<Option<libc::c_int>> {
+    // The soft limit is not a bound on already-open descriptors: callers can lower
+    // it while retaining FDs opened earlier. Use the hard limit for the fallback scan.
+    // SAFETY: getrlimit writes the supplied rlimit structure.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: RLIMIT_NOFILE is a valid resource on supported Unix targets.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if limit.rlim_max == libc::RLIM_INFINITY
+        || limit.rlim_max > libc::c_int::MAX as libc::rlim_t
+        || limit.rlim_max < 3
+    {
+        // There is no usable finite fcntl descriptor-number bound. Linux may still
+        // use close_range; any fallback must fail closed rather than scan a guess.
+        return Ok(None);
+    }
+    Ok(Some(limit.rlim_max as libc::c_int))
+}
+
+unsafe fn mark_unrelated_descriptors_cloexec(max_fd: Option<libc::c_int>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // Preserve std's CLOEXEC spawn-error pipe until exec, but close every other
+        // descriptor atomically as the shell image replaces this forked child.
+        #[cfg(test)]
+        let force_fallback = FORCE_CLOSE_RANGE_FALLBACK.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let force_fallback = false;
+        if !force_fallback {
+            // SAFETY: close_range takes an inclusive fd range and no userspace pointers.
+            if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) }
+                == 0
+            {
+                return Ok(());
+            }
+        }
+    }
+    // macOS and older Linux kernels use an fcntl fallback. The finite hard
+    // RLIMIT_NOFILE bound was captured before fork; EBADF is an unused slot.
+    let max_fd = max_fd.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "descriptor fallback has no finite hard limit",
+        )
+    })?;
+    for fd in 3..max_fd {
+        let flags = loop {
+            // SAFETY: F_GETFD reads flags for this descriptor; invalid slots return EBADF.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 {
+                break flags;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::EBADF) {
+                break -1;
+            }
+            return Err(error);
+        };
+        if flags >= 0 {
+            // SAFETY: preserve other descriptor flags while adding FD_CLOEXEC.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn command(cwd: &Path, text: &str) -> io::Result<Command> {
+    ensure_child_reaper()?;
+    let max_fd = descriptor_scan_bound()?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(text)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // `env_clear` is intentionally absent: shell and descendants inherit the full
+    // process environment. pre_exec only uses async-signal-safe Unix syscalls.
+    // SAFETY: the callback is final and performs only setpgid/descriptor-close syscalls.
+    unsafe {
+        command.pre_exec(move || {
+            // SAFETY: setpgid(0, 0) makes this child the leader of a private process group.
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: CLOEXEC marking keeps stdio and the spawn-error pipe intact
+            // through pre_exec, then closes unrelated descriptors on exec.
+            mark_unrelated_descriptors_cloexec(max_fd)?;
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+#[derive(Serialize)]
+struct TerminationReport {
+    requested: Option<&'static str>,
+    observed: &'static str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+}
+
+#[derive(Serialize)]
+struct StreamReport {
+    artifact: String,
+    artifact_status: &'static str,
+    excerpt: String,
+    omitted_bytes: u64,
+    bytes_seen: u64,
+    capture_error: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ShellResult {
+    termination: TerminationReport,
+    elapsed_ms: u64,
+    capture_complete: bool,
+    stdout: StreamReport,
+    stderr: StreamReport,
+}
+
+impl ShellResult {
+    fn into_native_result(self) -> NativeToolResult {
+        match serde_json::to_string(&self) {
+            Ok(output) if output.len() <= MAX_OUTPUT_BYTES => NativeToolResult::Output(output),
+            Ok(_) => {
+                // Keep the observed process outcome and artifact locations even if
+                // an unusually large temp-root path forces removal of excerpts.
+                let mut compact = self;
+                compact.capture_complete = false;
+                compact.stdout.excerpt.clear();
+                compact.stderr.excerpt.clear();
+                compact.stdout.capture_error.get_or_insert("result_limit");
+                compact.stderr.capture_error.get_or_insert("result_limit");
+                match serde_json::to_string(&compact) {
+                    Ok(output) if output.len() <= MAX_OUTPUT_BYTES => {
+                        NativeToolResult::Output(output)
+                    }
+                    _ => NativeToolResult::Error(NativeToolError::Limit),
+                }
+            }
+            Err(_) => NativeToolResult::Error(NativeToolError::Unavailable),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Excerpt {
+    text: String,
+    omitted_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactError {
+    Missing,
+    Unreadable,
+}
+
+fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
+    let mut file = File::open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ArtifactError::Missing
+        } else {
+            ArtifactError::Unreadable
+        }
+    })?;
+    let length = file
+        .metadata()
+        .map_err(|_| ArtifactError::Unreadable)?
+        .len();
+    if length <= EXCERPT_SHORT_BYTES as u64 {
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.take(length)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ArtifactError::Unreadable)?;
+        if bytes.len() as u64 != length {
+            return Err(ArtifactError::Unreadable);
+        }
+        return Ok(format_excerpt(length, &bytes, &[]));
+    }
+
+    let mut head = vec![0; EXCERPT_EDGE_BYTES];
+    file.read_exact(&mut head)
+        .map_err(|_| ArtifactError::Unreadable)?;
+    file.seek(SeekFrom::Start(length - EXCERPT_EDGE_BYTES as u64))
+        .map_err(|_| ArtifactError::Unreadable)?;
+    let mut tail = vec![0; EXCERPT_EDGE_BYTES];
+    file.read_exact(&mut tail)
+        .map_err(|_| ArtifactError::Unreadable)?;
+    Ok(format_excerpt(length, &head, &tail))
+}
+
+fn format_excerpt(total_bytes: u64, head: &[u8], tail: &[u8]) -> Excerpt {
+    if total_bytes <= EXCERPT_SHORT_BYTES as u64 {
+        return Excerpt {
+            text: String::from_utf8_lossy(head).into_owned(),
+            omitted_bytes: 0,
+        };
+    }
+    let omitted_bytes = total_bytes.saturating_sub((head.len() + tail.len()) as u64);
+    let head = String::from_utf8_lossy(head);
+    let tail = String::from_utf8_lossy(tail);
+    Excerpt {
+        text: format!("{head}\n... [{omitted_bytes} bytes omitted] ...\n{tail}"),
+        omitted_bytes,
+    }
+}
+
+fn stream_report(path: &Path, pump: PumpResult) -> StreamReport {
+    let artifact = path.to_string_lossy().into_owned();
+    match read_excerpt(path) {
+        Ok(excerpt) => StreamReport {
+            artifact,
+            artifact_status: "available",
+            excerpt: excerpt.text,
+            omitted_bytes: excerpt.omitted_bytes,
+            bytes_seen: pump.bytes_seen,
+            capture_error: pump.error.map(PumpError::label),
+        },
+        Err(error) => StreamReport {
+            artifact,
+            artifact_status: match error {
+                ArtifactError::Missing => "missing",
+                ArtifactError::Unreadable => "unreadable",
+            },
+            excerpt: String::new(),
+            omitted_bytes: 0,
+            bytes_seen: pump.bytes_seen,
+            capture_error: Some(match error {
+                ArtifactError::Missing => "artifact_missing",
+                ArtifactError::Unreadable => "artifact_unreadable",
+            }),
+        },
+    }
+}
+
+fn termination_report(status: &ExitStatus, requested: Option<StopRequest>) -> TerminationReport {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => TerminationReport {
+            requested: requested.map(StopRequest::label),
+            observed: "exit",
+            exit_code: Some(code),
+            signal: None,
+        },
+        None => TerminationReport {
+            requested: requested.map(StopRequest::label),
+            observed: "signal",
+            exit_code: None,
+            signal: status.signal(),
+        },
+    }
+}
+
+fn run_shell_blocking(
+    cwd: &Path,
+    command_text: &str,
+    timeout_seconds: Option<u64>,
+    should_stop: impl Fn() -> Option<StopRequest>,
+) -> Result<ShellResult, ShellError> {
+    let CaptureFiles {
+        directory,
+        stdout: stdout_file,
+        stderr: stderr_file,
+    } = create_capture_files().map_err(ShellError::BeforeStart)?;
+    let stdout_path = directory.path().join("stdout.log");
+    let stderr_path = directory.path().join("stderr.log");
+    let mut command = command(cwd, command_text).map_err(ShellError::BeforeStart)?;
+
+    if let Some(request) = should_stop() {
+        return Err(ShellError::BeforeStart(io::Error::new(
+            io::ErrorKind::Interrupted,
+            request.label(),
+        )));
+    }
+    let started = Instant::now();
+    let child = command.spawn().map_err(ShellError::BeforeStart)?;
+    let mut process = ProcessGuard {
+        child: ChildGuard {
+            child,
+            reaped: false,
+        },
+        stdout: None,
+        stderr: None,
+    };
+
+    let stdout = process.child.child.stdout.take();
+    let stderr = process.child.child.stderr.take();
+    let mut requested = None;
+    if let Some(reader) = stdout {
+        match spawn_pump("demi-shell-stdout", reader, stdout_file) {
+            Ok(handle) => process.stdout = Some(handle),
+            Err(_) => requested = Some(StopRequest::CaptureFailure),
+        }
+    } else {
+        requested = Some(StopRequest::CaptureFailure);
+    }
+    if let Some(reader) = stderr {
+        match spawn_pump("demi-shell-stderr", reader, stderr_file) {
+            Ok(handle) => process.stderr = Some(handle),
+            Err(_) => requested = Some(StopRequest::CaptureFailure),
+        }
+    } else {
+        requested = Some(StopRequest::CaptureFailure);
+    }
+
+    let mut term_sent_at = None;
+    let mut kill_sent = false;
+    loop {
+        let exited = process
+            .child
+            .exited_unreaped()
+            .map_err(|_| ShellError::UnknownOutcome)?;
+        let stdout_done = process.stdout.as_ref().is_none_or(JoinHandle::is_finished);
+        let stderr_done = process.stderr.as_ref().is_none_or(JoinHandle::is_finished);
+        if requested.is_none() {
+            requested = should_stop();
+            if requested.is_none()
+                && timeout_seconds
+                    .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
+            {
+                requested = Some(StopRequest::Timeout);
+            }
+        }
+        if exited && stdout_done && stderr_done && (requested.is_none() || kill_sent) {
+            break;
+        }
+
+        if requested.is_some() && term_sent_at.is_none() {
+            process.child.signal_group(libc::SIGTERM);
+            term_sent_at = Some(Instant::now());
+        }
+        if !kill_sent && term_sent_at.is_some_and(|sent| sent.elapsed() >= TERM_GRACE) {
+            // Keep the direct child unreaped until this last group signal, preventing
+            // PID/PGID reuse. Escaped descendants remain outside this best-effort cleanup.
+            process.child.signal_group(libc::SIGKILL);
+            kill_sent = true;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+
+    let status = process
+        .child
+        .wait()
+        .map_err(|_| ShellError::UnknownOutcome)?;
+    let stdout_pump = join_pump(process.stdout.take());
+    let stderr_pump = join_pump(process.stderr.take());
+    // `requested` is set for cancellation, fencing, timeout, or capture-worker
+    // setup failure; otherwise the shell's actual exit/signal is reported.
+    let _kept_directory = directory.keep();
+    let stdout = stream_report(&stdout_path, stdout_pump);
+    let stderr = stream_report(&stderr_path, stderr_pump);
+    let capture_complete = stdout.capture_error.is_none() && stderr.capture_error.is_none();
+    Ok(ShellResult {
+        termination: termination_report(&status, requested),
+        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        capture_complete,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_core::{
+        Command as StoreCommand, Provider, ProviderFailure, ProviderProgress, ProviderResponse,
+        ProviderSelection, ProviderUsage, Runtime, RuntimeConfig, TurnOutcome, TurnResult, Work,
+    };
+    use serde_json::Value;
+    use std::{
+        fs::OpenOptions,
+        os::fd::AsRawFd,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize},
+        },
+    };
+    use tokio::{sync::broadcast, time::timeout};
+
+    fn run(cwd: &Path, script: &str, timeout: Option<u64>) -> ShellResult {
+        run_shell_blocking(cwd, script, timeout, || None).expect("shell command observed")
+    }
+
+    fn remove_artifacts(result: &ShellResult) {
+        if let Some(directory) = Path::new(&result.stdout.artifact).parent() {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn pipeline_script_and_assigned_cwd_work() {
+        let cwd = tempfile::tempdir().unwrap();
+        let result = run(
+            cwd.path(),
+            "printf 'alpha\\n' | tr '[:lower:]' '[:upper:]'; pwd -P",
+            None,
+        );
+        assert_eq!(result.termination.observed, "exit");
+        assert_eq!(result.termination.exit_code, Some(0));
+        assert!(result.stdout.excerpt.starts_with("ALPHA\n"));
+        assert!(
+            result
+                .stdout
+                .excerpt
+                .trim_end()
+                .ends_with(cwd.path().to_str().unwrap())
+        );
+        remove_artifacts(&result);
+    }
+
+    #[test]
+    fn omitted_timeout_has_no_implicit_deadline_and_explicit_timeout_is_seconds() {
+        let cwd = tempfile::tempdir().unwrap();
+        let no_deadline = run(cwd.path(), "sleep 1.2; printf complete", None);
+        assert_eq!(no_deadline.termination.requested, None);
+        assert_eq!(no_deadline.stdout.excerpt, "complete");
+        remove_artifacts(&no_deadline);
+
+        let timed_out = run(cwd.path(), "sleep 10", Some(1));
+        assert_eq!(timed_out.termination.requested, Some("timeout"));
+        assert!(timed_out.elapsed_ms >= 1_000);
+        assert!(timed_out.elapsed_ms < 5_000);
+        assert!(
+            timed_out.termination.exit_code.is_some() || timed_out.termination.signal.is_some()
+        );
+        remove_artifacts(&timed_out);
+
+        let absent: ShellArguments = serde_json::from_str(r#"{"command":"true"}"#).unwrap();
+        assert_eq!(absent.timeout_seconds, None);
+    }
+
+    #[test]
+    fn stdout_and_stderr_capture_are_private_and_excerpts_do_not_cap_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let result = run(
+            cwd.path(),
+            "printf 'out'; printf 'err' >&2; head -c 131072 /dev/zero | tr '\\000' x",
+            None,
+        );
+        assert!(result.capture_complete);
+        assert_eq!(result.stderr.excerpt, "err");
+        assert_eq!(
+            result.stdout.omitted_bytes,
+            131075 - (EXCERPT_EDGE_BYTES * 2) as u64
+        );
+        assert!(result.stdout.excerpt.contains("bytes omitted"));
+        assert_eq!(fs::metadata(&result.stdout.artifact).unwrap().len(), 131075);
+        assert_eq!(fs::metadata(&result.stderr.artifact).unwrap().len(), 3);
+
+        let directory = Path::new(&result.stdout.artifact).parent().unwrap();
+        assert_eq!(
+            fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&result.stdout.artifact)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&result.stderr.artifact)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        remove_artifacts(&result);
+    }
+
+    #[test]
+    fn excerpt_boundaries_invalid_utf8_and_short_output_deduplication_are_deterministic() {
+        let short = format_excerpt(5, b"a\xffbcd", &[]);
+        assert_eq!(short.text, "a�bcd");
+        assert_eq!(short.omitted_bytes, 0);
+
+        let head = vec![b'h'; EXCERPT_EDGE_BYTES];
+        let tail = vec![b't'; EXCERPT_EDGE_BYTES];
+        let long = format_excerpt(4097, &head, &tail);
+        assert!(long.text.starts_with(&"h".repeat(EXCERPT_EDGE_BYTES)));
+        assert!(long.text.ends_with(&"t".repeat(EXCERPT_EDGE_BYTES)));
+        assert!(long.text.contains("... [3073 bytes omitted] ..."));
+        assert_eq!(long.omitted_bytes, 3073);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let tiny = run(cwd.path(), "printf 'short-output'", None);
+        assert_eq!(tiny.stdout.excerpt.matches("short-output").count(), 1);
+        assert_eq!(tiny.stdout.omitted_bytes, 0);
+        remove_artifacts(&tiny);
+    }
+
+    #[test]
+    fn deleted_artifact_does_not_erase_a_known_exit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let result = run(cwd.path(), "printf 'known'", None);
+        assert_eq!(result.termination.observed, "exit");
+        assert_eq!(result.termination.exit_code, Some(0));
+        fs::remove_file(&result.stdout.artifact).unwrap();
+        assert_eq!(
+            read_excerpt(Path::new(&result.stdout.artifact)).unwrap_err(),
+            ArtifactError::Missing
+        );
+        assert_eq!(result.termination.exit_code, Some(0));
+        remove_artifacts(&result);
+    }
+
+    #[test]
+    fn unrelated_non_cloexec_descriptors_are_closed_in_child() {
+        let cwd = tempfile::tempdir().unwrap();
+        let file = OpenOptions::new().read(true).open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        // SAFETY: fcntl reads and updates flags for this owned descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        // SAFETY: clear CLOEXEC deliberately to synthesize an unrelated inheritable fd.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+            0
+        );
+        let result = run(cwd.path(), &format!("test ! -e /dev/fd/{fd}"), None);
+        assert_eq!(result.termination.exit_code, Some(0));
+        remove_artifacts(&result);
+    }
+
+    #[test]
+    fn fallback_closes_high_inheritable_fd_above_lowered_soft_limit() {
+        const HELPER: &str = "DEMI_SHELL_HIGH_FD_TEST_HELPER";
+        if std::env::var_os(HELPER).as_deref() == Some(std::ffi::OsStr::new("child")) {
+            use std::os::fd::FromRawFd;
+
+            #[cfg(target_os = "linux")]
+            FORCE_CLOSE_RANGE_FALLBACK.store(true, Ordering::Relaxed);
+
+            let cwd = tempfile::tempdir().unwrap();
+            let null = OpenOptions::new().read(true).open("/dev/null").unwrap();
+            // SAFETY: F_DUPFD creates a new descriptor owned below by `high`.
+            let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 512) };
+            assert_eq!(fd, 512, "fixture must hold the specified high descriptor");
+            // SAFETY: fcntl duplicates null's descriptor; ownership transfers to File.
+            let high = unsafe { File::from_raw_fd(fd) };
+            // SAFETY: deliberately make the synthetic descriptor inheritable.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+                0
+            );
+
+            // The test runs in a disposable child because RLIMIT_NOFILE is process-wide.
+            // Keep hard limit above the already-open fd, but reduce the soft limit below it.
+            // SAFETY: getrlimit/setrlimit use valid resource and initialized structure.
+            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            assert!(limit.rlim_max >= 1024);
+            limit.rlim_cur = 64;
+            limit.rlim_max = 1024;
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+
+            let result = run(cwd.path(), &format!("test ! -e /dev/fd/{fd}"), None);
+            let exit_code = result.termination.exit_code;
+            remove_artifacts(&result);
+            drop(high);
+            assert_eq!(
+                exit_code,
+                Some(0),
+                "shell observed inheritable fd {fd} after the soft limit was lowered"
+            );
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::tests::fallback_closes_high_inheritable_fd_above_lowered_soft_limit",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(HELPER, "child")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "high-FD fallback helper exceeded its bound: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            status.success(),
+            "high-FD fallback helper failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn capture_write_failure_is_reported_while_the_pipe_is_fully_drained() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "injected"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let result = pump_stream(&b"still-drain-the-entire-input"[..], FailingWriter);
+        assert_eq!(
+            result.bytes_seen,
+            b"still-drain-the-entire-input".len() as u64
+        );
+        assert_eq!(result.error, Some(PumpError::Write));
+    }
+
+    #[test]
+    fn dropping_the_host_worker_requests_cancel_and_joins_everything() {
+        let cwd = tempfile::tempdir().unwrap();
+        let requested_stop = Arc::new(AtomicU8::new(STOP_NONE));
+        let worker_stop = Arc::clone(&requested_stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let observed = Arc::new(Mutex::new(None));
+        let worker_observed = Arc::clone(&observed);
+        let worker_cwd = cwd.path().to_owned();
+        let marker = cwd.path().join("started-marker");
+        let script = "printf started > started-marker; sleep 30";
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || {
+            let result = run_shell_blocking(&worker_cwd, script, None, || {
+                stop_request(worker_stop.load(Ordering::Acquire))
+            });
+            if let Ok(result) = &result {
+                *worker_observed.lock().unwrap() =
+                    Some((result.termination.requested, result.elapsed_ms));
+                remove_artifacts(result);
+            }
+            let _ = sender.send(result);
+            worker_finished.store(true, Ordering::Release);
+        });
+        let worker = JoinableWorker {
+            join: Some(join),
+            receiver,
+            requested_stop,
+        };
+
+        let start_wait = Instant::now();
+        while !marker.exists() && start_wait.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "shell fixture reached its running state");
+        drop(worker);
+        assert!(finished.load(Ordering::Acquire));
+        let (request, elapsed) = observed.lock().unwrap().expect("observed cancellation");
+        assert_eq!(request, Some("cancelled"));
+        assert!(elapsed < 5_000);
+    }
+
+    #[test]
+    fn child_inherits_a_synthetic_launch_environment_value_without_filtering() {
+        const HELPER: &str = "DEMI_SHELL_TEST_HELPER";
+        const SENTINEL: &str = "DEMI_SHELL_TEST_SENTINEL";
+        if std::env::var_os(HELPER).as_deref() == Some(std::ffi::OsStr::new("child")) {
+            let cwd = tempfile::tempdir().unwrap();
+            let result = run(cwd.path(), &format!("printf '%s' \"${SENTINEL}\""), None);
+            assert_eq!(result.stdout.excerpt, "synthetic-only-value");
+            remove_artifacts(&result);
+            return;
+        }
+
+        let executable = std::env::current_exe().unwrap();
+        let output = Command::new(executable)
+            .args([
+                "--exact",
+                "shell::tests::child_inherits_a_synthetic_launch_environment_value_without_filtering",
+                "--nocapture",
+            ])
+            // This child gets only the synthetic sentinel; no user credentials are
+            // inspected or copied into the deterministic helper process.
+            .env_clear()
+            .env(HELPER, "child")
+            .env(SENTINEL, "synthetic-only-value")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn shell_tool_schema_requires_command_and_timeout_is_optional_work() {
+        let tools = ShellHost::tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].access, NativeAccess::Work);
+        assert!(tools[0].definition.description.contains("512 UTF-8 bytes"));
+        assert!(
+            tools[0]
+                .definition
+                .description
+                .contains(&format!("core to {MAX_PROPOSAL_BYTES} bytes"))
+        );
+        let schema: Value = serde_json::from_str(&tools[0].definition.parameters_json).unwrap();
+        assert_eq!(schema["required"], serde_json::json!(["command"]));
+        assert_eq!(schema["properties"]["command"]["maxLength"], 512);
+        assert!(schema["properties"]["timeout_seconds"].is_object());
+        assert!(schema["properties"]["cwd"].is_null());
+
+        assert!(
+            parse_arguments(&ProposedToolCall {
+                id: "call".into(),
+                name: TOOL_NAME.into(),
+                arguments_json: r#"{"command":"true"}"#.into(),
+            })
+            .unwrap()
+            .timeout_seconds
+            .is_none()
+        );
+        assert!(
+            parse_arguments(&ProposedToolCall {
+                id: "call".into(),
+                name: TOOL_NAME.into(),
+                arguments_json: r#"{"command":"true","timeout_seconds":0}"#.into(),
+            })
+            .is_err()
+        );
+        assert!(
+            parse_arguments(&ProposedToolCall {
+                id: "call".into(),
+                name: TOOL_NAME.into(),
+                arguments_json: serde_json::json!({
+                    "command": "x".repeat(MAX_COMMAND_BYTES + 1)
+                })
+                .to_string(),
+            })
+            .is_err()
+        );
+    }
+
+    struct ShellProposalProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for ShellProposalProvider {
+        async fn turn(&self, _work: Work) -> anyhow::Result<TurnOutcome> {
+            Ok(TurnOutcome::Reply("unused typed fallback".into()))
+        }
+
+        fn selection(&self) -> Option<ProviderSelection> {
+            Some(ProviderSelection {
+                provider: "shell-fixture".into(),
+                model: "deterministic".into(),
+            })
+        }
+
+        fn ledger_metadata(&self) -> (&str, &str, &str) {
+            ("shell-fixture", "1", "deterministic-test")
+        }
+
+        async fn turn_typed(
+            &self,
+            _work: Work,
+            _progress: broadcast::Sender<ProviderProgress>,
+        ) -> Result<TurnResult, ProviderFailure> {
+            if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                Ok(TurnResult {
+                    outcome: TurnOutcome::Reply("run fixture shell command".into()),
+                    response: Some(ProviderResponse {
+                        text: "run fixture shell command".into(),
+                        response_id: None,
+                        usage: ProviderUsage {
+                            input_tokens: None,
+                            output_tokens: None,
+                            total_tokens: None,
+                        },
+                        tool_calls: vec![ProposedToolCall {
+                            id: "shell-call-1".into(),
+                            name: TOOL_NAME.into(),
+                            arguments_json: r#"{"command":"printf runtime-bound"}"#.into(),
+                        }],
+                    }),
+                })
+            } else {
+                Ok(TurnResult {
+                    outcome: TurnOutcome::Reply("done".into()),
+                    response: None,
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_persists_shell_result_with_native_run_provenance() {
+        let store = Store::memory().await.unwrap();
+        let root = store
+            .execute(
+                "root",
+                StoreCommand::CreateRoot {
+                    name: "root".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        store
+            .execute(
+                "input",
+                StoreCommand::Send {
+                    target_id: root.clone(),
+                    source_id: None,
+                    text: "run a synthetic fixture command".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = Arc::new(ShellHost::new(cwd.path()).unwrap());
+        let policy = store
+            .native_policy(&root, ShellHost::tools())
+            .await
+            .unwrap();
+        policy.set_direct_work(true);
+        let runtime = Runtime::start_with_native_policy(
+            store.clone(),
+            Arc::new(ShellProposalProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            RuntimeConfig {
+                max_workers: 1,
+                poll_interval: Duration::from_millis(5),
+            },
+            policy.clone(),
+            host,
+        )
+        .await
+        .unwrap();
+        policy.activate();
+
+        let invocation = timeout(Duration::from_secs(5), async {
+            loop {
+                let entries = store.invocations(&root, 0, 32).await.unwrap();
+                if let Some(entry) = entries
+                    .into_iter()
+                    .find(|entry| entry.intent.target == TOOL_NAME)
+                    && entry.state == demi_core::InvocationState::Succeeded
+                {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shell invocation completed");
+        runtime.shutdown().await.unwrap();
+
+        assert_eq!(invocation.intent.agent_id, root);
+        assert_eq!(invocation.intent.version, "ordinary-native-v1");
+        let observation = store
+            .native_tool_observation(&invocation.intent.id)
+            .await
+            .unwrap()
+            .expect("bounded shell observation persisted");
+        assert!(observation.contains("runtime-bound"));
+        assert!(observation.contains("native_task"));
+        let result: Value = serde_json::from_str(&observation).unwrap();
+        let artifact = result["data"]["stdout"]["artifact"].as_str().unwrap();
+        let artifact_dir = Path::new(artifact).parent().unwrap();
+        let _ = fs::remove_dir_all(artifact_dir);
+        let snapshot = store.snapshot(&root).await.unwrap();
+        assert!(snapshot.messages.iter().any(
+            |message| message.role == "tool_result" && message.content.contains("shell-call-1")
+        ));
+    }
+}

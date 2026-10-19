@@ -137,7 +137,7 @@ async fn fixture_open_waits_for_definite_lock_contention_without_blocking_the_ex
 }
 
 #[test]
-fn parser_is_safe_check_only_and_tui_write_flag_requires_registered_scope() {
+fn checker_is_inert_and_legacy_tui_scope_flags_are_retired_before_database_open() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("must-not-create/private-db\x1b[31m");
@@ -194,29 +194,28 @@ fn parser_is_safe_check_only_and_tui_write_flag_requires_registered_scope() {
         !db.parent().unwrap().exists(),
         "checker parser never opens Store"
     );
-    // The checker stays inert/product_write_enabled:false; the separate product
-    // flag is now accepted, but must reconstruct before provider configuration.
+    // The checker remains independent configuration tooling. Old TUI scope flags
+    // are not a compatibility branch for the ordinary-native task runtime.
     let startup_db = temp.path().join("startup-db");
-    for optional_read in [false, true] {
-        let mut launch = command(&startup_db);
-        launch.args([
+    for args in [
+        vec!["tui", "--write-workspace", "private-scope"],
+        vec![
             "tui",
+            "--read-workspace",
+            "private-scope",
             "--write-workspace",
-            "scope",
-            "--provider",
-            "openai",
-            "--model",
-            "offline",
-        ]);
-        if optional_read {
-            launch.args(["--read-workspace", "scope"]);
-        }
+            "private-scope",
+        ],
+    ] {
         failure(
-            launch.output().unwrap(),
-            "Error: workspace startup validation failed\n",
+            command(&startup_db).args(args).output().unwrap(),
+            "invalid tui arguments; use tui --help\n",
         );
     }
-    assert!(startup_db.exists());
+    assert!(
+        !startup_db.exists(),
+        "retired options fail before database open"
+    );
     assert!(!db.parent().unwrap().exists());
 }
 

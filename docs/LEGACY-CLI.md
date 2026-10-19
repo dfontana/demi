@@ -1,4 +1,4 @@
-> **Pre-redesign reference: current implementation.** This file preserves the former README's detailed CLI, TUI, library workflows, and implementation history. It describes commands and capabilities that exist in the current code; it does not claim that they have been removed, nor that the accepted redesign or any new modes are implemented. Read [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) for the accepted target direction. Nothing here authorizes live provider calls, credential inspection, or operations on a real user workspace; obtain separate current authorization before any such activity.
+> **Historical legacy-workflow reference — not a runnable guide to the current TUI.** This file preserves former CLI/TUI commands and bounded implementation history. The TUI-specific `--read-workspace`, `--write-workspace`, `--process-workspace`, `--process-policy`, `/code`, `/fanout`, and `/spawn` paths described below have been retired and are **historical, non-runnable product examples**. Legacy owner CLI configuration/review/dispatch commands remain pending DMI-042, but do not activate or authorize the current ordinary-native TUI path. Read the root [README](../README.md) for current behavior and [STATUS](../STATUS.md) for implementation evidence. Read [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) for the accepted target contract. Nothing here authorizes live provider calls, credential inspection, or operations on a real user workspace.
 
 # Demi
 
@@ -27,6 +27,10 @@ These default commands need no credentials or network model calls. The scripted 
 
 **Historical baseline:** Process-library/resource-consumer baseline `mzlrtzty` (`d6608e92`) passed 491 workspace tests (10 ignored) and 228 core MSRV tests, without a new merged review. The later default-off Linux Process product path and original DMI-015 offline gate were separately accepted; DMI-010 remains Done for that bounded scope. The old manual gate was authorized only within dated bounds and blocked by a missing key and separate operation approvals; it is now **held**, not current implementation work. Its authorization does not transfer to redesigned live testing. See the [retained authorization history](research/mvp-workflow.md#current-authorization-and-blocker--2026-10-18), [runtime acceptance](../STATUS.md#process-product-and-offline-mvp-acceptance), and [integration baseline](research/resource-consumer.md#combined-parent-integration-baseline). Resource application remains explicit owner User input in shipped code. Current next actions are in [STATUS](../STATUS.md#next-bounded-action), not this historical workflow.
 
+### Historical TUI workspace/Process-option examples — retired flags are non-runnable
+
+The old Read/Write/Process workspace flags in this section document a former product path and are no longer accepted by the current TUI. OpenAI provider selection itself remains available, but do not use these legacy flags as current instructions; see [README](../README.md) for the present product path.
+
 ### Opt in to OpenAI
 
 Set `OPENAI_API_KEY` through your environment/secret manager, then select an available Chat Completions model explicitly:
@@ -41,7 +45,7 @@ An explicit trusted library caller can still opt into a proposal host or a write
 
 The supported Write path remains Linux-only and replaces direct children that are existing, nonempty UTF-8 single-link files (512 bytes per side and ordinary supported metadata); it is ordinary atomic-save, not strict CAS. A crash may leave a `.demi-write-*` file for manual inspection; macOS fails closed without writing. Private before/root/diff/approval bytes stay outside provider projections, but the original model path/replacement proposal remains potentially sensitive ordinary context. Selecting an external provider is a separate network opt-in; workspace content may be persisted locally and sent to that provider. Redaction is limited, not general secret detection. Interrupted provider calls require explicit retry and may duplicate billing. Ambiguous parked writes require explicit pair closure and effect reconciliation before Retry. Process product flags and owner review/dispatch are accepted within the bounded default-off Linux contract; they remain opt-in. The integrated root passed parent validation (523 workspace tests / 17 ignored; 228 Rust 1.89 core tests) and fresh independent review. DMI-010 is Done within this bounded scope; native evidence gaps and the unsandboxed/macOS-fail-closed limits remain explicit.
 
-### Process product — accepted bounded Linux scope
+### Historical Process product — accepted bounded Linux scope (retired TUI flags)
 
 The current root adds an explicit default-off product path on top of the separately accepted trusted-library implementation. DMI-010 is Done within this documented Linux product/library contract; this does not claim authenticated human presence, a sandbox, macOS parity, or closure of the full native fault matrix. The default scripted TUI/demo never proposes Process, and saved grants alone do not enable it. Owner setup (close the TUI for offline commands; use a disposable registered Linux workspace):
 
@@ -78,7 +82,7 @@ The fresh independent review found one low-severity test-portability issue: port
 
 The host-neutral core/native API remains accepted for trusted library callers: `demi_workspace::registration::grant_process`, strict `ProcessPolicyV1`/`load_policy`, `startup::prepare_with_process`, `NativeProcessProposalHost`, `Runtime::start_with_process_proposals`, `Runtime::start_process_dispatch`, and `dispatch_approved_process`. Same-user Store APIs are trusted, not authenticated consent. Its independent library evidence and limitations remain in the [accepted implementation handoff](research/process-implementation.md#accepted-process-library-implementation-2026-10-18).
 
-In the TUI:
+Historical TUI controls (removed from the current product parser; non-runnable):
 
 - `/spawn worker Explain this repository` creates a child under the viewed agent.
 - `/code TEXT` delegates one child before root model work; `/fanout N TEXT` explicitly requests a bounded sibling batch. These are task policies and do not expose the separate library writer.
@@ -214,7 +218,7 @@ The evidence must be non-secret, trimmed-nonempty UTF-8 and at most 2048 bytes. 
 
 Closure does not change ledger state, agent/run state, decision, or grants. It is not denial, approval, effect reconciliation, scheduling, execution, or Retry. An `Unknown` effect remains unknown until separately reconciled with `resolve-effect`; closure and reconciliation may occur in either order, subject to late-success constraints. Retry is another explicit action after the missing pair is closed and any unsafe ambiguity resolved. Cancellation remains terminal. The command does not validate the writer's filesystem safety, so do not infer fresh-file or macOS parity from successful closure. Parent validation and independent Sol xhigh CLEAN review pass for this bounded closure path. See the [detailed closure contract](research/approved-effects.md#owner-closure-of-interrupted-parked-approval-pairs-dmi-010-partial).
 
-### Workspace configuration and explicit TUI read opt-in
+### Historical workspace configuration and retired TUI read opt-in — non-runnable product examples
 
 Close the TUI first. For example, create an agent (or `/code` child) in TUI and quit, use `agents` to find its exact ID, then register and grant a scope to that agent. Inspect the result with `workspace-grant`; registration/granting is offline and does not schedule, retry or enable tools. Start the read-enabled TUI explicitly with `cargo run --locked -- --db PATH tui --read-workspace SCOPE_FROM_REGISTRATION`. Ready agents in the selected database are scheduled at startup, not just the currently visible root.
 
@@ -259,7 +263,7 @@ If `--read-workspace` is supplied, its opaque scope ID must exactly equal `WRITE
 
 This checker is **not** Write-enabled startup, a capability, or a durable authorization receipt; its JSON `product_write_enabled: false` correctly describes the check-only operation and remains false even though an accepted explicit product startup path exists. Product Write remains off unless `--write-workspace SCOPE` is selected, regardless of saved grants. That path selects one scope and advertises only when an agent's current Write grant exactly matches it. Write-only selection does not enable model-facing reads; private before-state observation remains host-private preflight data, not provider context. If Read is also selected, the opaque Read and Write scope IDs must be identical. Read, Process, or parent-agent grants do not substitute, and actual dispatch must recheck authorization. Existing Read-tool advertising behavior is unchanged. Product startup is argument parsing → Store open/migrations → scope-compatibility check and full registration reconstruction → provider/model/credential construction → runtime recovery/scheduling → frontend root creation/terminal entry. See the [checker contract](research/approved-effects.md#offline-write-workspace-check-2026-10-16) and [accepted activation handoff](research/approved-effects.md#product-write-activation-dmi-010).
 
-### TUI proposal and offline dispatch workflow (DMI-010; accepted Linux Write portion)
+### Historical TUI proposal and offline dispatch workflow (DMI-010; retired product TUI flags)
 
 Close the TUI before offline grant/review/dispatch commands; one Store owns a database at a time. Register the workspace, then explicitly grant its opaque scope to each agent that should be allowed to propose edits. A Write grant alone is not approval or runtime enablement:
 
@@ -359,7 +363,7 @@ python3 scripts/smoke_tui.py  # Unix: real PTY, crash/restart, terminal restorat
 
 ## Continue building
 
-Use **[STATUS.md](../STATUS.md#next-bounded-action)**, the [roadmap](ROADMAP.md), [active ticket index](tickets/README.md), and [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) for current work. DMI-031's native trust/role/migration slice is next; the eligible-model and slash-discovery tickets are independent candidates. DMI-001–014 are archived Done for their original scopes; DMI-015 remains In progress against the redesigned vertical, and DMI-031–042 are Planned. The old missing-key/manual-provider gate is held, not the next action or authorization for a redesigned live run. Keep these shipped CLI instructions only until their replacements are usable. Historical Linux validation does not prove macOS parity, redesigned native authority, automatic skills/compaction, or MVP completion. Preserve the independent core MSRV check: `cargo +1.89.0 test -p demi-core --locked`.
+Use **[STATUS.md](../STATUS.md#next-bounded-action)**, the [roadmap](ROADMAP.md), [active ticket index](tickets/README.md), and [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) for current work. DMI-031/033/035/036/040/041 are In progress; DMI-032, DMI-034, DMI-037–039, and DMI-042 remain Planned, while DMI-015 is the open integrated gate. The old missing-key/manual-provider gate is held, not the next action or authorization for a redesigned live run. This historical guide does not represent the current TUI command set; see [README](../README.md) for current behavior. Historical Linux validation does not prove macOS parity, redesign acceptance, automatic skills/compaction, or MVP completion. Preserve the independent core MSRV check: `cargo +1.89.0 test -p demi-core --locked`.
 
 - [Architecture](ARCHITECTURE.md) · [ADRs](decisions/README.md)
 - [Security and trust model](SECURITY.md)

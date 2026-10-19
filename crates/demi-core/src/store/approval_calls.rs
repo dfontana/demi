@@ -596,6 +596,7 @@ impl Store {
             run_id: authority.run_id.clone(),
             agent_id: authority.agent_id.clone(),
             generation: authority.generation,
+            native_role: std::sync::Mutex::new(None),
         };
         let provider_id = provider_invocation_id.to_owned();
         self.db

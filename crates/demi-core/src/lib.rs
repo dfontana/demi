@@ -8,6 +8,7 @@ pub mod client;
 pub mod context;
 pub mod model;
 pub mod native;
+pub mod native_policy;
 pub mod process;
 pub use process::{
     ApprovedProcessHost, ProcessArguments, ProcessObservation, ProcessStop, ProcessStream,

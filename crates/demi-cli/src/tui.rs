@@ -1,8 +1,8 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -14,7 +14,10 @@ use crossterm::{
 use demi_core::{
     Agent, AgentId, AgentState, Provider, Runtime, RuntimeConfig, Snapshot, Store,
     client::{Client, ClientCommand as Command, Cursor, MAX_EVENT_BATCH},
+    native_policy::NativePolicy,
 };
+use demi_workspace::native_tools::OrdinaryNativeHost;
+#[cfg(test)]
 use demi_workspace::{
     file_edit::model::FileWriteProposalHost, host::NativeReadHost,
     process::NativeProcessProposalHost,
@@ -23,10 +26,10 @@ use futures_util::StreamExt;
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use tokio::time::interval;
 use uuid::Uuid;
@@ -34,27 +37,46 @@ use uuid::Uuid;
 const ROOT_NAME: &str = "Demi";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_PAGE_SIZE: u16 = 8;
-const STARTUP_STATUS: &str = "Tab selects · Enter sends · PgUp/PgDn scroll · /code TEXT · /fanout N TEXT · /spawn NAME PROMPT · /steer TEXT · /cancel · /retry · /root · /help · /quit";
+const STARTUP_STATUS: &str =
+    "Paused: send input or /resume to continue this conversation · /direct toggles role · /help";
+const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
 
-pub async fn run(
-    store: Store,
-    provider: Arc<dyn Provider>,
-    host: Option<Arc<NativeReadHost>>,
-    proposal_host: Option<Arc<FileWriteProposalHost>>,
-    process_host: Option<Arc<NativeProcessProposalHost>>,
-) -> Result<()> {
-    let runtime =
-        start_runtime_with_process(store.clone(), provider, host, proposal_host, process_host)
-            .await?;
+pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
+    // Resolve this TUI conversation before creating the Store-bound native policy.
+    // Policy/runtime startup is paused, so opening cannot schedule Ready work.
+    let owner = store.local_client();
+    let root_id = find_or_create_root(&owner)
+        .await
+        .context("selecting the TUI conversation")?;
+    let cwd = std::env::current_dir().context("reading the assigned working directory")?;
+    let host = Arc::new(
+        OrdinaryNativeHost::new(cwd).context("starting ordinary native file and shell tools")?,
+    );
+    let policy = store
+        .native_policy(&root_id, host.tools())
+        .await
+        .context("binding native task policy")?;
+    let runtime = Runtime::start_with_native_policy(
+        store.clone(),
+        provider,
+        RuntimeConfig::default(),
+        policy.clone(),
+        host,
+    )
+    .await
+    .context("starting paused native task runtime")?;
 
-    let frontend = run_frontend(store).await;
+    let frontend = run_frontend(store, root_id, policy).await;
     let shutdown = runtime
         .shutdown()
         .await
-        .context("shutting down scripted runtime");
+        .context("shutting down TUI runtime");
     combine_frontend_and_shutdown(frontend, shutdown)
 }
 
+/// Old registered-workspace routes remain available to isolated library regressions only;
+/// the actual TUI product starts the root-bound ordinary-native runtime above.
+#[cfg(test)]
 pub(super) async fn start_runtime_with_process(
     store: Store,
     provider: Arc<dyn Provider>,
@@ -78,8 +100,7 @@ pub(super) async fn start_runtime_with_process(
     }
 }
 
-// Shared by the real terminal entrypoint and offline startup tests. Only explicit,
-// already reconstructed selections enable reads/proposals. No branch installs a writer.
+#[cfg(test)]
 pub(super) async fn start_runtime(
     store: Store,
     provider: Arc<dyn Provider>,
@@ -125,11 +146,10 @@ fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> 
     }
 }
 
-async fn run_frontend(store: Store) -> Result<()> {
+async fn run_frontend(store: Store, root_id: AgentId, policy: NativePolicy) -> Result<()> {
     let owner = store.local_client();
-    let root_id = find_or_create_root(&owner).await?;
     let client = owner.for_root(&root_id).await?;
-    let mut app = App::new(root_id.clone());
+    let mut app = App::with_native_policy(root_id.clone(), policy);
     app.refresh(&client).await?;
 
     // Register synchronously before entering raw mode or drawing the first frame.
@@ -206,22 +226,53 @@ async fn find_or_create_root(store: &Client) -> Result<AgentId> {
 }
 
 async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
+    if key.code == KeyCode::Esc {
+        if app.handle_escape(Instant::now()) == EscapeDisposition::ReservedTreeGesture {
+            app.set_status(
+                "Double Escape received; conversation-tree navigation is not available yet."
+                    .to_owned(),
+            );
+        }
+        return Ok(false);
+    }
+    app.escape_tracker.reset();
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(true);
     }
 
     match key.code {
-        KeyCode::Tab | KeyCode::BackTab => {
-            app.cycle_selection(key.code == KeyCode::BackTab);
-            refresh_after_navigation(app, store).await;
+        KeyCode::Tab => {
+            if app.completion_open() {
+                app.insert_selected_completion();
+            } else {
+                app.cycle_selection(false);
+                refresh_after_navigation(app, store).await;
+            }
+        }
+        KeyCode::BackTab => {
+            if app.completion_open() {
+                app.move_completion_selection(true);
+            } else {
+                app.cycle_selection(true);
+                refresh_after_navigation(app, store).await;
+            }
         }
         KeyCode::Down => {
-            app.cycle_selection(false);
-            refresh_after_navigation(app, store).await;
+            if app.completion_open() {
+                app.move_completion_selection(false);
+            } else {
+                app.cycle_selection(false);
+                refresh_after_navigation(app, store).await;
+            }
         }
         KeyCode::Up => {
-            app.cycle_selection(true);
-            refresh_after_navigation(app, store).await;
+            if app.completion_open() {
+                app.move_completion_selection(true);
+            } else {
+                app.cycle_selection(true);
+                refresh_after_navigation(app, store).await;
+            }
         }
         KeyCode::PageDown => app.scroll_transcript_down(),
         KeyCode::PageUp => app.scroll_transcript_up(),
@@ -230,12 +281,20 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool
             app.transcript_scroll = 0;
         }
         KeyCode::End => app.transcript_follow = true,
-        KeyCode::Enter => return submit_input(app, store).await,
+        KeyCode::Enter => {
+            if app.completion_open() && app.insert_selected_completion() {
+                return Ok(false);
+            }
+            return submit_input(app, store).await;
+        }
         KeyCode::Backspace => {
             // String::pop removes one Unicode scalar value, never half a UTF-8 sequence.
             app.input.pop();
+            app.input_edited();
         }
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => app.input.clear(),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.clear_input();
+        }
         KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.push_input(character);
         }
@@ -252,7 +311,7 @@ async fn refresh_after_navigation(app: &mut App, store: &Client) {
 
 async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
     if app.input.trim().is_empty() {
-        app.input.clear();
+        app.clear_input();
         return Ok(false);
     }
     let input = app.input.clone();
@@ -267,15 +326,42 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
     match action {
         InputAction::Quit => return Ok(true),
         InputAction::Help => {
-            app.input.clear();
-            app.set_status("Commands: /code TEXT, /fanout N TEXT, /spawn NAME PROMPT, /steer TEXT, /cancel, /retry (may duplicate provider cost), /root, /quit. Plain text sends to the viewed agent.".to_owned());
+            app.clear_input();
+            app.set_status(app.help_text());
         }
         InputAction::Root => {
-            app.input.clear();
+            app.clear_input();
             app.selected_id = app.root_id.clone();
             app.transcript_follow = true;
             app.transcript_scroll = 0;
-            app.set_status("Viewing the root agent; the root remains available while another agent is selected.".to_owned());
+            app.set_status(
+                "Viewing the conversation root; ordinary input targets the selected agent."
+                    .to_owned(),
+            );
+        }
+        InputAction::Direct => {
+            let Some(policy) = app.native_policy.clone() else {
+                app.set_error("native task policy is unavailable".to_owned());
+                return Ok(false);
+            };
+            app.direct_work = !app.direct_work;
+            policy.set_direct_work(app.direct_work);
+            app.clear_input();
+            app.set_status(if app.direct_work {
+                "Direct work enabled for subsequent foreground turns in this session.".to_owned()
+            } else {
+                "Emissary mode restored for subsequent foreground turns in this session.".to_owned()
+            });
+        }
+        InputAction::Resume => {
+            let Some(policy) = app.native_policy.clone() else {
+                app.set_error("native task policy is unavailable".to_owned());
+                return Ok(false);
+            };
+            policy.activate();
+            app.conversation_active = true;
+            app.clear_input();
+            app.set_status("This conversation is resumed; Ready work may run. Uncertain work is not retried automatically.".to_owned());
         }
         action => {
             let target_id = app.selected_id.clone();
@@ -283,17 +369,6 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 InputAction::Send(text) => Command::Send {
                     target_id: target_id.clone(),
                     text: text.clone(),
-                },
-                InputAction::Spawn { name, prompt } => Command::Spawn {
-                    parent_id: target_id.clone(),
-                    name: name.clone(),
-                    prompt: prompt.clone(),
-                },
-                InputAction::Code { text, fanout } => Command::SubmitTask {
-                    root_id: app.root_id.clone(),
-                    text: text.clone(),
-                    kind: demi_core::TaskKind::Coding,
-                    fanout: *fanout,
                 },
                 InputAction::Steer(text) => Command::Steer {
                     target_id: target_id.clone(),
@@ -305,33 +380,32 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 InputAction::Retry => Command::Retry {
                     target_id: target_id.clone(),
                 },
-                InputAction::Root | InputAction::Help | InputAction::Quit => unreachable!(),
+                InputAction::Direct
+                | InputAction::Resume
+                | InputAction::Root
+                | InputAction::Help
+                | InputAction::Quit => unreachable!(),
             };
             match store.submit(&Uuid::new_v4().to_string(), command).await {
-                Ok(receipt) => {
-                    app.input.clear();
+                Ok(_) => {
+                    app.clear_input();
+                    if matches!(
+                        &action,
+                        InputAction::Send(_) | InputAction::Steer(_) | InputAction::Retry
+                    ) && let Some(policy) = &app.native_policy
+                    {
+                        policy.activate();
+                        app.conversation_active = true;
+                    }
                     match action {
-                        InputAction::Spawn { .. } => {
-                            app.selected_id = receipt.agent_id.clone();
-                            app.transcript_follow = true;
-                            app.transcript_scroll = 0;
-                            app.set_status(format!(
-                                "Spawned agent {} from {}.",
-                                receipt.agent_id, target_id
-                            ));
-                        }
-                        InputAction::Code { .. } => {
-                            app.selected_id = app.root_id.clone();
-                            app.set_status(
-                                "Coding task delegated before root model work.".to_owned(),
-                            )
-                        }
-                        InputAction::Send(_) => {
-                            app.set_status(format!("Message sent to {}.", target_id))
-                        }
-                        InputAction::Steer(_) => {
-                            app.set_status(format!("Steer queued for {}.", target_id))
-                        }
+                        InputAction::Send(_) => app.set_status(format!(
+                            "Message sent to {}; this conversation is active.",
+                            target_id
+                        )),
+                        InputAction::Steer(_) => app.set_status(format!(
+                            "Steer queued for {}; this conversation is active.",
+                            target_id
+                        )),
                         InputAction::Cancel => {
                             app.set_status(format!("Cancellation requested for {}.", target_id))
                         }
@@ -339,7 +413,11 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                             "Retry requested for {}. This may duplicate provider cost.",
                             target_id
                         )),
-                        InputAction::Root | InputAction::Help | InputAction::Quit => unreachable!(),
+                        InputAction::Direct
+                        | InputAction::Resume
+                        | InputAction::Root
+                        | InputAction::Help
+                        | InputAction::Quit => unreachable!(),
                     }
                 }
                 Err(error) => {
@@ -359,17 +437,21 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputAction {
     Send(String),
-    Spawn { name: String, prompt: String },
-    Code { text: String, fanout: u8 },
     Steer(String),
     Cancel,
     Retry,
     Root,
+    Resume,
+    Direct,
     Quit,
     Help,
 }
 
 fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
+    // A doubled leading slash escapes command parsing and sends one literal slash.
+    if let Some(literal) = input.strip_prefix("//") {
+        return Ok(InputAction::Send(format!("/{literal}")));
+    }
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Nothing to send.".to_owned());
@@ -382,52 +464,161 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
     let command = parts.next().unwrap_or_default();
     let rest = parts.next().unwrap_or_default().trim();
     match command {
-        "/spawn" => {
-            let mut args = rest.splitn(2, char::is_whitespace);
-            let name = args.next().unwrap_or_default();
-            let prompt = args.next().unwrap_or_default().trim();
-            if name.is_empty() || prompt.is_empty() {
-                Err("Usage: /spawn NAME PROMPT".to_owned())
-            } else {
-                Ok(InputAction::Spawn {
-                    name: name.to_owned(),
-                    prompt: prompt.to_owned(),
-                })
-            }
-        }
-        "/code" if !rest.is_empty() => Ok(InputAction::Code {
-            text: rest.to_owned(),
-            fanout: 0,
-        }),
-        "/code" => Err("Usage: /code TEXT".to_owned()),
-        "/fanout" => {
-            let mut args = rest.splitn(2, char::is_whitespace);
-            let count = args
-                .next()
-                .unwrap_or_default()
-                .parse::<u8>()
-                .map_err(|_| "Usage: /fanout N TEXT (N=1..8)".to_owned())?;
-            let text = args.next().unwrap_or_default().trim();
-            if !(1..=8).contains(&count) || text.is_empty() {
-                Err("Usage: /fanout N TEXT (N=1..8)".to_owned())
-            } else {
-                Ok(InputAction::Code {
-                    text: text.to_owned(),
-                    fanout: count,
-                })
-            }
-        }
         "/steer" if !rest.is_empty() => Ok(InputAction::Steer(rest.to_owned())),
         "/steer" => Err("Usage: /steer TEXT".to_owned()),
         "/cancel" if rest.is_empty() => Ok(InputAction::Cancel),
         "/retry" if rest.is_empty() => Ok(InputAction::Retry),
         "/root" if rest.is_empty() => Ok(InputAction::Root),
+        "/resume" if rest.is_empty() => Ok(InputAction::Resume),
+        "/direct" if rest.is_empty() => Ok(InputAction::Direct),
         "/quit" if rest.is_empty() => Ok(InputAction::Quit),
         "/help" if rest.is_empty() => Ok(InputAction::Help),
-        "/cancel" | "/retry" | "/root" | "/quit" | "/help" => {
+        "/cancel" | "/retry" | "/root" | "/resume" | "/direct" | "/quit" | "/help" => {
             Err(format!("{command} takes no arguments."))
         }
         _ => Err(format!("Unknown command: {command}. Type /help for help.")),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlashCommand {
+    name: String,
+    description: String,
+    argument_hint: Option<String>,
+    insert_text: String,
+}
+
+impl SlashCommand {
+    fn new(name: &str, description: &str, argument_hint: Option<&str>) -> Self {
+        let mut insert_text = format!("/{name}");
+        if argument_hint.is_some() {
+            insert_text.push(' ');
+        }
+        Self {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            argument_hint: argument_hint.map(str::to_owned),
+            insert_text,
+        }
+    }
+
+    fn with_insert_text(mut self, insert_text: &str) -> Self {
+        self.insert_text = insert_text.to_owned();
+        self
+    }
+}
+
+// Content-only runtime catalog: later resources, model controls, direct mode, and
+// compaction can register entries without coupling the picker to their handlers.
+#[derive(Default)]
+struct SlashCommandCatalog {
+    commands: BTreeMap<String, SlashCommand>,
+}
+
+impl SlashCommandCatalog {
+    fn with_builtins() -> Self {
+        let mut catalog = Self::default();
+        for command in [
+            SlashCommand::new("cancel", "Request cancellation of the viewed agent", None),
+            SlashCommand::new(
+                "direct",
+                "Toggle direct work for subsequent turns in this session",
+                None,
+            ),
+            SlashCommand::new("help", "Show available commands", None),
+            SlashCommand::new("quit", "Exit Demi", None),
+            SlashCommand::new("resume", "Resume Ready work in this conversation", None),
+            SlashCommand::new(
+                "retry",
+                "Retry the viewed agent (may duplicate provider cost)",
+                None,
+            ),
+            SlashCommand::new("root", "View the root agent", None),
+            SlashCommand::new("steer", "Queue guidance for the viewed agent", Some("TEXT"))
+                .with_insert_text("/steer "),
+        ] {
+            catalog
+                .register(command)
+                .expect("built-in slash command names are valid and unique");
+        }
+        catalog
+    }
+
+    // First registration wins; duplicate names are rejected without replacing the original.
+    // Extension/resource loaders should register in a stable order so cross-source collisions
+    // have the same visible winner on every launch.
+    fn register(&mut self, command: SlashCommand) -> std::result::Result<(), &'static str> {
+        if command.name.is_empty()
+            || !command
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err("slash command names must use lowercase ASCII letters, digits, or hyphens");
+        }
+        if command.description.trim().is_empty() || command.insert_text.len() > MAX_INPUT_BYTES {
+            return Err("slash command description or insertion is invalid");
+        }
+        if self.commands.contains_key(&command.name) {
+            return Err("slash command name is already registered");
+        }
+        self.commands.insert(command.name.clone(), command);
+        Ok(())
+    }
+
+    // Name matches take priority; BTreeMap order makes ties stable.
+    fn matching(&self, query: &str) -> Vec<&SlashCommand> {
+        let query = query.to_lowercase();
+        if query.is_empty() {
+            return self.commands.values().collect();
+        }
+        let name_matches: Vec<_> = self
+            .commands
+            .values()
+            .filter(|command| command.name.to_lowercase().contains(&query))
+            .collect();
+        if !name_matches.is_empty() {
+            return name_matches;
+        }
+        self.commands
+            .values()
+            .filter(|command| {
+                command.description.to_lowercase().contains(&query)
+                    || command
+                        .argument_hint
+                        .as_ref()
+                        .is_some_and(|hint| hint.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeDisposition {
+    Single,
+    ReservedTreeGesture,
+}
+
+#[derive(Default)]
+struct EscapeTracker {
+    last_escape: Option<Instant>,
+}
+
+impl EscapeTracker {
+    fn reset(&mut self) {
+        self.last_escape = None;
+    }
+
+    fn press(&mut self, now: Instant) -> EscapeDisposition {
+        let is_double = self
+            .last_escape
+            .is_some_and(|last| now.saturating_duration_since(last) <= DOUBLE_ESCAPE_WINDOW);
+        self.last_escape = if is_double { None } else { Some(now) };
+        if is_double {
+            EscapeDisposition::ReservedTreeGesture
+        } else {
+            EscapeDisposition::Single
+        }
     }
 }
 
@@ -438,6 +629,13 @@ struct App {
     snapshot: Option<Snapshot>,
     cursor: Cursor,
     input: String,
+    command_catalog: SlashCommandCatalog,
+    native_policy: Option<NativePolicy>,
+    direct_work: bool,
+    conversation_active: bool,
+    completion_dismissed: bool,
+    completion_selection: Option<String>,
+    escape_tracker: EscapeTracker,
     status: String,
     status_error: bool,
     transcript_scroll: u16,
@@ -455,6 +653,13 @@ impl App {
             snapshot: None,
             cursor: Cursor(0),
             input: String::new(),
+            command_catalog: SlashCommandCatalog::with_builtins(),
+            native_policy: None,
+            direct_work: false,
+            conversation_active: false,
+            completion_dismissed: false,
+            completion_selection: None,
+            escape_tracker: EscapeTracker::default(),
             status: STARTUP_STATUS.to_owned(),
             status_error: false,
             transcript_scroll: 0,
@@ -490,6 +695,12 @@ impl App {
         self.snapshot = Some(view.snapshot);
         self.sync_agent_list_selection();
         Ok(())
+    }
+
+    fn with_native_policy(root_id: AgentId, policy: NativePolicy) -> Self {
+        let mut app = Self::new(root_id);
+        app.native_policy = Some(policy);
+        app
     }
 
     fn set_status(&mut self, status: String) {
@@ -536,6 +747,101 @@ impl App {
             return;
         }
         self.input.push(character);
+        self.input_edited();
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.completion_dismissed = false;
+        self.completion_selection = None;
+    }
+
+    fn input_edited(&mut self) {
+        self.completion_dismissed = false;
+        let matches = self.completion_matches();
+        if self
+            .completion_selection
+            .as_ref()
+            .is_some_and(|selected| !matches.iter().any(|command| command.name == *selected))
+        {
+            self.completion_selection = None;
+        }
+    }
+
+    fn completion_open(&self) -> bool {
+        !self.completion_dismissed
+            && self.input.starts_with('/')
+            && !self.input.starts_with("//")
+            && !self.input[1..].chars().any(char::is_whitespace)
+    }
+
+    fn completion_matches(&self) -> Vec<&SlashCommand> {
+        if !self.completion_open() {
+            return Vec::new();
+        }
+        self.command_catalog.matching(&self.input[1..])
+    }
+
+    fn selected_completion_index(&self, matches: &[&SlashCommand]) -> Option<usize> {
+        if matches.is_empty() {
+            return None;
+        }
+        self.completion_selection
+            .as_ref()
+            .and_then(|selected| matches.iter().position(|command| command.name == *selected))
+            .or(Some(0))
+    }
+
+    fn move_completion_selection(&mut self, backwards: bool) {
+        let matches = self.completion_matches();
+        let Some(current) = self.selected_completion_index(&matches) else {
+            return;
+        };
+        let next = if backwards {
+            (current + matches.len() - 1) % matches.len()
+        } else {
+            (current + 1) % matches.len()
+        };
+        self.completion_selection = Some(matches[next].name.clone());
+    }
+
+    fn insert_selected_completion(&mut self) -> bool {
+        let matches = self.completion_matches();
+        let Some(index) = self.selected_completion_index(&matches) else {
+            return false;
+        };
+        let selected = matches[index].clone();
+        self.input = selected.insert_text.clone();
+        self.completion_dismissed = true;
+        self.completion_selection = Some(selected.name.clone());
+        true
+    }
+
+    fn handle_escape(&mut self, now: Instant) -> EscapeDisposition {
+        if self.completion_open() {
+            self.completion_dismissed = true;
+        }
+        self.escape_tracker.press(now)
+    }
+
+    fn help_text(&self) -> String {
+        let commands = self
+            .command_catalog
+            .commands
+            .values()
+            .map(|command| {
+                let hint = command
+                    .argument_hint
+                    .as_ref()
+                    .map(|hint| format!(" {hint}"))
+                    .unwrap_or_default();
+                format!("/{}{hint} — {}", command.name, command.description)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "Available commands: {commands}. Tab/Enter inserts a suggestion; submit again to execute. Use //TEXT to send /TEXT literally; unknown slash names are not sent. Plain text sends to the input target. Reopen is paused; uncertain work is not retried. Native file/shell tools have ordinary OS-user authority; cwd is not confinement."
+        )
     }
 
     fn scroll_transcript_up(&mut self) {
@@ -673,9 +979,17 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         detail_regions[0],
     );
 
-    let input_block = Block::default()
-        .title("Input · Enter sends, Backspace edits")
-        .borders(Borders::ALL);
+    let target_name = app
+        .agents
+        .iter()
+        .find(|agent| agent.id == app.selected_id)
+        .map(|agent| agent.name.as_str())
+        .unwrap_or("unknown agent");
+    let input_title = format!(
+        "Input target: {target_name} ({}) · Enter sends or inserts a suggestion",
+        short_id(&app.selected_id)
+    );
+    let input_block = Block::default().title(input_title).borders(Borders::ALL);
     let input_inner = input_block.inner(regions[1]);
     let visible_input = visible_input_suffix(&app.input, input_inner.width as usize);
     let visible_width = Span::raw(visible_input).width();
@@ -686,22 +1000,96 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
             .saturating_add(visible_width.min(input_inner.width.saturating_sub(1) as usize) as u16);
         frame.set_cursor_position((cursor_x, input_inner.y));
     }
+    render_command_picker(frame, app, regions[1]);
 
-    let target_short = short_id(&app.selected_id);
     let root_short = short_id(&app.root_id);
     let status_style = if app.status_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::Gray)
     };
+    let mode = if app.direct_work {
+        "DIRECT"
+    } else {
+        "EMISSARY · inspect-only"
+    };
+    let activity = if app.conversation_active {
+        "ACTIVE"
+    } else {
+        "PAUSED"
+    };
     let status = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!("root {root_short} · viewing {target_short} · "),
+            format!("{activity} · {mode} · root {root_short} · "),
             Style::default().fg(Color::Cyan),
         ),
         Span::styled(app.status.as_str(), status_style),
     ]));
     frame.render_widget(status, regions[2]);
+}
+
+fn render_command_picker(frame: &mut Frame<'_>, app: &App, input_area: Rect) {
+    if !app.completion_open() || input_area.y == 0 || frame.area().width == 0 {
+        return;
+    }
+    let matches = app.completion_matches();
+    let desired_rows = matches.len().clamp(1, 6);
+    let height = (desired_rows as u16 + 2).min(input_area.y).min(8);
+    if height < 3 {
+        return;
+    }
+    let area = Rect::new(0, input_area.y - height, frame.area().width, height);
+    let visible_rows = usize::from(height - 2);
+    let selected = app.selected_completion_index(&matches);
+    let start = selected
+        .unwrap_or(0)
+        .saturating_sub(visible_rows.saturating_sub(1))
+        .min(matches.len().saturating_sub(visible_rows));
+    let end = matches.len().min(start + visible_rows);
+    let items = if matches.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "No matches · Enter reports an unknown command",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        matches[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, command)| {
+                let is_selected = Some(start + offset) == selected;
+                let style = if is_selected {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let selected_marker = if is_selected { "> " } else { "  " };
+                let argument_hint = command
+                    .argument_hint
+                    .as_ref()
+                    .map(|hint| format!(" {hint}"))
+                    .unwrap_or_default();
+                ListItem::new(Line::from(vec![
+                    Span::styled(selected_marker, style),
+                    Span::styled(format!("/{}{argument_hint}", command.name), style),
+                    Span::styled(
+                        format!("  {}", command.description),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect()
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .title("Commands · ↑↓ select · Tab/Enter insert")
+                .borders(Borders::ALL),
+        ),
+        area,
+    );
 }
 
 fn visible_input_suffix(input: &str, max_width: usize) -> &str {
@@ -880,18 +1268,24 @@ impl Drop for TerminalRestore {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, InputAction, MAX_INPUT_BYTES, combine_frontend_and_shutdown, find_or_create_root,
-        parse_command, render, submit_input,
+        App, InputAction, MAX_INPUT_BYTES, STARTUP_STATUS, SlashCommand, SlashCommandCatalog,
+        combine_frontend_and_shutdown, find_or_create_root, handle_key, parse_command, render,
+        submit_input,
     };
     use anyhow::anyhow;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use demi_core::{
-        Agent, AgentState, Command, EffectClass, InvocationIntent, Message, Snapshot, Store,
+        Agent, AgentState, Command as StoreCommand, EffectClass, InvocationIntent, Message,
+        Runtime, RuntimeConfig, Snapshot, Store,
+        client::{ClientCommand as Command, MAX_EVENT_BATCH},
+        native_policy::NativeRole,
     };
+    use demi_workspace::native_tools::OrdinaryNativeHost;
     use ratatui::{
         Terminal,
         backend::{Backend, TestBackend},
     };
-
+    use std::{sync::Arc, time::Duration};
     fn agent(id: &str, parent_id: Option<&str>, root_id: &str, name: &str) -> Agent {
         Agent {
             id: id.to_owned(),
@@ -928,40 +1322,379 @@ mod tests {
             parse_command("ask: 🌱 please help").unwrap(),
             InputAction::Send("ask: 🌱 please help".to_owned())
         );
-        assert_eq!(
-            parse_command("/spawn worker Explain this carefully").unwrap(),
-            InputAction::Spawn {
-                name: "worker".to_owned(),
-                prompt: "Explain this carefully".to_owned(),
-            }
-        );
+        assert_eq!(parse_command("/direct").unwrap(), InputAction::Direct);
+        assert_eq!(parse_command("/resume").unwrap(), InputAction::Resume);
         assert_eq!(
             parse_command("/steer keep the Unicode text 🐚").unwrap(),
             InputAction::Steer("keep the Unicode text 🐚".to_owned())
         );
         assert_eq!(parse_command("/retry").unwrap(), InputAction::Retry);
         assert_eq!(
+            parse_command("hello /retry please").unwrap(),
+            InputAction::Send("hello /retry please".to_owned())
+        );
+        assert_eq!(
+            parse_command("//retry is literal").unwrap(),
+            InputAction::Send("/retry is literal".to_owned())
+        );
+        assert!(parse_command("/unknown").is_err());
+        assert_eq!(
             parse_command("/cancel extra").unwrap_err(),
             "/cancel takes no arguments."
         );
-        assert!(parse_command("/spawn worker").is_err());
+        for retired in ["/spawn worker task", "/code task", "/fanout 3 task"] {
+            assert!(
+                parse_command(retired).is_err(),
+                "retired command parsed: {retired}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_filters_descriptions_and_rejects_collisions_deterministically() {
+        let mut catalog = SlashCommandCatalog::with_builtins();
+        let names: Vec<_> = catalog.commands.keys().map(String::as_str).collect();
         assert_eq!(
-            parse_command("/code implement this").unwrap(),
-            InputAction::Code {
-                text: "implement this".into(),
-                fanout: 0
-            }
+            names,
+            [
+                "cancel", "direct", "help", "quit", "resume", "retry", "root", "steer"
+            ]
         );
+        for unavailable in ["code", "fanout", "spawn", "compact"] {
+            assert!(!catalog.commands.contains_key(unavailable));
+        }
+        assert_eq!(catalog.matching("COST")[0].name, "retry");
         assert_eq!(
-            parse_command("/fanout 3 implement this").unwrap(),
-            InputAction::Code {
-                text: "implement this".into(),
-                fanout: 3
-            }
+            catalog.matching("steer")[0].argument_hint.as_deref(),
+            Some("TEXT")
         );
-        assert!(parse_command("/fanout 9 implement this").is_err());
-        assert!(parse_command("/fanout 0 implement this").is_err());
-        assert!(parse_command("/unknown").is_err());
+
+        let first = SlashCommand::new("review", "First registered description", None);
+        let duplicate = SlashCommand::new("review", "Later collision", None);
+        catalog.register(first.clone()).unwrap();
+        assert_eq!(
+            catalog.register(duplicate).unwrap_err(),
+            "slash command name is already registered"
+        );
+        assert_eq!(catalog.commands["review"], first);
+        let template = SlashCommand::new("template", "Insert a prompt template", None)
+            .with_insert_text("Review the selected text: ");
+        catalog.register(template.clone()).unwrap();
+        assert_eq!(
+            catalog.commands["template"].insert_text,
+            template.insert_text
+        );
+        assert!(
+            catalog
+                .register(SlashCommand::new("Bad Name", "invalid", None))
+                .is_err()
+        );
+
+        let app = App::new("root-id".to_owned());
+        let help = app.help_text();
+        assert!(!STARTUP_STATUS.contains("/code"));
+        assert!(!help.contains("/code"));
+        assert!(!help.contains("/fanout"));
+        assert!(!help.contains("/spawn"));
+        assert!(help.contains("//TEXT"));
+    }
+
+    #[test]
+    fn completion_is_only_for_a_single_leading_slash_command_token() {
+        let mut app = App::new("root-id".to_owned());
+        app.input = "/".to_owned();
+        assert!(app.completion_open());
+        assert_eq!(app.completion_matches().len(), 8);
+        app.move_completion_selection(false);
+        assert_eq!(app.completion_selection.as_deref(), Some("direct"));
+        app.input = "/he".to_owned();
+        app.input_edited();
+        let matches = app.completion_matches();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "help");
+        assert_eq!(app.selected_completion_index(&matches), Some(0));
+
+        for input in ["hello /steer", " /steer", "//literal", "/steer TEXT"] {
+            app.input = input.to_owned();
+            app.completion_dismissed = false;
+            assert!(!app.completion_open(), "unexpected picker for {input:?}");
+        }
+        app.input = "/unknown".to_owned();
+        assert!(app.completion_open());
+        assert!(app.completion_matches().is_empty());
+    }
+
+    #[test]
+    fn narrow_unicode_render_shows_a_clipped_picker_without_losing_selection() {
+        let root = agent("root-id", None, "root-id", "Demi");
+        let mut app = App::new(root.id.clone());
+        app.agents.push(root.clone());
+        app.snapshot = Some(Snapshot {
+            agent: root,
+            messages: vec![],
+            mailbox: vec![],
+        });
+        app.input = "/steer".to_owned();
+        let (wide, _) = render_to_string(&mut app, 80, 12);
+        assert!(wide.contains("/steer TEXT"), "{wide:?}");
+        assert!(
+            wide.contains("Queue guidance for the viewed agent"),
+            "{wide:?}"
+        );
+
+        app.input = "/unknown".to_owned();
+        let (empty, _) = render_to_string(&mut app, 80, 12);
+        assert!(empty.contains("No matches"), "{empty:?}");
+
+        app.command_catalog
+            .register(SlashCommand::new(
+                "unicode",
+                "🐚 résumé and Japanese text 日本語",
+                None,
+            ))
+            .unwrap();
+        app.input = "/unicode".to_owned();
+        let (rendered, cursor) = render_to_string(&mut app, 24, 9);
+        assert!(rendered.contains("/unicode"), "{rendered:?}");
+        assert!(cursor.x < 24 && cursor.y < 9, "{cursor:?}");
+    }
+
+    #[tokio::test]
+    async fn picker_open_navigation_and_dismissal_do_not_act_on_agents_or_store() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = owner
+            .submit(
+                "root",
+                Command::CreateRoot {
+                    name: "Demi".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let child = owner
+            .submit(
+                "child",
+                Command::Spawn {
+                    parent_id: root.agent_id.clone(),
+                    name: "worker".into(),
+                    prompt: "seed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let client = owner.for_root(&root.agent_id).await.unwrap();
+        let mut app = App::new(root.agent_id);
+        app.selected_id = child.agent_id;
+        app.refresh(&client).await.unwrap();
+        let selected_before = app.selected_id.clone();
+        let cursor_before = app.cursor;
+
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::BackTab,
+        ] {
+            assert!(
+                !handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut app, &client)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(app.completion_open());
+        assert_eq!(app.completion_selection.as_deref(), Some("steer"));
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+
+        assert_eq!(app.input, "/");
+        assert!(!app.completion_open());
+        assert_eq!(app.selected_id, selected_before);
+        assert_eq!(app.cursor, cursor_before);
+        assert!(
+            client
+                .replay(cursor_before, MAX_EVENT_BATCH)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        app.input = "/not-available".to_owned();
+        app.input_edited();
+        assert!(app.completion_open());
+        assert!(app.completion_matches().is_empty());
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/not-available");
+        assert!(app.status_error);
+        assert!(
+            client
+                .replay(cursor_before, MAX_EVENT_BATCH)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_or_enter_inserts_first_and_only_a_later_enter_executes() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = owner
+            .submit(
+                "root",
+                Command::CreateRoot {
+                    name: "Demi".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let child = owner
+            .submit(
+                "child",
+                Command::Spawn {
+                    parent_id: root.agent_id.clone(),
+                    name: "worker".into(),
+                    prompt: "seed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let client = owner.for_root(&root.agent_id).await.unwrap();
+        let mut app = App::new(root.agent_id.clone());
+        app.selected_id = child.agent_id.clone();
+        app.refresh(&client).await.unwrap();
+        let cursor_before = app.cursor;
+
+        app.input = "/cancel".into();
+        app.input_edited();
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/cancel");
+        assert_eq!(app.selected_id, child.agent_id);
+        assert!(
+            owner
+                .agents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == child.agent_id && agent.state == AgentState::Ready)
+        );
+        assert!(
+            client
+                .replay(cursor_before, MAX_EVENT_BATCH)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.selected_id, child.agent_id);
+        assert!(
+            owner
+                .agents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == child.agent_id && agent.state == AgentState::Cancelled)
+        );
+
+        app.selected_id = child.agent_id.clone();
+        app.input = "/root".into();
+        app.input_edited();
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/root");
+        assert_eq!(app.selected_id, child.agent_id);
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.selected_id, root.agent_id);
+    }
+
+    #[tokio::test]
+    async fn first_escape_dismisses_picker_and_second_delivers_reserved_tree_gesture() {
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let mut app = App::new("root-id".to_owned());
+        app.input = "/".to_owned();
+        let status_before = app.status.clone();
+
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!app.completion_open());
+        assert_eq!(app.input, "/");
+        assert_eq!(app.status, status_before);
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(app.status.contains("Double Escape received"));
+        assert!(
+            client
+                .replay(super::Cursor(0), MAX_EVENT_BATCH)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1109,7 +1842,7 @@ mod tests {
         let root = store
             .execute(
                 "root",
-                Command::CreateRoot {
+                StoreCommand::CreateRoot {
                     name: "root".to_owned(),
                 },
             )
@@ -1118,7 +1851,7 @@ mod tests {
         let child = store
             .execute(
                 "child",
-                Command::Spawn {
+                StoreCommand::Spawn {
                     parent_id: root.agent_id,
                     name: "worker".to_owned(),
                     prompt: "seed".to_owned(),
@@ -1161,7 +1894,153 @@ mod tests {
 
         app.input = "/help".to_owned();
         assert!(!submit_input(&mut app, &store).await.unwrap());
-        assert!(app.status.contains("/retry (may duplicate provider cost)"));
+        assert!(
+            app.status
+                .contains("/retry — Retry the viewed agent (may duplicate provider cost)")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_runtime_opens_paused_and_resume_only_schedules_its_conversation() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = owner
+            .submit(
+                "root",
+                Command::CreateRoot {
+                    name: "Demi".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        let other_root = owner
+            .submit(
+                "other-root",
+                Command::CreateRoot {
+                    name: "other".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        for (id, target) in [("root-input", &root), ("other-input", &other_root)] {
+            owner
+                .submit(
+                    id,
+                    Command::Send {
+                        target_id: target.clone(),
+                        text: format!("ready {id}"),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let host = Arc::new(OrdinaryNativeHost::new(cwd.path()).unwrap());
+        let policy = store.native_policy(&root, host.tools()).await.unwrap();
+        let runtime = Runtime::start_with_native_policy(
+            store.clone(),
+            Arc::new(demi_core::ScriptedProvider::new(Duration::from_millis(10))),
+            RuntimeConfig::default(),
+            policy.clone(),
+            host,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            store.snapshot(&root).await.unwrap().agent.state,
+            AgentState::Ready
+        );
+        assert_eq!(
+            store.snapshot(&other_root).await.unwrap().agent.state,
+            AgentState::Ready,
+            "another root stays paused too"
+        );
+
+        let mut app = App::with_native_policy(root.clone(), policy);
+        app.input = "/resume".into();
+        assert!(!submit_input(&mut app, &store.local_client()).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot = store.snapshot(&root).await.unwrap();
+                if snapshot
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "Echo: ready root-input")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumed conversation should complete its Ready turn");
+        assert_eq!(
+            store.snapshot(&other_root).await.unwrap().agent.state,
+            AgentState::Ready,
+            "resuming one conversation does not schedule another root"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_command_changes_native_role_only_for_subsequent_turns() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = owner
+            .submit(
+                "root",
+                Command::CreateRoot {
+                    name: "Demi".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        let cwd = tempfile::tempdir().unwrap();
+        let host = Arc::new(OrdinaryNativeHost::new(cwd.path()).unwrap());
+        let policy = store.native_policy(&root, host.tools()).await.unwrap();
+
+        owner
+            .submit(
+                "first-input",
+                Command::Send {
+                    target_id: root.clone(),
+                    text: "emissary turn".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (work, authority) = store.claim_authorized(&root).await.unwrap().unwrap();
+        let first = store.bind_native_run(&policy, &authority).await.unwrap();
+        assert_eq!(first.context().role, NativeRole::Emissary);
+        assert!(
+            first.tools().iter().all(|tool| {
+                !matches!(tool.name.as_str(), "write_file" | "edit_file" | "shell")
+            })
+        );
+        store.finish(&work, "done", false).await.unwrap();
+
+        let mut app = App::with_native_policy(root.clone(), policy.clone());
+        app.input = "/direct".into();
+        assert!(!submit_input(&mut app, &owner).await.unwrap());
+        assert!(app.direct_work);
+        assert!(
+            !app.conversation_active,
+            "mode toggle alone does not resume"
+        );
+        app.input = "subsequent direct turn".into();
+        assert!(!submit_input(&mut app, &owner).await.unwrap());
+        assert!(app.conversation_active);
+        let (_, authority) = store.claim_authorized(&root).await.unwrap().unwrap();
+        let direct = store.bind_native_run(&policy, &authority).await.unwrap();
+        assert_eq!(direct.context().role, NativeRole::Worker);
+        let tools = direct.tools();
+        assert!(tools.iter().any(|tool| tool.name == "write_file"));
+        assert!(tools.iter().any(|tool| tool.name == "shell"));
     }
 
     #[tokio::test]
@@ -1178,15 +2057,26 @@ mod tests {
             )
             .await
             .unwrap();
+        let child = owner
+            .submit(
+                "fixture-child",
+                Command::Spawn {
+                    parent_id: root.clone(),
+                    name: "fixture worker".into(),
+                    prompt: "durable prompt".into(),
+                },
+            )
+            .await
+            .unwrap();
         let client = owner.for_root(&root).await.unwrap();
         let mut app = App::new(root.clone());
+        app.selected_id = child.agent_id.clone();
         app.refresh(&client).await.unwrap();
-        assert_eq!(app.agents.len(), 1);
-        let initial = app.cursor;
-        app.input = "/spawn worker durable prompt".into();
-        assert!(!submit_input(&mut app, &client).await.unwrap());
         assert_eq!(app.agents.len(), 2);
-        assert_ne!(app.selected_id, root);
+        assert_eq!(app.selected_id, child.agent_id);
+        let initial = app.cursor;
+        app.input = "user input targets the viewed agent".into();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
         assert!(app.cursor > initial);
         let work = store.claim(&app.selected_id).await.unwrap().unwrap();
         store

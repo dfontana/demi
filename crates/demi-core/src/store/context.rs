@@ -395,6 +395,16 @@ impl Store {
         work: &Work,
         selection: crate::ProviderSelection,
     ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
+        self.project_context_with_guidance(work, selection, None)
+            .await
+    }
+
+    pub(crate) async fn project_context_with_guidance(
+        &self,
+        work: &Work,
+        selection: crate::ProviderSelection,
+        guidance: Option<&'static str>,
+    ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
         let work = work.clone();
         self.db
             .call_raw(move |db| -> Result<_> {
@@ -403,16 +413,30 @@ impl Store {
                     active(&tx, &work.agent.id, &work.run_id, work.generation)?,
                     "stale context work"
                 );
-                if let Some(s) = selected(&tx, &work.agent.id)? {
+                let entries = usize::from(guidance.is_some());
+                let bytes = guidance.map_or(0, str::len);
+                let projected = if let Some(s) = selected(&tx, &work.agent.id)? {
                     ensure!(
                         s.basis.generation == work.generation,
                         "stale selected summary generation"
                     );
                     verify(&tx, &s)?;
-                    Ok(context::project_summary(&work, selection, &s))
+                    context::project_summary_reserved(&work, selection, &s, entries, bytes)
                 } else {
-                    Ok(crate::project(&work, selection))
-                }
+                    crate::provider::project_reserved(&work, selection, entries, bytes)
+                };
+                Ok(projected.and_then(|mut request| {
+                    if let Some(text) = guidance {
+                        request.context.push(crate::ContextMessage {
+                            role: crate::ContextRole::User,
+                            text: text.into(),
+                        });
+                    }
+                    if !crate::provider::valid_context(&request.context) {
+                        return Err(crate::ProviderFailure::new(crate::ProviderErrorKind::Limit));
+                    }
+                    Ok(request)
+                }))
             })
             .await
             .map_err(|_| crate::ProviderFailure::new(crate::ProviderErrorKind::Internal))?

@@ -1,17 +1,23 @@
-//! Explicit native Markdown skill and prompt-template resources (DMI-013).
+//! Native Markdown skill and prompt-template resources (DMI-040 foundation).
 //!
-//! This crate never discovers ambient user configuration. A trusted caller supplies each
-//! source root and its scope/trust/enablement. Discovery reads only bounded YAML frontmatter;
-//! instructions and references are resolved only by explicit selection/read calls. Skills,
-//! templates, provider tools, and executable components have no shared registration lifecycle.
+//! Callers may build a catalog from explicit [`SourceConfig`] values or use
+//! [`ResourceCatalog::discover`] with explicit user-home, user-config, and project roots. The
+//! convenience discovery API reads no environment variables, does not infer the current
+//! directory, and scans only its documented conventional directories. Discovery parses and
+//! retains bounded YAML frontmatter from a bounded prefix read; skill bodies load on selection,
+//! and companion files load only on an explicit relative-path read. Prompt templates render only
+//! when the caller supplies values.
+//! Resources are content, not handlers, provider policy, or executable extensions. The untrusted
+//! marker preserves provenance but is not a prompt-injection defense: instructions may influence
+//! an agent to use native actions already authorized by its host.
 //!
 //! A catalog is an immutable *discovery manifest* with a process-local generation. Reload
-//! creates a new manifest and reopens the explicitly configured roots. The generation pins the
-//! discovered source set and metadata, not an immutable filesystem image: selected instructions
-//! and each later reference are individually read through `demi_workspace::Workspace`, and
-//! their exact bytes are then retained in the returned value. The workspace layer pins roots,
-//! rejects traversal, symlinks and hard links, and fails closed on unsupported platforms.
-//! Imported text is always marked untrusted, even for a source the owner labels trusted.
+//! creates a new manifest and reopens its configured roots. The generation pins the discovered
+//! source set and metadata, not an immutable filesystem image: selected instructions and each
+//! later reference are individually read through `demi_workspace::Workspace`, and their exact
+//! bytes are then retained in the returned value. The workspace layer pins roots, rejects
+//! traversal, symlinks and hard links, and fails closed on unsupported platforms. Imported text
+//! and descriptions are always marked untrusted, even for a source the owner labels trusted.
 
 mod frontmatter;
 mod template;
@@ -36,7 +42,8 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_SOURCE_ENTRIES: usize = 512;
 /// Maximum metadata files parsed across one catalog snapshot.
 pub const MAX_METADATA_FILES: usize = 256;
-/// Maximum bytes read for a frontmatter prefix; Markdown bodies are not read in discovery.
+/// Maximum prefix bytes read while locating frontmatter; bytes beyond its closing fence are
+/// discarded.
 pub const FRONTMATTER_LIMIT_BYTES: usize = 8 * 1024;
 /// Maximum selected skill instructions or referenced file size.
 pub const MAX_SKILL_CONTENT_BYTES: usize = 128 * 1024;
@@ -153,6 +160,37 @@ impl DiscoveryPolicy {
     pub const fn include_untrusted() -> Self {
         Self {
             include_untrusted_sources: true,
+        }
+    }
+}
+
+/// Explicit roots used by [`ResourceCatalog::discover`].
+///
+/// The caller selects each root; this type never reads `HOME`, XDG variables, or the process
+/// working directory. Under `user_home`, discovery checks `.agents/skills`. Under
+/// `user_config_root`, it checks `demi/prompts` (for example, `$XDG_CONFIG_HOME/demi/prompts`).
+/// Under `project_root`, it checks `.agents/skills`, `.pi/skills`, and `.pi/prompts` only. It
+/// does not recursively search unrelated directories.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveryRoots {
+    /// Explicit home directory for user-level Agent Skills.
+    pub user_home: Option<PathBuf>,
+    /// Explicit configuration root; Demi prompts live in its `demi/prompts` child.
+    pub user_config_root: Option<PathBuf>,
+    /// Explicit project/repository root; only the conventional children above are inspected.
+    pub project_root: Option<PathBuf>,
+}
+
+impl DiscoveryRoots {
+    pub fn new(
+        user_home: Option<PathBuf>,
+        user_config_root: Option<PathBuf>,
+        project_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            user_home,
+            user_config_root,
+            project_root,
         }
     }
 }
@@ -443,6 +481,75 @@ struct DiscoveredResource {
 }
 
 impl ResourceCatalog {
+    /// Discover conventional text resources beneath caller-supplied roots.
+    ///
+    /// Skill locations are `<user_home>/.agents/skills`,
+    /// `<project_root>/.agents/skills`, and `<project_root>/.pi/skills`; the Agent Skills
+    /// directory wins a same-scope duplicate over the Pi-specific directory. Prompt locations
+    /// are `<user_config_root>/demi/prompts` and `<project_root>/.pi/prompts`. For a collision of
+    /// the same resource kind/name, Project wins over Global; within one scope, the lexically
+    /// smaller source ID wins, then the lexically smaller source-relative path. Shadowed entries
+    /// are reported in [`Self::diagnostics`]. Project resources are discovered without a trust
+    /// prompt. All discovered content—including user resources and metadata descriptions—remains
+    /// marked untrusted. That marker is provenance, not a prompt-injection defense; resource text
+    /// can influence an agent to use native actions already authorized by its host. Missing or
+    /// unreadable configured locations are safe diagnostics.
+    ///
+    /// Only these exact directories are inspected. The supplied roots must be absolute; no
+    /// environment variables, implicit home, or current directory are consulted. This returns
+    /// the existing content-only catalog: metadata is immediately available from
+    /// [`Self::resources`], skill bodies load only through [`Self::select_skill`], and companion
+    /// files require a later [`SelectedSkill::read_reference`] call. Templates are selected and
+    /// explicitly rendered through [`Self::select_prompt_template`] and
+    /// [`SelectedPromptTemplate::render`]; rendering does not submit user input.
+    pub fn discover(roots: DiscoveryRoots) -> Result<Self, CatalogError> {
+        let mut sources = Vec::new();
+        if let Some(home) = roots.user_home {
+            sources.push(SourceConfig::new(
+                "user-agent-skills",
+                ResourceKind::Skill,
+                ResourceScope::Global,
+                SourceTrust::Trusted,
+                home.join(".agents/skills"),
+            ));
+        }
+        if let Some(config) = roots.user_config_root {
+            sources.push(SourceConfig::new(
+                "user-prompts",
+                ResourceKind::PromptTemplate,
+                ResourceScope::Global,
+                SourceTrust::Trusted,
+                config.join("demi/prompts"),
+            ));
+        }
+        if let Some(project) = roots.project_root {
+            sources.push(SourceConfig::new(
+                "project-agent-skills",
+                ResourceKind::Skill,
+                ResourceScope::Project,
+                SourceTrust::Untrusted,
+                project.join(".agents/skills"),
+            ));
+            sources.push(SourceConfig::new(
+                "project-pi-skills",
+                ResourceKind::Skill,
+                ResourceScope::Project,
+                SourceTrust::Untrusted,
+                project.join(".pi/skills"),
+            ));
+            sources.push(SourceConfig::new(
+                "project-prompts",
+                ResourceKind::PromptTemplate,
+                ResourceScope::Project,
+                SourceTrust::Untrusted,
+                project.join(".pi/prompts"),
+            ));
+        }
+        // Project text is discovered automatically; its Untrusted provenance is not a prompt
+        // or a capability decision. The existing catalog always keeps resource text untrusted.
+        Self::load(sources, DiscoveryPolicy::include_untrusted())
+    }
+
     /// Build an immutable discovery manifest from explicitly configured source roots only.
     /// Bad/unavailable sources and files produce per-source diagnostics without suppressing
     /// healthy sources. Invalid global configuration is rejected as a whole.

@@ -1,17 +1,21 @@
 # DMI-036 — Ordinary Unix shell and ephemeral output artifacts
 
 - **Phase / priority:** 1 MVP redesign / P0
-- **Status:** Planned
+- **Status:** In progress
 - **Depends on:** [DMI-031](DMI-031-native-tool-trust-policy.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
 ## Deliver
 
-Provide a worker execution tool for ordinary Unix shell command text (including pipelines and scripts) in its assigned working directory. Keep the existing product Process path unchanged until this shell replacement is usable; retire/migrate it only through DMI-042. Accept an agent-supplied optional timeout in seconds. **If timeout is omitted, there is no deadline**; do not add an undocumented default. Show running/elapsed status and request cancellation or termination explicitly. A timeout/cancel cannot promise rollback, kill every escaped descendant, or eliminate orphan work after crashes.
+Provide a worker execution tool for ordinary Unix shell command text (including pipelines and scripts) in its assigned working directory. The MVP may replace/break the legacy Process CLI/API/config behavior; do not build compatibility or migration paths. Never reinterpret a legacy Process approval as authorization for shell execution. Accept an agent-supplied optional timeout in seconds. **If timeout is omitted, there is no deadline**; do not add an undocumented default. Show running/elapsed status and request cancellation or termination explicitly. A timeout/cancel cannot promise rollback, kill every escaped descendant, or eliminate orphan work after crashes.
 
 Run with the fully inherited environment of the launching process, including variables that may hold provider credentials; do not apply the legacy fixed allowlist or claim secret stripping. Avoid gratuitously printing environment values or leaking unrelated database/provider file descriptors. Commands and children have ambient authority permitted to the OS user, including network and files outside cwd. This is not a sandbox.
 
 Capture full stdout and stderr to private temporary output files with **no harness log-size cap**. External disk quotas are the user's responsibility. Surface output-file creation/write/disk-full failures honestly. Return a bounded deterministic first-N/last-N excerpt, explicit omission marker, and full-output file location so the agent can inspect/search the artifact. The marker is not an LLM summary. Select and document concrete byte/line bounds, UTF-8 behavior, stdout/stderr layout, live output behavior, and short-output deduplication. Full logs are ephemeral and may disappear after restart/cleanup; persist the bounded result and observed exit/timeout/cancel outcome through the normal durable protocol. A missing artifact is not evidence that a completed operation is uncertain; a surviving artifact is not proof that a final outcome was durably recorded.
+
+## Implementation progress — 2026-10-19
+
+Ordinary native shell implementation is present in the current revision. Parent review and acceptance are pending; related native-adapter review items remain unresolved: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback. Keep this ticket In progress until parent review and required validation pass. No macOS parity or integrated DMI-015 completion is claimed.
 
 ## Acceptance
 

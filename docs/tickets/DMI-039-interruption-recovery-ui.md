@@ -24,11 +24,11 @@ Bookkeeping repair, missing call/result pairing and late-result fencing remain h
 - Retry is a distinct linked attempt; the old unknown attempt remains unchanged and visible. No model-independent retry loop or automatic ambiguous replay exists.
 - Stop requests cancellation without claiming rollback/orphan termination. Agent-directed recovery can inspect/change state under DMI-031 ordinary native authority and retains provenance.
 - Harness-owned call/result repair preserves ordering and run/generation fences, including late results, missing ephemeral logs, partial observations, and crash/reopen races.
-- Legacy pending approvals/effects are not reinterpreted as approved or replayed during migration; old operator CLI surfaces remain until their replacement is usable.
+- Same-version reopen/recovery never replays ambiguous work or treats legacy approval records as authority under the replacement policy. No old-schema conversion or CLI/API compatibility gate is required; unsupported older state may require new disposable state, never automatic deletion.
 
 ## How to test
 
-Use disposable DBs, deterministic provider/tool fixtures, app-process crash/reopen tests where appropriate, shell artifact deletion, and controlled result races. Cover paused startup, explicit continuation, each recovery choice, linked attempts, stopped work, late results, missing pair repair, known exit with missing artifact, and unchanged old unknown evidence. No credentials, network, or actual workspace is used.
+Use disposable current-version DBs, deterministic provider/tool fixtures, app-process crash/reopen tests where appropriate, shell artifact deletion, and controlled result races. Cover paused startup, explicit continuation, each recovery choice, linked attempts, stopped work, late results, missing pair repair, known exit with missing artifact, and unchanged old unknown evidence. No old-schema migration/conversion fixture is required. No credentials, network, or actual workspace is used.
 
 ## Non-goals
 
