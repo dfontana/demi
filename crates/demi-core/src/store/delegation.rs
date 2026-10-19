@@ -44,7 +44,11 @@ pub(super) fn check_spawn_quota(tx: &Transaction<'_>, parent: &Agent, depth: i64
 }
 
 pub(super) fn check_mail_quota(tx: &Transaction<'_>, root: &str) -> Result<()> {
-    let (pending, limit): (i64,i64) = tx.query_row("SELECT (SELECT count(*) FROM mail m JOIN agents a ON a.id=m.target_id WHERE a.root_id=?1 AND m.status='pending'), max_pending_mail FROM root_policy WHERE root_id=?1", [root], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    // Current native outcome/agent notifications are nontriggering, durable
+    // observations. They must not prevent the owner from supplying input that
+    // consumes them. Keep the legacy cap unchanged for roots without a native
+    // session, and bound requested triggering work independently of outcomes.
+    let (pending, limit): (i64,i64) = tx.query_row("SELECT (SELECT count(*) FROM mail m JOIN agents a ON a.id=m.target_id WHERE a.root_id=?1 AND m.status='pending' AND (m.triggering=1 OR NOT EXISTS(SELECT 1 FROM temp.session_worker_limits WHERE root_id=?1))), max_pending_mail FROM root_policy WHERE root_id=?1", [root], |r| Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(pending < limit, "mail_limit");
     Ok(())
 }
@@ -69,13 +73,23 @@ impl Store {
             let allowed: bool = db.query_row("SELECT can_spawn=1 AND remaining_spawns>0 FROM agent_grants WHERE agent_id=?1",[&id],|r|r.get(0))?;
             let specs = [
                 ("spawn_agent", "Create a bounded direct child", r#"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"}},"required":["name","prompt"]}"#),
-                ("await_agent", "Wait for a direct child's task attempt (use receipt task_epoch and task_attempt to select an older result)", r#"{"type":"object","properties":{"child_id":{"type":"string"},"task_epoch":{"type":"integer","minimum":1},"task_attempt":{"type":"integer","minimum":1}},"required":["child_id"]}"#),
+                ("await_agent", "Wait for a direct child's exact task attempt (task_epoch/task_attempt select an older result)", r#"{"type":"object","properties":{"child_id":{"type":"string"},"task_epoch":{"type":"integer","minimum":1},"task_attempt":{"type":"integer","minimum":1}},"required":["child_id"]}"#),
                 ("message_agent", "Message a permitted parent or child", r#"{"type":"object","properties":{"target_id":{"type":"string"},"text":{"type":"string"}},"required":["target_id","text"]}"#),
                 ("request_input", "Wait for the local owner's answer", r#"{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}"#),
             ];
             Ok(specs.into_iter().filter(|(name,_,_)| allowed || *name != "spawn_agent")
                 .map(|(name,description,parameters_json)| ToolDefinition{name:name.into(),description:description.into(),parameters_json:parameters_json.into()}).collect())
         }).await?
+    }
+
+    pub(crate) async fn task_control_tools(&self, agent: &str) -> Result<Vec<ToolDefinition>> {
+        let mut tools = self.control_tools(agent).await?;
+        tools.retain(|t| t.name != "spawn_agent");
+        if let Some(await_tool) = tools.iter_mut().find(|t| t.name == "await_agent") {
+            await_tool.description = "Inspect an exact direct-child task result. Foreground calls return pending immediately; only background workers may park, releasing their running slot. Use receipt task_epoch/task_attempt to select older results.".into();
+        }
+        tools.extend(super::tasks::tools());
+        Ok(tools)
     }
 
     pub async fn set_root_policy(&self, root: &str, policy: RootPolicy) -> Result<()> {
@@ -238,12 +252,29 @@ pub(super) fn terminal_task(
     let Some(parent) = parent else {
         return Ok(false);
     };
+    let product = super::tasks::record_at(tx, child, epoch, attempt)?;
+    if let Some(assignment) = &product {
+        let notice = terminal_notice(
+            json!({"child_id":child,"task_epoch":epoch,"task_attempt":attempt,"run_id":run,"generation":generation,"status":status,"assignment":assignment}),
+            text,
+        )?;
+        // A terminal observation is not new requested work. Never lose its ordered
+        // notification merely because request admission mail is currently full.
+        insert_mail(tx, &parent, Some(child), "task_result", &notice, false)?;
+        project_inbound(tx, &parent, &notice)?;
+        event(
+            tx,
+            &parent,
+            "task_result",
+            json!({"child_id":child,"task_epoch":epoch,"task_attempt":attempt,"run_id":run,"status":status}),
+        )?;
+    }
     let wait: Option<(String, String)> = tx.query_row(
         "SELECT call_id,kind FROM waits WHERE agent_id=?1 AND child_id=?2 AND child_epoch=?3 AND child_attempt=?4",
         params![parent,child,epoch,attempt], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let Some((call_id, kind)) = wait else {
-        return Ok(false);
+        return Ok(product.is_some());
     };
     tx.execute(
         "DELETE FROM waits WHERE agent_id=?1 AND child_id=?2",
@@ -282,6 +313,44 @@ pub(super) fn terminal_task(
     Ok(true)
 }
 
+/// Bound the complete JSON notice, including escaped output and exact provenance.
+/// The worker transcript and immutable bounded task_result remain separate evidence.
+fn terminal_notice(mut notice: Value, text: &str) -> Result<String> {
+    const OMITTED: &str = "\n[worker output omitted; inspect worker transcript]";
+    let excerpt: String = text.chars().take(2048).collect();
+    notice["text"] = json!(excerpt);
+    let complete = notice.to_string();
+    let limit = crate::provider::MAX_ORDINARY_MESSAGE_BYTES;
+    if excerpt.len() == text.len() && complete.len() <= limit {
+        return Ok(complete);
+    }
+    notice["text"] = json!(OMITTED);
+    let fixed = notice.to_string().len();
+    ensure!(
+        fixed <= limit,
+        "terminal notice provenance exceeds message budget"
+    );
+    let mut available = limit - fixed;
+    let mut prefix = String::new();
+    for ch in excerpt.chars() {
+        // JSON string escaping is additive per Unicode scalar; include escape
+        // bytes, not just raw UTF-8 bytes or character count.
+        let encoded = serde_json::to_string(&ch.to_string())?.len() - 2;
+        if encoded > available {
+            break;
+        }
+        available -= encoded;
+        prefix.push(ch);
+    }
+    notice["text"] = json!(format!("{prefix}{OMITTED}"));
+    let complete = notice.to_string();
+    ensure!(
+        complete.len() <= limit,
+        "terminal notice exceeds message budget"
+    );
+    Ok(complete)
+}
+
 fn task_result(
     tx: &Transaction<'_>,
     child: &str,
@@ -317,6 +386,10 @@ pub(super) fn flush_deferred(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     Ok(())
 }
 fn result_call(tx: &Transaction<'_>, agent: &str, call: &str, result: &str) -> Result<()> {
+    // All producers converge here: task/model replies, message receipts, immediate
+    // and deferred awaits, and owner answers. Persist the same bounded value that
+    // is projected/replayed; immutable task_results and source input stay separate.
+    let result = super::control_result::encode(call, serde_json::from_str(result)?)?;
     let updated = tx.execute(
         "UPDATE control_calls SET result=?3 WHERE agent_id=?1 AND call_id=?2 AND result IS NULL",
         params![agent, call, result],
@@ -338,6 +411,7 @@ pub(super) fn dispatch(
     actor: &Agent,
     run: &str,
     call: &ProposedToolCall,
+    task_dispatch: Option<&crate::tasks::TaskDispatch>,
 ) -> Result<()> {
     let prior: Option<(String, String, Option<String>)> = tx
         .query_row(
@@ -386,7 +460,14 @@ pub(super) fn dispatch(
     // An invalid proposal is a tool result, but its attempted writes must not survive.
     // Infrastructure failures are NOT model denials: abort the enclosing transaction.
     tx.execute_batch("SAVEPOINT control_apply")?;
-    let action = apply(tx, actor, call);
+    let action = if crate::tasks::is_task_control(&call.name) {
+        match task_dispatch {
+            Some(dispatch) => super::tasks::apply(tx, actor, call, dispatch),
+            None => Err(anyhow::anyhow!("route_denied")),
+        }
+    } else {
+        apply(tx, actor, call, task_dispatch.is_some())
+    };
     if action.is_err() {
         tx.execute_batch("ROLLBACK TO control_apply")?;
     }
@@ -437,11 +518,29 @@ fn argument(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result<Option<String>> {
+/// Missing model-supplied identities are data errors. Preserve real SQLite
+/// failures rather than either crashing the supervisor on NoRows or swallowing I/O.
+pub(super) fn model_agent(tx: &Transaction<'_>, id: &str, code: &str) -> Result<Agent> {
+    tx.query_row(
+        "SELECT id,parent_id,root_id,name,state,generation FROM agents WHERE id=?1",
+        [id],
+        agent_row,
+    )
+    .optional()?
+    .with_context(|| code.to_owned())
+}
+
+fn apply(
+    tx: &Transaction<'_>,
+    actor: &Agent,
+    call: &ProposedToolCall,
+    native: bool,
+) -> Result<Option<String>> {
     use crate::client::ModelControl;
     let control = ModelControl::from_proposal(call).context("invalid_arguments")?;
     match control {
         ModelControl::SpawnAgent { name, prompt } => {
+            ensure!(!native, "spawn_denied");
             let allowed: bool = tx.query_row(
                 "SELECT can_spawn=1 AND remaining_spawns>0 FROM agent_grants WHERE agent_id=?1",
                 [&actor.id],
@@ -483,7 +582,7 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             task_attempt,
         } => {
             let child = argument(&child_id)?;
-            let target = get_agent(tx, child).context("child_required")?;
+            let target = model_agent(tx, child, "child_required")?;
             ensure!(
                 target.parent_id.as_deref() == Some(&actor.id),
                 "child_required"
@@ -528,6 +627,9 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             {
                 return Ok(Some(json!({"child_id":child,"task_epoch":epoch,"task_attempt":attempt,"status":"unavailable_outcome","text":""}).to_string()));
             }
+            if native && actor.parent_id.is_none() {
+                return Ok(Some(json!({"child_id":child,"task_epoch":epoch,"task_attempt":attempt,"status":"pending","guidance":"Foreground remains available; inspect task_status or wait for ordered completion mail."}).to_string()));
+            }
             tx.execute(
                 "INSERT INTO waits(agent_id,child_id,child_epoch,child_attempt,call_id,kind) VALUES (?1,?2,?3,?4,?5,'await')",
                 params![actor.id, child, epoch, attempt, call.id],
@@ -539,7 +641,7 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             Ok(None)
         }
         ModelControl::MessageAgent { target_id, text } => {
-            let target = get_agent(tx, argument(&target_id)?).context("route_denied")?;
+            let target = model_agent(tx, argument(&target_id)?, "route_denied")?;
             let sibling: bool = tx.query_row(
                 "SELECT can_message_sibling FROM agent_grants WHERE agent_id=?1",
                 [&actor.id],
@@ -547,7 +649,8 @@ fn apply(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Result
             )?;
             ensure!(
                 target.root_id == actor.root_id
-                    && (target.parent_id.as_deref() == Some(&actor.id)
+                    && ((native && target.id != actor.id)
+                        || target.parent_id.as_deref() == Some(&actor.id)
                         || actor.parent_id.as_deref() == Some(&target.id)
                         || (sibling
                             && actor.parent_id.is_some()
@@ -598,13 +701,17 @@ pub(super) fn owner_input(tx: &Transaction<'_>, target: &str, text: &str) -> Res
     if let Some(call) = wait {
         ensure!(text.len() <= 4096, "input_limit");
         tx.execute("DELETE FROM waits WHERE agent_id=?1", [target])?;
-        result_call(
-            tx,
-            target,
-            &call,
-            &json!({"status":"answered","text":text}).to_string(),
-        )?;
+        let result = json!({"status":"answered","text":text});
+        let excerpted = !super::control_result::fits(&call, &result)?;
+        result_call(tx, target, &call, &result.to_string())?;
         wake_parent(tx, target)?;
+        if excerpted {
+            // Retain the complete answer with owner provenance when the wire
+            // needs an excerpt. Older queued input must follow the pair first;
+            // wake_parent flushes it before this newly arrived answer copy.
+            insert_mail(tx, target, None, "input_answer", text, false)?;
+            project_inbound(tx, target, text)?;
+        }
         event(tx, target, "input_answered", json!({"call_id":call}))?;
         return Ok(true);
     }
@@ -612,10 +719,11 @@ pub(super) fn owner_input(tx: &Transaction<'_>, target: &str, text: &str) -> Res
 }
 
 pub(super) fn is_control(name: &str) -> bool {
-    matches!(
-        name,
-        "spawn_agent" | "await_agent" | "message_agent" | "request_input"
-    )
+    crate::tasks::is_task_control(name)
+        || matches!(
+            name,
+            "spawn_agent" | "await_agent" | "message_agent" | "request_input"
+        )
 }
 
 fn control_rounds(tx: &Transaction<'_>, agent: &str, epoch: i64) -> Result<i64> {
@@ -633,6 +741,7 @@ pub(super) fn commit_calls(
     actor: &Agent,
     run: &str,
     response: &ProviderResponse,
+    task_dispatch: Option<&crate::tasks::TaskDispatch>,
 ) -> Result<()> {
     ensure!(
         response.tool_calls.len() == 1,
@@ -684,6 +793,7 @@ pub(super) fn commit_calls(
         {
             // A repeated identity with the same operation is an idempotent receipt.
             // Pair each visible call with a result, but never dispatch its effect again.
+            let result = super::control_result::encode(&call.id, serde_json::from_str(&result)?)?;
             message(
                 tx,
                 &actor.id,
@@ -734,7 +844,7 @@ pub(super) fn commit_calls(
                 "assistant_calls",
                 &serde_json::to_string(response)?,
             )?;
-            dispatch(tx, actor, run, call)?;
+            dispatch(tx, actor, run, call, task_dispatch)?;
         }
     }
     tx.execute("UPDATE runs SET state='completed' WHERE id=?1", [run])?;
@@ -757,4 +867,37 @@ pub(super) fn commit_calls(
         json!({"run_id":run,"call_id":call.id,"operation":call.name}),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn serialized_terminal_notice_preserves_exact_metadata_and_unicode_boundaries() {
+        let metadata = json!({"child_id":"quoted-\"-id","assignment":{"origin":{"run_id":"\\\\origin"}},"status":"completed"});
+        for text in [
+            "short".into(),
+            "界".repeat(2048),
+            "界".repeat(2049),
+            "\u{1}".repeat(2048),
+        ] {
+            let encoded = terminal_notice(metadata.clone(), &text).unwrap();
+            assert!(encoded.len() <= crate::provider::MAX_ORDINARY_MESSAGE_BYTES);
+            let mut decoded: Value = serde_json::from_str(&encoded).unwrap();
+            let excerpt = decoded.as_object_mut().unwrap().remove("text").unwrap();
+            assert_eq!(decoded, metadata);
+            let excerpt = excerpt.as_str().unwrap();
+            if let Some(prefix) =
+                excerpt.strip_suffix("\n[worker output omitted; inspect worker transcript]")
+            {
+                assert!(text.starts_with(prefix));
+                assert!(prefix.chars().count() <= 2048);
+                assert!(prefix.len() < text.len());
+            } else {
+                assert_eq!(excerpt, text);
+            }
+            assert_eq!(terminal_notice(metadata.clone(), &text).unwrap(), encoded);
+        }
+    }
 }

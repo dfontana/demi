@@ -1,9 +1,11 @@
+**Archive note:** Done for the bounded host-owned native role/policy core described below. DMI-035/036 file/shell adapter acceptance and DMI-015 integrated workflow acceptance remain separate and open; this record does not claim macOS parity, sandboxing, or authenticated same-user authorization.
+
 # DMI-031 — Native tool trust policy
 
 - **Phase / priority:** 1 MVP redesign / P0
-- **Status:** In progress
-- **Depends on:** [DMI-007](done/DMI-007-effect-ledger-crash-matrix.md), [DMI-011](done/DMI-011-bounded-scheduler-mail-acl.md)
-- **Design:** [ADR-0002](../decisions/0002-durability-and-effects.md), [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
+- **Status:** Done — accepted bounded host-owned native role/policy core; this does not accept the separate file/shell adapter tickets or integrated DMI-015 workflow
+- **Depends on:** [DMI-007](DMI-007-effect-ledger-crash-matrix.md), [DMI-011](DMI-011-bounded-scheduler-mail-acl.md)
+- **Design:** [ADR-0002](../../decisions/0002-durability-and-effects.md), [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../../ARCHITECTURE.md), [Security](../../SECURITY.md)
 
 ## Deliver
 
@@ -13,9 +15,13 @@ The replacement may break existing Read/Write/Process CLI, API, configuration, a
 
 State plainly that cwd, a jj workspace, model instructions, filtering, and ordinary OS-user access are not confinement. Native commands and their children can reach files, credentials, network, and local services permitted to the launching user. Do not broaden authority for Wasmtime guests, packages, MCP/remote callers, or Store/RPC interfaces.
 
-## Implementation progress — 2026-10-19
+## Accepted bounded implementation — 2026-10-19
 
-The native role/policy core implementation is present in the current revision. Worker reports R1–R3 fixes and 254 passing core tests under a fresh review; these results have not yet been independently reproduced as parent validation. The native-adapter review remains open with fixes pending: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback. Keep this ticket In progress until those issues are resolved and parent review/required validation pass.
+The host-owned native role/policy core is accepted within this ticket's contract. It keeps role/task authority in the host, preserves ambient OS-user authority for ordinary native work, and does not turn the emissary palette or advisor instructions into a sandbox. Eight regression cases cover shutdown/stop and failed-DB fencing, joined-worker capacity holds and outcome fallback, reconcile-before-join ordering, and advisor capacity-limit accounting.
+
+Fresh independent Sol core review against planning checkpoint `e7c19306` returned **CLEAN in round 2**: two completed reviews with one core fix round. Parent validation at first-wave checkpoint `949dfedd0c6cec181fc5ccda15f11177839f73f2` (`vwouxxmz`) passed Rust 1.96.1 formatting, strict workspace Clippy, **606 workspace tests passed / 17 ignored**, workspace build, and Unix PTY smoke; Rust 1.89.0 `demi-core` passed **254 tests**. Results: `/tmp/demi-redesign-validation-new/results.json`.
+
+This acceptance is for DMI-031's core trust/role policy. It does not accept DMI-035/036's native file/shell adapters, which remain In progress with separate adapter-review work outstanding, or the integrated DMI-015 workflow. Validation was on Linux; no macOS execution or parity claim is made. No live provider, credential inspection, external-network test, or real user data was used. Native execution remains ordinary OS-user authority, not confinement or an authenticated same-user ACL.
 
 ## Acceptance
 

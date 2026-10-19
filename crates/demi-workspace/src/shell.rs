@@ -41,8 +41,9 @@ use tempfile::TempDir;
 
 const TOOL_NAME: &str = "shell";
 const MAX_ARGUMENT_BYTES: usize = 4 * 1024;
-// Leaves room in the core's 8 KiB full-proposal envelope for JSON escaping and metadata.
-const MAX_COMMAND_BYTES: usize = 512;
+// The raw UTF-8 command limit is separate from serialized argument/proposal limits:
+// JSON escaping can make the effective limit lower for some command contents.
+const MAX_COMMAND_BYTES: usize = 3 * 1024;
 /// Per edge, per stream. A short stream (at most twice this) is returned once.
 const EXCERPT_EDGE_BYTES: usize = 512;
 const EXCERPT_SHORT_BYTES: usize = EXCERPT_EDGE_BYTES * 2;
@@ -76,14 +77,27 @@ impl ShellHost {
 
     /// The ordinary shell tool is always Work: the emissary cannot receive it.
     pub fn tools() -> Vec<NativeTool> {
-        vec![NativeTool {
-            definition: ToolDefinition {
-                name: TOOL_NAME.into(),
-                description: format!("Run ordinary /bin/sh command text (up to 512 UTF-8 bytes) in the host-assigned cwd. The complete provider proposal is also limited by the core to {MAX_PROPOSAL_BYTES} bytes, including its JSON envelope and escaping. The full launch environment is inherited. This is ambient user authority, not a sandbox. Optional timeout_seconds has no default."),
-                parameters_json: r#"{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","maxLength":512},"timeout_seconds":{"type":"integer","minimum":1}},"required":["command"]}"#.into(),
-            },
-            access: NativeAccess::Work,
-        }]
+        #[cfg(target_os = "linux")]
+        {
+            vec![NativeTool {
+                definition: ToolDefinition {
+                    name: TOOL_NAME.into(),
+                    description: format!(
+                        "Run ordinary /bin/sh command text (up to {MAX_COMMAND_BYTES} raw UTF-8 bytes) in the host-assigned cwd. Serialized arguments are limited to {MAX_ARGUMENT_BYTES} bytes and the full provider proposal, including its JSON envelope and escaping, to {MAX_PROPOSAL_BYTES} bytes; escaping can lower the effective command limit. The full launch environment is inherited. This is ambient user authority, not a sandbox. Optional timeout_seconds has no default."
+                    ),
+                    parameters_json: format!(
+                        r#"{{"type":"object","additionalProperties":false,"properties":{{"command":{{"type":"string","maxLength":{MAX_COMMAND_BYTES}}},"timeout_seconds":{{"type":"integer","minimum":1}}}},"required":["command"]}}"#
+                    ),
+                },
+                access: NativeAccess::Work,
+            }]
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Do not advertise shell until this platform has descriptor closure that
+            // preserves std's pre-exec error channel. Shell launch fails closed below.
+            Vec::new()
+        }
     }
 }
 
@@ -286,6 +300,7 @@ fn map_io_error(error: &io::Error) -> NativeToolError {
             NativeToolError::InvalidArguments
         }
         io::ErrorKind::Interrupted => NativeToolError::Cancelled,
+        io::ErrorKind::Unsupported => NativeToolError::Unavailable,
         _ => NativeToolError::Io,
     }
 }
@@ -525,81 +540,42 @@ fn ensure_child_reaper() -> io::Result<()> {
     Ok(())
 }
 
-fn descriptor_scan_bound() -> io::Result<Option<libc::c_int>> {
-    // The soft limit is not a bound on already-open descriptors: callers can lower
-    // it while retaining FDs opened earlier. Use the hard limit for the fallback scan.
-    // SAFETY: getrlimit writes the supplied rlimit structure.
-    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: RLIMIT_NOFILE is a valid resource on supported Unix targets.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if limit.rlim_max == libc::RLIM_INFINITY
-        || limit.rlim_max > libc::c_int::MAX as libc::rlim_t
-        || limit.rlim_max < 3
-    {
-        // There is no usable finite fcntl descriptor-number bound. Linux may still
-        // use close_range; any fallback must fail closed rather than scan a guess.
-        return Ok(None);
-    }
-    Ok(Some(limit.rlim_max as libc::c_int))
-}
-
-unsafe fn mark_unrelated_descriptors_cloexec(max_fd: Option<libc::c_int>) -> io::Result<()> {
+unsafe fn mark_unrelated_descriptors_cloexec() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        // Preserve std's CLOEXEC spawn-error pipe until exec, but close every other
-        // descriptor atomically as the shell image replaces this forked child.
+        // Preserve std's CLOEXEC spawn-error pipe until exec, while marking every
+        // unrelated descriptor CLOEXEC without relying on an RLIMIT-derived bound.
         #[cfg(test)]
         let force_fallback = FORCE_CLOSE_RANGE_FALLBACK.load(Ordering::Relaxed);
         #[cfg(not(test))]
         let force_fallback = false;
-        if !force_fallback {
-            // SAFETY: close_range takes an inclusive fd range and no userspace pointers.
-            if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) }
-                == 0
-            {
-                return Ok(());
-            }
+        if force_fallback {
+            // Use a raw OS error rather than constructing a boxed custom error in
+            // `pre_exec`, which must remain allocation- and lock-free.
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
         }
-    }
-    // macOS and older Linux kernels use an fcntl fallback. The finite hard
-    // RLIMIT_NOFILE bound was captured before fork; EBADF is an unused slot.
-    let max_fd = max_fd.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "descriptor fallback has no finite hard limit",
-        )
-    })?;
-    for fd in 3..max_fd {
-        let flags = loop {
-            // SAFETY: F_GETFD reads flags for this descriptor; invalid slots return EBADF.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags >= 0 {
-                break flags;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if error.raw_os_error() == Some(libc::EBADF) {
-                break -1;
-            }
-            return Err(error);
-        };
-        if flags >= 0 {
-            // SAFETY: preserve other descriptor flags while adding FD_CLOEXEC.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+        // SAFETY: close_range takes an inclusive fd range and no userspace pointers.
+        if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) } == 0
+        {
+            return Ok(());
         }
+        // Do not scan a guessed finite range: already-open descriptors can exceed
+        // either RLIMIT_NOFILE value. A pre_exec error prevents the shell from execing.
+        Err(io::Error::last_os_error())
     }
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        // No verified close primitive is currently integrated with std's pre_exec
+        // error pipe. In particular, do not guess from RLIMIT/sysconf or use closefrom
+        // in a way that can close that pipe and hide a subsequent exec failure.
+        // Keep the pre-exec path allocation-free; std reports this through its
+        // spawn-error pipe and the host maps it to Unavailable.
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
 }
 
 fn command(cwd: &Path, text: &str) -> io::Result<Command> {
     ensure_child_reaper()?;
-    let max_fd = descriptor_scan_bound()?;
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
@@ -619,7 +595,7 @@ fn command(cwd: &Path, text: &str) -> io::Result<Command> {
             }
             // SAFETY: CLOEXEC marking keeps stdio and the spawn-error pipe intact
             // through pre_exec, then closes unrelated descriptors on exec.
-            mark_unrelated_descriptors_cloexec(max_fd)?;
+            mark_unrelated_descriptors_cloexec()?;
             Ok(())
         });
     }
@@ -691,17 +667,25 @@ enum ArtifactError {
 }
 
 fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
-    let mut file = File::open(path).map_err(|error| {
+    // The command runs as the same user and can replace its artifact path. Never
+    // block opening a readerless FIFO, follow a substituted symlink, or read a
+    // special file; validate the opened descriptor rather than trusting the name.
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let mut file = options.open(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ArtifactError::Missing
         } else {
             ArtifactError::Unreadable
         }
     })?;
-    let length = file
-        .metadata()
-        .map_err(|_| ArtifactError::Unreadable)?
-        .len();
+    let metadata = file.metadata().map_err(|_| ArtifactError::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(ArtifactError::Unreadable);
+    }
+    let length = metadata.len();
     if length <= EXCERPT_SHORT_BYTES as u64 {
         let mut bytes = Vec::with_capacity(length as usize);
         file.take(length)
@@ -894,7 +878,7 @@ fn run_shell_blocking(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use demi_core::{
@@ -1045,6 +1029,101 @@ mod tests {
     }
 
     #[test]
+    fn replaced_fifo_artifacts_return_promptly_and_preserve_the_observed_exit() {
+        const HELPER: &str = "DEMI_SHELL_FIFO_ARTIFACT_TEST_HELPER";
+        const ROOT: &str = "DEMI_SHELL_FIFO_ARTIFACT_TEST_ROOT";
+        if std::env::var_os(HELPER).as_deref() == Some(std::ffi::OsStr::new("child")) {
+            let root = PathBuf::from(std::env::var_os(ROOT).expect("fixture root"));
+            let cwd = root.join("cwd");
+            fs::create_dir(&cwd).unwrap();
+            let stdout_marker = format!("DMI036_FIFO_STDOUT_{}", std::process::id());
+            let stderr_marker = format!("DMI036_FIFO_STDERR_{}", std::process::id());
+            let script = format!(
+                r#"
+                    printf '{stdout_marker}'
+                    printf '{stderr_marker}' >&2
+                    while :; do
+                        for output in /tmp/demi-shell-*/stdout.log; do
+                            if /usr/bin/grep -q '{stdout_marker}' "$output" 2>/dev/null; then
+                                directory=${{output%/stdout.log}}
+                                if /usr/bin/grep -q '{stderr_marker}' "$directory/stderr.log" 2>/dev/null; then
+                                    printf '%s\n' "$output" "$directory/stderr.log" > "$DEMI_SHELL_FIFO_ARTIFACT_TEST_ROOT/replaced_paths" &&
+                                    /bin/rm -f "$output" "$directory/stderr.log" &&
+                                        /usr/bin/mkfifo "$output" "$directory/stderr.log" &&
+                                        exit 37
+                                fi
+                            fi
+                        done
+                        /bin/sleep 0.01
+                    done
+                "#
+            );
+            let started = Instant::now();
+            let result = run(&cwd, &script, None);
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert_eq!(result.termination.observed, "exit");
+            assert_eq!(result.termination.exit_code, Some(37));
+            assert!(!result.capture_complete);
+            for stream in [&result.stdout, &result.stderr] {
+                assert_eq!(stream.artifact_status, "unreadable");
+                assert_eq!(stream.capture_error, Some("artifact_unreadable"));
+            }
+            remove_artifacts(&result);
+            return;
+        }
+
+        let test_root = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::tests::replaced_fifo_artifacts_return_promptly_and_preserve_the_observed_exit",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(HELPER, "child")
+            .env(ROOT, test_root.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                if let Ok(paths) = fs::read_to_string(test_root.path().join("replaced_paths")) {
+                    for path in paths.lines() {
+                        let parent = Path::new(path).parent();
+                        if let Some(parent) = parent.filter(|parent| {
+                            parent.parent() == Some(Path::new("/tmp"))
+                                && parent.file_name().is_some_and(|name| {
+                                    name.to_string_lossy().starts_with("demi-shell-")
+                                })
+                        }) {
+                            let _ = fs::remove_dir_all(parent);
+                        }
+                    }
+                }
+                panic!(
+                    "FIFO artifact fixture blocked past its bound: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
     fn unrelated_non_cloexec_descriptors_are_closed_in_child() {
         let cwd = tempfile::tempdir().unwrap();
         let file = OpenOptions::new().read(true).open("/dev/null").unwrap();
@@ -1063,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_closes_high_inheritable_fd_above_lowered_soft_limit() {
+    fn fd_closure_fallback_never_executes_with_an_unproved_descriptor_table() {
         const HELPER: &str = "DEMI_SHELL_HIGH_FD_TEST_HELPER";
         if std::env::var_os(HELPER).as_deref() == Some(std::ffi::OsStr::new("child")) {
             use std::os::fd::FromRawFd;
@@ -1087,7 +1166,8 @@ mod tests {
             );
 
             // The test runs in a disposable child because RLIMIT_NOFILE is process-wide.
-            // Keep hard limit above the already-open fd, but reduce the soft limit below it.
+            // Both limits are below the already-open fd. The fallback must either
+            // prove closure independently of those limits or refuse before exec.
             // SAFETY: getrlimit/setrlimit use valid resource and initialized structure.
             let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
             assert_eq!(
@@ -1096,25 +1176,37 @@ mod tests {
             );
             assert!(limit.rlim_max >= 1024);
             limit.rlim_cur = 64;
-            limit.rlim_max = 1024;
+            limit.rlim_max = 64;
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
 
-            let result = run(cwd.path(), &format!("test ! -e /dev/fd/{fd}"), None);
-            let exit_code = result.termination.exit_code;
-            remove_artifacts(&result);
+            let marker = cwd.path().join("shell-executed");
+            let script = format!(": > {}; test ! -e /proc/self/fd/{fd}", marker.display());
+            match run_shell_blocking(cwd.path(), &script, None, || None) {
+                Ok(result) => {
+                    assert_eq!(
+                        result.termination.exit_code,
+                        Some(0),
+                        "shell executed while inheritable fd {fd} remained open"
+                    );
+                    assert!(marker.exists());
+                    remove_artifacts(&result);
+                }
+                Err(ShellError::BeforeStart(_)) => {
+                    assert!(
+                        !marker.exists(),
+                        "pre-exec refusal must not launch a child with leaked fd {fd}"
+                    );
+                }
+                Err(error) => panic!("unexpected shell observation: {error:?}"),
+            }
             drop(high);
-            assert_eq!(
-                exit_code,
-                Some(0),
-                "shell observed inheritable fd {fd} after the soft limit was lowered"
-            );
             return;
         }
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "shell::tests::fallback_closes_high_inheritable_fd_above_lowered_soft_limit",
+                "shell::tests::fd_closure_fallback_never_executes_with_an_unproved_descriptor_table",
                 "--nocapture",
             ])
             .env_clear()
@@ -1249,16 +1341,19 @@ mod tests {
         let tools = ShellHost::tools();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].access, NativeAccess::Work);
-        assert!(tools[0].definition.description.contains("512 UTF-8 bytes"));
         assert!(
             tools[0]
                 .definition
                 .description
-                .contains(&format!("core to {MAX_PROPOSAL_BYTES} bytes"))
+                .contains("3072 raw UTF-8 bytes")
         );
+        assert!(tools[0].definition.description.contains("4096 bytes"));
+        assert!(tools[0].definition.description.contains(&format!(
+            "full provider proposal, including its JSON envelope and escaping, to {MAX_PROPOSAL_BYTES} bytes"
+        )));
         let schema: Value = serde_json::from_str(&tools[0].definition.parameters_json).unwrap();
         assert_eq!(schema["required"], serde_json::json!(["command"]));
-        assert_eq!(schema["properties"]["command"]["maxLength"], 512);
+        assert_eq!(schema["properties"]["command"]["maxLength"], 3072);
         assert!(schema["properties"]["timeout_seconds"].is_object());
         assert!(schema["properties"]["cwd"].is_null());
 
@@ -1291,6 +1386,81 @@ mod tests {
             })
             .is_err()
         );
+
+        // JSON escaping can exhaust the serialized-arguments budget before the
+        // raw command-byte budget; the advertised effective limit is envelope-bound.
+        let escaped_command = "\"".repeat(MAX_ARGUMENT_BYTES / 2 + 1);
+        assert!(escaped_command.len() <= MAX_COMMAND_BYTES);
+        let escaped_arguments = serde_json::json!({"command": escaped_command}).to_string();
+        assert!(escaped_arguments.len() > MAX_ARGUMENT_BYTES);
+        assert!(
+            parse_arguments(&ProposedToolCall {
+                id: "call".into(),
+                name: TOOL_NAME.into(),
+                arguments_json: escaped_arguments,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_pre_exec_descriptor_closure_is_reported_as_unavailable() {
+        let error = io::Error::from_raw_os_error(libc::ENOTSUP);
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(map_io_error(&error), NativeToolError::Unavailable);
+    }
+
+    #[test]
+    fn realistic_validation_script_fits_actual_argument_and_proposal_envelopes() {
+        let script = r#"validate_shell_script() {
+  candidate="$1"
+  if [ ! -f "$candidate" ]; then
+    printf 'not a regular file: %s\n' "$candidate" >&2
+    return 2
+  fi
+  if ! /bin/sh -n "$candidate"; then
+    printf 'syntax error in: %s\n' "$candidate" >&2
+    return 1
+  fi
+  if /usr/bin/grep -nE '(^|[[:space:]])(TODO|FIXME)([[:space:]]|$)' "$candidate"; then
+    printf 'review unresolved markers in: %s\n' "$candidate" >&2
+    return 1
+  fi
+  if [ -s "$candidate" ]; then
+    line_count=$(/usr/bin/wc -l < "$candidate")
+    printf 'checked %s lines in %s\n' "$line_count" "$candidate"
+  fi
+  printf 'validated %s\n' "$candidate"
+}
+validate_shell_script scripts/verify.sh
+"#;
+        assert!(script.len() > 512, "fixture must cover the former limit");
+        assert!(script.len() <= MAX_COMMAND_BYTES);
+
+        let call = ProposedToolCall {
+            id: "validation-call".into(),
+            name: TOOL_NAME.into(),
+            arguments_json: serde_json::json!({
+                "command": script,
+                "timeout_seconds": 30,
+            })
+            .to_string(),
+        };
+        assert!(call.arguments_json.len() <= MAX_ARGUMENT_BYTES);
+        assert!(parse_arguments(&call).is_ok());
+
+        let response = ProviderResponse {
+            text: "run the ordinary shell validation function".into(),
+            response_id: None,
+            usage: ProviderUsage {
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+            },
+            tool_calls: vec![call],
+        };
+        let proposal = serde_json::to_vec(&response).unwrap();
+        assert!(proposal.len() <= MAX_PROPOSAL_BYTES);
     }
 
     struct ShellProposalProvider {

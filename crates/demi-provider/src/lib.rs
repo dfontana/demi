@@ -2,6 +2,7 @@
 //! No Rig agent, tool executor, retry loop, database access, or arbitrary endpoint in production.
 mod json;
 pub mod model_pool;
+pub mod routing;
 mod transport;
 
 use std::{

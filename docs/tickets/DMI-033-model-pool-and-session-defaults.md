@@ -15,7 +15,9 @@ Ranking based on model IDs may be used only as a documented heuristic for relati
 
 ## Implementation progress — 2026-10-19
 
-The eligible model-pool and configured default/cheap preset support is implemented. The model CLI test mismatch was fixed. The TUI does not yet use the pool for per-assignment model selection or model-router/orchestration behavior; the current CLI TUI launch selects one fixed provider/model. DMI-032 has not started. Keep DMI-033 In progress until the required TUI/session/assignment behavior is wired and parent-validated.
+The eligible model pool, default/cheap presets, durable model pins, per-assignment routing, TUI model controls, and worker/fan-out limit controls are implemented. The combined review history is round 1 (**CHANGES_REQUIRED**, three findings), round 2 (one class finding), and final round 3 (**CHANGES_REQUIRED**, report only), after two fix rounds. The initial launch was usage-limit blocked before a verdict; the user's explicit retry completed it. Earlier exact product-pin routing and notification/context-budget fixes remain fixed.
+
+The remaining **R2 — LOW** finding is in the public `provider/model_pool.rs:789–792` `restore_assignment_pin` API: it still uses case-insensitive `apply_to_selection`. An old `openai/Proto-Pro` pin can silently restore as `openai/proto-pro` when only that differently cased identity is now eligible. Restore must use exact identity and have a case-regression test. `resolve_exact` already rejects this, and the product `RoutedProvider` exact path is fixed and unaffected; do not report the old fuzzy product-route defect as still open. DMI-032's remaining MED finding is recorded in [the shared final-review handoff](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Parent tests pass but do not clear these findings or accept DMI-032/033. Keep In progress pending the bounded repair, fresh review, and acceptance evidence.
 
 ## Acceptance
 

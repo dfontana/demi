@@ -9,6 +9,7 @@ name = "demi"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 demi-core = { path = "../demi-core" }
 demi-provider = { path = "../demi-provider" }
 demi-resources = { path = "../demi-resources" }
@@ -24,5 +25,4 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true

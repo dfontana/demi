@@ -1,9 +1,11 @@
+**Archive note:** Done for the contextual slash picker and ordinary TUI integration within this ticket's bounded contract. DMI-015's integrated workflow and remaining MVP tickets are still open; this is not acceptance of the full redesign.
+
 # DMI-041 — Contextual slash-command discovery
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** In progress
-- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md)
-- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../ARCHITECTURE.md)
+- **Status:** Done — accepted contextual picker and ordinary TUI integration within this ticket's bounded contract
+- **Depends on:** [DMI-014](DMI-014-client-command-event-api.md)
+- **Design:** [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../../ARCHITECTURE.md)
 
 ## Deliver
 
@@ -13,9 +15,11 @@ Provide contextual key handling: while completion is open it owns Tab/arrows; di
 
 This ticket is deliberately independently startable against the existing command catalog and input APIs. Later work can register new available commands (including direct-work and optional `/compact`) without blocking the picker implementation or advertising unavailable behavior.
 
-## Implementation progress — 2026-10-19
+## Accepted bounded implementation — 2026-10-19
 
-The contextual slash picker is implemented in the current revision, and the TUI exposes its current mode and input target. Parent acceptance/review is still pending; keep this ticket In progress until that evidence is complete. The integrated workflow and DMI-015 gate remain open.
+The picker is integrated with ordinary TUI input and the current mode/input target: it offers available slash commands contextually, supports filtering and selection, and inserts the highlighted command for later explicit submission rather than executing it. The replacement TUI starts paused; input or `/resume` activates the visible conversation, and `/direct` is a session-only role change. The delivered path removes `/code`, `/fanout`, and `/spawn` parser entry points along with the retired TUI workspace/process flags; browsing the picker does not execute a command. Input-unit and real Unix PTY tests passed at first-wave checkpoint `949dfedd0c6cec181fc5ccda15f11177839f73f2` (`vwouxxmz`), as part of parent-observed Rust 1.96.1 formatting, strict workspace Clippy, **606 workspace tests passed / 17 ignored**, build, and PTY smoke. Rust 1.89.0 `demi-core` passed **254 tests**; results are recorded in `/tmp/demi-redesign-validation-new/results.json`.
+
+Fresh Sol adapter review round 2 included the ordinary TUI integration and reported no TUI findings. This is a scoped statement about the picker/TUI integration, not a CLEAN verdict for the separate DMI-035/036 adapter review or the entire redesign. DMI-015 and the other MVP tickets remain open. No live provider, credentials, external network, real user data, or macOS execution was used; no macOS parity is claimed.
 
 ## Acceptance
 
@@ -24,7 +28,7 @@ The contextual slash picker is implemented in the current revision, and the TUI 
 - No action executes, cancels, grants authority, or changes worker state merely by opening, filtering, highlighting, or dismissing the popover.
 - Tab/arrows/Escape behavior composes with current editor input, dialogs, and worker controls without accidental history navigation or cancellation; the picker leaves the reserved double-Escape gesture available for DMI-037 integration.
 - Catalog contains only currently implemented and available built-ins/skills/templates; collisions and unknown names have a documented outcome. Removed `/code`, `/fanout`, and `/spawn` are not reintroduced.
-- DMI-040 skills/prompts and DMI-038 `/compact` can be registered later without the picker depending on those implementations.
+- DMI-040 skills/prompts are now available through the contextual picker within that ticket's bounded scope; future commands such as DMI-038 `/compact` can still be registered independently.
 
 ## How to test
 

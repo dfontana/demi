@@ -40,7 +40,15 @@ impl NativeRole {
     }
     /// Advisor behavior is guidance only; its ordinary tools remain unrestricted.
     pub fn instruction(self) -> Option<&'static str> {
-        (self == Self::Advisor).then_some("Host advisor guidance: inspect, research, and report without changing files or other state. You have ordinary worker tools; read-only behavior is an instruction, not enforced isolation.")
+        match self {
+            Self::Emissary => Some(
+                "Host emissary guidance: remain available for conversation and delegate substantive work using delegate_task. Reuse idle workers or create a batch when useful. Receipts mean accepted, not completed; do not claim results before ordered child mail/task_status. Do not park the foreground behind a whole worker task. You may inspect but not mutate files or execute shell/jj. consult_advisor is available for reasoning; use task_models to discover eligible identities and constraints. Advisors have full tools with read-only instructions, not isolation. Capacity denials are recoverable: reduce or serialize work rather than repeating approval requests.",
+            ),
+            Self::Advisor => Some(
+                "Host advisor guidance: inspect, research, and report without changing files or other state. You have ordinary worker tools; read-only behavior is an instruction, not enforced isolation.",
+            ),
+            Self::Worker => None,
+        }
     }
     pub(crate) fn policy(self) -> &'static str {
         match self {

@@ -22,7 +22,7 @@ import time
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/demi").resolve()
 COMMANDS_WITH_PICKER_INSERT = {
-    "/cancel", "/direct", "/help", "/quit", "/resume", "/retry", "/root"
+    "/cancel", "/direct", "/help", "/limits", "/quit", "/resources", "/resume", "/retry", "/root"
 }
 
 
@@ -32,11 +32,20 @@ class Session:
         self.original = termios.tcgetattr(self.slave)
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         self.output = bytearray()
+        fake_home = cwd / ".fake-home"
+        fake_config = cwd / ".fake-xdg-config"
+        fake_home.mkdir(exist_ok=True)
+        fake_config.mkdir(exist_ok=True)
         self.process = subprocess.Popen(
             [str(BINARY), "--db", str(db), "tui", *options],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             cwd=cwd,
-            env={**os.environ, "TERM": "xterm-256color"},
+            env={
+                **os.environ,
+                "TERM": "xterm-256color",
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_config),
+            },
         )
 
     def drain(self):
@@ -61,12 +70,12 @@ class Session:
     def plain_output(self):
         return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", self.output)
 
-    def ready(self):
+    def ready(self, target=b"Demi"):
         self.wait(
             lambda: b"Transcript" in self.output
             and b"PAUSED" in self.output
             and b"EMISSARY" in self.output
-            and b"target:Demi" in self.plain_output(),
+            and b"target:" + target in self.plain_output(),
             "paused emissary frame and visible input target",
         )
 
@@ -78,6 +87,12 @@ class Session:
 
     def key(self, data):
         os.write(self.master, data)
+
+    def redraw(self):
+        # A real resize forces a complete frame; concatenated incremental terminal
+        # writes are not a reliable way to reconstruct unchanged screen cells.
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 121, 0, 0))
+        self.process.send_signal(signal.SIGWINCH)
 
     def stop(self, sig=None):
         if sig:
@@ -159,10 +174,168 @@ def main():
             connection.execute("UPDATE agents SET state='ready',active_run=NULL WHERE id=?", (other_root,))
             connection.commit()
 
+        # Isolated conventional resources prove discovery uses this project/fake HOME only.
+        skill_dir = cwd / ".agents" / "skills" / "pty-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: pty-skill\ndescription: disposable PTY skill\n---\nUse this fixture only.\n",
+            encoding="utf-8",
+        )
+        prompt_dir = cwd / ".pi" / "prompts"
+        prompt_dir.mkdir(parents=True)
+        greeting_lines = [
+            "HIDDEN_FIRST_LINE_OF_TEMPLATE",
+            *[f"template line {index:02}: wrapped words repeat " * 2 for index in range(1, 35)],
+            "VISIBLE_LAST_LINE_OF_TEMPLATE Hello {{who}}!",
+        ]
+        (prompt_dir / "greeting.md").write_text(
+            "---\nname: greeting\ndescription: disposable prompt\n---\n"
+            + "\n".join(greeting_lines)
+            + "\n",
+            encoding="utf-8",
+        )
+        home_skill_dir = cwd / ".fake-home" / ".agents" / "skills" / "user-skill"
+        home_skill_dir.mkdir(parents=True)
+        (home_skill_dir / "SKILL.md").write_text(
+            "---\nname: user-skill\ndescription: disposable user skill\n---\nUser skill fixture.\n",
+            encoding="utf-8",
+        )
+        user_prompt_dir = cwd / ".fake-xdg-config" / "demi" / "prompts"
+        user_prompt_dir.mkdir(parents=True)
+        (user_prompt_dir / "user-greeting.md").write_text(
+            "---\nname: user-greeting\ndescription: disposable XDG prompt\n---\nHi {{who}}!\n",
+            encoding="utf-8",
+        )
+
         # Opening is paused even with Ready work in the selected tree and another root.
-        session = Session(db, cwd=cwd)
+        session = Session(db, "--max-workers", "2", "--max-fanout", "3", cwd=cwd)
         try:
             session.ready()
+            message_count = scalar(db, "SELECT count(*) FROM messages")
+            claims_before_resource_preview = claimed_count(db, root)
+            session.send("/prompt greeting who=Tester")
+            session.redraw()
+            if sys.platform == "linux":
+                session.wait(
+                    lambda: b"HIDDEN_FIRST_LINE_OF_TEMPLATE" in session.plain_output(),
+                    "multiline prompt auto-opens a review preview with its first line visible",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                for _ in range(8):
+                    session.key(b"\x1b[6~")
+                    time.sleep(0.02)
+                session.redraw()
+                session.wait(
+                    lambda: b"VISIBLE_LAST_LINE_OF_TEMPLATE" in session.plain_output(),
+                    "PageDown reaches the final wrapped prompt line before any provider schedule",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                preview_top_start = len(session.output)
+                for _ in range(8):
+                    session.key(b"\x1b[5~")
+                    time.sleep(0.02)
+                session.key(b"\x1b[B")
+                time.sleep(0.02)
+                session.key(b"\x1b[A")
+                time.sleep(0.02)
+                session.redraw()
+                session.wait(
+                    lambda: b"HIDDEN_FIRST_LINE_OF_TEMPLATE" in session.output[preview_top_start:],
+                    "PageUp and arrows return to the first prompt lines",
+                )
+                session.key(b"\r")
+                session.wait(
+                    lambda: b"Preview confirmed" in session.plain_output(),
+                    "Enter confirms preview and returns to the unsent editor",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                preview_reopen_start = len(session.output)
+                session.key(b"\x0f")
+                session.redraw()
+                session.wait(
+                    lambda: b"HIDDEN_FIRST_LINE_OF_TEMPLATE" in session.output[preview_reopen_start:],
+                    "Ctrl+O reopens preview of the current expanded input",
+                )
+                session.key(b"\x1b")
+                session.wait(
+                    lambda: b"Preview dismissed" in session.plain_output(),
+                    "Escape dismisses preview without submitting",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                session.key(b"\x15")
+                session.send("/prompt user-greeting who=Tester")
+                session.redraw()
+                session.wait(lambda: b"Hi" in session.plain_output(), "XDG user prompt discovery")
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                session.key(b"\r")
+                session.key(b"\x15")
+            elif sys.platform == "darwin":
+                session.wait(
+                    lambda: b"text resource discovery is unavailable; no prompts were loaded" in session.plain_output(),
+                    "macOS prompt selection fails closed without blocking ordinary TUI startup",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                session.key(b"\x15")
+                session.send("/resources")
+                session.redraw()
+                session.wait(
+                    lambda: b"resource filesystem backend failed closed" in session.plain_output()
+                    and b"no skills or prompts were loaded" in session.plain_output(),
+                    "macOS resource status does not claim discovery succeeded",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                session.send("/skill pty-skill")
+                session.redraw()
+                session.wait(
+                    lambda: b"text resource discovery is unavailable; no skills were loaded" in session.plain_output(),
+                    "macOS skill selection fails closed without disabling ordinary native tools",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                assert claimed_count(db, root) == claims_before_resource_preview
+                session.key(b"\x15")
+            if sys.platform == "linux":
+                session.key(b"/pty")
+                session.wait(lambda: b"/pty-skill" in session.plain_output(), "discovered skill in picker")
+                session.key(b"\r")
+                session.wait(lambda: b"pty-skill" in session.plain_output(), "picker inserted explicit skill command")
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                session.key(b"\r")
+                session.redraw()
+                session.wait(
+                    lambda: b"project-agent-skills" in session.plain_output(),
+                    "skill selection loaded editor page without sending",
+                )
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                session.key(b"\r")
+                session.key(b"\x15")
+                session.send("/skill user-skill")
+                session.redraw()
+                session.wait(lambda: b"user-agent-skills" in session.plain_output(), "HOME user skill discovery")
+                assert scalar(db, "SELECT count(*) FROM messages") == message_count
+                session.key(b"\r")
+                session.key(b"\x15")
+            elif sys.platform == "darwin":
+                session.key(b"\x15")
+            session.send("/limits")
+            session.wait(
+                lambda: b"2" in session.plain_output()
+                and b"3;" in session.plain_output()
+                and b"32" in session.plain_output(),
+                "limits command submitted",
+            )
+            session.redraw()
+            session.wait(
+                lambda: b"2" in session.plain_output()
+                and b"3;" in session.plain_output()
+                and b"32" in session.plain_output(),
+                "configured real session limits",
+            )
             assert_quiet_while_paused(session, db, root, child, other_root, "initial open")
             session.send("/direct")
             session.wait(lambda: b"DIRECT" in session.output, "direct-mode toggle")
@@ -210,6 +383,10 @@ def main():
                 "child cancellation",
             )
             assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+            # The viewed target persists, but direct mode does not survive reopen.
+            session.send("/direct")
+            session.wait(lambda: b"Direct work enabled" in session.output, "direct mode before close")
+            session.wait(lambda: scalar(db, "SELECT agent_id FROM task_input_targets WHERE root_id=?", (root,)) == child, "durable viewed input target")
 
             session.send("/quit")
             session.stop()
@@ -224,7 +401,20 @@ def main():
             connection.commit()
         session = Session(db, cwd=cwd)
         try:
-            session.ready()
+            child_name = scalar(db, "SELECT name FROM agents WHERE id=?", (child,)).encode()
+            session.ready(target=child_name)
+            session.send("/limits")
+            session.wait(
+                lambda: b"4;" in session.plain_output() and b"32" in session.plain_output(),
+                "reopened limits command submitted",
+            )
+            session.redraw()
+            session.wait(
+                lambda: b"4;" in session.plain_output() and b"32" in session.plain_output(),
+                "configured defaults reset on reopen",
+            )
+            session.send("/root")
+            session.wait(lambda: scalar(db, "SELECT agent_id FROM task_input_targets WHERE root_id=?", (root,)) == root, "return to emissary input target")
             assert_quiet_while_paused(session, db, root, root, other_root, "restart before resume")
             claims_before = claimed_count(db, root)
             replies_before = scalar(

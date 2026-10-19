@@ -3,7 +3,7 @@
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
 - **Depends on:** [DMI-013](done/DMI-013-on-demand-skills.md), [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-024](DMI-024-wasm-skill-resources.md)
-- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Security](../SECURITY.md), [extension requirements](../research/extension-requirements.md), [native skill discovery](DMI-040-lazy-skills-and-prompts.md)
+- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Security](../SECURITY.md), [extension requirements](../research/extension-requirements.md), [native skill discovery](done/DMI-040-lazy-skills-and-prompts.md)
 
 ## Deliver
 

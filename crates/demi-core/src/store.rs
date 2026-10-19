@@ -22,10 +22,12 @@ mod approval;
 mod approval_calls;
 mod client;
 mod context;
+mod control_result;
 mod delegation;
 mod ledger;
 mod native;
 mod native_policy;
+mod tasks;
 mod workspace_registry;
 pub use approval::{
     ApprovalDecision, ApprovalRequest, ApprovedDispatch, EffectGrant, EffectKind, PendingApproval,
@@ -652,6 +654,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         // Ephemeral worker ownership, not durable effect state. Fences can change
         // agents/runs before external cleanup joins; retain their admission identity
         // on this Store's single worker connection without touching the main schema.
+        tasks::init(db)?;
         db.execute_batch("CREATE TEMP TABLE effect_worker_holds(
             run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
             root_id TEXT NOT NULL, parent_id TEXT)")?;
@@ -712,7 +715,10 @@ fn finish_tx(
             tx.query_row("SELECT parent_id FROM agents WHERE id=?1", [id], |r| {
                 r.get(0)
             })?;
-        if let Some(parent) = parent.filter(|_| !awaited) {
+        // Assigned native workers report task completion only through the exact
+        // terminal-task path. A turn followed by queued input is not completion.
+        let assigned = tasks::record(tx, id)?.is_some();
+        if let Some(parent) = parent.filter(|_| !awaited && !assigned) {
             let summary: String = text.chars().take(2048).collect();
             let notice = format!("Child {id} completed: {summary}");
             // Non-triggering notices must not evade the same pending-mail cap as
@@ -968,13 +974,15 @@ fn inbound(
     if source.is_none() && kind == "send" && delegation::owner_input(tx, target, text)? {
         return Ok(());
     }
-    // Send and steering from an idle owner both begin a new task. Input while
-    // running/parked belongs to the current task and cannot reset its tool budget.
+    // Owner input or an explicit host capacity decision starts a new task when
+    // idle. Its mail kind preserves provenance. Input while running/parked belongs
+    // to the current task and cannot reset its tool budget.
     if source.is_none() && agent.state == AgentState::Idle {
         tx.execute(
             "UPDATE agents SET task_epoch=task_epoch+1, task_attempt=1 WHERE id=?1",
             [target],
         )?;
+        tx.execute("INSERT INTO task_assignments(agent_id,task_epoch,role,model,assigned_by,call_id,origin) SELECT t.agent_id,a.task_epoch,t.role,t.model,t.assigned_by,t.call_id,t.origin FROM task_assignments t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
         if agent.parent_id.is_none() {
             tx.execute(
                 "UPDATE agent_grants SET remaining_spawns=1 WHERE agent_id=?1 AND can_spawn=1",
@@ -1110,6 +1118,9 @@ fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
         UNION SELECT run_id,agent_id,root_id,parent_id FROM temp.effect_worker_holds
     )";
     if let Some(parent) = &agent.parent_id {
+        if let Some(limits) = tasks::limits(tx, &agent.root_id)? {
+            return Ok(tx.query_row(&format!("{occupied} SELECT count(*) < ?2 FROM occupied WHERE parent_id IS NOT NULL AND root_id=?1"),params![agent.root_id,limits.concurrent],|r|r.get(0))?);
+        }
         Ok(tx.query_row(
             &format!("{occupied} SELECT (SELECT count(*) FROM occupied WHERE parent_id IS NOT NULL) < (SELECT min(max_child_turns) FROM root_policy) AND (SELECT count(*) FROM occupied WHERE parent_id=?2) < (SELECT max_parent_turns FROM root_policy WHERE root_id=?1)"),
             params![agent.root_id, parent], |r| r.get(0),

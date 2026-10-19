@@ -673,8 +673,8 @@ impl Provider for FixtureProvider {
             }
         } else if w.agent.id == self.root && self.delegate {
             response(
-                "spawn_agent",
-                r#"{"name":"worker","prompt":"do work"}"#,
+                "delegate_task",
+                r#"{"tasks":[{"name":"worker","prompt":"do work"}]}"#,
                 "spawn",
             )
         } else if w.agent.id == self.root {
@@ -873,6 +873,15 @@ async fn runtime_cancel_and_shutdown_join_retain_capacity_lease_and_late_observa
     let c = child(&s, &r, "worker").await;
     let advisor = child(&s, &r, "advisor").await;
     let p = s.native_policy(&r, tools()).await.unwrap();
+    s.configure_worker_limits(
+        &p,
+        demi_core::tasks::WorkerLimits {
+            concurrent: 1,
+            fanout: 4,
+        },
+    )
+    .await
+    .unwrap();
     s.set_native_advisor(&p, &advisor).await.unwrap();
     let provider = Arc::new(FixtureProvider::new(&r, false));
     let host = Arc::new(FixtureHost::new(dir.path().join("effect"), true));
@@ -1215,6 +1224,16 @@ async fn same_version_reopen_preserves_intent_unknown_and_known_outcomes_without
 }
 
 async fn one_child_slot(s: &Store, root: &str) {
+    let policy = s.native_policy(root, tools()).await.unwrap();
+    s.configure_worker_limits(
+        &policy,
+        demi_core::tasks::WorkerLimits {
+            concurrent: 1,
+            fanout: 4,
+        },
+    )
+    .await
+    .unwrap();
     s.set_root_policy(
         root,
         demi_core::RootPolicy {

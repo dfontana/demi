@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 1 MVP redesign / P0
 - **Status:** In progress
-- **Depends on:** [DMI-031](DMI-031-native-tool-trust-policy.md)
+- **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
 ## Deliver
@@ -15,7 +15,12 @@ Capture full stdout and stderr to private temporary output files with **no harne
 
 ## Implementation progress — 2026-10-19
 
-Ordinary native shell implementation is present in the current revision. Parent review and acceptance are pending; related native-adapter review items remain unresolved: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback. Keep this ticket In progress until parent review and required validation pass. No macOS parity or integrated DMI-015 completion is claimed.
+Ordinary native shell implementation is present. Earlier FD-limit, FIFO-artifact, and undersized-proposal findings were fixed: Linux `close_range` is required and fails closed if unavailable; artifact reads use nonblocking regular-file checks; command/argument/proposal bounds are 3,072/4,096/8,192 bytes. The final native-adapter report-only review (round 3 after two fix rounds) returned **CHANGES_REQUIRED**, with no further fix round. Remaining findings are:
+
+- **R1 — MED, `shell.rs:727`:** replacing `stdout.log` with a different regular file caused capture to report `capture_complete=true`, `bytes_seen=16`, excerpt `REPLACEMENT_NOT_STDOUT`, and no capture error despite observed exit 37. Pin/retain capture-file identity or reject substitution; report capture failure while preserving the observed exit.
+- **R2 — MED, shared DMI-035/036 source portability:** macOS `ShellHost` deliberately exposes no shell tools, yet a portable `native_files` test requires one; Linux-only `MAX_PROPOSAL_BYTES`, `NativeAccess`, and `ToolDefinition` imports become unused under strict macOS warnings. Gate the test assertion/imports. This is a source portability defect, not a request to enable shell or a parity claim; no macOS run occurred.
+
+The separate DMI-035 cursor-pagination finding is also part of this review's three unresolved findings. See [the complete review history, validation, and next action](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress and unaccepted pending a separate bounded repair, fresh adapter review, and parent validation; do not claim macOS parity or integrated DMI-015 completion.
 
 ## Acceptance
 

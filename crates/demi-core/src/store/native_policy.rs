@@ -194,17 +194,19 @@ impl Store {
                     get_agent(db, &checked)?.parent_id.is_none(),
                     "native task root required"
                 );
+                db.execute("INSERT OR IGNORE INTO session_worker_limits(root_id,concurrent,fanout) VALUES (?1,4,4)",[&checked])?;
                 Ok(())
             })
             .await??;
-        Ok(NativePolicy {
+        let policy = NativePolicy {
             identity: Arc::clone(&self.identity),
             root,
             tools: Arc::new(tools),
             direct: Arc::new(AtomicBool::new(false)),
             advisors: Arc::new(Mutex::new(HashSet::new())),
             activated: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        Ok(policy)
     }
 
     /// DMI-032 may designate an advisor before binding its next turn. Full tools
@@ -258,11 +260,15 @@ impl Store {
             } else {
                 NativeRole::Emissary
             }
-        } else if policy
-            .advisors
-            .lock()
-            .expect("native advisor roles poisoned")
-            .contains(&agent)
+        } else if self
+            .task_record(&agent)
+            .await?
+            .is_some_and(|r| r.role == NativeRole::Advisor)
+            || policy
+                .advisors
+                .lock()
+                .expect("native advisor roles poisoned")
+                .contains(&agent)
         {
             NativeRole::Advisor
         } else {

@@ -42,6 +42,73 @@ pub trait Provider: Send + Sync + 'static {
     fn selection(&self) -> Option<ProviderSelection> {
         None
     }
+    /// Resolve exactly once per turn. Runtime reuses this frozen identity for both
+    /// durable intent and request; adapters must route from the request, not a mutable default.
+    fn selection_for_work(
+        &self,
+        _work: &Work,
+        pin: Option<&crate::tasks::TaskModel>,
+    ) -> Result<Option<ProviderSelection>> {
+        if let Some(pin) = pin {
+            self.validate_task_model(pin).map_err(anyhow::Error::msg)?;
+            return Ok(Some(pin.selection.clone()));
+        }
+        Ok(self.selection())
+    }
+    /// Revalidate a durable canonical identity and its constraints, without fuzzy
+    /// resolution or substitution. Used for both turn dispatch and worker reuse.
+    fn validate_task_model(
+        &self,
+        pin: &crate::tasks::TaskModel,
+    ) -> std::result::Result<(), String> {
+        if self.selection().as_ref() != Some(&pin.selection)
+            || pin.thinking.is_some()
+            || pin.minimum_context_window.is_some()
+        {
+            return Err("Pinned identity/thinking/context is unavailable in this provider".into());
+        }
+        Ok(())
+    }
+    /// Host-owned eligible-model resolver for new requests. Never silently drops constraints.
+    fn resolve_task_model(
+        &self,
+        request: &crate::tasks::TaskModelRequest,
+    ) -> std::result::Result<crate::tasks::TaskModel, String> {
+        let selection = self
+            .selection()
+            .ok_or("This provider has no eligible task models")?;
+        if request.thinking.is_some()
+            || request.minimum_context_window.is_some()
+            || request
+                .model
+                .as_ref()
+                .is_some_and(|m| m != &format!("{}/{}", selection.provider, selection.model))
+        {
+            return Err("Requested identity/thinking/context is unsupported; use the configured eligible pool".into());
+        }
+        Ok(crate::tasks::TaskModel {
+            selection,
+            thinking: None,
+            minimum_context_window: None,
+        })
+    }
+    /// A host-owned eligible snapshot for agent discovery, never model-controlled
+    /// configuration. Routed adapters override this with their actual pool.
+    fn task_model_catalog(&self) -> crate::tasks::TaskModelCatalog {
+        let selection = self.selection();
+        crate::tasks::TaskModelCatalog {
+            default: selection.clone(),
+            cheap: selection.clone(),
+            models: selection
+                .into_iter()
+                .map(|selection| crate::tasks::TaskModelOption {
+                    selection,
+                    context_window: None,
+                    thinking_levels: Vec::new(),
+                })
+                .collect(),
+        }
+    }
     /// Only coarse non-content telemetry enters this bounded transient channel.
     /// Host-built context contains only granted definitions, never caller credentials.
     async fn turn_request(
@@ -644,6 +711,7 @@ struct SchedulerCursor {
 }
 
 struct Active {
+    provider: Arc<dyn Provider>,
     work: Work,
     authority: RunAuthority,
     invocation_id: String,
@@ -880,6 +948,10 @@ async fn reconcile_and_schedule(
     roots += effects.values().filter(|e| !e.is_child).count();
     // Root gets an independent slot. Rotate each class after the last admitted
     // agent so an always-ready early row cannot starve a ready peer.
+    let max_workers = match &routes.native {
+        Some(route) => store.worker_limits(&route.policy).await?.concurrent as usize,
+        None => config.max_workers,
+    };
     let ordered_roots = round_robin(&agents, false, &cursor.root);
     let ordered_children = round_robin(&agents, true, &cursor.child);
     for agent in ordered_roots.into_iter().chain(ordered_children) {
@@ -895,7 +967,7 @@ async fn reconcile_and_schedule(
             if roots >= 1 {
                 continue;
             }
-        } else if children >= config.max_workers {
+        } else if children >= max_workers {
             continue;
         }
         if let Some((work, authority)) = store
@@ -905,7 +977,19 @@ async fn reconcile_and_schedule(
         {
             let id = work.agent.id.clone();
             let invocation_id = format!("provider:{}", work.run_id);
-            let selection = provider.selection();
+            let pin = store.task_model_for_work(&work).await?;
+            let selection = match provider.selection_for_work(&work, pin.as_ref()) {
+                Ok(selection) => selection,
+                Err(_) => {
+                    store
+                        .interrupt(
+                            &work,
+                            "selected or pinned model is unavailable; inspect model configuration",
+                        )
+                        .await?;
+                    continue;
+                }
+            };
             let provider_selected = selection.is_some();
             let (target, version, policy) = provider.ledger_metadata();
             let intent = InvocationIntent {
@@ -928,7 +1012,7 @@ async fn reconcile_and_schedule(
             // failure, fence that otherwise untracked run before returning or moving on.
             let dispatch = async {
                 store
-                    .prepare_provider_invocation(intent, selection)
+                    .prepare_provider_invocation(intent, selection.clone())
                     .await
                     .with_context(|| format!("prepare provider invocation for {id}"))?;
                 let won = store
@@ -958,7 +1042,7 @@ async fn reconcile_and_schedule(
                 }
             };
             let turn_work = work.clone();
-            let request = if let Some(selection) = provider.selection() {
+            let request = if let Some(selection) = selection {
                 let guidance = native_run
                     .as_ref()
                     .and_then(|run| run.context().role.instruction());
@@ -968,7 +1052,11 @@ async fn reconcile_and_schedule(
                 {
                     Ok(mut request) => {
                         request.invocation_id = invocation_id.clone();
-                        request.tools = store.control_tools(&id).await?;
+                        request.tools = if native_run.is_some() {
+                            store.task_control_tools(&id).await?
+                        } else {
+                            store.control_tools(&id).await?
+                        };
                         if host.is_some() {
                             request.tools.extend(store.native_tools(&id).await?);
                         }
@@ -1003,14 +1091,19 @@ async fn reconcile_and_schedule(
             } else {
                 None
             };
-            let provider = Arc::clone(provider);
+            let turn_provider = Arc::clone(provider);
             let progress = progress.clone();
             let abort = tasks.spawn(async move {
-                WorkerResult::Provider(provider.turn_request(turn_work, request, progress).await)
+                WorkerResult::Provider(
+                    turn_provider
+                        .turn_request(turn_work, request, progress)
+                        .await,
+                )
             });
             active.insert(
                 id,
                 Active {
+                    provider: Arc::clone(provider),
                     work,
                     authority,
                     invocation_id,
@@ -1313,6 +1406,14 @@ async fn handle_join(
                     || r.tool_calls.iter().any(|call| call.id.is_empty())
                     || !serde_json::to_vec(r).is_ok_and(|json| json.len() <= 64 * 1024)
                     || (waiting && !r.tool_calls.is_empty())
+                    || (entry.native_run.is_some()
+                        && r.tool_calls.len() == 1
+                        && crate::store::is_control_operation(&r.tool_calls[0].name)
+                        && (r.tool_calls[0].id.len() > 128
+                            || r.tool_calls[0].id.chars().any(char::is_control)
+                            || !serde_json::to_vec(r).is_ok_and(|json| {
+                                json.len() <= crate::provider::MAX_ORDINARY_MESSAGE_BYTES
+                            })))
                     || (host.is_some()
                         && r.tool_calls.len() == 1
                         && crate::native::is_read(&r.tool_calls[0].name)
@@ -1333,6 +1434,53 @@ async fn handle_join(
                     .await
                     .with_context(|| format!("interrupt invalid reply for {agent_id}"))?;
             } else {
+                if let (Some(run), Some(response)) = (&entry.native_run, result.response.as_ref())
+                    && response.tool_calls.len() == 1
+                    && crate::store::is_control_operation(&response.tool_calls[0].name)
+                {
+                    let call = &response.tool_calls[0];
+                    let mut models = Vec::new();
+                    if matches!(call.name.as_str(), "delegate_task" | "consult_advisor")
+                        && let Ok(assignments) = crate::tasks::assignments(call)
+                    {
+                        for task in assignments {
+                            // A bad model-supplied worker ID is a recoverable tool
+                            // denial, never a supervisor error. Revalidate durable
+                            // pins against this session's actual eligible pool.
+                            let prior = match &task.worker_id {
+                                Some(id) => store.task_record(id).await?.filter(|r| {
+                                    r.assigned_by == entry.work.agent.id
+                                        && r.origin.root_id == entry.work.agent.root_id
+                                }),
+                                None => None,
+                            };
+                            let model = if let Some(prior) = prior
+                                .filter(|_| task.model == crate::tasks::TaskModelRequest::default())
+                            {
+                                let pin = &prior.model;
+                                entry.provider.validate_task_model(pin).map(|_| prior.model)
+                            } else {
+                                entry.provider.resolve_task_model(&task.model)
+                            };
+                            models.push(model);
+                        }
+                    }
+                    store
+                        .finish_task_control_provider(
+                            &entry.authority,
+                            invocation_id,
+                            response.clone(),
+                            crate::tasks::TaskDispatch {
+                                run: run.clone(),
+                                models,
+                                catalog: (call.name == "task_models")
+                                    .then(|| entry.provider.task_model_catalog()),
+                            },
+                        )
+                        .await?;
+                    active.remove(&agent_id);
+                    return Ok(());
+                }
                 if let (Some(run), Some(response), Some(route)) = (
                     &entry.native_run,
                     result.response.as_ref(),

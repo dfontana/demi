@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 1 MVP redesign / P0
 - **Status:** In progress
-- **Depends on:** [DMI-031](DMI-031-native-tool-trust-policy.md)
+- **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
 ## Deliver
@@ -13,7 +13,12 @@ Choose and document stale-edit behavior and how a tool handles changes made by t
 
 ## Implementation progress — 2026-10-19
 
-Ordinary native file-tool implementation is present in the current revision. Parent review and acceptance are pending; related native-adapter review items remain unresolved: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback. Keep this ticket In progress until parent review and required validation pass. No macOS parity or integrated DMI-015 completion is claimed.
+Ordinary native file-tool implementation is present. Earlier FIFO handling and stale-permissions findings were fixed. The final native-adapter report-only review (round 3 after two fix rounds) returned **CHANGES_REQUIRED**; no further fix round was taken. Remaining findings are:
+
+- **R3 — LOW, `native_files.rs:403–419`:** list/search may return a control-character filename cursor such as `a\nz`, then reject that cursor when requesting the next page. Accept generated cursors or consistently skip and disclose such names.
+- **R2 — MED, shared DMI-035/036 source portability:** a portable `native_files` test requires a shell tool even though macOS `ShellHost` deliberately exposes none; Linux-only `MAX_PROPOSAL_BYTES`, `NativeAccess`, and `ToolDefinition` imports also become unused under strict macOS warnings. Gate the assertion/imports; do not enable macOS shell or claim parity. No macOS run occurred.
+
+See [the complete review history, validation, and next action](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress and unaccepted pending a separate bounded repair, fresh adapter review, and parent validation; do not claim integrated DMI-015 completion.
 
 ## Acceptance
 

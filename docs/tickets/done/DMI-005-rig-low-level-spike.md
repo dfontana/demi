@@ -1,4 +1,4 @@
-**Archive note:** Status remains **Done** for this ticket's original bounded scope; the ADR-0005 target is not implemented. This ticket is retained as historical evidence. The Rig spike source and CI lane have been retired; retained research is in [Rig spike research](../../research/rig-spike.md).
+**Archive note:** Status remains **Done** for this ticket's original bounded scope; it does not accept the integrated ADR-0005 workflow. This ticket is retained as historical evidence. The Rig spike source and CI lane have been retired; retained research is in [Rig spike research](../../research/rig-spike.md).
 
 # DMI-005 — Rig low-level provider spike and decision gate
 

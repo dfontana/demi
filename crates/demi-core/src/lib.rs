@@ -18,6 +18,7 @@ pub mod provider;
 pub use provider::*;
 pub mod runtime;
 pub mod store;
+pub mod tasks;
 
 pub use model::*;
 pub use runtime::{

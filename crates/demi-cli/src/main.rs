@@ -23,6 +23,7 @@ mod process_host_tests;
 mod process_review;
 #[cfg(test)]
 mod read_host_tests;
+mod resource_runtime;
 mod resources;
 mod tui;
 mod write_dispatch;
@@ -74,6 +75,12 @@ enum CliCommand {
         /// Require configured model context metadata at least this many tokens.
         #[arg(long = "minimum-context-window")]
         minimum_context_window: Option<u32>,
+        /// Concurrent background turns (advisors count); foreground has its own slot.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=32))]
+        max_workers: u32,
+        /// Maximum assignment batch; user-approved session increases are capped at 32.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=32))]
+        max_fanout: u32,
     },
     /// Save an inert workspace registration for separate grants; grants/enables nothing itself.
     RegisterWorkspace {
@@ -478,7 +485,10 @@ async fn run_command(cli: Cli) -> Result<()> {
             model_preset,
             thinking,
             minimum_context_window,
+            max_workers,
+            max_fanout,
         } => {
+            let mut routed = None;
             let provider: Arc<dyn Provider> = match provider {
                 CliProvider::Scripted => {
                     ensure!(
@@ -514,14 +524,56 @@ async fn run_command(cli: Cli) -> Result<()> {
                         minimum_context_window,
                     )
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    Arc::new(
-                        demi_provider::OpenAiProvider::from_env(selection.model_id()).map_err(
+                    let mut preset = model_preset.into();
+                    if model.is_some() {
+                        use demi_provider::model_pool::ModelPreset;
+                        let other = if preset == ModelPreset::Default {
+                            ModelPreset::Cheap
+                        } else {
+                            ModelPreset::Default
+                        };
+                        if router.effective_preset(other).canonical_id() == selection.canonical_id()
+                        {
+                            preset = other;
+                        } else {
+                            router
+                                .set_session_override(preset, selection.canonical_id())
+                                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        }
+                    }
+                    let mut adapters = std::collections::HashMap::new();
+                    for entry in router.registry().models() {
+                        let adapter: Arc<dyn Provider> = Arc::new(demi_provider::OpenAiProvider::from_env(entry.model_id()).map_err(
                             |_| anyhow::anyhow!("OpenAI provider configuration unavailable; verify OPENAI_API_KEY without sharing its value"),
-                        )?,
-                    )
+                        )?);
+                        adapters.insert(entry.canonical_id().to_owned(), adapter);
+                    }
+                    let provider = Arc::new(demi_provider::routing::RoutedProvider::new(
+                        router,
+                        adapters,
+                        preset,
+                        demi_core::tasks::TaskModelRequest {
+                            thinking: thinking.map(|v| {
+                                demi_provider::model_pool::ThinkingLevel::from(v).to_string()
+                            }),
+                            minimum_context_window,
+                            ..Default::default()
+                        },
+                    )?);
+                    routed = Some(Arc::clone(&provider));
+                    provider
                 }
             };
-            tui::run(store, provider).await
+            tui::run(
+                store,
+                provider,
+                routed,
+                demi_core::tasks::WorkerLimits {
+                    concurrent: max_workers,
+                    fanout: max_fanout,
+                },
+            )
+            .await
         }
         CliCommand::RegisterWorkspace {
             root,

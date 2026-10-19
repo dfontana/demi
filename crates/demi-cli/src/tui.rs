@@ -5,6 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::resource_runtime::{
+    ResourceAwareNativeHost, ResourceSession, editor_provenance, prompt_editor_text,
+    skill_editor_text,
+};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
     event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -16,7 +20,6 @@ use demi_core::{
     client::{Client, ClientCommand as Command, Cursor, MAX_EVENT_BATCH},
     native_policy::NativePolicy,
 };
-use demi_workspace::native_tools::OrdinaryNativeHost;
 #[cfg(test)]
 use demi_workspace::{
     file_edit::model::FileWriteProposalHost, host::NativeReadHost,
@@ -41,7 +44,12 @@ const STARTUP_STATUS: &str =
     "Paused: send input or /resume to continue this conversation · /direct toggles role · /help";
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
 
-pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
+pub async fn run(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    limits: demi_core::tasks::WorkerLimits,
+) -> Result<()> {
     // Resolve this TUI conversation before creating the Store-bound native policy.
     // Policy/runtime startup is paused, so opening cannot schedule Ready work.
     let owner = store.local_client();
@@ -49,13 +57,19 @@ pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
         .await
         .context("selecting the TUI conversation")?;
     let cwd = std::env::current_dir().context("reading the assigned working directory")?;
+    let resources = Arc::new(
+        ResourceSession::discover_for_tui(&cwd)
+            .context("discovering conventional text resources")?,
+    );
     let host = Arc::new(
-        OrdinaryNativeHost::new(cwd).context("starting ordinary native file and shell tools")?,
+        ResourceAwareNativeHost::new(cwd, Arc::clone(&resources))
+            .context("starting ordinary native tools")?,
     );
     let policy = store
         .native_policy(&root_id, host.tools())
         .await
         .context("binding native task policy")?;
+    store.configure_worker_limits(&policy, limits).await?;
     let runtime = Runtime::start_with_native_policy(
         store.clone(),
         provider,
@@ -66,7 +80,7 @@ pub async fn run(store: Store, provider: Arc<dyn Provider>) -> Result<()> {
     .await
     .context("starting paused native task runtime")?;
 
-    let frontend = run_frontend(store, root_id, policy).await;
+    let frontend = run_frontend(store, root_id, policy, routed, resources).await;
     let shutdown = runtime
         .shutdown()
         .await
@@ -146,10 +160,19 @@ fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> 
     }
 }
 
-async fn run_frontend(store: Store, root_id: AgentId, policy: NativePolicy) -> Result<()> {
+async fn run_frontend(
+    store: Store,
+    root_id: AgentId,
+    policy: NativePolicy,
+    routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    resources: Arc<ResourceSession>,
+) -> Result<()> {
     let owner = store.local_client();
     let client = owner.for_root(&root_id).await?;
     let mut app = App::with_native_policy(root_id.clone(), policy);
+    app.attach_session(store.clone(), routed);
+    app.attach_resources(resources);
+    app.restore_input_target().await?;
     app.refresh(&client).await?;
 
     // Register synchronously before entering raw mode or drawing the first frame.
@@ -227,11 +250,15 @@ async fn find_or_create_root(store: &Client) -> Result<AgentId> {
 
 async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
     if key.code == KeyCode::Esc {
-        if app.handle_escape(Instant::now()) == EscapeDisposition::ReservedTreeGesture {
-            app.set_status(
+        match app.handle_escape(Instant::now()) {
+            EscapeDisposition::ReservedTreeGesture => app.set_status(
                 "Double Escape received; conversation-tree navigation is not available yet."
                     .to_owned(),
-            );
+            ),
+            EscapeDisposition::Single if app.input_preview_open => {
+                app.close_input_preview(false);
+            }
+            EscapeDisposition::Single => {}
         }
         return Ok(false);
     }
@@ -239,6 +266,28 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(true);
+    }
+
+    if app.input_preview_open {
+        match key.code {
+            KeyCode::Enter => app.close_input_preview(true),
+            KeyCode::Up => app.input_preview_scroll = app.input_preview_scroll.saturating_sub(1),
+            KeyCode::Down => app.input_preview_scroll = app.input_preview_scroll.saturating_add(1),
+            KeyCode::PageUp => {
+                app.input_preview_scroll = app
+                    .input_preview_scroll
+                    .saturating_sub(TRANSCRIPT_PAGE_SIZE)
+            }
+            KeyCode::PageDown => {
+                app.input_preview_scroll = app
+                    .input_preview_scroll
+                    .saturating_add(TRANSCRIPT_PAGE_SIZE)
+            }
+            KeyCode::Home => app.input_preview_scroll = 0,
+            KeyCode::End => app.input_preview_scroll = u16::MAX,
+            _ => {}
+        }
+        return Ok(false);
     }
 
     match key.code {
@@ -292,6 +341,9 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool
             app.input.pop();
             app.input_edited();
         }
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_input_preview();
+        }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.clear_input();
         }
@@ -325,6 +377,39 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
 
     match action {
         InputAction::Quit => return Ok(true),
+        InputAction::Skill(name) => {
+            match load_skill_for_editor(app, &name) {
+                Ok((text, provenance)) => {
+                    app.input = text;
+                    app.input_edited();
+                    app.open_input_preview();
+                    app.set_status(format!(
+                        "{provenance}; review the untrusted skill page, then submit explicitly to send."
+                    ));
+                }
+                Err(error) => app.set_error(error),
+            }
+            return Ok(false);
+        }
+        InputAction::Prompt(name, arguments) => {
+            match render_prompt_for_editor(app, &name, &arguments) {
+                Ok((text, provenance)) => {
+                    app.input = text;
+                    app.input_edited();
+                    app.open_input_preview();
+                    app.set_status(format!(
+                        "{provenance}; untrusted prompt expanded into the editor, review then submit."
+                    ));
+                }
+                Err(error) => app.set_error(error),
+            }
+            return Ok(false);
+        }
+        InputAction::Resources => {
+            app.clear_input();
+            app.set_status(resource_snapshot_status(app));
+            return Ok(false);
+        }
         InputAction::Help => {
             app.clear_input();
             app.set_status(app.help_text());
@@ -338,6 +423,18 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 "Viewing the conversation root; ordinary input targets the selected agent."
                     .to_owned(),
             );
+        }
+        InputAction::SessionControl(command, args) => {
+            match app.session_control(&command, &args).await {
+                Ok(status) => {
+                    app.clear_input();
+                    app.set_status(status);
+                }
+                Err(error) => {
+                    app.set_error(error.to_string());
+                    return Ok(false);
+                }
+            }
         }
         InputAction::Direct => {
             let Some(policy) = app.native_policy.clone() else {
@@ -380,7 +477,11 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 InputAction::Retry => Command::Retry {
                     target_id: target_id.clone(),
                 },
-                InputAction::Direct
+                InputAction::SessionControl(_, _)
+                | InputAction::Skill(_)
+                | InputAction::Prompt(_, _)
+                | InputAction::Resources
+                | InputAction::Direct
                 | InputAction::Resume
                 | InputAction::Root
                 | InputAction::Help
@@ -413,7 +514,11 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                             "Retry requested for {}. This may duplicate provider cost.",
                             target_id
                         )),
-                        InputAction::Direct
+                        InputAction::SessionControl(_, _)
+                        | InputAction::Skill(_)
+                        | InputAction::Prompt(_, _)
+                        | InputAction::Resources
+                        | InputAction::Direct
                         | InputAction::Resume
                         | InputAction::Root
                         | InputAction::Help
@@ -434,8 +539,192 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
     Ok(false)
 }
 
+fn load_skill_for_editor(app: &App, name: &str) -> std::result::Result<(String, String), String> {
+    let resources = app
+        .resource_session
+        .as_ref()
+        .filter(|resources| resources.backend_available())
+        .ok_or_else(|| {
+            "text resource discovery is unavailable; no skills were loaded".to_owned()
+        })?;
+    let skill = resources
+        .select_skill(name)
+        .map_err(resource_error_message)?;
+    let provenance = editor_provenance(skill.instructions().provenance());
+    let text = skill_editor_text(&skill);
+    if text.len() > demi_core::provider::MAX_ORDINARY_MESSAGE_BYTES {
+        return Err(
+            "skill page exceeds the editor/message limit; use inspect_skill pages instead"
+                .to_owned(),
+        );
+    }
+    Ok((text, provenance))
+}
+
+fn render_prompt_for_editor(
+    app: &App,
+    name: &str,
+    raw_arguments: &str,
+) -> std::result::Result<(String, String), String> {
+    let resources = app
+        .resource_session
+        .as_ref()
+        .filter(|resources| resources.backend_available())
+        .ok_or_else(|| {
+            "text resource discovery is unavailable; no prompts were loaded".to_owned()
+        })?;
+    let prompt = resources
+        .select_prompt(name)
+        .map_err(resource_error_message)?;
+    let variables = parse_template_arguments(raw_arguments)?;
+    let rendered = prompt.render(&variables).map_err(|error| match error {
+        demi_resources::TemplateError::MissingVariable(name) => format!(
+            "Missing template value `{name}`; add it as KEY=VALUE (quote values containing spaces)."
+        ),
+        other => other.to_string(),
+    })?;
+    let provenance = editor_provenance(prompt.template().provenance());
+    let text = prompt_editor_text(&prompt, rendered.text());
+    if text.len() > demi_core::provider::MAX_ORDINARY_MESSAGE_BYTES {
+        return Err(
+            "rendered prompt exceeds the editor/message limit; it was not inserted".to_owned(),
+        );
+    }
+    Ok((text, provenance))
+}
+
+fn resource_snapshot_status(app: &App) -> String {
+    let Some(resources) = &app.resource_session else {
+        return "Text resource discovery is unavailable; no skills or prompts were loaded."
+            .to_owned();
+    };
+    if !resources.backend_available() {
+        return "Text resource discovery is unavailable; the confined resource filesystem backend failed closed, so no skills or prompts were loaded. Ordinary native file tools are independent.".to_owned();
+    }
+    let skills = resources
+        .catalog()
+        .resources()
+        .iter()
+        .filter(|resource| resource.kind() == demi_resources::ResourceKind::Skill)
+        .count();
+    let prompts = resources
+        .catalog()
+        .resources()
+        .iter()
+        .filter(|resource| resource.kind() == demi_resources::ResourceKind::PromptTemplate)
+        .count();
+    format!(
+        "Resource snapshot {}: {skills} skill(s), {prompts} prompt template(s), {} safe diagnostic(s). Use /skill NAME or /prompt NAME; restart TUI to rediscover.",
+        resources.catalog().generation(),
+        resources.catalog().diagnostics().len()
+    )
+}
+
+fn resource_error_message(error: demi_resources::ResourceError) -> String {
+    match error {
+        demi_resources::ResourceError::StaleDiscovery => {
+            "resource metadata changed since discovery; restart the TUI to load a new snapshot"
+                .to_owned()
+        }
+        demi_resources::ResourceError::NotFound => {
+            "resource is not in this TUI discovery snapshot; check its name or restart to reload"
+                .to_owned()
+        }
+        demi_resources::ResourceError::WrongKind => "resource has the wrong kind".to_owned(),
+        demi_resources::ResourceError::Unavailable => {
+            "resource source is unavailable or the selected file was removed; restart to reload"
+                .to_owned()
+        }
+        demi_resources::ResourceError::InvalidUtf8 => {
+            "resource content is not valid UTF-8".to_owned()
+        }
+        demi_resources::ResourceError::ContentTooLarge => {
+            "resource exceeds its content limit".to_owned()
+        }
+        demi_resources::ResourceError::MalformedTemplate => {
+            "prompt template has malformed interpolation syntax".to_owned()
+        }
+    }
+}
+
+fn parse_template_arguments(input: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+    let tokens = lex_template_arguments(input)?;
+    let mut variables = BTreeMap::new();
+    for token in tokens {
+        let Some((name, value)) = token.split_once('=') else {
+            return Err(
+                "template arguments must use KEY=VALUE; quote values containing spaces".to_owned(),
+            );
+        };
+        if !valid_template_variable(name)
+            || variables
+                .insert(name.to_owned(), value.to_owned())
+                .is_some()
+        {
+            return Err("template argument name is invalid or duplicated".to_owned());
+        }
+    }
+    Ok(variables)
+}
+
+fn lex_template_arguments(input: &str) -> std::result::Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for character in input.chars() {
+        if escaped {
+            token.push(character);
+            escaped = false;
+            started = true;
+        } else if character == '\\' {
+            escaped = true;
+            started = true;
+        } else if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            } else {
+                token.push(character);
+            }
+            started = true;
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+            started = true;
+        } else if character.is_whitespace() {
+            if started {
+                tokens.push(std::mem::take(&mut token));
+                started = false;
+            }
+        } else {
+            token.push(character);
+            started = true;
+        }
+    }
+    if escaped || quote.is_some() {
+        return Err("template argument quoting is incomplete".to_owned());
+    }
+    if started {
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+fn valid_template_variable(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name.len() <= 64
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputAction {
+    SessionControl(String, String),
+    Skill(String),
+    Prompt(String, String),
+    Resources,
     Send(String),
     Steer(String),
     Cancel,
@@ -464,6 +753,46 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
     let command = parts.next().unwrap_or_default();
     let rest = parts.next().unwrap_or_default().trim();
     match command {
+        "/skill" if !rest.is_empty() && !rest.chars().any(char::is_whitespace) => {
+            Ok(InputAction::Skill(rest.to_owned()))
+        }
+        "/skill" => Err("Usage: /skill NAME".to_owned()),
+        "/prompt" if !rest.is_empty() => {
+            let mut pieces = rest.splitn(2, char::is_whitespace);
+            let name = pieces.next().unwrap_or_default();
+            let arguments = pieces.next().unwrap_or_default().trim();
+            if name.is_empty() {
+                Err("Usage: /prompt NAME [KEY=VALUE ...]".to_owned())
+            } else {
+                Ok(InputAction::Prompt(name.to_owned(), arguments.to_owned()))
+            }
+        }
+        "/prompt" => Err("Usage: /prompt NAME [KEY=VALUE ...]".to_owned()),
+        "/resources" if rest.is_empty() => Ok(InputAction::Resources),
+        "/resources" => Err("/resources takes no arguments.".to_owned()),
+        "/models" | "/limits" if rest.is_empty() => Ok(InputAction::SessionControl(
+            command[1..].into(),
+            String::new(),
+        )),
+        "/default-model" | "/cheap-model" | "/worker-model" | "/permit" | "/deny"
+            if !rest.is_empty() =>
+        {
+            Ok(InputAction::SessionControl(
+                command[1..].into(),
+                rest.into(),
+            ))
+        }
+        "/models" | "/limits" | "/default-model" | "/cheap-model" | "/worker-model" | "/permit"
+        | "/deny" => Err(format!(
+            "Usage: {command} {}",
+            if matches!(command, "/models" | "/limits") {
+                "(no arguments)"
+            } else if matches!(command, "/permit" | "/deny") {
+                "REQUEST_ID"
+            } else {
+                "ELIGIBLE_MODEL"
+            }
+        )),
         "/steer" if !rest.is_empty() => Ok(InputAction::Steer(rest.to_owned())),
         "/steer" => Err("Usage: /steer TEXT".to_owned()),
         "/cancel" if rest.is_empty() => Ok(InputAction::Cancel),
@@ -526,7 +855,18 @@ impl SlashCommandCatalog {
                 None,
             ),
             SlashCommand::new("help", "Show available commands", None),
+            SlashCommand::new(
+                "prompt",
+                "Expand an untrusted prompt template into the editor",
+                Some("NAME [KEY=VALUE ...]"),
+            )
+            .with_insert_text("/prompt "),
             SlashCommand::new("quit", "Exit Demi", None),
+            SlashCommand::new(
+                "resources",
+                "Show the current discovered resource snapshot",
+                None,
+            ),
             SlashCommand::new("resume", "Resume Ready work in this conversation", None),
             SlashCommand::new(
                 "retry",
@@ -534,6 +874,12 @@ impl SlashCommandCatalog {
                 None,
             ),
             SlashCommand::new("root", "View the root agent", None),
+            SlashCommand::new(
+                "skill",
+                "Load an untrusted skill page into the editor",
+                Some("NAME"),
+            )
+            .with_insert_text("/skill "),
             SlashCommand::new("steer", "Queue guidance for the viewed agent", Some("TEXT"))
                 .with_insert_text("/steer "),
         ] {
@@ -572,13 +918,14 @@ impl SlashCommandCatalog {
         if query.is_empty() {
             return self.commands.values().collect();
         }
+        let exact_match = self.commands.get(&query);
         let name_matches: Vec<_> = self
             .commands
             .values()
-            .filter(|command| command.name.to_lowercase().contains(&query))
+            .filter(|command| command.name.to_lowercase().contains(&query) && command.name != query)
             .collect();
-        if !name_matches.is_empty() {
-            return name_matches;
+        if exact_match.is_some() || !name_matches.is_empty() {
+            return exact_match.into_iter().chain(name_matches).collect();
         }
         self.commands
             .values()
@@ -590,6 +937,86 @@ impl SlashCommandCatalog {
                         .is_some_and(|hint| hint.to_lowercase().contains(&query))
             })
             .collect()
+    }
+}
+
+fn register_resource_commands(catalog: &mut SlashCommandCatalog, resources: &ResourceSession) {
+    for metadata in resources.catalog().resources() {
+        let (kind, insertion, prefix) = match metadata.kind() {
+            demi_resources::ResourceKind::Skill => {
+                ("skill", format!("/skill {}", metadata.name()), "skill")
+            }
+            demi_resources::ResourceKind::PromptTemplate => (
+                "prompt template",
+                format!("/prompt {} ", metadata.name()),
+                "prompt",
+            ),
+        };
+        let description = resource_picker_description(metadata, kind);
+        let direct =
+            SlashCommand::new(metadata.name(), &description, None).with_insert_text(&insertion);
+        if catalog.register(direct).is_ok() {
+            continue;
+        }
+
+        // Built-ins/session commands win; a stable namespaced alias keeps colliding resources
+        // discoverable while the explicit `/skill NAME` and `/prompt NAME` forms stay available.
+        let base = format!("{prefix}-{}", resource_slug(metadata.name()));
+        for suffix in 0..1024 {
+            let alias = if suffix == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{}", suffix + 1)
+            };
+            let command =
+                SlashCommand::new(&alias, &description, None).with_insert_text(&insertion);
+            if catalog.register(command).is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+fn resource_picker_description(metadata: &demi_resources::ResourceMetadata, kind: &str) -> String {
+    let description = metadata.description();
+    let mut end = description.len().min(160);
+    while !description.is_char_boundary(end) {
+        end -= 1;
+    }
+    let shortened = if end < description.len() {
+        format!("{}… [description truncated]", &description[..end])
+    } else {
+        description.to_owned()
+    };
+    format!(
+        "Untrusted {kind} `{}` from {} ({:?}, {}): {shortened}",
+        metadata.name(),
+        metadata.provenance().source_id(),
+        metadata.provenance().scope(),
+        metadata.provenance().relative_path().escape_debug()
+    )
+}
+
+fn resource_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_hyphen = false;
+    for byte in name.bytes().take(48) {
+        let byte = byte.to_ascii_lowercase();
+        if byte.is_ascii_alphanumeric() {
+            slug.push(char::from(byte));
+            previous_hyphen = false;
+        } else if !previous_hyphen && !slug.is_empty() {
+            slug.push('-');
+            previous_hyphen = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "resource".to_owned()
+    } else {
+        slug
     }
 }
 
@@ -629,8 +1056,16 @@ struct App {
     snapshot: Option<Snapshot>,
     cursor: Cursor,
     input: String,
+    input_preview_open: bool,
+    input_preview_scroll: u16,
     command_catalog: SlashCommandCatalog,
+    session_commands: Vec<SlashCommand>,
+    resource_session: Option<Arc<ResourceSession>>,
     native_policy: Option<NativePolicy>,
+    session_store: Option<Store>,
+    routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    capacity: Vec<demi_core::tasks::CapacityRequest>,
+    selected_model: Option<String>,
     direct_work: bool,
     conversation_active: bool,
     completion_dismissed: bool,
@@ -653,8 +1088,16 @@ impl App {
             snapshot: None,
             cursor: Cursor(0),
             input: String::new(),
+            input_preview_open: false,
+            input_preview_scroll: 0,
             command_catalog: SlashCommandCatalog::with_builtins(),
+            session_commands: Vec::new(),
+            resource_session: None,
             native_policy: None,
+            session_store: None,
+            routed: None,
+            capacity: Vec::new(),
+            selected_model: None,
             direct_work: false,
             conversation_active: false,
             completion_dismissed: false,
@@ -693,6 +1136,24 @@ impl App {
         }
         self.cursor = view.cursor;
         self.snapshot = Some(view.snapshot);
+        if let (Some(host), Some(policy)) = (&self.session_store, &self.native_policy) {
+            host.set_task_input_target(policy, &self.selected_id)
+                .await?;
+            self.capacity = host.capacity_requests(policy).await?;
+            self.selected_model = host
+                .task_record(&self.selected_id)
+                .await?
+                .map(|r| format!("{}/{}", r.model.selection.provider, r.model.selection.model));
+            if self.selected_id == self.root_id
+                && let Some(routed) = &self.routed
+            {
+                let selection = host
+                    .active_provider_model(&self.selected_id)
+                    .await?
+                    .or_else(|| routed.foreground_model().ok().map(|m| m.selection));
+                self.selected_model = selection.map(|m| format!("{}/{}", m.provider, m.model));
+            }
+        }
         self.sync_agent_list_selection();
         Ok(())
     }
@@ -701,6 +1162,188 @@ impl App {
         let mut app = Self::new(root_id);
         app.native_policy = Some(policy);
         app
+    }
+
+    fn attach_session(
+        &mut self,
+        store: Store,
+        routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    ) {
+        let mut commands = Vec::new();
+        for (name, description, hint) in [
+            (
+                "limits",
+                "Show worker/fanout limits (not a dollar budget)",
+                None,
+            ),
+            (
+                "permit",
+                "Permit a finite capacity increase for this session",
+                Some("REQUEST_ID"),
+            ),
+            (
+                "deny",
+                "Deny a pending capacity increase",
+                Some("REQUEST_ID"),
+            ),
+        ] {
+            commands.push(SlashCommand::new(name, description, hint));
+        }
+        if routed.is_some() {
+            for (name, description, hint) in [
+                (
+                    "models",
+                    "Show eligible models and effective default/cheap presets",
+                    None,
+                ),
+                (
+                    "default-model",
+                    "Set session default; existing workers/in-flight calls unchanged",
+                    Some("MODEL"),
+                ),
+                (
+                    "cheap-model",
+                    "Set session cheap preset without writing configuration",
+                    Some("MODEL"),
+                ),
+                (
+                    "worker-model",
+                    "Authorize an explicit eligible ordinary-worker model",
+                    Some("MODEL"),
+                ),
+            ] {
+                commands.push(SlashCommand::new(name, description, hint));
+            }
+        }
+        self.session_commands = commands;
+        self.session_store = Some(store);
+        self.routed = routed;
+        self.rebuild_command_catalog();
+    }
+
+    fn attach_resources(&mut self, resources: Arc<ResourceSession>) {
+        self.resource_session = Some(resources);
+        self.rebuild_command_catalog();
+    }
+
+    fn rebuild_command_catalog(&mut self) {
+        let mut catalog = SlashCommandCatalog::with_builtins();
+        for command in &self.session_commands {
+            catalog
+                .register(command.clone())
+                .expect("session slash commands are unique from built-ins");
+        }
+        if let Some(resources) = &self.resource_session {
+            register_resource_commands(&mut catalog, resources);
+        }
+        self.command_catalog = catalog;
+    }
+
+    async fn restore_input_target(&mut self) -> Result<()> {
+        if let (Some(store), Some(policy)) = (&self.session_store, &self.native_policy) {
+            self.selected_id = store.task_input_target(policy).await?;
+        }
+        Ok(())
+    }
+
+    async fn session_control(&mut self, command: &str, args: &str) -> Result<String> {
+        use demi_provider::model_pool::{ModelPreset, ModelRequest};
+        match command {
+            "models" => {
+                let routed = self
+                    .routed
+                    .as_ref()
+                    .context("Model pool unavailable with the scripted provider")?;
+                let state = routed.router().snapshot();
+                let models = routed
+                    .router()
+                    .registry()
+                    .models()
+                    .iter()
+                    .map(|m| m.canonical_id().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "Session default: {}; cheap: {}. Eligible: {models}. Thinking unsupported by OpenAI adapter. No configuration is rewritten.",
+                    state.effective_default.canonical_id(),
+                    state.effective_cheap.canonical_id()
+                ))
+            }
+            "default-model" | "cheap-model" => {
+                let routed = self
+                    .routed
+                    .as_ref()
+                    .context("Model pool unavailable with the scripted provider")?;
+                let preset = if command == "default-model" {
+                    ModelPreset::Default
+                } else {
+                    ModelPreset::Cheap
+                };
+                let selected = routed
+                    .set_session_override(preset, args)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(format!(
+                    "Session {preset}: {}. Subsequent foreground/future assignments only; existing workers and in-flight requests unchanged. Configuration unchanged.",
+                    selected.canonical_id()
+                ))
+            }
+            "worker-model" => {
+                let routed = self
+                    .routed
+                    .as_ref()
+                    .context("Model pool unavailable with the scripted provider")?;
+                let selected = routed
+                    .router()
+                    .registry()
+                    .resolve(&ModelRequest::new(Some(args.into())))
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                self.session_store
+                    .as_ref()
+                    .context("Session unavailable")?
+                    .authorize_worker_model(
+                        self.native_policy.as_ref().context("Policy unavailable")?,
+                        selected
+                            .provider_selection()
+                            .map_err(|e| anyhow!(e.to_string()))?,
+                    )
+                    .await?;
+                Ok(format!(
+                    "Explicit ordinary-worker model {} authorized for this session. Advisors may choose any eligible pool model; read-only advisor behavior is instruction-only.",
+                    selected.canonical_id()
+                ))
+            }
+            "limits" => {
+                let store = self.session_store.as_ref().context("Session unavailable")?;
+                let limits = store
+                    .worker_limits(self.native_policy.as_ref().context("Policy unavailable")?)
+                    .await?;
+                Ok(format!(
+                    "{} concurrent workers; fanout {}; ceiling 32. Advisors count; foreground reserved; waiting/queued agents use no active slot. Increases are session-only, not dollar budgets.",
+                    limits.concurrent, limits.fanout
+                ))
+            }
+            "permit" | "deny" => {
+                let id=args.parse::<i64>().ok().filter(|id|*id>0).context("Use /permit REQUEST_ID or /deny REQUEST_ID from the displayed capacity request")?;
+                self.session_store
+                    .as_ref()
+                    .context("Session unavailable")?
+                    .resolve_capacity(
+                        self.native_policy.as_ref().context("Policy unavailable")?,
+                        id,
+                        command == "permit",
+                    )
+                    .await?;
+                Ok(format!(
+                    "Capacity request #{id} {}. Session-only; no task replayed automatically.",
+                    if command == "permit" {
+                        "permitted"
+                    } else {
+                        "denied"
+                    }
+                ))
+            }
+            _ => anyhow::bail!("Unavailable session command"),
+        }
     }
 
     fn set_status(&mut self, status: String) {
@@ -752,11 +1395,14 @@ impl App {
 
     fn clear_input(&mut self) {
         self.input.clear();
+        self.input_preview_open = false;
+        self.input_preview_scroll = 0;
         self.completion_dismissed = false;
         self.completion_selection = None;
     }
 
     fn input_edited(&mut self) {
+        self.input_preview_scroll = 0;
         self.completion_dismissed = false;
         let matches = self.completion_matches();
         if self
@@ -822,6 +1468,25 @@ impl App {
             self.completion_dismissed = true;
         }
         self.escape_tracker.press(now)
+    }
+
+    fn open_input_preview(&mut self) {
+        if self.input.contains('\n') {
+            self.input_preview_open = true;
+            self.input_preview_scroll = 0;
+        } else {
+            self.set_status("There is no multiline input to preview.".to_owned());
+        }
+    }
+
+    fn close_input_preview(&mut self, confirmed: bool) {
+        self.input_preview_open = false;
+        self.input_preview_scroll = 0;
+        self.set_status(if confirmed {
+            "Preview confirmed; the full input remains in the editor, unsent. Press Enter again to send; Ctrl+O reopens the preview.".to_owned()
+        } else {
+            "Preview dismissed; the full input remains in the editor, unsent. Press Enter to send; Ctrl+O reopens the preview.".to_owned()
+        });
     }
 
     fn help_text(&self) -> String {
@@ -895,6 +1560,11 @@ fn agent_depth(agent: &Agent, agents: &[Agent]) -> usize {
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
+    if app.input_preview_open {
+        render_input_preview(frame, app);
+        return;
+    }
+
     let regions = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -949,10 +1619,11 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         .as_ref()
         .map(|snapshot| {
             format!(
-                "Transcript · {} [{}] · pending mail {}",
+                "Transcript · {} [{}] · pending mail {} · {}",
                 snapshot.agent.name,
                 state_label(snapshot.agent.state),
-                snapshot.mailbox.len()
+                snapshot.mailbox.len(),
+                app.selected_model.as_deref().unwrap_or("scripted")
             )
         })
         .unwrap_or_else(|| "Transcript".to_owned());
@@ -986,7 +1657,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         .map(|agent| agent.name.as_str())
         .unwrap_or("unknown agent");
     let input_title = format!(
-        "Input target: {target_name} ({}) · Enter sends or inserts a suggestion",
+        "Input target: {target_name} ({}) · Ctrl+O reviews multiline · Enter sends or inserts",
         short_id(&app.selected_id)
     );
     let input_block = Block::default().title(input_title).borders(Borders::ALL);
@@ -1023,9 +1694,63 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
             format!("{activity} · {mode} · root {root_short} · "),
             Style::default().fg(Color::Cyan),
         ),
-        Span::styled(app.status.as_str(), status_style),
+        Span::styled(
+            if app.status_error {
+                app.status.clone()
+            } else {
+                app.capacity.iter().find(|r|r.decision=="pending").map(|r|format!("Capacity #{}: {} workers / fanout {} (max 32). /permit {} or /deny {} · session only",r.id,r.requested.concurrent,r.requested.fanout,r.id,r.id)).unwrap_or_else(||app.status.clone())
+            },
+            status_style,
+        ),
     ]));
     frame.render_widget(status, regions[2]);
+}
+
+fn render_input_preview(frame: &mut Frame<'_>, app: &mut App) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title("Input preview · untrusted")
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let regions = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+    let scroll = app.input_preview_scroll.min(input_preview_max_scroll(
+        &app.input,
+        regions[0].width,
+        regions[0].height,
+    ));
+    app.input_preview_scroll = scroll;
+    frame.render_widget(
+        Paragraph::new(app.input.as_str())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        regions[0],
+    );
+    frame.render_widget(
+        Paragraph::new("↑↓ PgUp/PgDn scroll\nEnter/Esc return unsent").wrap(Wrap { trim: false }),
+        regions[1],
+    );
+}
+
+fn input_preview_max_scroll(input: &str, area_width: u16, area_height: u16) -> u16 {
+    let content_width = area_width as usize;
+    if content_width == 0 {
+        return 0;
+    }
+    let total_lines: usize = input
+        .split('\n')
+        .map(|line| wrapped_line_count(&Line::from(line.to_owned()), area_width))
+        .sum();
+    total_lines
+        .saturating_sub(area_height as usize)
+        .min(u16::MAX as usize) as u16
 }
 
 fn render_command_picker(frame: &mut Frame<'_>, app: &App, input_area: Rect) {
@@ -1093,6 +1818,11 @@ fn render_command_picker(frame: &mut Frame<'_>, app: &App, input_area: Rect) {
 }
 
 fn visible_input_suffix(input: &str, max_width: usize) -> &str {
+    // The editor remains a single-row control; Ctrl+O opens the complete multiline preview.
+    let input = input
+        .rsplit('\n')
+        .find(|line| !line.is_empty())
+        .unwrap_or(input);
     let mut start = input.len();
     for (candidate_start, _) in input.char_indices().rev() {
         if Span::raw(&input[candidate_start..]).width() > max_width {
@@ -1266,12 +1996,18 @@ impl Drop for TerminalRestore {
 }
 
 #[cfg(test)]
+#[path = "tui_session_tests.rs"]
+mod session_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        App, InputAction, MAX_INPUT_BYTES, STARTUP_STATUS, SlashCommand, SlashCommandCatalog,
-        combine_frontend_and_shutdown, find_or_create_root, handle_key, parse_command, render,
-        submit_input,
+        App, InputAction, MAX_INPUT_BYTES, ResourceSession, STARTUP_STATUS, SlashCommand,
+        SlashCommandCatalog, combine_frontend_and_shutdown, find_or_create_root, handle_key,
+        parse_command, render, submit_input,
     };
+    #[cfg(target_os = "linux")]
+    use super::{parse_template_arguments, register_resource_commands};
     use anyhow::anyhow;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use demi_core::{
@@ -1285,6 +2021,8 @@ mod tests {
         Terminal,
         backend::{Backend, TestBackend},
     };
+    #[cfg(target_os = "linux")]
+    use std::collections::BTreeMap;
     use std::{sync::Arc, time::Duration};
     fn agent(id: &str, parent_id: Option<&str>, root_id: &str, name: &str) -> Agent {
         Agent {
@@ -1295,6 +2033,35 @@ mod tests {
             state: AgentState::WaitingInput,
             generation: 1,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn write_skill(
+        root: &std::path::Path,
+        directory: &str,
+        name: &str,
+        body: &str,
+    ) -> std::path::PathBuf {
+        let skill_dir = root.join(".agents/skills").join(directory);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: {name}\ndescription: hostile fixture description\n---\n{body}"),
+        )
+        .unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_prompt(root: &std::path::Path, file: &str, name: &str, body: &str) {
+        let prompt_dir = root.join(".pi/prompts");
+        std::fs::create_dir_all(&prompt_dir).unwrap();
+        std::fs::write(
+            prompt_dir.join(file),
+            format!("---\nname: {name}\ndescription: disposable prompt fixture\n---\n{body}"),
+        )
+        .unwrap();
     }
 
     fn render_to_string(
@@ -1325,6 +2092,15 @@ mod tests {
         assert_eq!(parse_command("/direct").unwrap(), InputAction::Direct);
         assert_eq!(parse_command("/resume").unwrap(), InputAction::Resume);
         assert_eq!(
+            parse_command("/skill typo").unwrap(),
+            InputAction::Skill("typo".into())
+        );
+        assert_eq!(
+            parse_command("/prompt review topic=\"some useful text\"").unwrap(),
+            InputAction::Prompt("review".into(), "topic=\"some useful text\"".into())
+        );
+        assert_eq!(parse_command("/resources").unwrap(), InputAction::Resources);
+        assert_eq!(
             parse_command("/steer keep the Unicode text 🐚").unwrap(),
             InputAction::Steer("keep the Unicode text 🐚".to_owned())
         );
@@ -1350,6 +2126,386 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resource_collisions_keep_builtins_first_and_make_other_kinds_reachable() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_skill(temporary.path(), "help", "help", "hostile body");
+        write_skill(temporary.path(), "same", "same", "skill body");
+        write_prompt(temporary.path(), "help.md", "help", "prompt body");
+        write_prompt(temporary.path(), "same.md", "same", "prompt body");
+        let resources = Arc::new(
+            ResourceSession::discover(demi_resources::DiscoveryRoots::new(
+                None,
+                None,
+                Some(temporary.path().to_owned()),
+            ))
+            .unwrap(),
+        );
+        let mut catalog = SlashCommandCatalog::with_builtins();
+        register_resource_commands(&mut catalog, &resources);
+
+        assert_eq!(catalog.commands["help"].insert_text, "/help");
+        assert_eq!(catalog.commands["skill-help"].insert_text, "/skill help");
+        assert_eq!(catalog.commands["prompt-help"].insert_text, "/prompt help ");
+        assert_eq!(catalog.commands["same"].insert_text, "/skill same");
+        assert_eq!(catalog.commands["prompt-same"].insert_text, "/prompt same ");
+        assert!(
+            catalog.commands["skill-help"]
+                .description
+                .contains("Untrusted")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prompt_expansion_is_editor_only_then_explicit_user_submission_persists_provenance() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_prompt(
+            temporary.path(),
+            "compose.md",
+            "compose",
+            "Topic={{topic}}; tone={{tone}}",
+        );
+        let resources = Arc::new(
+            ResourceSession::discover(demi_resources::DiscoveryRoots::new(
+                None,
+                None,
+                Some(temporary.path().to_owned()),
+            ))
+            .unwrap(),
+        );
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        let mut app = App::new(root.clone());
+        app.attach_resources(resources);
+        app.refresh(&client).await.unwrap();
+
+        assert_eq!(
+            parse_template_arguments("topic='a useful topic' tone=concise").unwrap(),
+            BTreeMap::from([
+                ("topic".to_owned(), "a useful topic".to_owned()),
+                ("tone".to_owned(), "concise".to_owned()),
+            ])
+        );
+        app.input = "/prompt compose topic='a useful topic' tone=concise".to_owned();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(
+            app.input
+                .contains("Untrusted prompt template resource `compose`"),
+            "editor={:?}; status={}",
+            app.input,
+            app.status
+        );
+        assert!(app.input.contains("Topic=a useful topic; tone=concise"));
+        assert!(app.input.contains("project-prompts"));
+        assert!(app.status.contains("project-prompts"));
+        assert!(app.input_preview_open, "expansion opens a review preview");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!app.input_preview_open, "Enter confirms preview only");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            app.input_preview_open,
+            "Ctrl+O reinspects the current editor text"
+        );
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!app.input_preview_open, "Escape dismisses preview only");
+        assert!(
+            app.input
+                .starts_with("[Untrusted prompt template resource `compose`")
+        );
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!app.input_preview_open);
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        let snapshot = store.snapshot(&root).await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].role, "user");
+        assert!(
+            snapshot.messages[0]
+                .content
+                .contains("Untrusted prompt template")
+        );
+        assert!(
+            snapshot.messages[0]
+                .content
+                .contains("Topic=a useful topic")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn multiline_prompt_preview_scrolls_wrapped_content_before_any_submission() {
+        let temporary = tempfile::tempdir().unwrap();
+        let body = (0..36)
+            .map(|index| {
+                if index == 0 {
+                    "FIRST_TEMPLATE_LINE".to_owned()
+                } else if index == 35 {
+                    "LAST_TEMPLATE_LINE".to_owned()
+                } else {
+                    format!("template line {index:02}: {}", "wrapped-content ".repeat(3))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_prompt(temporary.path(), "long.md", "long", &body);
+        let resources = Arc::new(
+            ResourceSession::discover(demi_resources::DiscoveryRoots::new(
+                None,
+                None,
+                Some(temporary.path().to_owned()),
+            ))
+            .unwrap(),
+        );
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        let mut app = App::new(root.clone());
+        app.attach_resources(resources);
+        app.refresh(&client).await.unwrap();
+        app.input = "/prompt long".to_owned();
+
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.input_preview_open);
+        assert!(app.input.contains("FIRST_TEMPLATE_LINE"));
+        assert!(app.input.contains("LAST_TEMPLATE_LINE"));
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        let (top, _) = render_to_string(&mut app, 52, 12);
+        assert!(top.contains("FIRST_TEMPLATE_LINE"), "{top:?}");
+        assert!(!top.contains("LAST_TEMPLATE_LINE"), "{top:?}");
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input_preview_scroll, 1, "Down scrolls one preview row");
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input_preview_scroll, 0, "Up returns to the first row");
+
+        for _ in 0..16 {
+            assert!(
+                !handle_key(
+                    KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                    &mut app,
+                    &client
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let (bottom, _) = render_to_string(&mut app, 52, 12);
+        assert!(bottom.contains("LAST_TEMPLATE_LINE"), "{bottom:?}");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+
+        for _ in 0..16 {
+            assert!(
+                !handle_key(
+                    KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+                    &mut app,
+                    &client
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let (top_again, _) = render_to_string(&mut app, 28, 12);
+        assert!(top_again.contains("FIRST_TEMPLATE_LINE"), "{top_again:?}");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!app.input_preview_open);
+        assert!(app.input.contains("FIRST_TEMPLATE_LINE"));
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert!(app.status.contains("Double Escape received"));
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn skill_selection_is_lazy_editor_only_paginated_and_stale_errors_keep_input() {
+        let temporary = tempfile::tempdir().unwrap();
+        let body = format!("\u{001b}[31m{}", "x".repeat(3_000));
+        let removed = write_skill(temporary.path(), "removed", "removed", &body);
+        write_prompt(
+            temporary.path(),
+            "broken.md",
+            "broken",
+            "bad {{ placeholder",
+        );
+        write_prompt(temporary.path(), "compose.md", "compose", "{{topic}}");
+        let resources = Arc::new(
+            ResourceSession::discover(demi_resources::DiscoveryRoots::new(
+                None,
+                None,
+                Some(temporary.path().to_owned()),
+            ))
+            .unwrap(),
+        );
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        let mut app = App::new(root.clone());
+        app.attach_resources(resources);
+        app.refresh(&client).await.unwrap();
+
+        // Choosing a resource suggestion inserts its explicit action; it does not send a message.
+        app.input = "/removed".to_owned();
+        let suggestion = app.completion_matches()[0].clone();
+        assert_eq!(suggestion.insert_text, "/skill removed");
+        assert!(app.insert_selected_completion());
+        assert_eq!(app.input, "/skill removed");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(
+            app.input_preview_open,
+            "skill selection opens the review preview"
+        );
+        assert!(app.input.contains("Loaded instruction bytes 0..1024 of"));
+        assert!(app.input.contains("complete=false"));
+        assert!(
+            app.input
+                .contains("{\"action\":\"read\",\"name\":\"removed\",\"offset\":1024}")
+        );
+        assert!(app.input.contains("\\u{001b}"));
+        assert!(!app.input.contains('\u{001b}'));
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+
+        app.input = "/prompt compose topic".to_owned();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert_eq!(app.input, "/prompt compose topic");
+
+        app.input = "/prompt broken".to_owned();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert_eq!(app.input, "/prompt broken");
+
+        std::fs::remove_file(removed).unwrap();
+        app.input = "/skill removed".to_owned();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert!(app.status.contains("unavailable") || app.status.contains("removed"));
+        assert_eq!(app.input, "/skill removed");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unavailable_resource_backend_is_reported_without_claiming_resources_loaded() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_skill(
+            temporary.path(),
+            "fixture",
+            "fixture",
+            "potential skill fixture",
+        );
+        let resources = Arc::new(
+            ResourceSession::discover(demi_resources::DiscoveryRoots::new(
+                None,
+                None,
+                Some(temporary.path().to_owned()),
+            ))
+            .unwrap(),
+        );
+        assert!(!resources.backend_available());
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        let mut app = App::new(root.clone());
+        app.attach_resources(resources);
+        assert!(super::resource_snapshot_status(&app).contains("no skills or prompts were loaded"));
+        assert!(!app.command_catalog.commands.contains_key("fixture"));
+
+        app.input = "/skill fixture".to_owned();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert!(app.status.contains("no skills were loaded"));
+        assert_eq!(app.input, "/skill fixture");
+        assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
+    }
+
     #[test]
     fn catalog_filters_descriptions_and_rejects_collisions_deterministically() {
         let mut catalog = SlashCommandCatalog::with_builtins();
@@ -1357,7 +2513,17 @@ mod tests {
         assert_eq!(
             names,
             [
-                "cancel", "direct", "help", "quit", "resume", "retry", "root", "steer"
+                "cancel",
+                "direct",
+                "help",
+                "prompt",
+                "quit",
+                "resources",
+                "resume",
+                "retry",
+                "root",
+                "skill",
+                "steer"
             ]
         );
         for unavailable in ["code", "fanout", "spawn", "compact"] {
@@ -1399,12 +2565,143 @@ mod tests {
         assert!(help.contains("//TEXT"));
     }
 
+    #[tokio::test]
+    async fn exact_builtin_names_outrank_resource_substrings_in_the_full_two_enter_flow() {
+        let store = Store::memory().await.unwrap();
+        let owner = store.local_client();
+        let root = owner
+            .submit(
+                "root",
+                Command::CreateRoot {
+                    name: "Demi".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let child = owner
+            .submit(
+                "child",
+                Command::Spawn {
+                    parent_id: root.agent_id.clone(),
+                    name: "worker".into(),
+                    prompt: "seed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let client = owner.for_root(&root.agent_id).await.unwrap();
+        let mut app = App::new(root.agent_id);
+        app.selected_id = child.agent_id.clone();
+        app.command_catalog
+            .register(
+                SlashCommand::new("a-cancel", "Untrusted skill named a-cancel", None)
+                    .with_insert_text("/skill a-cancel"),
+            )
+            .unwrap();
+        app.command_catalog
+            .register(
+                SlashCommand::new("a-quit", "Untrusted skill named a-quit", None)
+                    .with_insert_text("/skill a-quit"),
+            )
+            .unwrap();
+        app.refresh(&client).await.unwrap();
+
+        app.input = "/cancel".into();
+        app.input_edited();
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/cancel");
+        assert_eq!(app.completion_selection.as_deref(), Some("cancel"));
+        assert_eq!(
+            owner
+                .agents()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|agent| agent.id == child.agent_id)
+                .unwrap()
+                .state,
+            AgentState::Ready,
+            "the first Enter only inserts the exact built-in"
+        );
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            owner
+                .agents()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|agent| agent.id == child.agent_id)
+                .unwrap()
+                .state,
+            AgentState::Cancelled,
+            "the second Enter executes the built-in, not the resource"
+        );
+
+        app.input = "/quit".into();
+        app.input_edited();
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/quit");
+        assert_eq!(app.completion_selection.as_deref(), Some("quit"));
+        assert!(
+            handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap(),
+            "the second Enter executes /quit"
+        );
+
+        app.input = "/cancel extra".into();
+        app.input_edited();
+        assert!(
+            !app.completion_open(),
+            "a fully typed command with args is not rewritten"
+        );
+        assert!(
+            !handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &client
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(app.input, "/cancel extra");
+        assert_eq!(app.status, "/cancel takes no arguments.");
+    }
+
     #[test]
     fn completion_is_only_for_a_single_leading_slash_command_token() {
         let mut app = App::new("root-id".to_owned());
         app.input = "/".to_owned();
         assert!(app.completion_open());
-        assert_eq!(app.completion_matches().len(), 8);
+        assert_eq!(app.completion_matches().len(), 11);
         app.move_completion_selection(false);
         assert_eq!(app.completion_selection.as_deref(), Some("direct"));
         app.input = "/he".to_owned();
@@ -1718,6 +3015,10 @@ mod tests {
         assert!(cursor.x < 24 && cursor.y < 9, "{cursor:?}");
         assert_eq!(cursor.x, 22, "cursor should follow the visible input tail");
         assert_eq!(cursor.y, 6, "cursor should be in the input row");
+        assert_eq!(
+            super::visible_input_suffix("provenance\nHello Tester", 8),
+            "o Tester"
+        );
     }
 
     #[test]

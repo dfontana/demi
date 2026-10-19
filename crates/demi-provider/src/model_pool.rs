@@ -360,6 +360,22 @@ impl ModelRegistrySnapshot {
         selection_with_constraints(model, request)
     }
 
+    /// Validate a persisted canonical identity, never interpreting it as an alias,
+    /// short model ID, or fuzzy request. Missing pins must remain unavailable.
+    pub fn resolve_exact(&self, request: &ModelRequest) -> Result<ModelSelection, ModelPoolError> {
+        let reference = request
+            .model
+            .as_deref()
+            .ok_or(ModelPoolError::MissingModelReference)?;
+        validate_constraints(request)?;
+        let model = self
+            .models
+            .iter()
+            .find(|model| model.canonical_id == reference)
+            .ok_or_else(|| ModelPoolError::UnknownModel(reference.to_owned()))?;
+        selection_with_constraints(model, request)
+    }
+
     fn resolve_identity(&self, reference: &str) -> Result<&EligibleModel, ModelPoolError> {
         let query = normalize(reference);
         let canonical = self

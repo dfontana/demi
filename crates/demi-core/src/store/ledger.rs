@@ -325,6 +325,7 @@ impl Store {
             )),
             false,
             None,
+            None,
         )
         .await
     }
@@ -354,6 +355,7 @@ impl Store {
             )),
             true,
             None,
+            None,
         )
         .await
     }
@@ -369,8 +371,17 @@ impl Store {
             "invalid native proposal"
         );
         let text = response.text.clone();
-        self.finish_provider_inner(id, &text, false, Some(response), None, false, Some(run))
-            .await
+        self.finish_provider_inner(
+            id,
+            &text,
+            false,
+            Some(response),
+            None,
+            false,
+            Some(run),
+            None,
+        )
+        .await
     }
 
     /// Trusted native compatibility API. It cannot dispatch model control proposals.
@@ -381,8 +392,41 @@ impl Store {
         waiting_input: bool,
         response: Option<ProviderResponse>,
     ) -> Result<bool> {
-        self.finish_provider_inner(id, text, waiting_input, response, None, false, None)
+        self.finish_provider_inner(id, text, waiting_input, response, None, false, None, None)
             .await
+    }
+
+    pub(crate) async fn finish_task_control_provider(
+        &self,
+        authority: &RunAuthority,
+        id: &str,
+        response: ProviderResponse,
+        dispatch: crate::tasks::TaskDispatch,
+    ) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &authority.identity)
+                && Arc::ptr_eq(&self.identity, &dispatch.run.policy.identity)
+                && authority.run_id == dispatch.run.context.run_id
+                && authority.agent_id == dispatch.run.context.agent_id
+                && authority.generation == dispatch.run.context.generation,
+            "wrong_store_authority"
+        );
+        let text = response.text.clone();
+        self.finish_provider_inner(
+            id,
+            &text,
+            false,
+            Some(response),
+            Some((
+                authority.run_id.clone(),
+                authority.agent_id.clone(),
+                authority.generation,
+            )),
+            false,
+            None,
+            Some(dispatch),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)] // Closed legacy and ordinary-native routes share atomic provider finalization.
@@ -395,6 +439,7 @@ impl Store {
         authority: Option<(String, String, i64)>,
         native_enabled: bool,
         native_run: Option<crate::native_policy::NativeRun>,
+        task_dispatch: Option<crate::tasks::TaskDispatch>,
     ) -> Result<bool> {
         bounded(id, 128, "invocation id")?;
         bounded(text, 65536, "reply")?;
@@ -444,7 +489,7 @@ impl Store {
                 ensure!(authority.as_ref().is_some_and(|(run,agent,generation)| run == &entry.intent.run_id && agent == &entry.intent.agent_id && *generation == entry.intent.generation), "run_authority_required");
                 ensure!(!waiting_input, "control call cannot also request legacy input");
                 let actor = get_agent(&tx, &entry.intent.agent_id)?;
-                delegation::commit_calls(&tx, &actor, &entry.intent.run_id, r)?;
+                delegation::commit_calls(&tx, &actor, &entry.intent.run_id, r, task_dispatch.as_ref())?;
             } else if let Some(r) = response.as_ref().filter(|r| native_enabled && r.tool_calls.len() == 1 && crate::native::is_read(&r.tool_calls[0].name)) {
                 ensure!(authority.as_ref().is_some_and(|(run,agent,generation)| run == &entry.intent.run_id && agent == &entry.intent.agent_id && *generation == entry.intent.generation), "run_authority_required");
                 ensure!(!waiting_input, "native call cannot request legacy input");

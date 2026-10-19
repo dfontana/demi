@@ -8,14 +8,15 @@ Read [STATUS.md](../STATUS.md), then the selected ticket and its design referenc
 
 ## Current state — ADR-0005 implementation in progress
 
-- **DMI-001–014: Done and [archived](tickets/done/README.md)** for their original bounded scopes. Durable SQLite intent/results, in-process scheduling, provider plumbing, tool-call pairing, native read/edit/Process experiments, explicit summaries/resources, and local Client APIs are delivered foundations—not the redesigned MVP.
+- **DMI-001–014, DMI-031, DMI-040, DMI-041: Done and [archived](tickets/done/README.md)** within their bounded contracts (17 tickets total). The accepted redesign increments cover DMI-031's host-owned native role/policy core, DMI-040's automatic lazy text-resource discovery/editor integration, and DMI-041's contextual picker/TUI integration; they do not accept DMI-015 or the integrated MVP.
 - **DMI-015: In progress.** Its prior offline workflow gate remains historical. The redesigned integrated workflow and acceptance are still open; the old missing-key/manual approval workflow is held, not the next action.
-- **DMI-031: In progress.** Native role/policy implementation is present. Worker-reported R1–R3 fixes and 254 core tests are not parent-observed validation; adapter review fixes remain pending: R1 FIFO handling, R2 permissions, and R3 file-descriptor fallback.
-- **DMI-035 and DMI-036: In progress.** Ordinary native file and shell implementations are present; parent review and acceptance are pending.
-- **DMI-033: In progress.** Eligible-model pool/default-cheap preset configuration is implemented, but TUI per-assignment routing/orchestration is not wired; the CLI uses one fixed provider/model selection.
-- **DMI-041: In progress.** The contextual slash picker and visible mode/input target are implemented; parent acceptance remains pending.
-- **DMI-040: In progress.** Conventional resource-discovery work has started; no delivered DMI-040 implementation is claimed yet.
-- **DMI-032, DMI-034, DMI-037–039, DMI-042: Planned.** DMI-032 has not started. The TUI-specific legacy workspace/process flags and `/code`, `/fanout`, `/spawn` parser paths have been removed as part of the breaking replacement; this is not completion of DMI-042, whose legacy owner CLI retirement remains open. DMI-015 is the integrated gate and remains In progress.
+- **DMI-031: Done, bounded scope.** The host-owned native role/policy core passed fresh independent Sol core review CLEAN in round 2 (two reviews, one core fix round) and parent-observed Linux workspace/core validation. Native file/shell adapter acceptance remains separate under DMI-035/036; no macOS parity or sandbox claim is made.
+- **DMI-035 and DMI-036: In progress, unaccepted.** Their final report-only native-adapter review returned CHANGES_REQUIRED after two fix rounds. Earlier FD-close, FIFO-artifact, and undersized-proposal findings were fixed; three final findings remain: shell capture-path substitution, shared macOS source portability in a test/import block, and control-character filename pagination cursors. See the [current review and validation handoff](../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). No macOS run or parity claim is made.
+- **DMI-033: In progress.** Pool/presets, durable model pins, per-assignment routing, and TUI model controls are implemented. Its final round-3 report-only review is CHANGES_REQUIRED after two fix rounds, with one LOW public `restore_assignment_pin` finding; the exact product `RoutedProvider` path is fixed and unaffected.
+- **DMI-040: Done, bounded scope.** Conventional user/project text metadata discovery, lazy skill/companion inspection with provenance, editor-only prompt expansion and scrollable unsent preview, picker support, and restart-only refresh passed fresh independent Sol xhigh review CLEAN in round 2 after one fix round. Linux parent validation passed; resource discovery fails closed on macOS, which was not run. This does not accept DMI-015.
+- **DMI-041: Done, bounded scope.** The contextual picker and ordinary TUI integration passed input-unit/PTY validation; fresh Sol adapter review round 2 included the TUI integration and reported no TUI findings. This does not accept DMI-015.
+- **DMI-032: In progress.** Core/CLI/provider orchestration, delegation/advisors, model routing, and TUI session limit controls are implemented (defaults 4 workers/fan-out 4, finite ceiling 32, reserved foreground capacity, advisors counted). Its final round-3 report-only review is CHANGES_REQUIRED after two fix rounds, with one MED input-projection validation finding. The first review launch was usage-limit blocked; the user's explicit retry completed it.
+- **DMI-034, DMI-037–039, DMI-042: Planned.** The TUI-specific legacy workspace/process flags and `/code`, `/fanout`, `/spawn` parser paths have been removed as part of the breaking replacement; this is not completion of DMI-042, whose legacy owner CLI retirement remains open. DMI-015 is the integrated gate and remains In progress.
 - **DMI-016–030: Planned.** Their contracts/dependencies have been reconciled with the new native policy; alternative clients, self-hosting and production extensions remain later work.
 - Rig's standalone source, lockfile and CI lane are retired after comparison with production provider fixtures; [findings](research/rig-spike.md) remain historical. The [Wasmtime proof](research/wasmtime-spike.md) and its CI lane remain because no production component host supersedes them.
 
@@ -35,17 +36,17 @@ The foreground emissary stays conversationally available while in-process worker
 
 | Ticket | Bounded work | Status |
 |---|---|---|
-| [DMI-031](tickets/DMI-031-native-tool-trust-policy.md) | Native trust/role policy | In progress |
+| [DMI-031](tickets/done/DMI-031-native-tool-trust-policy.md) | Native trust/role policy core (bounded acceptance) | Done |
 | [DMI-033](tickets/DMI-033-model-pool-and-session-defaults.md) | Eligible models, explicit default/cheap presets and TUI overrides | In progress |
-| [DMI-032](tickets/DMI-032-emissary-delegation-and-advisors.md) | Available foreground, worker reuse, full-tool advisors and admission limits | Planned |
+| [DMI-032](tickets/DMI-032-emissary-delegation-and-advisors.md) | Available foreground, worker reuse, full-tool advisors and admission limits | In progress |
 | [DMI-035](tickets/DMI-035-native-file-tools.md) | Useful ordinary-authority read/create/edit/search tools | In progress |
 | [DMI-036](tickets/DMI-036-unix-shell-and-output-artifacts.md) | Unix shell, inherited environment, optional deadline and uncapped ephemeral logs | In progress |
 | [DMI-034](tickets/DMI-034-jj-workspace-coordination.md) | Delegated jj-only workspace ownership/integration | Planned |
 | [DMI-037](tickets/DMI-037-conversation-tree.md) | Branch navigation and execution-activation fencing | Planned |
 | [DMI-038](tickets/DMI-038-automatic-context-compaction.md) | Automatic source-bound compaction and `/compact` | Planned |
 | [DMI-039](tickets/DMI-039-interruption-recovery-ui.md) | Paused reopen; Retry, Stop or agent-led investigation | Planned |
-| [DMI-040](tickets/DMI-040-lazy-skills-and-prompts.md) | Automatic text discovery, lazy skill bodies and editor templates | In progress |
-| [DMI-041](tickets/DMI-041-slash-command-discovery.md) | Contextual slash picker with insert-before-execute behavior | In progress |
+| [DMI-040](tickets/done/DMI-040-lazy-skills-and-prompts.md) | Automatic text discovery, lazy skill bodies and editor templates | Done — bounded scope |
+| [DMI-041](tickets/done/DMI-041-slash-command-discovery.md) | Contextual slash picker with insert-before-execute behavior | Done |
 | [DMI-042](tickets/DMI-042-tui-first-cli-retirement.md) | Retire public administration only after TUI replacements work | Planned |
 | [DMI-015](tickets/DMI-015-mvp-coding-workflow.md) | Integrated redesigned coding/delegation/recovery acceptance | In progress — implementation dependencies open |
 
@@ -99,12 +100,12 @@ Ticket-level dependency lists are authoritative; the complete graph is acyclic. 
 018,028,029 -> 030
 ```
 
-DMI-031/033/035/036/040/041 are in progress; DMI-032, DMI-034, DMI-037–039, and DMI-042 remain planned. The native tools/policy implementation needs parent review and validation before acceptance; DMI-032 has not started and must wire model assignment/routing rather than treating preset configuration as orchestration. DMI-040 has started but has no delivered implementation claim. Preserve foreground capacity; advisors count toward worker/fan-out limits. Separate jj workspaces require an existing jj repository and are not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.
+DMI-031, DMI-040, and DMI-041 are Done within bounded scopes. DMI-032/033 remain In progress with two final round-3 report-only review findings after two fix rounds; DMI-035/036 remain In progress and unaccepted with three final adapter findings. Current parent-observed validation passes Rust 1.96.1 fmt/strict Clippy/**649 workspace tests (17 ignored)**/build/Unix PTY and Rust 1.89.0 **273 core tests**; these checks do not clear the five findings or accept DMI-015. Results and per-check logs are recorded in the [current handoff](../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). DMI-040 has fresh CLEAN review evidence and bounded Linux implementation/validation; its macOS resource path fails closed and was not run. DMI-034, DMI-037–039, and DMI-042 remain Planned. Preserve foreground capacity; advisors count toward worker/fan-out limits. Separate jj workspaces require an existing jj repository and are not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.
 
 ## Next-session handoff
 
-1. Finish the DMI-031 adapter review fixes (R1 FIFO handling, R2 permissions, R3 file-descriptor fallback), then perform parent review and validation for DMI-031/035/036. Worker test/review reports are not parent evidence.
-2. Start DMI-032 and wire DMI-033's eligible model pool/presets into TUI assignment and routing; complete and review the DMI-040 conventional-resource implementation. Keep DMI-041 In progress until parent acceptance.
-3. Continue DMI-034, DMI-037–039, and DMI-042 as planned. DMI-015 remains the integrated acceptance gate and must validate the full deterministic offline workflow after its dependencies land.
+1. Next session, make a fresh bounded repair pass on the five final DMI-032/033/035/036 review findings, add focused counterfactual regression tests, and obtain fresh reviews plus parent validation. Keep these four tickets In progress and unaccepted until evidence closes the findings.
+2. DMI-040 is Done within its bounded scope; do not reopen it as UI/model integration work. Its macOS resource backend remains fail-closed and unvalidated on macOS.
+3. Keep DMI-034, DMI-037–039, and DMI-042 Planned during this handoff. After the finding-repair/re-review pass, resume the dependency backlog without marking other tickets Done. DMI-015 remains the integrated acceptance gate and must validate the full deterministic offline workflow after its dependencies land.
 4. Use Rust 1.96.1 workspace validation, independent Rust 1.89 core tests, disposable fixtures and the retained Wasmtime suite where affected. Never run live providers, inspect credentials or operate on a real user workspace without explicit authorization. Validate same-version restart/recovery correctness; do not add legacy migration or compatibility gates.
 5. Keep roadmap and STATUS aligned with observed implementation evidence. The former DMI-015 key remediation/manual smoke is historical, not the next action. Do not advance Self-host or claim MVP completion until the redesigned acceptance passes.

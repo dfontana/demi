@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
-- **Depends on:** [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md), [DMI-037](DMI-037-conversation-tree.md), [DMI-041](DMI-041-slash-command-discovery.md)
+- **Depends on:** [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md), [DMI-037](DMI-037-conversation-tree.md), [DMI-041](done/DMI-041-slash-command-discovery.md)
 - **Design:** [extension requirements](../research/extension-requirements.md), [ADR-0003](../decisions/0003-wasm-capability-boundary.md), [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md)
 
 ## Deliver
