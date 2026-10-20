@@ -30,14 +30,21 @@ use async_trait::async_trait;
 use demi_core::{
     Store,
     native::{MAX_OUTPUT_BYTES, NativeToolError, NativeToolResult},
-    native_policy::{
-        MAX_PROPOSAL_BYTES, NativeAccess, NativeStop, NativeTaskHost, NativeTool,
-        NativeToolDispatch,
-    },
-    provider::{ProposedToolCall, ToolDefinition},
+    native_policy::{NativeStop, NativeTaskHost, NativeTool, NativeToolDispatch},
+    provider::ProposedToolCall,
+};
+#[cfg(target_os = "linux")]
+use demi_core::{
+    native_policy::{MAX_PROPOSAL_BYTES, NativeAccess},
+    provider::ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CAPTURE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
 
 const TOOL_NAME: &str = "shell";
 const MAX_ARGUMENT_BYTES: usize = 4 * 1024;
@@ -75,7 +82,7 @@ impl ShellHost {
         Ok(Self { cwd })
     }
 
-    /// The ordinary shell tool is always Work: the emissary cannot receive it.
+    /// Advertise shell as Work only where descriptor closure is verified.
     pub fn tools() -> Vec<NativeTool> {
         #[cfg(target_os = "linux")]
         {
@@ -309,23 +316,81 @@ struct CaptureFiles {
     directory: TempDir,
     stdout: File,
     stderr: File,
+    stdout_identity: CaptureIdentity,
+    stderr_identity: CaptureIdentity,
+}
+
+#[derive(Debug)]
+struct CaptureIdentity {
+    // Keep the original inode alive until the final path check, preventing inode reuse
+    // from making a different replacement file look like the captured artifact.
+    _descriptor: File,
+    device: u64,
+    inode: u64,
+}
+
+impl CaptureIdentity {
+    fn for_file(file: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let descriptor = file.try_clone()?;
+        let metadata = descriptor.metadata()?;
+        Ok(Self {
+            _descriptor: descriptor,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        self.device == metadata.dev() && self.inode == metadata.ino()
+    }
+}
+
+#[cfg(test)]
+fn capture_tempdir_in(parent: &Path) -> io::Result<TempDir> {
+    // TempDir creates a private 0700 directory; each capture file is explicitly
+    // created with 0600 permissions.
+    use std::os::unix::fs::PermissionsExt;
+
+    tempfile::Builder::new()
+        .prefix("demi-shell-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 fn create_capture_files() -> io::Result<CaptureFiles> {
-    // `/tmp` is the standard shared Unix temp root; TempDir creates a private 0700
-    // directory, and each file is explicitly created with 0600 permissions.
-    use std::os::unix::fs::PermissionsExt;
+    // `/tmp` is the standard shared Unix temp root. Tests may privately override it
+    // with a fixture-owned directory so mutation scripts never inspect unrelated logs.
+    #[cfg(test)]
+    let directory = TEST_CAPTURE_ROOT
+        .with(|root| root.borrow().clone())
+        .map_or_else(
+            || capture_tempdir_in(Path::new("/tmp")),
+            |root| capture_tempdir_in(&root),
+        )?;
+    #[cfg(not(test))]
+    let directory = {
+        use std::os::unix::fs::PermissionsExt;
 
-    let directory = tempfile::Builder::new()
-        .prefix("demi-shell-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")?;
+        tempfile::Builder::new()
+            .prefix("demi-shell-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?
+    };
+
     let stdout = create_private_file(&directory.path().join("stdout.log"))?;
     let stderr = create_private_file(&directory.path().join("stderr.log"))?;
+    let stdout_identity = CaptureIdentity::for_file(&stdout)?;
+    let stderr_identity = CaptureIdentity::for_file(&stderr)?;
     Ok(CaptureFiles {
         directory,
         stdout,
         stderr,
+        stdout_identity,
+        stderr_identity,
     })
 }
 
@@ -664,9 +729,13 @@ struct Excerpt {
 enum ArtifactError {
     Missing,
     Unreadable,
+    Replaced,
 }
 
-fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
+fn read_excerpt(
+    path: &Path,
+    expected_identity: &CaptureIdentity,
+) -> Result<Excerpt, ArtifactError> {
     // The command runs as the same user and can replace its artifact path. Never
     // block opening a readerless FIFO, follow a substituted symlink, or read a
     // special file; validate the opened descriptor rather than trusting the name.
@@ -685,6 +754,12 @@ fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
     if !metadata.is_file() {
         return Err(ArtifactError::Unreadable);
     }
+    // The shell runs as this same user, so the artifact path is mutable. Only report
+    // bytes from the inode created and pinned by the capture pump; same-inode in-place
+    // edits remain possible and are not treated as an OS-user tamper boundary.
+    if !expected_identity.matches(&metadata) {
+        return Err(ArtifactError::Replaced);
+    }
     let length = metadata.len();
     if length <= EXCERPT_SHORT_BYTES as u64 {
         let mut bytes = Vec::with_capacity(length as usize);
@@ -694,7 +769,9 @@ fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
         if bytes.len() as u64 != length {
             return Err(ArtifactError::Unreadable);
         }
-        return Ok(format_excerpt(length, &bytes, &[]));
+        let excerpt = format_excerpt(length, &bytes, &[]);
+        verify_capture_path(path, expected_identity)?;
+        return Ok(excerpt);
     }
 
     let mut head = vec![0; EXCERPT_EDGE_BYTES];
@@ -705,7 +782,31 @@ fn read_excerpt(path: &Path) -> Result<Excerpt, ArtifactError> {
     let mut tail = vec![0; EXCERPT_EDGE_BYTES];
     file.read_exact(&mut tail)
         .map_err(|_| ArtifactError::Unreadable)?;
-    Ok(format_excerpt(length, &head, &tail))
+    let excerpt = format_excerpt(length, &head, &tail);
+    verify_capture_path(path, expected_identity)?;
+    Ok(excerpt)
+}
+
+fn verify_capture_path(
+    path: &Path,
+    expected_identity: &CaptureIdentity,
+) -> Result<(), ArtifactError> {
+    // Catch substitution while reading before returning an artifact location that no
+    // longer names the captured inode. Same-user mutation can still race this check.
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ArtifactError::Missing
+        } else {
+            ArtifactError::Unreadable
+        }
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(ArtifactError::Unreadable);
+    }
+    if !expected_identity.matches(&metadata) {
+        return Err(ArtifactError::Replaced);
+    }
+    Ok(())
 }
 
 fn format_excerpt(total_bytes: u64, head: &[u8], tail: &[u8]) -> Excerpt {
@@ -724,9 +825,13 @@ fn format_excerpt(total_bytes: u64, head: &[u8], tail: &[u8]) -> Excerpt {
     }
 }
 
-fn stream_report(path: &Path, pump: PumpResult) -> StreamReport {
+fn stream_report(
+    path: &Path,
+    expected_identity: &CaptureIdentity,
+    pump: PumpResult,
+) -> StreamReport {
     let artifact = path.to_string_lossy().into_owned();
-    match read_excerpt(path) {
+    match read_excerpt(path, expected_identity) {
         Ok(excerpt) => StreamReport {
             artifact,
             artifact_status: "available",
@@ -740,6 +845,7 @@ fn stream_report(path: &Path, pump: PumpResult) -> StreamReport {
             artifact_status: match error {
                 ArtifactError::Missing => "missing",
                 ArtifactError::Unreadable => "unreadable",
+                ArtifactError::Replaced => "replaced",
             },
             excerpt: String::new(),
             omitted_bytes: 0,
@@ -747,6 +853,7 @@ fn stream_report(path: &Path, pump: PumpResult) -> StreamReport {
             capture_error: Some(match error {
                 ArtifactError::Missing => "artifact_missing",
                 ArtifactError::Unreadable => "artifact_unreadable",
+                ArtifactError::Replaced => "artifact_replaced",
             }),
         },
     }
@@ -780,6 +887,8 @@ fn run_shell_blocking(
         directory,
         stdout: stdout_file,
         stderr: stderr_file,
+        stdout_identity,
+        stderr_identity,
     } = create_capture_files().map_err(ShellError::BeforeStart)?;
     let stdout_path = directory.path().join("stdout.log");
     let stderr_path = directory.path().join("stderr.log");
@@ -866,8 +975,8 @@ fn run_shell_blocking(
     // `requested` is set for cancellation, fencing, timeout, or capture-worker
     // setup failure; otherwise the shell's actual exit/signal is reported.
     let _kept_directory = directory.keep();
-    let stdout = stream_report(&stdout_path, stdout_pump);
-    let stderr = stream_report(&stderr_path, stderr_pump);
+    let stdout = stream_report(&stdout_path, &stdout_identity, stdout_pump);
+    let stderr = stream_report(&stderr_path, &stderr_identity, stderr_pump);
     let capture_complete = stdout.capture_error.is_none() && stderr.capture_error.is_none();
     Ok(ShellResult {
         termination: termination_report(&status, requested),
@@ -888,7 +997,10 @@ mod tests {
     use serde_json::Value;
     use std::{
         fs::OpenOptions,
-        os::fd::AsRawFd,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
         sync::{
             Mutex,
             atomic::{AtomicBool, AtomicUsize},
@@ -898,6 +1010,106 @@ mod tests {
 
     fn run(cwd: &Path, script: &str, timeout: Option<u64>) -> ShellResult {
         run_shell_blocking(cwd, script, timeout, || None).expect("shell command observed")
+    }
+
+    struct TestCaptureRootGuard(Option<PathBuf>);
+
+    impl TestCaptureRootGuard {
+        fn set(path: &Path) -> Self {
+            Self(TEST_CAPTURE_ROOT.with(|root| root.replace(Some(path.to_path_buf()))))
+        }
+    }
+
+    impl Drop for TestCaptureRootGuard {
+        fn drop(&mut self) {
+            TEST_CAPTURE_ROOT.with(|root| *root.borrow_mut() = self.0.take());
+        }
+    }
+
+    fn fixture_capture_root(test_root: &Path) -> PathBuf {
+        let capture_root = test_root.join("captures");
+        fs::create_dir_all(&capture_root).unwrap();
+        capture_root
+    }
+
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    fn readerless_fifo(path: &Path) {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a live NUL-terminated string inside this fixture's TempDir.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    fn run_artifact_substitution(replacement: &str) -> ShellResult {
+        let root = tempfile::tempdir().unwrap();
+        let capture_root = fixture_capture_root(root.path());
+        let _capture_root = TestCaptureRootGuard::set(&capture_root);
+
+        // This separately owned directory intentionally resembles a production
+        // capture outside our override: regression bait for a global /tmp glob.
+        // Our command must ignore it entirely. Neither FIFO has a writer.
+        let unrelated = capture_tempdir_in(Path::new("/tmp")).unwrap();
+        readerless_fifo(&unrelated.path().join("stdout.log"));
+        readerless_fifo(&unrelated.path().join("stderr.log"));
+
+        let output_pattern = format!("{}/demi-shell-*/stdout.log", shell_quote(&capture_root));
+        let script = format!(
+            r#"
+                printf 'DMI036_STDOUT'
+                printf 'DMI036_STDERR' >&2
+                while :; do
+                    for output in {output_pattern}; do
+                        if /usr/bin/grep -Fq -- 'DMI036_STDOUT' "$output" 2>/dev/null; then
+                            directory=${{output%/stdout.log}}
+                            if /usr/bin/grep -Fq -- 'DMI036_STDERR' "$directory/stderr.log" 2>/dev/null; then
+                                {replacement} && exit 37
+                            fi
+                        fi
+                    done
+                    /bin/sleep 0.01
+                done
+            "#
+        );
+        let started = Instant::now();
+        // Run on this test thread: no helper can be killed outside ProcessGuard,
+        // and the native deadline owns group termination, child reap and pump joins.
+        let result = run(root.path(), &script, Some(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(result.termination.requested, None);
+        assert_eq!(result.termination.observed, "exit");
+        assert_eq!(result.termination.exit_code, Some(37));
+        assert!(!result.capture_complete);
+        assert_eq!(result.stdout.bytes_seen, b"DMI036_STDOUT".len() as u64);
+        assert_eq!(result.stderr.bytes_seen, b"DMI036_STDERR".len() as u64);
+        // Both TempDirs remove even retained captures/FIFOs on success or unwind.
+        result
+    }
+
+    fn fixture_pid(path: &Path) -> Option<libc::pid_t> {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn pidfd(pid: libc::pid_t) -> OwnedFd {
+        // SAFETY: pidfd_open returns an owned handle to this fixture-recorded process;
+        // no numeric PID is subsequently used to signal or reap a possibly reused PID.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
+        // SAFETY: successful pidfd_open transfers the new descriptor to this OwnedFd.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
+    }
+
+    fn pidfd_exited(process: &OwnedFd) -> bool {
+        let mut descriptor = libc::pollfd {
+            fd: process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one valid, initialized descriptor and never blocks.
+        assert!(unsafe { libc::poll(&mut descriptor, 1, 0) } >= 0);
+        assert_eq!(descriptor.revents & (libc::POLLERR | libc::POLLNVAL), 0);
+        descriptor.revents & libc::POLLIN != 0
     }
 
     fn remove_artifacts(result: &ShellResult) {
@@ -1019,9 +1231,11 @@ mod tests {
         let result = run(cwd.path(), "printf 'known'", None);
         assert_eq!(result.termination.observed, "exit");
         assert_eq!(result.termination.exit_code, Some(0));
-        fs::remove_file(&result.stdout.artifact).unwrap();
+        let path = Path::new(&result.stdout.artifact);
+        let identity = CaptureIdentity::for_file(&File::open(path).unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
         assert_eq!(
-            read_excerpt(Path::new(&result.stdout.artifact)).unwrap_err(),
+            read_excerpt(path, &identity).unwrap_err(),
             ArtifactError::Missing
         );
         assert_eq!(result.termination.exit_code, Some(0));
@@ -1030,97 +1244,104 @@ mod tests {
 
     #[test]
     fn replaced_fifo_artifacts_return_promptly_and_preserve_the_observed_exit() {
-        const HELPER: &str = "DEMI_SHELL_FIFO_ARTIFACT_TEST_HELPER";
-        const ROOT: &str = "DEMI_SHELL_FIFO_ARTIFACT_TEST_ROOT";
-        if std::env::var_os(HELPER).as_deref() == Some(std::ffi::OsStr::new("child")) {
-            let root = PathBuf::from(std::env::var_os(ROOT).expect("fixture root"));
-            let cwd = root.join("cwd");
-            fs::create_dir(&cwd).unwrap();
-            let stdout_marker = format!("DMI036_FIFO_STDOUT_{}", std::process::id());
-            let stderr_marker = format!("DMI036_FIFO_STDERR_{}", std::process::id());
-            let script = format!(
-                r#"
-                    printf '{stdout_marker}'
-                    printf '{stderr_marker}' >&2
-                    while :; do
-                        for output in /tmp/demi-shell-*/stdout.log; do
-                            if /usr/bin/grep -q '{stdout_marker}' "$output" 2>/dev/null; then
-                                directory=${{output%/stdout.log}}
-                                if /usr/bin/grep -q '{stderr_marker}' "$directory/stderr.log" 2>/dev/null; then
-                                    printf '%s\n' "$output" "$directory/stderr.log" > "$DEMI_SHELL_FIFO_ARTIFACT_TEST_ROOT/replaced_paths" &&
-                                    /bin/rm -f "$output" "$directory/stderr.log" &&
-                                        /usr/bin/mkfifo "$output" "$directory/stderr.log" &&
-                                        exit 37
-                                fi
-                            fi
-                        done
-                        /bin/sleep 0.01
-                    done
-                "#
-            );
-            let started = Instant::now();
-            let result = run(&cwd, &script, None);
-            assert!(started.elapsed() < Duration::from_secs(3));
-            assert_eq!(result.termination.observed, "exit");
-            assert_eq!(result.termination.exit_code, Some(37));
-            assert!(!result.capture_complete);
-            for stream in [&result.stdout, &result.stderr] {
-                assert_eq!(stream.artifact_status, "unreadable");
-                assert_eq!(stream.capture_error, Some("artifact_unreadable"));
-            }
-            remove_artifacts(&result);
-            return;
-        }
-
-        let test_root = tempfile::tempdir().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "shell::tests::replaced_fifo_artifacts_return_promptly_and_preserve_the_observed_exit",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env(HELPER, "child")
-            .env(ROOT, test_root.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                if let Ok(paths) = fs::read_to_string(test_root.path().join("replaced_paths")) {
-                    for path in paths.lines() {
-                        let parent = Path::new(path).parent();
-                        if let Some(parent) = parent.filter(|parent| {
-                            parent.parent() == Some(Path::new("/tmp"))
-                                && parent.file_name().is_some_and(|name| {
-                                    name.to_string_lossy().starts_with("demi-shell-")
-                                })
-                        }) {
-                            let _ = fs::remove_dir_all(parent);
-                        }
-                    }
-                }
-                panic!(
-                    "FIFO artifact fixture blocked past its bound: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        let result = run_artifact_substitution(
+            r#"/bin/rm -f "$output" "$directory/stderr.log" &&
+                /usr/bin/mkfifo "$output" "$directory/stderr.log""#,
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        for stream in [&result.stdout, &result.stderr] {
+            assert_eq!(stream.artifact_status, "unreadable");
+            assert_eq!(stream.capture_error, Some("artifact_unreadable"));
+            assert!(stream.excerpt.is_empty());
+        }
+    }
+
+    #[test]
+    fn replaced_regular_artifacts_are_not_reported_as_captured_and_preserve_observed_exit() {
+        let result = run_artifact_substitution(
+            r#"printf 'REPLACEMENT_NOT_STDOUT' > "$output.swap" &&
+                /bin/mv -f "$output.swap" "$output" &&
+                printf 'REPLACEMENT_NOT_STDERR' > "$directory/stderr.log.swap" &&
+                /bin/mv -f "$directory/stderr.log.swap" "$directory/stderr.log""#,
+        );
+        for stream in [&result.stdout, &result.stderr] {
+            assert_eq!(stream.artifact_status, "replaced");
+            assert_eq!(stream.capture_error, Some("artifact_replaced"));
+            assert!(stream.excerpt.is_empty());
+        }
+    }
+
+    #[test]
+    fn artifact_fixture_timeout_reaps_shell_and_leaves_no_live_blocked_grep() {
+        let root = tempfile::tempdir().unwrap();
+        let capture_root = fixture_capture_root(root.path());
+        let _capture_root = TestCaptureRootGuard::set(&capture_root);
+        readerless_fifo(&root.path().join("blocked"));
+        let script = r#"
+            trap 'wait "$grep_pid"; exit 42' TERM
+            printf '%s\n' "$$" > shell.pid
+            /usr/bin/grep -Fq -- never blocked &
+            grep_pid=$!
+            printf '%s\n' "$grep_pid" > grep.pid
+            wait "$grep_pid"
+            exit 99
+        "#;
+        let processes = std::cell::RefCell::new(None);
+        let started = Instant::now();
+        let result = run_shell_blocking(root.path(), script, Some(1), || {
+            if processes.borrow().is_none()
+                && let Some(shell_pid) = fixture_pid(&root.path().join("shell.pid"))
+                && let Some(grep_pid) = fixture_pid(&root.path().join("grep.pid"))
+                && matches!(
+                    fs::read_to_string(format!("/proc/{grep_pid}/comm")).as_deref(),
+                    Ok("grep\n")
+                )
+            {
+                let shell = pidfd(shell_pid);
+                let grep = pidfd(grep_pid);
+                assert!(!pidfd_exited(&shell));
+                assert!(!pidfd_exited(&grep));
+                // SAFETY: read-only queries of our live fixture-recorded processes.
+                assert_eq!(unsafe { libc::getpgid(shell_pid) }, shell_pid);
+                assert_eq!(unsafe { libc::getpgid(grep_pid) }, shell_pid);
+                assert_ne!(shell_pid, unsafe { libc::getpgrp() });
+                *processes.borrow_mut() = Some((shell, grep));
+            }
+            None
+        })
+        .expect("native timeout observed");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(result.termination.requested, Some("timeout"));
+        assert!(result.elapsed_ms >= 1_000);
+        assert_eq!(result.termination.observed, "exit");
+        assert_eq!(result.termination.exit_code, Some(42));
+        assert!(result.capture_complete);
+        let (shell, grep) = processes
+            .into_inner()
+            .expect("observed the live shell and readerless-FIFO grep before timeout");
+        assert!(pidfd_exited(&shell), "owned shell is no longer live");
+        assert!(pidfd_exited(&grep), "owned grep is no longer live");
+
+        // ProcessGuard must also have reaped its direct child, not just killed it.
+        // P_PIDFD cannot accidentally wait for a reused numeric PID in a parallel test.
+        // SAFETY: waitid receives initialized storage and our owned shell pidfd.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    shell.as_raw_fd() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        // run_shell_blocking has joined both pumps before returning; this fixture
+        // creates no helper process, observer thread, or runtime worker to detach.
     }
 
     #[test]
@@ -1598,4 +1819,21 @@ validate_shell_script scripts/verify.sh
             |message| message.role == "tool_result" && message.content.contains("shell-call-1")
         ));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_shell_remains_unadvertised_and_fails_closed() {
+    assert!(ShellHost::tools().is_empty());
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = cwd.path().join("shell-ran");
+    let command = format!("printf must-not-run > '{}'", marker.display());
+    match run_shell_blocking(cwd.path(), &command, None, || None) {
+        Err(ShellError::BeforeStart(error)) => {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        Err(ShellError::UnknownOutcome) => panic!("macOS shell failed after execution started"),
+        Ok(_) => panic!("macOS shell must fail closed before execution"),
+    }
+    assert!(!marker.exists());
 }

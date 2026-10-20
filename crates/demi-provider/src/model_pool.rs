@@ -786,10 +786,12 @@ impl SessionModelRouter {
         selection: ModelSelection,
     ) -> Result<ModelSelection, ModelPoolError> {
         validate_assignment_id(assignment_id)?;
-        let selection = self
-            .inner
-            .registry
-            .apply_to_selection(&selection, &ModelRequest::default())?;
+        let request = ModelRequest {
+            model: Some(selection.canonical_id.clone()),
+            thinking: selection.thinking,
+            minimum_context_window: None,
+        };
+        let selection = self.inner.registry.resolve_exact(&request)?;
         let mut state = self.lock_state();
         if let Some(existing) = state.pins.get(assignment_id) {
             if existing != &selection {
@@ -1471,6 +1473,102 @@ mod tests {
                 selection(&reopened.registry(), "openai/model-pro")
             ),
             Err(ModelPoolError::PinnedSelectionConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn restored_assignment_pins_require_exact_identity_and_recheck_constraints() {
+        let old_registry = ModelRegistrySnapshot::from_eligible(vec![descriptor(
+            "openai/Proto-Pro",
+            &[],
+            Some(200_000),
+            &[ThinkingLevel::High],
+        )])
+        .unwrap();
+        let old_pin = old_registry
+            .resolve_exact(&ModelRequest {
+                model: Some("openai/Proto-Pro".into()),
+                thinking: Some(ThinkingLevel::High),
+                minimum_context_window: Some(150_000),
+            })
+            .unwrap();
+
+        let reopened_registry = Arc::new(
+            ModelRegistrySnapshot::from_eligible(vec![
+                descriptor(
+                    "openai/proto-pro",
+                    &[],
+                    Some(200_000),
+                    &[ThinkingLevel::High],
+                ),
+                descriptor("openai/model-lite", &[], Some(64_000), &[]),
+            ])
+            .unwrap(),
+        );
+        let default = reopened_registry
+            .resolve_exact(&ModelRequest::new(Some("openai/proto-pro".into())))
+            .unwrap();
+        let cheap = reopened_registry
+            .resolve_exact(&ModelRequest::new(Some("openai/model-lite".into())))
+            .unwrap();
+        let router =
+            SessionModelRouter::new(Arc::clone(&reopened_registry), default, cheap).unwrap();
+        assert_eq!(
+            reopened_registry
+                .resolve(&ModelRequest::new(Some("proto pro".into())))
+                .unwrap()
+                .canonical_id(),
+            "openai/proto-pro",
+            "fuzzy resolution remains available for new user requests"
+        );
+
+        assert!(matches!(
+            router.restore_assignment_pin("case-changed", old_pin.clone()),
+            Err(ModelPoolError::UnknownModel(model)) if model == "openai/Proto-Pro"
+        ));
+        assert_eq!(router.pinned_assignment("case-changed"), None);
+
+        let restored = reopened_registry
+            .resolve_exact(&ModelRequest {
+                model: Some("openai/proto-pro".into()),
+                thinking: Some(ThinkingLevel::High),
+                minimum_context_window: Some(150_000),
+            })
+            .unwrap();
+        assert_eq!(
+            router
+                .restore_assignment_pin("same-pin", restored.clone())
+                .unwrap(),
+            restored
+        );
+        assert_eq!(
+            router
+                .restore_assignment_pin("same-pin", restored.clone())
+                .unwrap(),
+            restored,
+            "reopening the identical exact pin is idempotent"
+        );
+
+        assert!(matches!(
+            reopened_registry.resolve_exact(&ModelRequest {
+                model: Some("openai/proto-pro".into()),
+                thinking: Some(ThinkingLevel::High),
+                minimum_context_window: Some(200_001),
+            }),
+            Err(ModelPoolError::ContextWindowTooSmall { .. })
+        ));
+        assert!(matches!(
+            router.restore_assignment_pin(
+                "unsupported-thinking",
+                ModelSelection {
+                    canonical_id: "openai/proto-pro".into(),
+                    thinking: Some(ThinkingLevel::Max),
+                },
+            ),
+            Err(ModelPoolError::UnsupportedThinking {
+                requested: ThinkingLevel::Max,
+                ..
+            })
         ));
     }
 

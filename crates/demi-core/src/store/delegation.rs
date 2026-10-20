@@ -518,6 +518,25 @@ fn argument(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+fn validate_request_input_question(question: &str) -> Result<()> {
+    argument(question)?;
+    ensure!(question.len() <= 4096, "invalid_arguments");
+    Ok(())
+}
+
+fn validated_request_input_question(call: &ProposedToolCall) -> Option<String> {
+    if call.name != "request_input" {
+        return None;
+    }
+    let crate::client::ModelControl::RequestInput { question } =
+        crate::client::ModelControl::from_proposal(call).ok()?
+    else {
+        return None;
+    };
+    validate_request_input_question(&question).ok()?;
+    Some(question)
+}
+
 /// Missing model-supplied identities are data errors. Preserve real SQLite
 /// failures rather than either crashing the supervisor on NoRows or swallowing I/O.
 pub(super) fn model_agent(tx: &Transaction<'_>, id: &str, code: &str) -> Result<Agent> {
@@ -667,7 +686,7 @@ fn apply(
             ))
         }
         ModelControl::RequestInput { question } => {
-            ensure!(argument(&question)?.len() <= 4096, "invalid_arguments");
+            validate_request_input_question(&question)?;
             ensure!(
                 !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1)",
@@ -771,14 +790,8 @@ pub(super) fn commit_calls(
         terminal_task(tx, &actor.id, Some(run), "", "error")?;
         return Ok(());
     }
-    if call.name == "request_input"
-        && let Ok(Value::Object(args)) = serde_json::from_str::<Value>(&call.arguments_json)
-        && let Some(question) = args
-            .get("question")
-            .and_then(Value::as_str)
-            .filter(|q| !q.is_empty() && q.len() <= 65536)
-    {
-        message(tx, &actor.id, "assistant", question)?;
+    if let Some(question) = validated_request_input_question(call) {
+        message(tx, &actor.id, "assistant", &question)?;
     }
     let prior: Option<(String, String, Option<String>)> = tx
         .query_row(

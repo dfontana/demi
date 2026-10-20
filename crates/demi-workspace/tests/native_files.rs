@@ -613,7 +613,7 @@ fn ordinary_file_host_requires_absolute_assigned_cwd() {
 }
 
 #[test]
-fn combined_native_host_exposes_shell_and_roles_only_inspect_for_emissary() {
+fn combined_native_host_keeps_file_tools_and_platform_shell_policy() {
     let temp = Scratch::new();
     let host = OrdinaryNativeHost::new(temp.path()).unwrap();
     let tools = host.tools();
@@ -623,14 +623,28 @@ fn combined_native_host_exposes_shell_and_roles_only_inspect_for_emissary() {
         .collect();
     assert!(names.contains(&"read_file"));
     assert!(names.contains(&"write_file"));
-    assert!(names.contains(&"shell"));
-    assert_eq!(
-        tools
-            .iter()
-            .filter(|tool| tool.definition.name == "shell")
-            .count(),
-        1
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(names.contains(&"shell"));
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|tool| tool.definition.name == "shell")
+                .count(),
+            1
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!names.contains(&"shell"));
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|tool| tool.definition.name == "shell")
+                .count(),
+            0
+        );
+    }
     assert!(
         tools
             .iter()

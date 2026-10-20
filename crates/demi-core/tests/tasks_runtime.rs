@@ -579,6 +579,28 @@ async fn control_character_worker_notice_fits_serialized_budget_and_next_foregro
     rt.shutdown().await.unwrap();
 }
 
+fn control_pair(request: &ProviderRequest, call_id: &str) -> (ProposedToolCall, ToolResult) {
+    let (index, call) = request
+        .context
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == ContextRole::AssistantCalls)
+        .find_map(|(index, message)| {
+            let response = serde_json::from_str::<ProviderResponse>(&message.text).ok()?;
+            let call = response
+                .tool_calls
+                .into_iter()
+                .find(|call| call.id == call_id)?;
+            Some((index, call))
+        })
+        .expect("provider context must retain the complete assistant call");
+    let result_message = request.context.get(index + 1).unwrap();
+    assert_eq!(result_message.role, ContextRole::ToolResult);
+    let result: ToolResult = serde_json::from_str(&result_message.text).unwrap();
+    assert_eq!(result.call_id, call_id);
+    (call, result)
+}
+
 /// Require the real next provider request, not only a helper's length check.
 fn assert_next_control_context(f: &Fixture, agent: &str, call_id: &str) -> ToolResult {
     let requests = f.requests.lock().unwrap();
@@ -709,6 +731,158 @@ async fn escaped_completed_await_is_bounded_and_foreground_replies_with_original
                 .strip_suffix("\n[worker output omitted; inspect worker transcript]")
                 .unwrap()
                 .len()
+    );
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_input_validates_questions_before_projection_and_keeps_foreground_available() {
+    let s = Store::memory().await.unwrap();
+    let r = root(&s).await;
+    let f = Fixture::new();
+    let nul_arguments = json!({"question":"\0"});
+    let oversized_question = "q".repeat(4097);
+    let oversized_arguments = json!({"question":oversized_question});
+    let quoted_unicode_question = "What does \"東京\" mean? 🧪";
+    let quoted_unicode_arguments = json!({"question":quoted_unicode_question});
+    f.push(
+        "emissary",
+        Action {
+            call_id: Some("invalid-nul".into()),
+            ..Action::call("request_input", nul_arguments.clone())
+        },
+    );
+    f.push(
+        "emissary",
+        Action::reply("normal reply after NUL rejection"),
+    );
+    f.push(
+        "emissary",
+        Action {
+            call_id: Some("invalid-over-limit".into()),
+            ..Action::call("request_input", oversized_arguments.clone())
+        },
+    );
+    f.push(
+        "emissary",
+        Action::reply("normal reply after size rejection"),
+    );
+    f.push(
+        "emissary",
+        Action {
+            call_id: Some("valid-quoted-unicode".into()),
+            ..Action::call("request_input", quoted_unicode_arguments.clone())
+        },
+    );
+    f.push(
+        "emissary",
+        Action::reply("normal foreground reply after owner answer"),
+    );
+    send(&s, &r, "ask with NUL proposal").await;
+    let (_, rt) = start(&s, &r, f.clone(), WorkerLimits::default()).await;
+
+    wait(&s, &r, AgentState::Idle).await;
+    assert_eq!(last_result(&s, &r).await["error"], "invalid_arguments");
+    let after_nul = s.snapshot(&r).await.unwrap();
+    assert!(
+        after_nul
+            .messages
+            .iter()
+            .all(|message| !message.content.contains('\0'))
+    );
+    assert_eq!(
+        f.requests.lock().unwrap().len(),
+        2,
+        "a subsequent provider request must run after invalid input"
+    );
+    assert_eq!(
+        after_nul.messages.last().unwrap().content,
+        "normal reply after NUL rejection"
+    );
+    let nul_request = f.requests.lock().unwrap().last().unwrap().clone();
+    let nul_pair = control_pair(&nul_request, "invalid-nul");
+    assert_eq!(
+        nul_pair.0,
+        ProposedToolCall {
+            id: "invalid-nul".into(),
+            name: "request_input".into(),
+            arguments_json: nul_arguments.to_string(),
+        }
+    );
+    assert_eq!(
+        nul_pair.1.text.parse::<Value>().unwrap()["error"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        nul_request
+            .context
+            .iter()
+            .find(|message| message.role == ContextRole::Assistant && message.text.contains('\0')),
+        None,
+        "the rejected NUL question must not be projected as an assistant message"
+    );
+
+    send(&s, &r, "ask with over-limit proposal").await;
+    wait(&s, &r, AgentState::Idle).await;
+    assert_eq!(last_result(&s, &r).await["error"], "invalid_arguments");
+    let after_oversized = s.snapshot(&r).await.unwrap();
+    assert!(
+        !after_oversized
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.content == oversized_question)
+    );
+    assert_eq!(f.requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        after_oversized.messages.last().unwrap().content,
+        "normal reply after size rejection"
+    );
+    let oversized_request = f.requests.lock().unwrap().last().unwrap().clone();
+    let oversized_pair = control_pair(&oversized_request, "invalid-over-limit");
+    assert_eq!(
+        oversized_pair.0,
+        ProposedToolCall {
+            id: "invalid-over-limit".into(),
+            name: "request_input".into(),
+            arguments_json: oversized_arguments.to_string(),
+        }
+    );
+    assert_eq!(
+        oversized_pair.1.text.parse::<Value>().unwrap()["error"],
+        "invalid_arguments"
+    );
+
+    send(&s, &r, "ask with quoted Unicode question").await;
+    wait(&s, &r, AgentState::WaitingInput).await;
+    let waiting = s.snapshot(&r).await.unwrap();
+    assert!(waiting.messages.iter().any(|message| {
+        message.role == "assistant" && message.content == quoted_unicode_question
+    }));
+    send(&s, &r, "owner answer").await;
+    wait(&s, &r, AgentState::Idle).await;
+    let valid_request = f.requests.lock().unwrap().last().unwrap().clone();
+    let valid_pair = control_pair(&valid_request, "valid-quoted-unicode");
+    assert_eq!(
+        valid_pair.0,
+        ProposedToolCall {
+            id: "valid-quoted-unicode".into(),
+            name: "request_input".into(),
+            arguments_json: quoted_unicode_arguments.to_string(),
+        }
+    );
+    assert_eq!(
+        valid_pair.1.text.parse::<Value>().unwrap()["status"],
+        "answered"
+    );
+    assert_eq!(
+        s.snapshot(&r)
+            .await
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content,
+        "normal foreground reply after owner answer"
     );
     rt.shutdown().await.unwrap();
 }

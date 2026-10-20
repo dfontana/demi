@@ -386,6 +386,8 @@ fn parse_request(call: &ProposedToolCall) -> std::result::Result<Request, Native
         return Err(NativeToolError::InvalidArguments);
     }
     let invalid = || NativeToolError::InvalidArguments;
+    // Valid UTF-8 Unix names may contain control characters; JSON output escapes them.
+    // NUL alone cannot occur in a filesystem path, so generated cursors remain valid.
     match call.name.as_str() {
         "read_file" => {
             let args: ReadArguments = parse(&call.arguments_json)?;
@@ -399,9 +401,10 @@ fn parse_request(call: &ProposedToolCall) -> std::result::Result<Request, Native
             let args: ListArguments = parse(&call.arguments_json)?;
             valid_path_text(&args.path).map_err(|_| invalid())?;
             if !(1..=MAX_LIST_ENTRIES).contains(&args.max_entries)
-                || args.after.as_ref().is_some_and(|name| {
-                    name.is_empty() || name.len() > 255 || name.chars().any(char::is_control)
-                })
+                || args
+                    .after
+                    .as_ref()
+                    .is_some_and(|name| name.is_empty() || name.len() > 255 || name.contains('\0'))
             {
                 return Err(invalid());
             }
@@ -416,9 +419,10 @@ fn parse_request(call: &ProposedToolCall) -> std::result::Result<Request, Native
                 || args.max_depth > MAX_SEARCH_DEPTH
                 || !(1..=MAX_SEARCH_HITS).contains(&args.max_hits)
                 || !(1..=MAX_SEARCH_FILES).contains(&args.max_files)
-                || args.after_path.as_ref().is_some_and(|p| {
-                    p.is_empty() || p.len() > MAX_PATH_BYTES || p.chars().any(char::is_control)
-                })
+                || args
+                    .after_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_empty() || p.len() > MAX_PATH_BYTES || p.contains('\0'))
                 || args.after_path.is_some() != args.after_line.is_some()
                 || args.after_line == Some(0)
             {
@@ -1271,6 +1275,31 @@ mod tests {
         }
     }
 
+    fn adapter_output(cwd: &Path, name: &str, arguments: Value) -> Value {
+        // Exercise the same argument parser and dispatcher used by NativeFileHost for
+        // every generated cursor, rather than bypassing validation in a helper call.
+        let call = ProposedToolCall {
+            id: "cursor-regression".into(),
+            name: name.into(),
+            arguments_json: arguments.to_string(),
+        };
+        let request = parse_request(&call).expect("adapter accepts generated cursor");
+        let NativeToolResult::Output(output) =
+            execute_request(cwd, request, &NativeStop::default(), &FileGate::local()).unwrap()
+        else {
+            panic!("adapter cursor request returns JSON output");
+        };
+        serde_json::from_str(&output).unwrap()
+    }
+
+    fn create_control_named_search_fixtures(cwd: &Path) -> Vec<String> {
+        let names = vec!["a\n".to_owned(), "m\t".to_owned(), "z\u{0001}".to_owned()];
+        for name in &names {
+            fs::write(cwd.join(name), "needle\n").unwrap();
+        }
+        names
+    }
+
     #[test]
     fn tools_have_inspect_work_split_and_core_schema_sizes() {
         let tools = tool_definitions();
@@ -1540,6 +1569,90 @@ mod tests {
                     > cursor["line"].as_u64().unwrap()
         );
         assert!(after.len() <= 255);
+    }
+
+    #[test]
+    fn list_pages_round_trip_control_character_filename_cursors_through_adapter_parser() {
+        let temp = Scratch::new();
+        let cwd = temp.path();
+        let expected = create_control_named_search_fixtures(cwd);
+        let mut after: Option<String> = None;
+        let mut observed = Vec::new();
+
+        loop {
+            let mut arguments = json!({"path": ".", "max_entries": 1});
+            if let Some(cursor) = &after {
+                arguments["after"] = json!(cursor);
+            }
+            let page = adapter_output(cwd, "list_files", arguments);
+            let entries = page["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            let name = entries[0]["name"].as_str().unwrap().to_owned();
+            if let Some(previous) = observed.last() {
+                assert!(name > *previous, "list cursor must make strict progress");
+            }
+            observed.push(name);
+            if !page["has_more"].as_bool().unwrap() {
+                assert!(page["next_after"].is_null());
+                break;
+            }
+            let cursor = page["next_after"].as_str().unwrap().to_owned();
+            assert_eq!(Some(cursor.clone()), observed.last().cloned());
+            after = Some(cursor);
+        }
+
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn search_pages_round_trip_control_character_filename_cursors_through_adapter_parser() {
+        let temp = Scratch::new();
+        let cwd = temp.path();
+        let expected = create_control_named_search_fixtures(cwd);
+        let mut after: Option<(String, usize)> = None;
+        let mut observed = Vec::new();
+
+        loop {
+            let mut arguments = json!({
+                "path": ".",
+                "query": "needle",
+                "max_depth": 0,
+                "max_hits": 1,
+                "max_files": 10,
+            });
+            if let Some((path, line)) = &after {
+                arguments["after_path"] = json!(path);
+                arguments["after_line"] = json!(line);
+            }
+            let page = adapter_output(cwd, "search_text", arguments);
+            let hits = page["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 1);
+            let cursor = (
+                hits[0]["path"].as_str().unwrap().to_owned(),
+                hits[0]["line"].as_u64().unwrap() as usize,
+            );
+            if let Some(previous) = &after {
+                assert!(
+                    cursor > *previous,
+                    "search cursor must make strict progress"
+                );
+            }
+            observed.push(cursor.clone());
+            assert_eq!(page["next_after"]["path"], cursor.0);
+            assert_eq!(page["next_after"]["line"], cursor.1);
+            if !page["has_more"].as_bool().unwrap() {
+                break;
+            }
+            after = Some(cursor);
+        }
+
+        assert_eq!(
+            observed,
+            expected
+                .into_iter()
+                .map(|path| (path, 1))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
