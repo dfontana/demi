@@ -631,7 +631,7 @@ async fn persisted_failpoints_never_replay_an_external_effect_on_restart() {
 }
 
 #[tokio::test]
-async fn real_reopen_v1_migration_fts_and_unknown_recovery() {
+async fn real_same_version_reopen_fts_and_unknown_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.db");
     let store = Store::open(&path).await.unwrap();
@@ -639,16 +639,9 @@ async fn real_reopen_v1_migration_fts_and_unknown_recovery() {
     let id = work.agent.id.clone();
     let root = work.agent.root_id.clone();
     drop(store);
-    // Construct an actual v1-shaped file using the original foundation schema: the
-    // only v2 objects are the ledger table and its index.
+    // Reopen the supported format; no old-format conversion is permitted.
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| {
-        db.execute_batch(
-            "DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE provider_turns; DROP INDEX invocations_agent; DROP TABLE invocations; PRAGMA user_version=1;",  
-        )
-    })
-    .await
-    .unwrap();
+    db.call(|db| db.execute_batch("SELECT 1;")).await.unwrap();
     db.close().await.unwrap();
     let store = reopen(&path).await;
     assert_eq!(
@@ -663,7 +656,7 @@ async fn real_reopen_v1_migration_fts_and_unknown_recovery() {
         store.snapshot(&id).await.unwrap().messages[0].content,
         "needle transcript"
     );
-    // Old v1 running turn is fenced at recovery and never dispatched.
+    // The interrupted running turn is fenced and never dispatched.
     store.recover().await.unwrap();
     assert!(
         store

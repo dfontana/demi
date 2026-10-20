@@ -115,6 +115,7 @@ pub struct EventEnvelope {
     pub agent_id: AgentId,
     /// Only a verified recorded correlation; never inferred from the current active run.
     pub run_id: Option<String>,
+    pub branch_id: Option<String>,
     pub origin: EventOrigin,
     pub kind: String,
     pub payload: Value,
@@ -138,7 +139,9 @@ pub struct EventBatch {
 pub struct ClientSnapshot {
     pub schema_version: u32,
     pub snapshot: Snapshot,
+    pub branch_id: Option<String>,
     pub agents: Vec<Agent>,
+    pub conversation: Option<crate::conversation::ConversationView>,
     pub cursor: Cursor,
     pub retention_floor: Cursor,
 }

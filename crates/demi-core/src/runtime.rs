@@ -783,6 +783,17 @@ async fn supervise(
     let mut interval = time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let result = loop {
+        if proposal_host.native.is_some() {
+            if let Err(error) = store
+                .sync_conversation_workers(active.values().map(|a| a.work.run_id.clone()).collect())
+                .await
+            {
+                break Err(error);
+            }
+            if let Err(error) = store.progress_conversation_activation().await {
+                break Err(error);
+            }
+        }
         tokio::select! {
             biased;
             _ = &mut stop => break Ok(()),
@@ -898,6 +909,11 @@ async fn supervise(
         // or start another worker while we drain. Mapping outputs are discarded too:
         // shutdown never parks a late typed request.
     }
+    if proposal_host.native.is_some()
+        && let Err(error) = store.sync_conversation_workers(Vec::new()).await
+    {
+        cleanup_errors.push(format!("joined conversation holds: {error:#}"));
+    }
     match (result, cleanup_errors.is_empty()) {
         (Ok(()), true) => Ok(()),
         (Err(error), true) => Err(error),
@@ -973,6 +989,9 @@ async fn reconcile_and_schedule(
             || active.contains_key(&agent.id)
             || effects.values().any(|e| e.agent_id == agent.id)
         {
+            continue;
+        }
+        if routes.native.is_some() && !store.conversation_claim_allowed(&agent.id).await? {
             continue;
         }
         if agent.parent_id.is_none() {
@@ -1057,9 +1076,10 @@ async fn reconcile_and_schedule(
             let request = if let Some(selection) = selection {
                 let guidance = native_run.as_ref().map(|run| {
                     format!(
-                        "{}\nHost task execution: {}. Relative paths resolve against this assigned directory, not process cwd. This is execution context, not confinement.",
+                        "{}\nHost task execution: {}. Conversation branch {} activation epoch {}. Conversation only; workspace unchanged by navigation. Relative paths resolve against this assigned directory, not process cwd. This is execution context, not confinement.",
                         run.context().role.instruction().unwrap_or("Host worker guidance:"),
-                        serde_json::to_string(&run.context().execution).expect("validated execution assignment")
+                        serde_json::to_string(&run.context().execution).expect("validated execution assignment"),
+                        run.context().branch_id, run.context().activation_epoch
                     )
                 });
                 match store
@@ -1358,7 +1378,9 @@ async fn prepare_assignments(
         // inherit this exact assigning task's child pin, never mutable Work.
         let prior = match &task.worker_id {
             Some(id) => store.task_record(id).await?.filter(|r| {
-                r.assigned_by == run.context().agent_id && r.origin.root_id == run.context().root_id
+                r.assigned_by == run.context().agent_id
+                    && r.origin.root_id == run.context().root_id
+                    && r.branch_id == run.context().branch_id
             }),
             None => None,
         };
@@ -1565,6 +1587,7 @@ async fn handle_join(
                 {
                     let call = &response.tool_calls[0];
                     if matches!(call.name.as_str(), "delegate_task" | "consult_advisor")
+                        && !store.conversation_draining(&agent_id).await?
                         && let Ok(assignments) = crate::tasks::assignments(call)
                         && let Some(route) = &proposal_host.native
                     {

@@ -18,6 +18,7 @@ use crossterm::{
 use demi_core::{
     Agent, AgentId, AgentState, Provider, Runtime, RuntimeConfig, Snapshot, Store,
     client::{Client, ClientCommand as Command, Cursor, MAX_EVENT_BATCH},
+    conversation::{ActivationMode, BranchInput, ConversationView},
     native_policy::NativePolicy,
 };
 #[cfg(test)]
@@ -229,9 +230,12 @@ pub(super) fn shutdown_signal() -> Result<impl std::future::Future<Output = Resu
 }
 
 async fn find_or_create_root(store: &Client) -> Result<AgentId> {
-    if let Some(root) = store.agents().await?.into_iter().find(|agent| {
-        agent.parent_id.is_none() && agent.name == ROOT_NAME && agent.state != AgentState::Cancelled
-    }) {
+    if let Some(root) = store
+        .agents()
+        .await?
+        .into_iter()
+        .find(|agent| agent.id == agent.root_id && agent.name == ROOT_NAME)
+    {
         return Ok(root.id);
     }
 
@@ -248,15 +252,16 @@ async fn find_or_create_root(store: &Client) -> Result<AgentId> {
 
 async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
     if key.code == KeyCode::Esc {
+        let tree_was_open = app.tree_open;
         match app.handle_escape(Instant::now()) {
-            EscapeDisposition::ReservedTreeGesture => app.set_status(
-                "Double Escape received; conversation-tree navigation is not available yet."
-                    .to_owned(),
-            ),
+            EscapeDisposition::ReservedTreeGesture => app.open_tree(store).await?,
             EscapeDisposition::Single if app.input_preview_open => {
                 app.close_input_preview(false);
             }
             EscapeDisposition::Single => {}
+        }
+        if tree_was_open && !app.tree_open {
+            app.refresh(store).await?;
         }
         return Ok(false);
     }
@@ -264,6 +269,11 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(true);
+    }
+
+    if app.tree_open {
+        handle_tree_key(key, app, store).await?;
+        return Ok(false);
     }
 
     if app.input_preview_open {
@@ -353,6 +363,186 @@ async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool
     Ok(false)
 }
 
+async fn browse_tree_branch(app: &mut App, client: &Client) -> Result<()> {
+    let Some(branch) = app
+        .conversation
+        .as_ref()
+        .and_then(|v| v.branches.get(app.tree_selection))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let branch_id = branch.id.clone();
+    app.drafts
+        .insert(app.selected_id.clone(), app.input.clone());
+    app.selected_id = branch.foreground_id.clone();
+    app.input = app
+        .drafts
+        .get(&app.selected_id)
+        .cloned()
+        .unwrap_or_default();
+    app.input_edited();
+    app.transcript_follow = true;
+    app.tree_message = 0;
+    app.refresh(client).await?;
+
+    let Some(view) = &app.conversation else {
+        app.set_error("Conversation tree changed while browsing; reopen /tree.".into());
+        return Ok(());
+    };
+    let Some(index) = view.branches.iter().position(|b| b.id == branch_id) else {
+        app.set_error("Selected branch disappeared while browsing; reopen /tree.".into());
+        return Ok(());
+    };
+    app.tree_selection = index;
+    let snapshot_matches = app.visible_branch.as_deref() == Some(branch_id.as_str())
+        && app
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.agent.id == branch.foreground_id);
+    if !snapshot_matches {
+        app.set_error("Selected branch transcript changed; refresh /tree before forking.".into());
+    }
+    Ok(())
+}
+
+async fn handle_tree_key(key: KeyEvent, app: &mut App, client: &Client) -> Result<()> {
+    if app.activation_dialog {
+        let mode = match key.code {
+            KeyCode::Char('w') => Some(ActivationMode::Wait),
+            KeyCode::Char('s') => Some(ActivationMode::Stop),
+            KeyCode::Char('c') => {
+                app.activation_dialog = false;
+                None
+            }
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            if let Some(view) = &app.conversation {
+                let target = view.branches.get(app.tree_selection).map(|b| b.id.clone());
+                if let Some(target) = target {
+                    match client
+                        .activate_conversation(
+                            &Uuid::new_v4().to_string(),
+                            view.token.clone(),
+                            &target,
+                            mode,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            app.activation_dialog = false;
+                            app.tree_open = false;
+                            app.set_status("Activation intent saved. Waiting for affected attempts and retained hosts to JOIN. Conversation only; workspace unchanged. Uncertain effects/old processes may remain. No automatic resume.".into());
+                        }
+                        Err(e) => app.set_error(e.to_string()),
+                    }
+                }
+            }
+            app.refresh(client).await?;
+        }
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Down => {
+            let len = app.conversation.as_ref().map_or(0, |v| v.branches.len());
+            if len > 0 {
+                app.tree_selection = if key.code == KeyCode::Up {
+                    (app.tree_selection + len - 1) % len
+                } else {
+                    (app.tree_selection + 1) % len
+                };
+                app.tree_message = 0;
+                browse_tree_branch(app, client).await?;
+            }
+        }
+        KeyCode::PageUp => app.tree_message = app.tree_message.saturating_sub(1),
+        KeyCode::PageDown => {
+            let count = app.snapshot.as_ref().map_or(0, |s| {
+                s.messages.iter().filter(|m| m.role == "user").count()
+            });
+            app.tree_message = (app.tree_message + 1).min(count.saturating_sub(1));
+        }
+        KeyCode::Enter => {
+            app.tree_open = false;
+            app.set_status("Browsing history. Input is read-only unless this is the active branch. Conversation only; workspace unchanged.".into());
+            app.refresh(client).await?;
+        }
+        KeyCode::Char('a') => app.activation_dialog = true,
+        KeyCode::Char('c') => {
+            if let Some(view) = &app.conversation
+                && view.pending.is_some()
+            {
+                match client
+                    .activate_conversation(
+                        &Uuid::new_v4().to_string(),
+                        view.token.clone(),
+                        &view.token.branch_id,
+                        ActivationMode::Cancel,
+                    )
+                    .await
+                {
+                    Ok(_) => app
+                        .set_status("Pending activation cancelled; unsent input preserved.".into()),
+                    Err(e) => app.set_error(e.to_string()),
+                }
+                app.refresh(client).await?;
+            }
+        }
+        KeyCode::Char('f') => {
+            let branch = app
+                .conversation
+                .as_ref()
+                .and_then(|view| view.branches.get(app.tree_selection))
+                .cloned();
+            let Some(branch) = branch else {
+                return Ok(());
+            };
+            let snapshot_matches = app.visible_branch.as_deref() == Some(branch.id.as_str())
+                && app
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.agent.id == branch.foreground_id);
+            if !snapshot_matches {
+                browse_tree_branch(app, client).await?;
+                app.set_error("Selected branch transcript refreshed; press f again to fork the current user message.".into());
+                return Ok(());
+            }
+            let message = app
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| message.role == "user")
+                        .nth(app.tree_message)
+                })
+                .cloned();
+            if let Some(message) = message {
+                match client
+                    .fork_conversation(&Uuid::new_v4().to_string(), &branch.id, message.id)
+                    .await
+                {
+                    Ok(receipt) => {
+                        app.drafts
+                            .insert(app.selected_id.clone(), app.input.clone());
+                        app.selected_id = receipt.agent_id;
+                        app.input = message.content;
+                        app.input_edited();
+                        app.tree_open = false;
+                        app.refresh(client).await?;
+                        app.set_status("Fork created PAUSED. Edit is UNSENT; activate intentionally in /tree before sending. Conversation only; workspace unchanged.".into());
+                    }
+                    Err(e) => app.set_error(e.to_string()),
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn refresh_after_navigation(app: &mut App, store: &Client) {
     if let Err(error) = app.refresh(store).await {
         app.set_error(format!("refresh failed: {error:#}"));
@@ -375,6 +565,11 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
 
     match action {
         InputAction::Quit => return Ok(true),
+        InputAction::Tree => {
+            app.clear_input();
+            app.open_tree(store).await?;
+            return Ok(false);
+        }
         InputAction::Skill(name) => {
             match load_skill_for_editor(app, &name) {
                 Ok((text, provenance)) => {
@@ -414,7 +609,7 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
         }
         InputAction::Root => {
             app.clear_input();
-            app.selected_id = app.root_id.clone();
+            app.selected_id = app.active_foreground();
             app.transcript_follow = true;
             app.transcript_scroll = 0;
             app.set_status(
@@ -453,6 +648,22 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 app.set_error("native task policy is unavailable".to_owned());
                 return Ok(false);
             };
+            if app.history_readonly() {
+                app.set_error("History is read-only. Open /tree and intentionally activate this branch first.".into());
+                return Ok(false);
+            }
+            if let Some(view) = &app.conversation
+                && let Err(error) = store
+                    .submit_branch_input(
+                        &Uuid::new_v4().to_string(),
+                        view.token.clone(),
+                        BranchInput::Resume,
+                    )
+                    .await
+            {
+                app.set_error(error.to_string());
+                return Ok(false);
+            }
             policy.activate();
             app.conversation_active = true;
             app.clear_input();
@@ -482,10 +693,50 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 | InputAction::Direct
                 | InputAction::Resume
                 | InputAction::Root
+                | InputAction::Tree
                 | InputAction::Help
                 | InputAction::Quit => unreachable!(),
             };
-            match store.submit(&Uuid::new_v4().to_string(), command).await {
+            if app.history_readonly() {
+                app.set_error("History is read-only; unsent input preserved. Use /tree then Activate (Wait/Stop). Conversation only; workspace unchanged.".into());
+                return Ok(false);
+            }
+            let accepted = if let Some(view) = &app.conversation {
+                match &action {
+                    InputAction::Send(text) => store
+                        .submit_branch_input(
+                            &Uuid::new_v4().to_string(),
+                            view.token.clone(),
+                            BranchInput::Send {
+                                target_id: target_id.clone(),
+                                text: text.clone(),
+                            },
+                        )
+                        .await
+                        .map(|_| ()),
+                    InputAction::Steer(text) => store
+                        .submit_branch_input(
+                            &Uuid::new_v4().to_string(),
+                            view.token.clone(),
+                            BranchInput::Steer {
+                                target_id: target_id.clone(),
+                                text: text.clone(),
+                            },
+                        )
+                        .await
+                        .map(|_| ()),
+                    _ => store
+                        .submit(&Uuid::new_v4().to_string(), command)
+                        .await
+                        .map(|_| ()),
+                }
+            } else {
+                store
+                    .submit(&Uuid::new_v4().to_string(), command)
+                    .await
+                    .map(|_| ())
+            };
+            match accepted {
                 Ok(_) => {
                     app.clear_input();
                     if matches!(
@@ -519,6 +770,7 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                         | InputAction::Direct
                         | InputAction::Resume
                         | InputAction::Root
+                        | InputAction::Tree
                         | InputAction::Help
                         | InputAction::Quit => unreachable!(),
                     }
@@ -728,6 +980,7 @@ enum InputAction {
     Cancel,
     Retry,
     Root,
+    Tree,
     Resume,
     Direct,
     Quit,
@@ -772,7 +1025,7 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
             command[1..].into(),
             String::new(),
         )),
-        "/default-model" | "/cheap-model" | "/worker-model" | "/permit" | "/deny"
+        "/default-model" | "/cheap-model" | "/worker-model" | "/permit" | "/deny" | "/import"
             if !rest.is_empty() =>
         {
             Ok(InputAction::SessionControl(
@@ -796,11 +1049,12 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
         "/cancel" if rest.is_empty() => Ok(InputAction::Cancel),
         "/retry" if rest.is_empty() => Ok(InputAction::Retry),
         "/root" if rest.is_empty() => Ok(InputAction::Root),
+        "/tree" if rest.is_empty() => Ok(InputAction::Tree),
         "/resume" if rest.is_empty() => Ok(InputAction::Resume),
         "/direct" if rest.is_empty() => Ok(InputAction::Direct),
         "/quit" if rest.is_empty() => Ok(InputAction::Quit),
         "/help" if rest.is_empty() => Ok(InputAction::Help),
-        "/cancel" | "/retry" | "/root" | "/resume" | "/direct" | "/quit" | "/help" => {
+        "/cancel" | "/retry" | "/root" | "/tree" | "/resume" | "/direct" | "/quit" | "/help" => {
             Err(format!("{command} takes no arguments."))
         }
         _ => Err(format!("Unknown command: {command}. Type /help for help.")),
@@ -871,7 +1125,12 @@ impl SlashCommandCatalog {
                 "Retry the viewed agent (may duplicate provider cost)",
                 None,
             ),
-            SlashCommand::new("root", "View the root agent", None),
+            SlashCommand::new("root", "Return to the active branch emissary", None),
+            SlashCommand::new(
+                "tree",
+                "Browse conversation branches (also double Escape); workspace unchanged",
+                None,
+            ),
             SlashCommand::new(
                 "skill",
                 "Load an untrusted skill page into the editor",
@@ -1064,8 +1323,16 @@ struct App {
     routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
     capacity: Vec<demi_core::tasks::CapacityRequest>,
     selected_model: Option<String>,
+    selected_task: Option<String>,
     direct_work: bool,
     conversation_active: bool,
+    conversation: Option<ConversationView>,
+    visible_branch: Option<String>,
+    tree_open: bool,
+    tree_selection: usize,
+    tree_message: usize,
+    activation_dialog: bool,
+    drafts: BTreeMap<String, String>,
     completion_dismissed: bool,
     completion_selection: Option<String>,
     escape_tracker: EscapeTracker,
@@ -1096,8 +1363,16 @@ impl App {
             routed: None,
             capacity: Vec::new(),
             selected_model: None,
+            selected_task: None,
             direct_work: false,
             conversation_active: false,
+            conversation: None,
+            visible_branch: None,
+            tree_open: false,
+            tree_selection: 0,
+            tree_message: 0,
+            activation_dialog: false,
+            drafts: BTreeMap::new(),
             completion_dismissed: false,
             completion_selection: None,
             escape_tracker: EscapeTracker::default(),
@@ -1122,8 +1397,65 @@ impl App {
     }
 
     async fn refresh(&mut self, store: &Client) -> Result<()> {
+        let selected_tree_branch = self
+            .tree_open
+            .then(|| {
+                self.conversation
+                    .as_ref()
+                    .and_then(|view| view.branches.get(self.tree_selection))
+                    .map(|branch| branch.id.clone())
+            })
+            .flatten();
         let view = store.snapshot(&self.selected_id).await?;
-        self.agents = order_tree(&view.agents, &self.root_id);
+        if self
+            .conversation
+            .as_ref()
+            .zip(view.conversation.as_ref())
+            .is_some_and(|(old, new)| old.token != new.token)
+        {
+            self.conversation_active = false;
+        }
+        self.visible_branch = view.branch_id;
+        self.conversation = view.conversation;
+        if self.tree_open
+            && let Some(conversation) = &self.conversation
+        {
+            let selected = selected_tree_branch
+                .as_ref()
+                .and_then(|branch_id| {
+                    conversation
+                        .branches
+                        .iter()
+                        .position(|branch| &branch.id == branch_id)
+                })
+                .or_else(|| {
+                    self.visible_branch.as_ref().and_then(|branch_id| {
+                        conversation
+                            .branches
+                            .iter()
+                            .position(|branch| &branch.id == branch_id)
+                    })
+                })
+                .unwrap_or(0);
+            let selected_id = conversation.branches.get(selected).map(|branch| &branch.id);
+            if selected_tree_branch.as_ref() != selected_id {
+                self.tree_message = 0;
+            }
+            self.tree_selection = selected;
+        }
+        let foreground = self
+            .visible_branch
+            .as_ref()
+            .and_then(|id| {
+                self.conversation
+                    .as_ref()?
+                    .branches
+                    .iter()
+                    .find(|b| &b.id == id)
+            })
+            .map(|b| b.foreground_id.clone())
+            .unwrap_or_else(|| self.root_id.clone());
+        self.agents = order_tree(&view.agents, &foreground);
         if self.agents.is_empty() {
             return Err(anyhow!("root agent {} no longer exists", self.root_id));
         }
@@ -1135,14 +1467,24 @@ impl App {
         self.cursor = view.cursor;
         self.snapshot = Some(view.snapshot);
         if let (Some(host), Some(policy)) = (&self.session_store, &self.native_policy) {
-            host.set_task_input_target(policy, &self.selected_id)
-                .await?;
+            if !self.history_readonly() && !self.tree_open {
+                host.set_task_input_target(policy, &self.selected_id)
+                    .await?;
+            }
             self.capacity = host.capacity_requests(policy).await?;
-            self.selected_model = host
-                .task_record(&self.selected_id)
-                .await?
-                .map(|r| format!("{}/{}", r.model.selection.provider, r.model.selection.model));
-            if self.selected_id == self.root_id
+            let task = host.task_record(&self.selected_id).await?;
+            self.selected_task = task.as_ref().map(|r| {
+                format!(
+                    "branch {} task {}/{} · origin run {}",
+                    short_id(&r.branch_id),
+                    r.task_epoch,
+                    r.task_attempt,
+                    short_id(&r.origin.run_id)
+                )
+            });
+            self.selected_model =
+                task.map(|r| format!("{}/{}", r.model.selection.provider, r.model.selection.model));
+            if self.selected_id == foreground
                 && let Some(routed) = &self.routed
             {
                 let selection = host
@@ -1169,6 +1511,11 @@ impl App {
     ) {
         let mut commands = Vec::new();
         for (name, description, hint) in [
+            (
+                "import",
+                "Import an exact historical worker result with source provenance (not a worker clone)",
+                Some("WORKER_ID TASK_EPOCH ATTEMPT"),
+            ),
             (
                 "limits",
                 "Show worker/fanout limits (not a dollar budget)",
@@ -1247,6 +1594,34 @@ impl App {
     async fn session_control(&mut self, command: &str, args: &str) -> Result<String> {
         use demi_provider::model_pool::{ModelPreset, ModelRequest};
         match command {
+            "import" => {
+                if self.history_readonly() || self.selected_id != self.active_foreground() {
+                    anyhow::bail!(
+                        "Import requires active foreground; /root returns here. Draft kept."
+                    );
+                }
+                let parts = args.split_whitespace().collect::<Vec<_>>();
+                anyhow::ensure!(
+                    parts.len() == 3,
+                    "Usage: /import WORKER_ID TASK_EPOCH ATTEMPT"
+                );
+                let store = self.session_store.as_ref().context("Session unavailable")?;
+                let client = store.local_client().for_root(&self.root_id).await?;
+                let view = self
+                    .conversation
+                    .as_ref()
+                    .context("Conversation unavailable")?;
+                client
+                    .import_worker_findings(
+                        &Uuid::new_v4().to_string(),
+                        view.token.clone(),
+                        parts[0],
+                        parts[1].parse()?,
+                        parts[2].parse()?,
+                    )
+                    .await?;
+                Ok("Findings imported into the active path with exact branch/task/attempt/result/message provenance; no worker cloned or tool replayed.".into())
+            }
             "models" => {
                 let routed = self
                     .routed
@@ -1462,10 +1837,60 @@ impl App {
     }
 
     fn handle_escape(&mut self, now: Instant) -> EscapeDisposition {
+        if self.activation_dialog {
+            self.activation_dialog = false;
+            self.escape_tracker.reset();
+            return EscapeDisposition::Single;
+        }
+        if self.tree_open {
+            self.tree_open = false;
+            self.escape_tracker.reset();
+            return EscapeDisposition::Single;
+        }
+        if self.input_preview_open {
+            self.escape_tracker.reset();
+            return EscapeDisposition::Single;
+        }
         if self.completion_open() {
             self.completion_dismissed = true;
+            self.escape_tracker.reset();
+            return EscapeDisposition::Single;
         }
         self.escape_tracker.press(now)
+    }
+
+    fn active_foreground(&self) -> String {
+        self.conversation
+            .as_ref()
+            .and_then(|v| v.branches.iter().find(|b| b.id == v.token.branch_id))
+            .map(|b| b.foreground_id.clone())
+            .unwrap_or_else(|| self.root_id.clone())
+    }
+    fn history_readonly(&self) -> bool {
+        self.conversation
+            .as_ref()
+            .is_some_and(|v| self.visible_branch.as_deref() != Some(&v.token.branch_id))
+    }
+    async fn open_tree(&mut self, client: &Client) -> Result<()> {
+        let Some(view) = &self.conversation else {
+            self.set_error("Conversation tree unavailable".into());
+            return Ok(());
+        };
+        self.tree_open = true;
+        let selected_branch = self
+            .visible_branch
+            .clone()
+            .unwrap_or_else(|| view.token.branch_id.clone());
+        self.tree_selection = view
+            .branches
+            .iter()
+            .position(|branch| branch.id == selected_branch)
+            .unwrap_or(0);
+        self.tree_message = 0;
+        self.set_status("Conversation only; workspace unchanged. Browsing never stops workers. Enter browses; f forks a selected user message unsent; a activates.".into());
+        // Resolve the selected path's foreground before rendering or allowing fork.
+        // A selected worker is a separate transcript boundary, never a tree source.
+        browse_tree_branch(self, client).await
     }
 
     fn open_input_preview(&mut self) {
@@ -1558,6 +1983,10 @@ fn agent_depth(agent: &Agent, agents: &[Agent]) -> usize {
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
+    if app.tree_open {
+        render_conversation_tree(frame, app);
+        return;
+    }
     if app.input_preview_open {
         render_input_preview(frame, app);
         return;
@@ -1617,11 +2046,14 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         .as_ref()
         .map(|snapshot| {
             format!(
-                "Transcript · {} [{}] · pending mail {} · {}",
+                "Transcript · {} [{}] · pending mail {} · {} · {}",
                 snapshot.agent.name,
                 state_label(snapshot.agent.state),
                 snapshot.mailbox.len(),
-                app.selected_model.as_deref().unwrap_or("scripted")
+                app.selected_model.as_deref().unwrap_or("scripted"),
+                app.selected_task
+                    .as_deref()
+                    .unwrap_or("foreground conversation")
             )
         })
         .unwrap_or_else(|| "Transcript".to_owned());
@@ -1655,7 +2087,18 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         .map(|agent| agent.name.as_str())
         .unwrap_or("unknown agent");
     let input_title = format!(
-        "Input target: {target_name} ({}) · Ctrl+O reviews multiline · Enter sends or inserts",
+        "{} · branch {} · Input target: {target_name} ({}) · Ctrl+O preview",
+        if app.history_readonly() {
+            "HISTORY READ-ONLY"
+        } else if app.conversation_active {
+            "ACTIVE"
+        } else {
+            "PAUSED"
+        },
+        app.visible_branch
+            .as_deref()
+            .map(short_id)
+            .unwrap_or("none"),
         short_id(&app.selected_id)
     );
     let input_block = Block::default().title(input_title).borders(Borders::ALL);
@@ -1671,7 +2114,6 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     }
     render_command_picker(frame, app, regions[1]);
 
-    let root_short = short_id(&app.root_id);
     let status_style = if app.status_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {
@@ -1680,7 +2122,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     let mode = if app.direct_work {
         "DIRECT"
     } else {
-        "EMISSARY · inspect-only"
+        "EMISSARY"
     };
     let activity = if app.conversation_active {
         "ACTIVE"
@@ -1689,7 +2131,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     };
     let status = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!("{activity} · {mode} · root {root_short} · "),
+            format!("{activity} · {mode} · conversation only; workspace unchanged · "),
             Style::default().fg(Color::Cyan),
         ),
         Span::styled(
@@ -1702,6 +2144,87 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
         ),
     ]));
     frame.render_widget(status, regions[2]);
+}
+
+fn render_conversation_tree(frame: &mut Frame<'_>, app: &App) {
+    let mut lines = vec![
+        Line::from("Conversation only; workspace unchanged. No file/jj restore or tool replay."),
+        Line::from("Browsing leaves workers running at their original branch/task."),
+        Line::from(
+            "↑↓ branch · PgUp/PgDn user message · f fork/edit UNSENT · Enter browse · a activate · c cancel pending · Esc close",
+        ),
+    ];
+    if let Some(view) = &app.conversation {
+        for (index, b) in view
+            .branches
+            .iter()
+            .enumerate()
+            .skip(app.tree_selection.saturating_sub(4))
+            .take(9)
+        {
+            let parent = b
+                .parent_branch_id
+                .as_deref()
+                .map(short_id)
+                .unwrap_or("root");
+            lines.push(Line::from(format!(
+                "{} branch {} ← {} · emissary {} {}",
+                if index == app.tree_selection {
+                    ">"
+                } else {
+                    " "
+                },
+                short_id(&b.id),
+                parent,
+                short_id(&b.foreground_id),
+                if b.id == view.token.branch_id {
+                    "[ACTIVE PATH]"
+                } else {
+                    "[HISTORY READ-ONLY]"
+                }
+            )));
+        }
+        if let Some(pending) = &view.pending {
+            lines.push(Line::from(format!("Pending {:?} activation to {}. Retained work must join; c cancels. Reopen never continues a saved intent automatically.",pending.mode,short_id(&pending.branch_id))));
+        }
+    }
+    lines.push(Line::from(
+        "User messages on selected path (f forks BEFORE the selected message):",
+    ));
+    if let Some(s) = &app.snapshot {
+        for (i, m) in s
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .enumerate()
+            .skip(app.tree_message.saturating_sub(3))
+            .take(7)
+        {
+            lines.push(Line::from(format!(
+                "{} #{} {}",
+                if i == app.tree_message { ">" } else { " " },
+                m.id,
+                m.content
+                    .chars()
+                    .take(160)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+            )));
+        }
+    }
+    if app.activation_dialog {
+        lines.push(Line::from("ACTIVATE: w Wait for already admitted attempts; s explicitly Stop affected branch; c Cancel."));
+        lines.push(Line::from("Waiting input may need an answer or explicit Stop. Stop is not rollback/orphan containment. Activation stays PAUSED."));
+    }
+    lines.push(Line::from(app.status.clone()));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title("Conversation tree · double Escape / /tree")
+                .borders(Borders::ALL),
+        ),
+        frame.area(),
+    );
 }
 
 fn render_input_preview(frame: &mut Frame<'_>, app: &mut App) {
@@ -2011,7 +2534,8 @@ mod tests {
     use demi_core::{
         Agent, AgentState, Command as StoreCommand, EffectClass, InvocationIntent, Message,
         Runtime, RuntimeConfig, Snapshot, Store,
-        client::{ClientCommand as Command, MAX_EVENT_BATCH},
+        client::{Client, ClientCommand as Command, MAX_EVENT_BATCH},
+        conversation::{ActivationMode, BranchInput},
         native_policy::NativeRole,
     };
     use demi_workspace::native_tools::OrdinaryNativeHost;
@@ -2396,7 +2920,10 @@ mod tests {
             .await
             .unwrap()
         );
-        assert!(app.status.contains("Double Escape received"));
+        assert!(
+            !app.tree_open,
+            "preview Escape was consumed, not the first tree gesture"
+        );
         assert!(store.snapshot(&root).await.unwrap().messages.is_empty());
     }
 
@@ -2521,7 +3048,8 @@ mod tests {
                 "retry",
                 "root",
                 "skill",
-                "steer"
+                "steer",
+                "tree"
             ]
         );
         for unavailable in ["code", "fanout", "spawn", "compact"] {
@@ -2699,7 +3227,7 @@ mod tests {
         let mut app = App::new("root-id".to_owned());
         app.input = "/".to_owned();
         assert!(app.completion_open());
-        assert_eq!(app.completion_matches().len(), 11);
+        assert_eq!(app.completion_matches().len(), 12);
         app.move_completion_selection(false);
         assert_eq!(app.completion_selection.as_deref(), Some("direct"));
         app.input = "/he".to_owned();
@@ -2798,7 +3326,7 @@ mod tests {
             );
         }
         assert!(app.completion_open());
-        assert_eq!(app.completion_selection.as_deref(), Some("steer"));
+        assert_eq!(app.completion_selection.as_deref(), Some("tree"));
         assert!(
             !handle_key(
                 KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -2953,7 +3481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_escape_dismisses_picker_and_second_delivers_reserved_tree_gesture() {
+    async fn picker_escape_is_consumed_and_not_counted_toward_tree_gesture() {
         let store = Store::memory().await.unwrap();
         let client = store.local_client();
         let mut app = App::new("root-id".to_owned());
@@ -2981,7 +3509,8 @@ mod tests {
             .await
             .unwrap()
         );
-        assert!(app.status.contains("Double Escape received"));
+        assert_eq!(app.status, status_before);
+        assert!(!app.tree_open);
         assert!(
             client
                 .replay(super::Cursor(0), MAX_EVENT_BATCH)
@@ -2989,6 +3518,553 @@ mod tests {
                 .unwrap()
                 .events
                 .is_empty()
+        );
+    }
+
+    async fn root_and_worker_fixture() -> (Store, Client, String, String, String) {
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        for (key, text) in [
+            ("root-one", "root first path"),
+            ("root-two", "root second path"),
+        ] {
+            client
+                .submit(
+                    key,
+                    Command::Send {
+                        target_id: root.clone(),
+                        text: text.into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let work = store.claim(&root).await.unwrap().unwrap();
+            store.finish(&work, "root answer", false).await.unwrap();
+        }
+        let branch_id = client.snapshot(&root).await.unwrap().branch_id.unwrap();
+        let worker = client
+            .submit(
+                "tree-worker",
+                Command::Spawn {
+                    parent_id: root.clone(),
+                    name: "tree-worker".into(),
+                    prompt: "retain this worker's own transcript".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        let work = store.claim(&worker).await.unwrap().unwrap();
+        store.finish(&work, "worker finding", false).await.unwrap();
+        (store, client, root, worker, branch_id)
+    }
+
+    #[tokio::test]
+    async fn import_rejects_historical_and_worker_views_without_clearing_input() {
+        let (store, client, root, worker, branch_id) = root_and_worker_fixture().await;
+        let first_user = store
+            .snapshot(&root)
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|message| message.role == "user")
+            .unwrap();
+        let historical = client
+            .fork_conversation("historical-import-target", &branch_id, first_user.id)
+            .await
+            .unwrap();
+
+        let mut app = App::new(root.clone());
+        app.attach_session(store.clone(), None);
+        app.selected_id = worker.clone();
+        app.input = format!("/import {worker} 1 1");
+        app.refresh(&client).await.unwrap();
+        assert!(!app.history_readonly());
+        assert_ne!(app.selected_id, app.active_foreground());
+        let root_before = store.snapshot(&root).await.unwrap();
+        let worker_before = store.snapshot(&worker).await.unwrap();
+        let historical_before = store.snapshot(&historical.agent_id).await.unwrap();
+        let agents_before = client.agents().await.unwrap();
+        let conversation_before = client.conversation(&root).await.unwrap();
+        let draft = app.input.clone();
+
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert!(app.status.contains("active foreground"));
+        assert!(app.status.contains("/root"));
+        assert_eq!(app.input, draft, "rejection preserves the unsent command");
+
+        app.selected_id = historical.agent_id.clone();
+        app.input = draft.clone();
+        app.refresh(&client).await.unwrap();
+        assert!(app.history_readonly());
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert!(app.status_error);
+        assert_eq!(app.input, draft, "historical rejection preserves the draft");
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&root).await.unwrap().messages).unwrap(),
+            serde_json::to_value(root_before.messages).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&root).await.unwrap().mailbox).unwrap(),
+            serde_json::to_value(root_before.mailbox).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&worker).await.unwrap().messages).unwrap(),
+            serde_json::to_value(worker_before.messages).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&worker).await.unwrap().mailbox).unwrap(),
+            serde_json::to_value(worker_before.mailbox).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&historical.agent_id).await.unwrap().messages)
+                .unwrap(),
+            serde_json::to_value(historical_before.messages).unwrap()
+        );
+        assert_eq!(client.agents().await.unwrap().len(), agents_before.len());
+        assert_eq!(
+            client.conversation(&root).await.unwrap().token,
+            conversation_before.token,
+            "rejection does not activate another path"
+        );
+    }
+
+    #[tokio::test]
+    async fn tree_entry_from_worker_uses_foreground_transcript_for_both_gestures_and_forks() {
+        let (store, client, root, worker, branch_id) = root_and_worker_fixture().await;
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("workspace-marker");
+        std::fs::write(&marker, "unchanged workspace").unwrap();
+        let root_messages = store.snapshot(&root).await.unwrap().messages;
+        let root_users = root_messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .cloned()
+            .collect::<Vec<_>>();
+        let worker_messages = store.snapshot(&worker).await.unwrap().messages;
+        let worker_state = store.snapshot(&worker).await.unwrap().agent.state;
+        let worker_user = worker_messages
+            .iter()
+            .find(|message| message.role == "user")
+            .unwrap();
+        assert!(
+            !root_users
+                .iter()
+                .any(|message| message.id == worker_user.id),
+            "worker transcript is not part of the branch foreground path"
+        );
+        // The existing fork API accepts every displayed foreground user boundary;
+        // the worker-only boundary is intentionally absent and must never be used.
+        for (index, message) in root_users.iter().enumerate() {
+            client
+                .fork_conversation(&format!("membership-probe-{index}"), &branch_id, message.id)
+                .await
+                .unwrap();
+        }
+
+        let mut app = App::new(root.clone());
+        for use_slash in [true, false] {
+            app.selected_id = worker.clone();
+            app.input = if use_slash {
+                "/tree".into()
+            } else {
+                "unsent worker draft".into()
+            };
+            app.refresh(&client).await.unwrap();
+            assert_eq!(app.snapshot.as_ref().unwrap().agent.id, worker);
+            if use_slash {
+                assert!(!submit_input(&mut app, &client).await.unwrap());
+            } else {
+                handle_key(
+                    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                    &mut app,
+                    &client,
+                )
+                .await
+                .unwrap();
+                handle_key(
+                    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                    &mut app,
+                    &client,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    app.drafts.get(&worker).map(String::as_str),
+                    Some("unsent worker draft")
+                );
+            }
+            assert!(app.tree_open);
+            assert_eq!(app.selected_id, root);
+            assert_eq!(app.visible_branch.as_deref(), Some(branch_id.as_str()));
+            assert_eq!(app.snapshot.as_ref().unwrap().agent.id, root);
+            let (tree, _) = render_to_string(&mut app, 120, 30);
+            assert!(tree.contains("root first path"), "{tree:?}");
+            assert!(tree.contains("root second path"), "{tree:?}");
+            assert!(!tree.contains("retain this worker"), "{tree:?}");
+            assert!(!tree.contains(&worker_user.content), "{tree:?}");
+
+            if use_slash {
+                // A stale worker snapshot must be refreshed before f can consume a
+                // branch's user-message index; the first press only refreshes it.
+                app.snapshot.as_mut().unwrap().agent = store.snapshot(&worker).await.unwrap().agent;
+                let branches_before = client.conversation(&root).await.unwrap().branches.len();
+                handle_key(
+                    KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                    &mut app,
+                    &client,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    app.conversation.as_ref().unwrap().branches.len(),
+                    branches_before
+                );
+                assert_eq!(app.snapshot.as_ref().unwrap().agent.id, root);
+                assert!(app.tree_open);
+            }
+            handle_key(
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                &mut app,
+                &client,
+            )
+            .await
+            .unwrap();
+            let fork_id = app.selected_id.clone();
+            let fork_branch = app.visible_branch.clone().unwrap();
+            assert_ne!(fork_id, root);
+            assert_eq!(app.input, root_users[0].content);
+            assert!(app.history_readonly());
+            assert!(store.snapshot(&fork_id).await.unwrap().messages.is_empty());
+            assert_eq!(
+                serde_json::to_value(store.snapshot(&root).await.unwrap().messages).unwrap(),
+                serde_json::to_value(&root_messages).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(store.snapshot(&worker).await.unwrap().messages).unwrap(),
+                serde_json::to_value(&worker_messages).unwrap()
+            );
+            assert_eq!(
+                store.snapshot(&worker).await.unwrap().agent.state,
+                worker_state
+            );
+            assert_eq!(
+                client.conversation(&root).await.unwrap().token.branch_id,
+                branch_id
+            );
+            assert!(
+                client
+                    .conversation(&root)
+                    .await
+                    .unwrap()
+                    .branches
+                    .iter()
+                    .any(|b| b.id == fork_branch)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "unchanged workspace"
+            );
+        }
+
+        let historical = client
+            .fork_conversation("historical-worker-branch", &branch_id, root_users[0].id)
+            .await
+            .unwrap();
+        let historical_branch = client
+            .snapshot(&historical.agent_id)
+            .await
+            .unwrap()
+            .branch_id
+            .unwrap();
+        let current = client.conversation(&root).await.unwrap();
+        client
+            .activate_conversation(
+                "activate-historical-worker-branch",
+                current.token,
+                &historical_branch,
+                ActivationMode::Wait,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.progress_conversation_activation().await.unwrap(), 1);
+        let active_history = client.conversation(&root).await.unwrap();
+        client
+            .submit_branch_input(
+                "seed-historical-foreground",
+                active_history.token.clone(),
+                BranchInput::Send {
+                    target_id: historical.agent_id.clone(),
+                    text: "history foreground user boundary".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let history_work = store.claim(&historical.agent_id).await.unwrap().unwrap();
+        store
+            .finish(&history_work, "history foreground answer", false)
+            .await
+            .unwrap();
+        let historical_worker = client
+            .submit(
+                "historical-tree-worker",
+                Command::Spawn {
+                    parent_id: historical.agent_id.clone(),
+                    name: "historical-tree-worker".into(),
+                    prompt: "history worker boundary".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        let history_worker_work = store.claim(&historical_worker).await.unwrap().unwrap();
+        store
+            .finish(&history_worker_work, "history worker finding", false)
+            .await
+            .unwrap();
+        let history_worker_messages = store.snapshot(&historical_worker).await.unwrap().messages;
+        let history_worker_state = store
+            .snapshot(&historical_worker)
+            .await
+            .unwrap()
+            .agent
+            .state;
+        let now_active = client.conversation(&root).await.unwrap();
+        client
+            .activate_conversation(
+                "return-to-original-branch",
+                now_active.token,
+                &branch_id,
+                ActivationMode::Wait,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.progress_conversation_activation().await.unwrap(), 1);
+
+        app.selected_id = historical_worker.clone();
+        app.input = "unsent history-worker draft".into();
+        app.refresh(&client).await.unwrap();
+        assert!(app.history_readonly());
+        assert_eq!(
+            app.visible_branch.as_deref(),
+            Some(historical_branch.as_str())
+        );
+        assert_eq!(app.snapshot.as_ref().unwrap().agent.id, historical_worker);
+        app.open_tree(&client).await.unwrap();
+        assert_eq!(app.selected_id, historical.agent_id);
+        assert_eq!(app.snapshot.as_ref().unwrap().agent.id, historical.agent_id);
+        assert_eq!(
+            app.visible_branch.as_deref(),
+            Some(historical_branch.as_str())
+        );
+        let history_user = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|message| message.role == "user")
+            .unwrap()
+            .clone();
+        let (history_tree, _) = render_to_string(&mut app, 120, 30);
+        assert!(history_tree.contains("history foreground user boundary"));
+        assert!(!history_tree.contains("history worker boundary"));
+        assert_eq!(
+            app.drafts.get(&historical_worker).map(String::as_str),
+            Some("unsent history-worker draft")
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        let selected_fork = client
+            .conversation(&root)
+            .await
+            .unwrap()
+            .branches
+            .into_iter()
+            .find(|branch| branch.foreground_id == app.selected_id)
+            .unwrap();
+        assert_eq!(
+            selected_fork.parent_branch_id.as_deref(),
+            Some(historical_branch.as_str())
+        );
+        assert_eq!(selected_fork.fork_message_id, Some(history_user.id));
+        assert_eq!(app.input, history_user.content);
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&historical_worker).await.unwrap().messages)
+                .unwrap(),
+            serde_json::to_value(history_worker_messages).unwrap()
+        );
+        assert_eq!(
+            store
+                .snapshot(&historical_worker)
+                .await
+                .unwrap()
+                .agent
+                .state,
+            history_worker_state
+        );
+        assert_eq!(
+            client.conversation(&root).await.unwrap().token.branch_id,
+            branch_id
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "unchanged workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_tree_gesture_fork_unsent_activation_lateral_and_stale_input_are_explicit() {
+        let store = Store::memory().await.unwrap();
+        let client = store.local_client();
+        let root = find_or_create_root(&client).await.unwrap();
+        for (key, text) in [("one", "original one"), ("two", "original two")] {
+            client
+                .submit(
+                    key,
+                    Command::Send {
+                        target_id: root.clone(),
+                        text: text.into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let w = store.claim(&root).await.unwrap().unwrap();
+            store.finish(&w, "answer", false).await.unwrap();
+        }
+        let original = serde_json::to_value(store.snapshot(&root).await.unwrap().messages).unwrap();
+        let mut app = App::new(root.clone());
+        app.refresh(&client).await.unwrap();
+        app.input = "unsent original draft".into();
+        // Contextual Escape never seeds the double-Escape timer.
+        app.input = "/".into();
+        app.input_edited();
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(!app.tree_open);
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(app.tree_open);
+        let (tree, _) = render_to_string(&mut app, 120, 30);
+        assert!(tree.contains("workspace unchanged"));
+        assert!(tree.contains("original one"));
+        app.input = "unsent original draft".into();
+        handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(!app.tree_open);
+        assert!(app.history_readonly());
+        assert_eq!(app.input, "original two");
+        assert_eq!(app.drafts.get(&root).unwrap(), "unsent original draft");
+        let fork = app.selected_id.clone();
+        let branch = app.visible_branch.clone().unwrap();
+        app.input = "EDITED but unsent".into();
+        assert!(!submit_input(&mut app, &client).await.unwrap());
+        assert_eq!(app.input, "EDITED but unsent");
+        assert!(app.status.contains("read-only"));
+        assert_eq!(store.snapshot(&fork).await.unwrap().messages.len(), 2);
+        app.open_tree(&client).await.unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(app.activation_dialog);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.input, "EDITED but unsent");
+        assert_eq!(store.progress_conversation_activation().await.unwrap(), 1);
+        app.refresh(&client).await.unwrap();
+        assert!(!app.history_readonly());
+        assert!(!app.conversation_active);
+        assert_eq!(app.conversation.as_ref().unwrap().token.branch_id, branch);
+        assert_eq!(
+            store.snapshot(&fork).await.unwrap().messages.len(),
+            2,
+            "activation never submits editor"
+        );
+        submit_input(&mut app, &client).await.unwrap();
+        assert!(app.input.is_empty());
+        assert_eq!(
+            store
+                .snapshot(&fork)
+                .await
+                .unwrap()
+                .messages
+                .last()
+                .unwrap()
+                .content,
+            "EDITED but unsent"
+        );
+        let w = store.claim(&fork).await.unwrap().unwrap();
+        store.finish(&w, "fork answer", false).await.unwrap();
+        app.open_tree(&client).await.unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_id, root);
+        assert!(app.history_readonly());
+        assert_eq!(app.input, "unsent original draft");
+        let (history, _) = render_to_string(&mut app, 120, 30);
+        assert!(history.contains("HISTORY READ-ONLY"));
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut app,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(app.history_readonly());
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&root).await.unwrap().messages).unwrap(),
+            original
         );
     }
 

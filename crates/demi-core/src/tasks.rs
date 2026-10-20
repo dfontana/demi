@@ -125,6 +125,7 @@ pub struct CapacityRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub agent_id: String,
+    pub branch_id: String,
     pub task_epoch: i64,
     pub task_attempt: i64,
     pub role: crate::native_policy::NativeRole,

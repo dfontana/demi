@@ -30,6 +30,7 @@ fn check_store(store: &Store, policy: &NativePolicy) -> Result<()> {
 pub(super) fn live(tx: &Transaction<'_>, context: &NativeTaskContext) -> Result<bool> {
     Ok(
         active(tx, &context.agent_id, &context.run_id, context.generation)?
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_branches b JOIN conversation_sessions s ON s.root_id=?1 WHERE b.agent_id=?2 AND b.branch_id=?3 AND s.branch_id=b.branch_id AND s.epoch=?4)", params![context.root_id,context.agent_id,context.branch_id,context.activation_epoch], |r|r.get::<_,bool>(0))?
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs r JOIN agents a ON a.id=r.agent_id
             WHERE r.id=?1 AND a.root_id=?2 AND r.task_epoch=?3 AND r.task_attempt=?4
@@ -208,6 +209,10 @@ impl Store {
                 // An existing root keeps its durable directory even if reopened
                 // from another launch location. Fresh state requires explicit host config.
                 tx.execute("INSERT OR IGNORE INTO task_executions SELECT id,task_epoch,?2 FROM agents WHERE id=?1", params![checked,serde_json::to_string(&execution)?])?;
+                // Paths may have been created by a provider-free frontend before
+                // native startup. Initialize missing foreground pins ONLY from
+                // this root's explicit durable startup pin; never overwrite a pin.
+                tx.execute("INSERT OR IGNORE INTO task_executions SELECT b.foreground_id,a.task_epoch,e.execution FROM conversation_branches b JOIN agents a ON a.id=b.foreground_id JOIN agents origin ON origin.id=b.root_id JOIN task_executions e ON e.agent_id=origin.id AND e.task_epoch=origin.task_epoch WHERE b.root_id=?1",[&checked])?;
                 tx.execute("INSERT OR IGNORE INTO session_worker_limits(root_id,concurrent,fanout) VALUES (?1,4,4)",[&checked])?;
                 tx.commit()?;
                 Ok(())
@@ -285,6 +290,8 @@ impl Store {
         } else {
             NativeRole::Worker
         };
+        let policy_direct = policy.direct.load(Ordering::Acquire);
+        let retained = self.supervisor_running.load(Ordering::Acquire);
         let context=self.db.call_raw(move |db| -> Result<_> {
             let tx=db.transaction()?;
             ensure!(active(&tx,&agent,&run,generation)?,"stale native run");
@@ -311,7 +318,11 @@ impl Store {
                     execution
                 }
             };
-            let context = NativeTaskContext{root_id:root,agent_id:agent,run_id:run.clone(),generation,task_epoch:epoch,task_attempt:attempt,role,execution};
+            let branch_id = super::conversation::branch(&tx,&agent)?.context("missing conversation branch")?;
+            let activation_epoch:i64 = tx.query_row("SELECT epoch FROM conversation_sessions WHERE root_id=?1 AND branch_id=?2",params![root,branch_id],|r|r.get(0))?;
+            let role = if super::conversation::foreground(&tx,&agent)? { if policy_direct { NativeRole::Worker } else { NativeRole::Emissary } } else { role };
+            let context = NativeTaskContext{root_id:root,branch_id,activation_epoch,agent_id:agent,run_id:run.clone(),generation,task_epoch:epoch,task_attempt:attempt,role,execution};
+            if retained { tx.execute("INSERT OR IGNORE INTO temp.conversation_worker_holds VALUES (?1)",[&run])?; }
             tx.execute("INSERT INTO native_run_contexts VALUES (?1,?2)",params![run,serde_json::to_string(&context)?])?;
             tx.commit()?;
             Ok(context)

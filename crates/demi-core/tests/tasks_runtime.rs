@@ -1419,6 +1419,30 @@ async fn maximum_fanout_receipts_status_pages_and_old_attempt_provenance_fit_rea
     let mut offset = 0;
     let mut seen = Vec::new();
     loop {
+        // This fixture exercises paging, not automatic compaction (DMI-038).
+        // Keep the COMPLETE suffix: explicitly summarize only an immutable
+        // assistant-terminated prefix rather than depending on a last-16 window.
+        let snapshot = s.snapshot(&r).await.unwrap();
+        let end = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .unwrap()
+            .id;
+        let source = s.compaction_source(&r, end).await.unwrap();
+        s.compact_context(
+            &format!("status-summary-{offset}"),
+            source.basis,
+            "Prior bounded fixture conversation".into(),
+            demi_core::context::SummaryMetadata {
+                provenance: "fixture/manual".into(),
+                model: None,
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
         f.push(
             "emissary",
             Action::call("task_status", json!({"offset":offset})),

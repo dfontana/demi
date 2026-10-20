@@ -576,7 +576,7 @@ async fn parked_root_survives_runtime_start_shutdown_without_holding_root_slot()
 }
 
 #[tokio::test]
-async fn schema8_upgrade_keeps_approval_and_failed_partial_schema9_rolls_back() {
+async fn same_version_reopen_keeps_approval_and_unsupported_format_preserves_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("migration.db");
     let s = Store::open(&path).await.unwrap();
@@ -588,9 +588,7 @@ async fn schema8_upgrade_keeps_approval_and_failed_partial_schema9_rolls_back() 
     drop(a);
     drop(s);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approval_calls; PRAGMA user_version=8;"))
-        .await
-        .unwrap();
+    db.call(|db| db.execute_batch("SELECT 1;")).await.unwrap();
     db.close().await.unwrap();
     let s = reopen(&path).await;
     assert_eq!(s.approval("old-approval").await.unwrap().request, req);
@@ -613,7 +611,10 @@ async fn schema8_upgrade_keeps_approval_and_failed_partial_schema9_rolls_back() 
     .unwrap()
     .err()
     .expect("malformed schema unexpectedly accepted");
-    assert!(format!("{error:#}").contains("approval_calls"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("unsupported flat conversation storage"),
+        "{error:#}"
+    );
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     let saved = id.clone();
     db.call(move |db| {
@@ -625,16 +626,21 @@ async fn schema8_upgrade_keeps_approval_and_failed_partial_schema9_rolls_back() 
     })
     .await
     .unwrap();
-    db.close().await.unwrap();
+    let saved: Vec<u8> = db
+        .call(|db| {
+            db.query_row(
+                "SELECT request FROM approvals WHERE id='old-approval'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
     assert_eq!(
-        reopen(&path)
-            .await
-            .approval("old-approval")
-            .await
-            .unwrap()
-            .request,
+        serde_json::from_slice::<demi_core::ApprovalRequest>(&saved).unwrap(),
         req
     );
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

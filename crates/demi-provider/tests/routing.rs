@@ -853,6 +853,29 @@ async fn maximum_pool_alias_error_is_bounded_and_next_provider_context_and_catal
     let mut offset = 0;
     let mut seen = Vec::new();
     loop {
+        // Explicit deterministic source compaction keeps this catalog fixture
+        // independent of DMI-038. No last-16 history eviction is permitted.
+        let snapshot = s.snapshot(&r).await.unwrap();
+        let end = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .unwrap()
+            .id;
+        let source = s.compaction_source(&r, end).await.unwrap();
+        s.compact_context(
+            &format!("models-summary-{offset}"),
+            source.basis,
+            "Prior model catalog fixture pages".into(),
+            demi_core::context::SummaryMetadata {
+                provenance: "fixture/manual".into(),
+                model: None,
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
         push(
             &shared,
             json!({"name":"task_models","args":{"offset":offset}}),

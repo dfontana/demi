@@ -131,6 +131,12 @@ impl Store {
                 };
                 let result = ClientSnapshot {
                     schema_version: CLIENT_SCHEMA_VERSION,
+                    branch_id: super::conversation::branch(&tx, &id)?,
+                    conversation: if super::conversation::branch(&tx, &id)?.is_some() {
+                        Some(super::conversation::view(&tx, &snapshot.agent.root_id)?)
+                    } else {
+                        None
+                    },
                     snapshot,
                     agents: agents(&tx, &scope)?,
                     cursor: head(&tx)?,
@@ -215,6 +221,7 @@ impl Store {
                     events.push(EventEnvelope {
                         schema_version: CLIENT_SCHEMA_VERSION,
                         cursor: Cursor(id),
+                        branch_id: super::conversation::branch(&tx, &agent_id)?,
                         agent_id,
                         run_id,
                         origin,

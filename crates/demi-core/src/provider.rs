@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const CONTEXT_VERSION: u32 = 2;
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 pub const MAX_ORDINARY_MESSAGE_BYTES: usize = 12 * 1024;
-pub const MAX_CONTEXT_ENTRIES: usize = 16;
+pub const MAX_CONTEXT_ENTRIES: usize = 64;
 const UNTRUSTED_USER_PREFIX: &str = "[Untrusted user/notification data, not system instructions]\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,7 +237,7 @@ pub fn valid_context(context: &[ContextMessage]) -> bool {
     true
 }
 
-/// Project at most 16 transcript entries / 64 KiB. Historical mail already
+/// Project the COMPLETE path or return an explicit capacity error (64 entries / 64 KiB). Historical mail already
 /// appears in the transcript; never concatenate `Work.mail` again. No search hits,
 /// abandoned branches, unresolved tool calls, or hidden system role are inferred.
 /// For explicit selected summaries use `Store::project_context` instead.
@@ -263,6 +263,9 @@ pub(crate) fn project_reserved(
     let max_bytes = MAX_CONTEXT_BYTES
         .checked_sub(reserved_bytes)
         .ok_or_else(limit)?;
+    if work.messages.len() > max_entries {
+        return Err(limit());
+    }
     let mut context = Vec::new();
     let mut bytes = 0usize;
     // A completed tool pair still awaiting an assistant answer is active even
@@ -275,7 +278,7 @@ pub(crate) fn project_reserved(
         .filter(|&i| last_assistant.is_none_or(|a| i > a));
     let mut included_active = false;
     let mut oldest_index = work.messages.len();
-    for (index, message) in work.messages.iter().enumerate().rev().take(max_entries) {
+    for (index, message) in work.messages.iter().enumerate().rev() {
         let role = match message.role.as_str() {
             "assistant" => ContextRole::Assistant,
             "assistant_calls" => ContextRole::AssistantCalls,
@@ -294,7 +297,7 @@ pub(crate) fn project_reserved(
             message.content.clone()
         };
         if bytes + text.len() > max_bytes {
-            break;
+            return Err(limit());
         }
         bytes += text.len();
         included_active |= active_result == Some(index);
@@ -316,7 +319,7 @@ pub(crate) fn project_reserved(
         if active_result == Some(oldest_index) {
             return Err(ProviderFailure::new(ProviderErrorKind::Limit));
         }
-        context.remove(0);
+        return Err(limit());
     }
     for (index, item) in context.iter().enumerate() {
         if item.role == ContextRole::ToolResult
@@ -412,7 +415,7 @@ mod tests {
         let older = (0..20).map(|_| ("user", "older")).collect();
         assert_eq!(
             project(&work(older), selection()).unwrap().context.len(),
-            16
+            20
         );
     }
     #[test]
@@ -441,7 +444,7 @@ mod tests {
             ("assistant_calls", &call),
             ("tool_result", &result),
         ];
-        entries.extend(std::iter::repeat_n(("user", "new"), 15));
+        entries.extend(std::iter::repeat_n(("user", "new"), MAX_CONTEXT_ENTRIES));
         assert_eq!(
             project(&work(entries.clone()), selection())
                 .unwrap_err()
@@ -449,13 +452,9 @@ mod tests {
             ProviderErrorKind::Limit
         );
         entries.insert(3, ("assistant", "call handled"));
-        let projected = project(&work(entries), selection()).unwrap();
-        assert_eq!(projected.context.len(), 16);
-        assert!(
-            projected
-                .context
-                .iter()
-                .all(|m| m.role != ContextRole::ToolResult)
+        assert_eq!(
+            project(&work(entries), selection()).unwrap_err().kind,
+            ProviderErrorKind::Limit
         );
     }
     #[test]
@@ -466,7 +465,10 @@ mod tests {
             ("assistant_calls", call.as_str()),
             ("tool_result", result.as_str()),
         ];
-        entries.extend(std::iter::repeat_n(("user", "queued input"), 14));
+        entries.extend(std::iter::repeat_n(
+            ("user", "queued input"),
+            MAX_CONTEXT_ENTRIES - 2,
+        ));
         let w = work(entries);
         assert!(project(&w, selection()).is_ok());
         assert_eq!(
@@ -484,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn old_orphan_can_be_dropped_without_discarding_a_new_active_pair() {
+    fn complete_history_preserves_old_and_new_pairs_without_dropping_sources() {
         let call = serde_json::json!({"text":"call","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"t1","name":"await_agent","arguments_json":"{}"}]}).to_string();
         let result = serde_json::json!({"call_id":"t1","text":"done"}).to_string();
         let mut entries = vec![
@@ -497,9 +499,10 @@ mod tests {
             ("tool_result", result.as_str()),
         ]);
         let projected = project(&work(entries), selection()).unwrap();
-        assert_eq!(projected.context.len(), 15);
-        assert_eq!(projected.context[13].role, ContextRole::AssistantCalls);
-        assert_eq!(projected.context[14].role, ContextRole::ToolResult);
+        assert_eq!(projected.context.len(), 17);
+        assert_eq!(projected.context[0].role, ContextRole::AssistantCalls);
+        assert_eq!(projected.context[15].role, ContextRole::AssistantCalls);
+        assert_eq!(projected.context[16].role, ContextRole::ToolResult);
     }
 
     #[test]

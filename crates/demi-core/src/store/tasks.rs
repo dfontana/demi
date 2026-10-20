@@ -205,6 +205,7 @@ impl Store {
         let agent = agent.to_owned();
         self.db.call_raw(move |db| -> Result<()> {
             ensure!(get_agent(db, &agent)?.root_id == root, "input target is outside this conversation");
+            ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM agent_branches b JOIN conversation_sessions s ON s.branch_id=b.branch_id WHERE b.agent_id=?1 AND s.root_id=?2)",params![agent,root],|r|r.get::<_,bool>(0))?,"history is not an input target");
             db.execute("INSERT INTO task_input_targets VALUES (?1,?2) ON CONFLICT(root_id) DO UPDATE SET agent_id=?2", params![root,agent])?;
             Ok(())
         }).await?
@@ -214,7 +215,7 @@ impl Store {
         check_policy(self, policy)?;
         let root = policy.root.clone();
         self.db.call_raw(move |db| -> Result<_> {
-            Ok(db.query_row("SELECT t.agent_id FROM task_input_targets t JOIN agents a ON a.id=t.agent_id WHERE t.root_id=?1 AND a.root_id=?1", [&root], |r| r.get(0)).optional()?.unwrap_or(root))
+            Ok(db.query_row("SELECT t.agent_id FROM task_input_targets t JOIN agents a ON a.id=t.agent_id JOIN agent_branches b ON b.agent_id=a.id JOIN conversation_sessions s ON s.root_id=t.root_id AND s.branch_id=b.branch_id WHERE t.root_id=?1 AND a.root_id=?1", [&root], |r| r.get(0)).optional()?.unwrap_or(db.query_row("SELECT b.foreground_id FROM conversation_branches b JOIN conversation_sessions s ON s.branch_id=b.id WHERE s.root_id=?1",[&root],|r|r.get(0))?))
         }).await?
     }
 
@@ -288,6 +289,7 @@ pub(super) fn record_at(
     row.map(|(role, model, assigned_by, call_id, origin)| {
         Ok(TaskRecord {
             agent_id: agent.into(),
+            branch_id: super::conversation::branch(db, agent)?.context("missing task branch")?,
             task_epoch: epoch,
             task_attempt: attempt,
             role: serde_json::from_str(&role)?,
@@ -328,16 +330,19 @@ fn status(tx: &Transaction<'_>, actor: &Agent, call: &ProposedToolCall) -> Resul
                 && query.task_attempt.is_some_and(|v| v > 0)),
         "invalid_arguments"
     );
-    let mut stmt = tx.prepare("SELECT id,state,task_epoch,task_attempt FROM agents WHERE root_id=?1 AND parent_id IS NOT NULL AND (?2 IS NULL OR id=?2) ORDER BY rowid LIMIT 33 OFFSET ?3")?;
+    let mut stmt = tx.prepare("SELECT id,state,task_epoch,task_attempt FROM agents WHERE root_id=?1 AND parent_id IS NOT NULL AND id IN (SELECT agent_id FROM agent_branches WHERE branch_id=(SELECT branch_id FROM agent_branches WHERE agent_id=?4)) AND (?2 IS NULL OR id=?2) ORDER BY rowid LIMIT 33 OFFSET ?3")?;
     let rows = stmt
-        .query_map(params![actor.root_id, query.worker_id, query.offset], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?
+        .query_map(
+            params![actor.root_id, query.worker_id, query.offset, actor.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let current = limits(tx, &actor.root_id)?;
     let mut out = json!({"tasks":[],"limits":current,"next_offset":null});
@@ -424,6 +429,9 @@ pub(super) fn apply(
     if call.name == "task_status" {
         return Ok(Some(status(tx, actor, call)?));
     }
+    if super::conversation::draining(tx, &actor.id)? {
+        return Ok(Some(json!({"error":"branch_draining","guidance":"No new tasks or delegation while activation waits for admitted attempts."}).to_string()));
+    }
     let assignments = crate::tasks::assignments(call)?;
     ensure!(
         assignments.len() == dispatch.models.len()
@@ -463,6 +471,7 @@ pub(super) fn apply(
             let target = delegation::model_agent(tx, id, "child_required")?;
             ensure!(
                 target.parent_id.as_deref() == Some(&actor.id)
+                    && super::conversation::same_branch(tx, &actor.id, &target.id)?
                     && target.state == AgentState::Idle
                     && reused.insert(id),
                 "invalid_arguments"

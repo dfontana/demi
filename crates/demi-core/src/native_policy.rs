@@ -135,6 +135,8 @@ impl NativePolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeTaskContext {
     pub root_id: String,
+    pub branch_id: String,
+    pub activation_epoch: i64,
     pub agent_id: String,
     pub run_id: String,
     pub generation: i64,
@@ -279,6 +281,8 @@ pub(crate) fn valid_arguments(call: &ProposedToolCall) -> bool {
                         | "root_id"
                         | "run_id"
                         | "generation"
+                        | "branch_id"
+                        | "activation_epoch"
                         | "scope"
                         | "authority"
                         | "max_workers"

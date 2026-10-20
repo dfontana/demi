@@ -6,6 +6,7 @@ compile_error!("Only Linux and macOS are supported.");
 
 pub mod client;
 pub mod context;
+pub mod conversation;
 pub mod managed_workspace;
 pub mod model;
 pub mod native;

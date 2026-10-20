@@ -1950,10 +1950,7 @@ async fn runtime_advisor_full_entry_history_reserves_guidance_and_preserves_acti
     s.finish_native_tool(&d, Some(NativeToolResult::Output("{}".into())))
         .await
         .unwrap();
-    assert_eq!(
-        s.snapshot(&c).await.unwrap().messages.len(),
-        demi_core::MAX_CONTEXT_ENTRIES
-    );
+    assert_eq!(s.snapshot(&c).await.unwrap().messages.len(), 16);
     let provider = Arc::new(FixtureProvider::new(&r, false));
     let runtime = Runtime::start_with_native_policy(
         s.clone(),
@@ -1974,7 +1971,7 @@ async fn runtime_advisor_full_entry_history_reserves_guidance_and_preserves_acti
     let requests = provider.requests.lock().unwrap();
     let context = &requests[0].context;
     assert!(demi_core::valid_context(context));
-    assert_eq!(context.len(), demi_core::MAX_CONTEXT_ENTRIES);
+    assert_eq!(context.len(), 17); // Full path plus guidance; no historical entry discarded.
     assert!(
         context
             .last()
@@ -2058,23 +2055,34 @@ async fn runtime_advisor_near_byte_limit_reserves_guidance_before_projection() {
     runtime.shutdown().await.unwrap();
     assert_eq!(
         (settled, provider.calls.load(Ordering::SeqCst)),
-        (AgentState::Idle, 1)
+        (AgentState::NeedsAttention, 0)
     );
-    let requests = provider.requests.lock().unwrap();
-    let context = &requests[0].context;
-    assert!(demi_core::valid_context(context));
-    assert!(context.last().unwrap().text.starts_with(guidance));
-    assert!(context[context.len() - 2].text.ends_with(&latest));
-    assert!(context.iter().map(|m| m.text.len()).sum::<usize>() <= demi_core::MAX_CONTEXT_BYTES);
-    assert!(
-        context.len() < before.messages.len() + 2,
-        "history must make room for guidance"
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        s.snapshot(&c)
+            .await
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content,
+        latest
     );
+    let effects = s.invocations(&c, 0, 100).await.unwrap();
+    assert!(effects.iter().any(|i| {
+        i.provider_turn
+            .as_ref()
+            .and_then(|p| p.error.as_ref())
+            .is_some_and(|e| e.kind == demi_core::ProviderErrorKind::Limit)
+    }));
 }
 
 #[tokio::test]
 async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or_fails_closed() {
-    for suffix_entries in [14, 15] {
+    for suffix_entries in [
+        demi_core::MAX_CONTEXT_ENTRIES - 2,
+        demi_core::MAX_CONTEXT_ENTRIES - 1,
+    ] {
         let s = Store::memory().await.unwrap();
         let r = root(&s, "r").await;
         let c = child(&s, &r, "advisor").await;
@@ -2120,19 +2128,19 @@ async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or
         .await
         .unwrap();
         p.activate();
-        let wanted = if suffix_entries == 14 {
+        let wanted = if suffix_entries == demi_core::MAX_CONTEXT_ENTRIES - 2 {
             AgentState::Idle
         } else {
             AgentState::NeedsAttention
         };
         wait_state(&s, &c, wanted).await;
         runtime.shutdown().await.unwrap();
-        if suffix_entries == 14 {
+        if suffix_entries == demi_core::MAX_CONTEXT_ENTRIES - 2 {
             assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
             let requests = provider.requests.lock().unwrap();
             let context = &requests[0].context;
             assert!(demi_core::valid_context(context));
-            assert_eq!(context.len(), 16);
+            assert_eq!(context.len(), demi_core::MAX_CONTEXT_ENTRIES);
             assert_eq!(context[0].role, demi_core::ContextRole::Summary);
             let projected: demi_core::context::ContextSummary = serde_json::from_str(
                 context[0]
@@ -2142,9 +2150,13 @@ async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or
             )
             .unwrap();
             assert_eq!(projected, summary);
-            assert!(context[1..15].iter().all(|m| m.text.ends_with("task")));
             assert!(
-                context[15]
+                context[1..context.len() - 1]
+                    .iter()
+                    .all(|m| m.text.ends_with("task"))
+            );
+            assert!(
+                context[context.len() - 1]
                     .text
                     .starts_with(NativeRole::Advisor.instruction().unwrap())
             );

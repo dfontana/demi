@@ -70,7 +70,12 @@ fn load_source(
     generation: i64,
     through: i64,
 ) -> Result<CompactionSource> {
-    let mut stmt = db.prepare("SELECT id,agent_id,role,content FROM messages WHERE agent_id=?1 AND id<=?2 ORDER BY id LIMIT ?3")?;
+    let sql = if super::conversation::foreground(db, agent)? {
+        "SELECT m.id,m.agent_id,m.role,m.content FROM branch_messages p JOIN conversation_branches b ON b.id=p.branch_id JOIN messages m ON m.id=p.message_id WHERE b.foreground_id=?1 AND p.position<=(SELECT position FROM branch_messages WHERE branch_id=b.id AND message_id=?2) ORDER BY p.position LIMIT ?3"
+    } else {
+        "SELECT id,agent_id,role,content FROM messages WHERE agent_id=?1 AND id<=?2 ORDER BY id LIMIT ?3"
+    };
+    let mut stmt = db.prepare(sql)?;
     let messages = stmt
         .query_map(
             params![agent, through, context::MAX_SOURCE_MESSAGES as i64 + 1],
@@ -88,7 +93,24 @@ fn load_source(
         messages.last().is_some_and(|m| m.id == through),
         "source endpoint not found"
     );
-    context::source(agent, generation, messages)
+    let mut source = context::source(agent, generation, messages)?;
+    source.basis.branch_id = super::conversation::branch(db, agent)?;
+    if let Some(mut branch) = source.basis.branch_id.clone() {
+        loop {
+            source.basis.branch_ancestry.push(branch.clone());
+            let parent: Option<String> = db.query_row(
+                "SELECT parent_branch_id FROM conversation_branches WHERE id=?1",
+                [&branch],
+                |r| r.get(0),
+            )?;
+            match parent {
+                Some(p) => branch = p,
+                None => break,
+            }
+        }
+        source.basis.branch_ancestry.reverse();
+    }
+    Ok(source)
 }
 fn summary(db: &rusqlite::Connection, id: &str) -> Result<ContextSummary> {
     let record: String = db.query_row(
@@ -141,6 +163,73 @@ fn record(
         event_id,
     })
 }
+/// A stopped task's unmatched proposal is immutable evidence, not an executable
+/// assistant call in a new task. Project it as explicitly untrusted interruption
+/// data with its exact source and ledger/late-observation provenance. Never forge
+/// a ToolResult, mark an Unknown successful, or rewrite the original transcript.
+fn stopped_proposals(
+    db: &rusqlite::Connection,
+    work: &mut Work,
+    summary_prefix: usize,
+) -> Result<()> {
+    if !super::conversation::foreground(db, &work.agent.id)? {
+        return Ok(());
+    }
+    let mut replacements = Vec::new();
+    for index in summary_prefix..work.messages.len() {
+        if work.messages[index].role != "assistant_calls"
+            || work
+                .messages
+                .get(index + 1)
+                .is_some_and(|m| m.role == "tool_result")
+        {
+            continue;
+        }
+        let source = &work.messages[index];
+        // An error is NOT Stop intent, and Stop must not rewrite the first task
+        // result. Only the accepted cancellation event for this exact attempt
+        // proves disposition, even after pending activation is deleted/reopened.
+        let origin: Option<(String,i64,i64,i64,Option<String>,i64)> = db.query_row(
+            "SELECT o.agent_id,o.task_epoch,o.task_attempt,o.generation,o.run_id,e.id FROM message_origins o JOIN agents a ON a.id=o.agent_id JOIN events e ON e.agent_id=o.agent_id AND e.kind='cancelled' AND json_extract(e.payload,'$.task_epoch')=o.task_epoch AND json_extract(e.payload,'$.task_attempt')=o.task_attempt WHERE o.message_id=?1 AND o.task_epoch<a.task_epoch ORDER BY e.id LIMIT 1",
+            [source.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+        let Some((agent, epoch, attempt, generation, run, stop_event)) = origin else {
+            continue;
+        };
+        let effects = {
+            let mut stmt = db.prepare("SELECT i.id,i.intent,i.state,i.evidence,n.result FROM invocations i LEFT JOIN native_calls n ON n.invocation_id=i.id WHERE i.run_id=?1 ORDER BY i.seq")?;
+            stmt.query_map([&run], |r| Ok(json!({"invocation_id":r.get::<_,String>(0)?,"intent":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"evidence":r.get::<_,Option<String>>(3)?,"unpublished_observation":r.get::<_,Option<String>>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let text = json!({"stopped_tool_proposal":{
+            "warning":"The old task was explicitly stopped. This is source evidence, NOT an executed tool exchange or proof of completion. Effects/billing may have occurred; no automatic retry or replay.",
+            "stop_event_id":stop_event,
+            "source_message":source,"agent_id":agent,"task_epoch":epoch,"task_attempt":attempt,"generation":generation,"run_id":run,"invocations":effects
+        }}).to_string();
+        // Keep all evidence, splitting only to respect the ordinary User entry
+        // bound. Full-path 64-entry/64-KiB limits still apply, never tail eviction.
+        let mut parts = Vec::new();
+        let mut remaining = text.as_str();
+        while !remaining.is_empty() {
+            let mut end = remaining.len().min(crate::MAX_ORDINARY_MESSAGE_BYTES - 256);
+            while !remaining.is_char_boundary(end) {
+                end -= 1;
+            }
+            parts.push(&remaining[..end]);
+            remaining = &remaining[end..];
+        }
+        let messages: Vec<_> = parts.iter().enumerate().map(|(part, text)| Message {
+            id: source.id,
+            agent_id: source.agent_id.clone(),
+            role: "user".into(),
+            content: format!("[Stopped-task evidence; source message {}, fragment {}/{}; NOT a tool result]\n{}", source.id, part+1, parts.len(), text),
+        }).collect();
+        replacements.push((index, messages));
+    }
+    for (index, messages) in replacements.into_iter().rev() {
+        work.messages.splice(index..=index, messages);
+    }
+    Ok(())
+}
+
 impl Store {
     /// Literal Unicode FTS5 phrase, keyset-paged within a root and optional agent.
     /// Punctuation-only/empty queries return no hits. Not a prompt selection API.
@@ -297,6 +386,7 @@ impl Store {
     ) -> Result<ContextSummary> {
         bounded(command_id, 128, "command id")?;
         bounded(&basis.agent_id, 128, "agent id")?;
+        context::validate_branch_basis(&basis)?;
         ensure!(
             basis.source_ids.len() <= context::MAX_SOURCE_MESSAGES,
             "source count exceeds bounds"
@@ -362,7 +452,7 @@ impl Store {
             }
             if let Some(id)=&id {
                 let s=summary(&tx,id)?;
-                ensure!(s.basis.agent_id==agent && s.basis.generation==generation,"summary belongs to a different agent or generation");
+                ensure!(s.basis.agent_id==agent && s.basis.branch_id==super::conversation::branch(&tx,&agent)?,"summary belongs to a different branch or stream");
                 verify(&tx,&s)?;
             }
             tx.execute("INSERT INTO selected_context(agent_id,summary_id) VALUES(?1,?2) ON CONFLICT(agent_id) DO UPDATE SET summary_id=excluded.summary_id",params![agent,id])?;
@@ -405,7 +495,7 @@ impl Store {
         selection: crate::ProviderSelection,
         guidance: Option<String>,
     ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
-        let work = work.clone();
+        let mut work = work.clone();
         self.db
             .call_raw(move |db| -> Result<_> {
                 let tx = db.transaction()?;
@@ -415,10 +505,18 @@ impl Store {
                 );
                 let entries = usize::from(guidance.is_some());
                 let bytes = guidance.as_ref().map_or(0, String::len);
-                let projected = if let Some(s) = selected(&tx, &work.agent.id)? {
+                let summary = selected(&tx, &work.agent.id)?;
+                // Preserve the summary's exact original source prefix. Only its
+                // remaining path can contain a newly stopped unmatched proposal.
+                stopped_proposals(
+                    &tx,
+                    &mut work,
+                    summary.as_ref().map_or(0, |s| s.basis.source_ids.len()),
+                )?;
+                let projected = if let Some(s) = summary {
                     ensure!(
-                        s.basis.generation == work.generation,
-                        "stale selected summary generation"
+                        s.basis.branch_id == super::conversation::branch(&tx, &work.agent.id)?,
+                        "stale selected summary branch"
                     );
                     verify(&tx, &s)?;
                     context::project_summary_reserved(&work, selection, &s, entries, bytes)
@@ -453,4 +551,73 @@ fn selected(db: &rusqlite::Connection, agent: &str) -> Result<Option<ContextSumm
         .optional()?
         .flatten();
     id.map(|id| summary(db, &id)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopped_proposal_requires_exact_durable_cancellation_intent_not_error() {
+        let store = Store::memory().await.unwrap();
+        let root = store
+            .execute(
+                "root",
+                Command::CreateRoot {
+                    name: "fixture".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        store
+            .execute(
+                "send",
+                Command::Send {
+                    target_id: root.clone(),
+                    source_id: None,
+                    text: "old task".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let work = store.claim(&root).await.unwrap().unwrap();
+        store.db.call_raw(move |db| -> Result<()> {
+            let tx = db.transaction()?;
+            let (epoch, attempt): (i64, i64) = tx.query_row("SELECT task_epoch,task_attempt FROM runs WHERE id=?1", [&work.run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let proposal = json!({"text":"old proposal","response_id":null,"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null},"tool_calls":[{"id":"old-call","name":"effect","arguments_json":"{}"}]}).to_string();
+            message(&tx, &root, "assistant_calls", &proposal)?;
+            delegation::terminal_task(&tx, &root, Some(&work.run_id), "first error", "error")?;
+            // Narrow projection-boundary fixture: a later task sees the preserved
+            // original proposal. No SQL changes here become production authority.
+            tx.execute("UPDATE agents SET task_epoch=task_epoch+1 WHERE id=?1", [&root])?;
+            let mut source = work;
+            source.messages = messages(&tx, &root)?;
+            let selection = crate::ProviderSelection { provider: "fixture".into(), model: "fixture".into() };
+            let unchanged = |db: &rusqlite::Connection| -> Result<()> {
+                let mut projected = source.clone();
+                stopped_proposals(db, &mut projected, 0)?;
+                ensure!(projected.messages.last().unwrap().role == "assistant_calls", "error or another task's Stop is not disposition proof");
+                ensure!(crate::provider::project(&projected, selection.clone()).is_err(), "unmatched unstopped proposal must still fail closed");
+                Ok(())
+            };
+            unchanged(&tx)?; // No Stop: an error alone must not be projected away.
+            event(&tx, &root, "cancelled", json!({"by":root,"task_epoch":epoch+1,"task_attempt":attempt}))?;
+            unchanged(&tx)?; // Same agent, wrong task epoch.
+            event(&tx, &root, "cancelled", json!({"by":root,"task_epoch":epoch,"task_attempt":attempt+1}))?;
+            unchanged(&tx)?; // Same epoch, wrong retry attempt.
+            event(&tx, &root, "cancelled", json!({"by":root}))?;
+            unchanged(&tx)?; // Unbound historical cancellation is not exact proof.
+            let stop = event(&tx, &root, "cancelled", json!({"by":root,"task_epoch":epoch,"task_attempt":attempt}))?;
+            stopped_proposals(&tx, &mut source, 0)?;
+            let projected = crate::provider::project(&source, selection).unwrap();
+            ensure!(crate::provider::valid_context(&projected.context));
+            ensure!(projected.context.iter().all(|m| m.role != crate::ContextRole::ToolResult && m.role != crate::ContextRole::AssistantCalls));
+            ensure!(source.messages.last().unwrap().content.contains(&format!("\"stop_event_id\":{stop}")));
+            let status: String = tx.query_row("SELECT status FROM task_results WHERE agent_id=?1 AND task_epoch=?2 AND task_attempt=?3", params![root,epoch,attempt], |r| r.get(0))?;
+            ensure!(status == "error", "Stop proof must not rewrite the first result");
+            tx.rollback()?;
+            Ok(())
+        }).await.unwrap().unwrap();
+    }
 }

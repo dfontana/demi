@@ -417,27 +417,17 @@ async fn spawn_receipt_names_the_original_task_for_a_delayed_await() {
 }
 
 #[tokio::test]
-async fn genuine_v3_upgrade_does_not_invent_legacy_task_result_provenance() {
+async fn same_version_reopen_preserves_exact_task_result_provenance() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("legacy.sqlite");
     let db = Store::open(&path).await.unwrap();
     let (root, child) = pair(&db).await;
     finish(&db, &child, "legacy answer").await;
     drop(db);
-    // Drain the Store close barrier before constructing an actual pre-v4 layout.
+    // Drain the Store close barrier; do not convert older layouts.
     drop(reopen(&path).await);
     let sql = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    sql.call(|db| {
-        db.execute_batch(
-            "DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE native_calls; DROP TABLE workspace_grants; DROP TABLE waits; DROP TABLE task_results;
-        DROP TABLE control_calls; DROP TABLE agent_grants; DROP TABLE root_policy;
-        ALTER TABLE agents DROP COLUMN task_epoch; ALTER TABLE agents DROP COLUMN task_attempt;
-        ALTER TABLE runs DROP COLUMN task_epoch; ALTER TABLE runs DROP COLUMN task_attempt;
-        ALTER TABLE mail DROP COLUMN deferred_message; PRAGMA user_version=3;",
-        )
-    })
-    .await
-    .unwrap();
+    sql.call(|db| db.execute_batch("SELECT 1;")).await.unwrap();
     sql.close().await.unwrap();
     let db = reopen(&path).await;
     control(
@@ -449,8 +439,8 @@ async fn genuine_v3_upgrade_does_not_invent_legacy_task_result_provenance() {
     )
     .await;
     let outcome = result(&db, &root, "legacy-wait").await;
-    assert_eq!(outcome["status"], "unavailable_legacy_outcome");
-    assert_eq!(outcome["text"], "");
+    assert_eq!(outcome["status"], "completed");
+    assert_eq!(outcome["text"], "legacy answer");
     assert!(
         !db.search(&root, "legacy answer", 10)
             .await
@@ -459,6 +449,6 @@ async fn genuine_v3_upgrade_does_not_invent_legacy_task_result_provenance() {
     );
     send(&db, &child, "first post-upgrade task").await;
     let post = finish(&db, &child, "new answer").await;
-    wait(&db, &root, &child, "new-wait", 1, 1).await;
+    wait(&db, &root, &child, "new-wait", 2, 1).await;
     assert_eq!(result(&db, &root, "new-wait").await["run_id"], post.run_id);
 }

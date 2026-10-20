@@ -23,6 +23,7 @@ mod approval_calls;
 mod client;
 mod context;
 mod control_result;
+mod conversation;
 mod delegation;
 mod ledger;
 mod managed_workspace;
@@ -408,7 +409,7 @@ impl Store {
         self.db.call_raw(move |db| -> Result<_> {
             let tx = db.transaction()?;
             let agent = get_agent(&tx, &id)?;
-            if agent.state != AgentState::Ready { return Ok(None); }
+            if agent.state != AgentState::Ready || !conversation::claim_allowed(&tx, &id)? { return Ok(None); }
             if !turn_slot_available(&tx, &agent)? {
                 let reason = if agent.parent_id.is_some() { "child_slot" } else { "root_slot" };
                 delegation::defer_claim(&tx, &id, reason)?;
@@ -507,12 +508,15 @@ impl Store {
 async fn init(db: &Connection, memory: bool) -> Result<()> {
     db.call_raw(move |db| -> Result<()> {
         db.busy_timeout(Duration::from_secs(5))?;
+        // Refuse unrelated/old state before even changing persistent journal mode.
+        // GLOB treats '_' literally, unlike LIKE's single-character wildcard.
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let empty: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type IN ('table','view','index','trigger') AND lower(name) NOT GLOB 'sqlite_*')", [], |r| r.get(0))?;
+        ensure!(version == 11 || (version == 0 && empty), "unsupported flat conversation storage; use new disposable state (no files were deleted)");
         db.pragma_update(None, "foreign_keys", "ON")?;
         if !memory { db.pragma_update(None, "journal_mode", "WAL")?; }
         db.pragma_update(None, "synchronous", "FULL")?;
         let tx = db.transaction()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!((0..=10).contains(&version), "unsupported database schema version {version}");
         if version == 0 {
             tx.execute_batch("\
                 CREATE TABLE agents(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES agents(id), root_id TEXT NOT NULL,
@@ -651,7 +655,9 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         if version < 10 {
             context::migrate(&tx)?;
         }
+        if version == 0 { tx.pragma_update(None, "user_version", 11)?; }
         tx.commit()?;
+        conversation::init(db)?;
         // Ephemeral worker ownership, not durable effect state. Fences can change
         // agents/runs before external cleanup joins; retain their admission identity
         // on this Store's single worker connection without touching the main schema.
@@ -839,6 +845,7 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
                 "INSERT INTO agent_grants(agent_id,can_spawn,remaining_spawns) VALUES (?1,1,1)",
                 [&id],
             )?;
+            conversation::create_root(tx, &id)?;
             Ok((id, "created", json!({"version":1})))
         }
         Command::Spawn {
@@ -877,27 +884,8 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
             Ok((target_id, "steered", json!({"queued": true})))
         }
         Command::Cancel { target_id } => {
-            get_agent(tx, &target_id)?;
-            // The tree is depth-bounded at insertion. Fence every descendant even if already
-            // idle; preserve unconsumed input as evidence for inspection.
-            let ids: Vec<String> = {
-                let mut stmt = tx.prepare("WITH RECURSIVE subtree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN subtree s ON a.parent_id=s.id) SELECT id FROM subtree")?;
-                stmt.query_map([&target_id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            for id in &ids {
-                let run: Option<String> =
-                    tx.query_row("SELECT active_run FROM agents WHERE id=?1", [id], |r| {
-                        r.get(0)
-                    })?;
-                settle_run_invocations(tx, id, true)?;
-                tx.execute("UPDATE runs SET state='cancelled'  WHERE id=(SELECT active_run FROM agents WHERE id=?1)", [id])?;
-                tx.execute("UPDATE agents SET state='cancelled', generation=generation+1, active_run=NULL WHERE id=?1", [id])?;
-                tx.execute("UPDATE mail SET status='pending', run_id=NULL WHERE target_id=?1 AND status='claimed'", [id])?;
-                event(tx, id, "cancelled", json!({"by": target_id}))?;
-                delegation::terminal_task(tx, id, run.as_deref(), "", "cancelled")?;
-            }
-            Ok((target_id, "cancel_subtree", json!({"count": ids.len()})))
+            let count = cancel_subtree(tx, &target_id, false)?;
+            Ok((target_id, "cancel_subtree", json!({"count": count})))
         }
         Command::SubmitTask {
             root_id,
@@ -955,6 +943,56 @@ fn apply_command(tx: &Transaction<'_>, command: Command) -> Result<(String, &'st
     }
 }
 
+/// Stop work with the existing run/effect fences. Conversation activation may
+/// leave an idle foreground alone; workers are fenced even when already idle.
+fn cancel_subtree(
+    tx: &Transaction<'_>,
+    target: &str,
+    preserve_idle_foreground: bool,
+) -> Result<usize> {
+    get_agent(tx, target)?;
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare("WITH RECURSIVE subtree(id) AS (SELECT id FROM agents WHERE id=?1 UNION ALL SELECT a.id FROM agents a JOIN subtree s ON a.parent_id=s.id) SELECT id FROM subtree")?;
+        stmt.query_map([target], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for id in &ids {
+        let agent = get_agent(tx, id)?;
+        if preserve_idle_foreground
+            && id == target
+            && agent.state == AgentState::Idle
+            && conversation::foreground(tx, id)?
+        {
+            continue;
+        }
+        let (run, epoch, attempt): (Option<String>, i64, i64) = tx.query_row(
+            "SELECT active_run,task_epoch,task_attempt FROM agents WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        settle_run_invocations(tx, id, true)?;
+        tx.execute("UPDATE runs SET state='cancelled' WHERE id=(SELECT active_run FROM agents WHERE id=?1)", [id])?;
+        tx.execute("UPDATE agents SET state='cancelled', generation=generation+1, active_run=NULL WHERE id=?1", [id])?;
+        tx.execute(
+            "UPDATE mail SET status='pending', run_id=NULL WHERE target_id=?1 AND status='claimed'",
+            [id],
+        )?;
+        // This accepted cancellation intent is distinct from the immutable FIRST
+        // terminal result (which may already be error). Bind its durable proof to
+        // this exact task attempt, never to the agent's future assignment. The
+        // event and fences commit atomically; rejected/idempotent commands cannot
+        // create or retarget it, and activation may safely remove pending intent.
+        event(
+            tx,
+            id,
+            "cancelled",
+            json!({"by":target,"task_epoch":epoch,"task_attempt":attempt}),
+        )?;
+        delegation::terminal_task(tx, id, run.as_deref(), "", "cancelled")?;
+    }
+    Ok(ids.len())
+}
+
 fn inbound(
     tx: &Transaction<'_>,
     target: &str,
@@ -976,6 +1014,13 @@ fn inbound(
     }
     if source.is_none() && kind == "send" && delegation::owner_input(tx, target, text)? {
         return Ok(());
+    }
+    if source.is_none() {
+        ensure!(
+            !conversation::draining(tx, target)?
+                || (agent.state == AgentState::WaitingInput && kind == "send"),
+            "conversation activation is draining"
+        );
     }
     // Owner input or an explicit host capacity decision starts a new task when
     // idle. Its mail kind preserves provenance. Input while running/parked belongs
@@ -1085,8 +1130,12 @@ fn get_agent(db: &rusqlite::Connection, id: &str) -> Result<Agent> {
     .with_context(|| format!("unknown agent {id}"))
 }
 fn messages(db: &rusqlite::Connection, id: &str) -> Result<Vec<Message>> {
-    let mut stmt =
-        db.prepare("SELECT id,agent_id,role,content FROM messages WHERE agent_id=?1 ORDER BY id")?;
+    let sql = if conversation::foreground(db, id)? {
+        "SELECT m.id,m.agent_id,m.role,m.content FROM branch_messages p JOIN conversation_branches b ON b.id=p.branch_id JOIN messages m ON m.id=p.message_id WHERE b.foreground_id=?1 ORDER BY p.position"
+    } else {
+        "SELECT id,agent_id,role,content FROM messages WHERE agent_id=?1 ORDER BY id"
+    };
+    let mut stmt = db.prepare(sql)?;
     Ok(stmt
         .query_map([id], |r| {
             Ok(Message {

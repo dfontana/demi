@@ -673,7 +673,7 @@ async fn malformed_requests_grant_isolation_and_maximum_bytes() {
 }
 
 #[tokio::test]
-async fn genuine_v7_upgrade_and_failure_rollback_preserve_data() {
+async fn same_version_reopen_and_unsupported_format_preserve_data() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let s = Store::open(&path).await.unwrap();
@@ -681,11 +681,7 @@ async fn genuine_v7_upgrade_and_failure_rollback_preserve_data() {
     s.set_workspace_grant(&id, Some("read")).await.unwrap();
     drop(s);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| {
-        db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; PRAGMA user_version=7;")
-    })
-    .await
-    .unwrap();
+    db.call(|db| db.execute_batch("SELECT 1;")).await.unwrap();
     db.close().await.unwrap();
     let s = reopen(&path).await;
     assert_eq!(
@@ -715,7 +711,7 @@ async fn genuine_v7_upgrade_and_failure_rollback_preserve_data() {
     .await
     .unwrap();
     assert!(
-        format!("{error:#}").contains("approvals already exists"),
+        format!("{error:#}").contains("unsupported flat conversation storage"),
         "{error:#}"
     );
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();

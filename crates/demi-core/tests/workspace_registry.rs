@@ -207,7 +207,7 @@ async fn owner_grant_inspection_is_read_only_and_survives_reopen() {
 }
 
 #[tokio::test]
-async fn v6_upgrade_preserves_agents_and_grants_and_malformed_migration_rolls_back() {
+async fn same_version_reopen_and_unsupported_storage_preserve_agents_and_grants() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store.sqlite");
     let store = Store::open(&path).await.unwrap();
@@ -227,9 +227,7 @@ async fn v6_upgrade_preserves_agents_and_grants_and_malformed_migration_rolls_ba
         .unwrap();
     drop(store);
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.execute_batch("DROP TABLE approval_calls; DROP TABLE approvals; DROP TABLE effect_grants; DROP TABLE workspace_registrations; PRAGMA user_version=6;"))
-        .await
-        .unwrap();
+    db.call(|db| db.execute_batch("SELECT 1;")).await.unwrap();
     db.close().await.unwrap();
     let store = reopen(&path).await;
     assert_eq!(store.snapshot(&agent).await.unwrap().agent.name, "kept");

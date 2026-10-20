@@ -603,7 +603,8 @@ fn apply(
             let child = argument(&child_id)?;
             let target = model_agent(tx, child, "child_required")?;
             ensure!(
-                target.parent_id.as_deref() == Some(&actor.id),
+                target.parent_id.as_deref() == Some(&actor.id)
+                    && super::conversation::same_branch(tx, &actor.id, &target.id)?,
                 "child_required"
             );
             let pending: bool = tx.query_row(
@@ -668,6 +669,7 @@ fn apply(
             )?;
             ensure!(
                 target.root_id == actor.root_id
+                    && super::conversation::same_branch(tx, &actor.id, &target.id)?
                     && ((native && target.id != actor.id)
                         || target.parent_id.as_deref() == Some(&actor.id)
                         || actor.parent_id.as_deref() == Some(&target.id)

@@ -73,7 +73,7 @@ async fn future_schema_is_rejected_without_downgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
-    db.call(|db| db.pragma_update(None, "user_version", 11))
+    db.call(|db| db.pragma_update(None, "user_version", 12))
         .await
         .unwrap();
     db.close().await.unwrap();
@@ -84,14 +84,14 @@ async fn future_schema_is_rejected_without_downgrade() {
     assert!(
         error
             .to_string()
-            .contains("unsupported database schema version 11")
+            .contains("unsupported flat conversation storage")
     );
     let db = tokio_rusqlite::Connection::open(&path).await.unwrap();
     let version: i64 = db
         .call(|db| db.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     db.close().await.unwrap();
 }
 

@@ -426,7 +426,7 @@ async fn stale_or_foreign_source_and_invalid_metadata_do_not_select_or_emit_even
 }
 
 #[tokio::test]
-async fn generation_change_never_uses_stale_summary_and_clear_is_explicit() {
+async fn execution_generation_change_preserves_exact_source_identity_and_clear_is_explicit() {
     let s = Store::memory().await.unwrap();
     let a = root(&s, "a").await;
     let end = answer(&s, &a, "first", "old input", "old answer").await;
@@ -444,7 +444,7 @@ async fn generation_change_never_uses_stale_summary_and_clear_is_explicit() {
     .unwrap();
     let w = s.claim(&a).await.unwrap().unwrap();
     assert_eq!(w.generation, 2);
-    assert!(s.project_context(&w, selection()).await.is_err());
+    assert!(s.project_context(&w, selection()).await.is_ok());
     assert!(
         s.select_context_summary("during-run", &a, 2, None)
             .await
@@ -476,11 +476,12 @@ async fn generation_change_never_uses_stale_summary_and_clear_is_explicit() {
     )
     .await
     .unwrap();
-    assert!(
-        s.select_context_summary("old-after-retry", &a, 4, Some("old-summary"))
-            .await
-            .is_err()
-    );
+    s.select_context_summary("old-after-retry", &a, 4, Some("old-summary"))
+        .await
+        .unwrap();
+    s.select_context_summary("clear-again", &a, 4, None)
+        .await
+        .unwrap();
     let w = s.claim(&a).await.unwrap().unwrap();
     let p = s.project_context(&w, selection()).await.unwrap();
     assert!(p.context.iter().all(|m| m.role != ContextRole::Summary));
@@ -528,12 +529,12 @@ async fn selected_summary_and_suffix_boundaries_never_silently_truncate() {
         )
         .await
         .unwrap();
-    for n in 0..15 {
+    for n in 0..(demi_core::MAX_CONTEXT_ENTRIES - 1) {
         send(&s, &a, &format!("in{n}"), "next").await;
     }
     let w = s.claim(&a).await.unwrap().unwrap();
     let p = s.project_context(&w, selection()).await.unwrap();
-    assert_eq!(p.context.len(), 16);
+    assert_eq!(p.context.len(), demi_core::MAX_CONTEXT_ENTRIES);
     assert_eq!(p.context[0].role, ContextRole::Summary);
     assert!(p.context[0].text.contains(&summary.text));
     let mut over = w.clone();
@@ -760,7 +761,7 @@ async fn active_original_tool_pair_and_deferred_mail_survive_compaction() {
         );
     }
     let mut overloaded = w.clone();
-    for n in 0..20 {
+    for n in 0..demi_core::MAX_CONTEXT_ENTRIES as i64 {
         overloaded.messages.push(Message {
             id: 1000 + n,
             agent_id: a.clone(),
@@ -1066,14 +1067,14 @@ async fn strip_to_v9(path: &Path, malformed: bool) {
     db.close().await.unwrap();
 }
 #[tokio::test]
-async fn v9_migration_backfills_only_transcripts_and_rebuild_repairs_index_loss() {
+async fn same_version_reopen_indexes_only_transcripts_and_rebuild_repairs_index_loss() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v9.db");
     let s = open(&path).await;
     let a = root(&s, "a").await;
     answer(&s, &a, "input", "Unicode café", "saved answer").await;
     drop(s);
-    strip_to_v9(&path, false).await;
+    // Supported current format is reopened without conversion.
     let db = Connection::open(&path).await.unwrap();
     let id = a.clone();
     db.call(move |db| -> tokio_rusqlite::rusqlite::Result<()> {
@@ -1100,7 +1101,7 @@ async fn v9_migration_backfills_only_transcripts_and_rebuild_repairs_index_loss(
     let db = Connection::open(&path).await.unwrap();
     db.call(|db| {
         let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         db.execute(
             "INSERT INTO message_fts(message_fts) VALUES('delete-all')",
             [],

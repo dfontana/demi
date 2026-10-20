@@ -1,7 +1,7 @@
 # DMI-037 — Branch-aware conversation tree
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** Planned
+- **Status:** In progress — implementation exists and final parent-observed Linux validation passes, but DMI-037 is **UNACCEPTED** after fresh independent Sol xhigh round-3 report-only review returned **CHANGES_REQUIRED** with one unresolved MEDIUM finding. See the [final review handoff](../../STATUS.md#dmi-037-final-review-report-only-2026-10-20).
 - **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-032](done/DMI-032-emissary-delegation-and-advisors.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
 
@@ -29,3 +29,23 @@ Use a disposable Store and deterministic worker barriers. Test fork/edit/lateral
 ## Non-goals
 
 No filesystem snapshot/restore, VCS revision checkout, tool replay, effect rollback, automatic worker cancellation, automatic abandoned-branch context injection, or durable branch-to-jj mapping.
+
+## Implementation and final review handoff — unaccepted (2026-10-20)
+
+The source checkpoint is `xmxszsuuksnt` / `456c4395d228`, atop the fixed/accepted DMI-034 base `070a90d14658`. This ticket remains In progress; do not archive it or infer acceptance from passing validation.
+
+The implementation provides durable `{root_id, branch_id, activation_epoch}` fencing, immutable ordered path membership, inert fork-before-USER behavior, active-path-only provider projection, explicit Wait/Stop/Cancel activation with retained host/preparation joins, paused activation, branch-local task/input/model/mail/execution identity, and exact-provenance findings import. `/tree` and double Escape share the foreground-aware tree UI. Conversation navigation does not rewind files, jj, or effects. Storage user_version is 11: only empty new version 0 and current 11 are accepted; nonempty unsupported older formats are rejected with existing data preserved, without migration, conversion, or deletion. The full projection fails explicitly at its 64-entry/64-KiB limit rather than silently evicting a prefix; complete tool-call/result pairs remain paired.
+
+### Review history and unresolved finding
+
+An initial review attempt stopped on usage limits and returned **NO VERDICT**; it is not a numbered round. Round 1 produced four findings, all fixed in its fix round: worker/historical `/import` could execute with a hidden foreground; Stop permanently cancelled the conversation; tree entry from a worker used invalid USER boundaries; nonempty version-0 storage could be modified. Round 2's one finding was fixed in the last allowed fix round: the immutable first terminal result could remain `error`, so `task_results.status='cancelled'` was not proof of Stop. The durable cancellation event now carries exact task epoch/attempt and projection requires that exact Stop proof; first errors, Unknown effects, and old observations are not rewritten.
+
+Fresh independent Sol xhigh round 3 returned **CHANGES_REQUIRED** after two fix rounds. This is final/report-only for this cycle; no third fix round was taken. **R1 — MED (`crates/demi-core/src/store/context.rs:193`):** the stopped-proposal projection additionally requires the originating agent task epoch to advance. This rejects an exact epoch-1/attempt-1 Stop proof when an accepted branch fork inherits the stopped proposal but the old source agent remains at epoch 1. Actual Runtime/public-API reproduction (three runs): delegate two gated workers, enter `request_input`, Stop; worker cancellation appends two USER-role notices after the unmatched proposal. Fork before the second notice succeeds because `store/conversation.rs:246` checks only the immediately preceding message. Explicit activation and Send then leave the new fork `NeedsAttention` with `InvalidRequest`; provider-call count does not advance. The valid branch cannot continue unless the abandoned source advances, which is unacceptable.
+
+The next separate repair must recognize only an **exactly proven stopped ancestral proposal relative to the fresh executing foreground**, preserving branch ancestry, source identity, task epoch/attempt, and exact Stop-event proof. It must not require the source epoch to advance or broaden acceptance to arbitrary errors/interruption. Add a Runtime/public-API regression for fork-before-second-notice; assert exactly one fresh valid provider turn, unchanged original source/results, retained complete pairs, and no fabricated ToolResult or old-work replay. This is the required next action, not a fix made by this documentation handoff.
+
+### Final validation evidence and limits
+
+Parent-observed Linux validation on the source checkpoint passed all six checks: Rust 1.96.1 formatting; strict workspace/all-target Clippy (`-D warnings`); **702 locked workspace tests / 17 ignored**; workspace build; real Unix PTY smoke; and Rust 1.89.0 `demi-core` **301 tests**. Manifest/logs: `/tmp/demi037-final-parent-validation/results.json` and `fmt.log`, `clippy.log`, `workspace.log`, `build.log`, `pty.log`, and `core-msrv.log`; `source-hashes.json` covers 152 source/manifest paths. Earlier 688/289 and 697/296 passes are historical. Passing checks do not clear R1 or accept DMI-037.
+
+No macOS execution/parity, live provider, credentials, external network, real user workspace/database, migration, conversion, or automatic deletion is claimed. DMI-038 remains Planned and must wait for DMI-037's separate repair, fresh review, and full validation. DMI-039 and DMI-042 remain Planned; DMI-015, MVP, and the backlog remain open.

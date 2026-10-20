@@ -19,6 +19,10 @@ pub const SUMMARY_PREFIX: &str =
 #[serde(deny_unknown_fields)]
 pub struct CompactionBasis {
     pub agent_id: String,
+    pub branch_id: Option<String>,
+    /// Ordered root-to-source ancestry; independent of execution generation.
+    pub branch_ancestry: Vec<String>,
+    /// Async execution fence at source capture, NOT immutable source identity.
     pub generation: i64,
     pub source_ids: Vec<i64>,
     pub source_start: i64,
@@ -87,11 +91,10 @@ pub(crate) fn source(
         "compaction must end at an assistant answer, never an active tool pair"
     );
     ensure!(
-        messages.iter().all(|m| m.agent_id == agent_id
-            && matches!(
-                m.role.as_str(),
-                "user" | "assistant" | "assistant_calls" | "tool_result"
-            )),
+        messages.iter().all(|m| matches!(
+            m.role.as_str(),
+            "user" | "assistant" | "assistant_calls" | "tool_result"
+        )),
         "invalid source provenance"
     );
     for (i, m) in messages.iter().enumerate() {
@@ -126,6 +129,8 @@ pub(crate) fn source(
     );
     let basis = CompactionBasis {
         agent_id: agent_id.into(),
+        branch_id: None,
+        branch_ancestry: Vec::new(),
         generation,
         source_start: messages[0].id,
         source_end: messages.last().expect("nonempty").id,
@@ -133,6 +138,23 @@ pub(crate) fn source(
         source_sha256: format!("{:x}", Sha256::digest(canonical)),
     };
     Ok(CompactionSource { basis, messages })
+}
+
+pub(crate) fn validate_branch_basis(basis: &CompactionBasis) -> Result<()> {
+    ensure!(basis.branch_ancestry.len() <= 256, "branch ancestry limit");
+    if let Some(id) = &basis.branch_id {
+        crate::store::bounded(id, 128, "summary branch")?;
+        ensure!(
+            basis.branch_ancestry.last() == Some(id),
+            "invalid summary ancestry"
+        );
+    } else {
+        ensure!(basis.branch_ancestry.is_empty(), "invalid summary ancestry");
+    }
+    for id in &basis.branch_ancestry {
+        crate::store::bounded(id, 128, "summary ancestor")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn summary_text(summary: &ContextSummary) -> Result<String> {
@@ -145,6 +167,7 @@ pub(crate) fn summary_text(summary: &ContextSummary) -> Result<String> {
     }
     let b = &summary.basis;
     crate::store::bounded(&b.agent_id, 128, "source agent id")?;
+    validate_branch_basis(b)?;
     ensure!(
         summary.version == SUMMARY_VERSION
             && summary.revision > 0
@@ -190,19 +213,27 @@ pub(crate) fn project_summary_reserved(
 ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
     let invalid = || crate::ProviderFailure::new(crate::ProviderErrorKind::InvalidRequest);
     let limit = || crate::ProviderFailure::new(crate::ProviderErrorKind::Limit);
-    if summary.basis.agent_id != work.agent.id || summary.basis.generation != work.generation {
+    if summary.basis.agent_id != work.agent.id {
         return Err(invalid());
     }
     let count = summary.basis.source_ids.len();
     if count > work.messages.len() {
         return Err(invalid());
     }
-    let original = source(
+    let mut original = source(
         &work.agent.id,
-        work.generation,
+        summary.basis.generation,
         work.messages[..count].to_vec(),
     )
     .map_err(|_| invalid())?;
+    original
+        .basis
+        .branch_id
+        .clone_from(&summary.basis.branch_id);
+    original
+        .basis
+        .branch_ancestry
+        .clone_from(&summary.basis.branch_ancestry);
     if original.basis != summary.basis {
         return Err(invalid());
     }

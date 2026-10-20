@@ -6,6 +6,7 @@ Uses disposable SQLite/workspace fixtures and Python's standard library only.
 """
 import contextlib
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -22,7 +23,7 @@ import time
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/demi").resolve()
 COMMANDS_WITH_PICKER_INSERT = {
-    "/cancel", "/direct", "/help", "/limits", "/quit", "/resources", "/resume", "/retry", "/root"
+    "/cancel", "/direct", "/help", "/limits", "/quit", "/resources", "/resume", "/retry", "/root", "/tree"
 }
 
 
@@ -30,7 +31,8 @@ class Session:
     def __init__(self, db, *options, cwd):
         self.master, self.slave = pty.openpty()
         self.original = termios.tcgetattr(self.slave)
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        self.width = 120
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, self.width, 0, 0))
         self.output = bytearray()
         fake_home = cwd / ".fake-home"
         fake_config = cwd / ".fake-xdg-config"
@@ -91,7 +93,9 @@ class Session:
     def redraw(self):
         # A real resize forces a complete frame; concatenated incremental terminal
         # writes are not a reliable way to reconstruct unchanged screen cells.
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 121, 0, 0))
+        time.sleep(0.1)
+        self.width = 121 if self.width == 120 else 120
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, self.width, 0, 0))
         self.process.send_signal(signal.SIGWINCH)
 
     def stop(self, sig=None):
@@ -157,6 +161,239 @@ def assert_quiet_while_paused(session, db, root, child, other_root, label):
     assert claimed_count(db, root) == before, f"{label}: selected conversation scheduled while paused"
     assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
     assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
+
+
+def double_escape(session):
+    # Separate events rather than an ambiguous terminal escape-sequence prefix.
+    session.key(b"\x1b")
+    time.sleep(0.08)
+    session.key(b"\x1b")
+    time.sleep(0.08)
+
+
+def conversation_tree_smoke(base):
+    cwd = base / "conversation-tree"
+    cwd.mkdir()
+    marker = cwd / "workspace-marker"
+    marker.write_text("workspace unchanged", encoding="utf-8")
+    db = cwd / "tree.sqlite"
+    session = Session(db, cwd=cwd)
+    try:
+        session.ready()
+        root = session.wait(lambda: scalar(db, "SELECT id FROM agents WHERE id=root_id"), "tree root")
+        for text in ["original first", "original second"]:
+            session.send(text)
+            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content=?", (root, "Echo: " + text)), "tree source reply")
+        original = rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (root,))
+        effects = scalar(db, "SELECT count(*) FROM invocations")
+        double_escape(session)
+        session.redraw()
+        session.wait(lambda: b"Conversationtree" in re.sub(rb"\s+", b"", session.plain_output()), "double Escape opens tree")
+        session.key(b"\x1b[6~")  # select the second USER message
+        session.key(b"f")
+        fork = session.wait(lambda: scalar(db, "SELECT foreground_id FROM conversation_branches WHERE parent_branch_id IS NOT NULL"), "fork creates inert path")
+        assert scalar(db, "SELECT count(*) FROM messages WHERE agent_id=?", (fork,)) == 0
+        assert scalar(db, "SELECT count(*) FROM branch_messages WHERE branch_id=(SELECT branch_id FROM agent_branches WHERE agent_id=?)", (fork,)) == 2
+        assert scalar(db, "SELECT count(*) FROM invocations") == effects
+        session.key(b"\x15edited fork message")  # edit remains UNSENT
+        double_escape(session)
+        session.redraw()
+        session.wait(lambda: b"Conversationtree" in re.sub(rb"\s+", b"", session.plain_output()), "reopen tree before activation")
+        session.key(b"a")
+        session.redraw()
+        session.wait(lambda: b"ACTIVATE:" in session.plain_output(), "explicit Wait Stop Cancel dialog")
+        session.key(b"w")
+        session.wait(lambda: scalar(db, "SELECT b.foreground_id FROM conversation_sessions s JOIN conversation_branches b ON b.id=s.branch_id") == fork, "Wait activates selected conversation")
+        assert scalar(db, "SELECT paused FROM conversation_sessions") == 1
+        assert scalar(db, "SELECT count(*) FROM invocations") == effects
+        # This target is written by App.refresh only after observing the atomic
+        # new branch snapshot. Do not race a deliberate Send with the old token.
+        session.wait(lambda: scalar(db, "SELECT agent_id FROM task_input_targets WHERE root_id=?", (root,)) == fork, "UI observes new paused activation token before send")
+        session.redraw()
+        session.key(b"\r")  # explicit send, not navigation
+        session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: edited fork message'", (fork,)), "edited fork reply after explicit send")
+        effects = scalar(db, "SELECT count(*) FROM invocations")
+        double_escape(session)
+        session.key(b"\x1b[A\r")  # lateral browsing of original path
+        session.redraw()
+        session.wait(lambda: b"HISTORYREAD-ONLY" in re.sub(rb"\s+", b"", session.plain_output()), "history cannot silently become input target")
+        time.sleep(0.3)
+        assert scalar(db, "SELECT count(*) FROM invocations") == effects
+        assert rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (root,)) == original
+        assert marker.read_text(encoding="utf-8") == "workspace unchanged"
+        session.send("/root")
+        session.send("/tree")  # discoverable action uses the same actual navigator
+        time.sleep(0.1)
+        session.key(b"\x1b")
+        time.sleep(0.08)
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
+    session = Session(db, cwd=cwd)
+    try:
+        name = scalar(db, "SELECT name FROM agents WHERE id=?", (fork,)).encode()
+        session.ready(target=name)
+        time.sleep(0.3)
+        assert scalar(db, "SELECT count(*) FROM invocations") == effects
+        assert scalar(db, "SELECT count(*) FROM agents WHERE id=root_id") == 1
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
+
+
+def worker_tree_and_import_smoke(base):
+    cwd = base / "worker-tree-import"
+    cwd.mkdir()
+    marker = cwd / "workspace-marker"
+    marker.write_text("workspace unchanged", encoding="utf-8")
+    db = cwd / "tree.sqlite"
+    root, worker = scripted_demo(db)
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute("UPDATE agents SET name='Demi' WHERE id=?", (root,))
+        connection.commit()
+
+    root_branch = scalar(db, "SELECT branch_id FROM agent_branches WHERE agent_id=?", (root,))
+    worker_messages = rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (worker,))
+    root_messages = rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (root,))
+    root_users = [message for message in root_messages if message[1] == "user"]
+    worker_user = next(message for message in worker_messages if message[1] == "user")
+    assert rows(
+        db,
+        "SELECT message_id FROM branch_messages WHERE branch_id=? AND message_id=?",
+        (root_branch, worker_user[0]),
+    ) == [], "worker transcript is not part of the foreground branch"
+    assert rows(
+        db,
+        "SELECT message_id FROM branch_messages WHERE branch_id=? AND message_id=?",
+        (root_branch, root_users[0][0]),
+    ) == [(root_users[0][0],)]
+    source_result = rows(
+        db,
+        "SELECT status,text,run_id,generation FROM task_results WHERE agent_id=? AND task_epoch=1 AND task_attempt=1",
+        (worker,),
+    )
+    assert len(source_result) == 1
+    source_state = scalar(db, "SELECT state FROM agents WHERE id=?", (worker,))
+    session = Session(db, cwd=cwd)
+    try:
+        session.ready()
+        session.key(b"\t")
+        session.redraw()
+        worker_name = scalar(db, "SELECT name FROM agents WHERE id=?", (worker,)).encode()
+        session.wait(lambda: b"target:" + worker_name in session.plain_output(), "select completed worker input target")
+
+        # Discoverable /tree from a worker must show the foreground branch boundary,
+        # not the worker's unrelated user message.
+        session.send("/tree")
+        session.redraw()
+        session.wait(lambda: b"Conversationtree" in re.sub(rb"\s+", b"", session.plain_output()), "tree from worker opens")
+        session.key(b"f")
+        fork = session.wait(
+            lambda: scalar(db, "SELECT foreground_id FROM conversation_branches WHERE parent_branch_id IS NOT NULL ORDER BY rowid DESC LIMIT 1"),
+            "fork selected foreground user boundary from worker view",
+        )
+        assert scalar(db, "SELECT fork_message_id FROM conversation_branches WHERE foreground_id=?", (fork,)) == root_users[0][0]
+        assert scalar(db, "SELECT count(*) FROM branch_messages WHERE branch_id=(SELECT id FROM conversation_branches WHERE foreground_id=?)", (fork,)) == 0
+        assert scalar(db, "SELECT count(*) FROM messages WHERE agent_id=?", (fork,)) == 0
+        assert scalar(db, "SELECT count(*) FROM invocations") == 1
+        assert rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (root,)) == root_messages
+        assert rows(db, "SELECT id,role,content FROM messages WHERE agent_id=? ORDER BY id", (worker,)) == worker_messages
+        assert scalar(db, "SELECT state FROM agents WHERE id=?", (worker,)) == source_state
+        assert rows(db, "SELECT status,text,run_id,generation FROM task_results WHERE agent_id=? AND task_epoch=1 AND task_attempt=1", (worker,)) == source_result
+        assert scalar(db, "SELECT branch_id FROM conversation_sessions WHERE root_id=?", (root,)) == root_branch
+        assert marker.read_text(encoding="utf-8") == "workspace unchanged"
+
+        # Exercise the other entry point from the same worker. Double Escape must
+        # likewise resolve the branch foreground before the tree is actionable.
+        session.key(b"\x15")
+        session.send("/root")
+        session.key(b"\t")
+        session.redraw()
+        session.wait(lambda: b"target:" + worker_name in session.plain_output(), "return to completed worker before gesture")
+        double_escape(session)
+        session.redraw()
+        session.wait(lambda: b"Conversationtree" in re.sub(rb"\s+", b"", session.plain_output()), "double Escape from worker opens tree")
+        session.key(b"\r")
+        session.redraw()
+        session.send("/resume")
+        session.wait(lambda: b"resumed" in session.plain_output(), "resume active foreground before history import")
+
+        # Select the new branch and try importing a valid completed result from a
+        # historical view. Rejection must preserve the editor and every durable row.
+        session.send("/tree")
+        session.key(b"\x1b[B")
+        session.key(b"\r")
+        session.redraw()
+        session.wait(lambda: b"HISTORYREAD-ONLY" in re.sub(rb"\s+", b"", session.plain_output()), "browse fork as read-only history")
+        messages_before = rows(db, "SELECT id,agent_id,role,content FROM messages ORDER BY id")
+        invocations_before = rows(db, "SELECT id,agent_id,state,intent,outcome FROM invocations ORDER BY id")
+        mail_before = rows(db, "SELECT id,target_id,source_id,kind,content,status,triggering FROM mail ORDER BY id")
+        session_before = rows(db, "SELECT branch_id,epoch,paused,pending_branch,pending_mode FROM conversation_sessions WHERE root_id=?", (root,))
+        activation_events_before = scalar(db, "SELECT count(*) FROM events WHERE kind='conversation_activated'")
+        session.key(b"\x15")
+        import_command = f"/import {worker} 1 1"
+        session.send(import_command)
+        session.redraw()
+        guidance = b"active foreground"
+        session.wait(lambda: guidance in session.plain_output(), "historical import rejected with destination guidance")
+        assert rows(db, "SELECT id,agent_id,role,content FROM messages ORDER BY id") == messages_before
+        assert rows(db, "SELECT id,agent_id,state,intent,outcome FROM invocations ORDER BY id") == invocations_before
+        assert rows(db, "SELECT id,target_id,source_id,kind,content,status,triggering FROM mail ORDER BY id") == mail_before
+        assert rows(db, "SELECT branch_id,epoch,paused,pending_branch,pending_mode FROM conversation_sessions WHERE root_id=?", (root,)) == session_before
+        assert scalar(db, "SELECT count(*) FROM events WHERE kind='conversation_activated'") == activation_events_before
+        assert marker.read_text(encoding="utf-8") == "workspace unchanged"
+
+        # The same exact source import remains available from the active foreground.
+        session.key(b"\x15")
+        session.send("/root")
+        session.send("/resume")
+        before_active_import = scalar(db, "SELECT count(*) FROM invocations")
+        active_session_before = rows(db, "SELECT branch_id,epoch,paused FROM conversation_sessions WHERE root_id=?", (root,))
+        session.send(import_command)
+        session.wait(
+            lambda: scalar(db, "SELECT count(*) FROM invocations") == before_active_import + 1
+            and scalar(db, "SELECT state FROM agents WHERE id=?", (root,)) == "idle",
+            "active foreground import produces exactly one completed provider turn",
+        )
+        imported = rows(
+            db,
+            "SELECT content FROM messages WHERE agent_id=? AND role='user' AND content LIKE '%imported_worker_findings%' ORDER BY id DESC LIMIT 1",
+            (root,),
+        )
+        assert len(imported) == 1
+        provenance = json.loads(imported[0][0])["imported_worker_findings"]
+        assert provenance["worker_id"] == worker
+        assert provenance["task_epoch"] == 1 and provenance["task_attempt"] == 1
+        assert provenance["result"]["run_id"] == source_result[0][2]
+        assert provenance["result"]["text"] == source_result[0][1]
+        assert [message["message_id"] for message in provenance["messages"]] == [row[0] for row in worker_messages]
+        assert rows(db, "SELECT branch_id,epoch,paused FROM conversation_sessions WHERE root_id=?", (root,)) == active_session_before
+        time.sleep(0.3)
+        session.drain()
+        assert scalar(db, "SELECT count(*) FROM invocations") == before_active_import + 1
+        assert scalar(db, "SELECT state FROM agents WHERE id=?", (worker,)) == source_state
+        assert rows(db, "SELECT status,text,run_id,generation FROM task_results WHERE agent_id=? AND task_epoch=1 AND task_attempt=1", (worker,)) == source_result
+        assert marker.read_text(encoding="utf-8") == "workspace unchanged"
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
+
+    session = Session(db, cwd=cwd)
+    try:
+        session.ready()
+        time.sleep(0.3)
+        assert scalar(db, "SELECT count(*) FROM invocations") == 2, "completed imported turn replayed after reopen"
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
 
 
 def main():
@@ -260,6 +497,8 @@ def main():
                     "Ctrl+O reopens preview of the current expanded input",
                 )
                 session.key(b"\x1b")
+                time.sleep(0.08)
+                session.redraw()
                 session.wait(
                     lambda: b"Preview dismissed" in session.plain_output(),
                     "Escape dismisses preview without submitting",
@@ -323,6 +562,7 @@ def main():
             elif sys.platform == "darwin":
                 session.key(b"\x15")
             session.send("/limits")
+            session.redraw()
             session.wait(
                 lambda: b"2" in session.plain_output()
                 and b"3;" in session.plain_output()
@@ -338,10 +578,11 @@ def main():
             )
             assert_quiet_while_paused(session, db, root, child, other_root, "initial open")
             session.send("/direct")
-            session.wait(lambda: b"DIRECT" in session.output, "direct-mode toggle")
+            session.wait(lambda: b"DIRECT" in session.plain_output(), "direct-mode toggle")
             assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
             session.send("/direct")
-            session.wait(lambda: b"Emissary mode restored" in session.output, "emissary-mode restore")
+            session.redraw()
+            session.wait(lambda: b"Emissary mode restored" in session.plain_output(), "emissary-mode restore")
             assert scalar(db, "SELECT state FROM agents WHERE id=?", (child,)) == "ready"
 
             # Tab changes the visible input target. User input (not startup) activates
@@ -385,7 +626,8 @@ def main():
             assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
             # The viewed target persists, but direct mode does not survive reopen.
             session.send("/direct")
-            session.wait(lambda: b"Direct work enabled" in session.output, "direct mode before close")
+            session.redraw()
+            session.wait(lambda: b"Direct work enabled" in session.plain_output(), "direct mode before close")
             session.wait(lambda: scalar(db, "SELECT agent_id FROM task_input_targets WHERE root_id=?", (root,)) == child, "durable viewed input target")
 
             session.send("/quit")
@@ -404,6 +646,7 @@ def main():
             child_name = scalar(db, "SELECT name FROM agents WHERE id=?", (child,)).encode()
             session.ready(target=child_name)
             session.send("/limits")
+            session.redraw()
             session.wait(
                 lambda: b"4;" in session.plain_output() and b"32" in session.plain_output(),
                 "reopened limits command submitted",
@@ -506,8 +749,11 @@ def main():
         finally:
             session.close()
 
+        conversation_tree_smoke(cwd)
+        worker_tree_and_import_smoke(cwd)
+
     print(
-        "PASS: PTY input navigation/targeting, picker-safe /direct and /resume, paused startup, "
+        "PASS: conversation tree/fork unsent edit/explicit paused activation/lateral history/workspace unchanged; PTY input navigation/targeting, picker-safe /direct and /resume, paused startup, "
         "conversation-only scheduling, steering/cancel, crash reopen without replay, and terminal restoration"
     )
 
