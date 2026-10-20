@@ -35,6 +35,7 @@ impl OrdinaryNativeHost {
     pub fn tools(&self) -> Vec<NativeTool> {
         let mut tools = self.files.tools();
         tools.extend(ShellHost::tools());
+        tools.extend(crate::managed_jj::tools());
         tools
     }
 }
@@ -55,7 +56,12 @@ impl NativeTaskHost for OrdinaryNativeHost {
         dispatch: &NativeToolDispatch,
         stop: NativeStop,
     ) -> Result<NativeToolResult> {
-        if dispatch.call().name == "shell" {
+        if matches!(
+            dispatch.call().name.as_str(),
+            "jj_workspace" | "jj_workspace_status"
+        ) {
+            crate::managed_jj::execute(store, dispatch, stop).await
+        } else if dispatch.call().name == "shell" {
             self.shell.execute(store, dispatch, stop).await
         } else {
             self.files.execute(store, dispatch, stop).await

@@ -294,6 +294,7 @@ pub(super) fn record_at(
             model: serde_json::from_str(&model)?,
             execution: execution_at(db, agent, epoch)?
                 .context("missing task execution assignment")?,
+            managed_workspace_id: db.query_row("SELECT workspace_id FROM task_managed_workspaces WHERE agent_id=?1 AND task_epoch=?2", params![agent,epoch], |r| r.get(0)).optional()?,
             assigned_by,
             call_id,
             origin: serde_json::from_str(&origin)?,
@@ -440,7 +441,11 @@ pub(super) fn apply(
         return Ok(Some(json!({"error":"execution_unavailable","guidance":"No tasks accepted. Working directories must be available directories; no launch-directory fallback occurs."}).to_string()));
     }
     for execution in &dispatch.executions {
-        execution.as_ref().expect("validated").validate()?;
+        let execution = execution.as_ref().expect("validated");
+        execution.validate()?;
+        if managed_workspace::check_assignment(tx, &actor.root_id, execution).is_err() {
+            return Ok(Some(json!({"error":"managed_workspace_unavailable","guidance":"No tasks accepted. Managed workspace must be owned, ready, and free of lifecycle mutations. Inspect jj_workspace_status; do not bypass an uncertain operation."}).to_string()));
+        }
     }
     let advisor = call.name == "consult_advisor";
     // Validate the whole batch before any creation. Reuse never retargets busy work.
@@ -566,6 +571,7 @@ pub(super) fn apply(
             "INSERT INTO task_executions VALUES (?1,?2,?3)",
             params![id, epoch, serde_json::to_string(execution)?],
         )?;
+        managed_workspace::assign(tx, &id, epoch, &actor.root_id, execution)?;
         insert_mail(
             tx,
             &id,

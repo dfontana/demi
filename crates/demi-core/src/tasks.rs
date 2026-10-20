@@ -130,6 +130,9 @@ pub struct TaskRecord {
     pub role: crate::native_policy::NativeRole,
     pub model: TaskModel,
     pub execution: TaskExecution,
+    /// Exact managed ownership record, if assigned; inspect jj_workspace_status
+    /// for immutable base/result and original lifecycle provenance.
+    pub managed_workspace_id: Option<String>,
     pub assigned_by: String,
     pub call_id: String,
     /// Frozen assigning run, attempt, generation, and role; never inferred from

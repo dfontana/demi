@@ -120,6 +120,10 @@ pub(super) fn commit(
         Some("invalid_arguments")
     } else if tool.is_none_or(|t| !c.role.allows(t.access)) {
         Some("denied")
+    } else if !matches!(call.name.as_str(), "jj_workspace" | "jj_workspace_status")
+        && !super::managed_workspace::execution_available(tx, &c.execution)?
+    {
+        Some("managed_repository_busy")
     } else {
         None
     };
@@ -147,7 +151,7 @@ pub(super) fn commit(
     Ok(())
 }
 
-fn validate_receipt(
+pub(super) fn validate_receipt(
     tx: &Transaction<'_>,
     run: &NativeRun,
     id: &str,
@@ -481,10 +485,19 @@ impl Store {
         let released = self
             .db
             .call_raw(move |db| -> Result<()> {
-                db.execute(
+                // Retain join provenance across a process restart. Failure to
+                // record it is fail-closed for future managed jj mutations, but
+                // MUST NOT strand a joined worker's ephemeral capacity hold.
+                let joined = db.execute(
+                    "INSERT OR IGNORE INTO managed_jj_joined_users VALUES (?1)",
+                    [&c.run_id],
+                );
+                let released = db.execute(
                     "DELETE FROM temp.effect_worker_holds WHERE run_id=?1 AND agent_id=?2",
                     params![c.run_id, c.agent_id],
-                )?;
+                );
+                released?;
+                joined?;
                 Ok(())
             })
             .await
@@ -518,11 +531,19 @@ impl Store {
             let text=output.map(|o|policy::result_text(o,&call.id));
             let malformed=observed_success && text.as_ref().is_some_and(|t|t==&json!({"error":"limit"}).to_string());
             let publish=!fence_only && live(&tx,&run.context)? && entry.state==InvocationState::Started && text.is_some() && !malformed;
+            // A joined adapter that never finalized its typed intent cannot turn
+            // a subprocess observation (or panic/error) into lifecycle success.
+            super::managed_workspace::interrupt_operation(&tx,&id)?;
             if publish {
-                let state=if observed_success {"succeeded"} else {"failed"};
+                let managed_unknown: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_jj_operations WHERE invocation_id=?1 AND json_extract(record,'$.state')='unknown')",[&id],|r|r.get(0))?;
+                let state=if managed_unknown {"unknown"} else if observed_success {"succeeded"} else {"failed"};
                 tx.execute("UPDATE invocations SET state=?2 WHERE id=?1",params![id,state])?;
                 native::result(&tx,&id,&run.context.agent_id,&call.id,text.as_deref().expect("observed"))?;
                 native::ready(&tx,&run.context.agent_id,&run.context.run_id)?;
+                if managed_unknown {
+                    tx.execute("UPDATE agents SET state='needs_attention' WHERE id=?1",[&run.context.agent_id])?;
+                    delegation::terminal_task(&tx,&run.context.agent_id,Some(&run.context.run_id),"Managed jj operation uncertain; inspect retained observations. No automatic replay.","error")?;
+                }
                 event(&tx,&run.context.agent_id,"native_task_observed",json!({"id":id,"state":state,"published":true}))?;
             } else {
                 if let Some(text)=text {

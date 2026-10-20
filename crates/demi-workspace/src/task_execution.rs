@@ -51,7 +51,7 @@ impl<T> Drop for Joined<T> {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, NativeToolError> {
     let (sender, receiver) = mpsc::sync_channel(1);

@@ -146,93 +146,116 @@ impl NativeTaskHost for ShellHost {
             Ok(arguments) => arguments,
             Err(error) => return Ok(NativeToolResult::Error(error)),
         };
-        if stop.is_requested() {
-            return Ok(NativeToolResult::Error(NativeToolError::Cancelled));
-        }
-        match store.native_tool_live(dispatch).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(NativeToolResult::Error(NativeToolError::Denied)),
-            Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
-        }
-
-        // This join guard is deliberately not a Tokio spawn_blocking handle: dropping
-        // the host future requests process cleanup and synchronously joins the worker.
-        let requested_stop = Arc::new(AtomicU8::new(STOP_NONE));
-        let worker_stop = Arc::clone(&requested_stop);
-        let native_stop = stop.clone();
-        let command = arguments.command;
-        let timeout_seconds = arguments.timeout_seconds;
-        let execution = dispatch.context().execution.clone();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let join = match thread::Builder::new()
-            .name("demi-shell-runner".into())
-            .spawn(move || {
-                let check_stop = || {
-                    if native_stop.is_requested() {
-                        Some(StopRequest::Cancelled)
-                    } else {
-                        stop_request(worker_stop.load(Ordering::Acquire))
-                    }
-                };
-                let result = match crate::task_execution::validate(&execution) {
-                    Ok(cwd) => run_shell_blocking(cwd, &command, timeout_seconds, check_stop),
-                    Err(_) => Err(ShellError::BeforeStart(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "assigned working directory unavailable",
-                    ))),
-                };
-                let _ = sender.send(result);
-            }) {
-            Ok(join) => join,
-            Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
-        };
-        let mut worker = JoinableWorker {
-            join: Some(join),
-            receiver,
-            requested_stop,
-        };
-
-        let mut next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
-        loop {
-            match worker.receiver.try_recv() {
-                Ok(result) => {
-                    if !worker.join() {
-                        return Err(anyhow!("shell worker failed"));
-                    }
-                    return match result {
-                        Ok(result) => Ok(result.into_native_result()),
-                        Err(ShellError::BeforeStart(error)) => {
-                            Ok(NativeToolResult::Error(map_io_error(&error)))
-                        }
-                        Err(ShellError::UnknownOutcome) => {
-                            Err(anyhow!("shell outcome could not be observed"))
-                        }
-                    };
-                }
-                Err(TryRecvError::Disconnected) => {
-                    let joined = worker.join();
-                    if !joined {
-                        return Err(anyhow!("shell worker failed"));
-                    }
-                    return Err(anyhow!("shell worker returned no observation"));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-
-            if stop.is_requested() {
-                worker.request(StopRequest::Cancelled);
-            }
-            if Instant::now() >= next_live_check {
-                next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
-                match store.native_tool_live(dispatch).await {
-                    Ok(true) => {}
-                    Ok(false) => worker.request(StopRequest::Fenced),
-                    Err(_) => worker.request(StopRequest::StoreUnavailable),
-                }
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+        execute_command_at(
+            store,
+            dispatch,
+            stop,
+            dispatch.context().execution.clone(),
+            arguments.command,
+            arguments.timeout_seconds,
+        )
+        .await
     }
+}
+
+/// Shared safe Unix runner for typed harness commands. Callers must build argv
+/// with `quote_argument`, never interpolate unescaped model-built shell strings.
+/// Uses the same descriptor closure, process group, captures and joined workers.
+pub(crate) async fn execute_command_at(
+    store: &Store,
+    dispatch: &NativeToolDispatch,
+    stop: NativeStop,
+    execution: demi_core::tasks::TaskExecution,
+    command: String,
+    timeout_seconds: Option<u64>,
+) -> anyhow::Result<NativeToolResult> {
+    if stop.is_requested() {
+        return Ok(NativeToolResult::Error(NativeToolError::Cancelled));
+    }
+    match store.native_tool_live(dispatch).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(NativeToolResult::Error(NativeToolError::Denied)),
+        Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
+    }
+
+    // This join guard is deliberately not a Tokio spawn_blocking handle: dropping
+    // the host future requests process cleanup and synchronously joins the worker.
+    let requested_stop = Arc::new(AtomicU8::new(STOP_NONE));
+    let worker_stop = Arc::clone(&requested_stop);
+    let native_stop = stop.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let join = match thread::Builder::new()
+        .name("demi-shell-runner".into())
+        .spawn(move || {
+            let check_stop = || {
+                if native_stop.is_requested() {
+                    Some(StopRequest::Cancelled)
+                } else {
+                    stop_request(worker_stop.load(Ordering::Acquire))
+                }
+            };
+            let result = match crate::task_execution::validate(&execution) {
+                Ok(cwd) => run_shell_blocking(cwd, &command, timeout_seconds, check_stop),
+                Err(_) => Err(ShellError::BeforeStart(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "assigned working directory unavailable",
+                ))),
+            };
+            let _ = sender.send(result);
+        }) {
+        Ok(join) => join,
+        Err(_) => return Ok(NativeToolResult::Error(NativeToolError::Unavailable)),
+    };
+    let mut worker = JoinableWorker {
+        join: Some(join),
+        receiver,
+        requested_stop,
+    };
+
+    let mut next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
+    loop {
+        match worker.receiver.try_recv() {
+            Ok(result) => {
+                if !worker.join() {
+                    return Err(anyhow!("shell worker failed"));
+                }
+                return match result {
+                    Ok(result) => Ok(result.into_native_result()),
+                    Err(ShellError::BeforeStart(error)) => {
+                        Ok(NativeToolResult::Error(map_io_error(&error)))
+                    }
+                    Err(ShellError::UnknownOutcome) => {
+                        Err(anyhow!("shell outcome could not be observed"))
+                    }
+                };
+            }
+            Err(TryRecvError::Disconnected) => {
+                let joined = worker.join();
+                if !joined {
+                    return Err(anyhow!("shell worker failed"));
+                }
+                return Err(anyhow!("shell worker returned no observation"));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        if stop.is_requested() {
+            worker.request(StopRequest::Cancelled);
+        }
+        if Instant::now() >= next_live_check {
+            next_live_check = Instant::now() + LIVE_CHECK_INTERVAL;
+            match store.native_tool_live(dispatch).await {
+                Ok(true) => {}
+                Ok(false) => worker.request(StopRequest::Fenced),
+                Err(_) => worker.request(StopRequest::StoreUnavailable),
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+pub(crate) fn quote_argument(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
 }
 
 struct JoinableWorker {

@@ -25,6 +25,7 @@ mod context;
 mod control_result;
 mod delegation;
 mod ledger;
+mod managed_workspace;
 mod native;
 mod native_policy;
 #[cfg(test)]
@@ -655,6 +656,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         // agents/runs before external cleanup joins; retain their admission identity
         // on this Store's single worker connection without touching the main schema.
         tasks::init(db)?;
+        managed_workspace::init(db)?;
         db.execute_batch("CREATE TEMP TABLE effect_worker_holds(
             run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
             root_id TEXT NOT NULL, parent_id TEXT,
@@ -985,6 +987,7 @@ fn inbound(
         )?;
         tx.execute("INSERT INTO task_assignments(agent_id,task_epoch,role,model,assigned_by,call_id,origin) SELECT t.agent_id,a.task_epoch,t.role,t.model,t.assigned_by,t.call_id,t.origin FROM task_assignments t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
         tx.execute("INSERT INTO task_executions SELECT t.agent_id,a.task_epoch,t.execution FROM task_executions t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
+        tx.execute("INSERT INTO task_managed_workspaces SELECT t.agent_id,a.task_epoch,t.workspace_id FROM task_managed_workspaces t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
         if agent.parent_id.is_none() {
             tx.execute(
                 "UPDATE agent_grants SET remaining_spawns=1 WHERE agent_id=?1 AND can_spawn=1",
@@ -1112,6 +1115,30 @@ fn mail(db: &rusqlite::Connection, id: &str, status: &str) -> Result<Vec<Mail>> 
 // Shared admission for new provider turns and explicitly resumed parked effects.
 // Callers perform the state transition in the same transaction as this check.
 fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
+    if agent.parent_id.is_some() {
+        let epoch: i64 = tx.query_row(
+            "SELECT task_epoch FROM agents WHERE id=?1",
+            [&agent.id],
+            |r| r.get(0),
+        )?;
+        let mut execution = tasks::execution_at(tx, &agent.id, epoch)?;
+        // Trusted host-created children may not have bound their inherited pin
+        // yet. Admission must check that same parent context before claiming.
+        if execution.is_none()
+            && let Some(parent) = &agent.parent_id
+        {
+            let parent_epoch: i64 =
+                tx.query_row("SELECT task_epoch FROM agents WHERE id=?1", [parent], |r| {
+                    r.get(0)
+                })?;
+            execution = tasks::execution_at(tx, parent, parent_epoch)?;
+        }
+        if let Some(execution) = execution
+            && !managed_workspace::execution_available(tx, &execution)?
+        {
+            return Ok(false);
+        }
+    }
     // A fenced-but-unjoined preparation still owns this agent, even if the
     // caller requests a new attempt and other worker capacity remains available.
     // Independently dispatched legacy effects retain their existing quota rules.
