@@ -1,9 +1,16 @@
 # DMI-035 — Useful native file tools
 
 - **Phase / priority:** 1 MVP redesign / P0
-- **Status:** In progress
-- **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md)
-- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
+- **Status:** Done — accepted within the bounded ordinary-authority native file-tool contract
+- **Depends on:** [DMI-031](DMI-031-native-tool-trust-policy.md)
+- **Design:** [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../../decisions/0002-durability-and-effects.md), [Architecture](../../ARCHITECTURE.md), [Security](../../SECURITY.md)
+
+## Bounded acceptance — 2026-10-19
+
+Accepted after a fresh independent Sol xhigh review returned exact **CLEAN** in round 3, following two test-only fix rounds. The prior report-only CHANGES_REQUIRED verdict and pagination-cursor/macOS-source-portability findings are preserved in the historical review record below; generated control-character cursors now round-trip, and the shared test/import block remains fail-closed/portable without enabling macOS shell behavior. The repaired-tree review found no production finding.
+
+Parent validation passed all six checks on Rust 1.96.1 / 1.89.0: fmt, strict workspace Clippy, 655 locked workspace tests (17 ignored), workspace build, Unix PTY smoke, and 274 `demi-core` MSRV tests. Evidence and logs: `/tmp/demi-repair-accepted-validation/`. No macOS compile/run or parity, live provider, credential inspection, external-network test, or real-user-workspace/database validation is claimed. This is bounded DMI-035 acceptance, not DMI-015/MVP completion. See the [repair acceptance and remaining work](../../../STATUS.md#bounded-native-repair-acceptance-2026-10-19).
+
 
 ## Deliver
 
@@ -11,14 +18,16 @@ Replace the legacy writer's direct-child, existing-nonempty, 512-byte-only produ
 
 Choose and document stale-edit behavior and how a tool handles changes made by the user between observation and save. Avoid silently clobbering a detected stale target, but do not promise strict filesystem CAS or exactly-once updates. If a result is too large for model context, report explicit truncation and a useful way to inspect more; never claim omitted data was read or returned. The MVP may break old file-tool CLI/API behavior; do not add compatibility shims or migration requirements. Legacy approvals are not authorization for the ordinary-authority replacement.
 
-## Implementation progress — 2026-10-19
+## Historical implementation/review report — 2026-10-19 (CHANGES_REQUIRED; later resolved)
+
+The findings and CHANGES_REQUIRED verdict below are preserved as issued for that review checkpoint. They are historical, not current: the subsequent bounded acceptance above resolved the findings and passed fresh review/validation.
 
 Ordinary native file-tool implementation is present. Earlier FIFO handling and stale-permissions findings were fixed. The final native-adapter report-only review (round 3 after two fix rounds) returned **CHANGES_REQUIRED**; no further fix round was taken. Remaining findings are:
 
 - **R3 — LOW, `native_files.rs:403–419`:** list/search may return a control-character filename cursor such as `a\nz`, then reject that cursor when requesting the next page. Accept generated cursors or consistently skip and disclose such names.
 - **R2 — MED, shared DMI-035/036 source portability:** a portable `native_files` test requires a shell tool even though macOS `ShellHost` deliberately exposes none; Linux-only `MAX_PROPOSAL_BYTES`, `NativeAccess`, and `ToolDefinition` imports also become unused under strict macOS warnings. Gate the assertion/imports; do not enable macOS shell or claim parity. No macOS run occurred.
 
-See [the complete review history, validation, and next action](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress and unaccepted pending a separate bounded repair, fresh adapter review, and parent validation; do not claim integrated DMI-015 completion.
+See [the complete review history, validation, and next action](../../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress and unaccepted pending a separate bounded repair, fresh adapter review, and parent validation; do not claim integrated DMI-015 completion.
 
 ## Acceptance
 

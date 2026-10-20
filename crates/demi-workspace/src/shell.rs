@@ -14,7 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
@@ -42,6 +42,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 #[cfg(test)]
+use std::path::PathBuf;
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_CAPTURE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -66,20 +69,13 @@ const STOP_STORE_UNAVAILABLE: u8 = 3;
 static FORCE_CLOSE_RANGE_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Executes shell commands only in this explicitly assigned directory.
-pub struct ShellHost {
-    cwd: PathBuf,
-}
+/// Executes only in the exact directory carried by the opaque dispatch.
+#[derive(Default)]
+pub struct ShellHost;
 
 impl ShellHost {
-    /// Construct a host for a fixed assigned cwd; model arguments cannot rebind it.
-    pub fn new(cwd: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        let cwd = fs::canonicalize(cwd.into())
-            .map_err(|_| anyhow!("shell working directory unavailable"))?;
-        if !cwd.is_dir() {
-            return Err(anyhow!("shell working directory unavailable"));
-        }
-        Ok(Self { cwd })
+    pub fn new() -> Self {
+        Self
     }
 
     /// Advertise shell as Work only where descriptor closure is verified.
@@ -132,6 +128,14 @@ fn parse_arguments(call: &ProposedToolCall) -> Result<ShellArguments, NativeTool
 
 #[async_trait]
 impl NativeTaskHost for ShellHost {
+    async fn prepare_execution(
+        &self,
+        requested_cwd: Option<&str>,
+        inherited: &demi_core::tasks::TaskExecution,
+    ) -> std::result::Result<demi_core::tasks::TaskExecution, NativeToolError> {
+        crate::task_execution::prepare(requested_cwd, inherited).await
+    }
+
     async fn execute(
         &self,
         store: &Store,
@@ -158,7 +162,7 @@ impl NativeTaskHost for ShellHost {
         let native_stop = stop.clone();
         let command = arguments.command;
         let timeout_seconds = arguments.timeout_seconds;
-        let cwd = self.cwd.clone();
+        let execution = dispatch.context().execution.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let join = match thread::Builder::new()
             .name("demi-shell-runner".into())
@@ -170,7 +174,13 @@ impl NativeTaskHost for ShellHost {
                         stop_request(worker_stop.load(Ordering::Acquire))
                     }
                 };
-                let result = run_shell_blocking(&cwd, &command, timeout_seconds, check_stop);
+                let result = match crate::task_execution::validate(&execution) {
+                    Ok(cwd) => run_shell_blocking(cwd, &command, timeout_seconds, check_stop),
+                    Err(_) => Err(ShellError::BeforeStart(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "assigned working directory unavailable",
+                    ))),
+                };
                 let _ = sender.send(result);
             }) {
             Ok(join) => join,
@@ -1762,9 +1772,15 @@ validate_shell_script scripts/verify.sh
             .await
             .unwrap();
         let cwd = tempfile::tempdir().unwrap();
-        let host = Arc::new(ShellHost::new(cwd.path()).unwrap());
+        let host = Arc::new(ShellHost::new());
         let policy = store
-            .native_policy(&root, ShellHost::tools())
+            .native_policy(
+                &root,
+                ShellHost::tools(),
+                crate::native_tools::OrdinaryNativeHost::execution(cwd.path())
+                    .await
+                    .unwrap(),
+            )
             .await
             .unwrap();
         policy.set_direct_work(true);

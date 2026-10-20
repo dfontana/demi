@@ -247,7 +247,16 @@ async fn missing_durable_pin_after_reopen(reuse: bool) {
     let s = Store::open(&path).await.unwrap();
     let r = root(&s).await;
     let (provider, _, shared) = fixture(false);
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     push(
         &shared,
         json!({"name":"delegate_task","args":{"tasks":[{"name":"worker","prompt":"work","model":{"minimum_context_window":90000}}]}}),
@@ -298,7 +307,16 @@ async fn missing_durable_pin_after_reopen(reuse: bool) {
             .model,
         "pro-next"
     );
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let rt = Runtime::start_with_native_policy(
         s.clone(),
         provider,
@@ -493,7 +511,16 @@ async fn worker_pins_reuse_advisor_escalation_constraints_and_explicit_user_choi
     let (provider, router, shared) = fixture(false);
     let s = Store::open(&path).await.unwrap();
     let r = root(&s).await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     push(
         &shared,
         json!({"name":"delegate_task","args":{"tasks":[{"name":"worker","prompt":"first"}]}}),
@@ -670,7 +697,16 @@ async fn worker_pins_reuse_advisor_escalation_constraints_and_explicit_user_choi
         router.snapshot().effective_default.canonical_id(),
         "openai/pro"
     );
-    let policy = reopened.native_policy(&r, tools()).await.unwrap();
+    let policy = reopened
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let rt = Runtime::start_with_native_policy(
         reopened.clone(),
         fresh,
@@ -748,7 +784,16 @@ async fn maximum_pool_alias_error_is_bounded_and_next_provider_context_and_catal
     );
     let s = Store::memory().await.unwrap();
     let r = root(&s).await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     push(
         &shared,
         json!({"id":call_id,"name":"delegate_task","args":{"tasks":[{"name":"not-accepted","prompt":"work","model":{"model":"shared"}}]}}),

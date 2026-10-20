@@ -225,7 +225,7 @@ async fn selected_skill_tool_runs_through_runtime_receipt_and_returns_provenance
         ))
         .unwrap(),
     );
-    let host = Arc::new(ResourceAwareNativeHost::new(project.path(), resources.clone()).unwrap());
+    let host = Arc::new(ResourceAwareNativeHost::new(resources.clone()));
     let store = demi_core::Store::memory().await.unwrap();
     let owner = store.local_client();
     let root = owner
@@ -249,7 +249,16 @@ async fn selected_skill_tool_runs_through_runtime_receipt_and_returns_provenance
         .await
         .unwrap();
 
-    let policy = store.native_policy(&root, host.tools()).await.unwrap();
+    let policy = store
+        .native_policy(
+            &root,
+            host.tools(),
+            demi_workspace::native_tools::OrdinaryNativeHost::execution(project.path())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(SkillInspectorProvider {
         calls: AtomicUsize::new(0),
@@ -490,7 +499,7 @@ async fn emitted_continuation_json_parses_and_runtime_fetches_the_next_skill_pag
     assert_eq!(escaped["reference_path"], "refs/a\\b\".md");
     assert_eq!(escaped["offset"], 17);
 
-    let host = Arc::new(ResourceAwareNativeHost::new(project.path(), resources).unwrap());
+    let host = Arc::new(ResourceAwareNativeHost::new(resources));
     let store = demi_core::Store::memory().await.unwrap();
     let owner = store.local_client();
     let root = owner
@@ -513,7 +522,16 @@ async fn emitted_continuation_json_parses_and_runtime_fetches_the_next_skill_pag
         )
         .await
         .unwrap();
-    let policy = store.native_policy(&root, host.tools()).await.unwrap();
+    let policy = store
+        .native_policy(
+            &root,
+            host.tools(),
+            demi_workspace::native_tools::OrdinaryNativeHost::execution(project.path())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     policy.activate();
     let provider = Arc::new(ContinuationInspectorProvider {
         calls: AtomicUsize::new(0),
@@ -588,7 +606,7 @@ fn unsupported_resource_workspace_backend_fails_closed_without_disabling_native_
     }));
     assert!(resources.native_tool().is_none());
 
-    let host = ResourceAwareNativeHost::new(project.path(), resources).unwrap();
+    let host = ResourceAwareNativeHost::new(resources);
     let tools = host.tools();
     assert!(tools.iter().any(|tool| tool.definition.name == "read_file"));
     assert!(

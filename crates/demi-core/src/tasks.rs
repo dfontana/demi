@@ -66,12 +66,45 @@ pub struct TaskModelCatalog {
     pub models: Vec<TaskModelOption>,
 }
 
+/// Immutable starting directory for a task epoch (including all linked attempts).
+/// Hosts canonicalize and validate it before admission; core performs no OS I/O.
+/// This is execution context, not confinement or a filesystem identity/CAS claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskExecution {
+    pub cwd: std::path::PathBuf,
+}
+impl TaskExecution {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let cwd = self
+            .cwd
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid execution directory"))?;
+        anyhow::ensure!(
+            self.cwd.is_absolute(),
+            "execution directory must be absolute"
+        );
+        crate::store::bounded(cwd, 1024, "execution directory")?;
+        // Status includes both this pin and the assigning run's execution pin.
+        // Reserve for JSON-in-JSON control results rather than letting escaped
+        // filenames turn an accepted assignment into unreportable metadata.
+        anyhow::ensure!(
+            serde_json::to_vec(&serde_json::to_string(cwd)?)?.len() <= 4096,
+            "execution directory exceeds encoded metadata budget"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAssignment {
     pub name: String,
     pub prompt: String,
     pub worker_id: Option<String>,
+    /// Relative paths resolve against the assigning task, never process cwd.
+    /// Omission inherits the parent, or retains the exact pin when reusing.
+    pub working_directory: Option<String>,
     #[serde(default)]
     pub model: TaskModelRequest,
 }
@@ -96,6 +129,7 @@ pub struct TaskRecord {
     pub task_attempt: i64,
     pub role: crate::native_policy::NativeRole,
     pub model: TaskModel,
+    pub execution: TaskExecution,
     pub assigned_by: String,
     pub call_id: String,
     /// Frozen assigning run, attempt, generation, and role; never inferred from
@@ -106,6 +140,7 @@ pub struct TaskRecord {
 pub(crate) struct TaskDispatch {
     pub run: crate::native_policy::NativeRun,
     pub models: Vec<Result<TaskModel, String>>,
+    pub executions: Vec<Result<TaskExecution, crate::native::NativeToolError>>,
     pub catalog: Option<TaskModelCatalog>,
 }
 
@@ -133,6 +168,9 @@ pub(crate) fn assignments(call: &crate::ProposedToolCall) -> anyhow::Result<Vec<
         crate::store::bounded(&task.prompt, 4096, "task prompt")?;
         if let Some(id) = &task.worker_id {
             crate::store::bounded(id, 128, "worker id")?;
+        }
+        if let Some(cwd) = &task.working_directory {
+            crate::store::bounded(cwd, 1024, "working directory")?;
         }
     }
     Ok(tasks)

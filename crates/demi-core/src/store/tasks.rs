@@ -1,4 +1,7 @@
 //! Receipt-based ordinary-native delegation. Uses existing agents/runs/call pairs.
+#[cfg(test)]
+mod tests;
+
 use super::*;
 use crate::{
     native_policy::{NativePolicy, NativeRole},
@@ -7,11 +10,22 @@ use crate::{
 };
 
 pub(super) fn init(db: &rusqlite::Connection) -> Result<()> {
-    // Current-product storage, with no conversion of legacy grants or tasks.
+    // Execution-assignment storage generation 2. Never reconstruct old cwd from
+    // the reopening process or reinterpret old task/grant rows as authorization.
+    let old_tasks: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='task_assignments') AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='task_executions')", [], |r| r.get(0))?;
+    ensure!(
+        !old_tasks,
+        "unsupported task execution storage; use new disposable state (no files were deleted)"
+    );
     db.execute_batch("CREATE TABLE IF NOT EXISTS task_assignments(
         agent_id TEXT NOT NULL REFERENCES agents(id), task_epoch INTEGER NOT NULL,
         role TEXT NOT NULL, model TEXT NOT NULL, assigned_by TEXT NOT NULL REFERENCES agents(id),
         call_id TEXT NOT NULL, origin TEXT NOT NULL, PRIMARY KEY(agent_id,task_epoch));
+        CREATE TABLE IF NOT EXISTS task_executions(
+            agent_id TEXT NOT NULL REFERENCES agents(id), task_epoch INTEGER NOT NULL,
+            execution TEXT NOT NULL, PRIMARY KEY(agent_id,task_epoch));
+        CREATE TABLE IF NOT EXISTS native_run_contexts(
+            run_id TEXT PRIMARY KEY REFERENCES runs(id), context TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS task_input_targets(root_id TEXT PRIMARY KEY REFERENCES agents(id),
             agent_id TEXT NOT NULL REFERENCES agents(id));
         CREATE TEMP TABLE session_worker_limits(root_id TEXT PRIMARY KEY, concurrent INTEGER NOT NULL, fanout INTEGER NOT NULL);
@@ -43,11 +57,11 @@ pub(super) fn limits(db: &rusqlite::Connection, root: &str) -> Result<Option<Wor
 }
 
 pub(super) fn tools() -> Vec<ToolDefinition> {
-    let assignment = r#"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"worker_id":{"type":"string"},"model":{"type":"object","properties":{"cheap":{"type":"boolean"},"model":{"type":"string"},"thinking":{"type":"string"},"minimum_context_window":{"type":"integer"}},"additionalProperties":false}},"required":["name","prompt"],"additionalProperties":false}"#;
+    let assignment = r#"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"worker_id":{"type":"string"},"working_directory":{"type":"string"},"model":{"type":"object","properties":{"cheap":{"type":"boolean"},"model":{"type":"string"},"thinking":{"type":"string"},"minimum_context_window":{"type":"integer"}},"additionalProperties":false}},"required":["name","prompt"],"additionalProperties":false}"#;
     vec![
         ToolDefinition {
             name: "delegate_task".into(),
-            description: "Assign a batch to new workers or reuse idle direct children. Returns durable receipts immediately, NOT completion. Reuse retains model and role. Ordinary new workers use default/cheap unless the user authorized another eligible model. Fanout counts assignments in this call; waiting/queued records use no active slots. Capacity denial is recoverable: reduce or serialize work; do not repeatedly ask for the same expansion.".into(),
+            description: "Assign a batch to new workers or reuse idle direct children. Returns durable receipts immediately, NOT completion. Reuse retains model, role, and directory. working_directory is resolved against the assigning task; omission inherits its directory for new workers and retains the prior directory on reuse. Directories are ordinary user authority, not sandboxes. Ordinary new workers use default/cheap unless the user authorized another eligible model. Fanout counts assignments in this call; waiting/queued records use no active slots. Capacity denial is recoverable: reduce or serialize work; do not repeatedly ask for the same expansion.".into(),
             parameters_json: format!(r#"{{"type":"object","properties":{{"tasks":{{"type":"array","minItems":1,"maxItems":32,"items":{assignment}}}}},"required":["tasks"],"additionalProperties":false}}"#),
         },
         ToolDefinition {
@@ -62,7 +76,7 @@ pub(super) fn tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_status".into(),
-            description: "Inspect task state, pinned model, assignment provenance, and terminal results without waiting. Query a worker and exact task_epoch/task_attempt for older results. Lists are bounded; follow next_offset. Completion mail is ordered and nontriggering. Foreground awaits return pending rather than parking.".into(),
+            description: "Inspect task state, pinned model/directory, assignment provenance, and terminal results without waiting. Query a worker and exact task_epoch/task_attempt for older results. Lists are bounded; follow next_offset. Completion mail is ordered and nontriggering. Foreground awaits return pending rather than parking.".into(),
             parameters_json: r#"{"type":"object","properties":{"worker_id":{"type":"string"},"task_epoch":{"type":"integer","minimum":1},"task_attempt":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0,"maximum":256}},"additionalProperties":false}"#.into(),
         },
     ]
@@ -230,6 +244,26 @@ impl Store {
     }
 }
 
+pub(super) fn execution_at(
+    db: &rusqlite::Connection,
+    agent: &str,
+    epoch: i64,
+) -> Result<Option<crate::tasks::TaskExecution>> {
+    let text: Option<String> = db
+        .query_row(
+            "SELECT execution FROM task_executions WHERE agent_id=?1 AND task_epoch=?2",
+            params![agent, epoch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    text.map(|s| {
+        let execution: crate::tasks::TaskExecution = serde_json::from_str(&s)?;
+        execution.validate()?;
+        Ok(execution)
+    })
+    .transpose()
+}
+
 pub(super) fn record(db: &rusqlite::Connection, agent: &str) -> Result<Option<TaskRecord>> {
     let identity: Option<(i64, i64)> = db
         .query_row(
@@ -258,6 +292,8 @@ pub(super) fn record_at(
             task_attempt: attempt,
             role: serde_json::from_str(&role)?,
             model: serde_json::from_str(&model)?,
+            execution: execution_at(db, agent, epoch)?
+                .context("missing task execution assignment")?,
             assigned_by,
             call_id,
             origin: serde_json::from_str(&origin)?,
@@ -389,7 +425,8 @@ pub(super) fn apply(
     }
     let assignments = crate::tasks::assignments(call)?;
     ensure!(
-        assignments.len() == dispatch.models.len(),
+        assignments.len() == dispatch.models.len()
+            && assignments.len() == dispatch.executions.len(),
         "invalid_arguments"
     );
     for model in &dispatch.models {
@@ -399,11 +436,22 @@ pub(super) fn apply(
             ));
         }
     }
+    if dispatch.executions.iter().any(Result::is_err) {
+        return Ok(Some(json!({"error":"execution_unavailable","guidance":"No tasks accepted. Working directories must be available directories; no launch-directory fallback occurs."}).to_string()));
+    }
+    for execution in &dispatch.executions {
+        execution.as_ref().expect("validated").validate()?;
+    }
     let advisor = call.name == "consult_advisor";
     // Validate the whole batch before any creation. Reuse never retargets busy work.
     let mut reused = std::collections::HashSet::new();
-    for (task, model) in assignments.iter().zip(&dispatch.models) {
+    for ((task, model), execution) in assignments
+        .iter()
+        .zip(&dispatch.models)
+        .zip(&dispatch.executions)
+    {
         let model = model.as_ref().expect("validated");
+        let execution = execution.as_ref().expect("validated");
         bounded(&model.selection.provider, 128, "provider")?;
         bounded(&model.selection.model, 128, "model")?;
         if let Some(id) = &task.worker_id {
@@ -415,8 +463,11 @@ pub(super) fn apply(
                 "invalid_arguments"
             );
             let prior = record(tx, id)?.context("invalid_arguments")?;
-            if prior.model != *model || (prior.role == NativeRole::Advisor) != advisor {
-                return Ok(Some(json!({"error":"worker_pin_conflict","guidance":"Reuse keeps the worker model and role. Request a new worker for another model/role."}).to_string()));
+            if prior.model != *model
+                || prior.execution != *execution
+                || (prior.role == NativeRole::Advisor) != advisor
+            {
+                return Ok(Some(json!({"error":"worker_pin_conflict","guidance":"Reuse keeps the worker model, role, and directory. Request a new worker for another assignment."}).to_string()));
             }
         } else if !advisor && task.model.model.is_some() {
             let allowed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM explicit_worker_models WHERE root_id=?1 AND provider=?2 AND model=?3)", params![actor.root_id,model.selection.provider,model.selection.model], |r| r.get(0))?;
@@ -474,8 +525,13 @@ pub(super) fn apply(
     })?;
     ensure!(depth < 16, "depth_limit");
     let mut receipts = Vec::new();
-    for (task, model) in assignments.iter().zip(&dispatch.models) {
+    for ((task, model), execution) in assignments
+        .iter()
+        .zip(&dispatch.models)
+        .zip(&dispatch.executions)
+    {
         let model = model.as_ref().expect("validated");
+        let execution = execution.as_ref().expect("validated");
         let id = task
             .worker_id
             .clone()
@@ -505,6 +561,10 @@ pub(super) fn apply(
                 call.id,
                 serde_json::to_string(&dispatch.run.context)?
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO task_executions VALUES (?1,?2,?3)",
+            params![id, epoch, serde_json::to_string(execution)?],
         )?;
         insert_mail(
             tx,

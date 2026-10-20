@@ -403,7 +403,7 @@ impl Store {
         &self,
         work: &Work,
         selection: crate::ProviderSelection,
-        guidance: Option<&'static str>,
+        guidance: Option<String>,
     ) -> Result<crate::ProviderRequest, crate::ProviderFailure> {
         let work = work.clone();
         self.db
@@ -414,7 +414,7 @@ impl Store {
                     "stale context work"
                 );
                 let entries = usize::from(guidance.is_some());
-                let bytes = guidance.map_or(0, str::len);
+                let bytes = guidance.as_ref().map_or(0, String::len);
                 let projected = if let Some(s) = selected(&tx, &work.agent.id)? {
                     ensure!(
                         s.basis.generation == work.generation,
@@ -429,7 +429,7 @@ impl Store {
                     if let Some(text) = guidance {
                         request.context.push(crate::ContextMessage {
                             role: crate::ContextRole::User,
-                            text: text.into(),
+                            text,
                         });
                     }
                     if !crate::provider::valid_context(&request.context) {

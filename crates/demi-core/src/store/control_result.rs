@@ -116,16 +116,31 @@ mod tests {
     fn product_metadata_maxima_fit_without_losing_acceptance_or_provenance() {
         let call_id = "\\".repeat(128);
         let id = "01234567-89ab-cdef-0123-456789abcdef";
-        let model = json!({"selection":{"provider":"\u{1}".repeat(128),"model":"\u{1}".repeat(128)},"thinking":null,"minimum_context_window":u32::MAX});
-        let origin = json!({"root_id":id,"agent_id":id,"run_id":id,"generation":i64::MAX,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"role":"emissary"});
+        let model = json!({"selection":{"provider":"\u{1}".repeat(128),"model":"\u{1}".repeat(128)},"thinking":"minimal","minimum_context_window":u32::MAX});
+        // Maximal JSON-in-JSON escaping under TaskExecution's 4 KiB wire
+        // path budget. Ordinary paths retain their full 1 KiB raw allowance.
+        let cwd = format!("/{}a", "\u{1}".repeat(584));
+        assert_eq!(
+            serde_json::to_vec(&serde_json::to_string(&cwd).unwrap())
+                .unwrap()
+                .len(),
+            4096
+        );
+        crate::tasks::TaskExecution {
+            cwd: cwd.clone().into(),
+        }
+        .validate()
+        .unwrap();
+        let execution = json!({"cwd":cwd});
+        let origin = json!({"root_id":id,"agent_id":id,"run_id":id,"generation":i64::MAX,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"role":"emissary","execution":execution});
         let limits = json!({"concurrent":32,"fanout":32});
         // System task/run identities are UUIDs. Model identities are bounded to
         // 128 bytes each; use escaping worse than the production ASCII pool.
         let receipt = json!({"child_id":id,"task_epoch":i64::MAX,"task_attempt":1,"status":"accepted","role":"worker"});
-        let assignment = json!({"agent_id":id,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"role":"worker","model":model,"assigned_by":id,"call_id":call_id,"origin":origin});
+        let assignment = json!({"agent_id":id,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"role":"advisor","model":model,"execution":execution,"assigned_by":id,"call_id":call_id,"origin":origin});
         for value in [
             json!({"receipts":vec![receipt;32],"acceptance_not_completion":true}),
-            json!({"tasks":[{"worker_id":id,"agent_state":"idle","known_attempt":true,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"assignment":assignment,"result":{"status":"completed","text":null,"text_omitted":"Inspect this worker's transcript for the recorded result","run_id":id,"generation":i64::MAX}}],"limits":limits,"next_offset":256}),
+            json!({"tasks":[{"worker_id":id,"agent_state":"needs_attention","known_attempt":true,"task_epoch":i64::MAX,"task_attempt":i64::MAX,"assignment":assignment,"result":{"status":"completed","text":null,"text_omitted":"Inspect this worker's transcript for the recorded result","run_id":id,"generation":i64::MAX}}],"limits":limits,"next_offset":256}),
             json!({"error":"capacity_exceeded","request_id":i64::MAX,"decision":"pending","requested":limits,"limits":limits,"ceiling":32,"guidance":"No tasks accepted."}),
             json!({"capacity_request":i64::MAX,"decision":"permitted","limits":limits,"origin":origin,"call_id":call_id,"guidance":"No tasks were automatically replayed."}),
             json!({"status":"accepted","target_id":id}),

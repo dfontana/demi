@@ -249,7 +249,11 @@ async fn runtime_files_create_edit_read_list_search_binary_empty_large_and_outsi
         .unwrap()
         .agent_id;
     let policy = store
-        .native_policy(&root, tool_definitions())
+        .native_policy(
+            &root,
+            tool_definitions(),
+            OrdinaryNativeHost::execution(&cwd).await.unwrap(),
+        )
         .await
         .unwrap();
     policy.set_direct_work(true);
@@ -265,7 +269,7 @@ async fn runtime_files_create_edit_read_list_search_binary_empty_large_and_outsi
         )
         .await
         .unwrap();
-    let host = Arc::new(NativeFileHost::new(cwd.clone()).unwrap());
+    let host = Arc::new(NativeFileHost::new());
     let runtime = Runtime::start_with_native_policy(
         store.clone(),
         provider.clone(),
@@ -379,7 +383,11 @@ async fn emissary_only_receives_inspection_tools_and_nonregular_reads_fail() {
         .unwrap()
         .agent_id;
     let policy = store
-        .native_policy(&root, tool_definitions())
+        .native_policy(
+            &root,
+            tool_definitions(),
+            OrdinaryNativeHost::execution(&cwd).await.unwrap(),
+        )
         .await
         .unwrap();
     policy.activate();
@@ -394,7 +402,7 @@ async fn emissary_only_receives_inspection_tools_and_nonregular_reads_fail() {
         )
         .await
         .unwrap();
-    let host = Arc::new(NativeFileHost::new(cwd).unwrap());
+    let host = Arc::new(NativeFileHost::new());
     let runtime = Runtime::start_with_native_policy(
         store.clone(),
         provider.clone(),
@@ -448,7 +456,11 @@ async fn worker_invalid_arguments_are_rejected_before_filesystem_access() {
         .unwrap()
         .agent_id;
     let policy = store
-        .native_policy(&root, tool_definitions())
+        .native_policy(
+            &root,
+            tool_definitions(),
+            OrdinaryNativeHost::execution(&cwd).await.unwrap(),
+        )
         .await
         .unwrap();
     policy.set_direct_work(true);
@@ -472,7 +484,7 @@ async fn worker_invalid_arguments_are_rejected_before_filesystem_access() {
             poll_interval: Duration::from_millis(5),
         },
         policy,
-        Arc::new(NativeFileHost::new(cwd.clone()).unwrap()),
+        Arc::new(NativeFileHost::new()),
     )
     .await
     .unwrap();
@@ -529,7 +541,11 @@ async fn cancellation_after_file_effect_fences_the_result_and_joins_host_work() 
         .unwrap()
         .agent_id;
     let policy = store
-        .native_policy(&root, tool_definitions())
+        .native_policy(
+            &root,
+            tool_definitions(),
+            OrdinaryNativeHost::execution(&cwd).await.unwrap(),
+        )
         .await
         .unwrap();
     policy.set_direct_work(true);
@@ -548,7 +564,7 @@ async fn cancellation_after_file_effect_fences_the_result_and_joins_host_work() 
     let entered = Arc::new(Notify::new());
     let (release_tx, release_rx) = oneshot::channel();
     let host = Arc::new(GatedHost {
-        inner: NativeFileHost::new(cwd.clone()).unwrap(),
+        inner: NativeFileHost::new(),
         entered: entered.clone(),
         release: Mutex::new(Some(release_rx)),
     });
@@ -607,15 +623,18 @@ async fn cancellation_after_file_effect_fences_the_result_and_joins_host_work() 
     );
 }
 
-#[test]
-fn ordinary_file_host_requires_absolute_assigned_cwd() {
-    assert!(NativeFileHost::new(PathBuf::from("relative")).is_err());
+#[tokio::test]
+async fn ordinary_file_host_requires_absolute_assigned_cwd() {
+    assert!(
+        OrdinaryNativeHost::execution(PathBuf::from("relative"))
+            .await
+            .is_err()
+    );
 }
 
 #[test]
 fn combined_native_host_keeps_file_tools_and_platform_shell_policy() {
-    let temp = Scratch::new();
-    let host = OrdinaryNativeHost::new(temp.path()).unwrap();
+    let host = OrdinaryNativeHost::new();
     let tools = host.tools();
     let names: Vec<_> = tools
         .iter()

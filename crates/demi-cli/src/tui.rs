@@ -61,12 +61,10 @@ pub async fn run(
         ResourceSession::discover_for_tui(&cwd)
             .context("discovering conventional text resources")?,
     );
-    let host = Arc::new(
-        ResourceAwareNativeHost::new(cwd, Arc::clone(&resources))
-            .context("starting ordinary native tools")?,
-    );
+    let execution = demi_workspace::native_tools::OrdinaryNativeHost::execution(cwd).await?;
+    let host = Arc::new(ResourceAwareNativeHost::new(Arc::clone(&resources)));
     let policy = store
-        .native_policy(&root_id, host.tools())
+        .native_policy(&root_id, host.tools(), execution)
         .await
         .context("binding native task policy")?;
     store.configure_worker_limits(&policy, limits).await?;
@@ -3238,8 +3236,17 @@ mod tests {
                 .unwrap();
         }
         let cwd = tempfile::tempdir().unwrap();
-        let host = Arc::new(OrdinaryNativeHost::new(cwd.path()).unwrap());
-        let policy = store.native_policy(&root, host.tools()).await.unwrap();
+        let host = Arc::new(OrdinaryNativeHost::new());
+        let policy = store
+            .native_policy(
+                &root,
+                host.tools(),
+                demi_workspace::native_tools::OrdinaryNativeHost::execution(cwd.path())
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let runtime = Runtime::start_with_native_policy(
             store.clone(),
             Arc::new(demi_core::ScriptedProvider::new(Duration::from_millis(10))),
@@ -3302,8 +3309,17 @@ mod tests {
             .unwrap()
             .agent_id;
         let cwd = tempfile::tempdir().unwrap();
-        let host = Arc::new(OrdinaryNativeHost::new(cwd.path()).unwrap());
-        let policy = store.native_policy(&root, host.tools()).await.unwrap();
+        let host = Arc::new(OrdinaryNativeHost::new());
+        let policy = store
+            .native_policy(
+                &root,
+                host.tools(),
+                demi_workspace::native_tools::OrdinaryNativeHost::execution(cwd.path())
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         owner
             .submit(

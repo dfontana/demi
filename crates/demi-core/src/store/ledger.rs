@@ -471,7 +471,11 @@ impl Store {
             }
             ensure!(entry.state == InvocationState::Started || entry.state == InvocationState::Unknown,
                 "invocation was not dispatched");
-            if !current(&tx, &entry.intent)? {
+            let task_current = match &task_dispatch {
+                Some(dispatch) => native_policy::live(&tx, &dispatch.run.context)?,
+                None => true,
+            };
+            if !current(&tx, &entry.intent)? || !task_current {
                 late_observation(&tx, &entry, "late successful response observed after fence; external outcome may have occurred")?;
                 tx.commit()?;
                 return Ok(false);

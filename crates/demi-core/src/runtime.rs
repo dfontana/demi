@@ -727,6 +727,15 @@ enum WorkerStage {
     Native,
     Proposal(Arc<ApprovalProposal>),
     NativeTask(Arc<NativeToolDispatch>),
+    TaskPreparation(ProviderResponse),
+}
+impl WorkerStage {
+    fn retained(&self) -> bool {
+        matches!(
+            self,
+            Self::Proposal(_) | Self::NativeTask(_) | Self::TaskPreparation(_)
+        )
+    }
 }
 
 struct WriteCommand {
@@ -749,6 +758,7 @@ enum WorkerResult {
     Write(Result<()>),
     Process(Result<ProcessObservation>),
     Proposal(Result<ApprovalRequest>),
+    TaskPreparation(Result<Box<crate::tasks::TaskDispatch>>),
 }
 
 #[allow(clippy::too_many_arguments)] // One supervisor owns provider/native/write admission and their shutdown lease.
@@ -844,10 +854,7 @@ async fn supervise(
     for entry in active.values() {
         // Existing native-read blocking workers retain their Store semaphore permits
         // after the outer task is aborted; retained native/effect workers are never aborted.
-        if !matches!(
-            entry.stage,
-            WorkerStage::Proposal(_) | WorkerStage::NativeTask(_)
-        ) {
+        if !entry.stage.retained() {
             entry.abort.abort();
         }
         if let Err(error) = store
@@ -871,12 +878,20 @@ async fn supervise(
             .find(|(_, a)| a.abort.id() == id)
             .map(|(key, _)| key.clone())
             && let Some(entry) = active.remove(&key)
-            && let WorkerStage::NativeTask(dispatch) = entry.stage
-            && let Err(error) = store
-                .finish_joined_native_tool(&dispatch, native_task_output(joined), true)
-                .await
         {
-            cleanup_errors.push(format!("native task observation: {error:#}"));
+            let finalized = match &entry.stage {
+                WorkerStage::NativeTask(dispatch) => store
+                    .finish_joined_native_tool(dispatch, native_task_output(joined), true)
+                    .await
+                    .map(|_| ()),
+                WorkerStage::TaskPreparation(_) => {
+                    finish_joined_preparation(&store, entry, joined).await
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = finalized {
+                cleanup_errors.push(format!("retained task finalization: {error:#}"));
+            }
         }
         // Discard provider/read results during shutdown, as before. In particular,
         // a provider that finished just before stop must not dispatch control calls
@@ -919,10 +934,7 @@ async fn reconcile_and_schedule(
                 && agent.generation == entry.work.generation
         }) {
             entry.cancelled.store(true, Ordering::Release);
-            if !matches!(
-                entry.stage,
-                WorkerStage::Proposal(_) | WorkerStage::NativeTask(_)
-            ) {
+            if !entry.stage.retained() {
                 entry.abort.abort();
             }
         }
@@ -1043,9 +1055,13 @@ async fn reconcile_and_schedule(
             };
             let turn_work = work.clone();
             let request = if let Some(selection) = selection {
-                let guidance = native_run
-                    .as_ref()
-                    .and_then(|run| run.context().role.instruction());
+                let guidance = native_run.as_ref().map(|run| {
+                    format!(
+                        "{}\nHost task execution: {}. Relative paths resolve against this assigned directory, not process cwd. This is execution context, not confinement.",
+                        run.context().role.instruction().unwrap_or("Host worker guidance:"),
+                        serde_json::to_string(&run.context().execution).expect("validated execution assignment")
+                    )
+                });
                 match store
                     .project_context_with_guidance(&work, selection, guidance)
                     .await
@@ -1321,6 +1337,111 @@ fn native_task_output(
     }
 }
 
+async fn prepare_assignments(
+    store: &Store,
+    run: NativeRun,
+    provider_id: &str,
+    provider: Arc<dyn Provider>,
+    host: Arc<dyn NativeTaskHost>,
+    cancelled: Arc<AtomicBool>,
+    assignments: Vec<crate::tasks::TaskAssignment>,
+) -> Result<crate::tasks::TaskDispatch> {
+    let mut models = Vec::new();
+    let mut executions = Vec::new();
+    for task in assignments {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire)
+                && store.task_preparation_live(&run, provider_id).await?,
+            "task preparation fenced"
+        );
+        // A bad model-supplied ID is a recoverable denial. Reuse may only
+        // inherit this exact assigning task's child pin, never mutable Work.
+        let prior = match &task.worker_id {
+            Some(id) => store.task_record(id).await?.filter(|r| {
+                r.assigned_by == run.context().agent_id && r.origin.root_id == run.context().root_id
+            }),
+            None => None,
+        };
+        let inherited = prior
+            .as_ref()
+            .filter(|_| task.working_directory.is_none())
+            .map_or(&run.context().execution, |p| &p.execution);
+        executions.push(
+            host.prepare_execution(task.working_directory.as_deref(), inherited)
+                .await,
+        );
+        let model = if let Some(prior) =
+            prior.filter(|_| task.model == crate::tasks::TaskModelRequest::default())
+        {
+            provider
+                .validate_task_model(&prior.model)
+                .map(|_| prior.model)
+        } else {
+            provider.resolve_task_model(&task.model)
+        };
+        models.push(model);
+    }
+    Ok(crate::tasks::TaskDispatch {
+        run,
+        models,
+        executions,
+        catalog: None,
+    })
+}
+
+async fn finish_joined_preparation(
+    store: &Store,
+    entry: Active,
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
+) -> Result<()> {
+    let WorkerStage::TaskPreparation(response) = entry.stage else {
+        unreachable!()
+    };
+    let run = entry.native_run.expect("preparation native run");
+    let finalized = async {
+        if !entry.cancelled.load(Ordering::Acquire)
+            && let Ok((_, WorkerResult::TaskPreparation(Ok(dispatch)))) = joined
+        {
+            // This transaction rechecks run/generation AND exact epoch/attempt
+            // immediately before accepting any assignment or publishing a pair.
+            store
+                .finish_task_control_provider(
+                    &entry.authority,
+                    &entry.invocation_id,
+                    response,
+                    *dispatch,
+                )
+                .await?;
+        } else {
+            store
+                .interrupt(&entry.work, "task preparation failed or fenced")
+                .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let finalized = match finalized {
+        Ok(()) => Ok(()),
+        Err(error) => match store
+            .interrupt(&entry.work, "task preparation finalization failed")
+            .await
+        {
+            Ok(_) => Err(error),
+            Err(fence) => Err(error.context(format!("task preparation fence: {fence:#}"))),
+        },
+    };
+    // Always release a JOINED worker, even when result/fence writes failed. A
+    // failed transaction cannot leak capacity; it also cannot authorize a pair.
+    let released = store.release_task_preparation(&run).await;
+    match (finalized, released) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(release)) => Err(release),
+        (Err(error), Err(release)) => {
+            Err(error.context(format!("preparation capacity release: {release:#}")))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Shared supervisor stages and their hosts.
 async fn handle_join(
     store: &Store,
@@ -1342,6 +1463,10 @@ async fn handle_join(
         .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
+    if matches!(entry.stage, WorkerStage::TaskPreparation(_)) {
+        let entry = active.remove(&agent_id).expect("joined task preparation");
+        return finish_joined_preparation(store, entry, joined).await;
+    }
     if matches!(entry.stage, WorkerStage::NativeTask(_)) {
         // The worker is already joined, even if recording its output fails. Do
         // not leave an active entry whose JoinSet result has been consumed.
@@ -1439,31 +1564,45 @@ async fn handle_join(
                     && crate::store::is_control_operation(&response.tool_calls[0].name)
                 {
                     let call = &response.tool_calls[0];
-                    let mut models = Vec::new();
                     if matches!(call.name.as_str(), "delegate_task" | "consult_advisor")
                         && let Ok(assignments) = crate::tasks::assignments(call)
+                        && let Some(route) = &proposal_host.native
                     {
-                        for task in assignments {
-                            // A bad model-supplied worker ID is a recoverable tool
-                            // denial, never a supervisor error. Revalidate durable
-                            // pins against this session's actual eligible pool.
-                            let prior = match &task.worker_id {
-                                Some(id) => store.task_record(id).await?.filter(|r| {
-                                    r.assigned_by == entry.work.agent.id
-                                        && r.origin.root_id == entry.work.agent.root_id
-                                }),
-                                None => None,
-                            };
-                            let model = if let Some(prior) = prior
-                                .filter(|_| task.model == crate::tasks::TaskModelRequest::default())
-                            {
-                                let pin = &prior.model;
-                                entry.provider.validate_task_model(pin).map(|_| prior.model)
-                            } else {
-                                entry.provider.resolve_task_model(&task.model)
-                            };
-                            models.push(model);
+                        if store
+                            .begin_task_preparation(run, invocation_id, response.clone())
+                            .await?
+                        {
+                            let worker_store = store.clone();
+                            let worker_run = run.clone();
+                            let worker_id = invocation_id.clone();
+                            let worker_provider = Arc::clone(&entry.provider);
+                            let worker_host = Arc::clone(&route.host);
+                            let cancelled = Arc::clone(&entry.cancelled);
+                            // Keep the SAME active slot through all directory I/O.
+                            // Never abort/drop this future on the supervisor: the
+                            // host may own an uninterruptible joined OS worker.
+                            let abort = tasks.spawn(async move {
+                                WorkerResult::TaskPreparation(
+                                    prepare_assignments(
+                                        &worker_store,
+                                        worker_run,
+                                        &worker_id,
+                                        worker_provider,
+                                        worker_host,
+                                        cancelled,
+                                        assignments,
+                                    )
+                                    .await
+                                    .map(Box::new),
+                                )
+                            });
+                            let entry = active.get_mut(&agent_id).expect("active preparation");
+                            entry.abort = abort;
+                            entry.stage = WorkerStage::TaskPreparation(response.clone());
+                        } else {
+                            active.remove(&agent_id);
                         }
+                        return Ok(());
                     }
                     store
                         .finish_task_control_provider(
@@ -1472,7 +1611,8 @@ async fn handle_join(
                             response.clone(),
                             crate::tasks::TaskDispatch {
                                 run: run.clone(),
-                                models,
+                                models: Vec::new(),
+                                executions: Vec::new(),
                                 catalog: (call.name == "task_models")
                                     .then(|| entry.provider.task_model_catalog()),
                             },

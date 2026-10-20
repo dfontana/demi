@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 1 MVP redesign / P1
 - **Status:** Planned
-- **Depends on:** [DMI-012](done/DMI-012-context-search-compaction.md), [DMI-033](DMI-033-model-pool-and-session-defaults.md), [DMI-037](DMI-037-conversation-tree.md)
+- **Depends on:** [DMI-012](done/DMI-012-context-search-compaction.md), [DMI-033](done/DMI-033-model-pool-and-session-defaults.md), [DMI-037](DMI-037-conversation-tree.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
 
 ## Deliver

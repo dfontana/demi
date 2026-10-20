@@ -1,9 +1,15 @@
 # DMI-034 — jj workspace coordination for delegated work
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** Planned
-- **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md), [DMI-032](DMI-032-emissary-delegation-and-advisors.md), [DMI-036](DMI-036-unix-shell-and-output-artifacts.md)
+- **Status:** In progress
+- **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md), [DMI-032](done/DMI-032-emissary-delegation-and-advisors.md), [DMI-036](done/DMI-036-unix-shell-and-output-artifacts.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
+
+## Implementation progress — 2026-10-19
+
+Implementation has started on a bounded execution-directory assignment seam: freeze the assigned execution directory in persisted task/assignment state, bind it to the exact run assignment, and pass that directory as the per-dispatch cwd for native file and shell work. Deterministic tests are part of this slice. The source implementation is being handled separately; this documentation update has no new source-validation evidence and makes no acceptance claim.
+
+The remaining DMI-034 contract is still open: existing-jj prerequisite handling, owned jj workspace creation/assignment/collection/cleanup, coordination of shared repository lifecycle mutations, dirty/unowned-state preservation, and conflict/integration handoff. This is not completion of DMI-034, the MVP, or the backlog. Next action: finish and validate the execution-directory seam, then implement the remaining managed jj coordination and review the integrated result.
 
 ## Deliver
 

@@ -108,8 +108,17 @@ async fn session_model_commands_are_real_insert_only_then_submit_and_never_rewri
     let client = s.local_client();
     let r = find_or_create_root(&client).await.unwrap();
     let temporary = tempfile::tempdir().unwrap();
-    let host = OrdinaryNativeHost::new(temporary.path().to_owned()).unwrap();
-    let p = s.native_policy(&r, host.tools()).await.unwrap();
+    let host = OrdinaryNativeHost::new();
+    let p = s
+        .native_policy(
+            &r,
+            host.tools(),
+            demi_workspace::native_tools::OrdinaryNativeHost::execution(temporary.path())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let routed = routed(false);
     let mut app = App::with_native_policy(r, p);
     app.attach_session(s, Some(routed.clone()));
@@ -160,8 +169,17 @@ async fn capacity_prompt_and_permit_deny_commands_use_real_runtime_without_repla
     let client = s.local_client();
     let r = find_or_create_root(&client).await.unwrap();
     let temporary = tempfile::tempdir().unwrap();
-    let host = Arc::new(OrdinaryNativeHost::new(temporary.path().to_owned()).unwrap());
-    let p = s.native_policy(&r, host.tools()).await.unwrap();
+    let host = Arc::new(OrdinaryNativeHost::new());
+    let p = s
+        .native_policy(
+            &r,
+            host.tools(),
+            demi_workspace::native_tools::OrdinaryNativeHost::execution(temporary.path())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     s.configure_worker_limits(
         &p,
         demi_core::tasks::WorkerLimits {
@@ -236,8 +254,17 @@ async fn tui_model_controls_change_real_turn_routing_not_existing_workers_and_na
     let client = s.local_client();
     let r = find_or_create_root(&client).await.unwrap();
     let temporary = tempfile::tempdir().unwrap();
-    let host = Arc::new(OrdinaryNativeHost::new(temporary.path().to_owned()).unwrap());
-    let policy = s.native_policy(&r, host.tools()).await.unwrap();
+    let host = Arc::new(OrdinaryNativeHost::new());
+    let policy = s
+        .native_policy(
+            &r,
+            host.tools(),
+            demi_workspace::native_tools::OrdinaryNativeHost::execution(temporary.path())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let (routed, requests) = routed_with_requests(true);
     let runtime = Runtime::start_with_native_policy(
         s.clone(),
@@ -332,9 +359,10 @@ async fn tui_model_controls_change_real_turn_routing_not_existing_workers_and_na
     let fresh_policy = s
         .native_policy(
             &r,
-            OrdinaryNativeHost::new(temporary.path().to_owned())
-                .unwrap()
-                .tools(),
+            OrdinaryNativeHost::new().tools(),
+            OrdinaryNativeHost::execution(temporary.path())
+                .await
+                .unwrap(),
         )
         .await
         .unwrap();

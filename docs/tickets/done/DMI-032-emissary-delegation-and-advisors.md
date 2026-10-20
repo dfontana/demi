@@ -1,15 +1,24 @@
 # DMI-032 — Foreground emissary, delegation, advisors, and worker limits
 
 - **Phase / priority:** 1 MVP redesign / P0
-- **Status:** In progress
-- **Depends on:** [DMI-011](done/DMI-011-bounded-scheduler-mail-acl.md), [DMI-031](done/DMI-031-native-tool-trust-policy.md), [DMI-033](DMI-033-model-pool-and-session-defaults.md)
-- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
+- **Status:** Done — accepted within the bounded ADR-0005 orchestration/advisor/limit contract
+- **Depends on:** [DMI-011](DMI-011-bounded-scheduler-mail-acl.md), [DMI-031](DMI-031-native-tool-trust-policy.md), [DMI-033](DMI-033-model-pool-and-session-defaults.md)
+- **Design:** [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../../decisions/0002-durability-and-effects.md), [Architecture](../../ARCHITECTURE.md)
 
-## Implementation progress — 2026-10-19
+## Bounded acceptance — 2026-10-19
+
+Accepted after a fresh independent Sol xhigh review returned exact **CLEAN** in round 3, following two test-only fix rounds. The prior report-only CHANGES_REQUIRED verdict and the input-projection finding are retained in the historical review record below; that finding is resolved by validating accepted questions before immutable assistant projection. The independent review found no production finding in the repaired tree.
+
+Parent validation passed all six checks on Rust 1.96.1 / 1.89.0: fmt, strict workspace Clippy, 655 locked workspace tests (17 ignored), workspace build, Unix PTY smoke, and 274 `demi-core` MSRV tests. Evidence and logs: `/tmp/demi-repair-accepted-validation/`. No live provider, credential inspection, external-network test, real-user-workspace/database, or macOS validation is claimed. This is bounded DMI-032 acceptance, not DMI-015/MVP completion. See the [repair acceptance and remaining work](../../../STATUS.md#bounded-native-repair-acceptance-2026-10-19).
+
+
+## Historical implementation/review report — 2026-10-19 (CHANGES_REQUIRED; later resolved)
+
+The findings and CHANGES_REQUIRED verdict below are preserved as issued for that review checkpoint. They are historical, not current: the subsequent bounded acceptance above resolved the applicable finding and passed fresh review/validation.
 
 Foreground orchestration, delegation/advisor routing, TUI controls, reserved foreground capacity, and session concurrency controls are implemented. Defaults are four workers and fan-out four; finite session increases are capped at 32, and advisors count against limits. Review history: the first launch was usage-limit blocked before a verdict; the user's explicit retry completed round 1 (**CHANGES_REQUIRED**, three findings). Two fix rounds followed; round 2 reported one class finding, and the final round-3 report-only review remains **CHANGES_REQUIRED** with two findings. The earlier exact product model-pin fix, terminal-only notification behavior, and serialized terminal notice plus all-control-results budgeting remain fixed. No CLEAN verdict or further fix round is claimed.
 
-Remaining **R1 — MED** (`crates/demi-core/src/store/delegation.rs:774–781`): `request_input` projects a decoded question into a standalone immutable assistant message before validation. `{"question":"\u0000"}` therefore persists NUL in history; dispatch returns `invalid_arguments`, and the next context-limit check leaves the foreground `NeedsAttention` after one provider call. Validate accepted questions (at most 4 KiB and containing no NUL) before standalone assistant projection, preserving call/result adjacency and the opaque proposal. The separate **R2 — LOW** model-pool API finding is recorded in [DMI-033](DMI-033-model-pool-and-session-defaults.md); the fixed product `RoutedProvider` exact path is not an open product defect. Current parent validation passes, but does not clear either review finding or accept DMI-032/033. See the [shared final-review and validation handoff](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress pending a bounded repair, fresh review, and acceptance evidence.
+Remaining **R1 — MED** (`crates/demi-core/src/store/delegation.rs:774–781`): `request_input` projects a decoded question into a standalone immutable assistant message before validation. `{"question":"\u0000"}` therefore persists NUL in history; dispatch returns `invalid_arguments`, and the next context-limit check leaves the foreground `NeedsAttention` after one provider call. Validate accepted questions (at most 4 KiB and containing no NUL) before standalone assistant projection, preserving call/result adjacency and the opaque proposal. The separate **R2 — LOW** model-pool API finding is recorded in [DMI-033](DMI-033-model-pool-and-session-defaults.md); the fixed product `RoutedProvider` exact path is not an open product defect. Current parent validation passes, but does not clear either review finding or accept DMI-032/033. See the [shared final-review and validation handoff](../../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19). Keep In progress pending a bounded repair, fresh review, and acceptance evidence.
 
 ## Deliver
 

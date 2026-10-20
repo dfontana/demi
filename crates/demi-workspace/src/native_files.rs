@@ -63,12 +63,10 @@ const MAX_SEARCH_EXCERPT_BYTES: usize = 256;
 const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-/// Ordinary file host bound to the task's explicitly assigned starting directory.
-/// Relative paths use this directory; absolute paths are accepted without confinement.
-#[derive(Debug, Clone)]
-pub struct NativeFileHost {
-    cwd: PathBuf,
-}
+/// Uses the opaque dispatch's assigned directory, never host/process cwd.
+/// Absolute and outside paths remain ordinary OS-user authority.
+#[derive(Debug, Clone, Default)]
+pub struct NativeFileHost;
 
 /// Blocking filesystem work asks the async host to revalidate its opaque dispatch
 /// at publication boundaries. SQLite remains on its dedicated worker thread.
@@ -142,14 +140,8 @@ impl FileGate {
 }
 
 impl NativeFileHost {
-    /// `cwd` must be an absolute existing directory. It is a path-resolution context,
-    /// not an allowlist; no canonicalization or root confinement is applied.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self> {
-        let cwd = cwd.into();
-        ensure!(cwd.is_absolute(), "native file cwd must be absolute");
-        let metadata = fs::metadata(&cwd).map_err(|_| anyhow!("native file cwd unavailable"))?;
-        ensure!(metadata.is_dir(), "native file cwd must be a directory");
-        Ok(Self { cwd })
+    pub fn new() -> Self {
+        Self
     }
 
     /// Fixed provider definitions; all three reads are Inspect and both mutations Work.
@@ -297,6 +289,14 @@ struct SearchCursor {
 
 #[async_trait]
 impl NativeTaskHost for NativeFileHost {
+    async fn prepare_execution(
+        &self,
+        requested_cwd: Option<&str>,
+        inherited: &demi_core::tasks::TaskExecution,
+    ) -> std::result::Result<demi_core::tasks::TaskExecution, NativeToolError> {
+        crate::task_execution::prepare(requested_cwd, inherited).await
+    }
+
     async fn execute(
         &self,
         store: &Store,
@@ -313,13 +313,19 @@ impl NativeTaskHost for NativeFileHost {
         }
         let (boundary_tx, boundary_rx) = mpsc::unbounded_channel();
         let gate = FileGate::runtime(boundary_tx, Handle::current());
-        let cwd = self.cwd.clone();
+        let execution = dispatch.context().execution.clone();
         let worker_stop = stop.clone();
         let (result_tx, result_rx) = std_mpsc::sync_channel(1);
         let join = match thread::Builder::new()
             .name("demi-native-file-io".into())
             .spawn(move || {
-                let result = execute_request(&cwd, request, &worker_stop, &gate);
+                let result = match crate::task_execution::validate(&execution) {
+                    Ok(cwd) if gate.live(&worker_stop) => {
+                        execute_request(cwd, request, &worker_stop, &gate)
+                    }
+                    Ok(_) => Ok(NativeToolResult::Error(NativeToolError::Cancelled)),
+                    Err(error) => Ok(NativeToolResult::Error(error)),
+                };
                 let _ = result_tx.send(result);
             }) {
             Ok(join) => join,

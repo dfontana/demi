@@ -27,6 +27,8 @@ mod delegation;
 mod ledger;
 mod native;
 mod native_policy;
+#[cfg(test)]
+mod preparation_tests;
 mod tasks;
 mod workspace_registry;
 pub use approval::{
@@ -58,7 +60,6 @@ pub struct RunAuthority {
     run_id: String,
     agent_id: String,
     generation: i64,
-    native_role: std::sync::Mutex<Option<crate::native_policy::NativeRole>>,
 }
 
 // A cancelled call_raw future leaves its already-enqueued SQLite work running. Keep
@@ -396,7 +397,6 @@ impl Store {
                 run_id: work.run_id.clone(),
                 agent_id: work.agent.id.clone(),
                 generation: work.generation,
-                native_role: std::sync::Mutex::new(None),
             };
             (work, authority)
         }))
@@ -657,7 +657,8 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         tasks::init(db)?;
         db.execute_batch("CREATE TEMP TABLE effect_worker_holds(
             run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
-            root_id TEXT NOT NULL, parent_id TEXT)")?;
+            root_id TEXT NOT NULL, parent_id TEXT,
+            task_preparation INTEGER NOT NULL DEFAULT 0)")?;
         Ok(())
     }).await?
 }
@@ -983,6 +984,7 @@ fn inbound(
             [target],
         )?;
         tx.execute("INSERT INTO task_assignments(agent_id,task_epoch,role,model,assigned_by,call_id,origin) SELECT t.agent_id,a.task_epoch,t.role,t.model,t.assigned_by,t.call_id,t.origin FROM task_assignments t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
+        tx.execute("INSERT INTO task_executions SELECT t.agent_id,a.task_epoch,t.execution FROM task_executions t JOIN agents a ON a.id=t.agent_id WHERE t.agent_id=?1 AND t.task_epoch=a.task_epoch-1",[target])?;
         if agent.parent_id.is_none() {
             tx.execute(
                 "UPDATE agent_grants SET remaining_spawns=1 WHERE agent_id=?1 AND can_spawn=1",
@@ -1110,6 +1112,16 @@ fn mail(db: &rusqlite::Connection, id: &str, status: &str) -> Result<Vec<Mail>> 
 // Shared admission for new provider turns and explicitly resumed parked effects.
 // Callers perform the state transition in the same transaction as this check.
 fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
+    // A fenced-but-unjoined preparation still owns this agent, even if the
+    // caller requests a new attempt and other worker capacity remains available.
+    // Independently dispatched legacy effects retain their existing quota rules.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp.effect_worker_holds WHERE agent_id=?1 AND task_preparation=1)",
+        [&agent.id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
     // UNION counts a live run plus its hold once, but retains a fenced old run
     // independently of any new run for the same agent. Parent/root identities in
     // the hold are frozen at start, never inferred from a later active_run.

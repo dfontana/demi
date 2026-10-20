@@ -130,14 +130,11 @@ pub(crate) struct ResourceAwareNativeHost {
 }
 
 impl ResourceAwareNativeHost {
-    pub(crate) fn new(
-        cwd: impl Into<PathBuf>,
-        session: Arc<ResourceSession>,
-    ) -> anyhow::Result<Self> {
-        Ok(Self {
-            ordinary: OrdinaryNativeHost::new(cwd)?,
+    pub(crate) fn new(session: Arc<ResourceSession>) -> Self {
+        Self {
+            ordinary: OrdinaryNativeHost::new(),
             session,
-        })
+        }
     }
 
     pub(crate) fn tools(&self) -> Vec<NativeTool> {
@@ -151,6 +148,16 @@ impl ResourceAwareNativeHost {
 
 #[async_trait]
 impl NativeTaskHost for ResourceAwareNativeHost {
+    async fn prepare_execution(
+        &self,
+        requested_cwd: Option<&str>,
+        inherited: &demi_core::tasks::TaskExecution,
+    ) -> Result<demi_core::tasks::TaskExecution, NativeToolError> {
+        self.ordinary
+            .prepare_execution(requested_cwd, inherited)
+            .await
+    }
+
     async fn execute(
         &self,
         store: &Store,

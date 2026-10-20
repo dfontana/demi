@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 1 MVP redesign / P1
 - **Status:** Planned
-- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-032](DMI-032-emissary-delegation-and-advisors.md)
+- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-032](done/DMI-032-emissary-delegation-and-advisors.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
 
 ## Deliver

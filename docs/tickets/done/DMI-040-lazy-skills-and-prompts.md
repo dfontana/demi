@@ -4,7 +4,7 @@
 
 - **Phase / priority:** 1 MVP redesign / P1
 - **Status:** Done — accepted bounded text-resource discovery and editor integration; no DMI-015 acceptance implied
-- **Depends on:** [DMI-013](DMI-013-on-demand-skills.md), [DMI-032](../DMI-032-emissary-delegation-and-advisors.md)
+- **Depends on:** [DMI-013](DMI-013-on-demand-skills.md), [DMI-032](DMI-032-emissary-delegation-and-advisors.md)
 - **Design:** [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../../ARCHITECTURE.md), [Security](../../SECURITY.md)
 
 ## Deliver

@@ -7,6 +7,7 @@
 //! APIs and their authority claims distinct. Filesystem I/O is offloaded from async workers.
 
 mod gitignore_policy;
+mod task_execution;
 
 pub mod file_edit;
 pub mod host;

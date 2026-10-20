@@ -1,4 +1,4 @@
-**Archive note:** Done for the bounded host-owned native role/policy core described below. DMI-035/036 file/shell adapter acceptance and DMI-015 integrated workflow acceptance remain separate and open; this record does not claim macOS parity, sandboxing, or authenticated same-user authorization.
+**Archive note:** Done for the bounded host-owned native role/policy core described below. DMI-035/036 file/shell adapter acceptance and DMI-015 integrated workflow acceptance remain separate; DMI-035/036 are now Done within bounded contracts, while the integrated workflow remains open. This record does not claim macOS parity, sandboxing, or authenticated same-user authorization.
 
 # DMI-031 — Native tool trust policy
 
@@ -21,7 +21,7 @@ The host-owned native role/policy core is accepted within this ticket's contract
 
 Fresh independent Sol core review against planning checkpoint `e7c19306` returned **CLEAN in round 2**: two completed reviews with one core fix round. Parent validation at first-wave checkpoint `949dfedd0c6cec181fc5ccda15f11177839f73f2` (`vwouxxmz`) passed Rust 1.96.1 formatting, strict workspace Clippy, **606 workspace tests passed / 17 ignored**, workspace build, and Unix PTY smoke; Rust 1.89.0 `demi-core` passed **254 tests**. Results: `/tmp/demi-redesign-validation-new/results.json`.
 
-This acceptance is for DMI-031's core trust/role policy. It does not accept DMI-035/036's native file/shell adapters, which remain In progress with separate adapter-review work outstanding, or the integrated DMI-015 workflow. Validation was on Linux; no macOS execution or parity claim is made. No live provider, credential inspection, external-network test, or real user data was used. Native execution remains ordinary OS-user authority, not confinement or an authenticated same-user ACL.
+This acceptance is for DMI-031's core trust/role policy. It does not itself accept DMI-035/036's native file/shell adapters (accepted separately within bounded scopes) or the integrated DMI-015 workflow. Validation was on Linux; no macOS execution or parity claim is made. No live provider, credential inspection, external-network test, or real user data was used. Native execution remains ordinary OS-user authority, not confinement or an authenticated same-user ACL.
 
 ## Acceptance
 

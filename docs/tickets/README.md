@@ -7,24 +7,20 @@ This index separates current implementation work from archived, completed ticket
 | Ticket | Work | Status |
 |---|---|---|
 | [DMI-015](DMI-015-mvp-coding-workflow.md) | Rebased MVP gate: deliver and test the ADR-0005 vertical workflow | In progress |
-| [DMI-032](DMI-032-emissary-delegation-and-advisors.md) | Foreground emissary, delegation, advisors, worker limits | In progress |
-| [DMI-033](DMI-033-model-pool-and-session-defaults.md) | Eligible model pool and session defaults | In progress |
-| [DMI-035](DMI-035-native-file-tools.md) | Useful native file tools | In progress |
-| [DMI-036](DMI-036-unix-shell-and-output-artifacts.md) | Ordinary Unix shell and ephemeral output artifacts | In progress |
+| [DMI-034](DMI-034-jj-workspace-coordination.md) | jj workspace coordination — execution-directory seam started; managed workspace work remains | In progress |
 
-DMI-031's host-owned role/policy core, DMI-040's automatic lazy text-resource discovery/editor integration, and DMI-041's contextual picker/TUI integration are Done within bounded contracts and archived below; none accepts the integrated ADR-0005 vertical. DMI-032/033 model routing and limit controls are implemented, but their final round-3 report-only review remains CHANGES_REQUIRED with two findings after two fix rounds. The DMI-035/036 final adapter report is CHANGES_REQUIRED after two fix rounds, with three unresolved findings. The [current review and parent-validation handoff](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19) records exact findings, review history, and next action. Parent validation passes, but does not accept or clear the five findings. The previously accepted offline workflow and DMI-013 resource-consumer evidence remains historical for its original implementation. The old missing-key manual-provider gate is not the next action and does not authorize live testing of the redesigned workflow. DMI-015 requires a new deterministic end-to-end vertical test after its dependencies land; any later live-provider smoke requires separate, current authorization.
+DMI-031–033, DMI-035–036, DMI-040, and DMI-041 are Done within bounded contracts and archived below; none accepts the integrated ADR-0005 vertical. Fresh independent Sol xhigh review returned exact CLEAN for DMI-032/033/035/036 after two test-only fix rounds; all five findings from the previous report-only endpoint are resolved, with their verdict/history retained. Parent validation passed 655 workspace tests (17 ignored) and 274 core MSRV tests plus fmt, strict Clippy, build, and Unix PTY smoke. See the [current acceptance and validation handoff](../../STATUS.md#bounded-native-repair-acceptance-2026-10-19). DMI-034 has begun only its execution-directory assignment seam; managed jj work remains open and no source validation is claimed here. The previously accepted offline workflow and DMI-013 resource-consumer evidence remains historical for its original implementation. The old missing-key manual-provider gate is not the next action and does not authorize live testing of the redesigned workflow. DMI-015 requires a new deterministic end-to-end vertical test after its dependencies land; any later live-provider smoke requires separate, current authorization.
 
 ## Active — Planned Phase 1 redesign
 
 | Ticket | Work | Status |
 |---|---|---|
-| [DMI-034](DMI-034-jj-workspace-coordination.md) | jj workspace coordination | Planned |
 | [DMI-037](DMI-037-conversation-tree.md) | Branch-aware conversation tree | Planned |
 | [DMI-038](DMI-038-automatic-context-compaction.md) | Automatic branch-relative compaction | Planned |
 | [DMI-039](DMI-039-interruption-recovery-ui.md) | Paused-session interruption/recovery UI | Planned |
 | [DMI-042](DMI-042-tui-first-cli-retirement.md) | TUI-first CLI and legacy workflow retirement | Planned |
 
-DMI-031, DMI-040, and DMI-041 are Done within bounded scopes. DMI-032/033 remain In progress with two final round-3 report-only review findings after two fix rounds; DMI-035/036 remain In progress and unaccepted with three final adapter findings. Their implementations, including current model routing and limit commands, are present. See the [current handoff](../../STATUS.md#current-unresolved-reviews-and-parent-validation-2026-10-19) for all five findings, validation, and next action. DMI-034, DMI-037–039, and DMI-042 remain Planned. DMI-015 depends on all DMI-031–042 and is the integration/acceptance gate, not a prerequisite for their implementation. Current totals: 42 tickets — 17 Done, 5 In progress, 20 Planned. The dependency summary is:
+DMI-031–033, DMI-035–036, DMI-040, and DMI-041 are Done within bounded scopes. Fresh Sol xhigh review returned exact CLEAN for DMI-032/033/035/036; all five previous findings are resolved, and their prior CHANGES_REQUIRED verdicts remain historical. See the [current acceptance handoff](../../STATUS.md#bounded-native-repair-acceptance-2026-10-19) for evidence and limitations. DMI-034 is In progress for its first execution-directory assignment seam; managed jj coordination remains open and source validation is pending. DMI-037–039 and DMI-042 remain Planned. DMI-015 depends on all DMI-031–042 and is the integration/acceptance gate, not a prerequisite for their implementation. Current totals: 42 tickets — 21 Done, 2 In progress, 19 Planned. The dependency summary is:
 
 ```text
 031 -> 032
@@ -64,7 +60,7 @@ The completed foundation tickets are implementation prerequisites already presen
 
 ## Archive — Done within bounded scopes
 
-DMI-001–014 preserve their original historical acceptance; DMI-031 and DMI-041 are accepted for their explicit ADR-0005 component contracts. All are archived in [`done/`](done/README.md). No archive entry implies completion of the integrated MVP or DMI-015.
+DMI-001–014 preserve their original historical acceptance; DMI-031–033, DMI-035–036, DMI-040, and DMI-041 are accepted for their explicit ADR-0005 component contracts. All 21 Done tickets are archived in [`done/`](done/README.md). No archive entry implies completion of the integrated MVP or DMI-015.
 
 - [DMI-001 — Scripted durable kernel](done/DMI-001-scripted-durable-kernel.md)
 - [DMI-002 — Scripted Ratatui control](done/DMI-002-scripted-ratatui-control.md)
@@ -81,5 +77,9 @@ DMI-001–014 preserve their original historical acceptance; DMI-031 and DMI-041
 - [DMI-013 — On-demand skills](done/DMI-013-on-demand-skills.md)
 - [DMI-014 — Client command/event API](done/DMI-014-client-command-event-api.md)
 - [DMI-031 — Native tool trust policy (bounded core role/policy)](done/DMI-031-native-tool-trust-policy.md)
+- [DMI-032 — Foreground emissary, delegation, advisors, and worker limits](done/DMI-032-emissary-delegation-and-advisors.md)
+- [DMI-033 — Eligible model pool and session defaults](done/DMI-033-model-pool-and-session-defaults.md)
+- [DMI-035 — Useful native file tools](done/DMI-035-native-file-tools.md)
+- [DMI-036 — Ordinary Unix shell and ephemeral output artifacts](done/DMI-036-unix-shell-and-output-artifacts.md)
 - [DMI-040 — Automatic lazy skills/prompts and editor integration](done/DMI-040-lazy-skills-and-prompts.md)
 - [DMI-041 — Contextual slash-command discovery (picker/TUI integration)](done/DMI-041-slash-command-discovery.md)

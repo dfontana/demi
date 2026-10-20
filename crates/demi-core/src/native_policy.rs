@@ -141,6 +141,7 @@ pub struct NativeTaskContext {
     pub task_epoch: i64,
     pub task_attempt: i64,
     pub role: NativeRole,
+    pub execution: crate::tasks::TaskExecution,
 }
 
 /// Opaque binding frozen at claim, before a provider/tool wait. Not serializable.
@@ -194,6 +195,24 @@ impl NativeStop {
 
 #[async_trait]
 pub trait NativeTaskHost: Send + Sync + 'static {
+    /// Resolve/validate an assignment outside SQLite transactions, before it can
+    /// become runnable. Runtime retains this stage and its capacity until the
+    /// future exits; cancellation fences acceptance but never aborts this future.
+    /// Return only after ALL work joins, including errors. Uninterruptible OS I/O
+    /// may delay shutdown, but must not block the async executor while waiting.
+    /// The default supports inheritance only, for non-filesystem hosts; it never
+    /// interprets an explicit model path as process cwd.
+    async fn prepare_execution(
+        &self,
+        requested_cwd: Option<&str>,
+        inherited: &crate::tasks::TaskExecution,
+    ) -> std::result::Result<crate::tasks::TaskExecution, crate::native::NativeToolError> {
+        if requested_cwd.is_some() || inherited.validate().is_err() {
+            return Err(crate::native::NativeToolError::InvalidArguments);
+        }
+        Ok(inherited.clone())
+    }
+
     /// Runtime has committed intent and won durable start. Recheck
     /// `Store::native_tool_live` before external boundaries. Return only after ALL
     /// work/cleanup stops; never detach blocking work on cancellation/future drop.

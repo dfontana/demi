@@ -159,7 +159,16 @@ async fn role_binding_uses_actual_run_not_mutable_work_and_direct_is_subsequent_
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     ready(&s, &r, "input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let (mut w, a) = s.claim_authorized(&r).await.unwrap().unwrap();
     w.agent.id = "spoofed".into();
     w.agent.root_id = "foreign".into();
@@ -178,7 +187,16 @@ async fn role_binding_uses_actual_run_not_mutable_work_and_direct_is_subsequent_
     let other = Store::memory().await.unwrap();
     assert!(other.bind_native_run(&p, &a).await.is_err());
     let other_root = root(&s, "other").await;
-    let foreign = s.native_policy(&other_root, tools()).await.unwrap();
+    let foreign = s
+        .native_policy(
+            &other_root,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(s.bind_native_run(&foreign, &a).await.is_err());
     s.execute(
         "cancel",
@@ -196,7 +214,16 @@ async fn emissary_denies_shell_jj_and_file_mutation_even_if_model_claims_worker(
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     ready(&s, &r, "input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     for (i, name) in ["write_file", "shell", "jj_workspace"]
         .into_iter()
         .enumerate()
@@ -244,7 +271,16 @@ async fn workers_and_advisors_inherit_all_task_tools_without_old_grants_and_pair
  {
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let worker = child(&s, &r, "worker").await;
     let advisor = child(&s, &r, "advisor").await;
     s.set_native_advisor(&p, &advisor).await.unwrap();
@@ -322,11 +358,29 @@ async fn payload_cannot_change_task_role_or_limits_and_provider_run_must_match()
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let c = child(&s, &r, "c").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let (_, run, pi) = provider(&s, &p, &c).await;
     let r2 = root(&s, "r2").await;
     ready(&s, &r2, "input").await;
-    let p2 = s.native_policy(&r2, tools()).await.unwrap();
+    let p2 = s
+        .native_policy(
+            &r2,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let (_, foreign, _) = provider(&s, &p2, &r2).await;
     assert!(
         s.finish_native_task_provider(&foreign, &pi, response("shell", "{}", "bad"))
@@ -370,7 +424,16 @@ async fn cancelled_unstarted_intent_is_not_adopted_or_replayed() {
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let c = child(&s, &r, "c").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let run = proposal(&s, &p, &c, "shell", "{}", "call").await;
     s.execute(
         "stop",
@@ -404,7 +467,16 @@ async fn cancellation_retains_late_observation_without_pair_or_wakeup_and_holds_
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     ready(&s, &r, "input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     p.set_direct_work(true);
     let run = proposal(&s, &p, &r, "shell", "{}", "call").await;
     let d = s.start_native_tool(&run).await.unwrap().unwrap();
@@ -457,7 +529,16 @@ async fn retained_observation_is_not_mistaken_for_a_pair_even_after_explicit_res
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let c = child(&s, &r, "c").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let (work, run, pi) = provider(&s, &p, &c).await;
     s.finish_native_task_provider(&run, &pi, response("shell", "{}", "call"))
         .await
@@ -514,7 +595,16 @@ async fn observed_permission_failure_is_known_and_paired_but_host_error_and_inva
         let s = Store::memory().await.unwrap();
         let r = root(&s, case).await;
         let c = child(&s, &r, "c").await;
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         let run = proposal(&s, &p, &c, "write_file", "{}", "call").await;
         let d = s.start_native_tool(&run).await.unwrap().unwrap();
         assert_eq!(
@@ -554,7 +644,16 @@ async fn duplicate_model_call_id_stops_only_its_task_without_reexecution_or_orph
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let c = child(&s, &r, "c").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let run = proposal(&s, &p, &c, "shell", "{}", "same-call").await;
     let d = s.start_native_tool(&run).await.unwrap().unwrap();
     s.finish_native_tool(&d, Some(NativeToolResult::Output("{}".into())))
@@ -581,7 +680,16 @@ async fn generic_large_results_are_bounded_marked_and_form_valid_context_pairs()
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let c = child(&s, &r, "c").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let run = proposal(&s, &p, &c, "shell", "{}", "call").await;
     let d = s.start_native_tool(&run).await.unwrap().unwrap();
     let output = serde_json::to_string(&"x".repeat(13 * 1024)).unwrap();
@@ -613,18 +721,68 @@ async fn generic_large_results_are_bounded_marked_and_form_valid_context_pairs()
 async fn tool_registration_is_small_explicit_and_host_owned() {
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
-    assert!(s.native_policy(&r, Vec::new()).await.is_err());
+    assert!(
+        s.native_policy(
+            &r,
+            Vec::new(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into()
+            }
+        )
+        .await
+        .is_err()
+    );
     let mut bad = tools();
     bad[0].definition.name = "spawn_agent".into();
-    assert!(s.native_policy(&r, bad).await.is_err());
+    assert!(
+        s.native_policy(
+            &r,
+            bad,
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into()
+            }
+        )
+        .await
+        .is_err()
+    );
     let mut bad = tools();
     bad[1].definition.name = bad[0].definition.name.clone();
-    assert!(s.native_policy(&r, bad).await.is_err());
+    assert!(
+        s.native_policy(
+            &r,
+            bad,
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into()
+            }
+        )
+        .await
+        .is_err()
+    );
     let mut bad = tools();
     bad[0].definition.parameters_json = r#"{"type":"string"}"#.into();
-    assert!(s.native_policy(&r, bad).await.is_err());
+    assert!(
+        s.native_policy(
+            &r,
+            bad,
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into()
+            }
+        )
+        .await
+        .is_err()
+    );
     let c = child(&s, &r, "c").await;
-    assert!(s.native_policy(&c, tools()).await.is_err());
+    assert!(
+        s.native_policy(
+            &c,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into()
+            }
+        )
+        .await
+        .is_err()
+    );
 }
 
 struct FixtureProvider {
@@ -767,7 +925,16 @@ async fn runtime_host_errors_and_panics_are_sanitized_unknowns_not_supervisor_fa
         let s = Store::memory().await.unwrap();
         let r = root(&s, "r").await;
         let c = child(&s, &r, "c").await;
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         let provider = Arc::new(FixtureProvider::new(&r, false));
         let runtime = Runtime::start_with_native_policy(
             s.clone(),
@@ -821,7 +988,16 @@ async fn runtime_pauses_until_explicit_activation_then_model_worker_inherits_and
     ready(&s, &r, "input").await;
     let unrelated = root(&s, "unrelated").await;
     ready(&s, &unrelated, "other-input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let provider = Arc::new(FixtureProvider::new(&r, true));
     let host = Arc::new(FixtureHost::new(dir.path().join("effect"), false));
     let runtime = Runtime::start_with_native_policy(
@@ -872,7 +1048,16 @@ async fn runtime_cancel_and_shutdown_join_retain_capacity_lease_and_late_observa
     let r = root(&s, "r").await;
     let c = child(&s, &r, "worker").await;
     let advisor = child(&s, &r, "advisor").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.configure_worker_limits(
         &p,
         demi_core::tasks::WorkerLimits {
@@ -920,7 +1105,16 @@ async fn runtime_cancel_and_shutdown_join_retain_capacity_lease_and_late_observa
     let join = tokio::spawn(runtime.shutdown());
     sleep(Duration::from_millis(25)).await;
     assert!(!join.is_finished());
-    let p2 = s.native_policy(&r, tools()).await.unwrap();
+    let p2 = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(
         Runtime::start_with_native_policy(s.clone(), provider, config(), p2, host.clone())
             .await
@@ -966,7 +1160,16 @@ async fn runtime_advisor_gets_read_only_guidance_but_can_use_all_ordinary_tools(
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     let advisor = child(&s, &r, "advisor").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.set_native_advisor(&p, &advisor).await.unwrap();
     let provider = Arc::new(FixtureProvider::new(&r, false));
     let host = Arc::new(FixtureHost::new(dir.path().join("advisor-effect"), false));
@@ -991,12 +1194,10 @@ async fn runtime_advisor_gets_read_only_guidance_but_can_use_all_ordinary_tools(
         for name in ["inspect_file", "write_file", "shell", "jj_workspace"] {
             assert!(request.tools.iter().any(|t| t.name == name));
         }
-        assert!(
-            request
-                .context
-                .iter()
-                .any(|m| Some(m.text.as_str()) == NativeRole::Advisor.instruction())
-        );
+        assert!(request.context.iter().any(|m| {
+            m.text
+                .starts_with(NativeRole::Advisor.instruction().unwrap())
+        }));
     }
     assert!(dir.path().join("advisor-effect").exists()); // guidance is not enforcement
     runtime.shutdown().await.unwrap();
@@ -1007,7 +1208,16 @@ async fn direct_foreground_is_a_worker_and_new_policy_restores_emissary() {
     let s = Store::memory().await.unwrap();
     let r = root(&s, "r").await;
     ready(&s, &r, "input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let first = proposal(&s, &p, &r, "inspect_file", "{}", "inspect").await;
     p.set_direct_work(true);
     assert_eq!(first.context().role, NativeRole::Emissary);
@@ -1022,7 +1232,16 @@ async fn direct_foreground_is_a_worker_and_new_policy_restores_emissary() {
     s.finish_native_tool(&d, Some(NativeToolResult::Output("{}".into())))
         .await
         .unwrap();
-    let reopened = s.native_policy(&r, tools()).await.unwrap();
+    let reopened = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let next = proposal(&s, &reopened, &r, "shell", "{}", "fresh-session").await;
     assert_eq!(next.context().role, NativeRole::Emissary);
     assert!(s.start_native_tool(&next).await.unwrap().is_none());
@@ -1043,7 +1262,16 @@ async fn selecting_native_policy_never_promotes_saved_grants_or_pending_approved
         s.set_workspace_grant(&r, Some("legacy-scope"))
             .await
             .unwrap();
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         let (w, authority) = s.claim_authorized(&r).await.unwrap().unwrap();
         let pi = format!("provider:{}", w.run_id);
         s.prepare_provider_invocation(
@@ -1090,7 +1318,16 @@ async fn selecting_native_policy_never_promotes_saved_grants_or_pending_approved
         drop(p);
         drop(s);
         let s = reopen(&path).await;
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         p.set_direct_work(true);
         p.activate(); // even explicit Ready activation cannot adopt an approval
         let provider = Arc::new(FixtureProvider::new(&r, false));
@@ -1151,7 +1388,16 @@ async fn same_version_reopen_preserves_intent_unknown_and_known_outcomes_without
         let s = Store::open(&path).await.unwrap();
         let r = root(&s, "r").await;
         let c = child(&s, &r, "worker").await;
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         let run = proposal(&s, &p, &c, "shell", "{}", "call").await;
         let id = effect(&run);
         let d = if stage != "intent" {
@@ -1174,7 +1420,16 @@ async fn same_version_reopen_preserves_intent_unknown_and_known_outcomes_without
         if let Some(d) = &d {
             assert!(s.native_tool_live(d).await.is_err());
         }
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         let provider = Arc::new(FixtureProvider::new(&r, false));
         let host = Arc::new(FixtureHost::new(dir.path().join("must-not-exist"), false));
         let rt = Runtime::start_with_native_policy(
@@ -1224,7 +1479,16 @@ async fn same_version_reopen_preserves_intent_unknown_and_known_outcomes_without
 }
 
 async fn one_child_slot(s: &Store, root: &str) {
-    let policy = s.native_policy(root, tools()).await.unwrap();
+    let policy = s
+        .native_policy(
+            root,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.configure_worker_limits(
         &policy,
         demi_core::tasks::WorkerLimits {
@@ -1263,7 +1527,16 @@ async fn failed_shutdown_fence(reject_all_run_fences: bool) {
     let r = root(&s, "r").await;
     one_child_slot(&s, &r).await;
     let c = child(&s, &r, "worker").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let host = Arc::new(FixtureHost::new(dir.path().join("effect"), true));
     let runtime = Runtime::start_with_native_policy(
         s.clone(),
@@ -1371,7 +1644,16 @@ async fn runtime_native_result_transaction_failure_retains_observation_and_relea
     let r = root(&s, "r").await;
     one_child_slot(&s, &r).await;
     let c = child(&s, &r, "worker").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let mut host = FixtureHost::new(dir.path().join("effect"), true);
     host.expect_stop = false;
     let host = Arc::new(host);
@@ -1445,7 +1727,16 @@ async fn runtime_native_observation_write_denial_surfaces_failure_but_releases_j
     let r = root(&s, "r").await;
     one_child_slot(&s, &r).await;
     let c = child(&s, &r, "worker").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let host = Arc::new(FixtureHost::new(dir.path().join("effect"), true));
     let runtime = Runtime::start_with_native_policy(
         s.clone(),
@@ -1547,7 +1838,16 @@ async fn native_reconciled_before_join_retains_output_and_decision_and_releases_
         } else {
             child(&s, &r, "worker").await
         };
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         p.set_direct_work(root_worker);
         let run = proposal(&s, &p, &c, "write_file", "{}", "call").await;
         let d = s.start_native_tool(&run).await.unwrap().unwrap();
@@ -1634,7 +1934,16 @@ async fn runtime_advisor_full_entry_history_reserves_guidance_and_preserves_acti
         ready(&s, &c, &format!("history-{i}")).await;
     }
     ready(&s, &c, "extra-input").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.set_native_advisor(&p, &c).await.unwrap();
     let run = proposal(&s, &p, &c, "inspect_file", "{}", "budget-call").await;
     let d = s.start_native_tool(&run).await.unwrap().unwrap();
@@ -1666,9 +1975,12 @@ async fn runtime_advisor_full_entry_history_reserves_guidance_and_preserves_acti
     let context = &requests[0].context;
     assert!(demi_core::valid_context(context));
     assert_eq!(context.len(), demi_core::MAX_CONTEXT_ENTRIES);
-    assert_eq!(
-        context.last().unwrap().text,
-        NativeRole::Advisor.instruction().unwrap()
+    assert!(
+        context
+            .last()
+            .unwrap()
+            .text
+            .starts_with(NativeRole::Advisor.instruction().unwrap())
     );
     let pair = context
         .iter()
@@ -1720,7 +2032,16 @@ async fn runtime_advisor_near_byte_limit_reserves_guidance_before_projection() {
     )
     .await
     .unwrap();
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.set_native_advisor(&p, &c).await.unwrap();
     let provider = Arc::new(FixtureProvider::new(&r, false));
     let runtime = Runtime::start_with_native_policy(
@@ -1742,7 +2063,7 @@ async fn runtime_advisor_near_byte_limit_reserves_guidance_before_projection() {
     let requests = provider.requests.lock().unwrap();
     let context = &requests[0].context;
     assert!(demi_core::valid_context(context));
-    assert_eq!(context.last().unwrap().text, guidance);
+    assert!(context.last().unwrap().text.starts_with(guidance));
     assert!(context[context.len() - 2].text.ends_with(&latest));
     assert!(context.iter().map(|m| m.text.len()).sum::<usize>() <= demi_core::MAX_CONTEXT_BYTES);
     assert!(
@@ -1777,7 +2098,16 @@ async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or
         for i in 0..suffix_entries {
             ready(&s, &c, &format!("suffix-{i}")).await;
         }
-        let p = s.native_policy(&r, tools()).await.unwrap();
+        let p = s
+            .native_policy(
+                &r,
+                tools(),
+                demi_core::tasks::TaskExecution {
+                    cwd: "/tmp/demi-fake-host".into(),
+                },
+            )
+            .await
+            .unwrap();
         s.set_native_advisor(&p, &c).await.unwrap();
         let provider = Arc::new(FixtureProvider::new(&r, false));
         let runtime = Runtime::start_with_native_policy(
@@ -1813,7 +2143,11 @@ async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or
             .unwrap();
             assert_eq!(projected, summary);
             assert!(context[1..15].iter().all(|m| m.text.ends_with("task")));
-            assert_eq!(context[15].text, NativeRole::Advisor.instruction().unwrap());
+            assert!(
+                context[15]
+                    .text
+                    .starts_with(NativeRole::Advisor.instruction().unwrap())
+            );
         } else {
             // Do not make room by dropping a selected summary's exact suffix.
             assert_eq!(provider.calls.load(Ordering::SeqCst), 0);

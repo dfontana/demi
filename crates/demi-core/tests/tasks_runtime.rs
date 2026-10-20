@@ -207,7 +207,16 @@ async fn start(
     f: Arc<Fixture>,
     limits: WorkerLimits,
 ) -> (NativePolicy, Runtime) {
-    let p = s.native_policy(r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     s.configure_worker_limits(&p, limits).await.unwrap();
     let rt = Runtime::start_with_native_policy(
         s.clone(),
@@ -1185,7 +1194,16 @@ async fn reuse_identity_model_and_assignments_survive_paused_reopen_and_session_
     })
     .await
     .unwrap();
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(s.task_input_target(&p).await.unwrap(), c);
     assert_eq!(s.worker_limits(&p).await.unwrap(), WorkerLimits::default());
     assert_eq!(s.task_record(&c).await.unwrap(), before);
@@ -1579,7 +1597,16 @@ async fn successful_late_delegation_proposal_cannot_create_children_or_pair_afte
         ),
     );
     send(&s, &r, "start").await;
-    let p = s.native_policy(&r, tools()).await.unwrap();
+    let p = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     let rt = Runtime::start_with_native_policy(
         s.clone(),
         Arc::new(CancelBeforeReturn {
@@ -1667,7 +1694,16 @@ async fn late_capacity_decision_does_not_activate_another_task_and_request_ids_s
     })
     .await
     .unwrap();
-    let fresh = s.native_policy(&r, tools()).await.unwrap();
+    let fresh = s
+        .native_policy(
+            &r,
+            tools(),
+            demi_core::tasks::TaskExecution {
+                cwd: "/tmp/demi-fake-host".into(),
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
         s.worker_limits(&fresh).await.unwrap(),
         WorkerLimits::default()

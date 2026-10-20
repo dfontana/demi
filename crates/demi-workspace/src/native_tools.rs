@@ -1,41 +1,37 @@
-//! Composition of the ordinary-native filesystem and Unix-shell task hosts.
-//!
-//! The combined host adds no authority of its own: both adapters use the same assigned
-//! starting directory and each revalidates the core dispatch before external work. The
-//! core's Inspect/Work classification keeps file writes and shell unavailable to the
-//! default emissary role.
-
+//! Ordinary native tools use the exact durable execution assignment carried by
+//! the opaque dispatch, never a launch-global host cwd. This is not confinement.
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use demi_core::{
     Store,
-    native::NativeToolResult,
+    native::{NativeToolError, NativeToolResult},
     native_policy::{NativeStop, NativeTaskHost, NativeTool, NativeToolDispatch},
+    tasks::TaskExecution,
 };
 
-use crate::{native_files::NativeFileHost, shell::ShellHost};
+use crate::{native_files::NativeFileHost, shell::ShellHost, task_execution};
 
-/// Unified host for DMI-035 ordinary files plus DMI-036 Unix shell.
+#[derive(Default)]
 pub struct OrdinaryNativeHost {
     files: NativeFileHost,
     shell: ShellHost,
 }
 
 impl OrdinaryNativeHost {
-    /// Bind both adapters to the same fixed assigned cwd. Neither adapter confines
-    /// absolute paths or `..`; authority remains the launching OS user's authority.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self> {
-        let cwd = std::fs::canonicalize(cwd.into())
-            .map_err(|_| anyhow!("native task cwd unavailable"))?;
-        Ok(Self {
-            files: NativeFileHost::new(cwd.clone())?,
-            shell: ShellHost::new(cwd)?,
-        })
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Return all host definitions with the access classes used by native role policy.
+    /// Explicit host startup preparation; canonicalization/validation is joined
+    /// blocking work, not SQLite work or a change to the process directory.
+    pub async fn execution(cwd: impl Into<PathBuf>) -> Result<TaskExecution> {
+        task_execution::launch(cwd.into())
+            .await
+            .map_err(|_| anyhow!("native task working directory unavailable or invalid"))
+    }
+
     pub fn tools(&self) -> Vec<NativeTool> {
         let mut tools = self.files.tools();
         tools.extend(ShellHost::tools());
@@ -45,6 +41,14 @@ impl OrdinaryNativeHost {
 
 #[async_trait]
 impl NativeTaskHost for OrdinaryNativeHost {
+    async fn prepare_execution(
+        &self,
+        requested_cwd: Option<&str>,
+        inherited: &TaskExecution,
+    ) -> std::result::Result<TaskExecution, NativeToolError> {
+        task_execution::prepare(requested_cwd, inherited).await
+    }
+
     async fn execute(
         &self,
         store: &Store,

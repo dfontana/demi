@@ -27,7 +27,7 @@ fn check_store(store: &Store, policy: &NativePolicy) -> Result<()> {
     Ok(())
 }
 
-fn live(tx: &Transaction<'_>, context: &NativeTaskContext) -> Result<bool> {
+pub(super) fn live(tx: &Transaction<'_>, context: &NativeTaskContext) -> Result<bool> {
     Ok(
         active(tx, &context.agent_id, &context.run_id, context.generation)?
             && tx.query_row(
@@ -184,8 +184,14 @@ fn validate_receipt(
 impl Store {
     /// Trusted host config, unrelated to saved workspace/effect grants. This does
     /// not recover, schedule, adopt or dispatch any saved invocation.
-    pub async fn native_policy(&self, root: &str, tools: Vec<NativeTool>) -> Result<NativePolicy> {
+    pub async fn native_policy(
+        &self,
+        root: &str,
+        tools: Vec<NativeTool>,
+        execution: crate::tasks::TaskExecution,
+    ) -> Result<NativePolicy> {
         NativePolicy::validate_tools(&tools)?;
+        execution.validate()?;
         let root = root.to_owned();
         let checked = root.clone();
         self.db
@@ -194,7 +200,12 @@ impl Store {
                     get_agent(db, &checked)?.parent_id.is_none(),
                     "native task root required"
                 );
-                db.execute("INSERT OR IGNORE INTO session_worker_limits(root_id,concurrent,fanout) VALUES (?1,4,4)",[&checked])?;
+                let tx = db.transaction()?;
+                // An existing root keeps its durable directory even if reopened
+                // from another launch location. Fresh state requires explicit host config.
+                tx.execute("INSERT OR IGNORE INTO task_executions SELECT id,task_epoch,?2 FROM agents WHERE id=?1", params![checked,serde_json::to_string(&execution)?])?;
+                tx.execute("INSERT OR IGNORE INTO session_worker_limits(root_id,concurrent,fanout) VALUES (?1,4,4)",[&checked])?;
+                tx.commit()?;
                 Ok(())
             })
             .await??;
@@ -260,32 +271,47 @@ impl Store {
             } else {
                 NativeRole::Emissary
             }
-        } else if self
-            .task_record(&agent)
-            .await?
-            .is_some_and(|r| r.role == NativeRole::Advisor)
-            || policy
-                .advisors
-                .lock()
-                .expect("native advisor roles poisoned")
-                .contains(&agent)
+        } else if policy
+            .advisors
+            .lock()
+            .expect("native advisor roles poisoned")
+            .contains(&agent)
         {
             NativeRole::Advisor
         } else {
             NativeRole::Worker
         };
-        let mut context=self.db.call_raw(move |db| -> Result<_> {
+        let context=self.db.call_raw(move |db| -> Result<_> {
             let tx=db.transaction()?;
             ensure!(active(&tx,&agent,&run,generation)?,"stale native run");
             let (actual_root,epoch,attempt):(String,i64,i64)=tx.query_row("SELECT a.root_id,r.task_epoch,r.task_attempt FROM agents a JOIN runs r ON r.agent_id=a.id WHERE a.id=?1 AND r.id=?2",params![agent,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             ensure!(actual_root == root && epoch > 0,"wrong native task");
-            Ok(NativeTaskContext{root_id:root,agent_id:agent,run_id:run,generation,task_epoch:epoch,task_attempt:attempt,role})
+            ensure!(tx.query_row("SELECT task_epoch=?2 AND task_attempt=?3 FROM agents WHERE id=?1",params![agent,epoch,attempt],|r|r.get::<_,bool>(0))?,"obsolete native task");
+            if let Some(text) = tx.query_row("SELECT context FROM native_run_contexts WHERE run_id=?1",[&run],|r|r.get::<_,String>(0)).optional()? {
+                let context: NativeTaskContext = serde_json::from_str(&text)?;
+                ensure!(live(&tx,&context)?,"stale native run");
+                return Ok(context);
+            }
+            // Resolve role and execution from this run's exact epoch, NEVER the
+            // worker's latest assignment. Reuse cannot retarget an older claim.
+            let assignment = tasks::record_at(&tx,&agent,epoch,attempt)?;
+            let role = assignment.as_ref().map_or(role,|a|a.role);
+            let execution = match tasks::execution_at(&tx,&agent,epoch)? {
+                Some(execution) => execution,
+                None => {
+                    // Legacy host-created children have no model assignment. They
+                    // may inherit only an explicit durable parent execution record.
+                    let (parent,parent_epoch):(String,i64) = tx.query_row("SELECT p.id,p.task_epoch FROM agents a JOIN agents p ON p.id=a.parent_id WHERE a.id=?1",[&agent],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                    let execution = tasks::execution_at(&tx,&parent,parent_epoch)?.context("missing parent execution assignment")?;
+                    tx.execute("INSERT INTO task_executions VALUES (?1,?2,?3)",params![agent,epoch,serde_json::to_string(&execution)?])?;
+                    execution
+                }
+            };
+            let context = NativeTaskContext{root_id:root,agent_id:agent,run_id:run.clone(),generation,task_epoch:epoch,task_attempt:attempt,role,execution};
+            tx.execute("INSERT INTO native_run_contexts VALUES (?1,?2)",params![run,serde_json::to_string(&context)?])?;
+            tx.commit()?;
+            Ok(context)
         }).await??;
-        context.role = *authority
-            .native_role
-            .lock()
-            .expect("native role poisoned")
-            .get_or_insert(context.role);
         Ok(NativeRun {
             policy: policy.clone(),
             context,
@@ -303,6 +329,76 @@ impl Store {
         check_store(self, &run.policy)?;
         self.finish_native_task_provider_inner(run.clone(), provider_id, response)
             .await
+    }
+
+    /// Retain the exact control proposal privately before any directory I/O.
+    /// No call/result is projected and no assignment is runnable until joined
+    /// preparation is accepted. The existing ephemeral hold survives a durable
+    /// cancellation/recovery fence, preventing old/new attempts from overlapping.
+    pub(crate) async fn begin_task_preparation(
+        &self,
+        run: &NativeRun,
+        provider_id: &str,
+        response: ProviderResponse,
+    ) -> Result<bool> {
+        check_store(self, &run.policy)?;
+        let (run, id) = (run.clone(), provider_id.to_owned());
+        self.db.call_raw(move |db| -> Result<bool> {
+            let tx = db.transaction()?;
+            let c = &run.context;
+            let entry = ledger::lookup(&tx, &id)?.context("missing provider invocation")?;
+            if !live(&tx, c)? || entry.state != InvocationState::Started {
+                return Ok(false);
+            }
+            ensure!(entry.intent.run_id == c.run_id
+                && entry.intent.agent_id == c.agent_id
+                && entry.intent.generation == c.generation
+                && entry.intent.class == EffectClass::ProviderBillable
+                && entry.provider_turn.as_ref().is_some_and(|p| p.response.is_none() && p.error.is_none())
+                && response.tool_calls.len() == 1
+                && matches!(response.tool_calls[0].name.as_str(), "delegate_task" | "consult_advisor"),
+                "invalid task preparation");
+            let actor = get_agent(&tx, &c.agent_id)?;
+            tx.execute("INSERT INTO temp.effect_worker_holds(run_id,agent_id,root_id,parent_id,task_preparation) VALUES (?1,?2,?3,?4,1)",
+                params![c.run_id,actor.id,actor.root_id,actor.parent_id])?;
+            event(&tx, &c.agent_id, "task_preparation_started",
+                json!({"provider_invocation_id":id,"call_id":response.tool_calls[0].id,"origin":c,"proposal":response}))?;
+            tx.commit()?;
+            Ok(true)
+        }).await?
+    }
+
+    pub(crate) async fn task_preparation_live(
+        &self,
+        run: &NativeRun,
+        provider_id: &str,
+    ) -> Result<bool> {
+        check_store(self, &run.policy)?;
+        let (run, id) = (run.clone(), provider_id.to_owned());
+        self.db
+            .call_raw(move |db| -> Result<bool> {
+                let tx = db.transaction()?;
+                Ok(live(&tx, &run.context)?
+                    && ledger::lookup(&tx, &id)?.is_some_and(|e| {
+                        e.intent.run_id == run.context.run_id && e.state == InvocationState::Started
+                    }))
+            })
+            .await?
+    }
+
+    /// Join, not successful result publication, ends the preparation hold.
+    pub(crate) async fn release_task_preparation(&self, run: &NativeRun) -> Result<()> {
+        check_store(self, &run.policy)?;
+        let c = run.context.clone();
+        self.db
+            .call_raw(move |db| -> Result<()> {
+                db.execute(
+                    "DELETE FROM temp.effect_worker_holds WHERE run_id=?1 AND agent_id=?2",
+                    params![c.run_id, c.agent_id],
+                )?;
+                Ok(())
+            })
+            .await?
     }
 
     /// Single winner. An old grant/approval/read intent, changed role/task, or
