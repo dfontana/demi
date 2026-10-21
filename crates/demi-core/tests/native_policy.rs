@@ -803,6 +803,16 @@ impl FixtureProvider {
 }
 #[async_trait]
 impl Provider for FixtureProvider {
+    async fn summarize(
+        &self,
+        _: Work,
+        _: ProviderRequest,
+        _: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<ProviderResponse, demi_core::ProviderFailure> {
+        Err(demi_core::ProviderFailure::new(
+            demi_core::ProviderErrorKind::Limit,
+        ))
+    }
     fn selection(&self) -> Option<ProviderSelection> {
         Some(selection())
     }
@@ -2128,41 +2138,26 @@ async fn runtime_advisor_guidance_preserves_selected_summary_and_exact_suffix_or
         .await
         .unwrap();
         p.activate();
-        let wanted = if suffix_entries == demi_core::MAX_CONTEXT_ENTRIES - 2 {
-            AgentState::Idle
-        } else {
-            AgentState::NeedsAttention
-        };
+        // This fixture deliberately has no summarizer. Both soft-pressure and
+        // hard-pressure paths preserve the exact old selection/suffix and fail
+        // explicitly rather than silently dropping notifications.
+        let wanted = AgentState::NeedsAttention;
         wait_state(&s, &c, wanted).await;
         runtime.shutdown().await.unwrap();
-        if suffix_entries == demi_core::MAX_CONTEXT_ENTRIES - 2 {
-            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-            let requests = provider.requests.lock().unwrap();
-            let context = &requests[0].context;
-            assert!(demi_core::valid_context(context));
-            assert_eq!(context.len(), demi_core::MAX_CONTEXT_ENTRIES);
-            assert_eq!(context[0].role, demi_core::ContextRole::Summary);
-            let projected: demi_core::context::ContextSummary = serde_json::from_str(
-                context[0]
-                    .text
-                    .strip_prefix(demi_core::context::SUMMARY_PREFIX)
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(projected, summary);
-            assert!(
-                context[1..context.len() - 1]
-                    .iter()
-                    .all(|m| m.text.ends_with("task"))
-            );
-            assert!(
-                context[context.len() - 1]
-                    .text
-                    .starts_with(NativeRole::Advisor.instruction().unwrap())
-            );
-        } else {
-            // Do not make room by dropping a selected summary's exact suffix.
-            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            s.selected_context_summary(&c).await.unwrap().unwrap(),
+            summary
+        );
+        let transcript = s.snapshot(&c).await.unwrap().messages;
+        assert_eq!(
+            transcript.len(),
+            suffix_entries + summary.basis.source_ids.len()
+        );
+        assert!(
+            transcript[summary.basis.source_ids.len()..]
+                .iter()
+                .all(|m| m.content.ends_with("task"))
+        );
     }
 }

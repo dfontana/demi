@@ -32,6 +32,26 @@ impl OrdinaryNativeHost {
             .map_err(|_| anyhow!("native task working directory unavailable or invalid"))
     }
 
+    /// Joined, inert recovery directory lookup. Inspect actual shared jj metadata,
+    /// including linked workspaces, without invoking jj or changing global cwd.
+    pub async fn recovery_directory(
+        request: demi_core::recovery::RecoveryDirectoryRequest,
+        confirmed: Option<demi_core::recovery::RecoveryDirectory>,
+    ) -> Result<demi_core::recovery::RecoveryDirectory> {
+        task_execution::blocking(move || -> Result<_> {
+            let cwd = std::fs::canonicalize(&request.requested)?;
+            let execution = TaskExecution { cwd };
+            task_execution::validate(&execution).map_err(|_| anyhow!("invalid directory"))?;
+            let repository = if execution.cwd.ancestors().any(|p| p.join(".jj").symlink_metadata().is_ok()) {
+                Some(crate::managed_jj::repository(&execution.cwd)?)
+            } else { None };
+            let prepared = demi_core::recovery::RecoveryDirectory { request, execution, repository };
+            if let Some(prior) = confirmed { anyhow::ensure!(prior == prepared, "directory changed after confirmation"); }
+            Ok(prepared)
+        }).await.map_err(|_| anyhow!("recovery directory unavailable"))?
+        .map_err(|_| anyhow!("Recovery directory unavailable, not a directory, changed, or jj identity unverifiable; choose an existing absolute directory again. Old work unchanged."))
+    }
+
     pub fn tools(&self) -> Vec<NativeTool> {
         let mut tools = self.files.tools();
         tools.extend(ShellHost::tools());

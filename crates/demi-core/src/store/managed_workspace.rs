@@ -110,6 +110,55 @@ pub(super) fn execution_available(
     Ok(true)
 }
 
+/// Explicit recovery must not mistake lost TEMP holds after a crash for proof
+/// that old OS users have joined. Unknown leases and missing durable join proof
+/// keep a managed directory unavailable; no lease/proof is changed here.
+pub(super) fn recovery_execution_available(
+    tx: &Transaction<'_>,
+    execution: &crate::tasks::TaskExecution,
+) -> Result<bool> {
+    if !execution_available(tx, execution)? {
+        return Ok(false);
+    }
+    let spaces = workspaces(tx)?;
+    let mut stmt = tx.prepare("SELECT descriptor FROM managed_jj_repositories")?;
+    let repositories = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for repository in repositories {
+        let repository: ManagedRepository = serde_json::from_str(&repository)?;
+        if belongs(&execution.cwd, &repository, &spaces) && no_users(tx, &repository, "").is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Match host-observed shared repository identity as well as lexical workspace
+/// membership. An unregistered linked jj workspace is not an outside directory.
+pub(super) fn recovery_directory_available(
+    tx: &Transaction<'_>,
+    execution: &crate::tasks::TaskExecution,
+    observed: Option<&ManagedRepository>,
+) -> Result<bool> {
+    if !recovery_execution_available(tx, execution)? {
+        return Ok(false);
+    }
+    let mut stmt = tx.prepare("SELECT descriptor,lease FROM managed_jj_repositories")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (text, lease) in rows {
+        let repo: ManagedRepository = serde_json::from_str(&text)?;
+        if observed.is_some_and(|o| o.store == repo.store || o.identity == repo.identity)
+            && (lease.is_some() || no_users(tx, &repo, "").is_err())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 pub(super) fn check_assignment(
     db: &rusqlite::Connection,
     root: &str,

@@ -1,8 +1,8 @@
 //! Explicit context projections and literal, bounded owner retrieval.
 //!
 //! Search never selects prompt context. A summary replaces one exact immutable
-//! transcript prefix only after a trusted caller explicitly persists/selects it.
-use anyhow::{Result, ensure};
+//! transcript prefix after trusted source validation and explicit persistence.
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -77,7 +77,10 @@ pub struct SearchPage {
     pub next_after: Option<i64>,
 }
 
-pub(crate) fn source(
+/// Bind raw immutable source bytes; authority/pair validation belongs to Store,
+/// where an exact stopped-ancestor proof can project an unmatched proposal as
+/// evidence. This function never invents a result or rewrites the bound source.
+pub(crate) fn source_identity(
     agent_id: &str,
     generation: i64,
     messages: Vec<Message>,
@@ -87,8 +90,10 @@ pub(crate) fn source(
         "compaction source count exceeds bounds"
     );
     ensure!(
-        messages.last().is_some_and(|m| m.role == "assistant"),
-        "compaction must end at an assistant answer, never an active tool pair"
+        messages
+            .last()
+            .is_some_and(|m| matches!(m.role.as_str(), "assistant" | "user" | "tool_result")),
+        "compaction must end at an answer or complete notification boundary, never an active tool pair"
     );
     ensure!(
         messages.iter().all(|m| matches!(
@@ -97,31 +102,6 @@ pub(crate) fn source(
         )),
         "invalid source provenance"
     );
-    for (i, m) in messages.iter().enumerate() {
-        if m.role == "assistant_calls" {
-            let result = messages.get(i + 1).filter(|m| m.role == "tool_result");
-            ensure!(result.is_some(), "source contains an unresolved tool call");
-            let pair = [
-                crate::ContextMessage {
-                    role: crate::ContextRole::AssistantCalls,
-                    text: m.content.clone(),
-                },
-                crate::ContextMessage {
-                    role: crate::ContextRole::ToolResult,
-                    text: result.expect("checked").content.clone(),
-                },
-            ];
-            ensure!(
-                crate::provider::valid_context(&pair),
-                "invalid source tool pair"
-            );
-        } else if m.role == "tool_result" {
-            ensure!(
-                i > 0 && messages[i - 1].role == "assistant_calls",
-                "orphan source result"
-            );
-        }
-    }
     let canonical = serde_json::to_vec(&messages)?;
     ensure!(
         canonical.len() <= MAX_SOURCE_BYTES,
@@ -140,6 +120,36 @@ pub(crate) fn source(
     Ok(CompactionSource { basis, messages })
 }
 
+pub(crate) fn validate_source_pairs(messages: &[Message]) -> Result<()> {
+    for (i, m) in messages.iter().enumerate() {
+        if m.role == "assistant_calls" {
+            let result = messages
+                .get(i + 1)
+                .filter(|m| m.role == "tool_result")
+                .context("source contains an unresolved tool call")?;
+            let pair = [
+                crate::ContextMessage {
+                    role: crate::ContextRole::AssistantCalls,
+                    text: m.content.clone(),
+                },
+                crate::ContextMessage {
+                    role: crate::ContextRole::ToolResult,
+                    text: result.content.clone(),
+                },
+            ];
+            ensure!(
+                crate::provider::valid_context(&pair),
+                "invalid source tool pair"
+            );
+        } else if m.role == "tool_result" {
+            ensure!(
+                i > 0 && messages[i - 1].role == "assistant_calls",
+                "orphan source result"
+            );
+        }
+    }
+    Ok(())
+}
 pub(crate) fn validate_branch_basis(basis: &CompactionBasis) -> Result<()> {
     ensure!(basis.branch_ancestry.len() <= 256, "branch ancestry limit");
     if let Some(id) = &basis.branch_id {
@@ -220,7 +230,7 @@ pub(crate) fn project_summary_reserved(
     if count > work.messages.len() {
         return Err(invalid());
     }
-    let mut original = source(
+    let mut original = source_identity(
         &work.agent.id,
         summary.basis.generation,
         work.messages[..count].to_vec(),

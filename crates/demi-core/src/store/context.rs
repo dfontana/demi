@@ -64,7 +64,7 @@ fn editable(db: &rusqlite::Connection, agent: &str, generation: i64) -> Result<(
     );
     Ok(())
 }
-fn load_source(
+pub(super) fn load_source(
     db: &rusqlite::Connection,
     agent: &str,
     generation: i64,
@@ -93,7 +93,17 @@ fn load_source(
         messages.last().is_some_and(|m| m.id == through),
         "source endpoint not found"
     );
-    let mut source = context::source(agent, generation, messages)?;
+    let a = get_agent(db, agent)?;
+    let mut projected = Work {
+        run_id: String::new(), // Proof projection only; never dispatched.
+        agent: a,
+        generation,
+        messages: messages.clone(),
+        mail: Vec::new(),
+    };
+    stopped_proposals(db, &mut projected, 0)?;
+    context::validate_source_pairs(&projected.messages)?;
+    let mut source = context::source_identity(agent, generation, messages)?;
     source.basis.branch_id = super::conversation::branch(db, agent)?;
     if let Some(mut branch) = source.basis.branch_id.clone() {
         loop {
@@ -120,7 +130,7 @@ fn summary(db: &rusqlite::Connection, id: &str) -> Result<ContextSummary> {
     )?;
     Ok(serde_json::from_str(&record)?)
 }
-fn verify(db: &rusqlite::Connection, s: &ContextSummary) -> Result<()> {
+pub(super) fn verify(db: &rusqlite::Connection, s: &ContextSummary) -> Result<()> {
     context::summary_text(s)?;
     let current = load_source(
         db,
@@ -167,7 +177,7 @@ fn record(
 /// assistant call in a new task. Project it as explicitly untrusted interruption
 /// data with its exact source and ledger/late-observation provenance. Never forge
 /// a ToolResult, mark an Unknown successful, or rewrite the original transcript.
-fn stopped_proposals(
+pub(super) fn stopped_proposals(
     db: &rusqlite::Connection,
     work: &mut Work,
     summary_prefix: usize,
@@ -190,8 +200,8 @@ fn stopped_proposals(
         // result. Only the accepted cancellation event for this exact attempt
         // proves disposition, even after pending activation is deleted/reopened.
         let origin: Option<(String,i64,i64,i64,Option<String>,i64)> = db.query_row(
-            "SELECT o.agent_id,o.task_epoch,o.task_attempt,o.generation,o.run_id,e.id FROM message_origins o JOIN agents a ON a.id=o.agent_id JOIN events e ON e.agent_id=o.agent_id AND e.kind='cancelled' AND json_extract(e.payload,'$.task_epoch')=o.task_epoch AND json_extract(e.payload,'$.task_attempt')=o.task_attempt WHERE o.message_id=?1 AND o.task_epoch<a.task_epoch ORDER BY e.id LIMIT 1",
-            [source.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+            "WITH RECURSIVE ancestry(id) AS (SELECT id FROM conversation_branches WHERE foreground_id=?2 UNION ALL SELECT b.parent_branch_id FROM conversation_branches b JOIN ancestry a ON a.id=b.id WHERE b.parent_branch_id IS NOT NULL) SELECT o.agent_id,o.task_epoch,o.task_attempt,o.generation,o.run_id,e.id FROM message_origins o JOIN agents a ON a.id=?2 JOIN branch_messages p ON p.message_id=o.message_id JOIN conversation_branches b ON b.id=p.branch_id AND b.foreground_id=a.id JOIN events e ON e.agent_id=o.agent_id AND e.kind='cancelled' AND json_extract(e.payload,'$.task_epoch')=o.task_epoch AND json_extract(e.payload,'$.task_attempt')=o.task_attempt WHERE o.message_id=?1 AND o.branch_id IN (SELECT id FROM ancestry) AND (o.agent_id<>a.id OR o.task_epoch<a.task_epoch) ORDER BY e.id LIMIT 1",
+            params![source.id, work.agent.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
         let Some((agent, epoch, attempt, generation, run, stop_event)) = origin else {
             continue;
         };
@@ -370,7 +380,15 @@ impl Store {
             .call_raw(move |db| -> Result<_> {
                 let generation = get_agent(db, &agent)?.generation;
                 editable(db, &agent, generation)?;
-                load_source(db, &agent, generation, through)
+                let source = load_source(db, &agent, generation, through)?;
+                ensure!(
+                    source
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == "assistant"),
+                    "manual compaction must end at an assistant answer"
+                );
+                Ok(source)
             })
             .await?
     }
@@ -541,7 +559,7 @@ impl Store {
             .map_err(|_| crate::ProviderFailure::new(crate::ProviderErrorKind::InvalidRequest))?
     }
 }
-fn selected(db: &rusqlite::Connection, agent: &str) -> Result<Option<ContextSummary>> {
+pub(super) fn selected(db: &rusqlite::Connection, agent: &str) -> Result<Option<ContextSummary>> {
     let id: Option<String> = db
         .query_row(
             "SELECT summary_id FROM selected_context WHERE agent_id=?1",

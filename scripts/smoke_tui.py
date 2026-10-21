@@ -20,10 +20,11 @@ import sys
 import tempfile
 import termios
 import time
+import uuid
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/demi").resolve()
 COMMANDS_WITH_PICKER_INSERT = {
-    "/cancel", "/direct", "/help", "/limits", "/quit", "/resources", "/resume", "/retry", "/root", "/tree"
+    "/cancel", "/compact", "/direct", "/help", "/limits", "/quit", "/recover", "/resources", "/resume", "/retry", "/root", "/tree"
 }
 
 
@@ -34,16 +35,18 @@ class Session:
         self.width = 120
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, self.width, 0, 0))
         self.output = bytearray()
+        self.db = db
         fake_home = cwd / ".fake-home"
         fake_config = cwd / ".fake-xdg-config"
         fake_home.mkdir(exist_ok=True)
         fake_config.mkdir(exist_ok=True)
         self.process = subprocess.Popen(
-            [str(BINARY), "--db", str(db), "tui", *options],
+            [str(BINARY), "--db", str(db), *options],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             cwd=cwd,
             env={
-                **os.environ,
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LANG": "C.UTF-8",
                 "TERM": "xterm-256color",
                 "HOME": str(fake_home),
                 "XDG_CONFIG_HOME": str(fake_config),
@@ -67,7 +70,12 @@ class Session:
             if self.process.poll() is not None:
                 raise AssertionError(f"TUI exited waiting for {label}: {self.output[-2000:]!r}")
             time.sleep(0.01)
-        raise AssertionError(f"timeout: {label}; terminal: {self.output[-2000:]!r}")
+        try:
+            state = rows(self.db, "SELECT name,state FROM agents ORDER BY rowid")
+            events = rows(self.db, "SELECT kind FROM events ORDER BY id DESC LIMIT 8")
+        except sqlite3.Error:
+            state, events = [], []
+        raise AssertionError(f"timeout: {label}; agents={state}; events={events}; terminal: {self.plain_output()[-6000:]!r}")
 
     def plain_output(self):
         return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", self.output)
@@ -132,17 +140,49 @@ def scalar(db, sql, args=()):
     return result[0][0] if result else None
 
 
-def field(output, name):
-    prefix = name + "="
-    return next(line[len(prefix):] for line in output.splitlines() if line.startswith(prefix))
+def seed_owned_tasks(db):
+    """Private fixture only; initialize the current schema through the actual TUI.
 
-
-def scripted_demo(db):
-    result = subprocess.run(
-        [str(BINARY), "--db", str(db), "demo"],
-        check=True, capture_output=True, text=True, timeout=15,
-    )
-    return field(result.stdout, "root_id"), field(result.stdout, "child_id")
+    No public admin/headless command exists. Core tests cover task creation; this
+    PTY fixture supplies completed history and dormant peers for navigation/input.
+    """
+    if not db.exists():
+        session = Session(db, cwd=db.parent)
+        try:
+            session.ready()
+            session.send("/quit")
+            session.stop()
+            session.assert_restored()
+        finally:
+            session.close()
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        unused = connection.execute("SELECT id FROM agents WHERE id=root_id AND NOT EXISTS(SELECT 1 FROM messages WHERE agent_id=agents.id)").fetchone()
+        root = unused[0] if unused else str(uuid.uuid4())
+        if not unused:
+            branch = str(uuid.uuid4())
+            connection.execute("INSERT INTO agents(id,root_id,name,state,depth) VALUES(?,?,'fixture-other','idle',0)", (root, root))
+            connection.execute("INSERT INTO conversation_branches(id,root_id,foreground_id) VALUES(?,?,?)", (branch, root, root))
+            connection.execute("INSERT INTO agent_branches VALUES(?,?)", (root, branch))
+            connection.execute("INSERT INTO conversation_sessions(root_id,branch_id,paused) VALUES(?,?,1)", (root, branch))
+            connection.execute("INSERT INTO agent_grants(agent_id) VALUES(?)", (root,))
+        connection.execute("UPDATE agents SET task_epoch=1,task_attempt=1 WHERE id=?", (root,))
+        connection.execute("INSERT OR IGNORE INTO task_executions VALUES(?,1,?)", (root, json.dumps({"cwd": str(db.parent)})))
+        for role, content in [("user", "fixture source question"), ("assistant", "fixture root answer")]:
+            connection.execute("INSERT INTO messages(agent_id,role,content) VALUES(?,?,?)", (root, role, content))
+        child, run = str(uuid.uuid4()), str(uuid.uuid4())
+        connection.execute("INSERT INTO agents(id,parent_id,root_id,name,state,depth,task_epoch,task_attempt) VALUES(?,?,?,'fixture-worker','idle',1,1,1)", (child, root, root))
+        connection.execute("INSERT INTO agent_grants(agent_id) VALUES(?)", (child,))
+        connection.execute("INSERT INTO task_executions VALUES(?,1,?)", (child, json.dumps({"cwd": str(db.parent)})))
+        connection.execute("INSERT INTO messages(agent_id,role,content) VALUES(?,'user','fixture worker goal')", (child,))
+        connection.execute("INSERT INTO runs(id,agent_id,generation,state,task_epoch,task_attempt) VALUES(?,?,0,'completed',1,1)", (run, child))
+        connection.execute("UPDATE agents SET active_run=? WHERE id=?", (run, child))
+        connection.execute("INSERT INTO messages(agent_id,role,content) VALUES(?,'assistant','fixture worker result')", (child,))
+        connection.execute("UPDATE agents SET active_run=NULL WHERE id=?", (child,))
+        connection.execute("INSERT INTO task_results VALUES(?,1,1,?,0,'completed','fixture worker result')", (child, run))
+        intent = {"id": "provider:" + run, "run_id": run, "agent_id": child, "generation": 0, "class": "provider_billable", "version": "fixture", "target": "scripted", "scope": root, "policy": "fixture-no-replay", "operation_fingerprint": run, "recipient_key": None, "retry_of": None}
+        connection.execute("INSERT INTO invocations(id,run_id,agent_id,generation,intent,state) VALUES(?,?,?,0,?,'succeeded')", (intent["id"], run, child, json.dumps(intent)))
+        connection.commit()
+    return root, child
 
 
 def claimed_count(db, root):
@@ -206,10 +246,13 @@ def conversation_tree_smoke(base):
         session.wait(lambda: scalar(db, "SELECT b.foreground_id FROM conversation_sessions s JOIN conversation_branches b ON b.id=s.branch_id") == fork, "Wait activates selected conversation")
         assert scalar(db, "SELECT paused FROM conversation_sessions") == 1
         assert scalar(db, "SELECT count(*) FROM invocations") == effects
-        # This target is written by App.refresh only after observing the atomic
-        # new branch snapshot. Do not race a deliberate Send with the old token.
-        session.wait(lambda: scalar(db, "SELECT agent_id FROM task_input_targets WHERE root_id=?", (root,)) == fork, "UI observes new paused activation token before send")
+        # The input target was already saved by the inert fork, so it cannot
+        # prove the frontend has observed activation. Wait for the actual fresh
+        # PAUSED branch header, not a DB write that predates the new token.
+        branch = scalar(db, "SELECT branch_id FROM agent_branches WHERE agent_id=?", (fork,))
         session.redraw()
+        paused_header = ("PAUSED·branch" + branch[:8] + "·Inputtarget:").encode()
+        session.wait(lambda: paused_header in re.sub(rb"\s+", b"", session.plain_output()), "UI observes new paused activation token before send")
         session.key(b"\r")  # explicit send, not navigation
         session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: edited fork message'", (fork,)), "edited fork reply after explicit send")
         effects = scalar(db, "SELECT count(*) FROM invocations")
@@ -251,7 +294,7 @@ def worker_tree_and_import_smoke(base):
     marker = cwd / "workspace-marker"
     marker.write_text("workspace unchanged", encoding="utf-8")
     db = cwd / "tree.sqlite"
-    root, worker = scripted_demo(db)
+    root, worker = seed_owned_tasks(db)
     with contextlib.closing(sqlite3.connect(db)) as connection:
         connection.execute("UPDATE agents SET name='Demi' WHERE id=?", (root,))
         connection.commit()
@@ -396,12 +439,50 @@ def worker_tree_and_import_smoke(base):
         session.close()
 
 
+def compaction_smoke(base):
+    cwd = base / "compaction"
+    cwd.mkdir()
+    db = cwd / "state.sqlite"
+    session = Session(db, cwd=cwd)
+    try:
+        session.ready()
+        root = scalar(db, "SELECT id FROM agents WHERE id=root_id")
+        for n in range(6):
+            text = f"compaction fixture goal {n}"
+            session.send(text)
+            session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content=?", (root, "Echo: " + text)), "fixture reply")
+        original = rows(db, "SELECT id,agent_id,role,content FROM messages ORDER BY id")
+        session.send("/compact preserve goals and remaining tests")
+        session.wait(lambda: scalar(db, "SELECT count(*) FROM context_summaries") == 1 and scalar(db, "SELECT state FROM agents WHERE id=?", (root,)) == "idle", "focused compaction maintenance")
+        assert rows(db, "SELECT id,agent_id,role,content FROM messages ORDER BY id") == original
+        record = json.loads(scalar(db, "SELECT record FROM context_summaries"))
+        assert record["metadata"]["model"] == {"provider": "scripted", "model": "deterministic"}
+        assert record["metadata"]["usage"]["total_tokens"] is None
+        assert "SCRIPTED FIXTURE" in record["text"]
+        count = scalar(db, "SELECT count(*) FROM invocations")
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
+    session = Session(db, cwd=cwd)
+    try:
+        session.ready()
+        time.sleep(0.35)
+        assert scalar(db, "SELECT count(*) FROM invocations") == count
+        session.send("/quit")
+        session.stop()
+        session.assert_restored()
+    finally:
+        session.close()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="demi-tui-") as directory:
         cwd = Path(directory)
         db = cwd / "state.sqlite"
-        root, child = scripted_demo(db)
-        other_root, _other_child = scripted_demo(db)
+        root, child = seed_owned_tasks(db)
+        other_root, _other_child = seed_owned_tasks(db)
         with contextlib.closing(sqlite3.connect(db)) as connection:
             # Reuse only deterministic records from the public scripted fixture. The
             # test-only state adjustments make a selected Ready task and another root
@@ -709,12 +790,12 @@ def main():
         finally:
             session.close()
 
-        # Same-version reopen classifies the interrupted provider call but does not
-        # schedule it. Explicit /resume only activates Ready work; it is not the
-        # unfinished DMI-039 Retry/Stop/agent-directed uncertainty UI.
+        # Same-version reopen presents known/unknown evidence and explicit choices
+        # without provider, tool or maintenance work. Dismissal and /resume do not
+        # implicitly replay an ambiguous operation.
         session = Session(db, cwd=cwd)
         try:
-            session.ready()
+            session.wait(lambda: b"Pausedrecovery" in re.sub(rb"\s+", b"", session.plain_output()), "guided paused recovery panel")
             session.wait(
                 lambda: rows(db, "SELECT id FROM agents WHERE id=? AND state='needs_attention'", (root,)),
                 "conservative crash recovery",
@@ -726,6 +807,8 @@ def main():
             time.sleep(0.4)
             session.drain()
             assert claimed_count(db, root) == claim_count, "reopen replayed an interrupted turn"
+            session.key(b"\x1b")
+            session.redraw()
             session.send("/resume")
             time.sleep(0.4)
             session.drain()
@@ -733,6 +816,16 @@ def main():
             assert scalar(db, "SELECT state FROM agents WHERE id=?", (other_root,)) == "ready"
             assert scalar(db, "SELECT count(*) FROM invocations WHERE agent_id=?", (root,)) == invocation_count
             assert claimed_count(db, root) == claim_count
+            assert not rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: crash recovery marker'", (root,))
+            old_effects = rows(db, "SELECT id,state,intent,evidence FROM invocations WHERE agent_id=? ORDER BY seq", (root,))
+            session.output.clear()
+            session.send("/recover")
+            session.wait(lambda: b"Pausedrecovery" in re.sub(rb"\s+", b"", session.plain_output()), "explicit guided recovery pane")
+            session.key(b"i")
+            fresh = session.wait(lambda: scalar(db, "SELECT id FROM agents WHERE name='Recovery investigation' AND state='idle' ORDER BY rowid DESC LIMIT 1"), "explicit agent-led fresh recovery attempt")
+            assert fresh != root
+            assert rows(db, "SELECT id,state,intent,evidence FROM invocations WHERE agent_id=? ORDER BY seq", (root,)) == old_effects
+            assert scalar(db, "SELECT count(*) FROM events WHERE kind='recovery_linked_attempt'") == 1
             assert not rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: crash recovery marker'", (root,))
             session.send("/quit")
             session.stop()
@@ -742,7 +835,7 @@ def main():
 
         session = Session(db, cwd=cwd)
         try:
-            session.ready()
+            session.wait(lambda: b"Transcript" in session.output, "restored recovered-task transcript")
             time.sleep(0.35)
             session.stop(signal.SIGTERM)
             session.assert_restored()
@@ -751,10 +844,11 @@ def main():
 
         conversation_tree_smoke(cwd)
         worker_tree_and_import_smoke(cwd)
+        compaction_smoke(cwd)
 
     print(
         "PASS: conversation tree/fork unsent edit/explicit paused activation/lateral history/workspace unchanged; PTY input navigation/targeting, picker-safe /direct and /resume, paused startup, "
-        "conversation-only scheduling, steering/cancel, crash reopen without replay, and terminal restoration"
+        "conversation-only scheduling, steering/cancel, focused compaction, guided crash recovery with fresh linked investigation, reopen without replay, and terminal restoration"
     )
 
 

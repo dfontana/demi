@@ -76,10 +76,18 @@ pub(super) fn draining(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN conversation_sessions s ON s.root_id=a.root_id WHERE a.id=?1 AND s.pending_branch IS NOT NULL)",[agent],|r|r.get(0))?)
 }
 pub(super) fn claim_allowed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM agents a JOIN agent_branches b ON b.agent_id=a.id JOIN conversation_sessions s ON s.root_id=a.root_id WHERE a.id=?1 AND (b.branch_id<>s.branch_id OR (s.paused=1 AND s.pending_branch IS NULL) OR (s.pending_branch IS NOT NULL AND (s.pending_mode<>'wait' OR NOT EXISTS(SELECT 1 FROM branch_drain d WHERE d.root_id=s.root_id AND d.agent_id=a.id AND d.task_epoch=a.task_epoch AND d.task_attempt=a.task_attempt)))))",[agent],|r|r.get(0))?)
+    let a = get_agent(db, agent)?;
+    if let Some(request) = super::compaction::pending_request(db, agent, a.generation)? {
+        // Maintenance is admitted independently of the completed user task. Only
+        // a live acceptance (or explicit Resume) permits its first claim. Wait
+        // drains that reservation at the exact recorded task epoch/attempt; Stop,
+        // stale attempts and a durable receipt on reopen are not admission.
+        return Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN agent_branches b ON b.agent_id=a.id JOIN conversation_sessions s ON s.root_id=a.root_id AND s.branch_id=b.branch_id WHERE a.id=?1 AND EXISTS(SELECT 1 FROM temp.context_maintenance_live WHERE request_id=?2) AND (s.pending_branch IS NULL OR (s.pending_mode='wait' AND EXISTS(SELECT 1 FROM temp.activation_live WHERE root_id=s.root_id) AND EXISTS(SELECT 1 FROM branch_drain d WHERE d.root_id=s.root_id AND d.agent_id=a.id AND d.task_epoch=a.task_epoch AND d.task_attempt=a.task_attempt))))",params![agent,request],|r|r.get(0))?);
+    }
+    Ok(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM agents a JOIN agent_branches b ON b.agent_id=a.id JOIN conversation_sessions s ON s.root_id=a.root_id WHERE a.id=?1 AND (b.branch_id<>s.branch_id OR (s.paused=1 AND s.pending_branch IS NULL) OR (s.pending_branch IS NOT NULL AND (s.pending_mode<>'wait' OR EXISTS(SELECT 1 FROM temp.context_maintenance_drains m WHERE m.root_id=s.root_id AND m.agent_id=a.id) OR NOT EXISTS(SELECT 1 FROM branch_drain d WHERE d.root_id=s.root_id AND d.agent_id=a.id AND d.task_epoch=a.task_epoch AND d.task_attempt=a.task_attempt)))))",[agent],|r|r.get(0))?)
 }
 fn busy(db: &rusqlite::Connection, branch: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN agent_branches b ON b.agent_id=a.id WHERE b.branch_id=?1 AND a.state IN ('ready','running','waiting_input','waiting_child','waiting_approval') UNION ALL SELECT 1 FROM temp.effect_worker_holds h JOIN agent_branches b ON b.agent_id=h.agent_id WHERE b.branch_id=?1 UNION ALL SELECT 1 FROM temp.conversation_worker_holds h JOIN runs r ON r.id=h.run_id JOIN agent_branches b ON b.agent_id=r.agent_id WHERE b.branch_id=?1)", [branch], |r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN agent_branches b ON b.agent_id=a.id WHERE b.branch_id=?1 AND a.state IN ('ready','running','waiting_input','waiting_child','waiting_approval') AND NOT (a.state='ready' AND EXISTS(SELECT 1 FROM temp.context_maintenance_drains d JOIN events c ON c.agent_id=d.agent_id AND c.kind='context_maintenance_claimed' AND json_extract(c.payload,'$.request_id')=d.request_id JOIN runs r ON r.id=json_extract(c.payload,'$.run_id') WHERE d.agent_id=a.id AND d.generation=a.generation AND r.state IN ('completed','interrupted'))) UNION ALL SELECT 1 FROM temp.effect_worker_holds h JOIN agent_branches b ON b.agent_id=h.agent_id WHERE b.branch_id=?1 UNION ALL SELECT 1 FROM temp.conversation_worker_holds h JOIN runs r ON r.id=h.run_id JOIN agent_branches b ON b.agent_id=r.agent_id WHERE b.branch_id=?1)", [branch], |r| r.get(0))?)
 }
 
 /// Only an explicit branch-fenced user Send can start a new foreground task.
@@ -127,7 +135,7 @@ fn validate_token(token: &BranchToken) -> Result<()> {
     ensure!(token.activation_epoch >= 0, "invalid activation epoch");
     Ok(())
 }
-fn check(db: &rusqlite::Connection, token: &BranchToken) -> Result<()> {
+pub(super) fn check(db: &rusqlite::Connection, token: &BranchToken) -> Result<()> {
     ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM conversation_sessions WHERE root_id=?1 AND branch_id=?2 AND epoch=?3)",params![token.root_id,token.branch_id,token.activation_epoch],|r|r.get::<_,bool>(0))?,"stale conversation activation");
     Ok(())
 }
@@ -164,7 +172,7 @@ pub(super) fn view(db: &rusqlite::Connection, root: &str) -> Result<Conversation
         cursor: Cursor(db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?),
     })
 }
-fn repeat(tx: &Transaction<'_>, key: &str, request: &str) -> Result<Option<Receipt>> {
+pub(super) fn repeat(tx: &Transaction<'_>, key: &str, request: &str) -> Result<Option<Receipt>> {
     let old: Option<(String, String, i64)> = tx
         .query_row(
             "SELECT command,agent_id,event_id FROM commands WHERE id=?1",
@@ -178,7 +186,7 @@ fn repeat(tx: &Transaction<'_>, key: &str, request: &str) -> Result<Option<Recei
     })
     .transpose()
 }
-fn record(
+pub(super) fn record(
     tx: &Transaction<'_>,
     key: &str,
     request: &str,
@@ -196,7 +204,7 @@ fn record(
         event_id,
     })
 }
-fn key(scope: &Scope, id: &str) -> Result<String> {
+pub(super) fn key(scope: &Scope, id: &str) -> Result<String> {
     bounded(id, 128, "command id")?;
     Ok(serde_json::to_string(&(
         "branch-v1",
@@ -278,12 +286,16 @@ impl Client {
             if mode==ActivationMode::Cancel {
                 tx.execute("UPDATE conversation_sessions SET pending_branch=NULL,pending_mode=NULL WHERE root_id=?1",[root])?;
                 tx.execute("DELETE FROM branch_drain WHERE root_id=?1",[root])?;
+                tx.execute("DELETE FROM temp.context_maintenance_drains WHERE root_id=?1",[root])?;
                 tx.execute("DELETE FROM temp.activation_live WHERE root_id=?1",[root])?;
             } else {
                 ensure!(!tx.query_row("SELECT pending_branch IS NOT NULL FROM conversation_sessions WHERE root_id=?1",[root],|r|r.get::<_,bool>(0))?,"activation already pending");
                 tx.execute("UPDATE conversation_sessions SET pending_branch=?2,pending_mode=?3 WHERE root_id=?1",params![root,target,if mode==ActivationMode::Wait{"wait"}else{"stop"}])?;
                 tx.execute("INSERT OR REPLACE INTO temp.activation_live VALUES (?1)",[root])?;
                 tx.execute("INSERT INTO branch_drain SELECT ?1,a.id,a.task_epoch,a.task_attempt FROM agents a JOIN agent_branches b ON b.agent_id=a.id WHERE b.branch_id=?2 AND a.state IN ('ready','running','waiting_input','waiting_child','waiting_approval')",params![root,expected.branch_id])?;
+                if mode==ActivationMode::Wait {
+                    super::compaction::record_drain(&tx,root,&expected.branch_id)?;
+                }
                 if mode==ActivationMode::Stop {
                     let fg:String=tx.query_row("SELECT foreground_id FROM conversation_branches WHERE id=?1",[&expected.branch_id],|r|r.get(0))?;
                     super::cancel_subtree(&tx,&fg,true)?;
@@ -320,6 +332,7 @@ impl Client {
             // exception does not admit a new task, steering, or explicit Resume.
             if pending {ensure!(matches!(input,BranchInput::Send{..}) && tx.query_row("SELECT EXISTS(SELECT 1 FROM waits WHERE agent_id=?1 AND kind='input' UNION ALL SELECT 1 FROM agents WHERE id=?1 AND state='waiting_input')",[&target],|r|r.get::<_,bool>(0))?,"activation is draining; answer a pending question or Cancel activation");}
             match input{BranchInput::Send{text,..}=>{bounded(&text,crate::MAX_ORDINARY_MESSAGE_BYTES,"input")?;continue_foreground(&tx,&target)?;inbound(&tx,&target,None,&text,"send")?},BranchInput::Steer{text,..}=>{bounded(&text,crate::MAX_ORDINARY_MESSAGE_BYTES,"steering")?;inbound(&tx,&target,None,&text,"steer")?},BranchInput::Resume=>{}}
+            super::compaction::resume_branch(&tx,&expected.branch_id)?;
             tx.execute("UPDATE conversation_sessions SET paused=0 WHERE root_id=?1",[root])?;
             let r=record(&tx,&key,&request,&target,"branch_input_accepted",json!({"branch":expected}))?;tx.commit()?;Ok(r)
         }).await?
@@ -365,6 +378,8 @@ impl Store {
             .call_raw(move |db| claim_allowed(db, &agent))
             .await?
     }
+    /// Called after consuming joins, independently of result/fence publication.
+    /// Remaining active entries include every retained, not-yet-joined worker.
     pub(crate) async fn sync_conversation_workers(&self, runs: Vec<String>) -> Result<()> {
         self.db
             .call_raw(move |db| -> Result<_> {
@@ -394,7 +409,9 @@ impl Store {
             let roots={let mut s=tx.prepare("SELECT s.root_id,s.branch_id,s.pending_branch FROM conversation_sessions s JOIN temp.activation_live l ON l.root_id=s.root_id WHERE pending_branch IS NOT NULL")?;s.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?};let mut n=0;
             for(root,old,new)in roots{
                 if busy(&tx,&old)?{continue}tx.execute("UPDATE conversation_sessions SET branch_id=?2,epoch=epoch+1,paused=1,pending_branch=NULL,pending_mode=NULL WHERE root_id=?1",params![root,new])?;
-                tx.execute("DELETE FROM branch_drain WHERE root_id=?1",[&root])?;tx.execute("DELETE FROM temp.activation_live WHERE root_id=?1",[&root])?;
+                tx.execute("DELETE FROM branch_drain WHERE root_id=?1",[&root])?;
+                tx.execute("DELETE FROM temp.context_maintenance_drains WHERE root_id=?1",[&root])?;
+                tx.execute("DELETE FROM temp.activation_live WHERE root_id=?1",[&root])?;
                 event(&tx,&root,"conversation_activated",json!({"branch_id":new,"previous_branch":old,"paused":true,"workspace_unchanged":true,"warning":"Conversation only; workspace unchanged. Uncertain external effects and old processes may remain; navigation does not resolve or contain them."}))?;n+=1;
             }tx.commit()?;Ok(n)
         }).await?

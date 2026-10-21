@@ -21,6 +21,7 @@ use crate::model::{
 mod approval;
 mod approval_calls;
 mod client;
+pub(crate) mod compaction;
 mod context;
 mod control_result;
 mod conversation;
@@ -31,6 +32,7 @@ mod native;
 mod native_policy;
 #[cfg(test)]
 mod preparation_tests;
+mod recovery;
 mod tasks;
 mod workspace_registry;
 pub use approval::{
@@ -416,16 +418,24 @@ impl Store {
                 tx.commit()?;
                 return Ok(None);
             }
-            delegation::flush_deferred(&tx, &id)?;
+            let maintenance = compaction::pending_request(&tx, &id, agent.generation)?;
+            if maintenance.is_none() {
+                delegation::flush_deferred(&tx, &id)?;
+            }
             let run_id = Uuid::new_v4().to_string();
             tx.execute("UPDATE agents SET state='running', active_run=?2 WHERE id=?1", params![id, run_id])?;
             tx.execute("INSERT INTO runs(id,agent_id,generation,state,task_epoch,task_attempt) SELECT ?1,?2,?3,'running',task_epoch,task_attempt FROM agents WHERE id=?2",
                 params![run_id, id, agent.generation])?;
-            tx.execute("UPDATE mail SET status='claimed', run_id=?2 WHERE target_id=?1 AND status='pending'", params![id, run_id])?;
+            if let Some(request_id) = maintenance {
+                tx.execute("DELETE FROM temp.context_maintenance_live WHERE request_id=?1",[request_id])?;
+                event(&tx, &id, "context_maintenance_claimed", json!({"request_id":request_id,"run_id":run_id}))?;
+            } else {
+                tx.execute("UPDATE mail SET status='claimed', run_id=?2 WHERE target_id=?1 AND status='pending'", params![id, run_id])?;
+            }
             let mut running = agent;
             running.state = AgentState::Running;
             let work = Work { run_id: run_id.clone(), generation: running.generation,
-                messages: messages(&tx, &id)?, mail: mail(&tx, &id, "claimed")?, agent: running };
+                messages: messages(&tx, &id)?, mail: if maintenance.is_some() { Vec::new() } else { mail(&tx, &id, "claimed")? }, agent: running };
             event(&tx, &id, "claimed", json!({"run_id": run_id, "generation": work.generation}))?;
             tx.commit()?;
             Ok(Some(work))
@@ -479,7 +489,11 @@ impl Store {
             tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [&id])?;
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run_id])?;
             event(&tx, &id, "interrupted", json!({"run_id": run_id, "reason": reason}))?;
-            delegation::terminal_task(&tx, &id, Some(&run_id), "", "error")?;
+            // Maintenance owns neither the completed prior goal nor newly queued
+            // input, even if that input advanced the task epoch before its claim.
+            if !compaction::maintenance_run(&tx, &id, &run_id)? {
+                delegation::terminal_task(&tx, &id, Some(&run_id), "", "error")?;
+            }
             tx.commit()?;
             Ok(true)
         }).await?
@@ -497,7 +511,9 @@ impl Store {
                 tx.execute("UPDATE agents SET state='needs_attention', active_run=NULL, generation=generation+1 WHERE id=?1", [id])?;
                 tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [run])?;
                 event(&tx, id, "interrupted", json!({"run_id": run, "reason": "recovery"}))?;
-                delegation::terminal_task(&tx, id, Some(run), "", "error")?;
+                if !compaction::maintenance_run(&tx, id, run)? {
+                    delegation::terminal_task(&tx, id, Some(run), "", "error")?;
+                }
             }
             tx.commit()?;
             Ok(running.len())
@@ -658,6 +674,7 @@ async fn init(db: &Connection, memory: bool) -> Result<()> {
         if version == 0 { tx.pragma_update(None, "user_version", 11)?; }
         tx.commit()?;
         conversation::init(db)?;
+        compaction::init(db)?;
         // Ephemeral worker ownership, not durable effect state. Fences can change
         // agents/runs before external cleanup joins; retain their admission identity
         // on this Store's single worker connection without touching the main schema.
@@ -988,7 +1005,13 @@ fn cancel_subtree(
             "cancelled",
             json!({"by":target,"task_epoch":epoch,"task_attempt":attempt}),
         )?;
-        delegation::terminal_task(tx, id, run.as_deref(), "", "cancelled")?;
+        // Stop also cancels queued user work, but a maintenance run never ran
+        // that goal. Attribute its unstarted cancellation to no executing run.
+        let task_run = match run.as_deref() {
+            Some(run) if compaction::maintenance_run(tx, id, run)? => None,
+            run => run,
+        };
+        delegation::terminal_task(tx, id, task_run, "", "cancelled")?;
     }
     Ok(ids.len())
 }
@@ -1022,10 +1045,12 @@ fn inbound(
             "conversation activation is draining"
         );
     }
-    // Owner input or an explicit host capacity decision starts a new task when
-    // idle. Its mail kind preserves provenance. Input while running/parked belongs
-    // to the current task and cannot reset its tool budget.
-    if source.is_none() && agent.state == AgentState::Idle {
+    // Maintenance is not user work. Its first queued owner input starts a new
+    // task just as Idle input does; further queued input cannot reset its budget.
+    let maintenance_input = source.is_none()
+        && compaction::reserved(tx, &agent)?
+        && !tx.query_row("SELECT EXISTS(SELECT 1 FROM mail WHERE target_id=?1 AND status='pending' AND triggering=1)", [target], |r| r.get::<_, bool>(0))?;
+    if source.is_none() && (agent.state == AgentState::Idle || maintenance_input) {
         tx.execute(
             "UPDATE agents SET task_epoch=task_epoch+1, task_attempt=1 WHERE id=?1",
             [target],
@@ -1164,7 +1189,12 @@ fn mail(db: &rusqlite::Connection, id: &str, status: &str) -> Result<Vec<Mail>> 
 // Shared admission for new provider turns and explicitly resumed parked effects.
 // Callers perform the state transition in the same transaction as this check.
 fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
-    if agent.parent_id.is_some() {
+    // A single-use maintenance claim has no native execution context/tools and
+    // cannot touch the blocked repository. Retain ordinary lease checks for all
+    // native work; maintenance still obeys the same real worker-slot holds below.
+    if agent.parent_id.is_some()
+        && compaction::pending_request(tx, &agent.id, agent.generation)?.is_none()
+    {
         let epoch: i64 = tx.query_row(
             "SELECT task_epoch FROM agents WHERE id=?1",
             [&agent.id],
@@ -1192,7 +1222,7 @@ fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
     // caller requests a new attempt and other worker capacity remains available.
     // Independently dispatched legacy effects retain their existing quota rules.
     if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM temp.effect_worker_holds WHERE agent_id=?1 AND task_preparation=1)",
+        "SELECT EXISTS(SELECT 1 FROM temp.effect_worker_holds WHERE agent_id=?1 AND task_preparation=1 UNION ALL SELECT 1 FROM temp.conversation_worker_holds h JOIN runs r ON r.id=h.run_id WHERE r.agent_id=?1)",
         [&agent.id],
         |r| r.get::<_, bool>(0),
     )? {
@@ -1204,6 +1234,7 @@ fn turn_slot_available(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> {
     let occupied = "WITH occupied AS (
         SELECT active_run AS run_id,id AS agent_id,root_id,parent_id FROM agents WHERE state='running'
         UNION SELECT run_id,agent_id,root_id,parent_id FROM temp.effect_worker_holds
+        UNION SELECT h.run_id,a.id,a.root_id,a.parent_id FROM temp.conversation_worker_holds h JOIN runs r ON r.id=h.run_id JOIN agents a ON a.id=r.agent_id
     )";
     if let Some(parent) = &agent.parent_id {
         if let Some(limits) = tasks::limits(tx, &agent.root_id)? {

@@ -21,11 +21,6 @@ use demi_core::{
     conversation::{ActivationMode, BranchInput, ConversationView},
     native_policy::NativePolicy,
 };
-#[cfg(test)]
-use demi_workspace::{
-    file_edit::model::FileWriteProposalHost, host::NativeReadHost,
-    process::NativeProcessProposalHost,
-};
 use futures_util::StreamExt;
 use ratatui::{
     Frame, Terminal,
@@ -37,6 +32,16 @@ use ratatui::{
 };
 use tokio::time::interval;
 use uuid::Uuid;
+
+#[cfg(test)]
+#[path = "tui_compaction_tests.rs"]
+mod compaction_tests;
+#[cfg(test)]
+#[path = "tui_recovery_tests.rs"]
+mod recovery_tests;
+#[path = "tui_recovery.rs"]
+mod recovery_ui;
+use recovery_ui::{handle_recovery_key, render_recovery};
 
 const ROOT_NAME: &str = "Demi";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -87,67 +92,6 @@ pub async fn run(
     combine_frontend_and_shutdown(frontend, shutdown)
 }
 
-/// Old registered-workspace routes remain available to isolated library regressions only;
-/// the actual TUI product starts the root-bound ordinary-native runtime above.
-#[cfg(test)]
-pub(super) async fn start_runtime_with_process(
-    store: Store,
-    provider: Arc<dyn Provider>,
-    read: Option<Arc<NativeReadHost>>,
-    write: Option<Arc<FileWriteProposalHost>>,
-    process: Option<Arc<NativeProcessProposalHost>>,
-) -> Result<Runtime> {
-    if let Some(process) = process {
-        Runtime::start_with_process_proposals(
-            store,
-            provider,
-            RuntimeConfig::default(),
-            read.map(|host| host as Arc<dyn demi_core::native::NativeToolHost>),
-            write.map(|host| host as Arc<dyn demi_core::WriteProposalHost>),
-            process,
-        )
-        .await
-        .map_err(|_| anyhow!("runtime startup unavailable"))
-    } else {
-        start_runtime(store, provider, read, write).await
-    }
-}
-
-#[cfg(test)]
-pub(super) async fn start_runtime(
-    store: Store,
-    provider: Arc<dyn Provider>,
-    host: Option<Arc<NativeReadHost>>,
-    proposal_host: Option<Arc<FileWriteProposalHost>>,
-) -> Result<Runtime> {
-    match (host, proposal_host) {
-        (Some(host), Some(proposals)) => {
-            Runtime::start_with_tools_and_write_proposals(
-                store,
-                provider,
-                RuntimeConfig::default(),
-                host,
-                proposals,
-            )
-            .await
-        }
-        (Some(host), None) => {
-            Runtime::start_with_tools(store, provider, RuntimeConfig::default(), host).await
-        }
-        (None, Some(proposals)) => {
-            Runtime::start_with_write_proposals(
-                store,
-                provider,
-                RuntimeConfig::default(),
-                proposals,
-            )
-            .await
-        }
-        (None, None) => Runtime::start(store, provider, RuntimeConfig::default()).await,
-    }
-    .map_err(|_| anyhow!("runtime startup unavailable"))
-}
-
 fn combine_frontend_and_shutdown(frontend: Result<()>, shutdown: Result<()>) -> Result<()> {
     match (frontend, shutdown) {
         (Ok(()), Ok(())) => Ok(()),
@@ -185,35 +129,43 @@ async fn run_frontend(
     let mut refresh = interval(Duration::from_millis(200));
     let mut quit = false;
 
-    while !quit {
-        session
-            .terminal
-            .draw(|frame| render(frame, &mut app))
-            .context("drawing terminal UI")?;
+    let result = async {
+        while !quit {
+            session
+                .terminal
+                .draw(|frame| render(frame, &mut app))
+                .context("drawing terminal UI")?;
 
-        tokio::select! {
-            signal = &mut shutdown => {
-                signal?;
-                break;
-            }
-            _ = refresh.tick() => {
-                if let Err(error) = app.refresh_events(&client).await {
-                    app.set_error(format!("refresh failed: {error:#}"));
+            tokio::select! {
+                signal = &mut shutdown => {
+                    signal?;
+                    break;
                 }
-            }
-            event = events.next() => {
-                match event {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        quit = handle_key(key, &mut app, &client).await?;
+                _ = refresh.tick() => {
+                    if let Err(error) = app.refresh_events(&client).await {
+                        app.set_error(format!("refresh failed: {error:#}"));
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(error).context("reading terminal input"),
-                    None => break,
+                }
+                event = events.next() => {
+                    match event {
+                        Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                            quit = handle_key(key, &mut app, &client).await?;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => return Err(error).context("reading terminal input"),
+                        None => break,
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    // Directory workers are inert but can own joined OS calls. Dismiss/quit must
+    // never drop their futures on the foreground or process a late acceptance.
+    app.recovery_directory = None;
+    while app.recovery_workers.join_next().await.is_some() {}
+    result
 }
 
 pub(super) fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
@@ -251,6 +203,19 @@ async fn find_or_create_root(store: &Client) -> Result<AgentId> {
 }
 
 async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
+    if app.recovery.is_some() {
+        if key.code == KeyCode::Esc {
+            app.recovery = None;
+            app.recovery_directory = None;
+            app.escape_tracker.reset();
+            return Ok(false);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Ok(true);
+        }
+        handle_recovery_key(key, app, store).await?;
+        return Ok(false);
+    }
     if key.code == KeyCode::Esc {
         let tree_was_open = app.tree_open;
         match app.handle_escape(Instant::now()) {
@@ -565,6 +530,13 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
 
     match action {
         InputAction::Quit => return Ok(true),
+        InputAction::Recovery | InputAction::Retry => {
+            app.recovery = Some(store.recovery_view(&app.selected_id).await?);
+            app.recovery_selection = 0;
+            app.recovery_scroll = 0;
+            app.clear_input();
+            return Ok(false);
+        }
         InputAction::Tree => {
             app.clear_input();
             app.open_tree(store).await?;
@@ -643,6 +615,32 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 "Emissary mode restored for subsequent foreground turns in this session.".to_owned()
             });
         }
+        InputAction::Compact(focus) => {
+            if app.history_readonly() {
+                app.set_error(
+                    "History is read-only; activate the branch before compaction.".into(),
+                );
+                return Ok(false);
+            }
+            let Some(view) = &app.conversation else {
+                return Ok(false);
+            };
+            match store
+                .compact_conversation(
+                    &Uuid::new_v4().to_string(),
+                    view.token.clone(),
+                    &app.selected_id,
+                    &focus,
+                )
+                .await
+            {
+                Ok(_) => {
+                    app.clear_input();
+                    app.set_status("Compaction requested. Source history is unchanged; summarization may use the selected provider. Budget is estimated, not a token/$ guarantee.".into());
+                }
+                Err(e) => app.set_error(e.to_string()),
+            }
+        }
         InputAction::Resume => {
             let Some(policy) = app.native_policy.clone() else {
                 app.set_error("native task policy is unavailable".to_owned());
@@ -686,7 +684,9 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 InputAction::Retry => Command::Retry {
                     target_id: target_id.clone(),
                 },
-                InputAction::SessionControl(_, _)
+                InputAction::Recovery
+                | InputAction::Compact(_)
+                | InputAction::SessionControl(_, _)
                 | InputAction::Skill(_)
                 | InputAction::Prompt(_, _)
                 | InputAction::Resources
@@ -763,7 +763,9 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                             "Retry requested for {}. This may duplicate provider cost.",
                             target_id
                         )),
-                        InputAction::SessionControl(_, _)
+                        InputAction::Recovery
+                        | InputAction::Compact(_)
+                        | InputAction::SessionControl(_, _)
                         | InputAction::Skill(_)
                         | InputAction::Prompt(_, _)
                         | InputAction::Resources
@@ -971,6 +973,8 @@ fn valid_template_variable(name: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputAction {
+    Recovery,
+    Compact(String),
     SessionControl(String, String),
     Skill(String),
     Prompt(String, String),
@@ -1044,10 +1048,17 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
                 "ELIGIBLE_MODEL"
             }
         )),
+        "/compact" => Ok(InputAction::Compact(if rest.is_empty() {
+            "Preserve goals, evidence, uncertainty, and pending work".into()
+        } else {
+            rest.into()
+        })),
         "/steer" if !rest.is_empty() => Ok(InputAction::Steer(rest.to_owned())),
         "/steer" => Err("Usage: /steer TEXT".to_owned()),
         "/cancel" if rest.is_empty() => Ok(InputAction::Cancel),
         "/retry" if rest.is_empty() => Ok(InputAction::Retry),
+        "/recover" if rest.is_empty() => Ok(InputAction::Recovery),
+        "/recover" => Err("/recover takes no arguments.".into()),
         "/root" if rest.is_empty() => Ok(InputAction::Root),
         "/tree" if rest.is_empty() => Ok(InputAction::Tree),
         "/resume" if rest.is_empty() => Ok(InputAction::Resume),
@@ -1102,6 +1113,11 @@ impl SlashCommandCatalog {
         for command in [
             SlashCommand::new("cancel", "Request cancellation of the viewed agent", None),
             SlashCommand::new(
+                "compact",
+                "Compact context using selected provider; originals retained",
+                Some("[FOCUSED INSTRUCTIONS]"),
+            ),
+            SlashCommand::new(
                 "direct",
                 "Toggle direct work for subsequent turns in this session",
                 None,
@@ -1120,6 +1136,11 @@ impl SlashCommandCatalog {
                 None,
             ),
             SlashCommand::new("resume", "Resume Ready work in this conversation", None),
+            SlashCommand::new(
+                "recover",
+                "Inspect known/unknown operations; choose linked Retry, Stop or investigation",
+                None,
+            ),
             SlashCommand::new(
                 "retry",
                 "Retry the viewed agent (may duplicate provider cost)",
@@ -1324,6 +1345,13 @@ struct App {
     capacity: Vec<demi_core::tasks::CapacityRequest>,
     selected_model: Option<String>,
     selected_task: Option<String>,
+    context_status: Option<String>,
+    recovery: Option<demi_core::recovery::RecoveryView>,
+    recovery_selection: usize,
+    recovery_scroll: u16,
+    recovery_presented: HashSet<String>,
+    recovery_directory: Option<recovery_ui::DirectoryDialog>,
+    recovery_workers: tokio::task::JoinSet<recovery_ui::DirectoryResult>,
     direct_work: bool,
     conversation_active: bool,
     conversation: Option<ConversationView>,
@@ -1364,6 +1392,13 @@ impl App {
             capacity: Vec::new(),
             selected_model: None,
             selected_task: None,
+            context_status: None,
+            recovery: None,
+            recovery_selection: 0,
+            recovery_scroll: 0,
+            recovery_presented: HashSet::new(),
+            recovery_directory: None,
+            recovery_workers: tokio::task::JoinSet::new(),
             direct_work: false,
             conversation_active: false,
             conversation: None,
@@ -1386,6 +1421,7 @@ impl App {
     }
 
     async fn refresh_events(&mut self, client: &Client) -> Result<()> {
+        recovery_ui::poll_directory(self, client).await?;
         let batch = client.replay(self.cursor, MAX_EVENT_BATCH).await?;
         if batch.events.is_empty() {
             self.cursor = batch.cursor;
@@ -1471,6 +1507,10 @@ impl App {
                 host.set_task_input_target(policy, &self.selected_id)
                     .await?;
             }
+            self.context_status = host.selected_context_summary(&self.selected_id).await?.map(|s|format!("summary r{} · provider {} · reported tokens {:?} · nonverbatim/estimated budget",s.revision,s.metadata.model.map(|m|format!("{}/{}",m.provider,m.model)).unwrap_or_else(||"unreported".into()),s.metadata.usage.and_then(|u|u.total_tokens)));
+            if host.context_maintenance_failed(&self.selected_id).await? {
+                self.context_status = Some("Compaction failed; original history/previous summary retained. No ordinary turn was dispatched by maintenance.".into());
+            }
             self.capacity = host.capacity_requests(policy).await?;
             let task = host.task_record(&self.selected_id).await?;
             self.selected_task = task.as_ref().map(|r| {
@@ -1493,6 +1533,21 @@ impl App {
                     .or_else(|| routed.foreground_model().ok().map(|m| m.selection));
                 self.selected_model = selection.map(|m| format!("{}/{}", m.provider, m.model));
             }
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.agent.state == AgentState::NeedsAttention)
+            && self.recovery.is_none()
+            && self.recovery_presented.insert(format!(
+                "{}:{}",
+                self.selected_id,
+                self.snapshot.as_ref().unwrap().agent.generation
+            ))
+        {
+            self.recovery = Some(store.recovery_view(&self.selected_id).await?);
+            self.recovery_selection = 0;
+            self.recovery_scroll = 0;
         }
         self.sync_agent_list_selection();
         Ok(())
@@ -1983,6 +2038,10 @@ fn agent_depth(agent: &Agent, agents: &[Agent]) -> usize {
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
+    if app.recovery.is_some() {
+        render_recovery(frame, app);
+        return;
+    }
     if app.tree_open {
         render_conversation_tree(frame, app);
         return;
@@ -2057,7 +2116,10 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
             )
         })
         .unwrap_or_else(|| "Transcript".to_owned());
-    let lines = transcript_lines(app.snapshot.as_ref());
+    let mut lines = transcript_lines(app.snapshot.as_ref());
+    if let Some(status) = &app.context_status {
+        lines.insert(0, Line::from(status.clone()));
+    }
     let transcript = Paragraph::new(lines)
         .block(
             Block::default()
@@ -3039,10 +3101,12 @@ mod tests {
             names,
             [
                 "cancel",
+                "compact",
                 "direct",
                 "help",
                 "prompt",
                 "quit",
+                "recover",
                 "resources",
                 "resume",
                 "retry",
@@ -3052,7 +3116,7 @@ mod tests {
                 "tree"
             ]
         );
-        for unavailable in ["code", "fanout", "spawn", "compact"] {
+        for unavailable in ["code", "fanout", "spawn"] {
             assert!(!catalog.commands.contains_key(unavailable));
         }
         assert_eq!(catalog.matching("COST")[0].name, "retry");
@@ -3227,9 +3291,9 @@ mod tests {
         let mut app = App::new("root-id".to_owned());
         app.input = "/".to_owned();
         assert!(app.completion_open());
-        assert_eq!(app.completion_matches().len(), 12);
+        assert_eq!(app.completion_matches().len(), 14);
         app.move_completion_selection(false);
-        assert_eq!(app.completion_selection.as_deref(), Some("direct"));
+        assert_eq!(app.completion_selection.as_deref(), Some("compact"));
         app.input = "/he".to_owned();
         app.input_edited();
         let matches = app.completion_matches();
@@ -3242,7 +3306,7 @@ mod tests {
             app.completion_dismissed = false;
             assert!(!app.completion_open(), "unexpected picker for {input:?}");
         }
-        app.input = "/unknown".to_owned();
+        app.input = "/zzzz-no-command".to_owned();
         assert!(app.completion_open());
         assert!(app.completion_matches().is_empty());
     }
@@ -3265,7 +3329,7 @@ mod tests {
             "{wide:?}"
         );
 
-        app.input = "/unknown".to_owned();
+        app.input = "/zzzz-no-command".to_owned();
         let (empty, _) = render_to_string(&mut app, 80, 12);
         assert!(empty.contains("No matches"), "{empty:?}");
 
@@ -4212,7 +4276,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocked_unknown_effect_retry_keeps_input_and_warns_about_cost_in_help() {
+    async fn retry_opens_guided_choice_without_ledger_id_repair_or_replay() {
         let store = Store::memory().await.unwrap();
         let root = store
             .execute(
@@ -4260,12 +4324,17 @@ mod tests {
         app.selected_id = child.agent_id;
         app.input = "/retry".to_owned();
         assert!(!submit_input(&mut app, &store).await.unwrap());
-        assert_eq!(app.input, "/retry");
-        assert!(app.status_error);
+        assert!(app.input.is_empty());
+        assert!(!app.status_error);
+        let recovery = app.recovery.as_ref().unwrap();
+        assert!(recovery.warning.contains("billing"));
         assert!(
-            app.status
-                .contains("resolve unknown unsafe/reconcilable effects")
+            recovery
+                .operations
+                .iter()
+                .any(|o| o.invocation.state == demi_core::InvocationState::Unknown)
         );
+        app.recovery = None;
 
         app.input = "/help".to_owned();
         assert!(!submit_input(&mut app, &store).await.unwrap());

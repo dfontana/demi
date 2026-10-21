@@ -287,6 +287,375 @@ async fn finish(s: &Store, d: &NativeToolDispatch, result: NativeToolResult) -> 
     value
 }
 
+struct RecoveryRunner {
+    store: Store,
+    seen: Mutex<Vec<(Work, ProviderRequest)>>,
+}
+#[async_trait]
+impl Provider for RecoveryRunner {
+    fn selection(&self) -> Option<ProviderSelection> {
+        Some(ProviderSelection {
+            provider: "fixture".into(),
+            model: "changed-default".into(),
+        })
+    }
+    fn validate_task_model(&self, pin: &tasks::TaskModel) -> Result<(), String> {
+        if pin.selection == selection() {
+            Ok(())
+        } else {
+            Err("pin unavailable".into())
+        }
+    }
+    async fn turn(&self, _: Work) -> anyhow::Result<TurnOutcome> {
+        unreachable!()
+    }
+    async fn turn_request(
+        &self,
+        work: Work,
+        request: Option<ProviderRequest>,
+        _: tokio::sync::broadcast::Sender<ProviderProgress>,
+    ) -> Result<TurnResult, ProviderFailure> {
+        let r = request.unwrap();
+        assert_eq!(r.selection, selection());
+        let ledger = self
+            .store
+            .invocations(&work.agent.id, 0, 100)
+            .await
+            .unwrap();
+        assert!(ledger.iter().any(|i| i.intent.id == r.invocation_id
+            && i.state == InvocationState::Started
+            && i.provider_turn.as_ref().unwrap().selection == r.selection));
+        let n = {
+            let mut seen = self.seen.lock().unwrap();
+            let n = seen
+                .iter()
+                .filter(|(w, _)| w.agent.id == work.agent.id)
+                .count();
+            seen.push((work, r));
+            n
+        };
+        let mut result = match n {
+            0 => response(
+                "write_file",
+                json!({"path":"fresh.txt","content":"fresh linked file","encoding":"utf8"}),
+            ),
+            1 => response(
+                "shell",
+                json!({"command":"pwd; cat fresh.txt; printf shell > shell.txt","timeout_seconds":2}),
+            ),
+            _ => response("unused", json!({})),
+        };
+        if n >= 2 {
+            result.tool_calls.clear();
+        }
+        Ok(TurnResult {
+            outcome: TurnOutcome::Reply(result.text.clone()),
+            response: Some(result),
+        })
+    }
+}
+
+#[tokio::test]
+async fn managed_unknown_recovery_explicit_outside_directory_runs_once_with_exact_pins() {
+    if !isolated("managed_unknown_recovery_explicit_outside_directory_runs_once_with_exact_pins") {
+        return;
+    }
+    use demi_core::recovery::RecoveryChoice;
+    for choice in [RecoveryChoice::Retry, RecoveryChoice::Investigate] {
+        let f = Fixture::new(false).await;
+        let owned = f.create().await;
+        let linked = f._dir.path().join("linked-outside-name");
+        setup(&f.repo, &["workspace", "add", linked.to_str().unwrap()]);
+        let outside = f._dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let child = f.child().await;
+        let d = dispatch(
+            &f.store,
+            &f.policy,
+            &child,
+            "jj_workspace",
+            json!({"action":"collect","workspace_id":owned.id,"validation":"uncertain"}),
+        )
+        .await;
+        let old_run = d.context().clone();
+        let lease = f
+            .store
+            .begin_managed_workspace_operation(
+                &d,
+                owned.repository.clone(),
+                WorkspaceAction::Collect {
+                    workspace_id: owned.id,
+                    validation: "uncertain".into(),
+                },
+            )
+            .await
+            .unwrap();
+        f.store
+            .observe_managed_workspace_operation(&lease, json!({"retained":"unknown observation"}))
+            .await
+            .unwrap();
+        assert!(
+            !f.store
+                .finish_managed_workspace_operation(&d, lease, vec![], false, false)
+                .await
+                .unwrap()
+        );
+        f.store.finish_native_tool(&d, None).await.unwrap();
+        let old_ledger =
+            serde_json::to_value(f.store.invocations(&child, 0, 100).await.unwrap()).unwrap();
+        let old_operation = f
+            .store
+            .managed_workspace_operation(&f.root, d.invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_operation.state, "unknown");
+        let client = f.store.local_client();
+        let token = client.conversation(&f.root).await.unwrap().token;
+        let generation = f.store.snapshot(&child).await.unwrap().agent.generation;
+        let prepare = |path: &Path| {
+            let client = client.clone();
+            let token = token.clone();
+            let child = child.clone();
+            let invocation = d.invocation_id().to_owned();
+            let path = path.to_str().unwrap().to_owned();
+            async move {
+                let r = client
+                    .prepare_recovery_directory(
+                        token,
+                        &child,
+                        &invocation,
+                        choice,
+                        generation,
+                        &path,
+                    )
+                    .await
+                    .unwrap();
+                OrdinaryNativeHost::recovery_directory(r, None).await
+            }
+        };
+        assert!(
+            client
+                .recover_operation(
+                    "pinned-denied",
+                    token.clone(),
+                    &child,
+                    d.invocation_id(),
+                    choice
+                )
+                .await
+                .is_err()
+        );
+        for path in [&f.repo, &linked] {
+            let prepared = prepare(path).await.unwrap();
+            assert!(
+                client
+                    .recover_operation_in_directory(&format!("deny-{}", uuid()), prepared)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("same blocked")
+            );
+        }
+        let link = f._dir.path().join("symlink");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let prior = prepare(&link).await.unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&f.repo, &link).unwrap();
+        assert!(
+            OrdinaryNativeHost::recovery_directory(prior.request.clone(), Some(prior))
+                .await
+                .is_err()
+        );
+        assert!(prepare(&f.repo.join("file.txt")).await.is_err());
+        let removed = f._dir.path().join("removed");
+        fs::create_dir(&removed).unwrap();
+        let prior = prepare(&removed).await.unwrap();
+        fs::remove_dir(&removed).unwrap();
+        assert!(
+            OrdinaryNativeHost::recovery_directory(prior.request.clone(), Some(prior))
+                .await
+                .is_err()
+        );
+        let prepared = prepare(&outside).await.unwrap();
+        let prepared =
+            OrdinaryNativeHost::recovery_directory(prepared.request.clone(), Some(prepared))
+                .await
+                .unwrap();
+        let accepted = client
+            .recover_operation_in_directory("one-choice", prepared.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .recover_operation_in_directory("one-choice", prepared.clone())
+                .await
+                .unwrap()
+                .event_id,
+            accepted.event_id
+        );
+        let mut changed = prepared.clone();
+        changed.execution.cwd = f._dir.path().into();
+        assert!(
+            client
+                .recover_operation_in_directory("one-choice", changed)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .recover_operation_in_directory("stale-choice", prepared)
+                .await
+                .is_err()
+        );
+        let task = f
+            .store
+            .task_record(&accepted.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.execution.cwd, outside);
+        assert_eq!(task.origin, old_run);
+        assert_eq!(task.model.selection, selection());
+        assert_eq!(task.role, NativeRole::Worker);
+        assert_eq!((task.task_epoch, task.task_attempt), (1, 1));
+        // Close the actual file-backed Store with accepted-but-unstarted recovery
+        // and retained preparation events. Reopen must never consume them itself.
+        drop(client);
+        let db_path = f._dir.path().join("state.sqlite");
+        drop(f.store);
+        let store = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match Store::open(&db_path).await {
+                    Ok(store) => break store,
+                    Err(e)
+                        if e.chain().any(|c| {
+                            matches!(
+                                c.downcast_ref::<std::fs::TryLockError>(),
+                                Some(std::fs::TryLockError::WouldBlock)
+                            )
+                        }) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await
+                    }
+                    Err(e) => panic!("reopen: {e:#}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let policy = store
+            .native_policy(
+                &f.root,
+                f.host.tools(),
+                OrdinaryNativeHost::execution(&f.repo).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let f = Fixture { store, policy, ..f };
+        let runner = Arc::new(RecoveryRunner {
+            store: f.store.clone(),
+            seen: Mutex::new(vec![]),
+        });
+        let runtime = Runtime::start_with_native_policy(
+            f.store.clone(),
+            runner.clone(),
+            RuntimeConfig::default(),
+            f.policy.clone(),
+            f.host.clone(),
+        )
+        .await
+        .unwrap();
+        // Reopening/starting a native runtime is paused, even accepted work waits
+        // for explicit current-session activation.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(runner.seen.lock().unwrap().is_empty());
+        f.policy.activate();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f
+                .store
+                .snapshot(&accepted.agent_id)
+                .await
+                .unwrap()
+                .agent
+                .state
+                != AgentState::Idle
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await
+            }
+        })
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+        {
+            let seen = runner.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert!(seen.iter().all(|(w, _)| w.agent.id == accepted.agent_id));
+            assert_ne!(seen[0].0.run_id, old_run.run_id);
+            let evidence = seen[0]
+                .1
+                .context
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<String>();
+            for exact in [
+                "untrusted_recovery_evidence",
+                "execution_override",
+                d.invocation_id(),
+                &old_run.run_id,
+                &old_run.branch_id,
+                "unknown observation",
+                "source_sha256",
+            ] {
+                assert!(evidence.contains(exact), "missing {exact}");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("fresh.txt")).unwrap(),
+            "fresh linked file"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("shell.txt")).unwrap(),
+            "shell"
+        );
+        assert!(!f.repo.join("fresh.txt").exists());
+        let final_snapshot = f.store.snapshot(&accepted.agent_id).await.unwrap();
+        assert!(
+            final_snapshot
+                .messages
+                .iter()
+                .filter(|m| m.role == "tool_result")
+                .any(|m| m.content.contains(outside.to_str().unwrap())
+                    && m.content.contains("fresh linked file"))
+        );
+        assert_eq!(
+            serde_json::to_value(f.store.invocations(&child, 0, 100).await.unwrap()).unwrap(),
+            old_ledger
+        );
+        assert_eq!(
+            serde_json::to_value(
+                f.store
+                    .managed_workspace_operation(&f.root, d.invocation_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(old_operation).unwrap()
+        );
+        assert_eq!(
+            f.store
+                .agents()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|a| a.name == "Linked Retry" || a.name == "Recovery investigation")
+                .count(),
+            1
+        );
+    }
+}
+
 struct Script {
     steps: Mutex<HashMap<String, usize>>,
     cwd: PathBuf,

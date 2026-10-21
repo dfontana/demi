@@ -17,6 +17,7 @@ pub use process::{
     ProcessTermination,
 };
 pub mod provider;
+pub mod recovery;
 pub use provider::*;
 pub mod runtime;
 pub mod store;

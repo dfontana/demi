@@ -128,9 +128,9 @@ async fn invalid_typed_result_fails_one_agent_without_stopping_supervisor() {
     runtime.shutdown().await.unwrap();
 }
 
-// Preparing an invocation must fail before dispatch. The already-claimed run
-// was not added to the supervisor's active task map, so shutdown alone cannot
-// find it unless the scheduling path fences it explicitly.
+// Preparing an invocation must fail before dispatch. After retained context
+// preparation joins, the send-boundary failure must fence its already-claimed
+// run before the supervisor exits, without inventing a billable start.
 struct InvalidMetadataProvider;
 #[async_trait]
 impl Provider for InvalidMetadataProvider {

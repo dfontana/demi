@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 3 Extensibility / P2
 - **Status:** Planned
-- **Depends on:** [DMI-022](DMI-022-wasm-input-adapter.md), [DMI-037](DMI-037-conversation-tree.md), [DMI-041](done/DMI-041-slash-command-discovery.md)
+- **Depends on:** [DMI-022](DMI-022-wasm-input-adapter.md), [DMI-037](done/DMI-037-conversation-tree.md), [DMI-041](done/DMI-041-slash-command-discovery.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [extension requirements](../research/extension-requirements.md)
 
 ## Deliver

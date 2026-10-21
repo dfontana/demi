@@ -59,6 +59,15 @@ impl Fixture {
 }
 #[async_trait]
 impl Provider for Fixture {
+    async fn summarize(
+        &self,
+        _: Work,
+        request: ProviderRequest,
+        _: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<ProviderResponse, ProviderFailure> {
+        assert!(valid_context(&request.context));
+        Ok(ProviderResponse{text:"Nonverbatim fixture: prior delegation receipts and status observations are source-bound; receipts are acceptance, not completion. Continue from the exact latest exchange and pending notices; original outcomes remain inspectable.".into(),response_id:None,usage:ProviderUsage{input_tokens:None,output_tokens:None,total_tokens:None},tool_calls:vec![]})
+    }
     fn selection(&self) -> Option<ProviderSelection> {
         Some(ProviderSelection {
             provider: "fixture".into(),

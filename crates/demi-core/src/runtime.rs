@@ -109,6 +109,32 @@ pub trait Provider: Send + Sync + 'static {
                 .collect(),
         }
     }
+    /// Approximate usable input bytes from user-supplied model metadata, not a
+    /// verified token count or a cost guarantee. Unknown models use the protocol
+    /// envelope budget. Leave response/headroom and trigger before hard limits.
+    fn context_budget_bytes(&self, selection: &ProviderSelection) -> usize {
+        self.task_model_catalog()
+            .models
+            .iter()
+            .find(|m| &m.selection == selection)
+            .and_then(|m| m.context_window)
+            .map(|n| (n as usize).saturating_mul(3).saturating_mul(3) / 5)
+            .unwrap_or(48 * 1024)
+            .min(48 * 1024)
+    }
+    /// Tool-free summarization through the same explicitly selected adapter.
+    /// The host persists a separate billable invocation before entering here.
+    async fn summarize(
+        &self,
+        work: Work,
+        request: ProviderRequest,
+        progress: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<ProviderResponse, ProviderFailure> {
+        self.turn_request(work, Some(request), progress)
+            .await?
+            .response
+            .ok_or_else(|| ProviderFailure::new(ProviderErrorKind::InvalidRequest))
+    }
     /// Only coarse non-content telemetry enters this bounded transient channel.
     /// Host-built context contains only granted definitions, never caller credentials.
     async fn turn_request(
@@ -711,11 +737,14 @@ struct SchedulerCursor {
 }
 
 struct Active {
+    progress: broadcast::Sender<ProviderProgress>,
     provider: Arc<dyn Provider>,
     work: Work,
     authority: RunAuthority,
     invocation_id: String,
     provider_selected: bool,
+    provider_intent: InvocationIntent,
+    provider_selection: Option<ProviderSelection>,
     native_run: Option<NativeRun>,
     abort: AbortHandle,
     cancelled: Arc<AtomicBool>,
@@ -723,6 +752,7 @@ struct Active {
 }
 
 enum WorkerStage {
+    ContextPreparation,
     Provider,
     Native,
     Proposal(Arc<ApprovalProposal>),
@@ -733,7 +763,10 @@ impl WorkerStage {
     fn retained(&self) -> bool {
         matches!(
             self,
-            Self::Proposal(_) | Self::NativeTask(_) | Self::TaskPreparation(_)
+            Self::ContextPreparation
+                | Self::Proposal(_)
+                | Self::NativeTask(_)
+                | Self::TaskPreparation(_)
         )
     }
 }
@@ -752,6 +785,9 @@ struct ActiveWrite {
 }
 
 enum WorkerResult {
+    ContextPreparation(
+        std::result::Result<crate::store::compaction::PreparedContext, ProviderFailure>,
+    ),
     Provider(std::result::Result<TurnResult, ProviderFailure>),
     Native(Result<Option<(crate::store::NativeDispatch, NativeToolResult)>>),
     NativeTask(Result<NativeToolResult>),
@@ -783,16 +819,16 @@ async fn supervise(
     let mut interval = time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let result = loop {
-        if proposal_host.native.is_some() {
-            if let Err(error) = store
-                .sync_conversation_workers(active.values().map(|a| a.work.run_id.clone()).collect())
-                .await
-            {
-                break Err(error);
-            }
-            if let Err(error) = store.progress_conversation_activation().await {
-                break Err(error);
-            }
+        if let Err(error) = store
+            .sync_conversation_workers(active.values().map(|a| a.work.run_id.clone()).collect())
+            .await
+        {
+            break Err(error);
+        }
+        if proposal_host.native.is_some()
+            && let Err(error) = store.progress_conversation_activation().await
+        {
+            break Err(error);
         }
         tokio::select! {
             biased;
@@ -800,11 +836,30 @@ async fn supervise(
             joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(joined) = joined {
                     let id = match &joined { Ok((id, _)) => *id, Err(e) => e.id() };
-                    let handled = if let Some(effect) = effects.remove(&id) {
+                    let mut handled = if let Some(effect) = effects.remove(&id) {
                         finish_joined_effect(&store, &effect, joined).await
                     } else {
                         handle_join(&store, &mut active, &mut tasks, &host, permits.as_ref(), &proposal_host, joined).await
                     };
+                    // A fallible publication may leave a consumed entry behind.
+                    // Fence it, but never retain a worker whose join is consumed.
+                    // A successful stage transition has a NEW task id and keeps
+                    // its run hold continuously across the next external wait.
+                    if let Some(key) = active.iter().find(|(_,a)| a.abort.id()==id).map(|(key,_)|key.clone()) {
+                        let entry = active.remove(&key).expect("consumed join");
+                        if let Err(fence) = store.interrupt(&entry.work,"joined worker finalization failed").await {
+                            handled = Err(match handled {
+                                Err(error) => error.context(format!("joined worker fence: {fence:#}")),
+                                Ok(()) => fence,
+                            });
+                        }
+                    }
+                    if let Err(release) = store.sync_conversation_workers(active.values().map(|a|a.work.run_id.clone()).collect()).await {
+                        handled = Err(match handled {
+                            Err(error) => error.context(format!("joined conversation holds: {release:#}")),
+                            Ok(()) => release,
+                        });
+                    }
                     if let Err(error) = handled { break Err(error); }
                 }
             }
@@ -875,6 +930,12 @@ async fn supervise(
             cleanup_errors.push(format!("{}: {error:#}", entry.work.agent.id));
         }
     }
+    if let Err(error) = store
+        .sync_conversation_workers(active.values().map(|a| a.work.run_id.clone()).collect())
+        .await
+    {
+        cleanup_errors.push(format!("unspawned conversation holds: {error:#}"));
+    }
     while let Some(joined) = tasks.join_next_with_id().await {
         let id = match &joined {
             Ok((id, _)) => *id,
@@ -904,14 +965,21 @@ async fn supervise(
                 cleanup_errors.push(format!("retained task finalization: {error:#}"));
             }
         }
+        // Release each joined run independently, even if finalization failed and
+        // another retained worker is still gated. Shutdown is not join proof for
+        // the remaining workers, nor a reason to leak this completed one's hold.
+        if let Err(error) = store
+            .sync_conversation_workers(active.values().map(|a| a.work.run_id.clone()).collect())
+            .await
+        {
+            cleanup_errors.push(format!("joined conversation holds: {error:#}"));
+        }
         // Discard provider/read results during shutdown, as before. In particular,
         // a provider that finished just before stop must not dispatch control calls
         // or start another worker while we drain. Mapping outputs are discarded too:
         // shutdown never parks a late typed request.
     }
-    if proposal_host.native.is_some()
-        && let Err(error) = store.sync_conversation_workers(Vec::new()).await
-    {
+    if let Err(error) = store.sync_conversation_workers(Vec::new()).await {
         cleanup_errors.push(format!("joined conversation holds: {error:#}"));
     }
     match (result, cleanup_errors.is_empty()) {
@@ -983,13 +1051,23 @@ async fn reconcile_and_schedule(
     let ordered_roots = round_robin(&agents, false, &cursor.root);
     let ordered_children = round_robin(&agents, true, &cursor.child);
     for agent in ordered_roots.into_iter().chain(ordered_children) {
-        if routes.native.as_ref().is_some_and(|r| {
-            !r.policy.activated.load(Ordering::Acquire) || agent.root_id != r.policy.root
-        }) || agent.state != AgentState::Ready
+        if agent.state != AgentState::Ready
             || active.contains_key(&agent.id)
             || effects.values().any(|e| e.agent_id == agent.id)
         {
             continue;
+        }
+        if let Some(route) = &routes.native {
+            if agent.root_id != route.policy.root {
+                continue;
+            }
+            // A focused maintenance receipt authorizes only that preparation,
+            // never activation of ordinary queued/peer work in a paused runtime.
+            if !route.policy.activated.load(Ordering::Acquire)
+                && !store.context_maintenance_pending(agent).await?
+            {
+                continue;
+            }
         }
         if routes.native.is_some() && !store.conversation_claim_allowed(&agent.id).await? {
             continue;
@@ -1007,6 +1085,7 @@ async fn reconcile_and_schedule(
             .with_context(|| format!("claim {}", agent.id))?
         {
             let id = work.agent.id.clone();
+            let maintenance = store.compaction_focus(&work).await?.is_some();
             let invocation_id = format!("provider:{}", work.run_id);
             let pin = store.task_model_for_work(&work).await?;
             let selection = match provider.selection_for_work(&work, pin.as_ref()) {
@@ -1039,21 +1118,17 @@ async fn reconcile_and_schedule(
                 recipient_key: None,
                 retry_of: None,
             };
-            // Claim happened before this work entered `active`. On every prepare/start
-            // failure, fence that otherwise untracked run before returning or moving on.
+            // Context preparation has its own durable intent. No ordinary billable
+            // invocation exists until preparation succeeds and dispatch is ready.
             let dispatch = async {
                 store
-                    .prepare_provider_invocation(intent, selection.clone())
-                    .await
-                    .with_context(|| format!("prepare provider invocation for {id}"))?;
-                let won = store
-                    .start_invocation(&invocation_id)
-                    .await
-                    .with_context(|| format!("start provider invocation for {id}"))?;
-                anyhow::ensure!(won, "provider invocation already dispatched for {id}");
+                    .begin_context_preparation(&work, selection.clone())
+                    .await?;
                 let native_run = match &routes.native {
-                    Some(route) => Some(store.bind_native_run(&route.policy, &authority).await?),
-                    None => None,
+                    Some(route) if !maintenance => {
+                        Some(store.bind_native_run(&route.policy, &authority).await?)
+                    }
+                    _ => None,
                 };
                 Ok::<_, anyhow::Error>(native_run)
             }
@@ -1072,8 +1147,33 @@ async fn reconcile_and_schedule(
                     continue;
                 }
             };
-            let turn_work = work.clone();
-            let request = if let Some(selection) = selection {
+            let mut tools = if maintenance {
+                Vec::new()
+            } else if native_run.is_some() {
+                store.task_control_tools(&id).await?
+            } else {
+                store.control_tools(&id).await?
+            };
+            if host.is_some() && !maintenance {
+                tools.extend(store.native_tools(&id).await?);
+            }
+            if let Some(run) = &native_run {
+                tools.extend(run.tools());
+            }
+            for registered in routes.hosts() {
+                if !maintenance
+                    && let Some(a) = &registered.advertisement
+                    && store
+                        .effect_grant(&id, registered.kind)
+                        .await?
+                        .scope
+                        .as_deref()
+                        == Some(a.scope.as_str())
+                {
+                    tools.push(a.definition.clone());
+                }
+            }
+            let request = if let Some(selection) = selection.clone() {
                 let guidance = native_run.as_ref().map(|run| {
                     format!(
                         "{}\nHost task execution: {}. Conversation branch {} activation epoch {}. Conversation only; workspace unchanged by navigation. Relative paths resolve against this assigned directory, not process cwd. This is execution context, not confinement.",
@@ -1082,72 +1182,47 @@ async fn reconcile_and_schedule(
                         run.context().branch_id, run.context().activation_epoch
                     )
                 });
-                match store
-                    .project_context_with_guidance(&work, selection, guidance)
-                    .await
-                {
-                    Ok(mut request) => {
-                        request.invocation_id = invocation_id.clone();
-                        request.tools = if native_run.is_some() {
-                            store.task_control_tools(&id).await?
-                        } else {
-                            store.control_tools(&id).await?
-                        };
-                        if host.is_some() {
-                            request.tools.extend(store.native_tools(&id).await?);
-                        }
-                        if let Some(run) = &native_run {
-                            request.tools.extend(run.tools());
-                        }
-                        for registered in routes.hosts() {
-                            if let Some(advertisement) = &registered.advertisement
-                                && store
-                                    .effect_grant(&id, registered.kind)
-                                    .await?
-                                    .scope
-                                    .as_deref()
-                                    == Some(advertisement.scope.as_str())
-                            {
-                                request.tools.push(advertisement.definition.clone());
-                            }
-                        }
-                        Some(request)
-                    }
-                    Err(error) => {
-                        store
-                            .fail_provider_invocation(
-                                &invocation_id,
-                                "provider context rejected",
-                                Some(error),
-                            )
-                            .await?;
-                        continue;
-                    }
-                }
+                Some((selection, guidance))
             } else {
                 None
             };
             let turn_provider = Arc::clone(provider);
-            let progress = progress.clone();
+            let worker_progress = progress.clone();
+            let worker_store = store.clone();
+            let worker_work = work.clone();
+            let worker_id = invocation_id.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = cancelled.clone();
             let abort = tasks.spawn(async move {
-                WorkerResult::Provider(
-                    turn_provider
-                        .turn_request(turn_work, request, progress)
-                        .await,
+                WorkerResult::ContextPreparation(
+                    crate::store::compaction::prepare_context(
+                        &worker_store,
+                        turn_provider.as_ref(),
+                        worker_work,
+                        request,
+                        tools,
+                        worker_id,
+                        worker_progress,
+                        worker_cancelled,
+                    )
+                    .await,
                 )
             });
             active.insert(
                 id,
                 Active {
+                    progress: progress.clone(),
                     provider: Arc::clone(provider),
                     work,
                     authority,
                     invocation_id,
                     provider_selected,
+                    provider_intent: intent,
+                    provider_selection: selection,
                     native_run,
                     abort,
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    stage: WorkerStage::Provider,
+                    cancelled,
+                    stage: WorkerStage::ContextPreparation,
                 },
             );
             if agent.parent_id.is_none() {
@@ -1464,6 +1539,75 @@ async fn finish_joined_preparation(
     }
 }
 
+// The context worker is already JOINED. Return true only when ownership passes
+// directly to a newly spawned ordinary provider worker under the same hold.
+async fn finish_joined_context(
+    store: &Store,
+    entry: &mut Active,
+    tasks: &mut JoinSet<WorkerResult>,
+    joined: std::result::Result<(Id, WorkerResult), tokio::task::JoinError>,
+) -> Result<bool> {
+    let current = store.snapshot(&entry.work.agent.id).await?.agent;
+    if entry.cancelled.load(Ordering::Acquire)
+        || current.state != AgentState::Running
+        || current.generation != entry.work.generation
+    {
+        return Ok(false);
+    }
+    match joined {
+        Ok((_, WorkerResult::ContextPreparation(Ok(prepared)))) => {
+            if prepared.maintenance {
+                store.finish_context_maintenance(&entry.work, true).await?;
+                return Ok(false);
+            }
+            // Intent and Started recheck the live generation at the actual send
+            // boundary. Neither completed preparation nor a hold authorizes work.
+            let dispatch = async {
+                store
+                    .prepare_provider_invocation(
+                        entry.provider_intent.clone(),
+                        entry.provider_selection.clone(),
+                    )
+                    .await
+                    .context("prepare provider invocation")?;
+                store
+                    .start_invocation(&entry.invocation_id)
+                    .await
+                    .context("start provider invocation")
+            }
+            .await;
+            if !matches!(dispatch, Ok(true)) {
+                let fenced = store
+                    .interrupt(&entry.work, "provider dispatch fenced before send")
+                    .await?;
+                if fenced && let Err(error) = dispatch {
+                    return Err(error);
+                }
+                return Ok(false);
+            }
+            let request = prepared.request;
+            let provider = entry.provider.clone();
+            let work = entry.work.clone();
+            let progress = entry.progress.clone();
+            entry.abort = tasks.spawn(async move {
+                WorkerResult::Provider(provider.turn_request(work, request, progress).await)
+            });
+            entry.stage = WorkerStage::Provider;
+            Ok(true)
+        }
+        _ => {
+            // A panicked preparation also has joined; settle any real summary
+            // intent without inventing an ordinary invocation or user completion.
+            if store.compaction_focus(&entry.work).await?.is_some() {
+                store.finish_context_maintenance(&entry.work, false).await?;
+            } else {
+                store.interrupt(&entry.work, "context preparation/compaction failed; ordinary provider not dispatched; sources preserved; explicit recovery required").await?;
+            }
+            Ok(false)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Shared supervisor stages and their hosts.
 async fn handle_join(
     store: &Store,
@@ -1483,6 +1627,31 @@ async fn handle_join(
         .find(|(_, a)| a.abort.id() == task_id)
         .map(|(id, _)| id.clone())
         .ok_or_else(|| anyhow!("untracked provider task {task_id}"))?;
+    if matches!(active[&agent_id].stage, WorkerStage::ContextPreparation) {
+        // Remove a consumed JoinSet entry BEFORE any fallible publication. It
+        // must not linger as an unjoinable active entry if SQLite rejects output.
+        let mut entry = active
+            .remove(&agent_id)
+            .expect("joined context preparation");
+        let finalized = finish_joined_context(store, &mut entry, tasks, joined).await;
+        if matches!(finalized, Ok(true)) {
+            active.insert(agent_id, entry);
+            return Ok(());
+        }
+        let finalized = match finalized {
+            Ok(_) => Ok(()),
+            Err(error) => match store
+                .interrupt(&entry.work, "context preparation finalization failed")
+                .await
+            {
+                Ok(_) => Err(error),
+                Err(fence) => Err(error.context(format!("context preparation fence: {fence:#}"))),
+            },
+        };
+        // The supervisor synchronizes private holds from the remaining active
+        // workers even on error, before waiting for another retained join.
+        return finalized;
+    }
     let entry = active.get(&agent_id).expect("looked up active task");
     let invocation_id = &entry.invocation_id;
     if matches!(entry.stage, WorkerStage::TaskPreparation(_)) {
@@ -1886,6 +2055,62 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn selection(&self) -> Option<ProviderSelection> {
+        Some(ProviderSelection {
+            provider: "scripted".into(),
+            model: "deterministic".into(),
+        })
+    }
+    fn ledger_metadata(&self) -> (&str, &str, &str) {
+        ("scripted", "1", "zero-network-fixture")
+    }
+    async fn turn_request(
+        &self,
+        work: Work,
+        _: Option<ProviderRequest>,
+        _: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<TurnResult, ProviderFailure> {
+        let outcome = self
+            .turn(work)
+            .await
+            .map_err(|_| ProviderFailure::new(ProviderErrorKind::Internal))?;
+        let text = match &outcome {
+            TurnOutcome::Reply(s) | TurnOutcome::RequestInput(s) => s.clone(),
+        };
+        Ok(TurnResult {
+            outcome,
+            response: Some(ProviderResponse {
+                text,
+                response_id: None,
+                usage: crate::ProviderUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: None,
+                },
+                tool_calls: vec![],
+            }),
+        })
+    }
+    async fn summarize(
+        &self,
+        _: Work,
+        request: ProviderRequest,
+        _: broadcast::Sender<ProviderProgress>,
+    ) -> std::result::Result<ProviderResponse, ProviderFailure> {
+        Ok(ProviderResponse {
+            text: format!(
+                "Nonverbatim SCRIPTED FIXTURE summary: {} source context entries represent earlier deterministic echo/question exchanges. This fixture performs no semantic model inference, tools or network work. Original goals and exact evidence remain inspectable via the durable source basis; continue from the exact recent suffix. No execution, rollback or resolution of uncertainty is inferred.",
+                request.context.len().saturating_sub(1)
+            ),
+            response_id: None,
+            usage: crate::ProviderUsage {
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+            },
+            tool_calls: vec![],
+        })
+    }
     async fn turn(&self, work: Work) -> Result<TurnOutcome> {
         time::sleep(self.delay).await;
         let input = work
@@ -1917,6 +2142,110 @@ impl Provider for ScriptedProvider {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+
+    struct NoDispatch;
+    #[async_trait]
+    impl Provider for NoDispatch {
+        async fn turn(&self, _: Work) -> Result<TurnOutcome> {
+            panic!("fenced preparation cannot dispatch")
+        }
+    }
+    #[tokio::test]
+    async fn completed_context_is_fenced_before_ordinary_start() {
+        let store = Store::memory().await.unwrap();
+        let root = store
+            .execute(
+                "root",
+                crate::Command::CreateRoot {
+                    name: "fixture".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .agent_id;
+        store
+            .execute(
+                "send",
+                crate::Command::Send {
+                    target_id: root.clone(),
+                    source_id: None,
+                    text: "input".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (work, authority) = store.claim_authorized(&root).await.unwrap().unwrap();
+        let id = format!("provider:{}", work.run_id);
+        let intent = InvocationIntent {
+            id: id.clone(),
+            run_id: work.run_id.clone(),
+            agent_id: root.clone(),
+            generation: work.generation,
+            class: EffectClass::ProviderBillable,
+            version: "fixture".into(),
+            target: "fixture".into(),
+            scope: root.clone(),
+            policy: "fixture".into(),
+            operation_fingerprint: work.run_id.clone(),
+            recipient_key: None,
+            retry_of: None,
+        };
+        let mut tasks = JoinSet::new();
+        let abort = tasks.spawn(async {
+            WorkerResult::ContextPreparation(Ok(crate::store::compaction::PreparedContext {
+                request: None,
+                maintenance: false,
+            }))
+        });
+        // The retained worker has already completed successfully. Stop wins
+        // before its joined result may create any ordinary provider intent.
+        let joined = tasks.join_next_with_id().await.unwrap();
+        store
+            .execute(
+                "stop",
+                crate::Command::Cancel {
+                    target_id: root.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let (progress, _) = broadcast::channel(8);
+        let mut active = HashMap::from([(
+            root.clone(),
+            Active {
+                progress,
+                provider: Arc::new(NoDispatch),
+                work,
+                authority,
+                invocation_id: id,
+                provider_selected: false,
+                provider_intent: intent,
+                provider_selection: None,
+                native_run: None,
+                abort,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                stage: WorkerStage::ContextPreparation,
+            },
+        )]);
+        handle_join(
+            &store,
+            &mut active,
+            &mut tasks,
+            &None,
+            None,
+            &ProposalRoutes {
+                write: None,
+                process: None,
+                native: None,
+            },
+            joined,
+        )
+        .await
+        .unwrap();
+        assert!(active.is_empty() && tasks.is_empty());
+        assert!(store.invocations(&root, 0, 100).await.unwrap().is_empty());
+    }
+
     #[test]
     fn rotates_roots_and_children_independently() {
         let agents = ["r1", "r2", "c1", "c2"]

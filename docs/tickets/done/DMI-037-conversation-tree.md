@@ -1,9 +1,9 @@
 # DMI-037 — Branch-aware conversation tree
 
 - **Phase / priority:** 1 MVP redesign / P1
-- **Status:** In progress — implementation exists and final parent-observed Linux validation passes, but DMI-037 is **UNACCEPTED** after fresh independent Sol xhigh round-3 report-only review returned **CHANGES_REQUIRED** with one unresolved MEDIUM finding. See the [final review handoff](../../STATUS.md#dmi-037-final-review-report-only-2026-10-20).
-- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-032](done/DMI-032-emissary-delegation-and-advisors.md)
-- **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../decisions/0002-durability-and-effects.md), [Architecture](../ARCHITECTURE.md)
+- **Status:** **Done (2026-10-22) within bounded scope.** The exact stopped-ancestor finding was repaired, the three-round consolidated review history is preserved, and the sole final LOW UI-state finding received a separate narrow exact-CLEAN closure verification. See [current acceptance and review history](../../../STATUS.md#consolidated-dmi-037-042-acceptance-2026-10-22).
+- **Depends on:** [DMI-014](DMI-014-client-command-event-api.md), [DMI-032](DMI-032-emissary-delegation-and-advisors.md)
+- **Design:** [ADR-0005](../../decisions/0005-low-friction-tui-and-native-execution.md), [ADR-0002](../../decisions/0002-durability-and-effects.md), [Architecture](../../ARCHITECTURE.md)
 
 ## Deliver
 
@@ -30,9 +30,9 @@ Use a disposable Store and deterministic worker barriers. Test fork/edit/lateral
 
 No filesystem snapshot/restore, VCS revision checkout, tool replay, effect rollback, automatic worker cancellation, automatic abandoned-branch context injection, or durable branch-to-jj mapping.
 
-## Implementation and final review handoff — unaccepted (2026-10-20)
+## Historical implementation and final review handoff — unaccepted at that checkpoint (2026-10-20)
 
-The source checkpoint is `xmxszsuuksnt` / `456c4395d228`, atop the fixed/accepted DMI-034 base `070a90d14658`. This ticket remains In progress; do not archive it or infer acceptance from passing validation.
+This preserved source checkpoint was `xmxszsuuksnt` / `456c4395d228`, atop the then-accepted DMI-034 base `070a90d14658`. At that time the ticket was unaccepted; the later repair and bounded acceptance below supersede that status. The original findings and verdict remain historical evidence.
 
 The implementation provides durable `{root_id, branch_id, activation_epoch}` fencing, immutable ordered path membership, inert fork-before-USER behavior, active-path-only provider projection, explicit Wait/Stop/Cancel activation with retained host/preparation joins, paused activation, branch-local task/input/model/mail/execution identity, and exact-provenance findings import. `/tree` and double Escape share the foreground-aware tree UI. Conversation navigation does not rewind files, jj, or effects. Storage user_version is 11: only empty new version 0 and current 11 are accepted; nonempty unsupported older formats are rejected with existing data preserved, without migration, conversion, or deletion. The full projection fails explicitly at its 64-entry/64-KiB limit rather than silently evicting a prefix; complete tool-call/result pairs remain paired.
 
@@ -48,4 +48,12 @@ The next separate repair must recognize only an **exactly proven stopped ancestr
 
 Parent-observed Linux validation on the source checkpoint passed all six checks: Rust 1.96.1 formatting; strict workspace/all-target Clippy (`-D warnings`); **702 locked workspace tests / 17 ignored**; workspace build; real Unix PTY smoke; and Rust 1.89.0 `demi-core` **301 tests**. Manifest/logs: `/tmp/demi037-final-parent-validation/results.json` and `fmt.log`, `clippy.log`, `workspace.log`, `build.log`, `pty.log`, and `core-msrv.log`; `source-hashes.json` covers 152 source/manifest paths. Earlier 688/289 and 697/296 passes are historical. Passing checks do not clear R1 or accept DMI-037.
 
-No macOS execution/parity, live provider, credentials, external network, real user workspace/database, migration, conversion, or automatic deletion is claimed. DMI-038 remains Planned and must wait for DMI-037's separate repair, fresh review, and full validation. DMI-039 and DMI-042 remain Planned; DMI-015, MVP, and the backlog remain open.
+No macOS execution/parity, live provider, credentials, external network, real user workspace/database, migration, conversion, or automatic deletion was claimed at this historical checkpoint. At that time DMI-038/039/042 were still Planned; their later accepted status is recorded in the current handoff. DMI-015 and MVP remain open.
+
+<a id="bounded-acceptance-2026-10-22"></a>
+
+## Bounded acceptance — 2026-10-22
+
+DMI-037 is **Done within its bounded conversation-tree contract**. The final source batch repairs the exact stopped ancestral proposal projection relative to the fresh executing foreground: it retains source identity, ancestry, task epoch/attempt and durable Stop proof, without requiring the abandoned source epoch to advance and without accepting arbitrary errors/interruption. The required fork-before-second-cancellation-notice Runtime regression proves one fresh valid provider turn while preserving original source/results and uncertainty, complete pairs, and no fabricated ToolResult or old-work replay.
+
+The complete source batch also passed the final six parent-observed Linux checks recorded in [STATUS](../../../STATUS.md#current-acceptance-and-validation). The consolidated round-3 report-only **CHANGES_REQUIRED** verdict and its five findings remain preserved as historical review history; R1–R4 were resolved in the implementation, and R5 was fixed and checked by a separate narrow independent Sol xhigh exact-CLEAN verification. This was not a fourth broad review and does not reclassify round 3 as CLEAN. No macOS parity, live provider, credential/network use, migration, automatic deletion, sandbox, rollback, or real user-data validation is claimed.

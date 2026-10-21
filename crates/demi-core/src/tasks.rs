@@ -136,7 +136,10 @@ pub struct TaskRecord {
     pub managed_workspace_id: Option<String>,
     pub assigned_by: String,
     pub call_id: String,
-    /// Frozen assigning run, attempt, generation, and role; never inferred from
+    /// Frozen source run, attempt, generation, and role. Delegation uses its
+    /// assigning run; an explicit recovery record uses the interrupted source
+    /// (see recovery_linked_attempt), not a claim that the old provider retried.
+    /// Never inferred from
     /// the worker's current parent or the foreground's current direct-mode toggle.
     pub origin: crate::native_policy::NativeTaskContext,
 }

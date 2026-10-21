@@ -187,7 +187,7 @@ fn identity(path: &Path) -> Result<DirectoryIdentity> {
         inode: meta.ino(),
     })
 }
-fn repository(cwd: &Path) -> Result<ManagedRepository> {
+pub(crate) fn repository(cwd: &Path) -> Result<ManagedRepository> {
     identity(cwd)?;
     let root = cwd
         .ancestors()

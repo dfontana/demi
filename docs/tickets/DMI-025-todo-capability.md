@@ -2,7 +2,7 @@
 
 - **Phase / priority:** 3 Extensibility / P1
 - **Status:** Planned
-- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md), [DMI-037](DMI-037-conversation-tree.md)
+- **Depends on:** [DMI-014](done/DMI-014-client-command-event-api.md), [DMI-019](DMI-019-versioned-wit-tool-host.md), [DMI-021](DMI-021-host-neutral-ui-contract.md), [DMI-037](done/DMI-037-conversation-tree.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [extension requirements](../research/extension-requirements.md)
 
 ## Deliver

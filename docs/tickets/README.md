@@ -1,43 +1,22 @@
 # Demi implementation tickets
 
-This index separates current implementation work from archived, completed tickets. Ticket status is authoritative in each ticket: mark work In progress when implementation begins, and mark Done only after observed implementation and validation evidence. Start with [STATUS.md](../../STATUS.md), then select a dependency-ready item. [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) defines the accepted target contract; the current partial implementation and acceptance state are recorded in STATUS, not implied by the design.
+This index separates the current acceptance gate, future planned work, and archived bounded component acceptances. Ticket status is authoritative in each ticket. Start with [STATUS.md](../../STATUS.md), then the selected ticket and design references. [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) defines the accepted replacement product contract; component completion does not imply integrated MVP acceptance.
 
 ## Active — In progress
 
 | Ticket | Work | Status |
 |---|---|---|
-| [DMI-015](DMI-015-mvp-coding-workflow.md) | Rebased MVP gate: deliver and test the ADR-0005 vertical workflow | In progress |
-| [DMI-037](DMI-037-conversation-tree.md) | Branch-aware conversation tree | In progress — implemented and validated, but unaccepted after final round-3 report-only CHANGES_REQUIRED (one MEDIUM finding) |
+| [DMI-015](DMI-015-mvp-coding-workflow.md) | Integrated deterministic ADR-0005 coding workflow and MVP acceptance gate | In progress — ready for formal acceptance-test authoring/execution; not yet run or accepted |
 
-DMI-031–036, DMI-040, and DMI-041 are Done within bounded contracts and archived below; none accepts the integrated ADR-0005 vertical. Fresh independent Sol xhigh review returned exact CLEAN for DMI-032/033/035/036 after two test-only fix rounds; all five findings from the previous report-only endpoint are resolved, with their verdict/history retained. Parent validation for those components passed 655 workspace tests (17 ignored) and 274 core MSRV tests plus fmt, strict Clippy, build, and Unix PTY smoke. See the [native acceptance handoff](../../STATUS.md#bounded-native-repair-acceptance-2026-10-19). DMI-034 is Done within its bounded contract: its execution-directory seam and managed existing-jj lifecycle have separate evidence; fresh managed-slice round-2 review was exact CLEAN and parent validation passed 685 workspace tests (17 ignored) and 287 core MSRV tests plus the remaining checks. Its two round-1 findings remain preserved as historical, resolved review evidence. See the [full DMI-034 handoff](../../STATUS.md#dmi-034-managed-existing-jj-lifecycle-accepted-2026-10-20). DMI-037 implementation and final validation exist, but it remains In progress and unaccepted after final independent round-3 report-only CHANGES_REQUIRED review; see the [current DMI-037 handoff](../../STATUS.md#dmi-037-final-review-report-only-2026-10-20). The previously accepted offline workflow and DMI-013 resource-consumer evidence remains historical for its original implementation. The old missing-key manual-provider gate is not the next action and does not authorize live testing of the redesigned workflow. DMI-015 requires a new deterministic end-to-end vertical test after its dependencies land; any later live-provider smoke requires separate, current authorization.
+All DMI-031–042 component tickets are Done within their bounded contracts and archived below. The four-feature source batch passed final Linux validation. Its three-round consolidated review history remains accurate: round 3 was report-only **CHANGES_REQUIRED** for one LOW activity-label finding; all findings are closed, with the LOW closure receiving a separate narrow exact-CLEAN verification. This did not make the broad round-3 verdict CLEAN or constitute a fourth broad review. See [current evidence and limitations](../../STATUS.md#current-acceptance-and-validation). DMI-015 is the next task; no old missing-key/manual-provider authorization or removed legacy CLI fixture is a prerequisite.
 
 ## Active — Planned Phase 1 redesign
 
-| Ticket | Work | Status |
-|---|---|---|
-| [DMI-038](DMI-038-automatic-context-compaction.md) | Automatic branch-relative compaction | Planned |
-| [DMI-039](DMI-039-interruption-recovery-ui.md) | Paused-session interruption/recovery UI | Planned |
-| [DMI-042](DMI-042-tui-first-cli-retirement.md) | TUI-first CLI and legacy workflow retirement | Planned |
-
-DMI-031–036, DMI-040, and DMI-041 are Done within bounded scopes. Fresh Sol xhigh review returned exact CLEAN for DMI-032/033/035/036; all five previous findings are resolved, and their prior CHANGES_REQUIRED verdicts remain historical. See the [current acceptance handoff](../../STATUS.md#bounded-native-repair-acceptance-2026-10-19) for evidence and limitations. DMI-034 is Done within bounded scope; its execution-directory seam and managed lifecycle evidence remain separate. See the [full DMI-034 acceptance](../../STATUS.md#dmi-034-managed-existing-jj-lifecycle-accepted-2026-10-20). DMI-037 is In progress, implemented and validated but not accepted after final round-3 report-only CHANGES_REQUIRED review; its exact ancestral stopped-proposal finding and next action are in the [current repair handoff](../../STATUS.md#dmi-037-final-review-report-only-2026-10-20). DMI-038/039 and DMI-042 remain Planned. DMI-015 depends on all DMI-031–042 and is the integration/acceptance gate, not a prerequisite for their implementation. Current totals: 42 tickets — 22 Done, 2 In progress, 18 Planned. The dependency summary is:
-
-```text
-031 -> 032
-031,032,036 -> 034
-031 -> 035,036
-033 -> 032,038
-032 -> 037 -> 038
-007,014,031,032,035,036 -> 039
-013,032 -> 040
-014 -> 041
-031-041 -> 042
-031-042 -> 015
-015,016 -> 017 -> 018
-```
-
-The completed foundation tickets are implementation prerequisites already present as the archived records below; the direct dependencies in each active ticket are authoritative. Use jj for repository operations and do not mutate shared history as part of ticket documentation work.
+No DMI-031–042 implementation ticket remains planned. The only remaining Phase 1 work is the integrated DMI-015 acceptance gate above.
 
 ## Active — Planned Self-host and extensibility
+
+All **15** tickets DMI-016–030 remain Planned, gated on DMI-015 acceptance:
 
 | Ticket | Work | Status |
 |---|---|---|
@@ -59,7 +38,7 @@ The completed foundation tickets are implementation prerequisites already presen
 
 ## Archive — Done within bounded scopes
 
-DMI-001–014 preserve their original historical acceptance; DMI-031–036, DMI-040, and DMI-041 are accepted for their explicit ADR-0005 component contracts. All 22 Done tickets are archived in [`done/`](done/README.md). No archive entry implies completion of the integrated MVP or DMI-015.
+DMI-001–014 preserve their original historical acceptance. DMI-031–042 are accepted within their explicit ADR-0005 component contracts. All **26 Done** tickets are archived here; none accepts DMI-015 or marks the integrated MVP complete.
 
 - [DMI-001 — Scripted durable kernel](done/DMI-001-scripted-durable-kernel.md)
 - [DMI-002 — Scripted Ratatui control](done/DMI-002-scripted-ratatui-control.md)
@@ -73,13 +52,36 @@ DMI-001–014 preserve their original historical acceptance; DMI-031–036, DMI-
 - [DMI-010 — Approved Write and Process tools](done/DMI-010-approved-write-and-process-tools.md)
 - [DMI-011 — Bounded scheduler/mail ACL](done/DMI-011-bounded-scheduler-mail-acl.md)
 - [DMI-012 — Context/search/compaction](done/DMI-012-context-search-compaction.md)
-- [DMI-013 — On-demand skills](done/DMI-013-on-demand-skills.md)
+- [DMI-013 — On-demand skills and prompts](done/DMI-013-on-demand-skills.md)
 - [DMI-014 — Client command/event API](done/DMI-014-client-command-event-api.md)
-- [DMI-031 — Native tool trust policy (bounded core role/policy)](done/DMI-031-native-tool-trust-policy.md)
-- [DMI-032 — Foreground emissary, delegation, advisors, and worker limits](done/DMI-032-emissary-delegation-and-advisors.md)
-- [DMI-033 — Eligible model pool and session defaults](done/DMI-033-model-pool-and-session-defaults.md)
-- [DMI-034 — jj workspace coordination for delegated work](done/DMI-034-jj-workspace-coordination.md)
-- [DMI-035 — Useful native file tools](done/DMI-035-native-file-tools.md)
-- [DMI-036 — Ordinary Unix shell and ephemeral output artifacts](done/DMI-036-unix-shell-and-output-artifacts.md)
-- [DMI-040 — Automatic lazy skills/prompts and editor integration](done/DMI-040-lazy-skills-and-prompts.md)
-- [DMI-041 — Contextual slash-command discovery (picker/TUI integration)](done/DMI-041-slash-command-discovery.md)
+- [DMI-031 — Native tool trust policy](done/DMI-031-native-tool-trust-policy.md)
+- [DMI-032 — Emissary delegation and advisors](done/DMI-032-emissary-delegation-and-advisors.md)
+- [DMI-033 — Model pool and session defaults](done/DMI-033-model-pool-and-session-defaults.md)
+- [DMI-034 — Managed jj workspace lifecycle](done/DMI-034-jj-workspace-coordination.md)
+- [DMI-035 — Native file tools](done/DMI-035-native-file-tools.md)
+- [DMI-036 — Unix shell and output artifacts](done/DMI-036-unix-shell-and-output-artifacts.md)
+- [DMI-037 — Branch-aware conversation tree](done/DMI-037-conversation-tree.md)
+- [DMI-038 — Automatic context compaction](done/DMI-038-automatic-context-compaction.md)
+- [DMI-039 — Paused-session recovery UI](done/DMI-039-interruption-recovery-ui.md)
+- [DMI-040 — Lazy skills and prompts](done/DMI-040-lazy-skills-and-prompts.md)
+- [DMI-041 — Slash-command discovery](done/DMI-041-slash-command-discovery.md)
+- [DMI-042 — TUI-first CLI retirement](done/DMI-042-tui-first-cli-retirement.md)
+
+## Dependency summary
+
+```text
+031,033 -> 032
+031 -> 035,036
+031,032,036 -> 034
+032 -> 037,040
+033,037 -> 038
+007,014,031,032,035,036 -> 039
+014 -> 041
+031-041 -> 042
+031-042 -> 015
+015 -> 016; 015,016 -> 017 -> 018
+018 -> 019 -> later extension tickets
+018,028,029 -> 030
+```
+
+The dependency graph is acyclic. DMI-015 is the integrated gate—not a component dependency for DMI-031–042—and no work beyond DMI-015 is authorized as the next action. Use the Linux-only validation evidence and preserve fail-closed behavior where macOS capability support has not been validated. No live provider, credential inspection, external network, real user data, or legacy migration is required.
