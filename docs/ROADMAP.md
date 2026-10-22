@@ -2,17 +2,18 @@
 
 Read [STATUS.md](../STATUS.md), then the selected ticket and design references. [ADR-0005](decisions/0005-low-friction-tui-and-native-execution.md) is the accepted replacement-product contract. [Architecture](ARCHITECTURE.md) and [Security](SECURITY.md) distinguish accepted component behavior from the still-open integrated gate.
 
-**Current counts: 42 tickets — 26 Done, 1 In progress, 15 Planned.** DMI-001–014 preserve their original bounded acceptance. All DMI-031–042 redesign component tickets are Done within bounded contracts. DMI-015 is the sole remaining Phase 1 gate; its integrated deterministic acceptance test is ready but **has not been authored/run or accepted**. DMI-016–030 remain Planned. Do not claim MVP/Self-host completion.
+**Current counts: 43 tickets — 26 Done, 2 In progress, 15 Planned.** DMI-001–014 preserve their original bounded acceptance. All DMI-031–042 redesign component tickets are Done within bounded contracts. DMI-015 remains the integrated Phase 1 acceptance gate; its deterministic test is ready but **has not been run or accepted**. DMI-043 is a separate owner-authorized Codex subscription-auth feature in progress, not DMI-015 evidence or a dependency. DMI-016–030 remain Planned. Do not claim MVP/Self-host completion.
 
 **Host scope: Linux and macOS only; Windows is out of scope.** The final source batch has Linux validation only. Native macOS capabilities that are not implemented fail closed; managed jj and text-resource discovery have no macOS parity claim. Core MSRV is Rust 1.89; application/adapters are validated on Rust 1.96.1.
 
-## Current state — integrated DMI-015 gate remains open
+## Current state — DMI-015 gate open; DMI-043 verification pending
 
 - **DMI-031–042: Done and [archived](tickets/done/README.md)** within their bounded component contracts. This includes native authority/orchestration, model routing, managed jj, file/shell tools, conversation tree, automatic/focused compaction, guided recovery, lazy text resources, slash discovery, and public CLI retirement. Their acceptance does not establish the complete vertical.
-- **DMI-015: In progress; ready for formal acceptance testing.** Author and run one cohesive deterministic offline test using disposable current-format state, filesystem/resource roots, and deterministic providers/barriers. The detailed durable readiness matrix, required evidence, and limits are in [DMI-015](tickets/DMI-015-mvp-coding-workflow.md#dmi-015-readiness-matrix). Do not count old grants/review/dispatch workflows, the retired legacy `mvp_workflow` fixture, component tests, or the six source-validation checks as DMI-015.
-- **DMI-016–030: Planned.** Alternative frontend, self-hosting, Wasm/WIT components, MCP, packages, and release/performance work follow only after DMI-015 acceptance.
-- **Public launch:** `demi [OPTIONS]` starts the default scripted zero-network TUI; no `tui`, `demo`, or legacy administration subcommand is present. See [README](../README.md) and [DMI-042](tickets/done/DMI-042-tui-first-cli-retirement.md). The [legacy guide](LEGACY-CLI.md) is a non-runnable historical archive.
-- **Latest source handoff:** `wppxvpssmoxm` / `c26d6b78e8dc`, atop `4ebdef6fb782`, consolidated review base `070a90d14658`. The complete six-check evidence, review chronology and remaining limits are in [STATUS](../STATUS.md#current-acceptance-and-validation). The consolidated broad review had three rounds and a final round-3 **CHANGES_REQUIRED** verdict; all findings were fixed, with the final LOW finding closed by a separate narrow CLEAN verification. Do not reclassify round 3 as CLEAN or call the narrow check a fourth broad review.
+- **DMI-015: In progress; ready, not run or accepted.** Its cohesive deterministic integrated test has not been authorized or run in this feature handoff. The durable readiness matrix, required evidence, and limits are in [DMI-015](tickets/DMI-015-mvp-coding-workflow.md#dmi-015-readiness-matrix). Keep it separate from DMI-043; do not count old grants/review/dispatch workflows, the retired legacy `mvp_workflow` fixture, component tests, or the six source-validation checks as DMI-015.
+- **DMI-043: In progress; source handoff complete, verification pending.** The bounded Codex subscription-auth implementation and exact usage/security docs are present; see [DMI-043](tickets/DMI-043-codex-subscription-authentication.md) and [README](../README.md#explicit-codex-subscription-usage--dmi-043-in-progress). The coordinator owns the six final project checks and one read-only independent source review. No DMI-043 acceptance, final-check result, or review verdict is claimed yet. This is neither a DMI-015 dependency nor integrated-gate evidence.
+- **DMI-016–030: Planned.** Alternative frontend, self-hosting, Wasm/WIT components, MCP, packages, and release/performance work remain gated on DMI-015 acceptance.
+- **Public launch at the accepted baseline:** `demi [OPTIONS]` starts the default scripted zero-network TUI; no `tui`, `demo`, or legacy administration subcommand is present. DMI-043 does not change the default. See [README](../README.md) and [DMI-042](tickets/done/DMI-042-tui-first-cli-retirement.md). The [legacy guide](LEGACY-CLI.md) is a non-runnable historical archive.
+- **Accepted pre-DMI-043 source checkpoint:** `wppxvpssmoxm` / `c26d6b78e8dc`, atop `4ebdef6fb782`, consolidated review base `070a90d14658`. Its six-check evidence, review chronology and remaining limits are in [STATUS](../STATUS.md#current-acceptance-and-validation). This is historical baseline evidence, not DMI-043 validation. The consolidated broad review had three rounds and a final round-3 **CHANGES_REQUIRED** verdict; all findings were fixed, with the final LOW finding closed by a separate narrow CLEAN verification. Do not reclassify round 3 as CLEAN or call the narrow check a fourth broad review.
 
 DMI-037's exact stopped-ancestor projection, DMI-038's retained source-bound maintenance, DMI-039's guided linked recovery/confirmed alternate directory, and DMI-042's CLI retirement are accepted and archived. Details and historical findings remain in [STATUS](../STATUS.md#consolidated-dmi-037-042-acceptance-2026-10-22). No live-provider, credential, real-workspace, external-network, or macOS parity authorization follows from these acceptances.
 
@@ -42,9 +43,10 @@ The intended product keeps the foreground conversationally available while in-pr
 | [DMI-040](tickets/done/DMI-040-lazy-skills-and-prompts.md) | Lazy text discovery and editor integration | Done — bounded scope |
 | [DMI-041](tickets/done/DMI-041-slash-command-discovery.md) | Contextual slash picker | Done — bounded scope |
 | [DMI-042](tickets/done/DMI-042-tui-first-cli-retirement.md) | TUI-first CLI surface and legacy workflow retirement | Done — bounded scope |
-| [DMI-015](tickets/DMI-015-mvp-coding-workflow.md) | Integrated deterministic workflow and acceptance gate | **In progress — ready, not run** |
+| [DMI-015](tickets/DMI-015-mvp-coding-workflow.md) | Integrated deterministic workflow and acceptance gate | **In progress — ready, not run or authorized** |
+| [DMI-043](tickets/DMI-043-codex-subscription-authentication.md) | Separate Codex subscription authentication | **In progress — implementation present; final verification pending** |
 
-**MVP exit:** DMI-015 must pass a deterministic TUI-first vertical covering inspect → delegate/edit → shell/test → ordered report, plus branch/context, resources and paused recovery as documented in its readiness matrix. Preserve originals/provenance; no blind replay. The test uses disposable fixtures, no credentials/network/live provider or real user data. Component Done status does not accept the MVP.
+**MVP exit:** DMI-015 must pass a deterministic TUI-first vertical covering inspect → delegate/edit → shell/test → ordered report, plus branch/context, resources and paused recovery as documented in its readiness matrix. Preserve originals/provenance; no blind replay. The test uses disposable fixtures, no credentials/network/live provider or real user data. DMI-043 is a separately authorized provider-auth feature; it does not authorize or satisfy DMI-015 and does not change this gate.
 
 ### 2. Self-host — planned after DMI-015
 
@@ -87,9 +89,10 @@ Ticket-level dependency lists are authoritative; the full graph is acyclic. Comp
 014 -> 041
 031-041 -> 042
 031-042 -> 015
+005,033,042 -> 043
 015 -> 016; 015,016 -> 017 -> 018
 018 -> 019 -> later extension tickets
 018,028,029 -> 030
 ```
 
-All DMI-031–042 dependencies are Done within bounded scopes; DMI-015 is the integration gate, not a component dependency. Preserve foreground capacity, exact task/run provenance, original uncertain observations, same-version paused reopen and no blind replay. Existing-jj coordination is not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.
+All DMI-031–042 dependencies are Done within bounded scopes; DMI-015 is the integrated gate, not a component dependency. DMI-043 separately depends on accepted DMI-005, DMI-033 and DMI-042; it is not a DMI-015 prerequisite or acceptance substitute. Preserve foreground capacity, exact task/run provenance, original uncertain observations, same-version paused reopen and no blind replay. Existing-jj coordination is not OS isolation. Do not mutate shared history concurrently or initialize repositories automatically.

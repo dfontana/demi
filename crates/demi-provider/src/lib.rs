@@ -1,5 +1,6 @@
 //! OpenAI Chat Completions transport via Rig's low-level stream/fold only.
 //! No Rig agent, tool executor, retry loop, database access, or arbitrary endpoint in production.
+pub mod codex;
 mod json;
 pub mod model_pool;
 pub mod routing;
@@ -42,6 +43,9 @@ pub struct OpenAiProvider {
     endpoint: String,
     client: rig_reqwest::reqwest::Client,
     deadline: Duration,
+    codex: bool,
+    account: Option<String>,
+    secrets: Vec<String>,
 }
 
 impl OpenAiProvider {
@@ -78,11 +82,7 @@ impl OpenAiProvider {
         deadline: Duration,
         https_only: bool,
     ) -> Result<Self, Failure> {
-        if model.is_empty()
-            || model.len() > 128
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+        if !valid_model(model)
             || key.len() < 8
             || key.len() > 2048
             || !key
@@ -105,7 +105,40 @@ impl OpenAiProvider {
             endpoint,
             client,
             deadline,
+            codex: false,
+            account: None,
+            secrets: Vec::new(),
         })
+    }
+
+    fn codex_session(model: &str, credential: codex::auth::Credential) -> Result<Self, Failure> {
+        let client = rig_reqwest::reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(rig_reqwest::reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| Failure::new(Kind::Transport))?;
+        Ok(Self {
+            model: model.into(),
+            key: credential.token,
+            endpoint: "https://chatgpt.com/backend-api/codex".into(),
+            client,
+            deadline: DEADLINE,
+            codex: true,
+            account: credential.account,
+            secrets: credential.secrets,
+        })
+    }
+
+    fn contains_secret(&self, value: &str) -> bool {
+        value.contains(&self.key) || self.secrets.iter().any(|s| value.contains(s))
+    }
+    fn redact(&self, value: &str) -> String {
+        let mut value = redact(value, &self.key);
+        for secret in &self.secrets {
+            value = redact(&value, secret);
+        }
+        value
     }
 
     /// Only typed projection, bounded stream and normalized final leave this adapter.
@@ -208,7 +241,7 @@ impl OpenAiProvider {
         let mut tool_names = HashSet::new();
         for tool in &request.tools {
             if !valid_name(&tool.name)
-                || tool.name.contains(&self.key)
+                || self.contains_secret(&tool.name)
                 || !tool_names.insert(&tool.name)
                 || tool.description.len() > 2048
                 || tool.parameters_json.len() > 4096
@@ -221,12 +254,20 @@ impl OpenAiProvider {
             completion = completion.tool(ToolDefinition::new(name, &tool.description, schema));
         }
         let http = BoundedHttp::new(self.client.clone())
+            .responses(self.codex)
             .preserve_ids(&request)
             .map_err(|_| Failure::new(Kind::InvalidRequest))?;
-        let model = OpenAIConfig::new(&self.key)
-            .with_base_url(&self.endpoint)
-            .connect(http.clone())
-            .chat(&self.model);
+        let mut config = if self.codex {
+            OpenAIConfig::with_key(&rig_core::providers::chatgpt::DIALECT, self.key.clone())
+        } else {
+            OpenAIConfig::new(self.key.clone())
+                .with_route(rig_core::providers::openai::wire::Route::Chat)
+        }
+        .with_base_url(&self.endpoint);
+        if let Some(account) = &self.account {
+            config = config.with_account_id(account);
+        }
+        let model = config.connect(http.clone()).completion(&self.model);
         let mut stream = model
             .stream(completion)
             .map_err(|_| Failure::new(Kind::InvalidRequest))?;
@@ -310,11 +351,11 @@ impl OpenAiProvider {
                 return Err(Failure::new(Kind::Limit));
             }
             let id = call.id.wire().to_string();
-            if !valid_id(&id) || id.contains(&self.key) || !seen.insert(id.clone()) {
+            if !valid_id(&id) || self.contains_secret(&id) || !seen.insert(id.clone()) {
                 return Err(Failure::new(Kind::Stream));
             }
             let name = call.function.name.as_ref();
-            if !valid_name(name) || name.contains(&self.key) {
+            if !valid_name(name) || self.contains_secret(name) {
                 return Err(Failure::new(Kind::Stream));
             }
             let args = call.function.arguments_value();
@@ -325,7 +366,7 @@ impl OpenAiProvider {
             if parsed != args {
                 return Err(Failure::new(Kind::Stream));
             }
-            let arguments_json = redact(&args.to_string(), &self.key);
+            let arguments_json = self.redact(&args.to_string());
             if arguments_json.len() > 16 * 1024 {
                 return Err(Failure::new(Kind::Limit));
             }
@@ -338,7 +379,7 @@ impl OpenAiProvider {
         if raw_arguments.next().is_some() {
             return Err(Failure::new(Kind::Stream));
         }
-        let mut text = redact(&final_response.text(), &self.key);
+        let mut text = self.redact(&final_response.text());
         // Tool-only answers remain inspectable; only the host can execute granted controls.
         if text.trim().is_empty() && !calls.is_empty() {
             text = "[Model proposed tool calls.]".into();
@@ -352,7 +393,7 @@ impl OpenAiProvider {
             .as_deref()
             .filter(|id| {
                 id.len() <= 128
-                    && !id.contains(&self.key)
+                    && !self.contains_secret(id)
                     && id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
@@ -377,6 +418,14 @@ impl OpenAiProvider {
         }
         Ok(result)
     }
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -457,7 +506,7 @@ impl Provider for OpenAiProvider {
     }
     fn selection(&self) -> Option<ProviderSelection> {
         Some(ProviderSelection {
-            provider: "openai".into(),
+            provider: if self.codex { "openai-codex" } else { "openai" }.into(),
             model: self.model.clone(),
         })
     }

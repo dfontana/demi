@@ -76,7 +76,10 @@ fn routed_with_requests(
     let config=br#"{"version":1,"models":[{"model":"openai/pro"},{"model":"openai/lite"},{"model":"openai/other"}],"default":"pro","cheap":"lite"}"#;
     let router = ModelPoolConfig::from_json(config)
         .unwrap()
-        .build_router(ProviderAvailability { openai: true })
+        .build_router(ProviderAvailability {
+            openai: true,
+            codex: false,
+        })
         .unwrap();
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut adapters = std::collections::HashMap::new();

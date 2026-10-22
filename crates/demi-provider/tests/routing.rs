@@ -94,7 +94,10 @@ fn fixture_config(
 ) -> (Arc<RoutedProvider>, SessionModelRouter, Arc<Shared>) {
     let router = ModelPoolConfig::from_json(config.as_bytes())
         .unwrap()
-        .build_router(ProviderAvailability { openai: true })
+        .build_router(ProviderAvailability {
+            openai: true,
+            codex: false,
+        })
         .unwrap();
     let shared = Arc::new(Shared {
         requests: Mutex::new(Vec::new()),
@@ -974,7 +977,7 @@ async fn session_override_validates_foreground_constraints_before_mutating_effec
             .is_err(),
         "even off is unsupported, never silently dropped"
     );
-    let router = ModelPoolConfig::from_json(br#"{"version":1,"models":[{"model":"openai/pro","context_window":100000},{"model":"openai/lite","context_window":96000},{"model":"openai/other","context_window":16000}],"default":"pro","cheap":"lite"}"#).unwrap().build_router(ProviderAvailability {openai:true}).unwrap();
+    let router = ModelPoolConfig::from_json(br#"{"version":1,"models":[{"model":"openai/pro","context_window":100000},{"model":"openai/lite","context_window":96000},{"model":"openai/other","context_window":16000}],"default":"pro","cheap":"lite"}"#).unwrap().build_router(ProviderAvailability {openai:true,codex:false}).unwrap();
     let mut adapters = HashMap::new();
     for model in ["pro", "lite", "other"] {
         let adapter: Arc<dyn Provider> = Arc::new(Adapter {

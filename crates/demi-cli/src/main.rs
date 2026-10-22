@@ -52,6 +52,8 @@ struct Cli {
 enum CliProvider {
     Scripted,
     Openai,
+    /// ChatGPT subscription (Codex Responses); sign in inside the TUI with /login.
+    Codex,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliModelPreset {
@@ -119,6 +121,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let store=Store::open(&cli.db).await.map_err(|error|if error.to_string().contains("unsupported") {anyhow::anyhow!("Unsupported database format; choose new disposable state with --db PATH. Existing files were not converted or deleted.")}else{anyhow::anyhow!("Database unavailable or already open; close its other Demi session and check --db PATH. No files were deleted.")})?;
     let mut routed = None;
+    let mut codex_auth = None;
     let provider: Arc<dyn Provider> = match cli.provider {
         CliProvider::Scripted => {
             ensure!(
@@ -129,19 +132,23 @@ async fn run(cli: Cli) -> Result<()> {
                     && cli.model_preset == CliModelPreset::Default
                     && cli.thinking.is_none()
                     && cli.minimum_context_window.is_none(),
-                "Model configuration options require --provider openai; scripted is a zero-network fixture."
+                "Model configuration options require --provider openai or codex; scripted is a zero-network fixture."
             );
             Arc::new(ScriptedProvider::new(Duration::from_millis(250)))
         }
-        CliProvider::Openai => {
-            let available = std::env::var_os("OPENAI_API_KEY").is_some();
+        CliProvider::Openai | CliProvider::Codex => {
+            let codex = cli.provider == CliProvider::Codex;
+            let available = !codex && std::env::var_os("OPENAI_API_KEY").is_some();
             ensure!(
-                available,
+                codex || available,
                 "OpenAI configuration unavailable; supply an eligible --model-config pool and OPENAI_API_KEY. Credential values are never printed."
             );
             let router = model_config::prepare_session_router(
                 cli.model_config.as_deref(),
-                demi_provider::model_pool::ProviderAvailability { openai: available },
+                demi_provider::model_pool::ProviderAvailability {
+                    openai: available,
+                    codex,
+                },
                 cli.session_default_model.as_deref(),
                 cli.session_cheap_model.as_deref(),
             )
@@ -170,9 +177,24 @@ async fn run(cli: Cli) -> Result<()> {
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 }
             }
+            if codex {
+                codex_auth = Some(
+                    demi_provider::codex::auth::CodexAuth::from_env()
+                        .map_err(anyhow::Error::msg)?,
+                );
+            }
             let mut adapters = std::collections::HashMap::new();
             for entry in router.registry().models() {
-                let adapter:Arc<dyn Provider>=Arc::new(demi_provider::OpenAiProvider::from_env(entry.model_id()).map_err(|_|anyhow::anyhow!("OpenAI provider configuration unavailable; verify credentials without sharing their values."))?);
+                let adapter: Arc<dyn Provider> = if let Some(auth) = &codex_auth {
+                    Arc::new(
+                        demi_provider::codex::CodexProvider::new(entry.model_id(), auth.clone())
+                            .map_err(|_| {
+                                anyhow::anyhow!("Codex model configuration unavailable.")
+                            })?,
+                    )
+                } else {
+                    Arc::new(demi_provider::OpenAiProvider::from_env(entry.model_id()).map_err(|_|anyhow::anyhow!("OpenAI provider configuration unavailable; verify credentials without sharing their values."))?)
+                };
                 adapters.insert(entry.canonical_id().to_owned(), adapter);
             }
             let provider = Arc::new(demi_provider::routing::RoutedProvider::new(
@@ -195,6 +217,7 @@ async fn run(cli: Cli) -> Result<()> {
         store,
         provider,
         routed,
+        codex_auth,
         demi_core::tasks::WorkerLimits {
             concurrent: cli.max_workers,
             fanout: cli.max_fanout,

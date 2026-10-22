@@ -960,7 +960,7 @@ fn provenance_for(
 
 fn next_generation() -> Result<u64, CatalogError> {
     NEXT_GENERATION
-        .fetch_update(
+        .try_update(
             AtomicOrdering::Relaxed,
             AtomicOrdering::Relaxed,
             |current| current.checked_add(1),

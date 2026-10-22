@@ -1,19 +1,19 @@
 # DMI-015 — MVP coding workflow and redesign acceptance gate
 
 - **Phase / priority:** 1 MVP exit gate / P0
-- **Status:** In progress — **ready for formal acceptance-test authoring and execution, not yet run or accepted.** DMI-031–042 are Done within their bounded component contracts. Their combined validation, earlier legacy/offline acceptance, and removed CLI-only tests do not substitute for this integrated gate.
+- **Status:** In progress — **ready, not run or accepted.** DMI-031–042 are Done within their bounded component contracts. DMI-043 is a separate owner-authorized Codex subscription-auth feature; it is not a dependency or evidence for this gate. This handoff does not authorize the formal DMI-015 test. Component validation, earlier legacy/offline acceptance, and removed CLI-only tests do not substitute for this integrated gate.
 - **Depends on:** [DMI-031](done/DMI-031-native-tool-trust-policy.md), [DMI-032](done/DMI-032-emissary-delegation-and-advisors.md), [DMI-033](done/DMI-033-model-pool-and-session-defaults.md), [DMI-034](done/DMI-034-jj-workspace-coordination.md), [DMI-035](done/DMI-035-native-file-tools.md), [DMI-036](done/DMI-036-unix-shell-and-output-artifacts.md), [DMI-037](done/DMI-037-conversation-tree.md), [DMI-038](done/DMI-038-automatic-context-compaction.md), [DMI-039](done/DMI-039-interruption-recovery-ui.md), [DMI-040](done/DMI-040-lazy-skills-and-prompts.md), [DMI-041](done/DMI-041-slash-command-discovery.md), [DMI-042](done/DMI-042-tui-first-cli-retirement.md)
 - **Design:** [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md), [Architecture](../ARCHITECTURE.md), [Security](../SECURITY.md)
 
 ## Deliver
 
-Deliver and validate one reproducible TUI-first coding workflow under ADR-0005: the foreground emissary remains conversationally available while an in-process worker inspects/changes a disposable workspace using native file tools, runs an ordinary Unix-shell test, and returns ordered, truthful results. The integrated test must compose the accepted model/session routing, branch/context behavior, resources/picker, and paused interruption/recovery behavior where these form part of the vertical. This ticket is the only remaining Phase 1 implementation/acceptance gate.
+Deliver and validate one reproducible TUI-first coding workflow under ADR-0005: the foreground emissary remains conversationally available while an in-process worker inspects/changes a disposable workspace using native file tools, runs an ordinary Unix-shell test, and returns ordered, truthful results. The integrated test must compose the accepted model/session routing, branch/context behavior, resources/picker, and paused interruption/recovery behavior where these form part of the vertical. This ticket is the integrated DMI-015 acceptance gate. DMI-043 is a separate bounded feature and does not change or satisfy this gate.
 
 <a id="dmi-015-readiness-matrix"></a>
 
 ## Readiness matrix — ready, not executed
 
-All component tickets are accepted and the final source validation passes. The matrix below records which current evidence is reusable and what DMI-015 must still establish **in one cohesive deterministic acceptance test**. Individual suites do not satisfy the last column.
+All DMI-031–042 component tickets are accepted, and the pre-DMI-043 source checkpoint passed its recorded validation. The matrix below records which accepted evidence is reusable and what DMI-015 must still establish **in one cohesive deterministic acceptance test**. Individual suites do not satisfy the last column.
 
 | Concern | Accepted component evidence to reuse | DMI-015 must still demonstrate together |
 |---|---|---|
@@ -36,9 +36,9 @@ These are semantic requirements, not prescribed test API names or a demand to re
 - The scripted provider and scripted summary fixture are not semantic coder-quality tests. OpenAI/provider selection is a separate external-network/cost choice and is not required or authorized for this gate.
 - Older unsupported storage is preserved and rejected without automatic deletion, conversion, or old-grant authorization. Same-version reopen correctness is required; legacy CLI/API compatibility is not.
 
-## Formal next action
+## Formal next action — ready, not authorized or run
 
-**Author and run the integrated deterministic DMI-015 test. It has not yet been run.** Begin only this formal acceptance step after this documentation handoff: use a disposable current-format database and temporary workspace/resource roots, deterministic eligible model/provider fixtures and synchronization barriers, and no credentials, external network, live provider, real user checkout/database, or old-schema conversion fixture. Then record the exact test/command, observed results, reviewer outcome, limitations, and any unresolved finding in this ticket and `STATUS.md`. Do not infer success from the component suites or the historical `mvp_workflow` CLI fixture, which DMI-042 retired. Do not advance to DMI-016+, mark DMI-015 Done, or claim MVP/Self-host completion until the cohesive gate and its required review/validation pass.
+**The DMI-015 deterministic test remains unrun and is not the current authorized action.** DMI-043 is the separate active feature task; do not treat it as this test, a prerequisite, or acceptance evidence. Only after separate authorization, use a disposable current-format database and temporary workspace/resource roots, deterministic eligible model/provider fixtures and synchronization barriers, and no credentials, external network, live provider, real user checkout/database, or old-schema conversion fixture. Then record the exact test/command, observed results, reviewer outcome, limitations, and any unresolved finding in this ticket and `STATUS.md`. Do not infer success from component suites or the historical `mvp_workflow` CLI fixture, which DMI-042 retired. Do not advance to DMI-016+, mark DMI-015 Done, or claim MVP/Self-host completion until the cohesive gate and its required review/validation are separately authorized and pass.
 
 ## Acceptance
 

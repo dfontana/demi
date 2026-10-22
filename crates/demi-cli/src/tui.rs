@@ -37,6 +37,11 @@ use uuid::Uuid;
 #[path = "tui_compaction_tests.rs"]
 mod compaction_tests;
 #[cfg(test)]
+#[path = "tui_login_tests.rs"]
+mod login_tests;
+#[path = "tui_login.rs"]
+mod login_ui;
+#[cfg(test)]
 #[path = "tui_recovery_tests.rs"]
 mod recovery_tests;
 #[path = "tui_recovery.rs"]
@@ -54,6 +59,7 @@ pub async fn run(
     store: Store,
     provider: Arc<dyn Provider>,
     routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    codex_auth: Option<Arc<demi_provider::codex::auth::CodexAuth>>,
     limits: demi_core::tasks::WorkerLimits,
 ) -> Result<()> {
     // Resolve this TUI conversation before creating the Store-bound native policy.
@@ -84,7 +90,7 @@ pub async fn run(
     .await
     .context("starting paused native task runtime")?;
 
-    let frontend = run_frontend(store, root_id, policy, routed, resources).await;
+    let frontend = run_frontend(store, root_id, policy, routed, resources, codex_auth).await;
     let shutdown = runtime
         .shutdown()
         .await
@@ -109,11 +115,18 @@ async fn run_frontend(
     policy: NativePolicy,
     routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
     resources: Arc<ResourceSession>,
+    codex_auth: Option<Arc<demi_provider::codex::auth::CodexAuth>>,
 ) -> Result<()> {
     let owner = store.local_client();
     let client = owner.for_root(&root_id).await?;
     let mut app = App::with_native_policy(root_id.clone(), policy);
     app.attach_session(store.clone(), routed);
+    app.login.auth = codex_auth;
+    if app.login.auth.is_some() {
+        app.set_status(
+            "Codex subscription selected · /login signs in without resuming work.".into(),
+        );
+    }
     app.attach_resources(resources);
     app.restore_input_target().await?;
     app.refresh(&client).await?;
@@ -163,6 +176,7 @@ async fn run_frontend(
     .await;
     // Directory workers are inert but can own joined OS calls. Dismiss/quit must
     // never drop their futures on the foreground or process a late acceptance.
+    app.login.shutdown().await;
     app.recovery_directory = None;
     while app.recovery_workers.join_next().await.is_some() {}
     result
@@ -203,6 +217,9 @@ async fn find_or_create_root(store: &Client) -> Result<AgentId> {
 }
 
 async fn handle_key(key: KeyEvent, app: &mut App, store: &Client) -> Result<bool> {
+    if app.login.open {
+        return Ok(login_ui::handle_login_key(key, app));
+    }
     if app.recovery.is_some() {
         if key.code == KeyCode::Esc {
             app.recovery = None;
@@ -530,6 +547,16 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
 
     match action {
         InputAction::Quit => return Ok(true),
+        InputAction::Login => {
+            match app.login.start() {
+                Ok(()) => {
+                    app.clear_input();
+                    app.escape_tracker.reset();
+                }
+                Err(error) => app.set_error(error.to_string()),
+            }
+            return Ok(false);
+        }
         InputAction::Recovery | InputAction::Retry => {
             app.recovery = Some(store.recovery_view(&app.selected_id).await?);
             app.recovery_selection = 0;
@@ -690,6 +717,7 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                 | InputAction::Skill(_)
                 | InputAction::Prompt(_, _)
                 | InputAction::Resources
+                | InputAction::Login
                 | InputAction::Direct
                 | InputAction::Resume
                 | InputAction::Root
@@ -769,6 +797,7 @@ async fn submit_input(app: &mut App, store: &Client) -> Result<bool> {
                         | InputAction::Skill(_)
                         | InputAction::Prompt(_, _)
                         | InputAction::Resources
+                        | InputAction::Login
                         | InputAction::Direct
                         | InputAction::Resume
                         | InputAction::Root
@@ -973,6 +1002,7 @@ fn valid_template_variable(name: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputAction {
+    Login,
     Recovery,
     Compact(String),
     SessionControl(String, String),
@@ -1065,6 +1095,8 @@ fn parse_command(input: &str) -> std::result::Result<InputAction, String> {
         "/direct" if rest.is_empty() => Ok(InputAction::Direct),
         "/quit" if rest.is_empty() => Ok(InputAction::Quit),
         "/help" if rest.is_empty() => Ok(InputAction::Help),
+        "/login" if rest.is_empty() => Ok(InputAction::Login),
+        "/login" => Err("/login takes no arguments.".into()),
         "/cancel" | "/retry" | "/root" | "/tree" | "/resume" | "/direct" | "/quit" | "/help" => {
             Err(format!("{command} takes no arguments."))
         }
@@ -1342,6 +1374,7 @@ struct App {
     native_policy: Option<NativePolicy>,
     session_store: Option<Store>,
     routed: Option<Arc<demi_provider::routing::RoutedProvider>>,
+    login: login_ui::LoginUi,
     capacity: Vec<demi_core::tasks::CapacityRequest>,
     selected_model: Option<String>,
     selected_task: Option<String>,
@@ -1389,6 +1422,7 @@ impl App {
             native_policy: None,
             session_store: None,
             routed: None,
+            login: login_ui::LoginUi::default(),
             capacity: Vec::new(),
             selected_model: None,
             selected_task: None,
@@ -1421,6 +1455,9 @@ impl App {
     }
 
     async fn refresh_events(&mut self, client: &Client) -> Result<()> {
+        if self.login.poll().await {
+            self.set_error(demi_provider::codex::auth::LOGIN_NEEDED.into());
+        }
         recovery_ui::poll_directory(self, client).await?;
         let batch = client.replay(self.cursor, MAX_EVENT_BATCH).await?;
         if batch.events.is_empty() {
@@ -1633,6 +1670,15 @@ impl App {
                 .register(command.clone())
                 .expect("session slash commands are unique from built-ins");
         }
+        if self.login.auth.is_some() {
+            catalog
+                .register(SlashCommand::new(
+                    "login",
+                    "Sign in to ChatGPT subscription (does not resume agents)",
+                    None,
+                ))
+                .expect("login command is unique");
+        }
         if let Some(resources) = &self.resource_session {
             register_resource_commands(&mut catalog, resources);
         }
@@ -1692,7 +1738,7 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(", ");
                 Ok(format!(
-                    "Session default: {}; cheap: {}. Eligible: {models}. Thinking unsupported by OpenAI adapter. No configuration is rewritten.",
+                    "Session default: {}; cheap: {}. Eligible: {models}. Thinking unsupported by these adapters (explicit requests are rejected, never downgraded). No configuration is rewritten.",
                     state.effective_default.canonical_id(),
                     state.effective_cheap.canonical_id()
                 ))
@@ -2038,6 +2084,10 @@ fn agent_depth(agent: &Agent, agents: &[Agent]) -> usize {
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App) {
+    if app.login.open {
+        login_ui::render_login(frame, app);
+        return;
+    }
     if app.recovery.is_some() {
         render_recovery(frame, app);
         return;

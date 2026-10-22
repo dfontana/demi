@@ -538,6 +538,7 @@ dependencies = [
  "bytes",
  "demi-core",
  "futures-util",
+ "libc",
  "rig-core",
  "rig-http",
  "rig-reqwest",

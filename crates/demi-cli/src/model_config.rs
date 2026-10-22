@@ -171,7 +171,10 @@ mod tests {
 
         let router = prepare_session_router(
             Some(&path),
-            ProviderAvailability { openai: true },
+            ProviderAvailability {
+                openai: true,
+                codex: false,
+            },
             Some("alt"),
             None,
         )
@@ -189,7 +192,10 @@ mod tests {
         drop(router);
         let reopened = prepare_session_router(
             Some(&path),
-            ProviderAvailability { openai: true },
+            ProviderAvailability {
+                openai: true,
+                codex: false,
+            },
             None,
             None,
         )
@@ -209,7 +215,10 @@ mod tests {
         fs::write(&path, CONFIG).unwrap();
         let router = prepare_session_router(
             Some(&path),
-            ProviderAvailability { openai: true },
+            ProviderAvailability {
+                openai: true,
+                codex: false,
+            },
             None,
             None,
         )
@@ -262,7 +271,10 @@ mod tests {
         .unwrap();
         let error = prepare_session_router(
             Some(&path),
-            ProviderAvailability { openai: true },
+            ProviderAvailability {
+                openai: true,
+                codex: false,
+            },
             None,
             None,
         )

@@ -125,6 +125,33 @@ class Session:
         os.close(self.slave)
 
 
+def codex_paused_start_smoke(cwd):
+    """No-cache subscription launch/reopen reaches raw-mode UI without OAuth/network work."""
+    config = cwd / "codex-models.json"
+    config.write_text(json.dumps({
+        "version": 1,
+        "models": [{"model": "openai-codex/configured-pro"}, {"model": "openai-codex/configured-lite"}],
+        "default": "configured-pro", "cheap": "configured-lite",
+    }))
+    db = cwd / "codex-paused.sqlite"
+    for _ in range(2):
+        session = Session(db, "--provider", "codex", "--model-config", str(config), cwd=cwd)
+        try:
+            session.ready()
+            time.sleep(0.25)
+            assert scalar(db, "SELECT count(*) FROM invocations") == 0
+            assert not (cwd / ".fake-home/.local/state/demi/auth/chatgpt.json").exists()
+            session.key(b"/log")
+            session.wait(lambda: b"/login" in session.plain_output(), "subscription login discovery")
+            session.key(b"\x1b")  # dismiss picker, not agent cancellation
+            session.key(b"\x7f" * 4)
+            session.send("/quit")
+            session.stop()
+            session.assert_restored()
+        finally:
+            session.close()
+
+
 def rows(db, sql, args=()):
     if not db.exists():
         return []
@@ -845,10 +872,11 @@ def main():
         conversation_tree_smoke(cwd)
         worker_tree_and_import_smoke(cwd)
         compaction_smoke(cwd)
+        codex_paused_start_smoke(cwd)
 
     print(
         "PASS: conversation tree/fork unsent edit/explicit paused activation/lateral history/workspace unchanged; PTY input navigation/targeting, picker-safe /direct and /resume, paused startup, "
-        "conversation-only scheduling, steering/cancel, focused compaction, guided crash recovery with fresh linked investigation, reopen without replay, and terminal restoration"
+        "conversation-only scheduling, steering/cancel, focused compaction, guided crash recovery with fresh linked investigation, reopen without replay, no-cache Codex paused launch/reopen/login discovery, and terminal restoration"
     )
 
 

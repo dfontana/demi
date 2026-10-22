@@ -1,6 +1,6 @@
 # Archived completed tickets
 
-DMI-001–014 are retained for their original bounded historical contracts. DMI-031–042 are Done within their accepted ADR-0005 component scopes: native policy, foreground delegation, model routing, managed jj, file/shell adapters, conversation tree, compaction, recovery, lazy resources, slash discovery, and TUI-first CLI retirement. **Done is bounded to each ticket; it does not accept DMI-015 or mark the MVP complete.** This archive contains **26 Done tickets**.
+DMI-001–014 are retained for their original bounded historical contracts. DMI-031–042 are Done within their accepted ADR-0005 component scopes: native policy, foreground delegation, model routing, managed jj, file/shell adapters, conversation tree, compaction, recovery, lazy resources, slash discovery, and TUI-first CLI retirement. **Done is bounded to each ticket; it does not accept DMI-015 or mark the MVP complete.** This archive contains **26 Done tickets**. The full catalog now has 43 tickets: 26 Done, 2 In progress (DMI-015 and DMI-043), and 15 Planned; DMI-043 is active and is not archived here.
 
 - [DMI-001 — Scripted durable kernel](DMI-001-scripted-durable-kernel.md)
 - [DMI-002 — Responsive scripted Ratatui control surface](DMI-002-scripted-ratatui-control.md)

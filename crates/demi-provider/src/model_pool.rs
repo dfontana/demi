@@ -1,8 +1,9 @@
 //! Host-owned, credential-free snapshots and session-only model routing.
 //!
 //! The built-in pool is an explicit configuration allowlist filtered by adapters Demi can use.
-//! It is not a remote catalog. The current OpenAI Chat Completions adapter accepts configured
-//! model IDs, does not expose thinking controls, and has no bundled context-window catalog. Any
+//! It is not a remote catalog. OpenAI Chat Completions and ChatGPT subscription Responses
+//! accept configured model IDs (not verified entitlements), reject explicit thinking controls,
+//! and have no bundled context-window catalog. Any
 //! `context_window` in user configuration is therefore user-supplied metadata, not a verified
 //! provider claim. Unknown ID-derived tiers remain an explicitly heuristic `None`.
 use std::{
@@ -89,7 +90,10 @@ impl ModelPoolConfig {
                     model.model
                 )));
             }
-            if provider.eq_ignore_ascii_case("openai") && id.len() > MAX_OPENAI_MODEL_ID_BYTES {
+            if (provider.eq_ignore_ascii_case("openai")
+                || provider.eq_ignore_ascii_case("openai-codex"))
+                && id.len() > MAX_OPENAI_MODEL_ID_BYTES
+            {
                 return Err(ModelPoolError::InvalidConfiguration(format!(
                     "OpenAI model identity {:?} exceeds the adapter's {MAX_OPENAI_MODEL_ID_BYTES}-byte model ID limit",
                     model.model
@@ -120,8 +124,8 @@ impl ModelPoolConfig {
     }
 
     /// Build a router from configured model identities and currently usable adapters.
-    /// The built-in adapter is only OpenAI Chat Completions. Its thinking capability list is
-    /// intentionally empty; no thinking option is sent to the wire adapter today.
+    /// OpenAI API-key and Codex subscription routes are distinct explicit adapters. Their
+    /// thinking lists are empty: explicit thinking constraints fail rather than disappearing.
     pub fn build_router(
         &self,
         availability: ProviderAvailability,
@@ -134,7 +138,9 @@ impl ModelPoolConfig {
                 // This is the complete currently shipped production adapter set. Scripted is
                 // intentionally not a model-pool provider and remains the CLI's zero-network
                 // default, independent of the user's configured live-provider pool.
-                if !provider.eq_ignore_ascii_case("openai") || !availability.openai {
+                if !(provider.eq_ignore_ascii_case("openai") && availability.openai
+                    || provider.eq_ignore_ascii_case("openai-codex") && availability.codex)
+                {
                     return None;
                 }
                 Some(EligibleModelDescriptor {
@@ -157,6 +163,8 @@ impl ModelPoolConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProviderAvailability {
     pub openai: bool,
+    /// Configured subscription route is eligible even before login. Not an entitlement claim.
+    pub codex: bool,
 }
 
 /// A host/adapter-verified eligible model record used to create an immutable snapshot.
@@ -170,8 +178,8 @@ pub struct EligibleModelDescriptor {
     pub thinking_levels: Vec<ThinkingLevel>,
 }
 
-/// Thinking levels exposed by an adapter. The built-in OpenAI Chat Completions adapter currently
-/// exposes none because it does not send a thinking-control parameter.
+/// Thinking levels exposed by an adapter. The built-in OpenAI and Codex adapters expose none
+/// because the frozen provider request cannot carry a thinking-control parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThinkingLevel {
     Off,
@@ -304,7 +312,9 @@ impl ModelRegistrySnapshot {
                     "duplicate eligible model identity {canonical_id:?}"
                 )));
             }
-            if provider.eq_ignore_ascii_case("openai") && model_id.len() > MAX_OPENAI_MODEL_ID_BYTES
+            if (provider.eq_ignore_ascii_case("openai")
+                || provider.eq_ignore_ascii_case("openai-codex"))
+                && model_id.len() > MAX_OPENAI_MODEL_ID_BYTES
             {
                 return Err(ModelPoolError::InvalidConfiguration(format!(
                     "eligible OpenAI model {canonical_id:?} exceeds the adapter's {MAX_OPENAI_MODEL_ID_BYTES}-byte model ID limit"
@@ -1227,7 +1237,10 @@ mod tests {
     fn configured_pool_filters_unsupported_and_unavailable_adapters_without_catalog_io() {
         let config = ModelPoolConfig::from_json(&config_json("pro", "cheap")).unwrap();
         let router = config
-            .build_router(ProviderAvailability { openai: true })
+            .build_router(ProviderAvailability {
+                openai: true,
+                codex: false,
+            })
             .unwrap();
         let snapshot = router.snapshot();
         assert_eq!(
@@ -1245,7 +1258,7 @@ mod tests {
                 .all(|model| model.thinking_levels.is_empty())
         );
 
-        let unavailable = config.build_router(ProviderAvailability { openai: false });
+        let unavailable = config.build_router(ProviderAvailability::default());
         assert!(matches!(unavailable, Err(ModelPoolError::UnknownModel(_))));
     }
 
@@ -1580,13 +1593,19 @@ mod tests {
         assert!(
             ModelPoolConfig::from_json(&config_json("missing", "cheap"))
                 .unwrap()
-                .build_router(ProviderAvailability { openai: true })
+                .build_router(ProviderAvailability {
+                    openai: true,
+                    codex: false
+                })
                 .is_err()
         );
         assert!(matches!(
             ModelPoolConfig::from_json(&config_json("pro", "pro"))
                 .unwrap()
-                .build_router(ProviderAvailability { openai: true }),
+                .build_router(ProviderAvailability {
+                    openai: true,
+                    codex: false
+                }),
             Err(ModelPoolError::PresetsMustDiffer)
         ));
         assert!(ModelPoolConfig::from_json(

@@ -33,6 +33,7 @@ pub(crate) struct BoundedHttp {
     // Rig truncates and counter-renames historical IDs, including repeated
     // receipts. Restore by validated pair occurrence, never by a lossy ID map.
     original_calls: Vec<ProposedToolCall>,
+    responses: bool,
 }
 
 impl BoundedHttp {
@@ -42,7 +43,13 @@ impl BoundedHttp {
             over_limit: Arc::new(AtomicBool::new(false)),
             invalid_wire: Arc::new(AtomicBool::new(false)),
             original_calls: Vec::new(),
+            responses: false,
         }
+    }
+
+    pub(crate) fn responses(mut self, responses: bool) -> Self {
+        self.responses = responses;
+        self
     }
 
     pub(crate) fn preserve_ids(mut self, request: &ProviderRequest) -> Result<Self, ()> {
@@ -83,8 +90,26 @@ impl CallIds {
         }
     }
 
+    fn response_call(&mut self, index: u64, item: &Value) -> bool {
+        let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if !super::valid_id(id) {
+            return false;
+        }
+        if let Some(old) = self.by_index.get(&index) {
+            return old.as_deref() == Some(id);
+        }
+        if !self.seen.insert(id.to_owned()) {
+            return false;
+        }
+        self.by_index.insert(index, Some(id.to_owned()));
+        true
+    }
+
     fn push(&mut self, chunk: &[u8]) -> bool {
-        for event in self.framer.push(chunk) {
+        let events: Vec<_> = self.framer.push(chunk).collect();
+        for event in events {
             if event.data.trim() == "[DONE]" {
                 if self.by_index.values().any(Option::is_none) {
                     return false;
@@ -94,6 +119,29 @@ impl CallIds {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
                 return false;
             };
+            if matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("response.output_item.added" | "response.output_item.done")
+            ) && value.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+            {
+                let Some(index) = value.get("output_index").and_then(Value::as_u64) else {
+                    return false;
+                };
+                if !self.response_call(index, &value["item"]) {
+                    return false;
+                }
+            }
+            // Snapshot-only completions are legal Responses SSE too. Check the original
+            // call receipt even when there were no added/delta events for Rig to fold.
+            if let Some(output) = value.pointer("/response/output").and_then(Value::as_array) {
+                for (index, item) in output.iter().enumerate() {
+                    if item.get("type").and_then(Value::as_str) == Some("function_call")
+                        && !self.response_call(index as u64, item)
+                    {
+                        return false;
+                    }
+                }
+            }
             if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
                 for choice in choices {
                     if let Some(calls) = choice.pointer("/delta/tool_calls") {
@@ -174,13 +222,16 @@ impl HttpClientExt for BoundedHttp {
         let over_limit = Arc::clone(&self.over_limit);
         let invalid_wire = Arc::clone(&self.invalid_wire);
         let original_calls = self.original_calls.clone();
+        let responses = self.responses;
         async move {
             let (parts, body) = req.into_parts();
             let body: Bytes = body.into();
             if body.len() > MAX_REQUEST_BYTES {
                 return Err(unsupported());
             }
-            let body = if !original_calls.is_empty() {
+            let body = if responses && !original_calls.is_empty() {
+                repair_responses_ids(&body, &original_calls)?
+            } else if !original_calls.is_empty() {
                 // Only decode history: schemas were already validated independently
                 // before Rig built the wire request. Re-decoding the enclosing
                 // document as Value would charge wire nesting to deep schemas.
@@ -291,6 +342,69 @@ impl HttpClientExt for BoundedHttp {
             response.body(stream).map_err(http_client::Error::Protocol)
         }
     }
+}
+
+// Responses uses flat input items rather than Chat messages. Restore each complete
+// function_call/output occurrence, including repeated provider receipt IDs, before send.
+#[allow(clippy::result_large_err)] // Rig's HTTP error contains unboxed headers, as at the send boundary.
+fn repair_responses_ids(body: &[u8], originals: &[ProposedToolCall]) -> http_client::Result<Bytes> {
+    let mut fields: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(body).map_err(|_| unsupported())?;
+    let raw = fields.remove("input").ok_or_else(unsupported)?;
+    let mut input: Vec<Value> = serde_json::from_str(raw.get()).map_err(|_| unsupported())?;
+    let mut expected = originals.iter();
+    let mut pending: Option<(String, String)> = None;
+    for item in &mut input {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if pending.is_some() {
+                    return Err(unsupported());
+                }
+                let original = expected.next().ok_or_else(unsupported)?;
+                let alias = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(unsupported)?
+                    .to_owned();
+                if item.get("name").and_then(Value::as_str) != Some(original.name.as_str())
+                    || serde_json::from_str::<Value>(
+                        item.get("arguments")
+                            .and_then(Value::as_str)
+                            .ok_or_else(unsupported)?,
+                    )
+                    .map_err(|_| unsupported())?
+                        != serde_json::from_str::<Value>(&original.arguments_json)
+                            .map_err(|_| unsupported())?
+                {
+                    return Err(unsupported());
+                }
+                item["call_id"] = Value::String(original.id.clone());
+                pending = Some((alias, original.id.clone()));
+            }
+            Some("function_call_output") => {
+                let (alias, original) = pending.take().ok_or_else(unsupported)?;
+                if item.get("call_id").and_then(Value::as_str) != Some(alias.as_str()) {
+                    return Err(unsupported());
+                }
+                item["call_id"] = Value::String(original);
+            }
+            _ if pending.is_some() => return Err(unsupported()),
+            _ => {}
+        }
+    }
+    if pending.is_some() || expected.next().is_some() {
+        return Err(unsupported());
+    }
+    fields.insert(
+        "input".into(),
+        RawValue::from_string(serde_json::to_string(&input).map_err(|_| unsupported())?)
+            .map_err(|_| unsupported())?,
+    );
+    let body = serde_json::to_vec(&fields).map_err(|_| unsupported())?;
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(unsupported());
+    }
+    Ok(Bytes::from(body))
 }
 
 #[cfg(test)]
