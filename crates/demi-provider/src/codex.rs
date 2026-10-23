@@ -45,6 +45,7 @@ impl CodexProvider {
                 .credential()
                 .await
                 .map_err(|_| ProviderFailure::new(ProviderErrorKind::InvalidRequest))?;
+            let token = credential.token.clone();
             let adapter = super::OpenAiProvider::codex_session(&self.model, credential)?;
             #[cfg(test)]
             let adapter = if let Some(endpoint) = &self.endpoint {
@@ -63,7 +64,7 @@ impl CodexProvider {
                 .as_ref()
                 .is_err_and(|error| error.http_status == Some(401))
             {
-                self.auth.require_login();
+                self.auth.require_login(&token).await;
             }
             result
         })

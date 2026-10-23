@@ -224,6 +224,169 @@ async fn missing_session_never_dispatches_backend_or_device_flow_or_invents_http
 }
 
 #[tokio::test]
+async fn backend_401_future_token_requires_explicit_login_refresh_or_device_without_replay() {
+    for invalid_grant in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut server = Server::new(vec![Reply::Json(401, "private-rejection".into())]).await;
+        let provider = provider(&temp, &server, "configured");
+        let path = temp.path().join("demi/auth/chatgpt.json");
+        let original = fs::read(&path).unwrap();
+        let (tx, _) = broadcast::channel(8);
+        let failure = provider
+            .invoke(request("configured"), tx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.http_status, Some(401));
+        assert_eq!(server.next().await.path, "/responses");
+        assert!(provider.auth.needs_login());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "401 does not mutate the cache"
+        );
+        let failure = provider
+            .invoke(request("configured"), tx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, ProviderErrorKind::InvalidRequest);
+        assert_eq!(failure.http_status, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.records.recv())
+                .await
+                .is_err(),
+            "ordinary work cannot prompt, refresh the rejected token, or replay the request"
+        );
+        // A future-expiry JWT lets Rig save/reuse the replacement without another refresh.
+        let token = "x.eyJleHAiOjQxMDI0NDQ4MDB9.x";
+        if invalid_grant {
+            server.push(Reply::Json(
+                401,
+                json!({"error":"invalid_grant"}).to_string(),
+            ));
+            server.push(fixture::json(
+                json!({"device_auth_id":"private-device", "user_code":"NEW-CODE", "interval":0}),
+            ));
+            server.push(fixture::json(
+                json!({"authorization_code":"private-code", "code_verifier":"private-verifier"}),
+            ));
+        }
+        server.push(fixture::json(
+            json!({"access_token":token, "refresh_token":"new-private-refresh"}),
+        ));
+        let mut login = provider.auth.start_login();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), login.join())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(*login.status.borrow(), auth::LoginStatus::Success));
+        assert!(!provider.auth.needs_login());
+        let refresh = server.next().await;
+        assert_eq!(refresh.path, "/oauth/token");
+        assert!(
+            String::from_utf8(refresh.body)
+                .unwrap()
+                .contains("grant_type=refresh_token")
+        );
+        if invalid_grant {
+            assert_eq!(
+                server.next().await.path,
+                "/api/accounts/deviceauth/usercode"
+            );
+            assert_eq!(server.next().await.path, "/api/accounts/deviceauth/token");
+            assert_eq!(server.next().await.path, "/oauth/token");
+        }
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], token);
+        assert_eq!(saved["expires_at"], 4102444800i64);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.records.recv())
+                .await
+                .is_err(),
+            "login cannot retry/resume provider work"
+        );
+        server.push(Reply::Sse(answer("explicit fresh attempt")));
+        assert_eq!(
+            provider
+                .invoke(request("configured"), tx)
+                .await
+                .unwrap()
+                .text,
+            "explicit fresh attempt"
+        );
+        let fresh = server.next().await;
+        assert_eq!(fresh.path, "/responses");
+        assert!(fresh.headers.contains(token));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn stale_backend_401_does_not_invalidate_another_models_refreshed_credential() {
+    let temp = tempfile::tempdir().unwrap();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let mut old_server = Server::new(vec![Reply::GatedJson(
+        401,
+        gate,
+        "private-rejection".into(),
+    )])
+    .await;
+    let old = provider(&temp, &old_server, "old-model");
+    let path = temp.path().join("demi/auth/chatgpt.json");
+    let token = "x.eyJleHAiOjQxMDI0NDQ4MDB9.x";
+    let mut auth_server = Server::new(vec![fixture::json(
+        json!({"access_token":token, "refresh_token":"rotated-private-refresh"}),
+    )])
+    .await;
+    let auth = CodexAuth::for_tests(path.clone(), auth_server.base.clone());
+    let old = Arc::new(CodexProvider {
+        auth: auth.clone(),
+        ..old
+    });
+    let (tx, _) = broadcast::channel(8);
+    let worker = {
+        let old = old.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move { old.invoke(request("old-model"), tx).await })
+    };
+    let first = old_server.next().await;
+    assert!(first.headers.contains("fixture-private-access"));
+    // While that request is in flight, another model refreshes the shared session.
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["expires_at"] = json!(0);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let mut new_server = Server::new(vec![Reply::Sse(answer("new model"))]).await;
+    let mut newer = CodexProvider::new("new-model", auth.clone()).unwrap();
+    newer.endpoint = Some(new_server.base.clone());
+    newer.invoke(request("new-model"), tx).await.unwrap();
+    assert_eq!(auth_server.next().await.path, "/oauth/token");
+    assert!(new_server.next().await.headers.contains(token));
+    let replacement = fs::read(&path).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap().unwrap_err().http_status, Some(401));
+    assert!(
+        !auth.needs_login(),
+        "stale rejection must not poison the newer session"
+    );
+    let mut login = auth.start_login();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), login.join())
+            .await
+            .unwrap()
+    );
+    assert!(matches!(*login.status.borrow(), auth::LoginStatus::Success));
+    assert_eq!(fs::read(&path).unwrap(), replacement);
+    for server in [&mut old_server, &mut new_server, &mut auth_server] {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.records.recv())
+                .await
+                .is_err()
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn malformed_snapshot_receipts_and_oversize_streams_fail_closed() {
     let malformed = [
         json!([{"type":"function_call","id":"fc_1","name":"lookup","arguments":"{}"}]),

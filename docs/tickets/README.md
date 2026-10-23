@@ -1,19 +1,40 @@
 # Demi implementation tickets
 
-This index separates the current acceptance gate, owner-authorized in-progress feature work, future planned work, and archived bounded component acceptances. **Current catalog: 43 tickets — 26 Done, 2 In progress, 15 Planned.** Ticket status is authoritative in each ticket. Start with [STATUS.md](../../STATUS.md), then the selected ticket and design references. [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) defines the accepted replacement product contract; component completion does not imply integrated MVP acceptance.
+This index separates the current acceptance gate, completed bounded feature work, future planned work, and archived component acceptances. **Current catalog: 50 tickets — 27 Done, 1 In progress, 22 Planned** (26 archived Done tickets plus DMI-043 at its original path). DMI-044–050 are Planned audit follow-ups, not implementation or acceptance. Ticket status is authoritative in each ticket. Start with [STATUS.md](../../STATUS.md), then the selected ticket and design references. [ADR-0005](../decisions/0005-low-friction-tui-and-native-execution.md) defines the accepted replacement product contract; component completion does not imply integrated MVP acceptance.
 
 ## Active — In progress
 
 | Ticket | Work | Status |
 |---|---|---|
 | [DMI-015](DMI-015-mvp-coding-workflow.md) | Integrated deterministic ADR-0005 coding workflow and MVP acceptance gate | In progress — ready, not run or accepted; formal test not authorized by this handoff |
-| [DMI-043](DMI-043-codex-subscription-authentication.md) | Separate Codex subscription authentication | In progress — implementation handed off; final checks/review pending |
 
-All DMI-031–042 component tickets are Done within their bounded contracts and archived below. The four-feature source batch passed final Linux validation at the accepted pre-DMI-043 checkpoint. Its three-round consolidated review history remains accurate: round 3 was report-only **CHANGES_REQUIRED** for one LOW activity-label finding; all findings are closed, with the LOW closure receiving a separate narrow exact-CLEAN verification. This did not make the broad round-3 verdict CLEAN or constitute a fourth broad review. See [current evidence and limitations](../../STATUS.md#current-acceptance-and-validation). DMI-015 remains a separate unrun integrated gate; DMI-043 is the owner-authorized feature ticket with implementation handed off and final verification pending, not gate evidence. No old missing-key/manual-provider authorization or removed legacy CLI fixture is a prerequisite.
+## Recently completed — retained ticket path
+
+| Ticket | Work | Status |
+|---|---|---|
+| [DMI-043](DMI-043-codex-subscription-authentication.md) | Separate Codex subscription authentication | Done — bounded scope; six final Linux checks pass; preserved review verdict CHANGES_REQUIRED, R1 fixed once, no CLEAN/second review |
+
+DMI-031–042 component tickets are Done within their bounded contracts and archived below. The four-feature source batch's pre-DMI-043 validation and three-round consolidated review history remain unchanged: round 3 was report-only **CHANGES_REQUIRED** for one LOW activity-label finding; the LOW closure received a separate narrow exact-CLEAN verification, which did not reclassify that round or constitute a fourth broad review. See [current evidence and limitations](../../STATUS.md#current-acceptance-and-validation). DMI-015 remains a separate unrun integrated gate; DMI-043 is Done within its own bounded scope, not gate evidence. No old missing-key/manual-provider authorization or removed legacy CLI fixture is a prerequisite.
 
 ## Active — Phase 1 redesign and integration
 
-No DMI-031–042 implementation ticket remains planned. DMI-015 is the ready-but-unrun integrated acceptance gate; DMI-043 is a separate owner-authorized feature with implementation handed off and verification pending. DMI-043 does not satisfy, depend on, or change the DMI-015 gate.
+No DMI-031–043 implementation ticket remains planned. DMI-015 is the ready-but-unrun integrated acceptance gate. DMI-043 is separately Done within bounded scope; it does not satisfy, depend on, or change the DMI-015 gate.
+
+## Planned — Legacy retirement and focused Rig reuse
+
+Seven bounded audit follow-ups are now indexed. This is planning, not implementation authorization or acceptance. DMI-043's completion is recorded separately; none of these tickets becomes a new DMI-015 or DMI-016 prerequisite.
+
+| Ticket | Concrete replacement / deletion | Status |
+|---|---|---|
+| [DMI-044](DMI-044-retire-legacy-effect-execution.md) | Delete approval/parked Write and pinned Process stacks; keep ordinary native file/shell execution | Planned — P1 |
+| [DMI-045](DMI-045-retire-legacy-read-and-control.md) | Delete registered read/startup, grant-driven model spawn and blocking coding batches; retain resource Workspace and live task controls | Planned — P1; after 044 |
+| [DMI-046](DMI-046-current-schema-initialization.md) | Replace historical new-database upgrade sequence with direct current-schema creation | Planned — P1; after 045 |
+| [DMI-047](DMI-047-rig-model-metadata-and-options.md) | Use Rig catalog facts and typed reasoning options through frozen durable requests | Planned — P1 |
+| [DMI-048](DMI-048-rig-tool-authoring.md) | Compare native-file authoring against Rig/schema generation; replace only with measured simplification | Planned — P2 gate; NO-GO valid |
+| [DMI-049](DMI-049-rig-agent-run-gate.md) | Evaluate host-driven Rig AgentRun reduction; ADR amendment required before production adoption | Planned — P2 gate; NO-GO valid |
+| [DMI-050](DMI-050-rig-stream-call-identity.md) | Replace positional stream-call bookkeeping with Rig typed identity/lifecycle APIs | Planned — P1; regression-first |
+
+Suggested execution: 044 → 045 → 046 for deletion; 047 and 050 can be separately scheduled against accepted 043 source, with disjoint ownership or workspaces. Evaluate 048/049 only against the simplified post-045 baseline. Do not mutate shared jj history concurrently. Each ticket identifies retained safety invariants, test retirement versus porting, and cost/deletion evidence; the roughly 4,300-line legacy estimate is not a quota.
 
 ## Active — Planned Self-host and extensibility
 
@@ -39,7 +60,7 @@ All **15** tickets DMI-016–030 remain Planned, gated on DMI-015 acceptance:
 
 ## Archive — Done within bounded scopes
 
-DMI-001–014 preserve their original historical acceptance. DMI-031–042 are accepted within their explicit ADR-0005 component contracts. All **26 Done** tickets are archived here; none accepts DMI-015 or DMI-043 or marks the integrated MVP complete.
+DMI-001–014 preserve their original historical acceptance. DMI-031–042 are accepted within their explicit ADR-0005 component contracts. This archive still contains **26 archived Done tickets**. DMI-043 is an additional Done ticket retained at its original path (see above) to preserve concurrent planning links. None of these bounded acceptances accepts DMI-015 or marks the integrated MVP complete.
 
 - [DMI-001 — Scripted durable kernel](done/DMI-001-scripted-durable-kernel.md)
 - [DMI-002 — Scripted Ratatui control](done/DMI-002-scripted-ratatui-control.md)
@@ -81,9 +102,15 @@ DMI-001–014 preserve their original historical acceptance. DMI-031–042 are a
 031-041 -> 042
 031-042 -> 015
 005,033,042 -> 043
+035,036,039,042,043 -> 044
+044,007,014,031,032,034,037,038,039,040,042 -> 045
+045 -> 046
+033,043 -> 047
+043,045 -> 048,049
+043 -> 050
 015 -> 016; 015,016 -> 017 -> 018
 018 -> 019 -> later extension tickets
 018,028,029 -> 030
 ```
 
-The dependency graph is acyclic. DMI-015 is the integrated gate—not a component dependency for DMI-031–042. DMI-043 separately depends on Done DMI-005, DMI-033 and DMI-042; it is neither a DMI-015 dependency nor acceptance evidence. DMI-016–030 remain gated on DMI-015. Use Linux-only validation evidence and preserve fail-closed behavior where macOS capability support has not been validated. No live provider, credential inspection, external network, real user data, or legacy migration is required.
+The dependency graph is acyclic. DMI-044–050 are Planned audit follow-ups, not new DMI-015 or DMI-016 prerequisites. DMI-015 is the integrated gate—not a component dependency for DMI-031–042. Done DMI-043 separately depends on Done DMI-005, DMI-033 and DMI-042; it is neither a DMI-015 dependency nor an acceptance substitute. DMI-016–030 remain gated on DMI-015. Use Linux-only validation evidence and preserve fail-closed behavior where macOS capability support has not been validated. No live provider, credential inspection, external network, real user data, or legacy migration is required.

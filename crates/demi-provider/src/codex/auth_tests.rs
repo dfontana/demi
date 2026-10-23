@@ -100,6 +100,7 @@ async fn rig_device_prompt_exchange_private_save_and_cached_reuse() {
         json(json!({"device_auth_id":"private-device-id","user_code":"ABCD-EFGH","interval":0})),
         Reply::Json(403, "private-pending".into()),
         Reply::GatedJson(
+            200,
             gate,
             json!({"authorization_code":"private-code","code_verifier":"private-verifier"})
                 .to_string(),
@@ -223,6 +224,56 @@ async fn login_timeout_clears_device_poll_and_explicit_invalid_grant_can_reauthe
     );
     assert!(!fs::read_to_string(&path).unwrap().contains("description"));
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_login_does_not_expire_a_replacement_for_the_rejected_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut server = Server::new(vec![]).await;
+    let path = temp.path().join("demi/auth/chatgpt.json");
+    saved(&path, i64::MAX);
+    let auth = CodexAuth::for_tests(path.clone(), server.base.clone());
+    auth.require_login("fake-access-private").await;
+    assert!(auth.needs_login());
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["access_token"] = json!("newer-private-access");
+    let replacement = serde_json::to_vec(&record).unwrap();
+    fs::write(&path, &replacement).unwrap();
+    let mut login = auth.start_login();
+    assert!(matches!(finished(&mut login).await, LoginStatus::Success));
+    assert!(!auth.needs_login());
+    assert_eq!(fs::read(&path).unwrap(), replacement);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), server.records.recv())
+            .await
+            .is_err()
+    );
+    server.shutdown().await;
+}
+
+#[test]
+fn rejected_expiry_adjustment_preserves_fields_and_refuses_unsafe_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("demi/auth/chatgpt.json");
+    saved(&path, i64::MAX);
+    let original = fs::read(&path).unwrap();
+    expire_rejected(&path, "stale-private-access").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    expire_rejected(&path, "fake-access-private").unwrap();
+    let mut expected: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    expected["expires_at"] = json!(0);
+    assert_eq!(read_cache(&path, false).unwrap().1, expected);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(expire_rejected(&path, "fake-access-private").is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_file(&path).unwrap();
+    let unrelated = temp.path().join("unrelated");
+    fs::write(&unrelated, &original).unwrap();
+    symlink(&unrelated, &path).unwrap();
+    assert!(expire_rejected(&path, "fake-access-private").is_err());
+    assert_eq!(fs::read(&unrelated).unwrap(), original);
 }
 
 #[tokio::test]

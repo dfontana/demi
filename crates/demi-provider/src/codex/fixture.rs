@@ -15,7 +15,7 @@ pub struct Record {
 }
 pub enum Reply {
     Json(u16, String),
-    GatedJson(tokio::sync::oneshot::Receiver<()>, String),
+    GatedJson(u16, tokio::sync::oneshot::Receiver<()>, String),
     Sse(String),
     Hold,
 }
@@ -80,9 +80,9 @@ impl Server {
                     .unwrap_or(Reply::Json(503, "unexpected request".into()));
                 let (status, kind, body) = match reply {
                     Reply::Json(status, body) => (status, "application/json", body),
-                    Reply::GatedJson(gate, body) => {
+                    Reply::GatedJson(status, gate, body) => {
                         let _ = gate.await;
-                        (200, "application/json", body)
+                        (status, "application/json", body)
                     }
                     Reply::Sse(body) => (200, "text/event-stream", body),
                     Reply::Hold => {

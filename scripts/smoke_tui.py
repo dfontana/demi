@@ -106,6 +106,32 @@ class Session:
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, self.width, 0, 0))
         self.process.send_signal(signal.SIGWINCH)
 
+    def wait_frame(self, predicate, label):
+        # A DB transition can precede the frontend's next 200-ms refresh. One
+        # resize may therefore paint the old state, followed by cursor deltas
+        # that omit unchanged characters. Retry real redraws and inspect only
+        # output after a fresh clear, never accepting an earlier matching frame.
+        self.drain()
+        offset = len(self.output)
+        self.redraw()
+        next_redraw = time.monotonic() + 0.25
+
+        def observed():
+            nonlocal offset, next_redraw
+            frame = self.output[offset:]
+            clear = frame.rfind(b"\x1b[2J")
+            if clear >= 0:
+                text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame[clear:])
+                if predicate(text):
+                    return True
+            if time.monotonic() >= next_redraw:
+                offset = len(self.output)
+                self.redraw()
+                next_redraw = time.monotonic() + 0.25
+            return False
+
+        return self.wait(observed, label)
+
     def stop(self, sig=None):
         if sig:
             self.process.send_signal(sig)
@@ -277,9 +303,8 @@ def conversation_tree_smoke(base):
         # prove the frontend has observed activation. Wait for the actual fresh
         # PAUSED branch header, not a DB write that predates the new token.
         branch = scalar(db, "SELECT branch_id FROM agent_branches WHERE agent_id=?", (fork,))
-        session.redraw()
         paused_header = ("PAUSED·branch" + branch[:8] + "·Inputtarget:").encode()
-        session.wait(lambda: paused_header in re.sub(rb"\s+", b"", session.plain_output()), "UI observes new paused activation token before send")
+        session.wait_frame(lambda frame: paused_header in re.sub(rb"\s+", b"", frame), "UI observes new paused activation token before send")
         session.key(b"\r")  # explicit send, not navigation
         session.wait(lambda: rows(db, "SELECT id FROM messages WHERE agent_id=? AND content='Echo: edited fork message'", (fork,)), "edited fork reply after explicit send")
         effects = scalar(db, "SELECT count(*) FROM invocations")
@@ -388,9 +413,10 @@ def worker_tree_and_import_smoke(base):
         session.redraw()
         session.wait(lambda: b"Conversationtree" in re.sub(rb"\s+", b"", session.plain_output()), "double Escape from worker opens tree")
         session.key(b"\r")
-        session.redraw()
+        paused_header = ("PAUSED·branch" + root_branch[:8] + "·Inputtarget:Demi").encode()
+        session.wait_frame(lambda frame: paused_header in re.sub(rb"\s+", b"", frame), "fresh active foreground frame before resume")
         session.send("/resume")
-        session.wait(lambda: b"resumed" in session.plain_output(), "resume active foreground before history import")
+        session.wait_frame(lambda frame: b"resumed" in frame, "resume active foreground before history import")
 
         # Select the new branch and try importing a valid completed result from a
         # historical view. Rejection must preserve the editor and every durable row.

@@ -8,7 +8,7 @@ use rig_http::http_client::{
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    io::Read,
+    io::{Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -83,8 +83,9 @@ impl Drop for LoginTask {
 pub struct CodexAuth {
     path: PathBuf,
     http: AuthHttp,
-    // Serialize login and refresh across all models; Rig also locks refresh internally.
-    lock: Mutex<()>,
+    // Serialize login, refresh and rejected-token updates across all routed models.
+    // Keep at most one bounded token; never expose it in status or diagnostics.
+    rejected: Mutex<Option<String>>,
     cached: Authenticator,
     needs_login: AtomicBool,
 }
@@ -119,7 +120,7 @@ impl CodexAuth {
         Ok(Arc::new(Self {
             path,
             http,
-            lock: Mutex::new(()),
+            rejected: Mutex::new(None),
             cached,
             needs_login: AtomicBool::new(false),
         }))
@@ -136,8 +137,15 @@ impl CodexAuth {
         };
         Self::new(path, http).unwrap()
     }
-    pub(super) fn require_login(&self) {
-        self.needs_login.store(true, Ordering::Relaxed);
+    pub(super) async fn require_login(&self, token: &str) {
+        let mut rejected = self.rejected.lock().await;
+        // A delayed 401 from another model must not invalidate a newer session.
+        if let Ok((_, record)) = read_cache(&self.path, false)
+            && record["access_token"].as_str() == Some(token)
+        {
+            *rejected = Some(token.to_owned());
+            self.needs_login.store(true, Ordering::Relaxed);
+        }
     }
     pub fn needs_login(&self) -> bool {
         self.needs_login.load(Ordering::Relaxed)
@@ -150,8 +158,11 @@ impl CodexAuth {
         let auth = Arc::clone(self);
         let worker = tokio::spawn(async move {
             let result = tokio::time::timeout(deadline, async {
-                let _guard = auth.lock.lock().await;
+                let mut rejected = auth.rejected.lock().await;
                 prepare_cache(&auth.path)?;
+                if let Some(token) = rejected.as_deref() {
+                    expire_rejected(&auth.path, token)?;
+                }
                 let prompts = sender.clone();
                 // A custom callback is mandatory: Rig's default prints over raw-mode stdout.
                 let handler = DeviceCodeHandler::new(move |prompt| {
@@ -171,8 +182,12 @@ impl CodexAuth {
                 });
                 let login =
                     Authenticator::new(AuthSource::OAuth, Some(auth.path.clone()), handler, true);
-                login.auth_context(&auth.http).await.map_err(|_| ())?;
+                let context = login.auth_context(&auth.http).await.map_err(|_| ())?;
                 check_cache(&auth.path)?;
+                if rejected.as_deref() == Some(context.access_token.expose()) {
+                    return Err(());
+                }
+                *rejected = None;
                 auth.needs_login.store(false, Ordering::Relaxed);
                 Ok::<_, ()>(())
             })
@@ -186,13 +201,20 @@ impl CodexAuth {
         LoginTask { status, worker }
     }
     pub(super) async fn credential(&self) -> Result<Credential, ()> {
-        let result = self.resolve_credential().await;
+        let mut rejected = self.rejected.lock().await;
+        let result = self.resolve_credential(rejected.as_deref()).await;
+        if result.is_ok() {
+            *rejected = None;
+        }
         self.needs_login.store(result.is_err(), Ordering::Relaxed);
         result
     }
-    async fn resolve_credential(&self) -> Result<Credential, ()> {
-        let _guard = self.lock.lock().await;
+    async fn resolve_credential(&self, rejected: Option<&str>) -> Result<Credential, ()> {
         prepare_cache(&self.path)?;
+        let (_, record) = read_cache(&self.path, false)?;
+        if rejected.is_some() && record["access_token"].as_str() == rejected {
+            return Err(());
+        }
         let mut secrets = check_cache(&self.path)?;
         let context = self.cached.auth_context(&self.http).await.map_err(|_| ())?;
         secrets.extend(check_cache(&self.path)?);
@@ -277,9 +299,10 @@ fn prepare_cache(path: &Path) -> Result<(), ()> {
     }
     check_cache(path).map(|_| ())
 }
-fn check_cache(path: &Path) -> Result<Vec<String>, ()> {
-    let file = OpenOptions::new()
+fn read_cache(path: &Path, writable: bool) -> Result<(fs::File, serde_json::Value), ()> {
+    let mut file = OpenOptions::new()
         .read(true)
+        .write(writable)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| ())?;
@@ -293,7 +316,8 @@ fn check_cache(path: &Path) -> Result<Vec<String>, ()> {
         return Err(());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CACHE + 1)
+    Read::by_ref(&mut file)
+        .take(MAX_CACHE + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ())?;
     if bytes.len() as u64 > MAX_CACHE {
@@ -312,6 +336,29 @@ fn check_cache(path: &Path) -> Result<Vec<String>, ()> {
     }) {
         return Err(());
     }
+    Ok((file, value))
+}
+
+// Rig 0.44 has no public invalidation API. Only explicit login may bypass its
+// cached-valid shortcut, and only for the exact rejected access token. Keep every
+// other record field, using the validated private descriptor under the shared lock.
+fn expire_rejected(path: &Path, rejected: &str) -> Result<(), ()> {
+    let (mut file, mut record) = read_cache(path, true)?;
+    if record["access_token"].as_str() != Some(rejected) {
+        return Ok(());
+    }
+    record["expires_at"] = serde_json::json!(0);
+    let bytes = serde_json::to_vec(&record).map_err(|_| ())?;
+    if bytes.len() as u64 > MAX_CACHE {
+        return Err(());
+    }
+    file.rewind().map_err(|_| ())?;
+    file.write_all(&bytes).map_err(|_| ())?;
+    file.set_len(bytes.len() as u64).map_err(|_| ())
+}
+
+fn check_cache(path: &Path) -> Result<Vec<String>, ()> {
+    let (_, value) = read_cache(path, false)?;
     Ok(["access_token", "refresh_token", "id_token", "account_id"]
         .into_iter()
         .filter_map(|key| {
