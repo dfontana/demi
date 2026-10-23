@@ -1,0 +1,14 @@
+[package]
+name = "demi-editor-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+helix-core = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }
+helix-stdx = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }
+ratatui = "0.29"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+
+[workspace]

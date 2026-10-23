@@ -1,0 +1,18 @@
+demi-render spike (S5)
+
+Files under src/ other than src/lib.rs, src/shims.rs, src/demi/ and src/bin/ are copied from
+OpenAI Codex (https://github.com/openai/codex), tag rust-v0.164.0, commit
+6aaac694803004a63c6f393d153c96d22521a6b9: codex-rs/tui/src/** and codex-rs/mermaid/src/**
+(src/codex_mermaid/). assets/themes/ is copied from codex-rs/tui/assets/themes/.
+They are licensed under the Apache License, Version 2.0 (see LICENSE-CODEX). Upstream files carry
+no per-file license headers. Modifications: import paths rewritten to crate::shims::*, terminal
+detection/colour probing/config replaced by stubs, merman routed through the Mermaid seam.
+
+Upstream NOTICE:
+  OpenAI Codex
+  Copyright 2025 OpenAI
+
+  This project includes code derived from Ratatui (https://github.com/ratatui/ratatui), licensed
+  under the MIT license.
+  Copyright (c) 2016-2022 Florian Dehau
+  Copyright (c) 2023-2025 The Ratatui Developers

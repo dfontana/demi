@@ -1,0 +1,202 @@
+//! Transcript layout with per-item line cache, expand/collapse state and row hit-testing.
+//! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
+use crate::model::{Block, Item, ItemBody, ItemId};
+use crate::wrap::wrap_line;
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Tool(ItemId),
+    Item(ItemId),
+}
+
+struct Placed {
+    id: ItemId,
+    start: usize,
+    len: usize,
+    tool: bool,
+}
+type Key = (u64, usize, bool, bool, bool); // rev, width, expanded, focused, thinking
+
+#[derive(Default)]
+pub struct TranscriptView {
+    pub items: Vec<Item>,
+    pub expanded: HashSet<ItemId>,
+    pub focused: Option<ItemId>,
+    pub show_thinking: bool,
+    pub scroll: usize,
+    cache: HashMap<ItemId, (Key, Vec<Line<'static>>)>,
+    rows: Vec<Line<'static>>,
+    placed: Vec<Placed>,
+}
+
+fn render_item(
+    item: &Item,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+    thinking: bool,
+) -> Vec<Line<'static>> {
+    match &item.body {
+        ItemBody::User(text) => {
+            let bg = Style::new().bg(Color::Rgb(52, 53, 65));
+            wrap_line(Line::from(Span::raw(format!(" {text}"))), width)
+                .into_iter()
+                .map(|l| {
+                    let pad = width.saturating_sub(l.width());
+                    let mut l = l;
+                    l.spans.push(Span::raw(" ".repeat(pad)));
+                    l.style(bg)
+                })
+                .collect()
+        }
+        ItemBody::Assistant(blocks) => {
+            let mut out = Vec::new();
+            for (i, b) in blocks.iter().enumerate() {
+                if i > 0 {
+                    out.push(Line::default());
+                }
+                match b {
+                    Block::Text(md) => out.extend(crate::markdown(md, width)),
+                    Block::Thinking { .. } if !thinking => {
+                        out.extend(wrap_line(Line::from("Thinking…".dim().italic()), width))
+                    }
+                    Block::Thinking { text, redacted } => {
+                        let t = if *redacted { "(redacted)" } else { text };
+                        out.extend(t.lines().flat_map(|l| {
+                            wrap_line(Line::from(l.to_string().dim().italic()), width)
+                        }));
+                    }
+                }
+            }
+            out
+        }
+        ItemBody::Tool(t) => crate::tool::tool_lines(t, width, expanded, focused),
+    }
+}
+
+impl TranscriptView {
+    pub fn new(items: Vec<Item>) -> Self {
+        Self {
+            items,
+            ..Default::default()
+        }
+    }
+
+    /// Re-flatten (cheap: cached per item by revision/width/view state).
+    pub fn layout(&mut self, width: usize) -> &[Line<'static>] {
+        self.rows.clear();
+        self.placed.clear();
+        self.cache
+            .retain(|id, _| self.items.iter().any(|item| item.id == *id));
+        if width == 0 {
+            return &self.rows;
+        }
+        let mut prev_tool = false;
+        for item in &self.items {
+            let tool = matches!(item.body, ItemBody::Tool(_));
+            let key = (
+                item.rev,
+                width,
+                self.expanded.contains(&item.id),
+                self.focused == Some(item.id),
+                self.show_thinking,
+            );
+            let entry = self
+                .cache
+                .entry(item.id)
+                .or_insert_with(|| (key, Vec::new()));
+            if entry.0 != key || entry.1.is_empty() {
+                *entry = (key, render_item(item, width, key.2, key.3, key.4));
+            }
+            // Consecutive tool rows stack densely; everything else gets a blank separator.
+            if !(self.rows.is_empty() || tool && prev_tool) {
+                self.rows.push(Line::default());
+            }
+            self.placed.push(Placed {
+                id: item.id,
+                start: self.rows.len(),
+                len: entry.1.len(),
+                tool,
+            });
+            self.rows.extend(entry.1.iter().cloned());
+            prev_tool = tool;
+        }
+        &self.rows
+    }
+
+    pub fn visible(&self, height: usize) -> &[Line<'static>] {
+        let s = self.scroll.min(self.rows.len());
+        &self.rows[s..s.saturating_add(height).min(self.rows.len())]
+    }
+
+    pub fn max_scroll(&self, height: usize) -> usize {
+        self.rows.len().saturating_sub(height)
+    }
+
+    /// Viewport row -> item. Any row of a tool block (header or body) hits the tool.
+    pub fn hit(&self, y: usize) -> Option<Hit> {
+        let row = self.scroll.checked_add(y)?;
+        let i = self.placed.partition_point(|p| p.start + p.len <= row);
+        let p = self.placed.get(i).filter(|p| row >= p.start)?;
+        Some(if p.tool {
+            Hit::Tool(p.id)
+        } else {
+            Hit::Item(p.id)
+        })
+    }
+
+    pub fn toggle(&mut self, id: ItemId) {
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+    }
+
+    /// Mouse click: focus + toggle a tool row. Returns whether anything changed.
+    pub fn click(&mut self, y: usize) -> bool {
+        match self.hit(y) {
+            Some(Hit::Tool(id)) => {
+                self.focused = Some(id);
+                self.toggle(id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `,`/`.`: move focus between tool rows and keep the header on screen.
+    pub fn focus_step(&mut self, forward: bool, height: usize) {
+        if height == 0 {
+            return;
+        }
+        let tools: Vec<&Placed> = self.placed.iter().filter(|p| p.tool).collect();
+        let cur = self
+            .focused
+            .and_then(|f| tools.iter().position(|p| p.id == f));
+        let next = match (cur, forward) {
+            (None, true) => tools.iter().position(|p| p.start >= self.scroll),
+            (None, false) => tools
+                .iter()
+                .rposition(|p| p.start < self.scroll.saturating_add(height)),
+            (Some(i), true) => Some((i + 1).min(tools.len().saturating_sub(1))),
+            (Some(i), false) => Some(i.saturating_sub(1)),
+        };
+        if let Some(p) = next.and_then(|i| tools.get(i)) {
+            self.focused = Some(p.id);
+            if p.start < self.scroll {
+                self.scroll = p.start;
+            }
+            if p.start >= self.scroll.saturating_add(height) {
+                self.scroll = p.start + 1 - height;
+            }
+        }
+    }
+
+    pub fn toggle_focused(&mut self) {
+        if let Some(id) = self.focused {
+            self.toggle(id);
+        }
+    }
+}

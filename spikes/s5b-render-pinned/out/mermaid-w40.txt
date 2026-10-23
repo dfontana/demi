@@ -1,0 +1,39 @@
+Flow:
+
+mermaid: ASCII output exceeds requested
+width: actual 55 cells > maximum 40
+(Unicode); showing source
+flowchart TD
+  A[User prompt] --> B{Harness?}
+  B -->|pi| C[Pi RPC]
+  B -->|claude| D[Claude stream-json]
+  C --> E[Normalized items]
+  D --> E
+
+Sequence:
+
+┌─────┐         ┌───────┐       ┌────┐
+│ TUI │         │ demid │       │ Pi │
+└──┬──┘         └───┬───┘       └──┬─┘
+   │                │              │
+   │ transcript.get │              │
+   ├───────────────►│              │
+   │                │              │
+   │                │ get_messages │
+   │                ├─────────────►│
+   │                │              │
+   │                │ messages     │
+   │                │◄┈┈┈┈┈┈┈┈┈┈┈┈┈┤
+   │                │              │
+   │ items + cursor │              │
+   │◄┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┤              │
+   │                │              │
+
+Bad input:
+
+mermaid: Diagram parse error
+(flowchart-v2): Unexpected character at
+24; showing source
+flowchart TD
+  A -->
+  ??? [[[

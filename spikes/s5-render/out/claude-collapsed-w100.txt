@@ -1,0 +1,20 @@
+
+ Rename the greeting and show me the test output.
+
+Thinking…
+
+I'll update greet.py.
+
+✓ edit greet.py → +2 -2
+      1 -def greet(name):
+      2 -    return f"Hello {name}"
+      1 +def greet(name: str) -> str:
+      2 +    return f"Hi, {name}!"
+
+✓ read test_greet.py → 4 lines
+
+✓ $ pytest -q → 1 passed in 0.01s
+
+linear.get_issue ✗ id=DEM-12 → MCP server 'linear' not connected
+
+Renamed and typed greet; 1 test passes. The Linear lookup failed (server offline).

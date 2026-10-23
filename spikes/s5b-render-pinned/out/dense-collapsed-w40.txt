@@ -1,0 +1,17 @@
+ Audit the workspace for the f7 helper
+ and document it, then build.
+
+read ✓ crates/demi-render/sr… → 60 lines
+grep ✓ "fn f7" crates/ --ty… → 3 matches
+glob ✓ **/*.toml → 2 matches
+edit ✓ crates/demi-render/src/l… → +5 -2
+write ✓ docs/f7.md → new file, 3 lines
+bash ✗ cargo build… → exit 101 · error[…
+fetch ✓ https://docs.rs/s… → 200 · 41 KB
+task ◐ w3 "fix the… → w3 · 4 tools · ed…
+linear.get_issue ✗ id=DEM-12 → MCP serv…
+todo ✓ 3 items → 2/3 done
+web_search ○ query="similar crate inlin…
+
+Build fails on src/lib.rs:12; delegated
+the fix to w3.

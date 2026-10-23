@@ -1,0 +1,15 @@
+ Audit the workspace for the f7 helper and document it, then build.
+
+read ✓ crates/demi-render/src/lib.rs → 60 lines
+grep ✓ "fn f7" crates/ --type rust → 3 matches
+glob ✓ **/*.toml → 2 matches
+edit ✓ crates/demi-render/src/lib.rs → +5 -2
+write ✓ docs/f7.md → new file, 3 lines
+bash ✗ cargo build --workspace --locked --all-targets 2… → exit 101 · error[E0308]: mismatched types
+fetch ✓ https://docs.rs/similar/3.2.0/similar/struct.TextDiff.html → 200 · 41 KB
+task ◐ w3 "fix the u32 mismatch in src/lib.rs" → w3 · 4 tools · editing src/lib.rs
+linear.get_issue ✗ id=DEM-12 → MCP server 'linear' not connected
+todo ✓ 3 items → 2/3 done
+web_search ○ query="similar crate inline diff"
+
+Build fails on src/lib.rs:12; delegated the fix to w3.

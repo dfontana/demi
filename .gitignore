@@ -1,7 +1,7 @@
 /target/
-/spikes/*/target/
-/.demi/
+node_modules/
+dist/
+/spikes/*/node_modules/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-*.sqlite.lock

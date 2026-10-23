@@ -1,0 +1,307 @@
+$ bash scripts/validate.sh (isolated temporary HOME; Cargo offline)
+    Checking s5b-render v0.0.0 (<SPIKE>)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.76s
+   Compiling s5b-render v0.0.0 (<SPIKE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.70s
+     Running unittests src/lib.rs (target/debug/deps/s5b_render-c440614bd2538caa)
+
+running 1 test
+test markdown::tests::resolved_definitions_roundtrip_labels_destinations_and_titles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/demo/main.rs (target/debug/deps/demo-31a154dfdb17320a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/regression.rs (target/debug/deps/regression-a3f48b3af0a9b339)
+
+running 17 tests
+test cache_invalidates_for_revision_width_and_view_and_prunes_removed_items ... ok
+test diff_counts_colours_noop_new_file_and_missing_newline ... ok
+test explicit_newlines_tabs_and_controls_do_not_create_hidden_rows ... ok
+test first_reference_definition_wins_across_fences_and_streaming ... ok
+test every_collapsed_tool_is_one_row_and_long_body_notices_fit ... ok
+test graphemes_survive_wrap_truncation_and_style_boundaries ... ok
+test keyboard_focus_and_expand_work_after_reflow ... ok
+test mermaid_fallbacks_are_width_bounded_and_do_not_dump_model ... ok
+test container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows ... ok
+test streaming_holds_back_links_that_later_definitions_can_change ... ok
+test terminal_buffer_rows_and_hit_map_agree_with_scroll ... ok
+test top_level_fences_unclosed_fences_and_definitions_across_fences ... ok
+test wide_indic_graphemes_fit_hanging_indents_and_style_boundaries ... ok
+test words_are_not_broken_just_because_inline_styles_change ... ok
+test escaped_reference_labels_destinations_and_titles_match_parser_oracle ... ok
+test streaming_tables_fences_lists_and_unicode_match_one_shot ... ok
+test fixture_widths_including_tiny_and_zero_are_physical_rows ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.79s
+
+   Doc-tests s5b_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Checking s5b-render v0.0.0 (<SPIKE>)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.11s
+   Compiling s5b-render v0.0.0 (<SPIKE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.55s
+     Running unittests src/lib.rs (target/debug/deps/s5b_render-fe83dc6335b4a79e)
+
+running 1 test
+test markdown::tests::resolved_definitions_roundtrip_labels_destinations_and_titles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/demo/main.rs (target/debug/deps/demo-a7d1a1777d48e54e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/regression.rs (target/debug/deps/regression-d7a5fb9a20feb354)
+
+running 17 tests
+test cache_invalidates_for_revision_width_and_view_and_prunes_removed_items ... ok
+test diff_counts_colours_noop_new_file_and_missing_newline ... ok
+test explicit_newlines_tabs_and_controls_do_not_create_hidden_rows ... ok
+test container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows ... ok
+test first_reference_definition_wins_across_fences_and_streaming ... ok
+test graphemes_survive_wrap_truncation_and_style_boundaries ... ok
+test keyboard_focus_and_expand_work_after_reflow ... ok
+test mermaid_fallbacks_are_width_bounded_and_do_not_dump_model ... ok
+test escaped_reference_labels_destinations_and_titles_match_parser_oracle ... ok
+test streaming_holds_back_links_that_later_definitions_can_change ... ok
+test terminal_buffer_rows_and_hit_map_agree_with_scroll ... ok
+test top_level_fences_unclosed_fences_and_definitions_across_fences ... ok
+test wide_indic_graphemes_fit_hanging_indents_and_style_boundaries ... ok
+test words_are_not_broken_just_because_inline_styles_change ... ok
+test every_collapsed_tool_is_one_row_and_long_body_notices_fit ... ok
+test streaming_tables_fences_lists_and_unicode_match_one_shot ... ok
+test fixture_widths_including_tiny_and_zero_are_physical_rows ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.14s
+
+   Doc-tests s5b_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling s5b-render v0.0.0 (<SPIKE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.72s
+     Running unittests src/lib.rs (target/debug/deps/s5b_render-c0bde3ed65f0d025)
+
+running 1 test
+test markdown::tests::resolved_definitions_roundtrip_labels_destinations_and_titles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/demo/main.rs (target/debug/deps/demo-eef015ef55b1c4cc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/regression.rs (target/debug/deps/regression-13336f44d3668d73)
+
+running 17 tests
+test cache_invalidates_for_revision_width_and_view_and_prunes_removed_items ... ok
+test diff_counts_colours_noop_new_file_and_missing_newline ... ok
+test explicit_newlines_tabs_and_controls_do_not_create_hidden_rows ... ok
+test first_reference_definition_wins_across_fences_and_streaming ... ok
+test every_collapsed_tool_is_one_row_and_long_body_notices_fit ... ok
+test graphemes_survive_wrap_truncation_and_style_boundaries ... ok
+test keyboard_focus_and_expand_work_after_reflow ... ok
+test mermaid_fallbacks_are_width_bounded_and_do_not_dump_model ... ok
+test container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows ... ok
+test streaming_holds_back_links_that_later_definitions_can_change ... ok
+test terminal_buffer_rows_and_hit_map_agree_with_scroll ... ok
+test top_level_fences_unclosed_fences_and_definitions_across_fences ... ok
+test wide_indic_graphemes_fit_hanging_indents_and_style_boundaries ... ok
+test words_are_not_broken_just_because_inline_styles_change ... ok
+test escaped_reference_labels_destinations_and_titles_match_parser_oracle ... ok
+test streaming_tables_fences_lists_and_unicode_match_one_shot ... ok
+test fixture_widths_including_tiny_and_zero_are_physical_rows ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.02s
+
+   Doc-tests s5b_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling s5b-render v0.0.0 (<SPIKE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.74s
+     Running unittests src/lib.rs (target/debug/deps/s5b_render-691a33272833f611)
+
+running 1 test
+test markdown::tests::resolved_definitions_roundtrip_labels_destinations_and_titles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/demo/main.rs (target/debug/deps/demo-b0c4f183531bdcb9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/regression.rs (target/debug/deps/regression-216b0e11c2f7b1f9)
+
+running 17 tests
+test cache_invalidates_for_revision_width_and_view_and_prunes_removed_items ... ok
+test diff_counts_colours_noop_new_file_and_missing_newline ... ok
+test explicit_newlines_tabs_and_controls_do_not_create_hidden_rows ... ok
+test container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows ... ok
+test first_reference_definition_wins_across_fences_and_streaming ... ok
+test graphemes_survive_wrap_truncation_and_style_boundaries ... ok
+test keyboard_focus_and_expand_work_after_reflow ... ok
+test mermaid_fallbacks_are_width_bounded_and_do_not_dump_model ... ok
+test streaming_holds_back_links_that_later_definitions_can_change ... ok
+test escaped_reference_labels_destinations_and_titles_match_parser_oracle ... ok
+test terminal_buffer_rows_and_hit_map_agree_with_scroll ... ok
+test top_level_fences_unclosed_fences_and_definitions_across_fences ... ok
+test wide_indic_graphemes_fit_hanging_indents_and_style_boundaries ... ok
+test words_are_not_broken_just_because_inline_styles_change ... ok
+test every_collapsed_tool_is_one_row_and_long_body_notices_fit ... ok
+test streaming_tables_fences_lists_and_unicode_match_one_shot ... ok
+test fixture_widths_including_tiny_and_zero_are_physical_rows ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.34s
+
+   Doc-tests s5b_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+validate.sh exit=0
+
+$ bash scripts/isolated.sh python3 scripts/measure.py onig
+{
+  "engine": "onig",
+  "features": "onig,merman",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "platform": "Linux x86_64",
+  "logical_cpus": 4,
+  "clean_target_release_seconds": 104.951,
+  "stripped_demo_bytes": 10015136,
+  "normal_host_packages_excluding_root": 163,
+  "normal_build_host_packages_excluding_root": 171,
+  "method": "one empty target dir, warm registry/toolchain cache; no sccache; default Cargo parallelism; wall clock includes linker; profile.release strip=true; full demo including crossterm"
+}
+first-use highlight rs: 7.70493ms
+first-use highlight rs: 133.631µs
+first-use highlight ts: 23.490582ms
+first-use highlight py: 4.305431ms
+first-use highlight sh: 3.113592ms
+first-use highlight toml: 259.483µs
+first-use highlight md: 4.987339ms
+pi-collapsed-w100: 35 rows, max width 100, over-width rows 0
+pi-expanded-w100: 64 rows, max width 100, over-width rows 0
+pi-collapsed-w40: 41 rows, max width 40, over-width rows 0
+pi-expanded-w40: 75 rows, max width 40, over-width rows 0
+claude-collapsed-w100: 12 rows, max width 100, over-width rows 0
+claude-expanded-w100: 23 rows, max width 100, over-width rows 0
+claude-collapsed-w40: 15 rows, max width 40, over-width rows 0
+claude-expanded-w40: 27 rows, max width 40, over-width rows 0
+dense-collapsed-w100: 15 rows, max width 100, over-width rows 0
+dense-expanded-w100: 134 rows, max width 100, over-width rows 0
+dense-collapsed-w40: 17 rows, max width 40, over-width rows 0
+dense-expanded-w40: 139 rows, max width 40, over-width rows 0
+12 transcript renders (incl. file writes): 45.966776ms
+20 cold dense-expanded layouts: 207.317165ms
+10x highlight 60-line rust: 25.178302ms
+10x markdown FINAL_MD w100: 4.679776ms
+10x tui-markdown table+list (no code): 94.569µs
+streaming w100: 52 frames, unstable 0, final==oneshot true
+streaming w40: 52 frames, unstable 0, final==oneshot true
+mermaid w100: 5.820502ms
+mermaid-w100: 63 rows, max width 87, over-width rows 0
+mermaid w40: 2.662566ms
+mermaid-w40: 39 rows, max width 40, over-width rows 0
+wrote out/interaction-script.txt
+PASS: collapsed → mouse expand → Enter redraw → resize; exit=0; mouse/raw restored
+
+measure.py onig exit=0
+
+$ bash scripts/isolated.sh python3 scripts/measure.py fancy
+{
+  "engine": "fancy",
+  "features": "fancy,merman",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "platform": "Linux x86_64",
+  "logical_cpus": 4,
+  "clean_target_release_seconds": 107.865,
+  "stripped_demo_bytes": 11471168,
+  "normal_host_packages_excluding_root": 166,
+  "normal_build_host_packages_excluding_root": 170,
+  "method": "one empty target dir, warm registry/toolchain cache; no sccache; default Cargo parallelism; wall clock includes linker; profile.release strip=true; full demo including crossterm"
+}
+first-use highlight rs: 31.753963ms
+first-use highlight rs: 254.708µs
+first-use highlight ts: 286.813656ms
+first-use highlight py: 42.882813ms
+first-use highlight sh: 44.168261ms
+first-use highlight toml: 1.973317ms
+first-use highlight md: 87.039409ms
+pi-collapsed-w100: 35 rows, max width 100, over-width rows 0
+pi-expanded-w100: 64 rows, max width 100, over-width rows 0
+pi-collapsed-w40: 41 rows, max width 40, over-width rows 0
+pi-expanded-w40: 75 rows, max width 40, over-width rows 0
+claude-collapsed-w100: 12 rows, max width 100, over-width rows 0
+claude-expanded-w100: 23 rows, max width 100, over-width rows 0
+claude-collapsed-w40: 15 rows, max width 40, over-width rows 0
+claude-expanded-w40: 27 rows, max width 40, over-width rows 0
+dense-collapsed-w100: 15 rows, max width 100, over-width rows 0
+dense-expanded-w100: 134 rows, max width 100, over-width rows 0
+dense-collapsed-w40: 17 rows, max width 40, over-width rows 0
+dense-expanded-w40: 139 rows, max width 40, over-width rows 0
+12 transcript renders (incl. file writes): 319.625135ms
+20 cold dense-expanded layouts: 418.827555ms
+10x highlight 60-line rust: 59.496395ms
+10x markdown FINAL_MD w100: 15.014048ms
+10x tui-markdown table+list (no code): 106.898µs
+streaming w100: 52 frames, unstable 0, final==oneshot true
+streaming w40: 52 frames, unstable 0, final==oneshot true
+mermaid w100: 5.685363ms
+mermaid-w100: 63 rows, max width 87, over-width rows 0
+mermaid w40: 2.741098ms
+mermaid-w40: 39 rows, max width 40, over-width rows 0
+wrote out/interaction-script.txt
+PASS: collapsed → mouse expand → Enter redraw → resize; exit=0; mouse/raw restored
+
+measure.py fancy exit=0
+
+$ bash scripts/isolated.sh cargo run --locked --example edge > out/edge-cases.txt
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running `target/debug/examples/edge`
+default edge snapshot exit=0
+
+$ bash scripts/isolated.sh python3 scripts/loc.py
+{
+  "library": {
+    "physical": 1043,
+    "nonblank_non_line_comment": 949
+  },
+  "demo_and_fixture": {
+    "physical": 595,
+    "nonblank_non_line_comment": 575
+  },
+  "tests": {
+    "physical": 484,
+    "nonblank_non_line_comment": 451
+  }
+}
+loc.py exit=0
+
+$ isolated evidence consistency + scope checks
+PASS: metrics/LOC synchronized; RESULT=110 lines; four 17+1 suites; two release PTY smokes; sanitized paths; unowned baseline files unchanged
+Regression proof: before-fix reference and Indic tests exit=101 (round2-before.txt); all post-fix suites exit=0.
+No stable-prefix contract change. Cross-fence footnotes unsupported; tested Markdown only; no production performance/first-paint or Mac/kitty/zmx claims. Final report-only review pending.
+consistency/scope checks exit=0

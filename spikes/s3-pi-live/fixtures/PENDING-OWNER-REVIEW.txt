@@ -1,0 +1,7 @@
+PENDING FINAL OWNER PRE-COMMIT REVIEW (S3 Pi recordings; recorded 2026-10-23).
+
+The owner conditionally permitted retaining the original five Pi and thirteen Claude scrubbed recordings (Q26), only if paths and user identity are fake and no real environment values or secrets remain. This is conditional retention permission, not a secret-free certification or blanket approval. The owner's final review is still required before commit.
+
+This S3 evidence was recorded in disposable /tmp/demi-spikes/s3 dirs (Pi 1.2.0, openai-codex/gpt-6-luna, thinking minimal). Format: one JSON per line {"t": secs since spawn, "dir": in|out|err|meta|note, "rec": record}; "out" records are raw Pi stdout records.
+
+The existing ../scrub_fixture.py records transformations for home paths, hostname, system-prompt bodies, get_commands payloads, and reasoning/text signatures. The recorded scrub/audit checks are limited; regex scrubbing cannot establish that every value or payload is free of private information. Connector/MCP server names and other payloads still need owner review. No fixture payloads were changed in this documentation reconciliation.

@@ -1,0 +1,128 @@
+--- text frame cut=0 ---
+]133;A
+]133;B]133;C [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+--- text frame cut=12 ---
+]133;A
+ [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+
+ [38;2;205;154;34mDone[39m                                                                                               
+                                                                                                    
+]133;B]133;C Fix                                                                                                
+--- text frame cut=60 ---
+]133;A
+ [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+
+ [38;2;205;154;34mDone[39m                                                                                               
+                                                                                                    
+ Fixed the loop bound in [38;2;167;152;215msrc/range.ts[39m:                                                              
+                                                                                                    
+ [38;2;157;165;169m```ts[39m                                                                                              
+   [38;2;105;173;208mfor[39m                                                                                              
+]133;B]133;C [38;2;157;165;169m```[39m                                                                                                
+--- text frame cut=140 ---
+]133;A
+ [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+
+ [38;2;205;154;34mDone[39m                                                                                               
+                                                                                                    
+ Fixed the loop bound in [38;2;167;152;215msrc/range.ts[39m:                                                              
+                                                                                                    
+ [38;2;157;165;169m```ts[39m                                                                                              
+   [38;2;105;173;208mfor[39m ([38;2;105;173;208mlet[39m i = [38;2;104;183;141m0[39m; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ [38;2;157;165;169m```[39m                                                                                                
+                                                                                                    
+ | Check | Before | After |                                                                         
+]133;B]133;C |---|                                                                                              
+--- text frame cut=268 ---
+]133;A
+ [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+
+ [38;2;205;154;34mDone[39m                                                                                               
+                                                                                                    
+ Fixed the loop bound in [38;2;167;152;215msrc/range.ts[39m:                                                              
+                                                                                                    
+ [38;2;157;165;169m```ts[39m                                                                                              
+   [38;2;105;173;208mfor[39m ([38;2;105;173;208mlet[39m i = [38;2;104;183;141m0[39m; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ [38;2;157;165;169m```[39m                                                                                                
+                                                                                                    
+ ┌─────────────────┬────────┬───────┐                                                               
+ │ Check           │ Before │ After │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ [38;2;167;152;215mrange(3).length[39m │ 4      │ 3     │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ tests passing   │ 6/7    │ 7/7   │                                                               
+ └─────────────────┴────────┴───────┘                                                               
+                                                                                                    
+]133;B]133;C No other call sites depend on the inclusive behaviour.                                             
+--- final ---
+]133;A
+ [38;2;150;160;164mAll seven tests pass. Summarise with a table.[39m                                                      
+
+ [38;2;205;154;34mDone[39m                                                                                               
+                                                                                                    
+ Fixed the loop bound in [38;2;167;152;215msrc/range.ts[39m:                                                              
+                                                                                                    
+ [38;2;157;165;169m```ts[39m                                                                                              
+   [38;2;105;173;208mfor[39m ([38;2;105;173;208mlet[39m i = [38;2;104;183;141m0[39m; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ [38;2;157;165;169m```[39m                                                                                                
+                                                                                                    
+ ┌─────────────────┬────────┬───────┐                                                               
+ │ Check           │ Before │ After │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ [38;2;167;152;215mrange(3).length[39m │ 4      │ 3     │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ tests passing   │ 6/7    │ 7/7   │                                                               
+ └─────────────────┴────────┴───────┘                                                               
+                                                                                                    
+]133;B]133;C No other call sites depend on the inclusive behaviour.                                             
+--- bash partial args ---
+
+[48;2;52;56;58m                                                                                                    [49m
+[48;2;52;56;58m [38;2;222;224;225m$ npm te[39m                                                                                           [49m
+[48;2;52;56;58m                                                                                                    [49m
+--- bash partial output ---
+
+[48;2;52;56;58m                                                                                                    [49m
+[48;2;52;56;58m [38;2;222;224;225m$ npm test -- range[39m                                                                                [49m
+[48;2;52;56;58m                                                                                                    [49m
+[48;2;52;56;58m [38;2;157;165;169m▶ range[39m                                                                                            [49m
+[48;2;52;56;58m [38;2;157;165;169m  ✔ returns n items[39m                                                                                [49m
+[48;2;52;56;58m                                                                                                    [49m
+[48;2;52;56;58m [38;2;157;165;169mElapsed 0.0s[39m                                                                                       [49m
+[48;2;52;56;58m                                                                                                    [49m
+--- bash final ---
+
+[48;2;37;65;49m                                                                                                    [49m
+[48;2;37;65;49m [38;2;222;224;225m$ npm test -- range[39m                                                                                [49m
+[48;2;37;65;49m                                                                                                    [49m
+[48;2;37;65;49m [38;2;157;165;169m▶ range[39m                                                                                            [49m
+[48;2;37;65;49m [38;2;157;165;169m  ✔ returns n items[39m                                                                                [49m
+[48;2;37;65;49m [38;2;157;165;169mℹ pass 7[39m                                                                                           [49m
+[48;2;37;65;49m                                                                                                    [49m
+[48;2;37;65;49m [38;2;157;165;169mTook 1.2s[39m                                                                                          [49m
+[48;2;37;65;49m                                                                                                    [49m
+--- edit argsComplete, before result (preview reads file in cwd) ---
+
+[48;2;91;40;42m                                                                                                    [49m
+[48;2;91;40;42m [38;2;222;224;225medit[39m [38;2;167;152;215msrc/range.ts[39m                                                                                  [49m
+[48;2;91;40;42m                                                                                                    [49m
+[48;2;91;40;42m [38;2;234;127;129mCould not edit file: src/range.ts. Error code: ENOENT.[39m                                             [49m
+[48;2;91;40;42m                                                                                                    [49m
+--- edit final ---
+
+[48;2;37;65;49m                                                                                                    [49m
+[48;2;37;65;49m [38;2;222;224;225medit[39m [38;2;167;152;215msrc/range.ts[39m                                                                                  [49m
+[48;2;37;65;49m                                                                                                    [49m
+[48;2;37;65;49m [38;2;157;165;169m  1 export function range(n: number): number[] {[39m                                                   [49m
+[48;2;37;65;49m [38;2;157;165;169m  2   const out: number[] = [];[39m                                                                    [49m
+[48;2;37;65;49m [38;2;234;127;129m- 3   for (let i = 0; i <= n; i++) {[39m                                                               [49m
+[48;2;37;65;49m [38;2;104;183;141m+ 3   for (let i = 0; i < n; i++) {[39m                                                                [49m
+[48;2;37;65;49m [38;2;157;165;169m  4     out.push(i);[39m                                                                               [49m
+[48;2;37;65;49m [38;2;157;165;169m  5   }[39m                                                                                            [49m
+[48;2;37;65;49m                                                                                                    [49m

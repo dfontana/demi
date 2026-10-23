@@ -1,0 +1,123 @@
+---- frame 8 (+"t i = 0; ") stable_rows=3
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0;
+---- frame 16 (+"|---|---|") stable_rows=7
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+| Check | Before | After | |---|---|
+---- frame 24 (+"7** |\n\nNo") stable_rows=14
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+┌─────────────────┬────────┬───────┐
+│ Check           │ Before │ After │
+├─────────────────┼────────┼───────┤
+│ range(3).length │ 4      │ 3     │
+│ tests passing   │ 6/7    │ 7/7   │
+└─────────────────┴────────┴───────┘
+
+No
+---- frame 32 (+"ocs](http") stable_rows=14
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+┌─────────────────┬────────┬───────┐
+│ Check           │ Before │ After │
+├─────────────────┼────────┼───────┤
+│ range(3).length │ 4      │ 3     │
+│ tests passing   │ 6/7    │ 7/7   │
+└─────────────────┴────────┴───────┘
+
+No other call sites depend on the
+inclusive behaviour (see [the docs](http
+---- frame 40 (+"`src/grid") stable_rows=14
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+┌─────────────────┬────────┬───────┐
+│ Check           │ Before │ After │
+├─────────────────┼────────┼───────┤
+│ range(3).length │ 4      │ 3     │
+│ tests passing   │ 6/7    │ 7/7   │
+└─────────────────┴────────┴───────┘
+
+No other call sites depend on the
+inclusive behaviour (see the docs
+(https://example.com/range)):
+
+- src/cli.ts uses range(n - 1)
+- `src/grid
+---- frame 48 (+"p at narr") stable_rows=14
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+┌─────────────────┬────────┬───────┐
+│ Check           │ Before │ After │
+├─────────────────┼────────┼───────┤
+│ range(3).length │ 4      │ 3     │
+│ tests passing   │ 6/7    │ 7/7   │
+└─────────────────┴────────┴───────┘
+
+No other call sites depend on the
+inclusive behaviour (see the docs
+(https://example.com/range)):
+
+- src/cli.ts uses range(n - 1)
+- src/grid.ts builds rows with
+  Array.from, which is long enough to
+  wrap at narr
+---- frame 52 (+"ed item") stable_rows=14
+Done
+
+Fixed the loop bound in src/range.ts:
+
+for (let i = 0; i < n; i++) {
+  out.push(i);
+}
+
+┌─────────────────┬────────┬───────┐
+│ Check           │ Before │ After │
+├─────────────────┼────────┼───────┤
+│ range(3).length │ 4      │ 3     │
+│ tests passing   │ 6/7    │ 7/7   │
+└─────────────────┴────────┴───────┘
+
+No other call sites depend on the
+inclusive behaviour (see the docs
+(https://example.com/range)):
+
+- src/cli.ts uses range(n - 1)
+- src/grid.ts builds rows with
+  Array.from, which is long enough to
+  wrap at narrow widths
+    1. nested ordered item
+==== 52 frames; frames where frozen rows changed: 0; final frame == one-shot (text+styles): true

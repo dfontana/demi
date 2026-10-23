@@ -1,0 +1,47 @@
+   Compiling s5b-render v0.0.0 (<SPIKE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.16s
+     Running tests/regression.rs (target/debug/deps/regression-a3f48b3af0a9b339)
+
+running 1 test
+test container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows ... FAILED
+
+failures:
+
+---- container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows stdout ----
+
+thread 'container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows' (3420123) panicked at tests/regression.rs:244:17:
+assertion `left == right` failed: "See [x].\n\n> [x]: https://example.invalid\n>   \"title\"\n"
+  left: "> \"title\"\n\nSee x (https://example.invalid)."
+ right: "See x (https://example.invalid).\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test regression`
+pre-fix reference exit=101
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running tests/regression.rs (target/debug/deps/regression-a3f48b3af0a9b339)
+
+running 1 test
+test wide_indic_graphemes_fit_hanging_indents_and_style_boundaries ... FAILED
+
+failures:
+
+---- wide_indic_graphemes_fit_hanging_indents_and_style_boundaries stdout ----
+
+thread 'wide_indic_graphemes_fit_hanging_indents_and_style_boundaries' (3420147) panicked at tests/regression.rs:25:9:
+width 3: Line::from_iter([Span::from(" "), Span::from("श\u{94d}री")])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    wide_indic_graphemes_fit_hanging_indents_and_style_boundaries
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test regression`
+pre-fix grapheme exit=101

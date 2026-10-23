@@ -1,0 +1,1347 @@
+{
+  "observed_at": "2026-10-24T03:35:30.922569+00:00",
+  "source": "https://crates.io/api/v1/crates/{name} and /{version}/dependencies",
+  "crates": [
+    {
+      "name": "tui-markdown",
+      "version": "0.3.12",
+      "downloads": 571398,
+      "recent_downloads": 192099,
+      "released": "2026-10-19T16:28:41.128511Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.88.0",
+      "repository": "https://github.com/joshka/tui-markdown",
+      "normal_dependencies": [
+        {
+          "crate_id": "itertools",
+          "req": "^0.15",
+          "optional": false
+        },
+        {
+          "crate_id": "pulldown-cmark",
+          "req": "^0.13",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui-core",
+          "req": "^0.1",
+          "optional": false
+        },
+        {
+          "crate_id": "tracing",
+          "req": "^0.1.37",
+          "optional": false
+        },
+        {
+          "crate_id": "ansi-to-tui",
+          "req": "^8",
+          "optional": true
+        },
+        {
+          "crate_id": "document-features",
+          "req": "^0.2.11",
+          "optional": true
+        },
+        {
+          "crate_id": "syntect",
+          "req": "^5",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "pulldown-cmark",
+      "version": "0.13.5",
+      "downloads": 184672993,
+      "recent_downloads": 60386136,
+      "released": "2026-10-21T19:45:37.552305Z",
+      "license": "MIT",
+      "rust_version": "1.71.1",
+      "repository": "https://github.com/raphlinus/pulldown-cmark",
+      "normal_dependencies": [
+        {
+          "crate_id": "bitflags",
+          "req": "^2",
+          "optional": false
+        },
+        {
+          "crate_id": "memchr",
+          "req": "^2.5",
+          "optional": false
+        },
+        {
+          "crate_id": "unicase",
+          "req": "^2.6",
+          "optional": false
+        },
+        {
+          "crate_id": "getopts",
+          "req": "^0.2",
+          "optional": true
+        },
+        {
+          "crate_id": "pulldown-cmark-escape",
+          "req": "^0.11",
+          "optional": true
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1.0",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "syntect",
+      "version": "5.3.0",
+      "downloads": 34995186,
+      "recent_downloads": 14053182,
+      "released": "2025-09-27T11:22:43.779471Z",
+      "license": "MIT",
+      "rust_version": null,
+      "repository": "https://github.com/trishume/syntect",
+      "normal_dependencies": [
+        {
+          "crate_id": "once_cell",
+          "req": "^1.8",
+          "optional": false
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "serde_derive",
+          "req": "^1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "thiserror",
+          "req": "^2.0.12",
+          "optional": false
+        },
+        {
+          "crate_id": "walkdir",
+          "req": "^2.0",
+          "optional": false
+        },
+        {
+          "crate_id": "bincode",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "fancy-regex",
+          "req": "^0.16.2",
+          "optional": true
+        },
+        {
+          "crate_id": "flate2",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "fnv",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "onig",
+          "req": "^6.5.1",
+          "optional": true
+        },
+        {
+          "crate_id": "plist",
+          "req": "^1.3",
+          "optional": true
+        },
+        {
+          "crate_id": "regex-syntax",
+          "req": "^0.8",
+          "optional": true
+        },
+        {
+          "crate_id": "serde_json",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "yaml-rust",
+          "req": "^0.4.5",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "two-face",
+      "version": "0.5.2+bat-0.26.1",
+      "downloads": 12825594,
+      "recent_downloads": 8037509,
+      "released": "2026-08-07T20:47:15.792630Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.79.0",
+      "repository": "https://codeberg.org/CosmicHarper/two-face",
+      "normal_dependencies": [
+        {
+          "crate_id": "serde",
+          "req": "^1.0.228",
+          "optional": false
+        },
+        {
+          "crate_id": "serde_derive",
+          "req": "^1.0.228",
+          "optional": false
+        },
+        {
+          "crate_id": "syntect",
+          "req": "^5.3.0",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "fancy-regex",
+      "version": "0.19.2",
+      "downloads": 271877671,
+      "recent_downloads": 86418223,
+      "released": "2026-09-13T02:28:32.654499Z",
+      "license": "MIT",
+      "rust_version": "1.66",
+      "repository": "https://github.com/fancy-regex/fancy-regex",
+      "normal_dependencies": [
+        {
+          "crate_id": "bit-set",
+          "req": "^0.8",
+          "optional": false
+        },
+        {
+          "crate_id": "regex-automata",
+          "req": "^0.4.16",
+          "optional": false
+        },
+        {
+          "crate_id": "regex-syntax",
+          "req": "^0.8",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "similar",
+      "version": "3.2.0",
+      "downloads": 228552633,
+      "recent_downloads": 63205146,
+      "released": "2026-08-17T09:45:01.478395Z",
+      "license": "Apache-2.0",
+      "rust_version": "1.85",
+      "repository": "https://github.com/mitsuhiko/similar",
+      "normal_dependencies": [
+        {
+          "crate_id": "bstr",
+          "req": "^1.5.0",
+          "optional": true
+        },
+        {
+          "crate_id": "hashbrown",
+          "req": "^0.15",
+          "optional": true
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1.0.130",
+          "optional": true
+        },
+        {
+          "crate_id": "unicode-segmentation",
+          "req": "^1.7.1",
+          "optional": true
+        },
+        {
+          "crate_id": "web-time",
+          "req": "^1.1",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "diffy",
+      "version": "0.5.2",
+      "downloads": 18436202,
+      "recent_downloads": 5348410,
+      "released": "2026-08-31T14:10:11.810907Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.85.0",
+      "repository": "https://github.com/bmwill/diffy",
+      "normal_dependencies": [
+        {
+          "crate_id": "hashbrown",
+          "req": "^0.17.0",
+          "optional": false
+        },
+        {
+          "crate_id": "anstyle",
+          "req": "^1.0.13",
+          "optional": true
+        },
+        {
+          "crate_id": "zlib-rs",
+          "req": "^0.6.3",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "imara-diff",
+      "version": "0.2.0",
+      "downloads": 35421249,
+      "recent_downloads": 8754292,
+      "released": "2025-06-14T18:29:26.570299Z",
+      "license": "Apache-2.0",
+      "rust_version": "1.71",
+      "repository": "https://github.com/pascalkuthe/imara-diff",
+      "normal_dependencies": [
+        {
+          "crate_id": "hashbrown",
+          "req": "^0.15",
+          "optional": false
+        },
+        {
+          "crate_id": "memchr",
+          "req": "^2.7.4",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "merman",
+      "version": "0.9.2",
+      "downloads": 161974,
+      "recent_downloads": 145215,
+      "released": "2026-10-21T19:19:15.471775Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.95",
+      "repository": "https://github.com/Latias94/merman",
+      "normal_dependencies": [
+        {
+          "crate_id": "merman-core",
+          "req": "^0.9.2",
+          "optional": false
+        },
+        {
+          "crate_id": "serde_json",
+          "req": "^1.0.154",
+          "optional": false
+        },
+        {
+          "crate_id": "thiserror",
+          "req": "^2.0.21",
+          "optional": false
+        },
+        {
+          "crate_id": "merman-analysis",
+          "req": "^0.9.2",
+          "optional": true
+        },
+        {
+          "crate_id": "merman-ascii",
+          "req": "^0.9.2",
+          "optional": true
+        },
+        {
+          "crate_id": "merman-editor-core",
+          "req": "^0.9.2",
+          "optional": true
+        },
+        {
+          "crate_id": "merman-export",
+          "req": "^0.9.2",
+          "optional": true
+        },
+        {
+          "crate_id": "merman-render",
+          "req": "^0.9.2",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "ratatui",
+      "version": "0.30.2",
+      "downloads": 63379553,
+      "recent_downloads": 23406846,
+      "released": "2026-06-19T08:56:46.628604Z",
+      "license": "MIT",
+      "rust_version": "1.88.0",
+      "repository": "https://github.com/ratatui/ratatui",
+      "normal_dependencies": [
+        {
+          "crate_id": "instability",
+          "req": "^0.3",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui-core",
+          "req": "^0.1.2",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui-widgets",
+          "req": "^0.3.2",
+          "optional": false
+        },
+        {
+          "crate_id": "document-features",
+          "req": "^0.2",
+          "optional": true
+        },
+        {
+          "crate_id": "palette",
+          "req": "^0.7.6",
+          "optional": true
+        },
+        {
+          "crate_id": "ratatui-crossterm",
+          "req": "^0.1.2",
+          "optional": true
+        },
+        {
+          "crate_id": "ratatui-macros",
+          "req": "^0.7.2",
+          "optional": true
+        },
+        {
+          "crate_id": "ratatui-termina",
+          "req": "^0.1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "ratatui-termion",
+          "req": "^0.1.2",
+          "optional": true
+        },
+        {
+          "crate_id": "ratatui-termwiz",
+          "req": "^0.1.2",
+          "optional": true
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "crossterm",
+      "version": "0.29.0",
+      "downloads": 217389987,
+      "recent_downloads": 53236800,
+      "released": "2025-04-05T15:21:48.500601Z",
+      "license": "MIT",
+      "rust_version": "1.63.0",
+      "repository": "https://github.com/crossterm-rs/crossterm",
+      "normal_dependencies": [
+        {
+          "crate_id": "bitflags",
+          "req": "^2.9",
+          "optional": false
+        },
+        {
+          "crate_id": "document-features",
+          "req": "^0.2.11",
+          "optional": false
+        },
+        {
+          "crate_id": "parking_lot",
+          "req": "^0.12",
+          "optional": false
+        },
+        {
+          "crate_id": "rustix",
+          "req": "^1",
+          "optional": false
+        },
+        {
+          "crate_id": "base64",
+          "req": "^0.22",
+          "optional": true
+        },
+        {
+          "crate_id": "crossterm_winapi",
+          "req": "^0.9.1",
+          "optional": true
+        },
+        {
+          "crate_id": "derive_more",
+          "req": "^2.0.0",
+          "optional": true
+        },
+        {
+          "crate_id": "filedescriptor",
+          "req": "^0.8",
+          "optional": true
+        },
+        {
+          "crate_id": "futures-core",
+          "req": "^0.3",
+          "optional": true
+        },
+        {
+          "crate_id": "libc",
+          "req": "^0.2",
+          "optional": true
+        },
+        {
+          "crate_id": "mio",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "signal-hook",
+          "req": "^0.3.17",
+          "optional": true
+        },
+        {
+          "crate_id": "signal-hook-mio",
+          "req": "^0.2.4",
+          "optional": true
+        },
+        {
+          "crate_id": "winapi",
+          "req": "^0.3.9",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "unicode-width",
+      "version": "0.2.2",
+      "downloads": 900670892,
+      "recent_downloads": 199277235,
+      "released": "2025-10-06T14:33:47.922595Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.66",
+      "repository": "https://github.com/unicode-rs/unicode-width",
+      "normal_dependencies": [
+        {
+          "crate_id": "rustc-std-workspace-core",
+          "req": "^1.0",
+          "optional": true
+        },
+        {
+          "crate_id": "rustc-std-workspace-std",
+          "req": "^1.0",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "unicode-segmentation",
+      "version": "1.13.3",
+      "downloads": 630099562,
+      "recent_downloads": 157929438,
+      "released": "2026-06-01T15:58:43.979474Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.85.0",
+      "repository": "https://github.com/unicode-rs/unicode-segmentation",
+      "normal_dependencies": []
+    },
+    {
+      "name": "ratatui-markdown",
+      "version": "0.3.6",
+      "downloads": 8741,
+      "recent_downloads": 6562,
+      "released": "2026-05-21T17:35:23.989560Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.74",
+      "repository": "https://github.com/celestia-island/ratatui-markdown",
+      "normal_dependencies": [
+        {
+          "crate_id": "ratatui",
+          "req": "^0.29",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        },
+        {
+          "crate_id": "image",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "pest",
+          "req": "^2",
+          "optional": true
+        },
+        {
+          "crate_id": "pest_derive",
+          "req": "^2",
+          "optional": true
+        },
+        {
+          "crate_id": "serde_json",
+          "req": "^1",
+          "optional": true
+        },
+        {
+          "crate_id": "toml",
+          "req": "^0.8",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter",
+          "req": "^0.26",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-bash",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-c",
+          "req": "^0.24",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-c-sharp",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-cmake",
+          "req": "^0.7",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-cpp",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-css",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-dart",
+          "req": "^0.2",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-diff",
+          "req": "^0.1",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-elixir",
+          "req": "^0.3",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-go",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-haskell",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-highlight",
+          "req": "^0.26",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-html",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-java",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-javascript",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-json",
+          "req": "^0.24",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-kotlin-ng",
+          "req": "^1.1",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-lua",
+          "req": "^0.5",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-nix",
+          "req": "^0.3",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-objc",
+          "req": "^3.0",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-ocaml",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-php",
+          "req": "^0.24",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-powershell",
+          "req": "^0.26",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-proto",
+          "req": "^0.4",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-python",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-r",
+          "req": "^1.2",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-regex",
+          "req": "^0.25",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-ruby",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-rust",
+          "req": "^0.24",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-scala",
+          "req": "^0.26",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-sequel",
+          "req": "^0.3",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-solidity",
+          "req": "^1.2",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-swift",
+          "req": "^0.7",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-toml-ng",
+          "req": "^0.7",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-typescript",
+          "req": "^0.23",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-xml",
+          "req": "^0.7",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-yaml",
+          "req": "^0.7",
+          "optional": true
+        },
+        {
+          "crate_id": "tree-sitter-zig",
+          "req": "^1.1",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "mdstream",
+      "version": "0.3.0",
+      "downloads": 104944,
+      "recent_downloads": 28582,
+      "released": "2026-07-07T02:12:44.683933Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.85",
+      "repository": "https://github.com/Latias94/mdstream",
+      "normal_dependencies": [
+        {
+          "crate_id": "pulldown-cmark",
+          "req": "^0.13.4",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "markdown-ratatui",
+      "version": "0.1.0",
+      "downloads": 124,
+      "recent_downloads": 124,
+      "released": "2026-09-12T14:18:55.796079Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.88",
+      "repository": "https://github.com/karanabe/mira",
+      "normal_dependencies": [
+        {
+          "crate_id": "markdown-model",
+          "req": "^0.1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui-core",
+          "req": "^0.1.2",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-segmentation",
+          "req": "^1.12",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "typesetter",
+      "version": "0.1.0",
+      "downloads": 44,
+      "recent_downloads": 24,
+      "released": "2026-07-16T15:54:23.039320Z",
+      "license": "Apache-2.0",
+      "rust_version": null,
+      "repository": "https://gitlab.com/bitspaceorg/tools/common/typesetter",
+      "normal_dependencies": [
+        {
+          "crate_id": "lazy_static",
+          "req": "^1.4",
+          "optional": false
+        },
+        {
+          "crate_id": "path-clean",
+          "req": "^1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "pulldown-cmark",
+          "req": "^0.12",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui",
+          "req": "^0.29",
+          "optional": false
+        },
+        {
+          "crate_id": "regex-lite",
+          "req": "^0.1",
+          "optional": false
+        },
+        {
+          "crate_id": "textwrap",
+          "req": "^0.16",
+          "optional": false
+        },
+        {
+          "crate_id": "tracing",
+          "req": "^0.1",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "codewandler-markdown-ratatui",
+      "version": "0.2.1",
+      "downloads": 256,
+      "recent_downloads": 230,
+      "released": "2026-07-09T19:26:33.405210Z",
+      "license": "MIT OR Apache-2.0",
+      "rust_version": null,
+      "repository": "https://github.com/codewandler/markdown",
+      "normal_dependencies": [
+        {
+          "crate_id": "codewandler-markdown-stream",
+          "req": "^0.2.1",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui",
+          "req": "^0.30",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "rutui-markdown",
+      "version": "0.1.0",
+      "downloads": 4973,
+      "recent_downloads": 4973,
+      "released": "2026-09-22T11:46:27.404097Z",
+      "license": "Apache-2.0",
+      "rust_version": null,
+      "repository": "https://github.com/eric8810/rutui",
+      "normal_dependencies": [
+        {
+          "crate_id": "anstyle",
+          "req": "^1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "anstyle-lossy",
+          "req": "^1.1.4",
+          "optional": false
+        },
+        {
+          "crate_id": "anstyle-syntect",
+          "req": "^1.0.4",
+          "optional": false
+        },
+        {
+          "crate_id": "html-escape",
+          "req": "^0.2",
+          "optional": false
+        },
+        {
+          "crate_id": "linkify",
+          "req": "^0.10",
+          "optional": false
+        },
+        {
+          "crate_id": "pulldown-cmark",
+          "req": "^0.13",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui",
+          "req": "^0.29",
+          "optional": false
+        },
+        {
+          "crate_id": "rutui-markdown-core",
+          "req": "^0.1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "supports-color",
+          "req": "^3.0",
+          "optional": false
+        },
+        {
+          "crate_id": "syntect",
+          "req": "^5.3",
+          "optional": false
+        },
+        {
+          "crate_id": "textwrap",
+          "req": "^0.16",
+          "optional": false
+        },
+        {
+          "crate_id": "two-face",
+          "req": "^0.4",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-segmentation",
+          "req": "^1.12.0",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        },
+        {
+          "crate_id": "url",
+          "req": "^2",
+          "optional": false
+        },
+        {
+          "crate_id": "crossterm",
+          "req": "^0.28",
+          "optional": true
+        },
+        {
+          "crate_id": "rutui-ratatui-textarea",
+          "req": "^0.1.0",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "hjkl-markdown-tui",
+      "version": "0.43.4",
+      "downloads": 4243,
+      "recent_downloads": 2493,
+      "released": "2026-10-21T22:02:51.364553Z",
+      "license": "MIT",
+      "rust_version": "1.95",
+      "repository": "https://github.com/kryptic-sh/hjkl",
+      "normal_dependencies": [
+        {
+          "crate_id": "hjkl-markdown",
+          "req": "^0.43",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui",
+          "req": "^0.30",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "the-other-tui-markdown",
+      "version": "0.2.0",
+      "downloads": 4121,
+      "recent_downloads": 1527,
+      "released": "2026-09-25T13:23:46.775912Z",
+      "license": "GPL-3.0-or-later",
+      "rust_version": null,
+      "repository": "https://github.com/christo-auer/the-other-tui-markdown",
+      "normal_dependencies": [
+        {
+          "crate_id": "pulldown-cmark",
+          "req": "^0.13",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui-core",
+          "req": "^0.1",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-segmentation",
+          "req": "^1",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "clankerdiff-ratatui",
+      "version": "0.3.3",
+      "downloads": 1704,
+      "recent_downloads": 1704,
+      "released": "2026-09-30T19:57:57.154712Z",
+      "license": "MIT",
+      "rust_version": "1.98.0",
+      "repository": "https://github.com/jcarver989/diff",
+      "normal_dependencies": [
+        {
+          "crate_id": "bitflags",
+          "req": "^2.13.1",
+          "optional": false
+        },
+        {
+          "crate_id": "clankerdiff-client",
+          "req": "^0.3.3",
+          "optional": false
+        },
+        {
+          "crate_id": "clankerdiff-core",
+          "req": "^0.3.3",
+          "optional": false
+        },
+        {
+          "crate_id": "clankerdiff-markdown",
+          "req": "^0.3.3",
+          "optional": false
+        },
+        {
+          "crate_id": "clankerdiff-syntax",
+          "req": "^0.3.3",
+          "optional": false
+        },
+        {
+          "crate_id": "clankerdiff-theme",
+          "req": "^0.3.3",
+          "optional": false
+        },
+        {
+          "crate_id": "imbl",
+          "req": "^7.0.1",
+          "optional": false
+        },
+        {
+          "crate_id": "ratatui",
+          "req": "^0.30.0",
+          "optional": false
+        },
+        {
+          "crate_id": "similar",
+          "req": "^3.2.0",
+          "optional": false
+        },
+        {
+          "crate_id": "thiserror",
+          "req": "^2.0.20",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-segmentation",
+          "req": "^1.13.3",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.2.2",
+          "optional": false
+        },
+        {
+          "crate_id": "crossterm",
+          "req": "^0.29.0",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "ratatui-diff",
+      "version": "0.0.0",
+      "downloads": 150,
+      "recent_downloads": 132,
+      "released": "2026-06-12T01:41:29.767128Z",
+      "license": "MIT",
+      "rust_version": null,
+      "repository": "https://github.com/ratatui/ratatui",
+      "normal_dependencies": []
+    },
+    {
+      "name": "termimad",
+      "version": "0.35.5",
+      "downloads": 8741556,
+      "recent_downloads": 2516047,
+      "released": "2026-09-23T18:35:28.521091Z",
+      "license": "MIT",
+      "rust_version": "1.56",
+      "repository": "https://github.com/Canop/termimad",
+      "normal_dependencies": [
+        {
+          "crate_id": "coolor",
+          "req": "^1.1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "crokey",
+          "req": "^1.3",
+          "optional": false
+        },
+        {
+          "crate_id": "crossbeam",
+          "req": "^0.8",
+          "optional": false
+        },
+        {
+          "crate_id": "lazy-regex",
+          "req": "^3.4",
+          "optional": false
+        },
+        {
+          "crate_id": "minimad",
+          "req": "^0.16",
+          "optional": false
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1.0",
+          "optional": false
+        },
+        {
+          "crate_id": "thiserror",
+          "req": "^2.0",
+          "optional": false
+        },
+        {
+          "crate_id": "unicode-width",
+          "req": "^0.1.11",
+          "optional": false
+        }
+      ]
+    },
+    {
+      "name": "codex-tui",
+      "absent": true
+    },
+    {
+      "name": "codex-ansi-escape",
+      "absent": true
+    },
+    {
+      "name": "codex-common",
+      "absent": true
+    },
+    {
+      "name": "codex-mermaid",
+      "absent": true
+    },
+    {
+      "name": "codex-markdown",
+      "absent": true
+    },
+    {
+      "name": "codex-diff",
+      "absent": true
+    },
+    {
+      "name": "codex-render",
+      "absent": true
+    },
+    {
+      "name": "codex-protocol",
+      "version": "0.63.0",
+      "downloads": 2089,
+      "recent_downloads": 731,
+      "released": "2025-12-11T14:02:00.816965Z",
+      "license": "Apache-2.0",
+      "rust_version": null,
+      "repository": "https://github.com/namastexlabs/codex",
+      "normal_dependencies": [
+        {
+          "crate_id": "base64",
+          "req": "^0.22.1",
+          "optional": false
+        },
+        {
+          "crate_id": "codex-mcp-types",
+          "req": "^0.63.0",
+          "optional": false
+        },
+        {
+          "crate_id": "codex-utils-git",
+          "req": "^0.63.0",
+          "optional": false
+        },
+        {
+          "crate_id": "codex-utils-image",
+          "req": "^0.63.0",
+          "optional": false
+        },
+        {
+          "crate_id": "icu_decimal",
+          "req": "^2.1",
+          "optional": false
+        },
+        {
+          "crate_id": "icu_locale_core",
+          "req": "^2.1",
+          "optional": false
+        },
+        {
+          "crate_id": "icu_provider",
+          "req": "^2.1",
+          "optional": false
+        },
+        {
+          "crate_id": "mime_guess",
+          "req": "^2.0.5",
+          "optional": false
+        },
+        {
+          "crate_id": "schemars",
+          "req": "^1.0.4",
+          "optional": false
+        },
+        {
+          "crate_id": "serde",
+          "req": "^1",
+          "optional": false
+        },
+        {
+          "crate_id": "serde_json",
+          "req": "^1",
+          "optional": false
+        },
+        {
+          "crate_id": "serde_with",
+          "req": "^3.14",
+          "optional": false
+        },
+        {
+          "crate_id": "strum",
+          "req": "^0.27.2",
+          "optional": false
+        },
+        {
+          "crate_id": "strum_macros",
+          "req": "^0.27.2",
+          "optional": false
+        },
+        {
+          "crate_id": "sys-locale",
+          "req": "^0.3.2",
+          "optional": false
+        },
+        {
+          "crate_id": "tracing",
+          "req": "^0.1.41",
+          "optional": false
+        },
+        {
+          "crate_id": "ts-rs",
+          "req": "^11",
+          "optional": false
+        },
+        {
+          "crate_id": "uuid",
+          "req": "^1",
+          "optional": false
+        }
+      ]
+    }
+  ]
+}

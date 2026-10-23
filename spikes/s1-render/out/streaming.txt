@@ -1,0 +1,128 @@
+--- text frame cut=0 ---
+
+ All seven tests pass. Summarise with a table.                                                      
+--- text frame cut=12 ---
+
+ All seven tests pass. Summarise with a table.                                                      
+
+ Done                                                                                               
+                                                                                                    
+ Fix                                                                                                
+--- text frame cut=60 ---
+
+ All seven tests pass. Summarise with a table.                                                      
+
+ Done                                                                                               
+                                                                                                    
+ Fixed the loop bound in src/range.ts:                                                              
+                                                                                                    
+ ```ts                                                                                              
+   for                                                                                              
+ ```                                                                                                
+--- text frame cut=140 ---
+
+ All seven tests pass. Summarise with a table.                                                      
+
+ Done                                                                                               
+                                                                                                    
+ Fixed the loop bound in src/range.ts:                                                              
+                                                                                                    
+ ```ts                                                                                              
+   for (let i = 0; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ ```                                                                                                
+                                                                                                    
+ | Check | Before | After |                                                                         
+ |---|                                                                                              
+--- text frame cut=268 ---
+
+ All seven tests pass. Summarise with a table.                                                      
+
+ Done                                                                                               
+                                                                                                    
+ Fixed the loop bound in src/range.ts:                                                              
+                                                                                                    
+ ```ts                                                                                              
+   for (let i = 0; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ ```                                                                                                
+                                                                                                    
+ ┌─────────────────┬────────┬───────┐                                                               
+ │ Check           │ Before │ After │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ range(3).length │ 4      │ 3     │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ tests passing   │ 6/7    │ 7/7   │                                                               
+ └─────────────────┴────────┴───────┘                                                               
+                                                                                                    
+ No other call sites depend on the inclusive behaviour.                                             
+--- final ---
+
+ All seven tests pass. Summarise with a table.                                                      
+
+ Done                                                                                               
+                                                                                                    
+ Fixed the loop bound in src/range.ts:                                                              
+                                                                                                    
+ ```ts                                                                                              
+   for (let i = 0; i < n; i++) {                                                                    
+     out.push(i);                                                                                   
+   }                                                                                                
+ ```                                                                                                
+                                                                                                    
+ ┌─────────────────┬────────┬───────┐                                                               
+ │ Check           │ Before │ After │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ range(3).length │ 4      │ 3     │                                                               
+ ├─────────────────┼────────┼───────┤                                                               
+ │ tests passing   │ 6/7    │ 7/7   │                                                               
+ └─────────────────┴────────┴───────┘                                                               
+                                                                                                    
+ No other call sites depend on the inclusive behaviour.                                             
+--- bash partial args ---
+
+                                                                                                    
+ $ npm te                                                                                           
+                                                                                                    
+--- bash partial output ---
+
+                                                                                                    
+ $ npm test -- range                                                                                
+                                                                                                    
+ ▶ range                                                                                            
+   ✔ returns n items                                                                                
+                                                                                                    
+ Elapsed 0.0s                                                                                       
+                                                                                                    
+--- bash final ---
+
+                                                                                                    
+ $ npm test -- range                                                                                
+                                                                                                    
+ ▶ range                                                                                            
+   ✔ returns n items                                                                                
+ ℹ pass 7                                                                                           
+                                                                                                    
+ Took 1.2s                                                                                          
+                                                                                                    
+--- edit argsComplete, before result (preview reads file in cwd) ---
+
+                                                                                                    
+ edit src/range.ts                                                                                  
+                                                                                                    
+ Could not edit file: src/range.ts. Error code: ENOENT.                                             
+                                                                                                    
+--- edit final ---
+
+                                                                                                    
+ edit src/range.ts                                                                                  
+                                                                                                    
+   1 export function range(n: number): number[] {                                                   
+   2   const out: number[] = [];                                                                    
+ - 3   for (let i = 0; i <= n; i++) {                                                               
+ + 3   for (let i = 0; i < n; i++) {                                                                
+   4     out.push(i);                                                                               
+   5   }                                                                                            
+                                                                                                    

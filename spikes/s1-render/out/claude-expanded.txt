@@ -1,0 +1,44 @@
+
+                                                                                                    
+ Rename the greeting and show me the test output.                                                   
+                                                                                                    
+
+ Need to edit greet.py then run pytest.                                                             
+
+ I'll update greet.py.                                                                              
+
+                                                                                                    
+ edit /tmp/demi-s1-cwd/greet.py                                                                     
+                                                                                                    
+ -1 def greet(name):                                                                                
+ -2     return f"Hello {name}"                                                                      
+ +1 def greet(name: str) -> str:                                                                    
+ +2     return f"Hi, {name}!"                                                                       
+                                                                                                    
+
+                                                                                                    
+ read /tmp/demi-s1-cwd/test_greet.py                                                                
+                                                                                                    
+ from greet import greet                                                                            
+                                                                                                    
+ def test_greet():                                                                                  
+     assert greet("Ada") == "Hi, Ada!"                                                              
+                                                                                                    
+
+                                                                                                    
+ $ pytest -q                                                                                        
+                                                                                                    
+ .                                                                        [100%]                    
+ 1 passed in 0.01s                                                                                  
+                                                                                                    
+
+                                                                                                    
+ mcp__linear__get_issue                                                                             
+                                                                                                    
+ {                                                                                                  
+   "id": "DEM-12"                                                                                   
+ }                                                                                                  
+ MCP server 'linear' not connected                                                                  
+                                                                                                    
+
+ Renamed and typed greet; 1 test passes. The Linear lookup failed (server offline).                 

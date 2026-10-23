@@ -1,0 +1,8 @@
+[package]
+name = "portcheck"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+notify-rust = "4"
+arboard = { version = "3", default-features = false }
+etcetera = "0.10"

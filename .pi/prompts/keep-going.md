@@ -2,24 +2,24 @@
 description: Continue Demi's next backlog item with careful implementation, delegation, and validation
 argument-hint: "[focus or constraints]"
 ---
-Resume from the repository's status and task list. Keep implementing the next dependency-ready item and working through the backlog. Don't rush: write good code, stay nimble to justified refactors, and finish validated increments rather than merely proposing work.
+Resume from the repository's status and roadmap. Keep implementing the next dependency-ready item and working through the backlog. Don't rush: write good code, stay nimble to justified refactors, and finish validated increments rather than merely proposing work.
 
 Additional direction for this invocation: ${@:-Follow the documented next action and backlog priority.}
 
 ## Pick up the work
 
-- Follow `AGENTS.md`. Read `STATUS.md`, `docs/ROADMAP.md`, the active ticket and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
-- Read `docs/ARCHITECTURE.md`, relevant ADRs and security contracts before changing a boundary. Treat `docs/BOOTSTRAP-CONTRACT.md` as the current API reference, not the entire future design.
+- Follow `AGENTS.md`. Read `STATUS.md`, the roadmap and gaps in `docs/DESIGN.md` (§13–14), the active ticket if any, and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
+- Read the relevant `docs/DESIGN.md` sections before changing a boundary. Check external facts in `docs/REFERENCE.md` and unresolved owner decisions in `docs/OPEN-QUESTIONS.md`.
 - Use jj, not git. Inspect `jj diff -r @` before edits. Preserve existing work; continue the revision only for the same task, otherwise create and describe a new revision. Never discard unrelated changes.
 - Run the appropriate baseline tests before implementation. Distinguish pre-existing failures from regressions. Choose a bounded acceptance increment within the active ticket; state the target briefly and track its steps with the todo tool.
 
 ## Implement thoughtfully
 
 - Make concrete progress without asking for routine permission to continue. Ask only when a consequential requirement, authorization or design decision cannot be resolved from the repository. Record reasonable local implementation decisions and their trade-offs.
-- Preserve the small host-neutral kernel, durable intent-before-effects protocol, run/generation fencing, explicit authorization and conservative recovery. Never automatically replay ambiguous effects or imply that planned capabilities are already implemented.
+- Demi is a dispatcher over harnesses: never add an agent loop, provider, tool or context machinery. Keep durability minimal (harness sessions are the truth; intent row before external work; no automatic replay). Never imply that planned capabilities are already implemented.
 - Prefer existing dependencies and shared infrastructure. Refactor when it removes duplication or makes the current change safer and clearer; avoid speculative frameworks and unrelated cleanup.
-- Test contracts through public APIs as well as the runtime's usual path. Don't assume incidental internal conventions, such as invocation-ID prefixes, are public requirements. Cover malformed input, restart, cancellation, late results, ordering, idempotency, capability denials and migration rollback where relevant.
-- Keep all fixtures isolated from real user workspaces/databases. Do not inspect real credentials or run live-provider tests without explicit authorization. Do not bypass documented feature or security gates to make progress.
+- Test contracts through public APIs as well as the runtime's usual path. Don't assume incidental internal conventions, such as invocation-ID prefixes, are public requirements. Cover malformed input, restart, cancellation, late results, ordering, idempotency (replay dedupe by `(launch, seq)`) and capability degradation where relevant.
+- Keep all fixtures isolated from real user workspaces/databases. Do not inspect real credentials or run live harness calls without explicit authorization. Do not bypass documented feature or security gates to make progress.
 
 ## Delegate deliberately
 
@@ -29,8 +29,8 @@ Additional direction for this invocation: ${@:-Follow the documented next action
 
 ## Validate, review and continue
 
-- Run focused tests while iterating. Before declaring an increment complete, run the repository's required validation from `AGENTS.md`, including workspace checks on Rust 1.96.1, independent core MSRV tests on 1.89.0, and the PTY smoke where supported. Run separate spike suites when their code or gate evidence is affected. Documentation-only changes need proportionate checks, not an unnecessary full Rust rebuild.
+- Run focused tests while iterating. Before declaring an increment complete, run the repository's required validation from `AGENTS.md`. Documentation-only changes need proportionate checks.
 - Obtain a focused independent Sol xhigh review for substantive code changes, using the available review workflow and its model-selection rules. Scope review precisely when the revision includes earlier work. Address verified findings, rerun affected checks and re-review within the workflow's bounded loop. Report any unresolved findings or unavailable review honestly.
-- Update `STATUS.md`, the ticket and roadmap together with observed evidence, remaining limitations and an explicit next action. Update API/security/user docs when behavior changes. Mark only fully completed tasks done; keep partial tickets open. Leave a self-contained handoff that does not depend on this conversation.
+- Update `STATUS.md`, the ticket and the DESIGN roadmap together with observed evidence, remaining limitations and an explicit next action. Update `docs/DESIGN.md` when behavior or a boundary changes. Mark only fully completed tasks done; keep partial tickets open. Leave a self-contained handoff that does not depend on this conversation.
 - After a validated increment, proceed to the next dependency-ready increment while session budget permits; don't stop merely to ask whether to continue. Stop at a coherent checkpoint when blocked by a required owner decision, unavailable prerequisite, or insufficient context/time for another safe increment. Never rush or bypass a gate to avoid stopping.
 - Keep progress reports concise. At the checkpoint, summarize what changed, checks actually run, review outcome, blockers and the next backlog item. Separate current evidence from historical results and unverified claims.

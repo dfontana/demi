@@ -1,0 +1,68 @@
+{
+  "importMs": 905.5,
+  "rssMB": 158.5,
+  "renderRequests": 4,
+  "agentDir": "/tmp/demi-s1-agentdir-FQ3qSQ",
+  "results": {
+    "pi-collapsed:renderMs": 0.32,
+    "pi-collapsed": {
+      "lines": 58,
+      "overWidth": 0
+    },
+    "pi-expanded:renderMs": 0.09,
+    "pi-expanded": {
+      "lines": 75,
+      "overWidth": 0
+    },
+    "pi-thinking-hidden:renderMs": 0.08,
+    "pi-thinking-hidden": {
+      "lines": 58,
+      "overWidth": 0
+    },
+    "claude-collapsed:renderMs": 0.09,
+    "claude-collapsed": {
+      "lines": 39,
+      "overWidth": 0
+    },
+    "claude-expanded:renderMs": 0.15,
+    "claude-expanded": {
+      "lines": 44,
+      "overWidth": 0
+    },
+    "streaming": {
+      "lines": 128,
+      "overWidth": 0
+    },
+    "pi-collapsed-w40": {
+      "lines": 65,
+      "overWidth": 0
+    }
+  },
+  "fsWrites": [
+    "WRITE:mkdirSync /home/USER/code/demi-reset/spikes/s1-render/out",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/claude-converted.json",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-collapsed.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-collapsed.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-expanded.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-expanded.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-thinking-hidden.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-thinking-hidden.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/claude-collapsed.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/claude-collapsed.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/claude-expanded.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/claude-expanded.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/streaming.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/streaming.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-collapsed-w40.ansi.txt",
+    "WRITE:writeFileSync /home/USER/code/demi-reset/spikes/s1-render/out/pi-collapsed-w40.txt"
+  ],
+  "fsReadsOutsideNodeModules": [
+    "read:readFileSync file:///home/USER/code/demi-reset/spikes/s1-render/src/render.ts",
+    "read:openSync file:///home/USER/code/demi-reset/spikes/s1-render/src/render.ts",
+    "read:readFileSync file:///home/USER/code/demi-reset/spikes/s1-render/src/claude-to-pi.ts",
+    "read:openSync file:///home/USER/code/demi-reset/spikes/s1-render/src/claude-to-pi.ts",
+    "read:readFileSync /home/USER/code/demi-reset/spikes/s1-render/fixtures/pi-transcript.json",
+    "read:readFileSync /home/USER/code/demi-reset/spikes/s1-render/fixtures/claude-stream.jsonl",
+    "read:p.access /tmp/demi-s1-cwd/src/range.ts"
+  ]
+}

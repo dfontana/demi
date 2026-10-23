@@ -1,0 +1,87 @@
+===== w40
+ 5|Title
+ 0|
+40|> A long blockquote line that must wrap
+39|  at narrow widths and keep its marker.
+ 0|
+15|- [x] done task
+35|- [ ] open task with a fairly long
+24|  description that wraps
+ 0|
+11|1. step one
+ 0|
+ 5|```sh
+32|cargo build --workspace --locked
+ 3|```
+40|2. 漢字とemoji 🎉 mixed width text that
+23|   wraps somewhere here
+ 0|
+40|┌──────────────┬─────────────┬─────────┐
+40|│ Name         │ Description │ Default │
+40|├──────────────┼─────────────┼─────────┤
+40|│ scroll_margi │ Rows kept   │       3 │
+40|│ n            │ visible     │         │
+40|│              │ above/below │         │
+40|│              │ the focused │         │
+40|│              │ tool row    │         │
+40|│              │ when moving │         │
+40|│              │ with , and  │         │
+40|│              │ .           │         │
+40|│ x            │ short       │       1 │
+40|└──────────────┴─────────────┴─────────┘
+ 0|
+40|See https://github.com/joshka/tui-markdo
+40|wn/blob/main/src/renderer/table.rs#L1-L2
+15|00 for details.
+===== w24
+ 5|Title
+ 0|
+24|> A long blockquote line
+20|  that must wrap at
+24|  narrow widths and keep
+13|  its marker.
+ 0|
+15|- [x] done task
+23|- [ ] open task with a
+14|  fairly long
+24|  description that wraps
+ 0|
+11|1. step one
+ 0|
+ 5|```sh
+24|cargo build --workspace
+ 8|--locked
+ 3|```
+24|2. 漢字とemoji 🎉 mixed
+24|   width text that wraps
+17|   somewhere here
+ 0|
+24|┌───────┬───────┬──────┐
+24|│ Name  │ Descr │ Defa │
+24|│       │ iptio │  ult │
+24|│       │ n     │      │
+24|├───────┼───────┼──────┤
+24|│ scrol │ Rows  │    3 │
+24|│ l_mar │ kept  │      │
+24|│ gin   │ visib │      │
+24|│       │ le    │      │
+24|│       │ above │      │
+24|│       │ /belo │      │
+24|│       │ w the │      │
+24|│       │ focus │      │
+24|│       │ ed    │      │
+24|│       │ tool  │      │
+24|│       │ row   │      │
+24|│       │ when  │      │
+24|│       │ movin │      │
+24|│       │ g     │      │
+24|│       │ with  │      │
+24|│       │ , and │      │
+24|│       │ .     │      │
+24|│ x     │ short │    1 │
+24|└───────┴───────┴──────┘
+ 0|
+24|See https://github.com/j
+24|oshka/tui-markdown/blob/
+24|main/src/renderer/table.
+23|rs#L1-L200 for details.

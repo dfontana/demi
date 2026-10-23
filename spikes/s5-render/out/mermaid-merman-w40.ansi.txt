@@ -1,0 +1,37 @@
+Flow:
+
+[2mThis Mermaid diagram doesn't fit the[0m
+[2mcurrent terminal width.[0m
+flowchart TD
+  A[User prompt] --> B{Harness?}
+  B -->|pi| C[Pi RPC]
+  B -->|claude| D[Claude stream-json]
+  C --> E[Normalized items]
+  D --> E
+
+Sequence:
+
+[38;2;249;226;175m┌─────┐         ┌───────┐       ┌────┐[0m
+[38;2;249;226;175m│ TUI │         │ demid │       │ Pi │[0m
+[38;2;249;226;175m└──┬──┘         └───┬───┘       └──┬─┘[0m
+[38;2;249;226;175m   │                │              │[0m
+[38;2;249;226;175m   │ transcript.get │              │[0m
+[38;2;249;226;175m   ├───────────────►│              │[0m
+[38;2;249;226;175m   │                │              │[0m
+[38;2;249;226;175m   │                │ get_messages │[0m
+[38;2;249;226;175m   │                ├─────────────►│[0m
+[38;2;249;226;175m   │                │              │[0m
+[38;2;249;226;175m   │                │ messages     │[0m
+[38;2;249;226;175m   │                │◄┈┈┈┈┈┈┈┈┈┈┈┈┈┤[0m
+[38;2;249;226;175m   │                │              │[0m
+[38;2;249;226;175m   │ items + cursor │              │[0m
+[38;2;249;226;175m   │◄┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┤              │[0m
+[38;2;249;226;175m   │                │              │[0m
+
+Bad input:
+
+[2mThis Mermaid diagram uses features the[0m
+[2mterminal renderer doesn't support.[0m
+flowchart TD
+  A --> 
+  ??? [[[
