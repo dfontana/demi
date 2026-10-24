@@ -1,0 +1,69 @@
+//! Demi's extension fields, carried in ACP `_meta` under the [`KEY`] key.
+//!
+//! ACP reserves `_meta` for implementation extensions; other keys in the same
+//! map are preserved untouched.
+
+use crate::acp::Meta;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// The `_meta` key that holds [`DemiMeta`].
+pub const KEY: &str = "demi";
+
+/// Who sent a user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Human,
+    Director,
+    /// Demi itself, e.g. the resume message.
+    Demi,
+    /// A turn the harness started on its own (Claude background-task completion).
+    Harness,
+}
+
+/// Fields ACP lacks. Every field is optional so that unknown or older
+/// payloads still decode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DemiMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiline: Option<bool>,
+    /// The tool call this item is nested under (harness-internal subagents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+}
+
+impl DemiMeta {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the Demi fields from an ACP `_meta` map. A missing or malformed
+    /// entry reads as empty rather than failing the whole record.
+    pub fn read(meta: Option<&Meta>) -> Self {
+        meta.and_then(|m| m.get(KEY))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Writes the Demi fields into an ACP `_meta` map, keeping other keys.
+    /// Writing an empty value removes the key.
+    pub fn write(&self, meta: &mut Option<Meta>) {
+        if self.is_empty() {
+            if let Some(m) = meta.as_mut() {
+                m.remove(KEY);
+                if m.is_empty() {
+                    *meta = None;
+                }
+            }
+            return;
+        }
+        let value = serde_json::to_value(self).expect("DemiMeta serializes");
+        meta.get_or_insert_with(Meta::new)
+            .insert(KEY.to_owned(), value);
+    }
+}

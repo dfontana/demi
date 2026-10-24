@@ -140,6 +140,7 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | `demi-protocol` | ACP schema types (`agent-client-protocol-schema`, pinned) re-exported for items/events/requests, plus Demi daemon API types and `SpawnSpec`; serde + schemars | no Demi crate |
 | `demi-shim` | child supervision, seq log, control socket, flock | nix, tokio (`current_thread`), serde_json; no Demi crate (S2b: 565 lines) |
 | `demi-adapters` | `pi/`, `claude/` (`codec.rs` pure, `driver.rs`), `fake/` scripted harness, `acp/` later | protocol |
+| `demi-fake` | test-only scripted harness speaking Pi RPC from JSONL (Claude later) | protocol |
 | `demi-daemon` | registry, router, lease, limits, result delivery, notifications, workspaces | protocol, adapters |
 | `demi-render` | items → ratatui lines: pinned markdown/highlight/diff crates (S5b) + own glue: dense one-line tool rows, expand/collapse with hit-testing, diff view, `StreamingMarkdown` (full-document rendering with a conservative stable prefix), Mermaid via pinned `merman` (source fallback). No vendored code, no tokio or crossterm. | protocol |
 | `demi-editor` | Helix-behaviour input widget: `helix-core` (pinned git tag `25.07.1`; it isn't published on crates.io) for buffer, selection, transaction, undo and motions; own keymap, mode machine, labels, soft wrap and widget. Helix types never leave its API. | — |
@@ -505,10 +506,10 @@ Open requests:
 - persist in the registry and survive daemon restarts;
 - set the agent to `WaitingInput`;
 - raise a notification;
-- never time out silently (open question: who answers worker questions, and whether requests expire);
+- never expire on a timer (owner, Q10/Q35); the parent answers or escalates, and the owner can always answer;
 - close as `Cancelled` when the harness withdraws them (Claude `control_cancel_request`) or Demi cancels them on interrupt, park or attach; an answer that arrives afterwards is ignored by the harness and shows as `expired`.
 
-Directors are told "w3 is waiting on you" but can't answer requests marked `Human`.
+Any agent's parent may answer its requests; there is no `Human`-only marking (owner, Q35). Requests decode as ACP `RequestPermissionRequest` or form `CreateElicitationRequest` (`demi_protocol::interaction`); the struct sketch above is conceptual.
 
 ## 8. Attach
 
@@ -702,7 +703,7 @@ The TUI is built on ratatui and crossterm, with the kitty keyboard protocol enab
 | `tab` | cycle focus: tree → transcript → input |
 | `,` / `.` | previous/next tool row (transcript); `enter` expand; `t` toggle thinking |
 | `i` | Insert in the input box; `enter` sends (`auto`), `alt+enter` sends as follow-up |
-| `space` | leader: `d` dispatch, `a` attach inline, `A` attach in kitty tab, `t` terminal in workspace, `e` `$EDITOR` in workspace, `r` inbox, `w` workspace (diff/land/forget), `c` compact, `m` model, `s` park, `x` kill, `p` profiles |
+| `space` | leader: `d` dispatch, `a` attach inline, `A` attach in kitty tab, `t` terminal in workspace, `e` `$EDITOR` in workspace, `r` inbox, `w` workspace (diff/forget), `c` compact, `m` model, `s` park, `x` kill, `p` profiles |
 | `ctrl+c` | interrupt; press twice to also cancel queued messages |
 | `g` | `gd` director, `gp` parent, `gi` inbox, `gw` jump labels |
 | `ctrl+g` | edit the input in `$EDITOR` |
@@ -745,7 +746,7 @@ They are debounced per agent, and suppressed for the agent focused in a visible 
 
 ## 13. Roadmap and risks
 
-The milestones below are the proposed implementation plan, not completed product work. No product workspace, root toolchain/lockfile, bridge implementation or M1 tickets exist. Each milestone should end in something the owner can dogfood.
+The milestones below are the implementation plan. M1 is under way ([M1.md](M1.md)); nothing beyond its completed tickets exists. Each milestone should end in something the owner can dogfood.
 
 **M0: spikes** (throwaway code in `spikes/`). Findings are recorded; S5b validation status is in STATUS.md. Details in [REFERENCE › Spike findings](REFERENCE.md#spike-findings).
 
@@ -760,7 +761,7 @@ The milestones below are the proposed implementation plan, not completed product
 | S5b pinned render crates | Replace the vendor recommendation; test pinned markdown/diff/highlight/Mermaid stack and dense tool interaction | Prototype and regressions recorded; current choices, limits and measurements in [S5b result](../spikes/s5b-render-pinned/RESULT.md) and [survey](../spikes/s5b-render-pinned/SURVEY.md). `tui-markdown` is experimental; no first-paint guarantee. |
 | S6 editor-rs | A `helix-core` input widget based on the owner's Pi `helix-mode` tests | 58 pass (17 ported owner cases, 33 README behaviours, 8 Helix extras); 5 conflicting Pi-spec cases ignored. This does not prove Pi semantics match Helix. Owner chose Helix as authority; record/rewrite the divergences in M1 ([result](../spikes/s6-editor/RESULT.md)). |
 
-**M1: Pi core, human-driven.** Not started. The former Round-2 design blockers (Q23–Q31) have chat answers; the docs are not thereby blanket-approved, and fixtures still need the owner's final pre-commit review. After design review, M1 starts by creating the product workspace/toolchain and writing bounded tickets.
+**M1: Pi core, human-driven.** In progress; tickets and status in [M1.md](M1.md). The owner reviewed the design through Round 4 and the Defaults (2026-10-24).
 - Components: shim, demid (registry, router, park/resume, restart reconcile), the Pi adapter (codec, driver, fixtures), jj create/diff/forget, the CLI (`dispatch`, `ls`, `send`, `stop`, `attach`), TUI v1 (tree, live transcript, Helix input, inbox for Pi dialogs, stats), the inline attach lease and the bridge's session-trace hook.
 - *Exit:* the owner runs three Pi workers in three jj workspaces, closes the terminal, reopens it, answers a question, attaches to one worker, and merges one by hand. A guided real-Mac run remains required **last, before M1 exit**; Mac and CI are not yet verified or implemented.
 

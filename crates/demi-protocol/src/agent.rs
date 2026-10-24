@@ -1,0 +1,237 @@
+//! Agent records and spawn requests (DESIGN §5, §6).
+
+use crate::ids::{AgentId, Timestamp, WorkspaceId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessId {
+    Pi,
+    Claude,
+    /// An ACP agent, by its configured name (later milestone).
+    Acp(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The single global director (owner, default D).
+    Director,
+    Worker,
+}
+
+/// Where the harness keeps the session. Harness session files are the truth;
+/// Demi only records the reference and passes it on every launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "harness", rename_all = "snake_case")]
+pub enum SessionRef {
+    Pi {
+        session_file: PathBuf,
+    },
+    Claude {
+        session_id: String,
+        cwd: PathBuf,
+    },
+    Acp {
+        agent: String,
+        session_id: String,
+        cwd: PathBuf,
+    },
+}
+
+/// Why an agent was stopped (not parked for memory, not crashed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum StopReason {
+    /// Owner Q9: rate-limited agents stop; they are never queued or switched.
+    RateLimited {
+        #[serde(default, rename = "resetsAt", skip_serializing_if = "Option::is_none")]
+        resets_at: Option<Timestamp>,
+    },
+    User,
+}
+
+/// Process-level state, owned by demid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Lifecycle {
+    Queued,
+    Starting,
+    Running,
+    /// The harness process exited to free memory; the next send relaunches it.
+    Parked,
+    Stopped(StopReason),
+    /// The owner holds the attach lease; demid does not hold the session.
+    Attached,
+    Exited,
+    /// The shim or host died; resumes only on request, never automatically.
+    Interrupted,
+    Failed {
+        message: String,
+    },
+}
+
+/// Turn-level state, derived from harness events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Starting,
+    Idle,
+    Thinking,
+    Tool,
+    WaitingInput,
+    Compacting,
+    Retrying,
+    RateLimited,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    pub window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_at: Option<u64>,
+}
+
+/// Cumulative token and cost totals for a session. Richer than ACP's
+/// `UsageUpdate`, which has no cache counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSnapshot {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub at: Timestamp,
+}
+
+impl UsageSnapshot {
+    /// Share of input tokens served from cache, if any input was sent.
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        let total = self.input + self.cache_read + self.cache_write;
+        (total > 0).then(|| self.cache_read as f64 / total as f64)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceReq {
+    /// A new colocated jj workspace; `base` defaults to `trunk()`.
+    Isolated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+    /// Run in the existing checkout (read-only work, default H).
+    Shared,
+    Join {
+        workspace_id: WorkspaceId,
+    },
+}
+
+/// MCP server selection (DESIGN §10). Resolution: dispatch, then profile,
+/// then `Inherit` (owner, default J).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "names", rename_all = "snake_case")]
+pub enum McpSel {
+    Names(Vec<String>),
+    Inherit,
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnSpec {
+    /// `None` starts an idle agent (e.g. the director).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub role: Role,
+    /// Filled by the bridge or `demi mcp` from `DEMI_AGENT_ID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceReq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpSel>,
+    /// Non-secret extra environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LastActivity {
+    pub at: Timestamp,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Diffstat {
+    pub files: u32,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// One row of the agent tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRow {
+    pub id: AgentId,
+    pub name: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<AgentId>,
+    pub depth: u8,
+    pub harness: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    pub lifecycle: Lifecycle,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSnapshot>,
+    pub open_requests: u32,
+    pub subagents_running: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<LastActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffstat: Option<Diffstat>,
+}

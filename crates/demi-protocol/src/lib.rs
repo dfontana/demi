@@ -1,0 +1,20 @@
+//! Demi's wire vocabulary (DESIGN §5, §7).
+//!
+//! Transcript items, live updates, permission requests and question forms are
+//! ACP schema types ([`acp`]). Fields ACP lacks travel in ACP `_meta` under the
+//! `demi` key ([`meta`]). Daemon state that ACP has no notion of (agent rows,
+//! lifecycle, spawn specs, event cursors) is defined here.
+
+/// ACP v1 schema types (`agent-client-protocol-schema`, pinned).
+pub use agent_client_protocol_schema::v1 as acp;
+
+pub mod agent;
+pub mod daemon;
+pub mod event;
+pub mod ids;
+pub mod interaction;
+pub mod meta;
+pub mod schema;
+
+/// Bumped on any incompatible change to the daemon API or these types.
+pub const PROTOCOL_VERSION: u32 = 1;

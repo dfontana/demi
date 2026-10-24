@@ -1,6 +1,17 @@
 # Demi: status
 
-## 2026-10-24: design/research reconciliation
+## 2026-10-24: M1 started
+
+**State.** The design reset is committed (`wuonwyvz`). M1 is under way in [docs/M1.md](docs/M1.md). Done: tickets 01 (workspace, toolchain 1.96.1, Linux and macOS CI lane) and 02 (`demi-protocol` on pinned `agent-client-protocol-schema =1.12.0`, JSON Schema snapshot at `schema/demi-protocol.schema.json`). No daemon, shim, adapter, TUI or bridge code yet.
+
+**Evidence (2026-10-24, Linux x86_64, rustc 1.96.1).** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` pass: 8 protocol tests covering exact wire shapes for lifecycle and rate-limit stops, an ACP tool call with a diff, `_meta.demi` origin, `DemiMeta` merge/clear/malformed reads, a Pi select dialog as a form elicitation, a permission request and cancel, cache-hit ratio, and the schema snapshot. Spikes are excluded from the root workspace and still resolve on their own. The macOS CI lane has never run (no remote configured).
+
+**Limitations.** An unknown ACP `sessionUpdate` tag fails decoding of the whole event, so clients must match the daemon's protocol version (`hello` checks it). The daemon API beyond `hello` arrives with ticket 06. The exported schema is 139 KB, mostly ACP.
+
+**Next action.** Tickets 03 (shim), 04 (fake harness), 05 (Pi codec), 07 (jj workspaces), 09 (render) and 10 (editor) are ready and independent; start with 03 and 05, which ticket 06 needs. Remind the owner: fixtures still need a final check before they're relied on, and the real-Mac run comes last, before M1 exit.
+
+## Earlier: design/research reconciliation
+
 
 **State.** Design and research only. The owner confirmed the Rust/dispatcher direction and answered Q23–Q31 and Round 3 (Q9, Q10, Q12, Q14, Q17, Q32–Q34) in chat; this is not blanket approval of the detailed design. No product implementation, M1 tickets, product Cargo workspace/root toolchain/lockfile, bridge implementation, or CI exists. Current design is in [DESIGN.md](docs/DESIGN.md); evidence and limitations in [REFERENCE.md](docs/REFERENCE.md); owner decisions and remaining questions in [OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md).
 
@@ -31,4 +42,4 @@
 
 **Defaults review (2026-10-24).** Owner reviewed Defaults A–AA one by one: all accepted except D (one global director; any agent spawns its own subagents; parent-first escalation), F (central workspaces colocated as git worktrees via `jj workspace add --colocate`, verified on jj 0.46.0), J (MCP `inherit` by default) and R (ACP schema crate `agent-client-protocol-schema =1.12.0` as the vocabulary). Folded into DESIGN §3, §7, §9, §10, §11.
 
-**Next action.** Design review is complete enough to start M1: create the product Cargo workspace with a pinned toolchain and `Cargo.lock`, re-express §7 in ACP types, and write bounded M1 tickets. Fixtures still need the owner's final pre-commit check. Remind the owner to run the real-Mac check last, before M1 exit.
+**Next action (superseded by M1 above).** Design review is complete enough to start M1: create the product Cargo workspace with a pinned toolchain and `Cargo.lock`, re-express §7 in ACP types, and write bounded M1 tickets. Fixtures still need the owner's final pre-commit check. Remind the owner to run the real-Mac check last, before M1 exit.
