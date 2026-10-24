@@ -1,0 +1,17 @@
+[package]
+name = "demi-daemon"
+description = "demid: registry, router, leases and workspaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+demi-protocol = { path = "../demi-protocol" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

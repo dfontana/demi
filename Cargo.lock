@@ -200,6 +200,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "demi-daemon"
+version = "0.1.0"
+dependencies = [
+ "demi-protocol",
+ "tempfile",
+]
+
+[[package]]
 name = "demi-fake"
 version = "0.1.0"
 dependencies = [
