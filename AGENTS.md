@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Also run the `bridge/` typecheck and tests. Pin the toolchain in `rust-toolchain.toml` when the workspace is created, and commit `Cargo.lock`.
+Run them with `RUSTUP_TOOLCHAIN=1.96.1` (the owner's shell exports a newer `RUSTUP_TOOLCHAIN`, which overrides `rust-toolchain.toml`). Also run the `bridge/` typecheck and tests. Pin the toolchain in `rust-toolchain.toml` when the workspace is created, and commit `Cargo.lock`.
 
 Coverage expectations:
 - codecs against `fixtures/`;

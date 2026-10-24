@@ -22,6 +22,18 @@ pub enum Origin {
     Harness,
 }
 
+/// Tool categories ACP's `ToolKind` lacks; the ACP kind is `Other` for these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraToolKind {
+    /// A harness-internal subagent (Pi `subagent`, Claude `Task`).
+    Delegate,
+    Todo,
+    /// An MCP tool; the ACP title names the real server tool.
+    Mcp,
+    Question,
+}
+
 /// Fields ACP lacks. Every field is optional so that unknown or older
 /// payloads still decode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -35,6 +47,11 @@ pub struct DemiMeta {
     /// The tool call this item is nested under (harness-internal subagents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_kind: Option<ExtraToolKind>,
+    /// The harness auto-resolves this request after the timeout (Pi dialogs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl DemiMeta {

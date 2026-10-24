@@ -1,0 +1,778 @@
+//! Pure Pi RPC codec: stdout records in, `AgentEvent`s out; commands in,
+//! stdin lines out. It keeps just enough state to reassemble streams.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use demi_protocol::acp::{
+    BooleanPropertySchema, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk,
+    CreateElicitationRequest, Diff, ElicitationAction, ElicitationFormMode, ElicitationSchema,
+    ElicitationSessionScope, MessageId, Notice, NoticeSeverity, SessionInfoUpdate, SessionUpdate,
+    StringPropertySchema, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields,
+};
+use demi_protocol::agent::{ContextUsage, RunStatus, UsageSnapshot};
+use demi_protocol::event::AgentEvent;
+use demi_protocol::ids::{AgentId, RequestId, Timestamp};
+use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::meta::DemiMeta;
+use serde_json::{Value, json};
+
+use crate::command::{AgentCommand, SendMode};
+use crate::tools::describe_pi;
+
+/// The form property that carries a dialog's answer.
+pub const ANSWER: &str = "answer";
+
+/// One decoded stdout record.
+// Events are large ACP values but short-lived; boxing them buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decoded {
+    Event(AgentEvent),
+    /// A command response, for the driver (correlated by `id`).
+    Response(PiResponse),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiResponse {
+    pub id: Option<String>,
+    pub command: String,
+    pub success: bool,
+    pub data: Value,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    UnknownRequest(String),
+    /// The response kind or value doesn't fit the open dialog.
+    BadResponse(String),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EncodeError::UnknownRequest(id) => write!(f, "no open Pi dialog {id}"),
+            EncodeError::BadResponse(m) => write!(f, "bad response: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Select,
+    Confirm,
+    Input,
+    Editor,
+}
+
+#[derive(Debug, Clone)]
+struct Dialog {
+    method: Method,
+    options: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Tool {
+    name: String,
+    args: Value,
+}
+
+pub struct PiCodec {
+    agent_id: AgentId,
+    session_id: String,
+    cwd: PathBuf,
+    /// Assistant message being streamed.
+    message: Option<String>,
+    messages: u64,
+    tools: HashMap<String, Tool>,
+    dialogs: BTreeMap<String, Dialog>,
+    status: Option<(RunStatus, Option<String>)>,
+    running: bool,
+    /// An assistant error held until `agent_settled` says whether it was an abort.
+    pending_error: Option<String>,
+    model: Option<String>,
+    compactions: u64,
+    commands: u64,
+}
+
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn text_block(s: impl Into<String>) -> ContentBlock {
+    ContentBlock::Text(TextContent::new(s))
+}
+
+fn text_content(s: impl Into<String>) -> ToolCallContent {
+    ToolCallContent::Content(Content::new(text_block(s)))
+}
+
+fn with_meta(m: &DemiMeta) -> Option<demi_protocol::acp::Meta> {
+    let mut meta = None;
+    m.write(&mut meta);
+    meta
+}
+
+impl PiCodec {
+    /// `session_id` scopes ACP requests; `cwd` makes tool paths relative.
+    pub fn new(agent_id: AgentId, session_id: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        PiCodec {
+            agent_id,
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            message: None,
+            messages: 0,
+            tools: HashMap::new(),
+            dialogs: BTreeMap::new(),
+            status: None,
+            running: false,
+            pending_error: None,
+            model: None,
+            compactions: 0,
+            commands: 0,
+        }
+    }
+
+    /// Native ids of dialogs that are open now.
+    pub fn open_dialogs(&self) -> impl Iterator<Item = &str> {
+        self.dialogs.keys().map(String::as_str)
+    }
+
+    /// Decodes one stdout record (without its LF).
+    pub fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded> {
+        let mut out = Vec::new();
+        match serde_json::from_slice::<Value>(line) {
+            Ok(rec) if rec["type"].is_string() => self.record(&rec, at, &mut out),
+            Ok(rec) => out.push(Decoded::Event(AgentEvent::Raw(rec))),
+            Err(_) => out.push(Decoded::Event(AgentEvent::Raw(Value::String(
+                String::from_utf8_lossy(line).into_owned(),
+            )))),
+        }
+        out
+    }
+
+    fn event(out: &mut Vec<Decoded>, e: AgentEvent) {
+        out.push(Decoded::Event(e));
+    }
+
+    fn update(out: &mut Vec<Decoded>, u: SessionUpdate) {
+        out.push(Decoded::Event(AgentEvent::Update(u)));
+    }
+
+    fn set_status(&mut self, out: &mut Vec<Decoded>, status: RunStatus, detail: Option<String>) {
+        let next = (status, detail);
+        if self.status.as_ref() != Some(&next) {
+            self.status = Some(next.clone());
+            Self::event(
+                out,
+                AgentEvent::Status {
+                    status: next.0,
+                    detail: next.1,
+                },
+            );
+        }
+    }
+
+    fn notice(
+        out: &mut Vec<Decoded>,
+        severity: NoticeSeverity,
+        title: impl Into<String>,
+        description: Option<String>,
+    ) {
+        Self::update(
+            out,
+            SessionUpdate::Notice(Notice::new(severity, title).description(description)),
+        );
+    }
+
+    fn record(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
+        let s = |k: &str| r[k].as_str();
+        match s("type").unwrap_or_default() {
+            "agent_start" => {
+                self.running = true;
+                self.set_status(out, RunStatus::Thinking, None);
+            }
+            "agent_settled" => {
+                self.running = false;
+                let aborted = r["aborted"].as_bool().unwrap_or(false);
+                if let Some(e) = self.pending_error.take()
+                    && !aborted
+                {
+                    Self::notice(out, NoticeSeverity::Error, "turn failed", Some(e));
+                }
+                let detail = aborted.then(|| "interrupted".to_owned());
+                self.set_status(out, RunStatus::Idle, detail);
+            }
+            "message_start" => self.message_start(&r["message"]),
+            "message_end" => self.message_end(&r["message"], out),
+            "message_update" => self.message_update(&r["assistantMessageEvent"], out),
+            "tool_execution_start" => self.tool_start(r, out),
+            "tool_execution_update" => self.tool_update(r, out),
+            "tool_execution_end" => self.tool_end(r, out),
+            "compaction_start" => {
+                self.compactions += 1;
+                let id = format!("c{}", self.compactions);
+                Self::update(
+                    out,
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        id,
+                        CompactionStatus::InProgress,
+                    )),
+                );
+                self.set_status(out, RunStatus::Compacting, s("reason").map(str::to_owned));
+            }
+            "compaction_end" => self.compaction_end(r, out),
+            "auto_retry_start" => {
+                let detail = s("errorMessage").map(str::to_owned);
+                self.set_status(out, RunStatus::Retrying, detail);
+            }
+            "auto_retry_end" => {
+                if r["success"].as_bool() == Some(true) {
+                    self.set_status(out, RunStatus::Thinking, None);
+                } else {
+                    let e = s("finalError").unwrap_or("retries exhausted").to_owned();
+                    self.set_status(out, RunStatus::Error, Some(e));
+                }
+            }
+            "extension_error" => {
+                let title = format!("extension error in {}", s("event").unwrap_or("?"));
+                let desc = format!(
+                    "{}: {}",
+                    s("extensionPath").unwrap_or("?"),
+                    s("error").unwrap_or("")
+                );
+                Self::notice(out, NoticeSeverity::Error, title, Some(desc));
+            }
+            "session_info_changed" => {
+                let info = SessionInfoUpdate::new().title(s("name").map(str::to_owned));
+                Self::update(out, SessionUpdate::SessionInfoUpdate(info));
+            }
+            "extension_ui_request" => self.ui_request(r, at, out),
+            "response" => self.response(r, at, out),
+            // Known records with nothing to show: run/turn edges, queue echoes
+            // (the driver reads the queue from clear_queue), config changes.
+            "turn_start"
+            | "turn_end"
+            | "agent_end"
+            | "queue_update"
+            | "thinking_level_changed"
+            | "entry_appended"
+            | "bash_execution_update"
+            | "summarization_retry_scheduled"
+            | "summarization_retry_attempt_start"
+            | "summarization_retry_finished" => {}
+            _ => Self::event(out, AgentEvent::Raw(r.clone())),
+        }
+    }
+
+    fn message_start(&mut self, m: &Value) {
+        if m["role"] == "assistant" {
+            self.messages += 1;
+            self.message = Some(format!("m{}", self.messages));
+            if let (Some(p), Some(id)) = (m["provider"].as_str(), m["model"].as_str()) {
+                self.model = Some(format!("{p}/{id}"));
+            }
+        }
+    }
+
+    fn message_end(&mut self, m: &Value, out: &mut Vec<Decoded>) {
+        match m["role"].as_str() {
+            // User messages are emitted once, complete, from message_end.
+            Some("user") => {
+                self.messages += 1;
+                let chunk = ContentChunk::new(text_block(text_of(&m["content"])))
+                    .message_id(MessageId::new(format!("u{}", self.messages)));
+                Self::update(out, SessionUpdate::UserMessageChunk(chunk));
+            }
+            Some("assistant") => {
+                if m["stopReason"] == "error" {
+                    let e = m["errorMessage"]
+                        .as_str()
+                        .unwrap_or("provider error")
+                        .to_owned();
+                    self.pending_error = Some(e);
+                }
+                self.message = None;
+            }
+            // The session's system prompt, tool results (covered by tool
+            // events) and extension messages are not transcript text.
+            _ => {}
+        }
+    }
+
+    fn message_update(&mut self, e: &Value, out: &mut Vec<Decoded>) {
+        let msg = self.message.clone().map(MessageId::new);
+        match e["type"].as_str().unwrap_or_default() {
+            "text_delta" => {
+                let chunk = ContentChunk::new(text_block(e["delta"].as_str().unwrap_or("")))
+                    .message_id(msg);
+                Self::update(out, SessionUpdate::AgentMessageChunk(chunk));
+                self.set_status(out, RunStatus::Thinking, None);
+            }
+            "thinking_delta" => {
+                let chunk = ContentChunk::new(text_block(e["delta"].as_str().unwrap_or("")))
+                    .message_id(msg);
+                Self::update(out, SessionUpdate::AgentThoughtChunk(chunk));
+                self.set_status(out, RunStatus::Thinking, None);
+            }
+            "toolcall_start" => {
+                let id = e["id"].as_str().unwrap_or_default().to_owned();
+                let name = e["toolName"].as_str().unwrap_or("tool").to_owned();
+                // Arguments are still streaming: title with the bare name.
+                let desc = describe_pi(&name, &Value::Null, &self.cwd);
+                let meta = DemiMeta {
+                    tool_kind: desc.extra,
+                    ..Default::default()
+                };
+                let call = ToolCall::new(id.clone(), name.clone())
+                    .name(name.clone())
+                    .kind(desc.kind)
+                    .status(ToolCallStatus::Pending)
+                    .meta(with_meta(&meta));
+                self.tools.insert(
+                    id,
+                    Tool {
+                        name,
+                        args: Value::Null,
+                    },
+                );
+                Self::update(out, SessionUpdate::ToolCall(call));
+            }
+            "toolcall_end" => {
+                let call = &e["toolCall"];
+                let id = call["id"].as_str().unwrap_or_default().to_owned();
+                let args = call["arguments"].clone();
+                self.tool_args(
+                    &id,
+                    call["name"].as_str(),
+                    args,
+                    ToolCallStatus::Pending,
+                    out,
+                );
+            }
+            // Argument deltas and block edges carry nothing the final
+            // toolcall_end/message_end don't.
+            _ => {}
+        }
+    }
+
+    /// Records the tool's arguments and emits title, locations and diffs.
+    fn tool_args(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        args: Value,
+        status: ToolCallStatus,
+        out: &mut Vec<Decoded>,
+    ) {
+        let tool = self.tools.entry(id.to_owned()).or_insert_with(|| Tool {
+            name: name.unwrap_or("tool").to_owned(),
+            args: Value::Null,
+        });
+        tool.args = args.clone();
+        let desc = describe_pi(&tool.name, &args, &self.cwd);
+        let mut fields = ToolCallUpdateFields::new()
+            .kind(desc.kind)
+            .status(status)
+            .title(desc.title)
+            .locations(desc.locations)
+            .raw_input(args.clone());
+        let diffs = edit_diffs(&tool.name, &args);
+        if !diffs.is_empty() {
+            fields = fields.content(diffs);
+        }
+        Self::update(
+            out,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_owned(), fields)),
+        );
+    }
+
+    fn tool_start(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        let id = r["toolCallId"].as_str().unwrap_or_default().to_owned();
+        self.tool_args(
+            &id,
+            r["toolName"].as_str(),
+            r["args"].clone(),
+            ToolCallStatus::InProgress,
+            out,
+        );
+        self.set_status(
+            out,
+            RunStatus::Tool,
+            r["toolName"].as_str().map(str::to_owned),
+        );
+    }
+
+    fn tool_update(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        let id = r["toolCallId"].as_str().unwrap_or_default().to_owned();
+        let text = text_of(&r["partialResult"]["content"]);
+        if text.is_empty() {
+            return;
+        }
+        let fields = ToolCallUpdateFields::new().content(vec![text_content(text)]);
+        Self::update(
+            out,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
+        );
+    }
+
+    fn tool_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        let id = r["toolCallId"].as_str().unwrap_or_default().to_owned();
+        let failed = r["isError"].as_bool().unwrap_or(false);
+        let result = &r["result"];
+        let tool = self.tools.remove(&id);
+        let diffs = tool
+            .as_ref()
+            .map(|t| edit_diffs(&t.name, &t.args))
+            .unwrap_or_default();
+        let content = if !failed && !diffs.is_empty() {
+            diffs
+        } else {
+            let text = text_of(&result["content"]);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![text_content(text)]
+            }
+        };
+        let status = if failed {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        };
+        let fields = ToolCallUpdateFields::new()
+            .status(status)
+            .content(content)
+            .raw_output(result.clone());
+        Self::update(
+            out,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
+        );
+        if self.running {
+            self.set_status(out, RunStatus::Thinking, None);
+        }
+    }
+
+    fn compaction_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        let id = format!("c{}", self.compactions.max(1));
+        let update = if r["aborted"].as_bool() == Some(true) {
+            CompactionUpdate::new(id, CompactionStatus::Cancelled)
+        } else if let Some(summary) = r["result"]["summary"].as_str() {
+            CompactionUpdate::new(id, CompactionStatus::Completed)
+                .summary(vec![text_block(summary)])
+        } else {
+            let e = r["errorMessage"]
+                .as_str()
+                .unwrap_or("compaction failed")
+                .to_owned();
+            CompactionUpdate::new(id, CompactionStatus::Failed).error(e)
+        };
+        Self::update(out, SessionUpdate::CompactionUpdate(update));
+        let next = if self.running {
+            RunStatus::Thinking
+        } else {
+            RunStatus::Idle
+        };
+        self.set_status(out, next, None);
+    }
+
+    fn ui_request(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
+        let s = |k: &str| r[k].as_str();
+        let native = s("id").unwrap_or_default().to_owned();
+        let method = match s("method").unwrap_or_default() {
+            "select" => Method::Select,
+            "confirm" => Method::Confirm,
+            "input" => Method::Input,
+            "editor" => Method::Editor,
+            "notify" => {
+                let severity = match s("notifyType") {
+                    Some("warning") => NoticeSeverity::Warning,
+                    Some("error") => NoticeSeverity::Error,
+                    _ => NoticeSeverity::Info,
+                };
+                return Self::notice(out, severity, s("message").unwrap_or(""), None);
+            }
+            "setStatus" => {
+                let key = s("statusKey").unwrap_or_default().to_owned();
+                let text = s("statusText").filter(|t| !t.is_empty()).map(str::to_owned);
+                return Self::event(out, AgentEvent::StatusLine { key, text });
+            }
+            "setWidget" => {
+                let key = s("widgetKey").unwrap_or_default().to_owned();
+                let lines = r["widgetLines"].as_array().map(|ls| {
+                    ls.iter()
+                        .map(|l| l.as_str().unwrap_or_default().to_owned())
+                        .collect()
+                });
+                return Self::event(out, AgentEvent::Widget { key, lines });
+            }
+            // Terminal title and input-box prefill have no Demi surface.
+            "setTitle" | "set_editor_text" => return,
+            _ => return Self::event(out, AgentEvent::Raw(r.clone())),
+        };
+        let title = s("title").unwrap_or_default();
+        let options: Vec<String> = r["options"]
+            .as_array()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (message, schema) = match method {
+            Method::Select => (
+                title.to_owned(),
+                ElicitationSchema::new().property(
+                    ANSWER,
+                    StringPropertySchema::new().enum_values(options.clone()),
+                    true,
+                ),
+            ),
+            Method::Confirm => {
+                let message = match s("message") {
+                    Some(m) if !m.is_empty() => format!("{title}\n\n{m}"),
+                    _ => title.to_owned(),
+                };
+                (
+                    message,
+                    ElicitationSchema::new().property(ANSWER, BooleanPropertySchema::new(), true),
+                )
+            }
+            Method::Input => {
+                let p = StringPropertySchema::new().description(
+                    s("placeholder")
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned),
+                );
+                (
+                    title.to_owned(),
+                    ElicitationSchema::new().property(ANSWER, p, true),
+                )
+            }
+            Method::Editor => {
+                let p = StringPropertySchema::new().default_value(s("prefill").map(str::to_owned));
+                (
+                    title.to_owned(),
+                    ElicitationSchema::new().property(ANSWER, p, true),
+                )
+            }
+        };
+        let meta = DemiMeta {
+            multiline: (method == Method::Editor).then_some(true),
+            timeout_ms: r["timeout"].as_u64(),
+            ..Default::default()
+        };
+        let scope = ElicitationSessionScope::new(self.session_id.clone());
+        let request =
+            CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), message)
+                .meta(with_meta(&meta));
+        self.dialogs
+            .insert(native.clone(), Dialog { method, options });
+        Self::event(
+            out,
+            AgentEvent::InteractionOpen(InteractionRequest {
+                id: RequestId(format!("{}/{native}", self.agent_id)),
+                agent_id: self.agent_id.clone(),
+                created_at: at,
+                native_id: native,
+                body: RequestBody::Elicitation(request),
+            }),
+        );
+        self.set_status(out, RunStatus::WaitingInput, None);
+    }
+
+    fn response(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
+        let resp = PiResponse {
+            id: r["id"].as_str().map(str::to_owned),
+            command: r["command"].as_str().unwrap_or_default().to_owned(),
+            success: r["success"].as_bool().unwrap_or(false),
+            data: r["data"].clone(),
+            error: r["error"].as_str().map(str::to_owned),
+        };
+        if resp.success && resp.command == "get_session_stats" {
+            Self::event(out, AgentEvent::Usage(self.usage(&resp.data, at)));
+        }
+        if !resp.success {
+            let title = format!("pi rejected {}", resp.command);
+            Self::notice(out, NoticeSeverity::Warning, title, resp.error.clone());
+        }
+        out.push(Decoded::Response(resp));
+    }
+
+    fn usage(&self, d: &Value, at: Timestamp) -> UsageSnapshot {
+        let t = &d["tokens"];
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let c = &d["contextUsage"];
+        UsageSnapshot {
+            input: n(&t["input"]),
+            output: n(&t["output"]),
+            cache_read: n(&t["cacheRead"]),
+            cache_write: n(&t["cacheWrite"]),
+            cost_usd: d["cost"].as_f64(),
+            // Pi's percent is already in percent units.
+            context: c["contextWindow"].as_u64().map(|window| ContextUsage {
+                used: c["tokens"].as_u64(),
+                window,
+                percent: c["percent"].as_f64().map(|p| p as f32),
+                auto_compact_at: None,
+            }),
+            model: self.model.clone(),
+            at,
+        }
+    }
+
+    fn next_id(&mut self) -> String {
+        self.commands += 1;
+        format!("d{}", self.commands)
+    }
+
+    /// Encodes a command as stdin lines (no LF). Ids are `d<n>`.
+    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
+        let line = |v: Value| v.to_string();
+        let lines = match cmd {
+            // Always `prompt`: Pi ignores streamingBehavior when idle and
+            // rejects a busy prompt without it. `steer`/`follow_up` on an
+            // idle agent only queue (S3).
+            AgentCommand::Send { text, mode } => {
+                let behavior = match mode {
+                    SendMode::Auto | SendMode::Steer => "steer",
+                    SendMode::FollowUp => "followUp",
+                };
+                let id = self.next_id();
+                vec![line(
+                    json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": behavior}),
+                )]
+            }
+            // `abort` neither cancels a pending dialog nor runs queued
+            // follow-ups, so cancel dialogs and clear the queue first.
+            AgentCommand::Interrupt => {
+                let mut v: Vec<String> = std::mem::take(&mut self.dialogs)
+                    .into_keys()
+                    .map(|id| {
+                        line(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
+                    })
+                    .collect();
+                let (a, b) = (self.next_id(), self.next_id());
+                v.push(line(json!({"id": a, "type": "clear_queue"})));
+                v.push(line(json!({"id": b, "type": "abort"})));
+                v
+            }
+            AgentCommand::Compact { instructions } => {
+                let id = self.next_id();
+                let mut v = json!({"id": id, "type": "compact"});
+                if let Some(i) = instructions {
+                    v["customInstructions"] = json!(i);
+                }
+                vec![line(v)]
+            }
+            AgentCommand::SetModel { provider, model } => {
+                let id = self.next_id();
+                vec![line(
+                    json!({"id": id, "type": "set_model", "provider": provider, "modelId": model}),
+                )]
+            }
+            AgentCommand::SetThinking(level) => {
+                let id = self.next_id();
+                vec![line(
+                    json!({"id": id, "type": "set_thinking_level", "level": level}),
+                )]
+            }
+            AgentCommand::Respond {
+                native_id,
+                response,
+            } => vec![line(self.respond(native_id, response)?)],
+            AgentCommand::GetState => self.simple("get_state"),
+            AgentCommand::GetStats => self.simple("get_session_stats"),
+            AgentCommand::GetCommands => self.simple("get_commands"),
+            AgentCommand::GetMessages => self.simple("get_messages"),
+        };
+        Ok(lines)
+    }
+
+    fn simple(&mut self, kind: &str) -> Vec<String> {
+        let id = self.next_id();
+        vec![json!({"id": id, "type": kind}).to_string()]
+    }
+
+    fn respond(
+        &mut self,
+        native: &str,
+        response: &InteractionResponse,
+    ) -> Result<Value, EncodeError> {
+        let dialog = self
+            .dialogs
+            .get(native)
+            .ok_or_else(|| EncodeError::UnknownRequest(native.to_owned()))?;
+        let InteractionResponse::Elicitation(resp) = response else {
+            return Err(EncodeError::BadResponse(
+                "Pi dialogs take form answers".into(),
+            ));
+        };
+        let reply = match &resp.action {
+            ElicitationAction::Accept(accept) => {
+                let answer = accept.content.as_ref().and_then(|c| c.get(ANSWER));
+                let bad = |what: &str| EncodeError::BadResponse(format!("{what} for {native}"));
+                let answer = answer.ok_or_else(|| bad("missing answer"))?;
+                let answer = serde_json::to_value(answer)
+                    .map_err(|e| EncodeError::BadResponse(e.to_string()))?;
+                match dialog.method {
+                    Method::Confirm => {
+                        let b = answer.as_bool().ok_or_else(|| bad("expected a boolean"))?;
+                        json!({"type": "extension_ui_response", "id": native, "confirmed": b})
+                    }
+                    Method::Select => {
+                        let v = answer
+                            .as_str()
+                            .filter(|v| dialog.options.iter().any(|o| o == v));
+                        let v = v.ok_or_else(|| bad("expected one of the options"))?;
+                        json!({"type": "extension_ui_response", "id": native, "value": v})
+                    }
+                    Method::Input | Method::Editor => {
+                        let v = answer.as_str().ok_or_else(|| bad("expected text"))?;
+                        json!({"type": "extension_ui_response", "id": native, "value": v})
+                    }
+                }
+            }
+            _ => json!({"type": "extension_ui_response", "id": native, "cancelled": true}),
+        };
+        self.dialogs.remove(native);
+        Ok(reply)
+    }
+}
+
+/// ACP diffs from Pi `edit` (`edits[]`) and `write` arguments.
+fn edit_diffs(tool: &str, args: &Value) -> Vec<ToolCallContent> {
+    let Some(path) = args["path"].as_str() else {
+        return Vec::new();
+    };
+    match tool {
+        "edit" => args["edits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let new = e["newText"].as_str()?;
+                let old = e["oldText"].as_str().map(str::to_owned);
+                Some(ToolCallContent::Diff(Diff::new(path, new).old_text(old)))
+            })
+            .collect(),
+        "write" => args["content"]
+            .as_str()
+            .map(|c| vec![ToolCallContent::Diff(Diff::new(path, c))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}

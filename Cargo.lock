@@ -192,6 +192,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "demi-adapters"
+version = "0.1.0"
+dependencies = [
+ "demi-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "demi-protocol"
 version = "0.1.0"
 dependencies = [

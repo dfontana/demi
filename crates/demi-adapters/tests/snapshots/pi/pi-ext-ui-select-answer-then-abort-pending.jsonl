@@ -1,0 +1,33 @@
+{"event":{"type":"status_line","data":{"key":"mcp"}}}
+{"event":{"type":"status_line","data":{"key":"prompt-stash"}}}
+{"response":{"id":"r1","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Call the ask_user_question tool exactly once to ask me one single-choice question: 'Which color?' with options 'red' and 'blue'. Then reply with the chosen color only."},"messageId":"u1"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","title":"ask_user_question","name":"ask_user_question","_meta":{"demi":{"toolKind":"question"}}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","kind":"other","status":"pending","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","kind":"other","status":"in_progress","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"ask_user_question"}}}
+{"event":{"type":"interaction_open","data":{"id":"w1/c94a286a-b487-4bb1-9233-5f69808bff80","agentId":"w1","createdAt":5448,"nativeId":"c94a286a-b487-4bb1-9233-5f69808bff80","body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1","requestedSchema":{"type":"object","properties":{"answer":{"type":"string","enum":["1. red — Choose red.","2. blue — Choose blue.","3. Type something."]}},"required":["answer"]},"message":"[Color] Which color?"}}}}}
+{"event":{"type":"status","data":{"status":"waiting_input"}}}
+{"response":{"id":"r2","command":"get_state","success":true}}
+{"response":{"id":"r3","command":"get_state","success":true}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User has answered your questions: \"Which color?\"=\"blue\". You can now continue with the user's answers in mind."}}],"rawOutput":{"content":[{"type":"text","text":"User has answered your questions: \"Which color?\"=\"blue\". You can now continue with the user's answers in mind."}],"details":{"answers":[{"questionIndex":0,"question":"Which color?","kind":"option","answer":"blue"}],"cancelled":false}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"blue"},"messageId":"m3"}}}
+{"event":{"type":"status","data":{"status":"idle"}}}
+{"response":{"id":"r4","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Call the ask_user_question tool exactly once to ask me one single-choice question: 'Which color?' with options 'red' and 'blue'. Then reply with the chosen color only."},"messageId":"u4"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","title":"ask_user_question","name":"ask_user_question","_meta":{"demi":{"toolKind":"question"}}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","kind":"other","status":"pending","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","kind":"other","status":"in_progress","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"ask_user_question"}}}
+{"event":{"type":"interaction_open","data":{"id":"w1/48f5c3c5-e37a-4fd7-999a-ffef4dd2c780","agentId":"w1","createdAt":8940,"nativeId":"48f5c3c5-e37a-4fd7-999a-ffef4dd2c780","body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1","requestedSchema":{"type":"object","properties":{"answer":{"type":"string","enum":["1. red — Choose red.","2. blue — Choose blue.","3. Type something."]}},"required":["answer"]},"message":"[Color] Which color?"}}}}}
+{"event":{"type":"status","data":{"status":"waiting_input"}}}
+{"response":{"id":"r6","command":"get_state","success":true}}
+{"response":{"id":"r7","command":"get_state","success":true}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User declined to answer questions"}}],"rawOutput":{"content":[{"type":"text","text":"User declined to answer questions"}],"details":{"answers":[],"cancelled":true}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
+{"response":{"id":"r5","command":"abort","success":true}}
+{"event":{"type":"status_line","data":{"key":"mcp"}}}

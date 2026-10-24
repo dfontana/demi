@@ -1,0 +1,74 @@
+//! Replays every S3 recording in `fixtures/pi/` through the codec and
+//! compares the normalized output with `tests/snapshots/pi/<name>.jsonl`.
+//! Regenerate with `DEMI_UPDATE_SNAPSHOTS=1 cargo test -p demi-adapters`.
+
+use std::fs;
+use std::path::Path;
+
+use demi_adapters::pi::{Decoded, PiCodec};
+use demi_protocol::ids::{AgentId, Timestamp};
+use serde_json::{Value, json};
+
+fn normalized(d: &Decoded) -> Value {
+    match d {
+        Decoded::Event(e) => json!({"event": e}),
+        // Response payloads are the driver's business; keep the snapshot to
+        // the correlation fields.
+        Decoded::Response(r) => {
+            json!({"response": {"id": r.id, "command": r.command, "success": r.success}})
+        }
+    }
+}
+
+#[test]
+fn fixtures_match_snapshots() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixtures = root.join("../../fixtures/pi");
+    let snapshots = root.join("tests/snapshots/pi");
+    let update = std::env::var_os("DEMI_UPDATE_SNAPSHOTS").is_some();
+    if update {
+        fs::create_dir_all(&snapshots).unwrap();
+    }
+    let mut names: Vec<_> = fs::read_dir(&fixtures)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 5, "expected the five S3 recordings");
+
+    let mut stale = Vec::new();
+    for path in names {
+        let mut codec = PiCodec::new(AgentId::from("w1"), "s1", "/tmp/demi-spikes/s3/repo");
+        let mut out = String::new();
+        let mut raw = 0;
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            let rec: Value = serde_json::from_str(line).unwrap();
+            if rec["dir"] != "out" {
+                continue;
+            }
+            let at = Timestamp((rec["t"].as_f64().unwrap() * 1000.0) as u64);
+            let bytes = serde_json::to_vec(&rec["rec"]).unwrap();
+            for d in codec.decode(&bytes, at) {
+                if matches!(d, Decoded::Event(demi_protocol::event::AgentEvent::Raw(_))) {
+                    raw += 1;
+                }
+                out.push_str(&normalized(&d).to_string());
+                out.push('\n');
+            }
+        }
+        let name = path.file_name().unwrap();
+        assert_eq!(raw, 0, "{name:?}: every recorded Pi record is a known type");
+        let snap = snapshots.join(name);
+        if update {
+            fs::write(&snap, &out).unwrap();
+        }
+        if fs::read_to_string(&snap).unwrap_or_default() != out {
+            stale.push(name.to_owned());
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale snapshots {stale:?}; rerun with DEMI_UPDATE_SNAPSHOTS=1"
+    );
+}

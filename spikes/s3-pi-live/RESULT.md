@@ -1,6 +1,6 @@
 # S3: Pi live RPC, extension UI, zmx attach (Pi 1.2.0, zmx 0.8.1, Linux 6.19, 2026-10-23)
 
-Live model: `--model openai-codex/gpt-6-luna --thinking minimal`. All work in `/tmp/demi-spikes/s3/` (disposable jj repo `repo/`, raw logs `q*/`, isolated zmx via `ZMX_DIR=/tmp/demi-spikes/s3/zmx`). Scripts here use `pirpc.py` (LF-only reader, timestamped `{t,dir,rec}` log). Fixtures in `fixtures/` are scrubbed (`scrub_fixture.py`) and **pending owner review**.
+Live model: `--model openai-codex/gpt-6-luna --thinking minimal`. All work in `/tmp/demi-spikes/s3/` (disposable jj repo `repo/`, raw logs `q*/`, isolated zmx via `ZMX_DIR=/tmp/demi-spikes/s3/zmx`). Scripts here use `pirpc.py` (LF-only reader, timestamped `{t,dir,rec}` log). Fixtures were scrubbed (`scrub_fixture.py`) and now live in `fixtures/pi/` (moved for M1 ticket 05); the owner's final check is still outstanding.
 
 ## 1. Fresh session path — `q1_session_path.py`
 - `pi --mode rpc --session /x/new/agent.jsonl` uses **exactly that path**; `get_state.sessionFile` echoes it at once, even if the file and parent dir don't exist.

@@ -1,0 +1,91 @@
+{"response":{"id":"r1","command":"steer","success":true}}
+{"response":{"id":"r2","command":"get_state","success":true}}
+{"response":{"id":"r3","command":"get_state","success":true}}
+{"response":{"id":"r4","command":"get_state","success":true}}
+{"response":{"id":"r5","command":"follow_up","success":true}}
+{"response":{"id":"r6","command":"get_state","success":true}}
+{"response":{"id":"r7","command":"get_state","success":true}}
+{"response":{"id":"r8","command":"get_state","success":true}}
+{"response":{"id":"r9","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P1"},"messageId":"u1"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle steer: reply with exactly: S1"},"messageId":"u2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"m3"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"m3"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle follow-up: reply with exactly: F1"},"messageId":"u4"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"m5"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"m5"}}}
+{"event":{"type":"status","data":{"status":"idle"}}}
+{"response":{"id":"r10","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P2"},"messageId":"u6"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"m7"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"m7"}}}
+{"event":{"type":"status","data":{"status":"idle"}}}
+{"response":{"id":"r11","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"u8"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","title":"bash","name":"bash","kind":"execute"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"notice","severity":"warning","title":"pi rejected prompt","description":"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."}}}
+{"response":{"id":"r12","command":"prompt","success":false}}
+{"response":{"id":"r13","command":"prompt","success":true}}
+{"response":{"id":"r14","command":"prompt","success":true}}
+{"response":{"id":"r15","command":"steer","success":true}}
+{"response":{"id":"r16","command":"follow_up","success":true}}
+{"response":{"id":"r17","command":"get_state","success":true}}
+{"event":{"type":"usage","data":{"input":6838,"output":45,"cacheRead":2048,"cacheWrite":0,"costUsd":0.0007267800000000001,"context":{"used":2290,"window":272000,"percent":0.841911792755127},"model":"openai-codex/gpt-6-luna","at":14033}}}
+{"response":{"id":"r18","command":"get_session_stats","success":true}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply: X"},"messageId":"u10"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"X"},"messageId":"m11"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Steer: after the tool finishes, also say S2."},"messageId":"u12"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","title":"bash","name":"bash","kind":"execute"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"m14"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"m14"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Queued follow-up via prompt: reply with exactly: F2"},"messageId":"u15"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"m16"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"m16"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Follow-up: reply with exactly: F3"},"messageId":"u17"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"m18"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"3"},"messageId":"m18"}}}
+{"event":{"type":"status","data":{"status":"idle"}}}
+{"event":{"type":"usage","data":{"input":8057,"output":95,"cacheRead":12672,"cacheWrite":0,"costUsd":0.00097992,"context":{"used":2427,"window":272000,"percent":0.8922793865203857},"model":"openai-codex/gpt-6-luna","at":36615}}}
+{"response":{"id":"r19","command":"get_session_stats","success":true}}
+{"response":{"id":"r20","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"u19"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","title":"bash","name":"bash","kind":"execute"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"response":{"id":"r21","command":"steer","success":true}}
+{"response":{"id":"r22","command":"follow_up","success":true}}
+{"response":{"id":"r23","command":"clear_queue","success":true}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
+{"response":{"id":"r24","command":"abort","success":true}}
+{"response":{"id":"r25","command":"prompt","success":true}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"u22"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","title":"bash","name":"bash","kind":"execute"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
+{"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"response":{"id":"r26","command":"follow_up","success":true}}
+{"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
+{"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
+{"response":{"id":"r27","command":"abort","success":true}}
+{"response":{"id":"r28","command":"get_state","success":true}}
