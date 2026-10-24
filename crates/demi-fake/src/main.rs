@@ -1,0 +1,509 @@
+//! `demi-fake-pi`: a scripted stand-in for `pi --mode rpc` (M1 ticket 04).
+//!
+//! It reproduces the Pi RPC behaviour Demi depends on, as recorded in S3:
+//! - `prompt` starts a run when idle; when busy it needs `streamingBehavior`
+//!   (`steer` or `followUp`) and is otherwise rejected;
+//! - `steer` / `follow_up` only queue, even when idle;
+//! - `abort` ends the run (`stopReason: "error"`, then
+//!   `agent_settled{aborted:true}`) but does not cancel an open dialog: the
+//!   blocked tool waits for `extension_ui_response{cancelled:true}`; queued
+//!   follow-ups stay queued;
+//! - `clear_queue` returns the cleared texts;
+//! - the session file (`--session`) is written once the first user message
+//!   completes;
+//! - stdin EOF exits 0.
+//!
+//! Turns come from `$DEMI_FAKE_SCRIPT` (JSONL, one [`Turn`] per prompt), or
+//! from a prompt of the form `fake:{...}`; otherwise the reply echoes the
+//! prompt.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Notify, oneshot};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Turn {
+    reply: Option<String>,
+    thinking: Option<String>,
+    tools: Vec<ToolStep>,
+    /// Ends the turn with `stopReason: "error"`.
+    error: Option<String>,
+    /// The reply is streamed in this many deltas…
+    chunks: Option<usize>,
+    /// …with this delay before each one.
+    delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ToolStep {
+    name: String,
+    args: Value,
+    result: String,
+    is_error: bool,
+    ms: u64,
+    /// A dialog opened while the tool runs (like `ask_user_question`).
+    ask: Option<Ask>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Ask {
+    method: String,
+    title: String,
+    options: Vec<String>,
+    message: Option<String>,
+    placeholder: Option<String>,
+    prefill: Option<String>,
+    timeout: Option<u64>,
+}
+
+#[derive(Default)]
+struct State {
+    streaming: bool,
+    aborted: bool,
+    steering: VecDeque<String>,
+    follow_up: VecDeque<String>,
+    dialogs: HashMap<String, oneshot::Sender<Value>>,
+    messages: Vec<Value>,
+    script: VecDeque<Turn>,
+    session_file: Option<PathBuf>,
+    session_written: bool,
+    next_id: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+type Shared = Rc<RefCell<State>>;
+
+fn out(v: Value) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{v}");
+    let _ = o.flush();
+}
+
+fn respond(id: &Value, command: &str, data: Option<Value>) {
+    let mut v = json!({"type": "response", "command": command, "success": true});
+    if !id.is_null() {
+        v["id"] = id.clone();
+    }
+    if let Some(d) = data {
+        v["data"] = d;
+    }
+    out(v);
+}
+
+fn fail(id: &Value, command: &str, error: &str) {
+    let mut v = json!({"type": "response", "command": command, "success": false, "error": error});
+    if !id.is_null() {
+        v["id"] = id.clone();
+    }
+    out(v);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn usage(input: u64, output: u64) -> Value {
+    json!({"input": input, "output": output, "cacheRead": 0, "cacheWrite": 0, "totalTokens": input + output,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}})
+}
+
+fn queue_update(st: &State) {
+    out(json!({"type": "queue_update", "steering": st.steering, "followUp": st.follow_up}));
+}
+
+fn append_session(st: &mut State, message: &Value) {
+    let Some(path) = st.session_file.clone() else {
+        return;
+    };
+    let mut lines = String::new();
+    if !st.session_written {
+        st.session_written = true;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        lines.push_str(
+            &json!({"type": "session", "version": 3, "id": "fake-session", "timestamp": now_ms()})
+                .to_string(),
+        );
+        lines.push('\n');
+    }
+    lines.push_str(&json!({"type": "message", "message": message}).to_string());
+    lines.push('\n');
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path);
+    if let Ok(mut f) = file {
+        let _ = f.write_all(lines.as_bytes());
+    }
+}
+
+/// Sleeps unless the run is aborted first. Returns false when aborted.
+async fn pause(st: &Shared, wake: &Notify, ms: u64) -> bool {
+    if st.borrow().aborted {
+        return false;
+    }
+    if ms > 0 {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            _ = wake.notified() => {}
+        }
+    }
+    !st.borrow().aborted
+}
+
+fn next_turn(st: &mut State, prompt: &str) -> Turn {
+    if let Some(inline) = prompt.strip_prefix("fake:") {
+        return serde_json::from_str(inline).unwrap_or_else(|e| Turn {
+            error: Some(format!("bad fake directive: {e}")),
+            ..Turn::default()
+        });
+    }
+    st.script.pop_front().unwrap_or_else(|| Turn {
+        reply: Some(format!("ok: {prompt}")),
+        ..Turn::default()
+    })
+}
+
+/// One run: the prompt, then queued steering, then queued follow-ups.
+async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
+    out(json!({"type": "agent_start"}));
+    let mut input = Some(prompt);
+    while let Some(text) = input.take() {
+        if !turn(&st, &wake, &text).await {
+            break;
+        }
+        let mut s = st.borrow_mut();
+        input = s.steering.pop_front().or_else(|| s.follow_up.pop_front());
+        if input.is_some() {
+            queue_update(&s);
+        }
+    }
+    let aborted = {
+        let mut s = st.borrow_mut();
+        s.streaming = false;
+        std::mem::take(&mut s.aborted)
+    };
+    out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
+    out(json!({"type": "agent_settled", "aborted": aborted}));
+}
+
+/// Runs one scripted turn. Returns false when the run must stop.
+async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
+    let user = json!({"role": "user", "content": [{"type": "text", "text": prompt}], "timestamp": now_ms()});
+    out(json!({"type": "turn_start"}));
+    out(json!({"type": "message_start", "message": user}));
+    out(json!({"type": "message_end", "message": user}));
+    let script = {
+        let mut s = st.borrow_mut();
+        s.input_tokens += prompt.len() as u64;
+        s.messages.push(user.clone());
+        append_session(&mut s, &user);
+        next_turn(&mut s, prompt)
+    };
+
+    // Tool calls first, each in its own assistant message.
+    for (i, tool) in script.tools.iter().enumerate() {
+        let id = format!("call_{}_{}", st.borrow().messages.len(), i);
+        let call = json!({"type": "toolCall", "id": id, "name": tool.name, "arguments": tool.args});
+        let assistant = json!({"role": "assistant", "content": [call], "provider": "fake", "model": "fake-1",
+            "stopReason": "toolUse", "usage": usage(0, 0)});
+        out(
+            json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
+        );
+        out(
+            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 0, "id": id, "toolName": tool.name}}),
+        );
+        out(
+            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_end", "contentIndex": 0, "toolCall": call}}),
+        );
+        out(json!({"type": "message_end", "message": assistant}));
+        st.borrow_mut().messages.push(assistant);
+        out(
+            json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool.name, "args": tool.args}),
+        );
+
+        let mut result = tool.result.clone();
+        if let Some(ask) = &tool.ask {
+            result = dialog(st, ask).await;
+        }
+        let finished = pause(st, wake, tool.ms).await;
+        let is_error = tool.is_error || !finished;
+        if !finished {
+            result = "aborted".into();
+        }
+        let res = json!({"content": [{"type": "text", "text": result}], "details": {}});
+        out(
+            json!({"type": "tool_execution_end", "toolCallId": id, "toolName": tool.name, "result": res, "isError": is_error}),
+        );
+        let tool_msg = json!({"role": "toolResult", "toolCallId": id, "toolName": tool.name, "content": res["content"], "isError": is_error});
+        st.borrow_mut().messages.push(tool_msg);
+        if !finished || st.borrow().aborted {
+            return end_aborted(st);
+        }
+    }
+
+    out(
+        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
+    );
+    if let Some(t) = &script.thinking {
+        out(
+            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": t}}),
+        );
+    }
+    let reply = script.reply.clone().unwrap_or_default();
+    let chunks = script.chunks.unwrap_or(1).max(1);
+    let chars: Vec<char> = reply.chars().collect();
+    let size = chars.len().div_ceil(chunks).max(1);
+    for part in chars.chunks(size) {
+        if !pause(st, wake, script.delay_ms).await {
+            return end_aborted(st);
+        }
+        let delta: String = part.iter().collect();
+        out(
+            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": delta}}),
+        );
+    }
+    let mut s = st.borrow_mut();
+    s.output_tokens += reply.len() as u64;
+    let mut assistant = json!({"role": "assistant", "content": [{"type": "text", "text": reply}], "provider": "fake",
+        "model": "fake-1", "stopReason": "stop", "usage": usage(prompt.len() as u64, reply.len() as u64)});
+    if let Some(e) = &script.error {
+        assistant["stopReason"] = json!("error");
+        assistant["errorMessage"] = json!(e);
+    }
+    out(json!({"type": "message_end", "message": assistant}));
+    out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
+    s.messages.push(assistant.clone());
+    append_session(&mut s, &assistant);
+    script.error.is_none()
+}
+
+fn end_aborted(st: &Shared) -> bool {
+    let assistant = json!({"role": "assistant", "content": [], "provider": "fake", "model": "fake-1",
+        "stopReason": "error", "errorMessage": "This operation was aborted", "usage": usage(0, 0)});
+    out(json!({"type": "message_end", "message": assistant}));
+    out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
+    st.borrow_mut().messages.push(assistant);
+    false
+}
+
+/// Opens a dialog and waits for its response. `abort` does not cancel it.
+async fn dialog(st: &Shared, ask: &Ask) -> String {
+    let (tx, rx) = oneshot::channel();
+    let id = {
+        let mut s = st.borrow_mut();
+        s.next_id += 1;
+        let id = format!("ui-{}", s.next_id);
+        s.dialogs.insert(id.clone(), tx);
+        id
+    };
+    let mut req =
+        json!({"type": "extension_ui_request", "id": id, "method": ask.method, "title": ask.title});
+    match ask.method.as_str() {
+        "select" => req["options"] = json!(ask.options),
+        "confirm" => req["message"] = json!(ask.message.clone().unwrap_or_default()),
+        "input" => req["placeholder"] = json!(ask.placeholder.clone().unwrap_or_default()),
+        "editor" => req["prefill"] = json!(ask.prefill.clone().unwrap_or_default()),
+        _ => {}
+    }
+    if let Some(t) = ask.timeout {
+        req["timeout"] = json!(t);
+    }
+    out(req);
+    let answer = match ask.timeout {
+        Some(t) => tokio::time::timeout(Duration::from_millis(t), rx)
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => rx.await.ok(),
+    };
+    st.borrow_mut().dialogs.remove(&id);
+    match answer {
+        None => "timed out".into(),
+        Some(v) if v["cancelled"] == true => "cancelled".into(),
+        Some(v) if v.get("confirmed").is_some() => format!("confirmed: {}", v["confirmed"]),
+        Some(v) => format!("answer: {}", v["value"].as_str().unwrap_or_default()),
+    }
+}
+
+fn stats(st: &State) -> Value {
+    let total = st.input_tokens + st.output_tokens;
+    json!({
+        "sessionFile": st.session_file, "sessionId": "fake-session",
+        "userMessages": st.messages.iter().filter(|m| m["role"] == "user").count(),
+        "assistantMessages": st.messages.iter().filter(|m| m["role"] == "assistant").count(),
+        "totalMessages": st.messages.len(),
+        "tokens": {"input": st.input_tokens, "output": st.output_tokens, "cacheRead": 0, "cacheWrite": 0, "total": total},
+        "cost": 0.0,
+        "contextUsage": {"tokens": total, "contextWindow": 100_000, "percent": total as f64 / 1000.0},
+    })
+}
+
+fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
+    let Ok(cmd) = serde_json::from_slice::<Value>(line) else {
+        return out(
+            json!({"type": "response", "command": "parse", "success": false, "error": "Failed to parse command"}),
+        );
+    };
+    let id = cmd["id"].clone();
+    let kind = cmd["type"].as_str().unwrap_or_default();
+    let text = cmd["message"].as_str().unwrap_or_default().to_owned();
+    match kind {
+        "prompt" => {
+            let mut s = st.borrow_mut();
+            if !s.streaming {
+                s.streaming = true;
+                drop(s);
+                respond(&id, kind, Some(json!({"disposition": "started"})));
+                tokio::task::spawn_local(run(st.clone(), wake.clone(), text));
+                return;
+            }
+            match cmd["streamingBehavior"].as_str() {
+                Some("steer") => s.steering.push_back(text),
+                Some("followUp") => s.follow_up.push_back(text),
+                _ => {
+                    drop(s);
+                    return fail(
+                        &id,
+                        kind,
+                        "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+                    );
+                }
+            }
+            queue_update(&s);
+            drop(s);
+            respond(&id, kind, Some(json!({"disposition": "queued"})));
+        }
+        // Queue only, even when idle (S3).
+        "steer" | "follow_up" => {
+            let mut s = st.borrow_mut();
+            if kind == "steer" {
+                s.steering.push_back(text)
+            } else {
+                s.follow_up.push_back(text)
+            }
+            queue_update(&s);
+            drop(s);
+            respond(&id, kind, Some(json!({"disposition": "queued"})));
+        }
+        "abort" => {
+            let mut s = st.borrow_mut();
+            if s.streaming {
+                s.aborted = true;
+            }
+            drop(s);
+            wake.notify_waiters();
+            respond(&id, kind, None);
+        }
+        "clear_queue" => {
+            let mut s = st.borrow_mut();
+            let cleared = json!({"steering": std::mem::take(&mut s.steering), "followUp": std::mem::take(&mut s.follow_up)});
+            queue_update(&s);
+            drop(s);
+            respond(&id, kind, Some(cleared));
+        }
+        "get_state" => {
+            let s = st.borrow();
+            let data = json!({"model": {"id": "fake-1", "provider": "fake"}, "thinkingLevel": "minimal",
+                "isStreaming": s.streaming, "sessionFile": s.session_file, "sessionId": "fake-session",
+                "messageCount": s.messages.len(), "pendingMessageCount": s.steering.len() + s.follow_up.len()});
+            drop(s);
+            respond(&id, kind, Some(data));
+        }
+        "get_session_stats" => {
+            let data = stats(&st.borrow());
+            respond(&id, kind, Some(data));
+        }
+        "get_messages" => {
+            let data = json!({"messages": st.borrow().messages});
+            respond(&id, kind, Some(data));
+        }
+        "compact" => {
+            respond(&id, kind, Some(json!({"summary": "fake summary"})));
+            out(json!({"type": "compaction_start", "reason": "manual"}));
+            out(
+                json!({"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
+                "result": {"summary": "fake summary", "tokensBefore": 10}}),
+            );
+        }
+        "set_model" | "set_thinking_level" | "get_commands" => {
+            let data = (kind == "get_commands").then(|| json!({"commands": []}));
+            respond(&id, kind, data);
+        }
+        // Replies to unknown ids are silently ignored, like Pi.
+        "extension_ui_response" => {
+            let native = cmd["id"].as_str().unwrap_or_default();
+            if let Some(tx) = st.borrow_mut().dialogs.remove(native) {
+                let _ = tx.send(cmd.clone());
+            }
+        }
+        _ => fail(&id, kind, &format!("Unknown command: {kind}")),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let mut state = State {
+        session_file: arg("--session").map(PathBuf::from),
+        ..State::default()
+    };
+    if let Ok(path) = std::env::var("DEMI_FAKE_SCRIPT") {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("DEMI_FAKE_SCRIPT {path}: {e}"));
+        state.script = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad script line {l}: {e}")))
+            .collect();
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async move {
+        let st = Rc::new(RefCell::new(state));
+        let wake = Rc::new(Notify::new());
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match stdin.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line.last() == Some(&b'\n') {
+                        line.pop();
+                    }
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    handle(&st, &wake, &line);
+                }
+            }
+        }
+    });
+    // Stdin EOF: orderly shutdown, even with a dialog pending.
+    eprintln!("demi-fake-pi: stdin closed, exiting");
+}

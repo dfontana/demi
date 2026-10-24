@@ -200,6 +200,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "demi-fake"
+version = "0.1.0"
+dependencies = [
+ "demi-adapters",
+ "demi-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "demi-protocol"
 version = "0.1.0"
 dependencies = [
