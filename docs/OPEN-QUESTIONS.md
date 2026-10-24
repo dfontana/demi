@@ -2,6 +2,28 @@
 
 Only decisions that are yours to make: preference, policy, authorization or scope. Reply by number ("Q23: a") inline or in chat; answers get folded into DESIGN.md. Engineering choices we'll make ourselves are listed under **Defaults**; object to any by its letter. The Defaults were reviewed one by one on 2026-10-24. Evidence for Round 2 is in the spike results (`spikes/*/RESULT.md`) and [REFERENCE.md](REFERENCE.md).
 
+## 0a. Round 5 answered in chat 2026-10-24 (folded into DESIGN.md)
+
+Open questions:
+- **Q38 subagent base:** an agent spawned from inside a Demi workspace starts from that workspace's `@`; everything else from `trunk()`; an explicit base wins.
+- **Q15 git-only repos:** always offer `jj git init --colocate` first (never without a yes); on no, use a git worktree.
+- **Q16 integrations:** kitty only, behind a terminal strategy so other terminals can be added later.
+- **Q18 machines:** remote hosts soon: M5, right after M4. Each host keeps its own daemon and state.
+- **Q19 adopting outside sessions:** never.
+- **Q20 ACP agents:** later, only once one is actually used; hide attach for agents with no TUI (gap 18).
+- **Q21 name:** keep `demi` / `demid` / `demi-bridge`.
+- **Q22 old jj state:** forget the `mvp-*` workspaces (done; directories left on disk) and abandon `wzoqpvnp`. **Not done:** `wzoqpvnp` is the parent of the reset revision and is checked out in the original `~/code/demi` workspace, so abandoning it would move the whole reset and M1 history onto the commit before it and could cause conflicts. **Q22a (owner): keep it** as the reset's base; nothing changes.
+
+Design gaps (DESIGN §14):
+- **Gap 28 rate limits:** a configurable pattern list on Pi's final retry error (429, rate limit, usage limit, quota); Claude `rate_limit_event` rejected.
+- **Gap 29 MCP inherit:** `demi-bridge` reuses the shared child-environment registry and the `mcp` extension's snapshot handoff; no extension change.
+- **Gap 13 bridge loading:** `--extension <path>` on every Pi launch Demi makes; `~/.pi` untouched.
+- **Gap 14 `--mcp` flag:** exactly the named servers, saved state ignored; unknown names warn and are skipped.
+- **Gap 17 Claude residuals:** M4 live fixture recording pre-authorized on S4 terms (Haiku, low effort, about $0.10; owner checks fixtures before commit).
+- **Gap 24 C compiler:** accepted for `helix-core`.
+- **Gap 20 Claude attach with background tasks:** wait for the turn, then warn and offer attach anyway / keep waiting / interrupt.
+- **Gap 3 Claude session drift:** per-process `SessionStart` hook plus `claude agents --json`.
+
 ## 0. Rounds 3–4 answered in chat 2026-10-24 (folded into DESIGN.md)
 
 - **Q35 director answers:** the director answers what it knows and escalates the rest; left to the model via its prompt, no hard gate.
@@ -23,7 +45,7 @@ Only decisions that are yours to make: preference, policy, authorization or scop
 - **Q23 systemd teardown:** accept and document the risk; no Linux-only wrapper. A `.service` launch or stopped `.scope` can still kill agents.
 - **Q24 editor:** real Helix behavior is authoritative; the Pi extension was best-effort. S6's 58 passing tests do not establish full Helix compliance: M1 must record/rewrite the divergent Pi-spec cases.
 - **Q25 rendering:** no vendored code; use pinned crates. Prefer `merman`; only markdown and diff rendering are needed. About 90% of tool calls should be one-line rows; mouse/Enter expands details, and attaching gives full detail. S5b findings are folded in; see [result](../spikes/s5b-render-pinned/RESULT.md) and [survey](../spikes/s5b-render-pinned/SURVEY.md).
-- **Q26 fixtures:** conditional permission to retain the original 5 Pi and 13 Claude scrubbed recordings, only if paths, user, environment and secrets are fake/absent. A recorded scrub/audit check noted `/home/USER` and `user@example.invalid` replacements and redacted selected fields; it is not proof that every payload is secret-free. Connector/MCP server names and other payloads remain subject to review. The owner's final pre-commit review is still required; this is not blanket approval of the docs or fixtures.
+- **Q26 fixtures:** conditional permission to retain the original 5 Pi and 13 Claude scrubbed recordings, only if paths, user, environment and secrets are fake/absent. A recorded scrub/audit check noted `/home/USER` and `user@example.invalid` replacements and redacted selected fields; it is not proof that every payload is secret-free. Connector/MCP server names and other payloads remain subject to review. **Final check done:** the owner approved committing the recordings on 2026-10-24.
 - **Q27 S4 leftovers:** leave them.
 - **Q28 real-Mac run:** yes, required **last, before M1 exit**. It remains unverified; remind the owner.
 - **Q29 capacity:** machines have ≥ 24 GB RAM; use 8 global agents, 4 per Claude account, 3 writers per repo, and park idle workers after 20 minutes.
@@ -37,27 +59,15 @@ Only decisions that are yours to make: preference, policy, authorization or scop
 - **Stack:** Rust core + thin TS `demi-bridge`; the shim is native Rust; the renderer draws Demi's own normalized items.
 - **Q1 live calls:** authorized for S3 (Pi, Luna) and S4 (Claude, Haiku), minimal thinking, subscription billing. Done.
 - **Q2 policy:** personal-only.
-- **Q3 logs:** dirs 0700; per-launch logs pruned on remove or after 30 days; fixtures only from disposable repos and scrubbed. The original 5 Pi + 13 Claude fixtures may be retained conditionally (Q26), but owner review is required before commit.
+- **Q3 logs:** dirs 0700; per-launch logs pruned on remove or after 30 days; fixtures only from disposable repos and scrubbed. The original 5 Pi + 13 Claude fixtures are retained and approved for commit (Q26, 2026-10-24).
 - **Q4 lifetime:** affected agents stay `interrupted`, with **Resume / Resume all** plus a "continue, re-check state first" message if mid-turn (DESIGN §4). No OS-specific fixes such as linger.
 - **Q5 base:** `trunk()` of the target repo; dispatch can pass any revset.
 - **Q6 attach:** zmx required. The TUI shows transcripts, tool rendering and the inbox; full interaction via inline-suspend attach (kitty tab as the alternate); most steering through the director; no PTY preview.
 - **Q7 macOS:** equally first-class; development on Linux; no hand-written OS-specific code; cross-Unix crates. Q23's systemd limitation is accepted; the real-Mac check is still due before M1 exit (Q28).
 
-## 3. Still open: needed before a later milestone
+## 3. Still open
 
-**Before M3 (review):**
-- **Q15 · Git-only repos.** Do you dispatch into git-only repos often? Options: (a) Demi runs `jj git init --colocate` there on first dispatch; (b) git worktree fallback; (c) `shared` mode only, no isolation.
-  *Rec: (b), plus a one-key offer of (a). Never colocate without asking.*
-- **Q16 · Integrations beyond kitty, zmx, helix and hunk.** Other terminals (Ghostty, WezTerm on macOS?), editors or diff viewers you want first-class shortcuts for?
-  *Rec: kitty-specific shortcuts only; everything else through configurable `$EDITOR`/terminal/diff commands.*
-
-## 4. Later / nice to know
-
-- **Q18 · More than one machine?** Do you run agents on several machines (desktop + laptop, a remote box)? Should state follow you, or is each host independent? *Rec: independent per host; remote agents later via a remote `demid` over SSH.*
-- **Q19 · Adopt sessions started outside Demi** (plain Pi sessions, `claude --bg`)? S4: `--bg --resume` of a session a `-p` child holds silently forks it, and `-p --resume` of a running bg session is refused. *Rec: later; `--bg` discovery only.*
-- **Q20 · Codex, OpenCode, Gemini or Cursor workers** (ACP types are now Demi's vocabulary, so an ACP adapter is mostly pass-through). Does any of them matter to you? *Rec: build the ACP adapter only when you actually use one.*
-- **Q21 · Name.** Keep `demi` / `demid`? *Rec: keep.*
-- **Q22 · Old jj state** in the original checkout: the uncommitted Codex-auth/Rig-ticket revision (`wzoqpvnp`) and the stale `mvp-*` workspaces. *Rec: forget `mvp-*`; keep or abandon `wzoqpvnp` as you like. Nobody has touched them.*
+None. Every question and design gap needing an owner decision was answered on 2026-10-24 (Round 5, above). New questions go here as they come up.
 
 ## Defaults (reviewed by the owner 2026-10-24)
 

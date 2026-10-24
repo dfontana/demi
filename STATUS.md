@@ -40,7 +40,31 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
 
 **Limitations.** An unknown ACP `sessionUpdate` tag fails decoding of the whole event, so clients must match the daemon's protocol version (`hello` checks it). The daemon API beyond `hello` arrives with ticket 06. The exported schema is 139 KB, mostly ACP.
 
-**Next action.** Ticket 06 (`demid` core) is unblocked and next; tickets 09 (render) and 10 (editor) are independent. Remind the owner: fixtures still need a final check, and the real-Mac run comes last, before M1 exit.
+**Fixtures approved (2026-10-24).** The owner approved committing the recorded Pi and Claude sessions (Q26); all 18 are already in the tree (5 Pi in `fixtures/pi/`, 13 Claude in `spikes/s4-claude-live/fixtures/`).
+
+**Design review against tickets 01–07 (2026-10-24).** All design docs were checked against the code. Nothing found argues against the direction: the pure-reducer codec decoded every recorded Pi record with no `Raw` fallback; ACP's schema types needed only five `_meta.demi` fields; colocated jj workspaces work as specified; the shim port held. Findings, folded into DESIGN:
+- **Changes the ticket 06 plan.**
+  - Daemon restart must replay each live launch's log **from seq 1**, not from `last_seq + 1`: open dialogs, open tool calls, message ids and the held assistant error exist only in the codec's state (§4).
+  - Pi has no "dialog closed" event, so answers and cancels exist only on the stdin side. Recommended and adopted: the shim also logs the stdin lines it writes, giving one ordered log of both directions (§4 Log). This supersedes the earlier idea of a separate `daemon_events` table, which couldn't order an answer against stdout records.
+  - The shim log has no timestamps, so a replay would re-stamp old events with the replay time. Records get a receive time (`<seq>\t<dir>\t<unix ms>\t<line>`).
+  - `Cursor` needs an `idx`, because one record can decode to several events (§5).
+  - Pi dialog `timeout`s resolve silently inside Pi; demid must expire them at the deadline, or the inbox keeps a dead request (§7).
+- **New gaps (§14).** 28: no rule yet for when an agent counts as rate-limited (Q9). 29: MCP `inherit` for a Pi director needs a readback from the owner's `mcp` extension that Q12 allows. 30: default base for a subagent spawned from inside a workspace (new Q38).
+- **Stale text fixed.**
+  - §3 crate table.
+  - §5 `SpawnSpec`: dropped `mcp_snapshot` (superseded by Q12's `--mcp` flag) and `permission_mode` (Q17: always auto).
+  - §5 `AgentRow`, and the undefined send mode `new`.
+  - §6 adapter trait sketch, now matching `PiCodec` and `AgentCommand`.
+  - §7: summarizes the implemented vocabulary, and removes `answerable_by`, which contradicted Q35.
+  - §8 "MCP snapshot" env.
+  - §9: the pinned base commit, when `--colocate` applies, and diffs run inside the workspace.
+  - §14 gap 11.
+  - REFERENCE's ACP-crate and highlighting rows.
+  - README status.
+
+**Round 5 (2026-10-24).** The owner answered every open question and every §14 gap that needed a decision: Q38, Q15, Q16, Q18 (remote hosts become M5), Q19 (never adopt), Q20, Q21, Q22, and gaps 3, 13, 14, 17 (M4 live recording pre-authorized), 20, 24, 28 and 29. All are folded into DESIGN and listed in OPEN-QUESTIONS. Q22: the four `mvp-*` jj workspaces were forgotten (directories left on disk); abandoning `wzoqpvnp` was not done because it is the reset's parent; the owner then chose to keep it (Q22a).
+
+**Next action.** Ticket 06 (`demid` core) with the additions above (M1.md); tickets 09 (render) and 10 (editor) are independent. Remind the owner: the real-Mac run comes last, before M1 exit.
 
 ## Earlier: design/research reconciliation
 

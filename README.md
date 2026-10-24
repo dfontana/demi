@@ -9,8 +9,9 @@
 
 Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary) plus a thin TypeScript Pi extension, and it targets Linux and macOS only.
 
-**Status:** design reset. There is no product code yet. Read, in order:
+**Status:** milestone M1 (Pi core, human-driven) in progress: protocol types, shim, Pi codec, fake Pi and jj workspaces are done; the daemon, CLI, renderer, editor and TUI are not built yet. Read, in order:
 1. [STATUS.md](STATUS.md)
-2. [docs/DESIGN.md](docs/DESIGN.md)
-3. [docs/REFERENCE.md](docs/REFERENCE.md)
-4. [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md)
+2. [docs/M1.md](docs/M1.md)
+3. [docs/DESIGN.md](docs/DESIGN.md)
+4. [docs/REFERENCE.md](docs/REFERENCE.md)
+5. [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md)
