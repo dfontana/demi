@@ -38,7 +38,7 @@ fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 pub struct Opts {
     pub dir: PathBuf,
     pub id: String,
-    pub launch: u64,
+    pub launch: u32,
     pub linger: Duration,
     pub argv: Vec<String>,
 }

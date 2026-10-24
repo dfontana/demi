@@ -54,7 +54,7 @@ impl Fake {
             stdin: child.stdin.take(),
             child,
             rx,
-            codec: PiCodec::new(AgentId::from("f"), "s", "/repo"),
+            codec: PiCodec::new(AgentId::from("f"), 1, "s", "/repo"),
             seen: Vec::new(),
         }
     }
@@ -230,13 +230,21 @@ fn abort_ends_the_run_and_leaves_follow_ups_queued() {
     f.send(json!({"id": "fu", "type": "follow_up", "message": "later"}));
     f.until("first delta", |v| v["type"] == "message_update");
     f.send(json!({"id": "a", "type": "abort"}));
-    f.response("a");
     let end = f.until("aborted message", |v| {
         v["type"] == "message_end" && v["message"]["role"] == "assistant"
     });
     assert_eq!(end["message"]["stopReason"], "error");
     assert_eq!(end["message"]["errorMessage"], "This operation was aborted");
+    // The partial text streamed before the abort is kept.
+    assert!(
+        !end["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(f.settled()["aborted"], true);
+    // Pi answers abort only once the session is idle.
+    f.response("a");
     assert_eq!(f.user_texts().len(), 1, "the queued follow-up did not run");
 
     f.send(json!({"id": "c", "type": "clear_queue"}));
@@ -270,14 +278,14 @@ fn dialogs_answer_and_abort_does_not_cancel_them() {
     let req = f.until("dialog", |v| v["type"] == "extension_ui_request");
     assert_eq!(req["method"], "input");
     f.send(json!({"id": "a", "type": "abort"}));
-    f.response("a");
     f.send(json!({"id": "s", "type": "get_state"}));
     assert_eq!(f.response("s")["data"]["isStreaming"], true);
-    f.quiet(200, |v| v["type"] == "agent_settled");
+    f.quiet(200, |v| v["type"] == "agent_settled" || v["id"] == "a");
     f.send(json!({"type": "extension_ui_response", "id": req["id"], "cancelled": true}));
     let end = f.until("tool end", |v| v["type"] == "tool_execution_end");
     assert_eq!(end["isError"], true);
     assert_eq!(f.settled()["aborted"], true);
+    f.response("a");
     f.close();
 }
 
@@ -293,8 +301,9 @@ fn dialog_timeout_compaction_and_unknown_commands() {
     f.settled();
 
     f.send(json!({"id": "c", "type": "compact"}));
-    f.response("c");
     f.until("compaction", |v| v["type"] == "compaction_end");
+    // The response carries the result, so it follows compaction_end.
+    assert_eq!(f.response("c")["data"]["firstKeptEntryId"], "e1");
 
     f.send(json!({"id": "u", "type": "frobnicate"}));
     assert_eq!(f.response("u")["success"], false);
@@ -323,4 +332,37 @@ fn stdin_close_with_a_pending_dialog_exits_cleanly() {
     f.send(prompt("p", &format!("fake:{turn}")));
     f.until("dialog", |v| v["type"] == "extension_ui_request");
     assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn busy_steering_lands_after_the_tool_batch() {
+    let mut f = Fake::start(None, None);
+    let turn = json!({"tools": [{"name": "bash", "args": {"command": "sleep"}, "result": "done", "ms": 300}], "reply": "FIRST"});
+    f.send(prompt("p", &format!("fake:{turn}")));
+    f.until("tool start", |v| v["type"] == "tool_execution_start");
+    // Any streamingBehavior other than followUp is treated as steer.
+    f.send(
+        json!({"id": "s", "type": "prompt", "message": "steered", "streamingBehavior": "bogus"}),
+    );
+    assert_eq!(f.response("s")["data"]["disposition"], "queued");
+    f.settled();
+    let texts: Vec<String> = f
+        .seen
+        .iter()
+        .filter(|v| {
+            v["type"] == "message_update" && v["assistantMessageEvent"]["type"] == "text_delta"
+        })
+        .map(|v| {
+            v["assistantMessageEvent"]["delta"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        !texts.contains(&"FIRST".to_owned()),
+        "the steer preempted the scripted reply: {texts:?}"
+    );
+    assert_eq!(f.user_texts()[1], "steered");
+    f.close();
 }

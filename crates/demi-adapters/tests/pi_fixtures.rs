@@ -39,7 +39,7 @@ fn fixtures_match_snapshots() {
 
     let mut stale = Vec::new();
     for path in names {
-        let mut codec = PiCodec::new(AgentId::from("w1"), "s1", "/tmp/demi-spikes/s3/repo");
+        let mut codec = PiCodec::new(AgentId::from("w1"), 1, "s1", "/tmp/demi-spikes/s3/repo");
         let mut out = String::new();
         let mut raw = 0;
         for line in fs::read_to_string(&path).unwrap().lines() {

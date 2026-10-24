@@ -71,6 +71,8 @@ struct Ask {
 struct State {
     streaming: bool,
     aborted: bool,
+    /// `abort` replies wait until the run settles (Pi `rpc-commands.md`).
+    abort_replies: Vec<Value>,
     steering: VecDeque<String>,
     follow_up: VecDeque<String>,
     dialogs: HashMap<String, oneshot::Sender<Value>>,
@@ -194,13 +196,19 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
             queue_update(&s);
         }
     }
-    let aborted = {
+    let (aborted, replies) = {
         let mut s = st.borrow_mut();
         s.streaming = false;
-        std::mem::take(&mut s.aborted)
+        (
+            std::mem::take(&mut s.aborted),
+            std::mem::take(&mut s.abort_replies),
+        )
     };
     out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
     out(json!({"type": "agent_settled", "aborted": aborted}));
+    for id in replies {
+        respond(&id, "abort", None);
+    }
 }
 
 /// Runs one scripted turn. Returns false when the run must stop.
@@ -254,8 +262,16 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         let tool_msg = json!({"role": "toolResult", "toolCallId": id, "toolName": tool.name, "content": res["content"], "isError": is_error});
         st.borrow_mut().messages.push(tool_msg);
         if !finished || st.borrow().aborted {
-            return end_aborted(st);
+            return end_aborted(st, None);
         }
+    }
+    // Pi delivers steering after the current tool batch, before the model
+    // answers; the run loop takes it as the next input.
+    if !script.tools.is_empty() && !st.borrow().steering.is_empty() {
+        out(
+            json!({"type": "turn_end", "message": {"role": "assistant", "content": []}, "toolResults": []}),
+        );
+        return true;
     }
 
     out(
@@ -270,11 +286,13 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     let chunks = script.chunks.unwrap_or(1).max(1);
     let chars: Vec<char> = reply.chars().collect();
     let size = chars.len().div_ceil(chunks).max(1);
+    let mut sent = String::new();
     for part in chars.chunks(size) {
         if !pause(st, wake, script.delay_ms).await {
-            return end_aborted(st);
+            return end_aborted(st, Some(sent));
         }
         let delta: String = part.iter().collect();
+        sent.push_str(&delta);
         out(
             json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": delta}}),
         );
@@ -294,8 +312,19 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     script.error.is_none()
 }
 
-fn end_aborted(st: &Shared) -> bool {
-    let assistant = json!({"role": "assistant", "content": [], "provider": "fake", "model": "fake-1",
+/// Ends an aborted turn. `partial` is the text already streamed in an open
+/// assistant message; `None` means no assistant message is open yet.
+fn end_aborted(st: &Shared, partial: Option<String>) -> bool {
+    let content = match &partial {
+        Some(t) if !t.is_empty() => json!([{"type": "text", "text": t}]),
+        _ => json!([]),
+    };
+    if partial.is_none() {
+        out(
+            json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
+        );
+    }
+    let assistant = json!({"role": "assistant", "content": content, "provider": "fake", "model": "fake-1",
         "stopReason": "error", "errorMessage": "This operation was aborted", "usage": usage(0, 0)});
     out(json!({"type": "message_end", "message": assistant}));
     out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
@@ -375,8 +404,9 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
                 return;
             }
             match cmd["streamingBehavior"].as_str() {
-                Some("steer") => s.steering.push_back(text),
+                // Pi treats any streamingBehavior other than followUp as steer.
                 Some("followUp") => s.follow_up.push_back(text),
+                Some(_) => s.steering.push_back(text),
                 _ => {
                     drop(s);
                     return fail(
@@ -404,12 +434,16 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
         }
         "abort" => {
             let mut s = st.borrow_mut();
-            if s.streaming {
-                s.aborted = true;
+            if !s.streaming {
+                drop(s);
+                return respond(&id, kind, None);
             }
+            // The reply waits for agent_settled, which a dialog-blocked tool
+            // delays until the dialog is answered or cancelled.
+            s.aborted = true;
+            s.abort_replies.push(id);
             drop(s);
             wake.notify_waiters();
-            respond(&id, kind, None);
         }
         "clear_queue" => {
             let mut s = st.borrow_mut();
@@ -435,12 +469,14 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             respond(&id, kind, Some(data));
         }
         "compact" => {
-            respond(&id, kind, Some(json!({"summary": "fake summary"})));
+            let result = json!({"summary": "fake summary", "firstKeptEntryId": "e1", "tokensBefore": 10,
+                "estimatedTokensAfter": 2, "details": {}});
             out(json!({"type": "compaction_start", "reason": "manual"}));
             out(
                 json!({"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
-                "result": {"summary": "fake summary", "tokensBefore": 10}}),
+                "result": result}),
             );
+            respond(&id, kind, Some(result));
         }
         "set_model" | "set_thinking_level" | "get_commands" => {
             let data = (kind == "get_commands").then(|| json!({"commands": []}));
@@ -494,9 +530,6 @@ fn main() {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     if line.last() == Some(&b'\n') {
-                        line.pop();
-                    }
-                    if line.last() == Some(&b'\r') {
                         line.pop();
                     }
                     handle(&st, &wake, &line);

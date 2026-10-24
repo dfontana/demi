@@ -500,3 +500,25 @@ fn path_limits_and_runtime_dir_checks() {
     let (ok, out) = env.start_with("o", &env.dir("o"), &open_rt, &[], "exit 0");
     assert!(!ok && out.contains("must be a 0700 directory"), "{out}");
 }
+
+#[test]
+fn eviction_mid_write_does_not_tear_stdin_lines() {
+    let env = Env::new();
+    // The child starts reading only after a second, so a 200 KiB line fills
+    // the pipe and the write is still in flight when the next client evicts.
+    let shim = env.start("w", &[], &format!("sleep 1; {ECHO}"));
+    let big = "x".repeat(200 * 1024);
+    let mut c1 = Client::connect(&shim.sock);
+    c1.send(json!({"op": "write", "line": big}));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut c2 = Client::connect(&shim.sock);
+    assert_eq!(c2.req(json!({"op": "write", "line": "small"}))["ok"], true);
+    c2.req(json!({"op": "read", "from": 1}));
+    let recs = c2.records(2);
+    assert_eq!(recs[0].1.len(), big.len());
+    assert!(recs[0].1.iter().all(|&b| b == b'x'));
+    assert_eq!(recs[1], (2, b"small".to_vec()));
+    c2.req(json!({"op": "close_stdin"}));
+    c2.until_exit();
+    c2.req(json!({"op": "ack_exit"}));
+}

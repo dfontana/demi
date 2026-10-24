@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fsutil::private_dir;
 use crate::log::Log;
@@ -25,11 +25,16 @@ const CHUNK: usize = 64 * 1024;
 /// Grandchildren may hold stdout open after the child exits.
 const EOF_GRACE: Duration = Duration::from_secs(5);
 
+/// A line for the harness and where to report the write's result.
+type StdinTx = mpsc::UnboundedSender<(Vec<u8>, oneshot::Sender<io::Result<()>>)>;
+
 struct Shared {
     log: Mutex<Log>,
     reader: File,
     bump: watch::Sender<u64>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// Lines for the harness's stdin. A dedicated task owns the pipe, so a
+    /// write finishes whole even if the requesting client is evicted.
+    stdin: Mutex<Option<StdinTx>>,
     child: i32,
     client: Mutex<Option<tokio::task::AbortHandle>>,
     diag: Mutex<File>,
@@ -161,7 +166,7 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
         log: Mutex::new(log),
         reader,
         bump: watch::channel(0).0,
-        stdin: tokio::sync::Mutex::new(child.stdin.take()),
+        stdin: Mutex::new(child.stdin.take().map(stdin_writer)),
         child: child_pid,
         client: Mutex::new(None),
         diag: Mutex::new(diag),
@@ -247,10 +252,34 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
     Ok(())
 }
 
+fn stdin_writer(
+    mut w: ChildStdin,
+) -> mpsc::UnboundedSender<(Vec<u8>, oneshot::Sender<io::Result<()>>)> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Vec<u8>, oneshot::Sender<io::Result<()>>)>();
+    tokio::spawn(async move {
+        // Ends, closing the pipe, when every sender is dropped (close_stdin).
+        while let Some((line, done)) = rx.recv().await {
+            let r = w.write_all(&line).await;
+            let failed = r.is_err();
+            let _ = done.send(r);
+            if failed {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 async fn accept_loop(sh: Arc<Shared>, l: UnixListener, uid: u32) {
     loop {
-        let Ok((s, _)) = l.accept().await else {
-            continue;
+        let s = match l.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                // e.g. EMFILE: back off instead of spinning.
+                sh.diag(&format!("accept: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         };
         // SO_PEERCRED on Linux, getpeereid on macOS, both inside tokio.
         match s.peer_cred() {
@@ -365,16 +394,25 @@ async fn handle(
             let Some(line) = req["line"].as_str().filter(|l| !l.contains('\n')) else {
                 return fail("line must be a string without LF".into());
             };
-            let mut g = sh.stdin.lock().await;
-            match g.as_mut() {
-                Some(w) if !exited => match w.write_all(format!("{line}\n").as_bytes()).await {
-                    Ok(()) => (json!({"ok": true, "op": op}), false),
-                    Err(e) => {
-                        *g = None;
-                        fail(e.to_string())
-                    }
-                },
-                _ => fail("stdin closed".into()),
+            let tx = if exited {
+                None
+            } else {
+                sh.stdin.lock().unwrap().clone()
+            };
+            let Some(tx) = tx else {
+                return fail("stdin closed".into());
+            };
+            let (done, result) = oneshot::channel();
+            if tx.send((format!("{line}\n").into_bytes(), done)).is_err() {
+                return fail("stdin closed".into());
+            }
+            match result.await {
+                Ok(Ok(())) => (json!({"ok": true, "op": op}), false),
+                Ok(Err(e)) => {
+                    *sh.stdin.lock().unwrap() = None;
+                    fail(e.to_string())
+                }
+                Err(_) => fail("stdin closed".into()),
             }
         }
         "signal" => {
@@ -383,7 +421,8 @@ async fn handle(
             };
             let group = req["group"].as_bool().unwrap_or(false);
             // The pgid stays reserved while any member lives, so a group
-            // signal is still safe after the child exits.
+            // signal is still safe after the child exits. Known gap: once the
+            // whole group is gone the pgid could be reused.
             if exited && !group {
                 return fail("child exited".into());
             }
@@ -407,7 +446,8 @@ async fn handle(
             )
         }
         "close_stdin" => {
-            *sh.stdin.lock().await = None;
+            // Queued writes still go out first; then the pipe closes.
+            *sh.stdin.lock().unwrap() = None;
             (json!({"ok": true, "op": op}), false)
         }
         "ack_exit" if exited => (json!({"ok": true, "op": op}), true),

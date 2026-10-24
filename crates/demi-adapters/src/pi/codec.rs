@@ -2,7 +2,7 @@
 //! stdin lines out. It keeps just enough state to reassemble streams.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use demi_protocol::acp::{
     BooleanPropertySchema, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk,
@@ -14,7 +14,9 @@ use demi_protocol::acp::{
 use demi_protocol::agent::{ContextUsage, RunStatus, UsageSnapshot};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp};
-use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::interaction::{
+    CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
+};
 use demi_protocol::meta::DemiMeta;
 use serde_json::{Value, json};
 
@@ -32,6 +34,13 @@ pub enum Decoded {
     Event(AgentEvent),
     /// A command response, for the driver (correlated by `id`).
     Response(PiResponse),
+}
+
+/// Encoded stdin lines and the events the command implies.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Encoded {
+    pub lines: Vec<String>,
+    pub events: Vec<AgentEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +92,7 @@ struct Tool {
 
 pub struct PiCodec {
     agent_id: AgentId,
+    launch: u32,
     session_id: String,
     cwd: PathBuf,
     /// Assistant message being streamed.
@@ -127,10 +137,17 @@ fn with_meta(m: &DemiMeta) -> Option<demi_protocol::acp::Meta> {
 }
 
 impl PiCodec {
-    /// `session_id` scopes ACP requests; `cwd` makes tool paths relative.
-    pub fn new(agent_id: AgentId, session_id: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+    /// `session_id` scopes ACP requests; `cwd` resolves tool paths; `launch`
+    /// prefixes message ids so they stay unique across relaunches.
+    pub fn new(
+        agent_id: AgentId,
+        launch: u32,
+        session_id: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
         PiCodec {
             agent_id,
+            launch,
             session_id: session_id.into(),
             cwd: cwd.into(),
             message: None,
@@ -149,6 +166,55 @@ impl PiCodec {
     /// Native ids of dialogs that are open now.
     pub fn open_dialogs(&self) -> impl Iterator<Item = &str> {
         self.dialogs.keys().map(String::as_str)
+    }
+
+    fn request_id(&self, native: &str) -> RequestId {
+        RequestId(format!("{}/{native}", self.agent_id))
+    }
+
+    /// Forgets a dialog the daemon already closed (replaying a log after a
+    /// restart). Returns whether it was open.
+    pub fn close_dialog(&mut self, native: &str) -> bool {
+        self.dialogs.remove(native).is_some()
+    }
+
+    /// Closes everything still open when the harness process is gone: tool
+    /// calls fail and dialogs expire.
+    pub fn finish(&mut self) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        self.close_tools(&mut out);
+        for native in std::mem::take(&mut self.dialogs).into_keys() {
+            let request_id = self.request_id(&native);
+            Self::event(
+                &mut out,
+                AgentEvent::InteractionClose {
+                    request_id,
+                    outcome: CloseOutcome::Expired,
+                },
+            );
+        }
+        self.running = false;
+        self.pending_error = None;
+        out.into_iter()
+            .filter_map(|d| match d {
+                Decoded::Event(e) => Some(e),
+                Decoded::Response(_) => None,
+            })
+            .collect()
+    }
+
+    /// Marks unfinished tool calls failed (interrupt, crash): DESIGN §6
+    /// "always close tool items".
+    fn close_tools(&mut self, out: &mut Vec<Decoded>) {
+        let mut ids: Vec<String> = self.tools.drain().map(|(id, _)| id).collect();
+        ids.sort();
+        for id in ids {
+            let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+            Self::update(
+                out,
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
+            );
+        }
     }
 
     /// Decodes one stdout record (without its LF).
@@ -213,6 +279,7 @@ impl PiCodec {
                 {
                     Self::notice(out, NoticeSeverity::Error, "turn failed", Some(e));
                 }
+                self.close_tools(out);
                 let detail = aborted.then(|| "interrupted".to_owned());
                 self.set_status(out, RunStatus::Idle, detail);
             }
@@ -236,6 +303,8 @@ impl PiCodec {
             }
             "compaction_end" => self.compaction_end(r, out),
             "auto_retry_start" => {
+                // The failed attempt is being retried, so it isn't the outcome.
+                self.pending_error = None;
                 let detail = s("errorMessage").map(str::to_owned);
                 self.set_status(out, RunStatus::Retrying, detail);
             }
@@ -244,6 +313,7 @@ impl PiCodec {
                     self.set_status(out, RunStatus::Thinking, None);
                 } else {
                     let e = s("finalError").unwrap_or("retries exhausted").to_owned();
+                    Self::notice(out, NoticeSeverity::Error, "turn failed", Some(e.clone()));
                     self.set_status(out, RunStatus::Error, Some(e));
                 }
             }
@@ -281,7 +351,7 @@ impl PiCodec {
     fn message_start(&mut self, m: &Value) {
         if m["role"] == "assistant" {
             self.messages += 1;
-            self.message = Some(format!("m{}", self.messages));
+            self.message = Some(format!("L{}m{}", self.launch, self.messages));
             if let (Some(p), Some(id)) = (m["provider"].as_str(), m["model"].as_str()) {
                 self.model = Some(format!("{p}/{id}"));
             }
@@ -293,8 +363,9 @@ impl PiCodec {
             // User messages are emitted once, complete, from message_end.
             Some("user") => {
                 self.messages += 1;
-                let chunk = ContentChunk::new(text_block(text_of(&m["content"])))
-                    .message_id(MessageId::new(format!("u{}", self.messages)));
+                let chunk = ContentChunk::new(text_block(text_of(&m["content"]))).message_id(
+                    MessageId::new(format!("L{}u{}", self.launch, self.messages)),
+                );
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
             }
             Some("assistant") => {
@@ -390,7 +461,7 @@ impl PiCodec {
             .title(desc.title)
             .locations(desc.locations)
             .raw_input(args.clone());
-        let diffs = edit_diffs(&tool.name, &args);
+        let diffs = edit_diffs(&tool.name, &args, &self.cwd);
         if !diffs.is_empty() {
             fields = fields.content(diffs);
         }
@@ -436,7 +507,7 @@ impl PiCodec {
         let tool = self.tools.remove(&id);
         let diffs = tool
             .as_ref()
-            .map(|t| edit_diffs(&t.name, &t.args))
+            .map(|t| edit_diffs(&t.name, &t.args, &self.cwd))
             .unwrap_or_default();
         let content = if !failed && !diffs.is_empty() {
             diffs
@@ -467,6 +538,10 @@ impl PiCodec {
     }
 
     fn compaction_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        if r["willRetry"].as_bool() == Some(true) {
+            // Overflow recovery: the failed prompt is retried after compaction.
+            self.pending_error = None;
+        }
         let id = format!("c{}", self.compactions.max(1));
         let update = if r["aborted"].as_bool() == Some(true) {
             CompactionUpdate::new(id, CompactionStatus::Cancelled)
@@ -584,7 +659,7 @@ impl PiCodec {
         Self::event(
             out,
             AgentEvent::InteractionOpen(InteractionRequest {
-                id: RequestId(format!("{}/{native}", self.agent_id)),
+                id: self.request_id(&native),
                 agent_id: self.agent_id.clone(),
                 created_at: at,
                 native_id: native,
@@ -639,9 +714,11 @@ impl PiCodec {
         format!("d{}", self.commands)
     }
 
-    /// Encodes a command as stdin lines (no LF). Ids are `d<n>`.
-    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
+    /// Encodes a command as stdin lines (no LF; ids are `d<n>`) plus the
+    /// events it implies: requests it answers or cancels, and the status.
+    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Encoded, EncodeError> {
         let line = |v: Value| v.to_string();
+        let mut events = Vec::new();
         let lines = match cmd {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
             // rejects a busy prompt without it. `steer`/`follow_up` on an
@@ -659,12 +736,17 @@ impl PiCodec {
             // `abort` neither cancels a pending dialog nor runs queued
             // follow-ups, so cancel dialogs and clear the queue first.
             AgentCommand::Interrupt => {
-                let mut v: Vec<String> = std::mem::take(&mut self.dialogs)
-                    .into_keys()
-                    .map(|id| {
-                        line(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
-                    })
-                    .collect();
+                let mut v = Vec::new();
+                for native in std::mem::take(&mut self.dialogs).into_keys() {
+                    v.push(line(
+                        json!({"type": "extension_ui_response", "id": native, "cancelled": true}),
+                    ));
+                    let request_id = self.request_id(&native);
+                    events.push(AgentEvent::InteractionClose {
+                        request_id,
+                        outcome: CloseOutcome::Cancelled,
+                    });
+                }
                 let (a, b) = (self.next_id(), self.next_id());
                 v.push(line(json!({"id": a, "type": "clear_queue"})));
                 v.push(line(json!({"id": b, "type": "abort"})));
@@ -693,13 +775,30 @@ impl PiCodec {
             AgentCommand::Respond {
                 native_id,
                 response,
-            } => vec![line(self.respond(native_id, response)?)],
+            } => {
+                let reply = self.respond(native_id, response)?;
+                let request_id = self.request_id(native_id);
+                events.push(AgentEvent::InteractionClose {
+                    request_id,
+                    outcome: CloseOutcome::Answered,
+                });
+                // The blocked tool resumes.
+                if self.running && self.dialogs.is_empty() {
+                    let mut out = Vec::new();
+                    self.set_status(&mut out, RunStatus::Tool, None);
+                    events.extend(out.into_iter().filter_map(|d| match d {
+                        Decoded::Event(e) => Some(e),
+                        Decoded::Response(_) => None,
+                    }));
+                }
+                vec![line(reply)]
+            }
             AgentCommand::GetState => self.simple("get_state"),
             AgentCommand::GetStats => self.simple("get_session_stats"),
             AgentCommand::GetCommands => self.simple("get_commands"),
             AgentCommand::GetMessages => self.simple("get_messages"),
         };
-        Ok(lines)
+        Ok(Encoded { lines, events })
     }
 
     fn simple(&mut self, kind: &str) -> Vec<String> {
@@ -754,10 +853,12 @@ impl PiCodec {
 }
 
 /// ACP diffs from Pi `edit` (`edits[]`) and `write` arguments.
-fn edit_diffs(tool: &str, args: &Value) -> Vec<ToolCallContent> {
+fn edit_diffs(tool: &str, args: &Value, cwd: &Path) -> Vec<ToolCallContent> {
     let Some(path) = args["path"].as_str() else {
         return Vec::new();
     };
+    // ACP diff paths are absolute.
+    let path = cwd.join(path);
     match tool {
         "edit" => args["edits"]
             .as_array()
@@ -766,12 +867,12 @@ fn edit_diffs(tool: &str, args: &Value) -> Vec<ToolCallContent> {
             .filter_map(|e| {
                 let new = e["newText"].as_str()?;
                 let old = e["oldText"].as_str().map(str::to_owned);
-                Some(ToolCallContent::Diff(Diff::new(path, new).old_text(old)))
+                Some(ToolCallContent::Diff(Diff::new(&path, new).old_text(old)))
             })
             .collect(),
         "write" => args["content"]
             .as_str()
-            .map(|c| vec![ToolCallContent::Diff(Diff::new(path, c))])
+            .map(|c| vec![ToolCallContent::Diff(Diff::new(&path, c))])
             .unwrap_or_default(),
         _ => Vec::new(),
     }

@@ -7,14 +7,16 @@ use demi_protocol::acp::{
 };
 use demi_protocol::agent::RunStatus;
 use demi_protocol::event::AgentEvent;
-use demi_protocol::ids::{AgentId, Timestamp};
-use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::ids::{AgentId, RequestId, Timestamp};
+use demi_protocol::interaction::{
+    CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
+};
 use demi_protocol::meta::DemiMeta;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 fn codec() -> PiCodec {
-    PiCodec::new(AgentId::from("w1"), "s1", "/repo")
+    PiCodec::new(AgentId::from("w1"), 1, "s1", "/repo")
 }
 
 fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
@@ -48,8 +50,8 @@ fn respond(c: &mut PiCodec, native: &str, r: InteractionResponse) -> Result<Valu
         native_id: native.into(),
         response: r,
     })?;
-    assert_eq!(lines.len(), 1);
-    Ok(serde_json::from_str(&lines[0]).unwrap())
+    assert_eq!(lines.lines.len(), 1);
+    Ok(serde_json::from_str(&lines.lines[0]).unwrap())
 }
 
 fn statuses(events: &[AgentEvent]) -> Vec<(RunStatus, Option<String>)> {
@@ -162,7 +164,15 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
         &mut c,
         &[json!({"type": "extension_ui_request", "id": "u9", "method": "input", "title": "x"})],
     );
-    let lines = c.encode(&AgentCommand::Interrupt).unwrap();
+    let enc = c.encode(&AgentCommand::Interrupt).unwrap();
+    assert_eq!(
+        enc.events,
+        [AgentEvent::InteractionClose {
+            request_id: RequestId("w1/u9".into()),
+            outcome: CloseOutcome::Cancelled
+        }]
+    );
+    let lines = enc.lines;
     let v: Vec<Value> = lines
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -188,7 +198,8 @@ fn send_always_prompts_with_streaming_behavior() {
                 text: "hi\nthere".into(),
                 mode,
             })
-            .unwrap()[0],
+            .unwrap()
+            .lines[0],
         )
         .unwrap()
     };
@@ -207,7 +218,7 @@ fn send_always_prompts_with_streaming_behavior() {
         })
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&compact[0]).unwrap()["customInstructions"],
+        serde_json::from_str::<Value>(&compact.lines[0]).unwrap()["customInstructions"],
         "keep diffs"
     );
     let m = c
@@ -217,7 +228,7 @@ fn send_always_prompts_with_streaming_behavior() {
         })
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&m[0]).unwrap()["modelId"],
+        serde_json::from_str::<Value>(&m.lines[0]).unwrap()["modelId"],
         "sonnet"
     );
 }
@@ -419,4 +430,137 @@ fn notify_status_and_widget_requests() {
     );
     assert_eq!(ev.len(), 4);
     assert_eq!(c.open_dialogs().count(), 0);
+}
+
+#[test]
+fn a_successful_retry_is_not_reported_as_a_failure() {
+    let mut c = codec();
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "529 overloaded"}}),
+            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 1, "errorMessage": "529 overloaded"}),
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}}),
+            json!({"type": "auto_retry_end", "success": true, "attempt": 2}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::Update(SessionUpdate::Notice(_)))),
+        "{ev:?}"
+    );
+
+    // Exhausted retries do report the failure.
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type": "auto_retry_end", "success": false, "attempt": 3, "finalError": "gave up"}),
+        ],
+    );
+    assert!(ev.iter().any(|e| matches!(e, AgentEvent::Update(SessionUpdate::Notice(n)) if n.description.as_deref() == Some("gave up"))));
+    assert_eq!(statuses(&ev), [(RunStatus::Error, Some("gave up".into()))]);
+}
+
+#[test]
+fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
+    let mut c = codec();
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 0, "id": "t1", "toolName": "bash"}}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "This operation was aborted"}}),
+            json!({"type": "agent_settled", "aborted": true}),
+        ],
+    );
+    let closed = ev.iter().any(|e| {
+        matches!(e, AgentEvent::Update(SessionUpdate::ToolCallUpdate(u))
+        if u.tool_call_id.to_string() == "t1" && u.fields.status == Some(ToolCallStatus::Failed))
+    });
+    assert!(closed, "{ev:?}");
+    // The next settle has nothing left to close.
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::Update(SessionUpdate::ToolCallUpdate(_))))
+    );
+
+    feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "tool_execution_start", "toolCallId": "t2", "toolName": "ask_user_question", "args": {}}),
+            json!({"type": "extension_ui_request", "id": "q", "method": "input", "title": "?"}),
+        ],
+    );
+    let enc = c
+        .encode(&AgentCommand::Respond {
+            native_id: "q".into(),
+            response: answer("hi"),
+        })
+        .unwrap();
+    assert_eq!(
+        enc.events,
+        [
+            AgentEvent::InteractionClose {
+                request_id: RequestId("w1/q".into()),
+                outcome: CloseOutcome::Answered
+            },
+            AgentEvent::Status {
+                status: RunStatus::Tool,
+                detail: None
+            },
+        ]
+    );
+
+    // A harness that dies mid-tool with a dialog open: everything closes.
+    feed(
+        &mut c,
+        &[json!({"type": "extension_ui_request", "id": "q2", "method": "confirm", "title": "?"})],
+    );
+    let fin = c.finish();
+    assert!(fin.iter().any(|e| matches!(e, AgentEvent::Update(SessionUpdate::ToolCallUpdate(u)) if u.tool_call_id.to_string() == "t2")));
+    assert!(fin.contains(&AgentEvent::InteractionClose {
+        request_id: RequestId("w1/q2".into()),
+        outcome: CloseOutcome::Expired
+    }));
+    assert_eq!(c.open_dialogs().count(), 0);
+    assert!(!c.close_dialog("nope"));
+}
+
+#[test]
+fn diff_paths_are_absolute_and_message_ids_carry_the_launch() {
+    let mut c = PiCodec::new(AgentId::from("w1"), 3, "s1", "/repo");
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "x"}}),
+            json!({"type": "tool_execution_start", "toolCallId": "t", "toolName": "write", "args": {"path": "src/new.rs", "content": "fn x() {}"}}),
+        ],
+    );
+    let AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(chunk.message_id.as_ref().unwrap().to_string(), "L3m1");
+    let diff = ev
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Update(SessionUpdate::ToolCallUpdate(u)) => u.fields.content.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let ToolCallContent::Diff(d) = &diff[0] else {
+        panic!()
+    };
+    assert_eq!(d.path, std::path::PathBuf::from("/repo/src/new.rs"));
 }

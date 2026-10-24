@@ -2,4 +2,4 @@
 
 mod codec;
 
-pub use codec::{Decoded, EncodeError, PiCodec, PiResponse};
+pub use codec::{Decoded, EncodeError, Encoded, PiCodec, PiResponse};

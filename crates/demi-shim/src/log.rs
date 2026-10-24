@@ -66,7 +66,11 @@ impl Log {
         rec.extend_from_slice(format!("{seq}\t").as_bytes());
         rec.extend_from_slice(line);
         rec.push(b'\n');
-        self.file.write_all(&rec)?;
+        if let Err(e) = self.file.write_all(&rec) {
+            // Drop any partial bytes so records stay aligned with `size`.
+            let _ = self.file.set_len(self.size);
+            return Err(e);
+        }
         if self.seq.is_multiple_of(INDEX_EVERY) {
             self.sparse.push(self.size);
         }

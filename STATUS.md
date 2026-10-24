@@ -14,6 +14,28 @@
 
 **Ticket 07 (jj workspaces).** `demi_daemon::workspace`: `plan` (pure: path `<root>/<repo-name>-<fnv hash of repo path>/<id>`, name `demi-<id>`, base `trunk()` unless given), then `Jj::create`, which resolves the base to exactly one commit, pinning the diff base, and runs `workspace add`, with `--colocate` when the repo has a `.git`. Also `diff`/`diffstat` (run inside the agent workspace so unsnapshotted edits count; headers vs hunk content parsed correctly) and `forget` (checks ownership and that the path is under the workspaces root *before* running jj; deletes only then). Every jj call passes `snapshot.auto-update-stale=false`; queries against the owner's repo add `--ignore-working-copy`. 3 unit tests and 3 integration tests on disposable repos (isolated HOME, JJ_CONFIG and git config) cover the colocated lifecycle (real git worktree listed, then removed by forget), diffstat of unsnapshotted edits, the owner's checkout left untouched, default `trunk()` base, plain non-colocated repos, not-a-repo, bad and ambiguous bases, a duplicate workspace name, and both deletion refusals. CI now installs jj 0.46.0 from its release tarball (unverified until CI first runs). Stale handling and the git fallback stay in M3.
 
+**Independent review of tickets 01–05 (2026-10-24).** A read-only reviewer (Opus) went over the four M1 commits and reported 9 findings, all fixed in a follow-up revision:
+- **Codec:**
+  - a retried provider error was reported as a failed turn; it is now cleared on `auto_retry_start` and overflow-retry compaction, and exhausted retries now post an error notice;
+  - unfinished tool calls are now marked failed when a run settles, and `finish()` closes tools and expires dialogs when the harness dies;
+  - `encode` now returns `Encoded { lines, events }`, emitting `InteractionClose` (cancelled on interrupt, answered on respond) and the status change back to tool;
+  - edit/write diff paths are now absolute;
+  - message ids carry the launch number (`L<n>m<k>`).
+- **Shim:**
+  - stdin writes moved to a dedicated writer task, so evicting a client mid-write can no longer tear a line; a new regression test fails on the old code and passes now;
+  - a failed log write truncates its partial bytes;
+  - accept errors back off for 100 ms;
+  - `--launch` is now `u32`, to match `Cursor`.
+- **Fake harness:**
+  - `abort` now replies only after `agent_settled`, never while a dialog blocks;
+  - `compact` replies after `compaction_end` with the result;
+  - busy steering lands after the current tool batch, preempting the scripted reply;
+  - aborted messages keep their partial text and get a `message_start`;
+  - any unknown `streamingBehavior` counts as steer;
+  - `\r` is no longer stripped.
+
+Known and documented, not fixed: a group signal could reach a reused pgid after the whole group has exited. After the fixes: fmt, strict Clippy and 51/51 tests pass on rustc 1.96.1, and 10/10 repeated shim and fake runs passed.
+
 **Toolchain finding.** The owner's shell exports `RUSTUP_TOOLCHAIN=1.99.0`, which overrides `rust-toolchain.toml`. Earlier checks in this session therefore ran on rustc 1.99. All checks above were rerun with `RUSTUP_TOOLCHAIN=1.96.1`: fmt, strict Clippy, and 33/33 tests (40/40 after ticket 04), with 10/10 repeated shim runs. Run validation with `RUSTUP_TOOLCHAIN=1.96.1` (or unset it). CI is unaffected.
 
 **Limitations.** An unknown ACP `sessionUpdate` tag fails decoding of the whole event, so clients must match the daemon's protocol version (`hello` checks it). The daemon API beyond `hello` arrives with ticket 06. The exported schema is 139 KB, mostly ACP.

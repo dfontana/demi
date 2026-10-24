@@ -4,23 +4,23 @@
 {"response":{"id":"r2","command":"get_messages","success":true}}
 {"response":{"id":"r3","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Headless again. What was the codeword, and what did I ask you while attached? One line."},"messageId":"u1"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INE"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPLE"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" —"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" you"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" asked"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" me"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" to"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" reply"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" with"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" the"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" code"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"word"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" in"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" one"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" word"},"messageId":"m2"}}}
-{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."},"messageId":"m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Headless again. What was the codeword, and what did I ask you while attached? One line."},"messageId":"L1u1"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INE"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPLE"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" —"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" you"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" asked"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" me"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" to"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" reply"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" with"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" the"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" code"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"word"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" in"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" one"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" word"},"messageId":"L1m2"}}}
+{"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."},"messageId":"L1m2"}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"event":{"type":"status_line","data":{"key":"mcp"}}}
