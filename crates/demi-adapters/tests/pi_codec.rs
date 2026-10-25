@@ -91,7 +91,7 @@ fn select_dialog_becomes_a_form_and_answers_with_the_option() {
     let req = opened(&ev);
     assert_eq!(
         (req.id.0.as_str(), req.native_id.as_str(), req.created_at),
-        ("w1/u1", "u1", Timestamp(7))
+        ("w1/L1/u1", "u1", Timestamp(7))
     );
     let RequestBody::Elicitation(el) = &req.body else {
         panic!("form expected")
@@ -191,7 +191,7 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
     assert_eq!(
         events,
         [AgentEvent::InteractionClose {
-            request_id: RequestId("w1/u9".into()),
+            request_id: RequestId("w1/L1/u9".into()),
             outcome: CloseOutcome::Cancelled
         }]
     );
@@ -535,7 +535,7 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
         events,
         [
             AgentEvent::InteractionClose {
-                request_id: RequestId("w1/q".into()),
+                request_id: RequestId("w1/L1/q".into()),
                 outcome: CloseOutcome::Answered
             },
             AgentEvent::Status {
@@ -553,7 +553,7 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
     let fin = c.finish();
     assert!(fin.iter().any(|e| matches!(e, AgentEvent::Update(SessionUpdate::ToolCallUpdate(u)) if u.tool_call_id.to_string() == "t2")));
     assert!(fin.contains(&AgentEvent::InteractionClose {
-        request_id: RequestId("w1/q2".into()),
+        request_id: RequestId("w1/L1/q2".into()),
         outcome: CloseOutcome::Expired
     }));
     assert_eq!(c.open_dialogs().count(), 0);
@@ -576,7 +576,7 @@ fn dialog_timeouts_expire_at_the_deadline() {
     assert_eq!(
         c.expire(Timestamp(107)),
         [AgentEvent::InteractionClose {
-            request_id: RequestId("w1/t".into()),
+            request_id: RequestId("w1/L1/t".into()),
             outcome: CloseOutcome::Expired
         }]
     );
@@ -593,7 +593,7 @@ fn dialog_timeouts_expire_at_the_deadline() {
     );
     let ev = c.decode(br#"{"type":"turn_end"}"#, Timestamp(500));
     assert!(ev.contains(&Decoded::Event(AgentEvent::InteractionClose {
-        request_id: RequestId("w1/t".into()),
+        request_id: RequestId("w1/L1/t".into()),
         outcome: CloseOutcome::Expired
     })));
 }

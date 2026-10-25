@@ -9,7 +9,7 @@ publish.workspace = true
 
 [[bin]]
 name = "demi-fake-pi"
-path = "src/main.rs"
+path = "src/bin/demi-fake-pi.rs"
 
 [dependencies]
 serde.workspace = true

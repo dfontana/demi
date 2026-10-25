@@ -15,6 +15,7 @@ pub mod ids;
 pub mod interaction;
 pub mod meta;
 pub mod schema;
+pub mod transcript;
 
 /// Bumped on any incompatible change to the daemon API or these types.
 pub const PROTOCOL_VERSION: u32 = 1;

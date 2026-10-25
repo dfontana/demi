@@ -9,7 +9,7 @@ use crate::{Res, err};
 
 /// Creates `p` as 0700 if missing, then requires it to be a real directory
 /// owned by us with no group/world access.
-pub(crate) fn private_dir(p: &Path) -> Res<()> {
+pub fn private_dir(p: &Path) -> Res<()> {
     if let Err(e) = DirBuilder::new().mode(0o700).create(p)
         && e.kind() != io::ErrorKind::AlreadyExists
     {

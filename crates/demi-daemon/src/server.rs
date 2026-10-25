@@ -1,0 +1,316 @@
+//! The JSON-RPC server on `demid.sock` (DESIGN §5). Same user only: the
+//! peer uid must match. `hello` must come first and match the protocol
+//! version.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use demi_protocol::PROTOCOL_VERSION;
+use demi_protocol::agent::Lifecycle;
+use demi_protocol::agent::SpawnSpec;
+use demi_protocol::daemon::{
+    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams, RpcError,
+    RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
+};
+use demi_protocol::ids::{AgentId, Cursor};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::agent::Cmd;
+use crate::daemon::Daemon;
+
+type RpcResult = std::result::Result<Value, RpcError>;
+
+fn refused(e: impl Into<String>) -> RpcError {
+    RpcError::new(RpcError::REFUSED, e)
+}
+
+fn params<T: DeserializeOwned>(v: Value) -> std::result::Result<T, RpcError> {
+    serde_json::from_value(v).map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))
+}
+
+fn ok<T: Serialize>(v: T) -> RpcResult {
+    Ok(serde_json::to_value(v).expect("results serialize"))
+}
+
+pub async fn serve(d: Arc<Daemon>, listener: UnixListener) {
+    let uid = nix::unistd::getuid().as_raw();
+    loop {
+        let Ok((s, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        };
+        match s.peer_cred() {
+            Ok(c) if c.uid() == uid => {
+                tokio::spawn(connection(d.clone(), s));
+            }
+            c => eprintln!("demid: rejected peer {c:?}"),
+        }
+    }
+}
+
+async fn connection(d: Arc<Daemon>, s: UnixStream) {
+    let (r, mut w) = s.into_split();
+    let (out, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        while let Some(mut line) = rx.recv().await {
+            line.push('\n');
+            if w.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    let mut greeted = false;
+    let mut subs = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let req: RpcRequest = match serde_json::from_slice(&buf) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = RpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: Value::Null,
+                    result: None,
+                    error: Some(RpcError::new(RpcError::PARSE, e.to_string())),
+                };
+                let _ = out.send(serde_json::to_string(&resp).unwrap());
+                continue;
+            }
+        };
+        let result = if !greeted && req.method != "hello" {
+            Err(RpcError::new(RpcError::VERSION, "call hello first"))
+        } else if req.method == "events.subscribe" {
+            match params::<SubscribeParams>(req.params) {
+                Ok(p) => {
+                    subs.push(tokio::spawn(forward(d.clone(), p, out.clone())));
+                    Ok(json!({}))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let r = call(&d, &req.method, req.params).await;
+            if req.method == "hello" && r.is_ok() {
+                greeted = true;
+            }
+            r
+        };
+        let Some(id) = req.id else { continue };
+        let (result, error) = match result {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e)),
+        };
+        let resp = RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result,
+            error,
+        };
+        let _ = out.send(serde_json::to_string(&resp).unwrap());
+        if req.method == "daemon.shutdown" {
+            // Let the reply go out; shims and agents keep running.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = std::fs::remove_file(d.cfg.paths.socket());
+            std::process::exit(0);
+        }
+    }
+    for s in subs {
+        s.abort();
+    }
+    drop(out);
+    let _ = writer.await;
+}
+
+/// Pushes events and rows to one subscriber: first the ring's events after
+/// each `since` cursor, then live ones, never repeating a cursor.
+async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::UnboundedSender<String>) {
+    let mut rx = d.bus.subscribe();
+    let wanted = |id: &AgentId| p.ids.as_ref().is_none_or(|ids| ids.contains(id));
+    let send = |n: &Notification| {
+        let mut v = serde_json::to_value(n).expect("notifications serialize");
+        v["jsonrpc"] = json!("2.0");
+        out.send(v.to_string()).is_ok()
+    };
+    let mut sent: HashMap<AgentId, Cursor> = HashMap::new();
+    for (id, since) in &p.since {
+        if !wanted(id) {
+            continue;
+        }
+        let Ok(h) = d.handle(id) else { continue };
+        sent.insert(id.clone(), *since);
+        let backlog = h.ring.lock().unwrap().after(*since);
+        for e in backlog {
+            sent.insert(id.clone(), e.cursor);
+            if !send(&Notification::Event(e)) {
+                return;
+            }
+        }
+    }
+    loop {
+        match rx.recv().await {
+            Ok(Notification::Event(e)) => {
+                if !wanted(&e.agent_id) || sent.get(&e.agent_id).is_some_and(|c| e.cursor <= *c) {
+                    continue;
+                }
+                sent.insert(e.agent_id.clone(), e.cursor);
+                if !send(&Notification::Event(e)) {
+                    return;
+                }
+            }
+            Ok(Notification::Row(r)) => {
+                if wanted(&r.id) && !send(&Notification::Row(r)) {
+                    return;
+                }
+            }
+            // Too slow: the client must resubscribe from its last cursor.
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let _ = out
+                    .send(json!({"jsonrpc": "2.0", "method": "lagged", "params": {}}).to_string());
+                return;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Sends a command to an agent's actor and waits for its answer.
+async fn ask<T>(
+    d: &Daemon,
+    id: &AgentId,
+    make: impl FnOnce(oneshot::Sender<crate::util::Result<T>>) -> Cmd,
+) -> std::result::Result<T, RpcError> {
+    let h = d.handle(id).map_err(refused)?;
+    let (tx, rx) = oneshot::channel();
+    h.tx.send(make(tx))
+        .map_err(|_| refused("agent task ended"))?;
+    rx.await
+        .map_err(|_| refused("agent task ended"))?
+        .map_err(refused)
+}
+
+async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
+    match method {
+        "hello" => {
+            let h: Hello = params(p)?;
+            if h.protocol_version != PROTOCOL_VERSION {
+                return Err(RpcError::new(
+                    RpcError::VERSION,
+                    format!(
+                        "protocol {} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`",
+                        h.protocol_version
+                    ),
+                ));
+            }
+            ok(DaemonInfo {
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec![],
+            })
+        }
+        "daemon.status" => {
+            let agents = d.reg.agents().map_err(refused)?;
+            let running = agents
+                .iter()
+                .filter(|a| a.lifecycle == Lifecycle::Running)
+                .count();
+            ok(DaemonStatus {
+                agents: agents.len() as u32,
+                running: running as u32,
+                pid: std::process::id(),
+                uptime_ms: d.started.elapsed().as_millis() as u64,
+            })
+        }
+        "daemon.shutdown" => ok(json!({})),
+        "agents.list" => {
+            let rows: crate::util::Result<Vec<_>> = d
+                .reg
+                .agents()
+                .map_err(refused)?
+                .iter()
+                .map(|a| d.reg.row(a))
+                .collect();
+            ok(rows.map_err(refused)?)
+        }
+        "agents.get" => {
+            let p: IdParams = params(p)?;
+            let rec = d
+                .reg
+                .agent(&p.id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
+            ok(AgentDetail {
+                row: d.reg.row(&rec).map_err(refused)?,
+                requests: d.reg.open_requests(Some(&p.id)).map_err(refused)?,
+            })
+        }
+        "agents.spawn" => {
+            let spec: SpawnSpec = params(p)?;
+            ok(d.spawn(spec).map_err(refused)?)
+        }
+        "agents.send" => {
+            let p: SendParams = params(p)?;
+            let (text, mode) = (p.text, p.mode);
+            ok(ask(d, &p.id, |reply| Cmd::Send { text, mode, reply }).await?)
+        }
+        "agents.interrupt" => {
+            let p: IdParams = params(p)?;
+            ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
+            ok(json!({}))
+        }
+        "agents.stop" => {
+            let p: StopParams = params(p)?;
+            let mode = p.mode;
+            ask(d, &p.id, |reply| Cmd::Stop { mode, reply }).await?;
+            ok(json!({}))
+        }
+        "agents.resume" => {
+            let p: IdParams = params(p)?;
+            ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
+            ok(json!({}))
+        }
+        "transcript.get" => {
+            let p: IdParams = params(p)?;
+            let h = d.handle(&p.id).map_err(refused)?;
+            let (tx, rx) = oneshot::channel();
+            h.tx.send(Cmd::Transcript { reply: tx })
+                .map_err(|_| refused("agent task ended"))?;
+            ok(rx.await.map_err(|_| refused("agent task ended"))?)
+        }
+        "requests.list" => {
+            let id = p.get("agentId").and_then(Value::as_str).map(AgentId::from);
+            ok(d.reg.open_requests(id.as_ref()).map_err(refused)?)
+        }
+        "requests.respond" => {
+            let p: RespondParams = params(p)?;
+            let (req, state) = d
+                .reg
+                .request(&p.request_id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown request {}", p.request_id)))?;
+            if state != "open" {
+                return Err(refused(format!("request is {state}")));
+            }
+            let (native_id, response) = (req.native_id, p.response);
+            ask(d, &req.agent_id, |reply| Cmd::Respond {
+                native_id,
+                response,
+                reply,
+            })
+            .await?;
+            ok(json!({}))
+        }
+        _ => Err(RpcError::new(
+            RpcError::METHOD_NOT_FOUND,
+            format!("unknown method {method}"),
+        )),
+    }
+}

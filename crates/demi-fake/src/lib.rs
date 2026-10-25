@@ -493,8 +493,9 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+/// Runs the fake on stdin/stdout until stdin closes. `args` are the
+/// process arguments (only `--session <file>` is read).
+pub fn main(args: Vec<String>) {
     let arg = |k: &str| {
         args.iter()
             .position(|a| a == k)

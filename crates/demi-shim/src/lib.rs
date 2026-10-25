@@ -14,6 +14,8 @@
 //! `$DEMI_RUNTIME_DIR/s/<id>.sock` (default runtime dir `/tmp/demi-<uid>`).
 
 mod fsutil;
+
+pub use fsutil::private_dir;
 mod log;
 mod server;
 

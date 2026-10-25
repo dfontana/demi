@@ -1,0 +1,26 @@
+[package]
+name = "demi-it"
+description = "Test-only: end-to-end tests of demid with the shim and the fake Pi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "demi-it"
+path = "src/bin/demi-it.rs"
+
+[dependencies]
+demi-daemon = { path = "../demi-daemon" }
+demi-fake = { path = "../demi-fake" }
+demi-shim = { path = "../demi-shim" }
+
+[dev-dependencies]
+demi-protocol = { path = "../demi-protocol" }
+nix.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

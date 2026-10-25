@@ -169,8 +169,10 @@ impl PiCodec {
         self.dialogs.keys().map(String::as_str)
     }
 
+    /// `<agent>/L<launch>/<native>`: Pi dialog ids are only unique within
+    /// one process, so the launch keeps relaunched agents' requests apart.
     fn request_id(&self, native: &str) -> RequestId {
-        RequestId(format!("{}/{native}", self.agent_id))
+        RequestId(format!("{}/L{}/{native}", self.agent_id, self.launch))
     }
 
     /// Expires dialogs whose Pi `timeout` has passed by `now`. Pi resolves

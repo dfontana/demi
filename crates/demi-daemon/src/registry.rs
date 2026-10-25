@@ -1,0 +1,613 @@
+//! The registry (DESIGN §5): agents, launches, workspaces and open requests
+//! in SQLite (WAL). Harness session files stay the truth; this is
+//! rebuildable metadata. An unknown schema version is renamed aside, never
+//! migrated and never deleted.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use demi_protocol::agent::{
+    AgentRow, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
+};
+use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
+use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::util::{Result, ctx, now};
+
+const SCHEMA_VERSION: &str = "1";
+
+const DDL: &str = "
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agents(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL, parent_id TEXT,
+  depth INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT, cwd TEXT NOT NULL,
+  workspace_id TEXT, session_ref TEXT NOT NULL, lifecycle TEXT NOT NULL,
+  run_status TEXT NOT NULL, last_status_before_interrupt TEXT, usage TEXT,
+  spec TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS launches(
+  agent_id TEXT NOT NULL, n INTEGER NOT NULL, shim_sock TEXT, shim_pid INTEGER,
+  child_pid INTEGER, started_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
+  exit TEXT, PRIMARY KEY(agent_id, n));
+CREATE TABLE IF NOT EXISTS workspaces(
+  id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, path TEXT NOT NULL, vcs TEXT NOT NULL,
+  owned INTEGER NOT NULL, jj_name TEXT NOT NULL, base TEXT NOT NULL, base_commit TEXT,
+  colocated INTEGER, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS requests(
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, launch_n INTEGER NOT NULL,
+  native_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
+  created_at INTEGER NOT NULL);
+";
+
+fn to_json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).expect("registry values serialize")
+}
+
+fn from_json<T: DeserializeOwned>(s: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn opt_json<T: DeserializeOwned>(s: Option<String>) -> rusqlite::Result<Option<T>> {
+    s.map(|s| from_json(&s)).transpose()
+}
+
+/// One agent as stored. `spec` keeps the original request.
+#[derive(Debug, Clone)]
+pub struct AgentRecord {
+    pub id: AgentId,
+    pub name: String,
+    pub role: Role,
+    pub parent_id: Option<AgentId>,
+    pub depth: u8,
+    pub harness: HarnessId,
+    pub model: Option<String>,
+    pub cwd: PathBuf,
+    pub workspace_id: Option<WorkspaceId>,
+    pub session_ref: SessionRef,
+    pub lifecycle: Lifecycle,
+    pub run_status: RunStatus,
+    pub last_status_before_interrupt: Option<RunStatus>,
+    pub usage: Option<UsageSnapshot>,
+    pub spec: SpawnSpec,
+    pub created_at: Timestamp,
+}
+
+impl AgentRecord {
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(AgentRecord {
+            id: AgentId(r.get("id")?),
+            name: r.get("name")?,
+            role: from_json(&r.get::<_, String>("role")?)?,
+            parent_id: r.get::<_, Option<String>>("parent_id")?.map(AgentId),
+            depth: r.get("depth")?,
+            harness: from_json(&r.get::<_, String>("harness")?)?,
+            model: r.get("model")?,
+            cwd: PathBuf::from(r.get::<_, String>("cwd")?),
+            workspace_id: r.get::<_, Option<String>>("workspace_id")?.map(WorkspaceId),
+            session_ref: from_json(&r.get::<_, String>("session_ref")?)?,
+            lifecycle: from_json(&r.get::<_, String>("lifecycle")?)?,
+            run_status: from_json(&r.get::<_, String>("run_status")?)?,
+            last_status_before_interrupt: opt_json(r.get("last_status_before_interrupt")?)?,
+            usage: opt_json(r.get("usage")?)?,
+            spec: from_json(&r.get::<_, String>("spec")?)?,
+            created_at: Timestamp(r.get::<_, i64>("created_at")? as u64),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchRecord {
+    pub n: u32,
+    pub shim_sock: Option<PathBuf>,
+    pub last_seq: u64,
+    pub exit: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceRecord {
+    pub id: WorkspaceId,
+    pub repo_root: PathBuf,
+    pub path: PathBuf,
+    pub jj_name: String,
+    pub base: String,
+    pub base_commit: Option<String>,
+    pub colocated: Option<bool>,
+    /// `creating` (intent written, jj not yet run), `active`, `failed`,
+    /// `forgotten`.
+    pub state: String,
+}
+
+pub struct Registry {
+    conn: Mutex<Connection>,
+}
+
+impl Registry {
+    /// Opens or creates the database. A database with another schema version
+    /// is renamed to `<name>.<version>.<ms>.old` and a fresh one is created.
+    pub fn open(path: &Path) -> Result<Registry> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(ctx("state dir"))?;
+        }
+        let conn = Self::connect(path)?;
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        match version.as_deref() {
+            Some(SCHEMA_VERSION) => {}
+            None if Self::is_empty(&conn)? => {
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
+                    [SCHEMA_VERSION],
+                )
+                .map_err(ctx("meta"))?;
+            }
+            other => {
+                drop(conn);
+                let aside = PathBuf::from(format!(
+                    "{}.{}.{}.old",
+                    path.display(),
+                    other.unwrap_or("unknown"),
+                    now().0 as i64
+                ));
+                std::fs::rename(path, &aside).map_err(ctx("rename old registry"))?;
+                for ext in ["-wal", "-shm"] {
+                    let side = PathBuf::from(format!("{}{ext}", path.display()));
+                    let _ = std::fs::rename(&side, format!("{}{ext}", aside.display()));
+                }
+                return Self::open(path);
+            }
+        }
+        Ok(Registry {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn connect(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path).map_err(ctx("open registry"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(ctx("pragmas"))?;
+        conn.execute_batch(DDL).map_err(ctx("schema"))?;
+        Ok(conn)
+    }
+
+    fn is_empty(conn: &Connection) -> Result<bool> {
+        conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get::<_, i64>(0))
+            .map(|n| n == 0)
+            .map_err(ctx("count agents"))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn).map_err(|e| format!("registry: {e}"))
+    }
+
+    /// The next `w<n>` name; names are never reused.
+    pub fn next_name(&self) -> Result<String> {
+        self.with(|c| {
+            let n: i64 = c
+                .query_row("SELECT value FROM meta WHERE key = 'next_name'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            c.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('next_name', ?1)",
+                [(n + 1).to_string()],
+            )?;
+            Ok(format!("w{n}"))
+        })
+    }
+
+    pub fn insert_agent(&self, a: &AgentRecord) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO agents(id, name, role, parent_id, depth, harness, model, cwd,
+                   workspace_id, session_ref, lifecycle, run_status, last_status_before_interrupt,
+                   usage, spec, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                params![
+                    a.id.0,
+                    a.name,
+                    to_json(&a.role),
+                    a.parent_id.as_ref().map(|p| &p.0),
+                    a.depth,
+                    to_json(&a.harness),
+                    a.model,
+                    a.cwd.to_string_lossy(),
+                    a.workspace_id.as_ref().map(|w| &w.0),
+                    to_json(&a.session_ref),
+                    to_json(&a.lifecycle),
+                    to_json(&a.run_status),
+                    a.last_status_before_interrupt.as_ref().map(to_json),
+                    a.usage.as_ref().map(to_json),
+                    to_json(&a.spec),
+                    a.created_at.0 as i64,
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn agent(&self, id: &AgentId) -> Result<Option<AgentRecord>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [&id.0],
+                AgentRecord::from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn agents(&self) -> Result<Vec<AgentRecord>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT * FROM agents ORDER BY created_at, id")?;
+            st.query_map([], AgentRecord::from_row)?.collect()
+        })
+    }
+
+    fn set(&self, id: &AgentId, column: &str, value: Option<String>) -> Result<()> {
+        // `column` is always a literal from this module.
+        let sql = format!("UPDATE agents SET {column} = ?1, updated_at = ?2 WHERE id = ?3");
+        self.with(|c| {
+            c.execute(&sql, params![value, now().0 as i64, id.0])
+                .map(drop)
+        })
+    }
+
+    pub fn set_lifecycle(&self, id: &AgentId, l: &Lifecycle) -> Result<()> {
+        self.set(id, "lifecycle", Some(to_json(l)))
+    }
+
+    pub fn set_status(&self, id: &AgentId, s: RunStatus) -> Result<()> {
+        self.set(id, "run_status", Some(to_json(&s)))
+    }
+
+    pub fn set_last_status_before_interrupt(
+        &self,
+        id: &AgentId,
+        s: Option<RunStatus>,
+    ) -> Result<()> {
+        self.set(id, "last_status_before_interrupt", s.as_ref().map(to_json))
+    }
+
+    pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
+        self.set(id, "usage", Some(to_json(u)))
+    }
+
+    pub fn set_cwd(&self, id: &AgentId, cwd: &Path, ws: Option<&WorkspaceId>) -> Result<()> {
+        self.set(id, "cwd", Some(cwd.to_string_lossy().into_owned()))?;
+        self.set(id, "workspace_id", ws.map(|w| w.0.clone()))
+    }
+
+    pub fn insert_launch(&self, id: &AgentId, n: u32) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO launches(agent_id, n, started_at) VALUES (?1, ?2, ?3)",
+                params![id.0, n, now().0 as i64],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_launch_shim(
+        &self,
+        id: &AgentId,
+        n: u32,
+        sock: &Path,
+        shim: i32,
+        child: i32,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE launches SET shim_sock = ?1, shim_pid = ?2, child_pid = ?3
+                 WHERE agent_id = ?4 AND n = ?5",
+                params![sock.to_string_lossy(), shim, child, id.0, n],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_last_seq(&self, id: &AgentId, n: u32, seq: u64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE launches SET last_seq = ?1 WHERE agent_id = ?2 AND n = ?3 AND last_seq < ?1",
+                params![seq as i64, id.0, n],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_launch_exit(&self, id: &AgentId, n: u32, exit: &serde_json::Value) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE launches SET exit = ?1 WHERE agent_id = ?2 AND n = ?3",
+                params![exit.to_string(), id.0, n],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn launches(&self, id: &AgentId) -> Result<Vec<LaunchRecord>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n",
+            )?;
+            st.query_map([&id.0], |r| {
+                Ok(LaunchRecord {
+                    n: r.get(0)?,
+                    shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    last_seq: r.get::<_, i64>(2)? as u64,
+                    exit: r
+                        .get::<_, Option<String>>(3)?
+                        .map(|s| from_json(&s))
+                        .transpose()?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    pub fn insert_workspace(&self, w: &WorkspaceRecord) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO workspaces(id, repo_root, path, vcs, owned, jj_name, base, base_commit,
+                   colocated, state, created_at)
+                 VALUES (?1, ?2, ?3, 'jj', 1, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    w.id.0,
+                    w.repo_root.to_string_lossy(),
+                    w.path.to_string_lossy(),
+                    w.jj_name,
+                    w.base,
+                    w.base_commit,
+                    w.colocated,
+                    w.state,
+                    now().0 as i64
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_workspace_created(
+        &self,
+        id: &WorkspaceId,
+        base_commit: &str,
+        colocated: bool,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE workspaces SET state = 'active', base_commit = ?1, colocated = ?2 WHERE id = ?3",
+                params![base_commit, colocated, id.0],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_workspace_state(&self, id: &WorkspaceId, state: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE workspaces SET state = ?1 WHERE id = ?2",
+                params![state, id.0],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn workspace(&self, id: &WorkspaceId) -> Result<Option<WorkspaceRecord>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT id, repo_root, path, jj_name, base, base_commit, colocated, state
+                 FROM workspaces WHERE id = ?1",
+                [&id.0],
+                |r| {
+                    Ok(WorkspaceRecord {
+                        id: WorkspaceId(r.get(0)?),
+                        repo_root: PathBuf::from(r.get::<_, String>(1)?),
+                        path: PathBuf::from(r.get::<_, String>(2)?),
+                        jj_name: r.get(3)?,
+                        base: r.get(4)?,
+                        base_commit: r.get(5)?,
+                        colocated: r.get(6)?,
+                        state: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Records an open request; replaying the same request is a no-op.
+    pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO requests(id, agent_id, launch_n, native_id, payload, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                params![
+                    req.id.0,
+                    req.agent_id.0,
+                    launch,
+                    req.native_id,
+                    to_json(req),
+                    req.created_at.0 as i64
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn close_request(&self, id: &RequestId, outcome: CloseOutcome) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = ?1 WHERE id = ?2",
+                params![to_json(&outcome).trim_matches('"'), id.0],
+            )
+            .map(drop)
+        })
+    }
+
+    /// A request and its state (`open`, `answered`, `cancelled`, `expired`).
+    pub fn request(&self, id: &RequestId) -> Result<Option<(InteractionRequest, String)>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT payload, state FROM requests WHERE id = ?1",
+                [&id.0],
+                |r| Ok((from_json(&r.get::<_, String>(0)?)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
+    pub fn open_requests(&self, agent: Option<&AgentId>) -> Result<Vec<InteractionRequest>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT payload FROM requests WHERE state = 'open' AND (?1 IS NULL OR agent_id = ?1)
+                 ORDER BY created_at, id",
+            )?;
+            st.query_map([agent.map(|a| &a.0)], |r| {
+                from_json(&r.get::<_, String>(0)?)
+            })?
+            .collect()
+        })
+    }
+
+    pub fn row(&self, a: &AgentRecord) -> Result<AgentRow> {
+        let open: u32 = self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM requests WHERE state = 'open' AND agent_id = ?1",
+                [&a.id.0],
+                |r| r.get(0),
+            )
+        })?;
+        Ok(AgentRow {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            role: a.role,
+            parent_id: a.parent_id.clone(),
+            depth: a.depth,
+            harness: a.harness.clone(),
+            model: a.model.clone(),
+            cwd: a.cwd.clone(),
+            workspace_id: a.workspace_id.clone(),
+            lifecycle: a.lifecycle.clone(),
+            status: a.run_status,
+            usage: a.usage.clone(),
+            open_requests: open,
+            subagents_running: 0,
+            last_activity: None,
+            diffstat: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_protocol::agent::Role;
+
+    fn record(id: &str, name: &str) -> AgentRecord {
+        AgentRecord {
+            id: AgentId::from(id),
+            name: name.into(),
+            role: Role::Worker,
+            parent_id: None,
+            depth: 1,
+            harness: HarnessId::Pi,
+            model: None,
+            cwd: "/repo".into(),
+            workspace_id: None,
+            session_ref: SessionRef::Pi {
+                session_file: "/s/a.jsonl".into(),
+            },
+            lifecycle: Lifecycle::Starting,
+            run_status: RunStatus::Starting,
+            last_status_before_interrupt: None,
+            usage: None,
+            spec: SpawnSpec {
+                task: Some("t".into()),
+                name: None,
+                role: Role::Worker,
+                parent_id: None,
+                profile: None,
+                harness: None,
+                model: None,
+                thinking: None,
+                cwd: "/repo".into(),
+                workspace: None,
+                mcp: None,
+                env: Default::default(),
+                limits: None,
+            },
+            created_at: Timestamp(1),
+        }
+    }
+
+    #[test]
+    fn round_trips_agents_launches_and_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(reg.next_name().unwrap(), "w1");
+        assert_eq!(reg.next_name().unwrap(), "w2");
+        reg.insert_agent(&record("A", "w1")).unwrap();
+        reg.set_lifecycle(&AgentId::from("A"), &Lifecycle::Parked)
+            .unwrap();
+        reg.set_status(&AgentId::from("A"), RunStatus::Idle)
+            .unwrap();
+        let a = reg.agent(&AgentId::from("A")).unwrap().unwrap();
+        assert_eq!(
+            (a.lifecycle, a.run_status),
+            (Lifecycle::Parked, RunStatus::Idle)
+        );
+        assert!(
+            reg.insert_agent(&record("B", "w1")).is_err(),
+            "names are unique"
+        );
+
+        reg.insert_launch(&a.id, 1).unwrap();
+        reg.set_last_seq(&a.id, 1, 9).unwrap();
+        reg.set_last_seq(&a.id, 1, 4).unwrap();
+        assert_eq!(
+            reg.launches(&a.id).unwrap()[0].last_seq,
+            9,
+            "never goes back"
+        );
+    }
+
+    #[test]
+    fn unknown_schema_versions_are_renamed_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demi.db");
+        {
+            let reg = Registry::open(&path).unwrap();
+            reg.insert_agent(&record("A", "w1")).unwrap();
+            reg.with(|c| {
+                c.execute(
+                    "UPDATE meta SET value = '0' WHERE key = 'schema_version'",
+                    [],
+                )
+            })
+            .unwrap();
+        }
+        let reg = Registry::open(&path).unwrap();
+        assert!(reg.agents().unwrap().is_empty());
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("demi.db.0.") && n.ends_with(".old"))
+            .collect();
+        assert_eq!(aside.len(), 1, "the old database is kept");
+    }
+}

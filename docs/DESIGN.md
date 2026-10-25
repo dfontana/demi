@@ -141,6 +141,7 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | `demi-shim` | child supervision, seq log, control socket, flock | nix, tokio (`current_thread`), serde_json; no Demi crate (S2b: 565 lines) |
 | `demi-adapters` | `pi/`, `claude/` (`codec.rs` pure, `driver.rs`), `acp/` later; the tool classification table | protocol |
 | `demi-fake` | test-only scripted harness (`demi-fake-pi`) speaking Pi RPC from JSONL (Claude later); its tests decode every record through the Pi codec | protocol (adapters in tests) |
+| `demi-it` | test-only: a `demi-it` multicall binary (`shim`, `fake-pi`, `daemon`) standing in for `demi`, and the daemon end-to-end tests | daemon, shim, fake |
 | `demi-daemon` | registry, router, lease, limits, result delivery, notifications, workspaces | protocol, adapters |
 | `demi-render` | items → ratatui lines: pinned markdown/highlight/diff crates (S5b) + own glue: dense one-line tool rows, expand/collapse with hit-testing, diff view, `StreamingMarkdown` (full-document rendering with a conservative stable prefix), Mermaid via pinned `merman` (source fallback). No vendored code, no tokio or crossterm. | protocol |
 | `demi-editor` | Helix-behaviour input widget: `helix-core` (pinned git tag `25.07.1`; it isn't published on crates.io) for buffer, selection, transaction, undo and motions; own keymap, mode machine, labels, soft wrap and widget. Helix types never leave its API. | — |
@@ -276,6 +277,8 @@ profiles.list() -> [Profile]                mcp.catalog(cwd) -> [{name, transpor
 ```
 
 `mode: auto` means `steer` when the agent is busy and a new turn when it is idle.
+
+**Implemented (ticket 06):** `hello`, `daemon.status`, `daemon.shutdown`, `agents.list/get/spawn/send/interrupt/stop/resume`, `transcript.get` (no paging yet), `events.subscribe` (ring replay only), `requests.list/respond`. Parameter and result types are in `demi_protocol::daemon`. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` explicitly. Until the config file lands (ticket 08), `DEMI_SHIM_COMMAND` and `DEMI_PI_COMMAND` (JSON arrays) override the shim and Pi commands.
 
 The authoritative shapes are the Rust types in `demi-protocol` (`agent.rs`) and the generated `schema/demi-protocol.schema.json`; the sketch below mirrors them.
 

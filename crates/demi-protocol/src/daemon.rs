@@ -1,8 +1,16 @@
-//! Daemon handshake (DESIGN §5). The remaining JSON-RPC methods are added
-//! with the daemon that serves them.
+//! Daemon API (DESIGN §5): JSON-RPC 2.0 over `<runtime>/demid.sock`,
+//! LF-delimited. The first call on every connection is `hello`.
+
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::agent::AgentRow;
+use crate::event::{EventEnvelope, TranscriptEntry};
+use crate::ids::{AgentId, Cursor, RequestId};
+use crate::interaction::{InteractionRequest, InteractionResponse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -28,4 +36,161 @@ pub struct DaemonInfo {
     pub protocol_version: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// A JSON-RPC request; without `id` it is a notification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub const PARSE: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    /// The call was valid but the daemon refused it (unknown agent, wrong
+    /// lifecycle, request already answered...).
+    pub const REFUSED: i64 = 1;
+    /// `hello` was missing or the protocol versions differ.
+    pub const VERSION: i64 = 2;
+
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        RpcError {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+/// Server push after `events.subscribe`: method `event` or `row`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum Notification {
+    Event(EventEnvelope),
+    Row(AgentRow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    /// Steer when busy, start a turn when idle.
+    #[default]
+    Auto,
+    Steer,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopMode {
+    /// End the harness process to free memory; the next send relaunches it.
+    Park,
+    /// Signal the process group; the agent stays stopped until resumed.
+    Kill,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IdParams {
+    pub id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendParams {
+    pub id: AgentId,
+    pub text: String,
+    #[serde(default)]
+    pub mode: SendMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StopParams {
+    pub id: AgentId,
+    pub mode: StopMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondParams {
+    pub request_id: RequestId,
+    pub response: InteractionResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeParams {
+    /// `None` subscribes to every agent, including ones spawned later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<AgentId>>,
+    /// Replay each agent's events after this cursor first (typically the
+    /// cursor `transcript.get` returned).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub since: BTreeMap<AgentId, Cursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnResult {
+    pub id: AgentId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptResult {
+    pub entries: Vec<TranscriptEntry>,
+    /// The last event folded into `entries`; subscribe `since` it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+}
+
+/// What a `send` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// Handed to the running harness.
+    Sent,
+    /// The harness was relaunched first (it was parked, stopped or
+    /// interrupted).
+    Relaunched,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetail {
+    pub row: AgentRow,
+    pub requests: Vec<InteractionRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatus {
+    pub agents: u32,
+    pub running: u32,
+    pub pid: u32,
+    pub uptime_ms: u64,
 }

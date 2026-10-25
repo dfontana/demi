@@ -2,7 +2,11 @@
 //! here and is the input for the bridge's TypeScript types.
 
 use crate::agent::{AgentRow, SpawnSpec};
-use crate::daemon::{DaemonInfo, Hello};
+use crate::daemon::{
+    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams,
+    RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
+    TranscriptResult,
+};
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::interaction::{InteractionRequest, InteractionResponse};
 use schemars::JsonSchema;
@@ -20,6 +24,18 @@ struct DemiProtocol {
     transcript_entry: TranscriptEntry,
     interaction_request: InteractionRequest,
     interaction_response: InteractionResponse,
+    rpc_request: RpcRequest,
+    rpc_response: RpcResponse,
+    notification: Notification,
+    id_params: IdParams,
+    send_params: SendParams,
+    stop_params: StopParams,
+    respond_params: RespondParams,
+    subscribe_params: SubscribeParams,
+    spawn_result: SpawnResult,
+    transcript_result: TranscriptResult,
+    agent_detail: AgentDetail,
+    daemon_status: DaemonStatus,
 }
 
 /// The schema as pretty JSON with a trailing newline.

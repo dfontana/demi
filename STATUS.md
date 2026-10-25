@@ -2,7 +2,7 @@
 
 ## 2026-10-24: M1 started
 
-**State.** The design reset is committed (`wuonwyvz`). M1 is under way in [docs/M1.md](docs/M1.md). Done: tickets 03 (`demi-shim`), 04 (fake Pi harness), 05 (Pi codec) and 07 (jj workspaces), below, and tickets 01 (workspace, toolchain 1.96.1, Linux and macOS CI lane) and 02 (`demi-protocol` on pinned `agent-client-protocol-schema =1.12.0`, JSON Schema snapshot at `schema/demi-protocol.schema.json`). No daemon, driver, TUI or bridge code yet.
+**State.** The design reset is committed (`wuonwyvz`). M1 is under way in [docs/M1.md](docs/M1.md). Done: tickets 03 (`demi-shim`), 04 (fake Pi harness), 05 (Pi codec), 06 (`demid` core) and 07 (jj workspaces), below, and tickets 01 (workspace, toolchain 1.96.1, Linux and macOS CI lane) and 02 (`demi-protocol` on pinned `agent-client-protocol-schema =1.12.0`, JSON Schema snapshot at `schema/demi-protocol.schema.json`). No CLI, TUI or bridge code yet.
 
 **Evidence (2026-10-24, Linux x86_64, rustc 1.96.1).** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` pass: 8 protocol tests covering exact wire shapes for lifecycle and rate-limit stops, an ACP tool call with a diff, `_meta.demi` origin, `DemiMeta` merge/clear/malformed reads, a Pi select dialog as a form elicitation, a permission request and cancel, cache-hit ratio, and the schema snapshot. Spikes are excluded from the root workspace and still resolve on their own. The macOS CI lane has never run (no remote configured).
 
@@ -64,7 +64,29 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
 
 **Round 5 (2026-10-24).** The owner answered every open question and every §14 gap that needed a decision: Q38, Q15, Q16, Q18 (remote hosts become M5), Q19 (never adopt), Q20, Q21, Q22, and gaps 3, 13, 14, 17 (M4 live recording pre-authorized), 20, 24, 28 and 29. All are folded into DESIGN and listed in OPEN-QUESTIONS. Q22: the four `mvp-*` jj workspaces were forgotten (directories left on disk); abandoning `wzoqpvnp` was not done because it is the reset's parent; the owner then chose to keep it (Q22a).
 
-**Next action.** Ticket 06 (`demid` core) with the additions above (M1.md); tickets 09 (render) and 10 (editor) are independent. Remind the owner: the real-Mac run comes last, before M1 exit.
+**Ticket 06 (`demid` core), 2026-10-24.** Two revisions.
+- **06a, the log both ways.** The shim logs every stdin line it writes as well as stdout, and stamps every record with its receive time (`<seq>\t<o|i>\t<unix ms>\t<line>`); a `write` reply carries its input record's seq. The Pi codec now changes state only while decoding the log: `encode` builds lines and allocates ids, and `decode_input` applies answers, cancels and the id counter. Dialogs with a Pi `timeout` expire at their deadline (`expire`, `next_deadline`). Request ids carry the launch (`<agent>/L<n>/<native>`), because Pi dialog ids are only unique per process. `Cursor` gained `idx`. The S3 fixture snapshots now feed stdin records too, so the recorded dialogs close as answered or cancelled; before, they stayed open forever. A new codec test shows that replaying a log through a fresh codec yields exactly the live events.
+- **06b, the daemon.**
+  - `demi-daemon`: paths (etcetera, XDG on both OSes), the rusqlite registry (an unknown schema version is renamed aside), the shim client, one actor per agent, and the JSON-RPC server with a peer-uid check and `hello` first.
+  - The lifetime lock (a second daemon fails at once).
+  - Spawn: the row first, then the isolated jj workspace when asked (intent row before `jj workspace add`), then the shim launch and the task.
+  - Restart reconcile: live shims are replayed from seq 1; dead ones become `exited` or `interrupted`.
+  - Park, and send-relaunch onto the same Pi session; kill; resume with the resume message for agents cut off mid-turn; `requests.respond`, where the first answer wins.
+  - `demi-protocol` gained the transcript reducer (`Transcript`) and the daemon API types; `demi-fake` became lib + bin; new test-only crate `demi-it`.
+- **Evidence (Linux x86_64, rustc 1.96.1).** fmt and strict Clippy clean; `cargo test --workspace --locked`: 69 tests pass. Of these, the 7 `demi-it` end-to-end tests run the real daemon, shim and fake Pi as separate processes under a temporary HOME and runtime dir. They cover:
+  - spawn, stats and subscribe-since-cursor;
+  - `kill -9` of demid mid-turn, replayed with one merged reply and no duplicate events;
+  - a request that survives two daemon restarts, is answered, refuses a second answer and isn't reopened;
+  - Pi dialog timeout expiry;
+  - park, then send relaunching onto the same session file;
+  - demid and shim both killed → `interrupted`, not resumed by itself, then `resume` sending the resume message;
+  - a second daemon refused; `hello` first and protocol-version checks; 0600/0700 modes.
+
+  10/10 repeated runs of the shim, fake and daemon tests passed, and no processes were left behind. `cargo check --target aarch64-apple-darwin` passes for every crate except those depending on rusqlite: bundled SQLite's C can't cross-compile from Linux without an Apple toolchain (the macOS CI lane builds natively).
+- **Not done (follow-ups in M1.md):** subscribe replay beyond the 10k-event ring; transcript paging; `agents.remove/compact/configure/commands`, `workspaces.*`, `profiles.list`; limits and queueing (M2); notifications; a test rejecting a different-uid peer.
+- **Environment note.** `/tmp` here is a nearly full tmpfs. About 6 GB is old leftovers from earlier Demi work, mostly 10,925 `demi-shell*` entries from the legacy test suite and several old `*-target` build directories. The SQLite build failed with "Disk quota exceeded" until builds and tests ran with `TMPDIR` set to the job directory. Nothing was deleted; that is the owner's call.
+
+**Next action.** An independent review of tickets 06a/06b, then ticket 08 (CLI and daemon auto-start), which is now unblocked; 09 (render) and 10 (editor) are independent. Remind the owner: the real-Mac run comes last, before M1 exit.
 
 ## Earlier: design/research reconciliation
 

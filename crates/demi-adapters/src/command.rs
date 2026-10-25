@@ -2,13 +2,7 @@
 
 use demi_protocol::interaction::InteractionResponse;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendMode {
-    /// Steer when busy, start a turn when idle.
-    Auto,
-    Steer,
-    FollowUp,
-}
+pub use demi_protocol::daemon::SendMode;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentCommand {

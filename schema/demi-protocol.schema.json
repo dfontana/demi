@@ -27,6 +27,42 @@
     },
     "interactionResponse": {
       "$ref": "#/$defs/InteractionResponse"
+    },
+    "rpcRequest": {
+      "$ref": "#/$defs/RpcRequest"
+    },
+    "rpcResponse": {
+      "$ref": "#/$defs/RpcResponse"
+    },
+    "notification": {
+      "$ref": "#/$defs/Notification"
+    },
+    "idParams": {
+      "$ref": "#/$defs/IdParams"
+    },
+    "sendParams": {
+      "$ref": "#/$defs/SendParams"
+    },
+    "stopParams": {
+      "$ref": "#/$defs/StopParams"
+    },
+    "respondParams": {
+      "$ref": "#/$defs/RespondParams"
+    },
+    "subscribeParams": {
+      "$ref": "#/$defs/SubscribeParams"
+    },
+    "spawnResult": {
+      "$ref": "#/$defs/SpawnResult"
+    },
+    "transcriptResult": {
+      "$ref": "#/$defs/TranscriptResult"
+    },
+    "agentDetail": {
+      "$ref": "#/$defs/AgentDetail"
+    },
+    "daemonStatus": {
+      "$ref": "#/$defs/DaemonStatus"
     }
   },
   "required": [
@@ -37,7 +73,19 @@
     "eventEnvelope",
     "transcriptEntry",
     "interactionRequest",
-    "interactionResponse"
+    "interactionResponse",
+    "rpcRequest",
+    "rpcResponse",
+    "notification",
+    "idParams",
+    "sendParams",
+    "stopParams",
+    "respondParams",
+    "subscribeParams",
+    "spawnResult",
+    "transcriptResult",
+    "agentDetail",
+    "daemonStatus"
   ],
   "$defs": {
     "Hello": {
@@ -4286,6 +4334,304 @@
           }
         }
       }
+    },
+    "RpcRequest": {
+      "description": "A JSON-RPC request; without `id` it is a notification.",
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "type": "string"
+        },
+        "id": true,
+        "method": {
+          "type": "string"
+        },
+        "params": {
+          "default": null
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method"
+      ]
+    },
+    "RpcResponse": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "type": "string"
+        },
+        "id": true,
+        "result": true,
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id"
+      ]
+    },
+    "RpcError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "Notification": {
+      "description": "Server push after `events.subscribe`: method `event` or `row`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "event"
+            },
+            "params": {
+              "$ref": "#/$defs/EventEnvelope"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "row"
+            },
+            "params": {
+              "$ref": "#/$defs/AgentRow"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        }
+      ]
+    },
+    "IdParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "SendParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/SendMode",
+          "default": "auto"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ]
+    },
+    "SendMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "steer",
+            "follow_up"
+          ]
+        },
+        {
+          "description": "Steer when busy, start a turn when idle.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "StopParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "mode": {
+          "$ref": "#/$defs/StopMode"
+        }
+      },
+      "required": [
+        "id",
+        "mode"
+      ]
+    },
+    "StopMode": {
+      "oneOf": [
+        {
+          "description": "End the harness process to free memory; the next send relaunches it.",
+          "type": "string",
+          "const": "park"
+        },
+        {
+          "description": "Signal the process group; the agent stays stopped until resumed.",
+          "type": "string",
+          "const": "kill"
+        }
+      ]
+    },
+    "RespondParams": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "response": {
+          "$ref": "#/$defs/InteractionResponse"
+        }
+      },
+      "required": [
+        "requestId",
+        "response"
+      ]
+    },
+    "SubscribeParams": {
+      "type": "object",
+      "properties": {
+        "ids": {
+          "description": "`None` subscribes to every agent, including ones spawned later.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          }
+        },
+        "since": {
+          "description": "Replay each agent's events after this cursor first (typically the\ncursor `transcript.get` returned).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Cursor"
+          }
+        }
+      }
+    },
+    "SpawnResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "TranscriptResult": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          }
+        },
+        "cursor": {
+          "description": "The last event folded into `entries`; subscribe `since` it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "entries"
+      ]
+    },
+    "AgentDetail": {
+      "type": "object",
+      "properties": {
+        "row": {
+          "$ref": "#/$defs/AgentRow"
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InteractionRequest"
+          }
+        }
+      },
+      "required": [
+        "row",
+        "requests"
+      ]
+    },
+    "DaemonStatus": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "running": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "uptimeMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "agents",
+        "running",
+        "pid",
+        "uptimeMs"
+      ]
     }
   }
 }
