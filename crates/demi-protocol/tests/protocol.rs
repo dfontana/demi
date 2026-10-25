@@ -199,3 +199,21 @@ fn cache_hit_ratio() {
     u.cache_read = 300;
     assert_eq!(u.cache_hit_ratio(), Some(0.75));
 }
+
+#[test]
+fn push_notification_shapes() {
+    use demi_protocol::daemon::Notification;
+    round_trip::<Notification>(json!({"method": "row_removed", "params": {"id": "01JAGENT"}}));
+    round_trip::<Notification>(json!({"method": "resync", "params": {"id": "01JAGENT"}}));
+    round_trip::<Notification>(json!({"method": "lagged"}));
+    let e = round_trip::<Notification>(json!({"method": "event", "params": {
+        "agentId": "01JAGENT", "cursor": {"launch": 1, "seq": 9, "idx": 0}, "at": 5,
+        "event": {"type": "hydrated", "data": {"reset": true}}}}));
+    assert!(matches!(
+        e,
+        Notification::Event(EventEnvelope {
+            event: AgentEvent::Hydrated { reset: true },
+            ..
+        })
+    ));
+}

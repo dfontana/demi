@@ -38,6 +38,12 @@ pub enum AgentEvent {
         request_id: RequestId,
         outcome: CloseOutcome,
     },
+    /// The display transcript was extended (or, with `reset`, replaced) from
+    /// a harness snapshot at this point, not by updates: fetch
+    /// `transcript.get` again.
+    Hydrated {
+        reset: bool,
+    },
     /// An undecodable or unknown harness record, kept for the debug pane.
     Raw(serde_json::Value),
 }

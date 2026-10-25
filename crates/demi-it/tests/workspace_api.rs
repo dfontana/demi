@@ -167,7 +167,11 @@ fn rpc(world: &World, method: &str, params: Value) -> Value {
     let reader = stream.try_clone().unwrap();
     let mut reader = BufReader::new(reader);
     for (id, method, params) in [
-        (1, "hello", json!({"client": "cli", "protocolVersion": 1})),
+        (
+            1,
+            "hello",
+            json!({"client": "cli", "protocolVersion": demi_protocol::PROTOCOL_VERSION}),
+        ),
         (2, method, params),
     ] {
         writeln!(

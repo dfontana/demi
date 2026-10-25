@@ -6,9 +6,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use demi_adapters::driver::{Driver, Output};
+use demi_adapters::driver::{Driver, Hydration, Output};
 use demi_protocol::daemon::TranscriptResult;
-use demi_protocol::event::{AgentEvent, TranscriptEntry};
+use demi_protocol::event::{AgentEvent, EventEnvelope, TranscriptEntry};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::transcript::Transcript;
@@ -57,19 +57,32 @@ struct Reduced {
     replaces_history: bool,
 }
 
-fn replay(path: &Path, mut driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced>> {
+/// What a logged record decoded to, at its cursor.
+#[allow(clippy::large_enum_variant)]
+enum Step {
+    /// A harness snapshot; its event is `AgentEvent::Hydrated`.
+    Hydrated(Hydration),
+    Event(AgentEvent),
+}
+
+/// Decodes one launch log in order, exactly as the actor does, cursors
+/// included. A `finished` launch also gets the driver's closing events.
+/// `f` returns false to stop. Ok(false): the log is missing.
+fn walk(
+    path: &Path,
+    mut driver: Box<dyn Driver>,
+    n: u32,
+    finished: bool,
+    mut f: impl FnMut(Cursor, Timestamp, Step) -> bool,
+) -> Result<bool> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("history {}: {e}", path.display())),
     };
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
-    let mut reduced = Reduced {
-        transcript: Transcript::default(),
-        cursor: None,
-        replaces_history: false,
-    };
+    let mut last: Option<Cursor> = None;
     let mut last_seq = 0;
     let mut last_at = Timestamp(0);
     loop {
@@ -85,68 +98,131 @@ fn replay(path: &Path, mut driver: Box<dyn Driver>, n: u32) -> Result<Option<Red
         let Some(r) = shim::parse_record(&buf) else {
             continue;
         };
-        let events = match r.dir {
+        // Snapshots first in their record, as in the actor.
+        let mut steps = Vec::new();
+        let mut events = Vec::new();
+        match r.dir {
             Dir::Out => {
-                let mut events = Vec::new();
                 for output in driver.decode(&r.body, r.at) {
                     match output {
-                        Output::Event(e) => events.push(e),
-                        Output::Hydrated(Ok(h)) => {
-                            if h.reset {
-                                reduced.transcript = Transcript::default();
-                                reduced.replaces_history = true;
-                            }
-                            for e in h.entries {
-                                reduced.transcript.apply(e.at, &e.update);
-                            }
-                        }
+                        Output::Event(e) => events.push(Step::Event(e)),
+                        Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),
                         Output::Hydrated(Err(_)) | Output::Probed => {}
                     }
                 }
-                events
             }
-            Dir::In => driver.decode_input(&r.body, r.at),
-            Dir::Tick => driver.expire(r.at),
-        };
-        for (idx, e) in events.into_iter().enumerate() {
-            apply(
-                &mut reduced,
-                Cursor {
-                    launch: n,
-                    seq: r.seq,
-                    idx: idx as u32,
-                },
-                r.at,
-                e,
-            );
+            Dir::In => events.extend(
+                driver
+                    .decode_input(&r.body, r.at)
+                    .into_iter()
+                    .map(Step::Event),
+            ),
+            Dir::Tick => events.extend(driver.expire(r.at).into_iter().map(Step::Event)),
+        }
+        steps.append(&mut events);
+        for (idx, step) in steps.into_iter().enumerate() {
+            let cursor = Cursor {
+                launch: n,
+                seq: r.seq,
+                idx: idx as u32,
+            };
+            last = Some(cursor);
+            if !f(cursor, r.at, step) {
+                return Ok(true);
+            }
         }
         last_seq = r.seq;
         last_at = r.at;
     }
-    for e in driver.finish() {
-        let idx = reduced
-            .cursor
-            .filter(|c| c.seq == last_seq)
-            .map_or(0, |c| c.idx + 1);
-        apply(
-            &mut reduced,
-            Cursor {
+    if finished {
+        for e in driver.finish() {
+            let idx = last.filter(|c| c.seq == last_seq).map_or(0, |c| c.idx + 1);
+            let cursor = Cursor {
                 launch: n,
                 seq: last_seq,
                 idx,
-            },
-            last_at,
-            e,
-        );
+            };
+            last = Some(cursor);
+            if !f(cursor, last_at, Step::Event(e)) {
+                break;
+            }
+        }
     }
-    Ok(Some(reduced))
+    Ok(true)
 }
 
-fn apply(reduced: &mut Reduced, cursor: Cursor, at: Timestamp, e: AgentEvent) {
-    if let AgentEvent::Update(u) = e {
-        reduced.transcript.apply(at, &u);
+fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced>> {
+    let mut reduced = Reduced {
+        transcript: Transcript::default(),
+        cursor: None,
+        replaces_history: false,
+    };
+    let found = walk(path, driver, n, true, |cursor, at, step| {
+        match step {
+            Step::Hydrated(h) => {
+                if h.reset {
+                    reduced.transcript = Transcript::default();
+                    reduced.replaces_history = true;
+                }
+                for e in h.entries {
+                    reduced.transcript.apply(e.at, &e.update);
+                }
+            }
+            Step::Event(AgentEvent::Update(u)) => reduced.transcript.apply(at, &u),
+            Step::Event(_) => {}
+        }
+        reduced.cursor = Some(cursor);
+        true
+    })?;
+    Ok(found.then_some(reduced))
+}
+
+/// Streams the agent's events after `since` from its launch logs, for a
+/// subscriber the ring no longer covers. The latest launch counts as
+/// finished once its shim is gone. `f` returns false to stop. Ok(false):
+/// a log that had records is gone (pruned), so the events can't be served.
+pub(crate) fn events_after(
+    d: &Daemon,
+    rec: &AgentRecord,
+    since: Cursor,
+    mut f: impl FnMut(EventEnvelope) -> bool,
+) -> Result<bool> {
+    let dir = d.cfg.paths.agent_dir(&rec.id);
+    let launches = d.reg.launches(&rec.id)?;
+    let latest = launches.last().map_or(0, |l| l.n);
+    let mut open = true;
+    for launch in launches.into_iter().filter(|l| l.n >= since.launch) {
+        let finished = launch.exit.is_some() || launch.n < latest || !shim::alive(&dir);
+        let driver = d
+            .cfg
+            .harness
+            .driver(rec.id.clone(), launch.n, rec.cwd.clone());
+        let path = dir.join(format!("events.{}.log", launch.n));
+        let found = walk(&path, driver, launch.n, finished, |cursor, at, step| {
+            if cursor <= since {
+                return true;
+            }
+            let event = match step {
+                Step::Hydrated(h) => AgentEvent::Hydrated { reset: h.reset },
+                Step::Event(e) => e,
+            };
+            open = f(EventEnvelope {
+                agent_id: rec.id.clone(),
+                cursor,
+                at,
+                event,
+            });
+            open
+        })?;
+        // A launch that never logged a record loses nothing.
+        if !found && launch.last_seq > 0 {
+            return Ok(false);
+        }
+        if !open {
+            break;
+        }
     }
-    reduced.cursor = Some(cursor);
+    Ok(true)
 }
 
 /// `limit` is validated by the caller. Finished launches are reduced from
@@ -251,4 +327,43 @@ pub(crate) fn sweep(d: &Daemon, at: Timestamp) -> Result<()> {
 
 pub(crate) fn protected(d: &Daemon, id: &AgentId) -> Result<bool> {
     Ok(shim::alive(&d.cfg.paths.agent_dir(id)) || d.reg.lease(id)?.is_some_and(|l| l.active()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_adapters::driver::Harness;
+    use demi_adapters::pi::PiHarness;
+    use serde_json::json;
+
+    /// A logged snapshot is one `hydrated` event, first in its record, with
+    /// the cursor the actor gives it; the reducer applies its entries.
+    #[test]
+    fn a_logged_snapshot_is_a_hydrated_event_at_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = PiHarness::from_env(dir.path(), dir.path()).unwrap();
+        let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
+        let request = json!({"id": "d1", "type": "get_entries"});
+        let reply = json!({"type": "response", "command": "get_entries", "id": "d1",
+            "success": true, "data": {"entries": [{"type": "message", "id": "e1",
+            "parentId": null, "message": {"role": "user", "content": "hi"}}], "leafId": "e1"}});
+        let log = dir.path().join("events.1.log");
+        std::fs::write(&log, format!("1\ti\t1\t{request}\n2\to\t2\t{reply}\n")).unwrap();
+        let mut events = Vec::new();
+        let found = walk(&log, driver(), 1, false, |c, _, step| {
+            events.push((c, matches!(step, Step::Hydrated(_))));
+            true
+        });
+        assert!(found.unwrap());
+        let at = Cursor {
+            launch: 1,
+            seq: 2,
+            idx: 0,
+        };
+        assert_eq!(events, [(at, true)]);
+        let reduced = replay(&log, driver(), 1).unwrap().unwrap();
+        assert_eq!(reduced.cursor, Some(at));
+        assert_eq!(reduced.transcript.entries().len(), 1);
+        assert!(reduced.replaces_history);
+    }
 }

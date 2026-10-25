@@ -17,7 +17,7 @@ use demi_adapters::command::AgentCommand;
 use demi_adapters::driver::{Driver, Idle, Output};
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
-use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
@@ -33,7 +33,7 @@ use crate::shim::{self, Dir, Record, ShimConn, ShimMsg};
 use crate::util::{Result, ctx, now};
 use crate::workspace;
 
-/// Events kept in memory per agent for `events.subscribe{since}`.
+/// Published events kept in memory per agent for `events.subscribe{since}`.
 const RING: usize = 10_000;
 /// How long a park waits for the turn to settle before closing stdin anyway.
 const PARK_GRACE: Duration = Duration::from_secs(10);
@@ -91,27 +91,73 @@ pub enum Boot {
     Restore { live: bool },
 }
 
+/// The agent's latest published events: every one after `from` is here.
 #[derive(Default)]
 pub struct Ring {
+    from: Option<Cursor>,
     events: VecDeque<EventEnvelope>,
 }
 
 impl Ring {
+    fn starting_after(from: Option<Cursor>) -> Ring {
+        Ring {
+            from,
+            events: VecDeque::new(),
+        }
+    }
+
     fn push(&mut self, e: EventEnvelope) {
-        if self.events.len() == RING {
-            self.events.pop_front();
+        if self.events.len() == RING
+            && let Some(old) = self.events.pop_front()
+        {
+            self.from = Some(old.cursor);
         }
         self.events.push_back(e);
     }
 
-    /// Events after `c`. Older history than the ring holds is not replayed
-    /// (clients reload with `transcript.get`).
-    pub fn after(&self, c: Cursor) -> Vec<EventEnvelope> {
-        self.events
-            .iter()
-            .filter(|e| e.cursor > c)
-            .cloned()
-            .collect()
+    /// Events after `c`, or `None` when the ring doesn't reach back that
+    /// far (the subscriber then replays from the logs).
+    pub fn after(&self, c: Cursor) -> Option<Vec<EventEnvelope>> {
+        self.from.filter(|from| c >= *from)?;
+        Some(
+            self.events
+                .iter()
+                .filter(|e| e.cursor > c)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    fn cursor(seq: u64) -> Cursor {
+        Cursor {
+            launch: 1,
+            seq,
+            idx: 0,
+        }
+    }
+
+    #[test]
+    fn an_evicted_cursor_requires_log_replay_but_the_boundary_is_covered() {
+        let mut ring = Ring::starting_after(Some(cursor(0)));
+        for seq in 1..=RING as u64 + 2 {
+            ring.push(EventEnvelope {
+                agent_id: "a".into(),
+                cursor: cursor(seq),
+                at: Timestamp(seq),
+                event: AgentEvent::Raw(serde_json::Value::Null),
+            });
+        }
+        assert!(ring.after(cursor(1)).is_none(), "never silently truncate");
+        let events = ring.after(cursor(2)).unwrap();
+        assert_eq!(events.len(), RING);
+        assert_eq!(events[0].cursor, cursor(3));
+        assert!(ring.after(cursor(RING as u64 + 2)).unwrap().is_empty());
+        assert!(Ring::default().after(cursor(0)).is_none());
     }
 }
 
@@ -502,6 +548,11 @@ impl Actor {
         self.pending.clear();
         self.transcript = Transcript::default();
         self.replaces_history = false;
+        *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
+            launch: n,
+            seq: 0,
+            idx: 0,
+        }));
         let sock = cfg
             .paths
             .runtime
@@ -613,6 +664,12 @@ impl Actor {
         self.conn = Some(conn);
         self.pending.push_back(None);
         self.replay_until = l.last_seq;
+        // Replayed records are not published again; the logs serve them.
+        *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
+            launch: l.n,
+            seq: l.last_seq,
+            idx: u32::MAX,
+        }));
         if let Some(mode) = rec.stop_intent {
             self.stopping = Some(Stopping {
                 mode,
@@ -991,6 +1048,12 @@ impl Actor {
                     self.d.remove(&self.id, workspace).await
                 };
                 self.removed = result.is_ok();
+                if self.removed {
+                    let id = IdParams {
+                        id: self.id.clone(),
+                    };
+                    let _ = self.d.bus.send(Notification::RowRemoved(id));
+                }
                 let _ = reply.send(result);
             }
         }
@@ -1183,6 +1246,9 @@ impl Actor {
         let events: Vec<AgentEvent> = match r.dir {
             Dir::Out => {
                 let decoded = codec.decode(&r.body, r.at);
+                // Hydration markers come first in their record, as the
+                // snapshot is applied before the record's other events.
+                let mut markers = Vec::new();
                 let mut events = Vec::new();
                 for d in decoded {
                     match d {
@@ -1190,6 +1256,7 @@ impl Actor {
                         Output::Probed => self.checking_idle = false,
                         Output::Hydrated(Ok(h)) => {
                             self.awaiting_hydrate = false;
+                            markers.push(AgentEvent::Hydrated { reset: h.reset });
                             if h.reset {
                                 self.transcript = Transcript::default();
                                 self.replaces_history = true;
@@ -1220,7 +1287,8 @@ impl Actor {
                         }
                     }
                 }
-                events
+                markers.extend(events);
+                markers
             }
             Dir::In => codec.decode_input(&r.body, r.at),
             Dir::Tick => {
@@ -1238,7 +1306,7 @@ impl Actor {
                 seq: r.seq,
                 idx: i as u32,
             };
-            self.emit(cursor, r.at, e, live);
+            self.emit(cursor, r.at, e, live, live);
         }
         self.last_seq = r.seq;
         self.last_at = Some(r.at);
@@ -1315,7 +1383,17 @@ impl Actor {
         }
     }
 
-    fn emit(&mut self, cursor: Cursor, at: Timestamp, event: AgentEvent, live: bool) {
+    /// `live`: a record this daemon is first to handle (side actions may
+    /// follow). `publish`: send to subscribers; replayed records are not
+    /// published again, and synthetic closes always are.
+    fn emit(
+        &mut self,
+        cursor: Cursor,
+        at: Timestamp,
+        event: AgentEvent,
+        live: bool,
+        publish: bool,
+    ) {
         let reg = &self.d.reg;
         let mut row = false;
         let r = match &event {
@@ -1362,10 +1440,8 @@ impl Actor {
             at,
             event,
         };
-        self.ring.lock().unwrap().push(env.clone());
-        // Replayed history goes to the ring only; subscribers that reconnect
-        // after a restart ask for it with `since`.
-        if live {
+        if publish {
+            self.ring.lock().unwrap().push(env.clone());
             let _ = self.d.bus.send(Notification::Event(env));
         }
         if row {
@@ -1379,16 +1455,17 @@ impl Actor {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
                 let cursor = self.next_cursor();
-                self.emit(cursor, at, e, false);
+                self.emit(cursor, at, e, false, true);
             }
         }
     }
 
-    /// Finished launches retain neither transcript data nor replay-ring data.
+    /// Finished launches retain neither transcript data nor replay-ring data;
+    /// a subscriber behind the last event replays from the logs.
     fn release_history(&mut self) {
         self.transcript = Transcript::default();
         self.replaces_history = false;
-        *self.ring.lock().unwrap() = Ring::default();
+        *self.ring.lock().unwrap() = Ring::starting_after(self.cursor);
     }
 
     async fn exited(&mut self, info: serde_json::Value) {

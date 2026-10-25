@@ -131,12 +131,16 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 std::process::exit(0);
             }
             "events.subscribe" => {
-                let r = params::<SubscribeParams>(req.params).map(|p| {
-                    tasks.push(tokio::spawn(forward(d.clone(), p, out.clone())));
-                    json!({})
-                });
+                let p = params::<SubscribeParams>(req.params);
+                // Subscribed before the reply: whatever a client reads after
+                // it (lists, transcripts) is followed by every later change.
+                let rx = d.bus.subscribe();
+                let ok = p.as_ref().map(|_| json!({})).map_err(Clone::clone);
                 if let Some(id) = id {
-                    let _ = out.send(response(id, r)).await;
+                    let _ = out.send(response(id, ok)).await;
+                }
+                if let Ok(p) = p {
+                    tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
                 }
             }
             // Everything else runs concurrently: a slow park doesn't hold up
@@ -160,65 +164,112 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let _ = writer.await;
 }
 
-/// Pushes events and rows to one subscriber: first the ring's events after
-/// each `since` cursor, then live ones, never repeating a cursor.
-async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::Sender<String>) {
-    let mut rx = d.bus.subscribe();
+fn line(n: &Notification) -> String {
+    let mut v = serde_json::to_value(n).expect("notifications serialize");
+    v["jsonrpc"] = json!("2.0");
+    v.to_string()
+}
+
+/// Pushes events and rows to one subscriber: first each `since` agent's
+/// events after its cursor (from the ring, else from the logs), then live
+/// ones, never repeating a cursor.
+async fn forward(
+    d: Arc<Daemon>,
+    p: SubscribeParams,
+    mut rx: broadcast::Receiver<Notification>,
+    out: mpsc::Sender<String>,
+) {
     let wanted = |id: &AgentId| p.ids.as_ref().is_none_or(|ids| ids.contains(id));
-    let lagged = || json!({"jsonrpc": "2.0", "method": "lagged", "params": {}}).to_string();
     // false: stop forwarding (the client is gone or too far behind).
-    let send = |n: &Notification| {
-        let mut v = serde_json::to_value(n).expect("notifications serialize");
-        v["jsonrpc"] = json!("2.0");
-        match out.try_send(v.to_string()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let out = out.clone();
-                tokio::spawn(async move { out.send(lagged()).await });
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+    let send = |n: &Notification| match out.try_send(line(n)) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let out = out.clone();
+            tokio::spawn(async move { out.send(line(&Notification::Lagged)).await });
+            false
         }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     };
     let mut sent: HashMap<AgentId, Cursor> = HashMap::new();
     for (id, since) in &p.since {
         if !wanted(id) {
             continue;
         }
-        let Some(h) = d.existing_handle(id) else {
-            continue;
-        };
         sent.insert(id.clone(), *since);
-        let backlog = h.ring.lock().unwrap().after(*since);
-        for e in backlog {
-            sent.insert(id.clone(), e.cursor);
-            if !send(&Notification::Event(e)) {
-                return;
-            }
-        }
-    }
-    loop {
-        match rx.recv().await {
-            Ok(Notification::Event(e)) => {
-                if !wanted(&e.agent_id) || sent.get(&e.agent_id).is_some_and(|c| e.cursor <= *c) {
-                    continue;
-                }
-                sent.insert(e.agent_id.clone(), e.cursor);
+        let ring = d
+            .existing_handle(id)
+            .and_then(|h| h.ring.lock().unwrap().after(*since));
+        if let Some(backlog) = ring {
+            for e in backlog {
+                sent.insert(id.clone(), e.cursor);
                 if !send(&Notification::Event(e)) {
                     return;
                 }
             }
-            Ok(Notification::Row(r)) => {
-                if wanted(&r.id) && !send(&Notification::Row(r)) {
+            continue;
+        }
+        let Ok(Some(rec)) = d.reg.agent(id) else {
+            continue;
+        };
+        // Log replay can be long: it waits for the client instead of
+        // overflowing its outbox.
+        let (d2, out2, since) = (d.clone(), out.clone(), *since);
+        let replayed = tokio::task::spawn_blocking(move || {
+            let mut last = None;
+            let r = crate::history::events_after(&d2, &rec, since, |e| {
+                last = Some(e.cursor);
+                out2.blocking_send(line(&Notification::Event(e))).is_ok()
+            });
+            (r, last)
+        })
+        .await;
+        let Ok((r, last)) = replayed else {
+            return;
+        };
+        if let Some(c) = last {
+            sent.insert(id.clone(), c);
+        }
+        if out.is_closed() {
+            return;
+        }
+        match r {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                if let Err(e) = &r {
+                    eprintln!("demid: replay {id}: {e}");
+                }
+                if !send(&Notification::Resync(IdParams { id: id.clone() })) {
                     return;
                 }
             }
+        }
+    }
+    loop {
+        let n = match rx.recv().await {
+            Ok(n) => n,
             // Too slow: the client must resubscribe from its last cursor.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                let _ = out.send(lagged()).await;
+                let _ = out.send(line(&Notification::Lagged)).await;
                 return;
             }
             Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let forward = match &n {
+            Notification::Event(e) => {
+                let seen = sent.get(&e.agent_id).is_some_and(|c| e.cursor <= *c);
+                if wanted(&e.agent_id) && !seen {
+                    sent.insert(e.agent_id.clone(), e.cursor);
+                    true
+                } else {
+                    false
+                }
+            }
+            Notification::Row(r) => wanted(&r.id),
+            Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
+            Notification::Lagged => false,
+        };
+        if forward && !send(&n) {
+            return;
         }
     }
 }

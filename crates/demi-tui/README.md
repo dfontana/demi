@@ -10,7 +10,7 @@ foreground terminal.
 
 ## Attach (`space a`)
 
-The job runs on its own thread and daemon connection, never on the polling
+The job runs on its own thread and daemon connection, never on the RPC
 worker, so the tree, transcript, inbox and Ctrl+C keep working while
 `attach.begin` waits for a busy turn. The status line reads `attach: waiting
 for <agent>'s turn to settle — ctrl+c interrupts it`; Ctrl+C sends the daemon
@@ -25,12 +25,24 @@ the same lease (see `crates/demi-daemon/ATTACH.md`).
 ## Current behavior and boundaries
 
 - Default `demi` and explicit `demi tui` open the UI. `q` quits only the UI.
-- Agent tree and focused transcript are refreshed at most four times a second.
-  Every focused transcript poll fetches the daemon's complete reducer snapshot
-  and cursor, rather than consuming bounded push events. Focus changes and
-  connection recovery start with a fresh hydration. This avoids missing
-  intermediate transcript chunks at the cost of polling and full-snapshot
-  transfer; the daemon API has no transcript paging yet.
+- The app subscribes before fetching the agent rows and inbox once. The focused
+  transcript hydrates from its newest 200-entry page once on start, focus change,
+  and reconnect, then applies pushed protocol events. There are no periodic
+  list, inbox, or transcript RPCs. A separate bounded reader feeds the UI;
+  daemon calls run on the host worker, never the terminal thread. The terminal
+  checks input every 35 ms but draws only when state changes.
+- On reconnect, the subscription resumes from the focused transcript's last
+  `(launch,seq,idx)` cursor. Events received during hydration wait for the page,
+  then dedupe against its boundary; unfocused agents update only rows/inbox.
+  demid replays old cursors from retained logs when the ring cannot cover them.
+  `lagged` ends the subscription and causes an immediate reconnect; `resync`
+  refreshes a page whose event history is unavailable. Missing/expired launch
+  logs are named in the status line. Mutating RPCs are never retried.
+- Scroll above the top of a loaded page (`k`, Up, PageUp, or mouse wheel) to
+  prepend the preceding page, keeping the viewport and expansion state. Focus
+  changes and reconnects reset to the newest page. Paging runs on the worker;
+  finished-launch query cost still grows with the size of a launch reduced
+  (DESIGN §5), and an in-flight page can delay other worker RPCs.
 - Transcript entries are rendered without extra blank separator rows. Thinking
   appears as a one-line expandable row alongside tools; Enter or a click
   expands either. `,`/`.` move between expandable rows. Tree rows show live
@@ -73,6 +85,13 @@ budgets; no first-paint budget is claimed here. The prototype found two-face
 exclusions including PowerShell, Sass, ARM Assembly, and Babel JavaScript.
 Unknown/unavailable grammars render as plain text. See `docs/REFERENCE.md`,
 S5b, for the measurement method and caveats.
+
+## Performance evidence
+
+Ticket 16's bounded Linux release measurements and commands are in
+[`PUSH-EVIDENCE.md`](PUSH-EVIDENCE.md). Idle CPU is independent of the loaded
+transcript length in those samples; no first-paint or streaming latency budget,
+real-provider, real-zmx, or macOS result is claimed.
 
 The M1 surface deliberately does not implement directors, a notifications
 engine, automatic parking, or broader M2 orchestration.

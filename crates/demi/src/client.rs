@@ -1,6 +1,7 @@
 //! A blocking JSON-RPC client for `demid.sock`, with daemon auto-start
 //! (DESIGN §5 Start race and version skew).
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -60,6 +61,8 @@ pub struct Client {
     next: u64,
     timeouts: RpcTimeouts,
     poisoned: bool,
+    /// Notifications read while awaiting a reply (subscribers only).
+    notes: VecDeque<Value>,
 }
 
 impl Client {
@@ -75,6 +78,7 @@ impl Client {
             next: 0,
             timeouts,
             poisoned: false,
+            notes: VecDeque::new(),
         })
     }
 
@@ -169,7 +173,7 @@ impl Client {
         let deadline = started + reply_timeout;
 
         loop {
-            let line = match self.read_line_until(deadline) {
+            let line = match self.read_line_until(Some(deadline)) {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.close();
@@ -186,7 +190,10 @@ impl Client {
                     return Err(format!("bad reply: {error}"));
                 }
             };
-            // Notifications are for subscribers; the CLI doesn't subscribe.
+            if v.get("id").is_none() {
+                self.notes.push_back(v);
+                continue;
+            }
             if v["id"] != id {
                 continue;
             }
@@ -198,7 +205,38 @@ impl Client {
         }
     }
 
-    fn read_line_until(&mut self, deadline: Instant) -> io::Result<Option<String>> {
+    /// The next notification after `events.subscribe`, waiting as long as it
+    /// takes. An error means the connection is gone.
+    pub fn notification(&mut self) -> Result<Value> {
+        if let Some(v) = self.notes.pop_front() {
+            return Ok(v);
+        }
+        if self.poisoned {
+            return Err("demid connection is unusable after a transport failure".into());
+        }
+        loop {
+            let line = match self.read_line_until(None) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.close();
+                    return Err("demid closed the connection".into());
+                }
+                Err(error) => {
+                    self.close();
+                    return Err(format!("reading notifications: {error}"));
+                }
+            };
+            let v: Value = serde_json::from_str(&line).map_err(|error| {
+                self.close();
+                format!("bad notification: {error}")
+            })?;
+            if v.get("id").is_none() {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn read_line_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<String>> {
         loop {
             if let Some(end) = self.read_buf.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.read_buf.drain(..=end).collect();
@@ -208,8 +246,8 @@ impl Client {
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
             }
 
-            let remaining = remaining(deadline)?;
-            self.r.set_read_timeout(Some(remaining))?;
+            let remaining = deadline.map(remaining).transpose()?;
+            self.r.set_read_timeout(remaining)?;
             let mut chunk = [0_u8; 8192];
             match self.r.read(&mut chunk) {
                 Ok(0) if self.read_buf.is_empty() => return Ok(None),

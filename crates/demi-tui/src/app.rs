@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
@@ -11,9 +11,12 @@ use crossterm::event::{
 use demi_editor::widget::EditorView;
 use demi_editor::{Editor, Key, KeyCode, Outcome, SubmitKind};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle, Role, RunStatus};
-use demi_protocol::daemon::{SendMode, TranscriptResult};
+use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::event::{AgentEvent, EventEnvelope};
+use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::transcript::Transcript;
 use demi_render::TranscriptView;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -24,18 +27,27 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
 use crate::terminal::{TerminalGuard, with_terminal_suspended};
-use crate::worker::{ActionEvent, Completion, Work, Worker, spawn_action};
+use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const EVENT_POLL: Duration = Duration::from_millis(35);
+/// How soon a lost subscription is retried.
+const RECONNECT: Duration = Duration::from_millis(500);
+/// Notifications applied per loop turn, so keys stay responsive in a burst.
+const NOTES_PER_TURN: usize = 4096;
 
-/// The daemon-facing snapshot fetched by a host. `reconnected` asks the app to
-/// discard local transcript view state and hydrate the focused agent anew.
+/// Agent rows and the open inbox, fetched once per subscription; pushed
+/// rows and request events keep them current afterwards.
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub agents: Vec<AgentRow>,
     pub requests: Vec<InteractionRequest>,
-    pub reconnected: bool,
+}
+
+/// The daemon's push stream (`events.subscribe`).
+pub trait Subscription: Send {
+    /// Blocks for the next notification. An error means the connection is
+    /// gone; the app subscribes again from its last cursor.
+    fn next(&mut self) -> Result<Notification, String>;
 }
 
 /// Actions which require the embedding CLI or terminal host. The TUI does not
@@ -46,22 +58,33 @@ pub enum HostAction {
 }
 
 /// Operations supplied by the `demi` host. Keep daemon transport and CLI
-/// concerns out of this crate.
+/// concerns out of this crate. Nothing here is polled: the app subscribes,
+/// fetches the lists and the focused transcript once, then applies pushes.
 pub trait Host {
-    /// Fetch rows and the open inbox. This is polled at 4 Hz.
+    /// Open the push stream: every agent's rows and events, replaying each
+    /// `since` agent's events after its cursor first.
+    fn subscribe(
+        &mut self,
+        since: BTreeMap<AgentId, Cursor>,
+    ) -> Result<Box<dyn Subscription>, String>;
+    /// Fetch rows and the open inbox.
     fn snapshot(&mut self) -> Result<Snapshot, String>;
-    /// Return a fresh, complete transcript snapshot and its protocol cursor.
-    fn hydrate(&mut self, id: &AgentId) -> Result<TranscriptResult, String>;
+    /// The newest transcript page, or the page before `before`.
+    fn transcript(
+        &mut self,
+        id: &AgentId,
+        before: Option<TranscriptPosition>,
+    ) -> Result<TranscriptPage, String>;
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
     fn interrupt(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
     /// Create the job for an action without blocking: it is called on the
-    /// polling thread, and the job then runs on its own thread and transport.
+    /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
 }
 
 /// A host action that may wait, e.g. attach waiting for a turn to settle.
-/// Polling, hydration and interrupts continue meanwhile.
+/// Pushed updates, hydration and interrupts continue meanwhile.
 pub trait ActionJob: Send {
     /// May block. Only the returned interactive foreground command runs with
     /// the terminal suspended.
@@ -88,6 +111,24 @@ struct PendingAction {
     ready: bool,
 }
 
+/// The focused agent's transcript: fetched once, then kept by events.
+#[derive(Debug, PartialEq)]
+enum Hydration {
+    /// A page is wanted or in flight; pushed events wait here meanwhile.
+    Loading(Vec<EventEnvelope>),
+    /// `cursor`: the last event applied, so replays and pushes dedupe.
+    Ready(Option<Cursor>),
+}
+
+/// The push connection.
+#[derive(Debug, PartialEq)]
+enum Link {
+    /// Subscribe at this instant.
+    Down(Instant),
+    Subscribing,
+    Up,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Tree,
@@ -106,7 +147,21 @@ struct App {
     inbox_editor: Editor,
     transcript: TranscriptView,
     transcript_agent: Option<AgentId>,
-    cursor: Option<Cursor>,
+    /// The focused agent's entries (the protocol reducer over the page
+    /// fetched plus pushed events); `transcript` renders them.
+    model: Transcript,
+    model_changed: bool,
+    hydration: Hydration,
+    hydrate_due: bool,
+    /// Where the preceding page ends; `None` when there is no older history.
+    older: Option<TranscriptPosition>,
+    older_due: bool,
+    link: Link,
+    feed: Option<Receiver<Feed>>,
+    lists_due: bool,
+    /// The list RPC is in flight; pushes wait until its baseline is installed.
+    snapshot_inflight: bool,
+    snapshot_notifications: Vec<Notification>,
     collapsed: HashSet<AgentId>,
     tree_scroll: usize,
     inbox_index: usize,
@@ -123,8 +178,6 @@ struct App {
     mutation_pending: bool,
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
-    hydrate_due: bool,
-    hydrated: Option<TranscriptResult>,
     dirty: bool,
     leader: bool,
     help: bool,
@@ -134,7 +187,6 @@ struct App {
     bell: bool,
     connected: bool,
     status: String,
-    last_poll: Instant,
     previous_transcript_max: usize,
     tree_rect: Rect,
     transcript_inner: Rect,
@@ -154,7 +206,17 @@ impl Default for App {
             inbox_editor: Editor::default(),
             transcript: TranscriptView::default(),
             transcript_agent: None,
-            cursor: None,
+            model: Transcript::default(),
+            model_changed: false,
+            hydration: Hydration::Loading(Vec::new()),
+            hydrate_due: false,
+            older: None,
+            older_due: false,
+            link: Link::Down(Instant::now()),
+            feed: None,
+            lists_due: false,
+            snapshot_inflight: false,
+            snapshot_notifications: Vec::new(),
             collapsed: HashSet::new(),
             tree_scroll: 0,
             inbox_index: 0,
@@ -171,8 +233,6 @@ impl Default for App {
             mutation_pending: false,
             action: None,
             interrupt_during_attach: false,
-            hydrate_due: false,
-            hydrated: None,
             dirty: true,
             leader: false,
             help: false,
@@ -180,7 +240,6 @@ impl Default for App {
             bell: false,
             connected: false,
             status: "Connecting to demid…".into(),
-            last_poll: Instant::now() - POLL_INTERVAL,
             previous_transcript_max: 0,
             tree_rect: Rect::default(),
             transcript_inner: Rect::default(),
@@ -224,12 +283,17 @@ impl App {
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
+            self.drain_feed();
             if std::mem::take(&mut self.bell) {
                 let backend = terminal.backend_mut();
                 backend
                     .write_all(b"\x07")
                     .and_then(|()| Write::flush(backend))
                     .map_err(|e| format!("ring bell: {e}"))?;
+            }
+            if std::mem::take(&mut self.model_changed) {
+                self.transcript.sync(self.model.entries());
+                self.dirty = true;
             }
             if self.dirty {
                 terminal
@@ -341,55 +405,295 @@ fn prewarm_common_syntax() {
 
 impl App {
     fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
-        let previously_connected = self.connected;
         match result {
             Ok(mut snapshot) => {
+                let known_requests = self.known_requests.take();
                 snapshot.requests.sort_by_key(|r| r.created_at);
-                let rehydrate = !previously_connected || snapshot.reconnected;
-                self.dirty |= !previously_connected
-                    || snapshot.reconnected
-                    || self.agents != snapshot.agents
-                    || self.requests != snapshot.requests;
-                let ids: HashSet<RequestId> =
-                    snapshot.requests.iter().map(|r| r.id.clone()).collect();
-                if let Some(known) = &self.known_requests {
-                    self.bell |= ids.iter().any(|id| !known.contains(id));
-                }
-                self.known_requests = Some(ids);
-                self.connected = true;
+                self.dirty |= self.agents != snapshot.agents || self.requests != snapshot.requests;
                 self.agents = snapshot.agents;
                 self.requests = snapshot.requests;
-                if self
-                    .selected
-                    .as_ref()
-                    .is_none_or(|id| !self.agents.iter().any(|r| &r.id == id))
-                {
-                    self.selected = self.agents.first().map(|r| r.id.clone());
+                self.agents_changed();
+                self.requests_changed();
+                self.snapshot_inflight = false;
+                for notification in std::mem::take(&mut self.snapshot_notifications) {
+                    self.notify(notification);
                 }
-                self.clamp_tree_scroll();
-                self.clamp_inbox();
-                if rehydrate {
-                    self.reset_transcript();
-                    self.status = "Connected; transcript rehydrated".into();
+                let current_requests: HashSet<_> =
+                    self.requests.iter().map(|r| r.id.clone()).collect();
+                if let Some(known) = known_requests {
+                    self.bell |= current_requests.iter().any(|id| !known.contains(id));
                 }
-                self.hydrate_due = true;
+                self.known_requests = Some(current_requests);
             }
             Err(error) => {
-                let status = format!("Disconnected: {error}; retrying reads…");
-                self.dirty |= self.connected || self.status != status;
-                self.connected = false;
-                self.status = status;
+                self.snapshot_inflight = false;
+                self.snapshot_notifications.clear();
+                self.lost(format!("Disconnected: {error}; reconnecting…"));
             }
         }
+    }
+
+    /// The subscription is gone: subscribe again from the last cursor.
+    fn lost(&mut self, status: String) {
+        self.feed = None;
+        if self.link != Link::Subscribing {
+            self.link = Link::Down(Instant::now() + RECONNECT);
+        }
+        self.lists_due = false;
+        self.dirty |= self.connected || self.status != status;
+        self.connected = false;
+        self.status = status;
+    }
+
+    fn agents_changed(&mut self) {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|id| !self.agents.iter().any(|r| &r.id == id))
+        {
+            self.selected = self.agents.first().map(|r| r.id.clone());
+        }
+        self.clamp_tree_scroll();
+    }
+
+    fn requests_changed(&mut self) {
+        self.clamp_inbox();
+    }
+
+    /// Rings for open questions not seen before. The first list only marks
+    /// what is already open; pushes before it don't count.
+    fn note_requests(&mut self, from_list: bool) {
+        if self.known_requests.is_none() && !from_list {
+            return;
+        }
+        let ids: HashSet<RequestId> = self.requests.iter().map(|r| r.id.clone()).collect();
+        if let Some(known) = &self.known_requests {
+            self.bell |= ids.iter().any(|id| !known.contains(id));
+        }
+        self.known_requests = Some(ids);
     }
 
     fn reset_transcript(&mut self) {
         self.transcript = TranscriptView::default();
         self.transcript_agent = None;
-        self.cursor = None;
-        self.hydrated = None;
+        self.model = Transcript::default();
+        self.model_changed = false;
+        self.hydration = Hydration::Loading(Vec::new());
+        self.hydrate_due = false;
+        self.older = None;
+        self.older_due = false;
         self.previous_transcript_max = 0;
         self.dirty = true;
+    }
+
+    /// Fetch the newest page again; events meanwhile wait for it.
+    fn rehydrate(&mut self) {
+        self.hydration = Hydration::Loading(Vec::new());
+        self.hydrate_due = true;
+        self.older_due = false;
+    }
+
+    /// Where to resume the focused agent's events after a reconnect.
+    fn since(&self) -> BTreeMap<AgentId, Cursor> {
+        let zero = Cursor {
+            launch: 0,
+            seq: 0,
+            idx: 0,
+        };
+        match (&self.transcript_agent, &self.hydration) {
+            (Some(id), Hydration::Ready(cursor)) => {
+                BTreeMap::from([(id.clone(), cursor.unwrap_or(zero))])
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+
+    fn drain_feed(&mut self) {
+        let mut ended = None;
+        let mut any = false;
+        if let Some(feed) = &self.feed {
+            let mut notes = Vec::new();
+            while notes.len() < NOTES_PER_TURN {
+                match feed.try_recv() {
+                    Ok(Feed::Note(n)) => notes.push(n),
+                    Ok(Feed::Closed(e)) => {
+                        ended = Some(format!("Disconnected: {e}; reconnecting…"));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        ended = Some("Disconnected; reconnecting…".into());
+                        break;
+                    }
+                }
+            }
+            any = !notes.is_empty();
+            for n in notes {
+                if n == Notification::Lagged {
+                    // Not a lost daemon: resubscribe at once.
+                    self.feed = None;
+                    self.link = Link::Down(Instant::now());
+                    break;
+                }
+                self.notify(n);
+            }
+        }
+        if any {
+            self.note_requests(false);
+        }
+        if let Some(status) = ended {
+            self.lost(status);
+        }
+    }
+
+    fn notify(&mut self, n: Notification) {
+        if self.snapshot_inflight {
+            self.snapshot_notifications.push(n);
+            return;
+        }
+        match n {
+            Notification::Event(e) => self.event(e),
+            Notification::Row(row) => {
+                match self.agents.iter_mut().find(|r| r.id == row.id) {
+                    Some(old) if *old == row => return,
+                    Some(old) => *old = row,
+                    None => self.agents.push(row),
+                }
+                self.agents_changed();
+                self.dirty = true;
+            }
+            Notification::RowRemoved(p) => {
+                self.agents.retain(|r| r.id != p.id);
+                self.requests.retain(|r| r.agent_id != p.id);
+                self.agents_changed();
+                self.requests_changed();
+                self.dirty = true;
+            }
+            Notification::Resync(p) => {
+                if self.transcript_agent.as_ref() == Some(&p.id) {
+                    self.status = "Event history unavailable; refreshing transcript…".into();
+                    self.dirty = true;
+                    self.rehydrate();
+                }
+            }
+            Notification::Lagged => {}
+        }
+    }
+
+    fn event(&mut self, e: EventEnvelope) {
+        match &e.event {
+            AgentEvent::InteractionOpen(req) => {
+                if !self.requests.iter().any(|r| r.id == req.id) {
+                    let at = self
+                        .requests
+                        .partition_point(|r| r.created_at <= req.created_at);
+                    self.requests.insert(at, req.clone());
+                    self.requests_changed();
+                    self.dirty = true;
+                }
+            }
+            AgentEvent::InteractionClose { request_id, .. }
+                if self.requests.iter().any(|r| &r.id == request_id) =>
+            {
+                self.requests.retain(|r| &r.id != request_id);
+                self.requests_changed();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        if self.transcript_agent.as_ref() != Some(&e.agent_id) {
+            return;
+        }
+        match &mut self.hydration {
+            Hydration::Loading(buffer) => buffer.push(e),
+            Hydration::Ready(cursor) => {
+                if cursor.is_some_and(|c| e.cursor <= c) {
+                    return;
+                }
+                *cursor = Some(e.cursor);
+                self.apply_event(e);
+            }
+        }
+    }
+
+    /// One new event for the focused transcript (already deduplicated).
+    fn apply_event(&mut self, e: EventEnvelope) {
+        match e.event {
+            AgentEvent::Update(u) => {
+                self.model.apply(e.at, &u);
+                self.model_changed = true;
+            }
+            AgentEvent::Hydrated { .. } => self.rehydrate(),
+            _ => {}
+        }
+    }
+
+    fn hydrated(&mut self, before: Option<TranscriptPosition>, page: TranscriptPage) {
+        let unavailable = (!page.unavailable_launches.is_empty()).then(|| {
+            format!(
+                "History unavailable for launches {:?} (logs expired)",
+                page.unavailable_launches
+            )
+        });
+        if before.is_some() {
+            // An older page: only onto the history it was asked for.
+            if !matches!(self.hydration, Hydration::Ready(_)) || self.older != before {
+                return;
+            }
+            let added = page.transcript.entries.len();
+            let width = self.transcript_inner.width as usize;
+            let rows = self.transcript.layout(width).len();
+            self.model.prepend(&page.transcript.entries);
+            self.older = page.before;
+            self.transcript.expanded = self
+                .transcript
+                .expanded
+                .iter()
+                .map(|i| i + added as u64)
+                .collect();
+            self.transcript.focused = self.transcript.focused.map(|i| i + added as u64);
+            self.transcript.sync(self.model.entries());
+            let grown = self.transcript.layout(width).len().saturating_sub(rows);
+            self.transcript.scroll += grown;
+            self.previous_transcript_max += grown;
+            self.status = unavailable.unwrap_or_else(|| {
+                if self.older.is_some() {
+                    format!("Loaded {added} older entries")
+                } else {
+                    "Start of history".into()
+                }
+            });
+            self.dirty = true;
+            return;
+        }
+        // A resync/reconnect arrived after this fetch started. The next
+        // queued fetch must cover it; do not install the now-stale page.
+        if self.hydrate_due {
+            return;
+        }
+        let Hydration::Loading(buffer) = &mut self.hydration else {
+            return;
+        };
+        let buffer = std::mem::take(buffer);
+        self.transcript.expanded.clear();
+        self.transcript.focused = None;
+        self.transcript.scroll = 0;
+        self.previous_transcript_max = 0;
+        let mut model = Transcript::default();
+        for entry in &page.transcript.entries {
+            model.apply(entry.at, &entry.update);
+        }
+        self.model = model;
+        self.older = page.before;
+        self.hydration = Hydration::Ready(page.transcript.cursor);
+        self.model_changed = true;
+        for e in buffer {
+            self.event(e);
+        }
+        if let Some(notice) = unavailable {
+            self.status = notice;
+            self.dirty = true;
+        }
     }
 
     fn queue(&mut self, work: Work) {
@@ -408,12 +712,13 @@ impl App {
         }
         if let Ok(reply) = worker.replies.try_recv() {
             self.busy = false;
+            self.dirty = true;
             self.complete(reply);
         }
         if self.transcript_agent != self.selected {
             self.reset_transcript();
             self.transcript_agent = self.selected.clone();
-            self.hydrate_due = self.selected.is_some();
+            self.hydrate_due = self.selected.is_some() && self.link == Link::Up;
         }
         if self.busy {
             return None;
@@ -424,18 +729,35 @@ impl App {
             Some(Work::Action(action))
         } else if self.mutation_pending {
             None
+        } else if matches!(self.link, Link::Down(at) if Instant::now() >= at) {
+            self.link = Link::Subscribing;
+            Some(Work::Subscribe(self.since()))
+        } else if self.link != Link::Up {
+            None
+        } else if std::mem::take(&mut self.lists_due) {
+            Some(Work::Snapshot)
         } else if self.hydrate_due && self.selected.is_some() {
             self.hydrate_due = false;
-            self.selected.clone().map(Work::Hydrate)
-        } else if self.last_poll.elapsed() >= POLL_INTERVAL {
-            self.last_poll = Instant::now();
-            Some(Work::Snapshot)
+            self.selected
+                .clone()
+                .map(|id| Work::Hydrate { id, before: None })
+        } else if std::mem::take(&mut self.older_due) && self.older.is_some() {
+            self.selected.clone().map(|id| Work::Hydrate {
+                id,
+                before: self.older,
+            })
         } else {
             None
         };
         if let Some(work) = work {
+            let snapshot = matches!(&work, Work::Snapshot);
             match worker.commands.try_send(work) {
-                Ok(()) => self.busy = true,
+                Ok(()) => {
+                    self.busy = true;
+                    if snapshot {
+                        self.snapshot_inflight = true;
+                    }
+                }
                 Err(error) => {
                     self.mutation_pending = false;
                     let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
@@ -447,6 +769,29 @@ impl App {
             }
         }
         None
+    }
+
+    fn subscribed(&mut self, result: Result<Box<dyn Subscription>, String>) {
+        match result.and_then(spawn_feed) {
+            Ok(feed) => {
+                self.feed = Some(feed);
+                self.link = Link::Up;
+                self.lists_due = true;
+                self.connected = true;
+                if self.status.starts_with("Disconnected") || self.status.starts_with("Connecting")
+                {
+                    self.status = "Connected".into();
+                }
+                // Resume the wire from the last cursor, and refresh the page
+                // once per connection. Events arriving meanwhile are buffered
+                // and deduplicated against that page's boundary.
+                self.rehydrate();
+            }
+            Err(error) => {
+                self.link = Link::Down(Instant::now() + RECONNECT);
+                self.lost(format!("Disconnected: {error}; reconnecting…"));
+            }
+        }
     }
 
     fn action_event(&mut self) -> Option<Foreground> {
@@ -474,20 +819,19 @@ impl App {
 
     fn complete(&mut self, reply: Completion) {
         match reply {
+            Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
-            Completion::Hydrated(id, result) if self.selected.as_ref() == Some(&id) => match result
+            Completion::Hydrated { id, before, result }
+                if self.transcript_agent.as_ref() == Some(&id) =>
             {
-                Ok(result) => {
-                    if self.hydrated.as_ref() != Some(&result) {
-                        self.transcript.sync(&result.entries);
-                        self.cursor = result.cursor;
-                        self.hydrated = Some(result);
-                        self.dirty = true;
+                match result {
+                    Ok(page) => self.hydrated(before, page),
+                    Err(error) => {
+                        self.lost(format!("Disconnected: transcript: {error}; reconnecting…"))
                     }
                 }
-                Err(error) => self.report(Err(format!("Transcript refresh: {error}"))),
-            },
-            Completion::Hydrated(_, _) => {}
+            }
+            Completion::Hydrated { .. } => {}
             Completion::Sent { revision, result } => {
                 self.mutation_pending = false;
                 if result.is_ok() && revision == self.editor_revision {
@@ -659,13 +1003,9 @@ impl App {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
                 self.transcript.scroll = self.transcript.scroll.saturating_add(1)
             }
-            CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
-                self.transcript.scroll = self.transcript.scroll.saturating_sub(1)
-            }
+            CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
             CrosstermKeyCode::PageDown => self.transcript.scroll += 10,
-            CrosstermKeyCode::PageUp => {
-                self.transcript.scroll = self.transcript.scroll.saturating_sub(10)
-            }
+            CrosstermKeyCode::PageUp => self.scroll_up(10),
             CrosstermKeyCode::Char('.') => {
                 let h = self.transcript_inner.height.saturating_sub(2) as usize;
                 self.transcript.focus_step(true, h);
@@ -784,10 +1124,19 @@ impl App {
                 self.transcript.scroll += 3;
             }
             MouseEventKind::ScrollUp if self.transcript_inner.contains(Position::new(x, y)) => {
-                self.transcript.scroll = self.transcript.scroll.saturating_sub(3);
+                self.scroll_up(3);
             }
             _ => {}
         }
+    }
+
+    /// Scrolling up past the top fetches the preceding page.
+    fn scroll_up(&mut self, rows: usize) {
+        if self.transcript.scroll == 0 && self.older.is_some() {
+            self.older_due = true;
+            self.status = "Loading older history…".into();
+        }
+        self.transcript.scroll = self.transcript.scroll.saturating_sub(rows);
     }
 
     fn cycle_focus(&mut self, backwards: bool) {

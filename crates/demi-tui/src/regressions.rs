@@ -266,9 +266,23 @@ fn tree_page_moves_selection_and_narrow_switcher_shows_it() {
 
 struct FakeHost {
     events: Sender<&'static str>,
+    subscribe_gate: Option<Receiver<()>>,
     snapshot_gate: Option<Receiver<()>>,
     send_gate: Option<Receiver<()>>,
     send_error: bool,
+    notes: Option<Receiver<Notification>>,
+}
+struct FakeSubscription(Option<Receiver<Notification>>);
+impl Subscription for FakeSubscription {
+    fn next(&mut self) -> Result<Notification, String> {
+        match &self.0 {
+            Some(rx) => rx.recv().map_err(|_| "closed".into()),
+            None => {
+                std::thread::park();
+                Err("closed".into())
+            }
+        }
+    }
 }
 struct FakeJob {
     events: Sender<&'static str>,
@@ -292,6 +306,13 @@ impl ActionJob for FakeJob {
     }
 }
 impl Host for FakeHost {
+    fn subscribe(&mut self, _: BTreeMap<AgentId, Cursor>) -> Result<Box<dyn Subscription>, String> {
+        self.events.send("subscribe").unwrap();
+        if let Some(gate) = self.subscribe_gate.take() {
+            gate.recv().unwrap();
+        }
+        Ok(Box::new(FakeSubscription(self.notes.take())))
+    }
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         self.events.send("snapshot").unwrap();
         if let Some(gate) = self.snapshot_gate.take() {
@@ -302,11 +323,13 @@ impl Host for FakeHost {
             ..Snapshot::default()
         })
     }
-    fn hydrate(&mut self, _: &AgentId) -> Result<TranscriptResult, String> {
-        Ok(TranscriptResult {
-            entries: vec![],
-            cursor: None,
-        })
+    fn transcript(
+        &mut self,
+        _: &AgentId,
+        _: Option<TranscriptPosition>,
+    ) -> Result<TranscriptPage, String> {
+        self.events.send("transcript").unwrap();
+        Ok(page(vec![], None, None))
     }
     fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> Result<(), String> {
         self.events.send("send").unwrap();
@@ -347,27 +370,32 @@ fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) 
 }
 
 #[test]
-fn async_pending_send_survives_poll_in_flight_and_cannot_be_duplicated() {
+fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
     let (events, rx) = mpsc::channel();
-    let (release_snapshot, snapshot_gate) = mpsc::channel();
+    let (release_subscribe, subscribe_gate) = mpsc::channel();
     let (release_send, send_gate) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
-        snapshot_gate: Some(snapshot_gate),
+        subscribe_gate: Some(subscribe_gate),
+        snapshot_gate: None,
         send_gate: Some(send_gate),
         send_error: false,
+        notes: None,
     })
     .unwrap();
     let mut app = App::default();
     app.pump(&worker);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "snapshot");
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "subscribe"
+    );
     app.selected = Some("agent-a".into());
     app.focus = Focus::Input;
     app.paste("original");
     app.key(code(CrosstermKeyCode::Enter));
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "original");
-    release_snapshot.send(()).unwrap();
+    release_subscribe.send(()).unwrap();
     pump_until(&mut app, &worker, |a| a.pending.is_none());
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
     app.paste(" new draft");
@@ -388,9 +416,11 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         let (events, rx) = mpsc::channel();
         let worker = Worker::start(FakeHost {
             events,
+            subscribe_gate: None,
             snapshot_gate: None,
             send_gate: None,
             send_error: error,
+            notes: None,
         })
         .unwrap();
         let mut app = app();
@@ -432,51 +462,367 @@ fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     assert!(app.inbox_editor.text().ends_with(" edited"));
 }
 
+fn cursor(seq: u64) -> Cursor {
+    Cursor {
+        launch: 1,
+        seq,
+        idx: 0,
+    }
+}
+fn say(agent: &str, seq: u64, message: &str, text: &str) -> EventEnvelope {
+    serde_json::from_value(json!({"agentId":agent,"cursor":cursor(seq),"at":seq,
+        "event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":text},"messageId":message}}}))
+    .unwrap()
+}
+fn tool_call(agent: &str, seq: u64, id: &str, output: &str) -> EventEnvelope {
+    serde_json::from_value(json!({"agentId":agent,"cursor":cursor(seq),"at":seq,
+        "event":{"type":"update","data":{"sessionUpdate":"tool_call",
+        "toolCallId":id,"title":format!("bash {id}"),"kind":"execute",
+        "status":"completed","content":[{"type":"content",
+        "content":{"type":"text","text":output}}]}}}))
+    .unwrap()
+}
+fn page(
+    entries: Vec<EventEnvelope>,
+    at: Option<Cursor>,
+    before: Option<TranscriptPosition>,
+) -> TranscriptPage {
+    let mut t = Transcript::default();
+    for e in entries {
+        if let AgentEvent::Update(u) = e.event {
+            t.apply(e.at, &u);
+        }
+    }
+    serde_json::from_value(json!({"entries":t.entries(),"cursor":at,"before":before,
+        "unavailableLaunches":[]}))
+    .unwrap()
+}
+fn texts(app: &App) -> Vec<String> {
+    app.model
+        .entries()
+        .iter()
+        .map(|e| serde_json::to_value(&e.update).unwrap()["content"]["text"].to_string())
+        .collect()
+}
+
 #[test]
-fn focus_and_reconnect_reset_tail_follow_and_unchanged_refresh_stays_clean() {
-    let (events, _rx) = mpsc::channel();
+fn pushed_rows_and_inbox_events_survive_an_in_flight_snapshot_in_order() {
+    let (events, rx) = mpsc::channel();
+    let (release_snapshot, snapshot_gate) = mpsc::channel();
+    let (notes, feed) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
+        subscribe_gate: None,
+        snapshot_gate: Some(snapshot_gate),
+        send_gate: None,
+        send_error: false,
+        notes: Some(feed),
+    })
+    .unwrap();
+    let mut app = App::default();
+    app.pump(&worker);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "subscribe"
+    );
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        app.pump(&worker);
+        if rx.try_iter().any(|event| event == "snapshot") {
+            break;
+        }
+        assert!(Instant::now() < end, "snapshot did not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut busy = row("agent-b");
+    busy.status = RunStatus::Thinking;
+    notes.send(Notification::Row(busy.clone())).unwrap();
+    notes
+        .send(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+            id: "agent-a".into(),
+        }))
+        .unwrap();
+    notes.send(opened(text_request("R", "agent-b"), 1)).unwrap();
+    notes.send(closed("R", 2)).unwrap();
+    notes.send(opened(text_request("S", "agent-b"), 3)).unwrap();
+    while app.snapshot_notifications.len() < 5 {
+        app.drain_feed();
+        assert!(Instant::now() < end, "notifications were not drained");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        app.agents.is_empty(),
+        "pushes wait behind the list snapshot"
+    );
+    assert!(app.requests.is_empty());
+
+    release_snapshot.send(()).unwrap();
+    pump_until(&mut app, &worker, |a| !a.busy && !a.snapshot_inflight);
+    assert_eq!(app.agents, [busy]);
+    assert_eq!(app.requests, [text_request("S", "agent-b")]);
+    assert!(
+        app.known_requests
+            .as_ref()
+            .unwrap()
+            .contains(&RequestId::from("S"))
+    );
+    assert!(!app.bell, "the first list establishes the inbox baseline");
+    assert_eq!(app.selected, Some("agent-b".into()));
+}
+
+#[test]
+fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
+    let mut app = app();
+    app.transcript_agent = Some("agent-a".into());
+    let mut initial = vec![tool_call(
+        "agent-a",
+        1,
+        "old-id",
+        "OLD_FIRST\nOLD_SECOND\nOLD_LAST",
+    )];
+    initial.extend((2..=101).map(|seq| {
+        say(
+            "agent-a",
+            seq,
+            &format!("old-message-{seq}"),
+            &format!("ENTRY_{seq:03}"),
+        )
+    }));
+    app.hydrated(None, page(initial, Some(cursor(101)), None));
+    app.transcript.sync(app.model.entries());
+    app.transcript.expanded.insert(0);
+    app.transcript.focused = Some(0);
+    let _ = screen(&mut app, 100, 25);
+    assert!(app.transcript.scroll > 0);
+    app.transcript.scroll = 0;
+    assert!(screen(&mut app, 100, 25).contains("OLD_FIRST"));
+    app.transcript.scroll = 5;
+
+    app.rehydrate();
+    app.hydrate_due = false;
+    let mut replacement = vec![tool_call(
+        "agent-a",
+        1,
+        "new-id",
+        "NEW_FIRST\nNEW_SECOND\nNEW_LAST",
+    )];
+    replacement.extend((2..=101).map(|seq| {
+        say(
+            "agent-a",
+            seq,
+            &format!("new-message-{seq}"),
+            &format!("LATEST_{seq:03}"),
+        )
+    }));
+    app.hydrated(None, page(replacement, Some(cursor(101)), None));
+    app.transcript.sync(app.model.entries());
+    assert!(app.transcript.expanded.is_empty());
+    assert_eq!(app.transcript.focused, None);
+    let _ = screen(&mut app, 100, 25);
+    assert_eq!(
+        app.transcript.scroll,
+        app.transcript
+            .max_scroll(app.transcript_inner.height as usize),
+        "newest-page hydration follows the tail after reconnect"
+    );
+    app.transcript.scroll = 0;
+    assert!(
+        !screen(&mut app, 100, 25).contains("NEW_FIRST"),
+        "replacement tool is collapsed"
+    );
+}
+
+#[test]
+fn focus_change_resets_tail_follow_and_requests_one_hydration() {
+    let (events, rx) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
         snapshot_gate: None,
         send_gate: None,
         send_error: false,
+        notes: None,
     })
     .unwrap();
     let mut app = app();
+    app.link = Link::Up;
     app.previous_transcript_max = 900;
     app.transcript.scroll = 50;
     app.transcript_agent = Some("agent-a".into());
+    app.hydration = Hydration::Ready(Some(cursor(3)));
     app.selected = Some("agent-b".into());
     app.pump(&worker);
     assert_eq!(app.previous_transcript_max, 0);
     assert_eq!(app.transcript.scroll, 0);
-    app.previous_transcript_max = 900;
-    app.apply_snapshot(Ok(Snapshot {
-        agents: app.agents.clone(),
-        reconnected: true,
-        ..Snapshot::default()
+    assert_eq!(app.hydration, Hydration::Loading(vec![]));
+    pump_until(&mut app, &worker, |a| a.hydration == Hydration::Ready(None));
+    for _ in 0..20 {
+        app.pump(&worker);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let seen: Vec<_> = rx.try_iter().collect();
+    assert_eq!(seen, ["transcript"], "one fetch, then nothing is polled");
+}
+
+#[test]
+fn pushed_events_wait_for_the_page_then_apply_once_in_cursor_order() {
+    let mut app = app();
+    app.transcript_agent = Some("agent-a".into());
+    // Pushed while the page is in flight: kept, then filtered by its cursor.
+    app.event(say("agent-a", 2, "m1", "lo"));
+    app.event(say("agent-a", 3, "m2", "next"));
+    app.event(say("agent-b", 4, "m9", "elsewhere"));
+    app.hydrated(
+        None,
+        page(
+            vec![
+                say("agent-a", 1, "m1", "Hel"),
+                say("agent-a", 2, "m1", "lo"),
+            ],
+            Some(cursor(2)),
+            None,
+        ),
+    );
+    assert_eq!(texts(&app), ["\"Hello\"", "\"next\""]);
+    // A replay after a reconnect repeats cursors already applied.
+    app.event(say("agent-a", 3, "m2", "next"));
+    app.event(say("agent-a", 5, "m2", "!"));
+    assert_eq!(texts(&app), ["\"Hello\"", "\"next!\""]);
+    assert_eq!(app.since(), BTreeMap::from([("agent-a".into(), cursor(5))]));
+    assert!(app.model_changed);
+    // A snapshot replaced the transcript out of band: fetch it again.
+    let mut marker = say("agent-a", 6, "m2", "");
+    marker.event = AgentEvent::Hydrated { reset: true };
+    app.event(marker);
+    assert!(app.hydrate_due && matches!(app.hydration, Hydration::Loading(_)));
+    assert!(app.since().is_empty(), "nothing to resume until it is back");
+    // The worker starts the queued fetch; any earlier response is stale.
+    app.hydrated(None, page(vec![], Some(cursor(5)), None));
+    assert!(app.hydrate_due);
+    app.hydrate_due = false;
+    app.hydrated(
+        None,
+        page(vec![say("agent-a", 6, "x", "fresh")], Some(cursor(6)), None),
+    );
+    assert_eq!(texts(&app), ["\"fresh\""]);
+    app.notify(Notification::Resync(demi_protocol::daemon::IdParams {
+        id: "agent-a".into(),
     }));
-    assert_eq!(app.previous_transcript_max, 0);
-    app.dirty = false;
-    app.apply_snapshot(Ok(Snapshot {
-        agents: app.agents.clone(),
-        ..Snapshot::default()
-    }));
-    assert!(!app.dirty);
-    let transcript = TranscriptResult {
-        entries: vec![],
-        cursor: None,
+    assert!(matches!(app.hydration, Hydration::Loading(_)));
+}
+
+#[test]
+fn scrolling_above_the_page_prepends_older_history_in_place() {
+    let mut app = app();
+    app.transcript_agent = Some("agent-a".into());
+    let older = TranscriptPosition {
+        launch: 1,
+        index: 1,
     };
-    app.complete(Completion::Hydrated(
-        app.selected.clone().unwrap(),
-        Ok(transcript.clone()),
-    ));
+    app.hydrated(
+        None,
+        page(
+            vec![say("agent-a", 2, "m2", "new")],
+            Some(cursor(2)),
+            Some(older),
+        ),
+    );
+    app.transcript.sync(app.model.entries());
+    app.transcript.expanded.insert(0);
+    app.focus = Focus::Transcript;
+    screen(&mut app, 100, 30);
+    app.transcript.scroll = 0;
+    app.key(key('k'));
+    assert!(
+        app.older_due && app.status.contains("older"),
+        "{}",
+        app.status
+    );
+    app.hydrated(
+        Some(older),
+        page(vec![say("agent-a", 1, "m1", "old")], None, None),
+    );
+    assert_eq!(texts(&app), ["\"old\"", "\"new\""]);
+    assert_eq!(app.older, None);
+    assert!(
+        app.transcript.expanded.contains(&1),
+        "expansion follows its entry"
+    );
+    assert_eq!(app.status, "Start of history");
+    // A stale older page (another position) is ignored.
+    app.hydrated(
+        Some(older),
+        page(vec![say("agent-a", 0, "m0", "x")], None, None),
+    );
+    assert_eq!(texts(&app).len(), 2);
+}
+
+#[test]
+fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalling() {
+    let mut app = app();
+    app.transcript_agent = Some("agent-a".into());
+    let mut missing = page(vec![], None, None);
+    missing.unavailable_launches = vec![1, 2];
+    app.hydrated(None, missing);
+    assert!(app.status.contains("History unavailable") && app.status.contains("[1, 2]"));
+    app.complete(Completion::Hydrated {
+        id: "agent-a".into(),
+        before: None,
+        result: Err("connection closed".into()),
+    });
+    assert!(matches!(app.link, Link::Down(_)));
+    assert!(app.status.contains("reconnecting"));
+}
+
+#[test]
+fn rows_and_removals_are_pushed_and_a_lost_stream_resubscribes_from_the_cursor() {
+    let mut app = app();
+    let (tx, feed) = mpsc::sync_channel(16);
+    app.feed = Some(feed);
+    app.link = Link::Up;
+    app.transcript_agent = Some("agent-a".into());
+    app.hydration = Hydration::Ready(Some(cursor(7)));
+    let mut busy = row("agent-b");
+    busy.status = RunStatus::Thinking;
+    tx.send(Feed::Note(Notification::Row(busy.clone())))
+        .unwrap();
+    tx.send(Feed::Note(Notification::Row(row("agent-c"))))
+        .unwrap();
     app.dirty = false;
-    app.complete(Completion::Hydrated(
-        app.selected.clone().unwrap(),
-        Ok(transcript),
-    ));
-    assert!(!app.dirty);
+    app.drain_feed();
+    assert!(app.dirty);
+    assert_eq!(app.agents[1], busy);
+    assert_eq!(app.agents.len(), 3);
+    tx.send(Feed::Note(Notification::RowRemoved(
+        demi_protocol::daemon::IdParams {
+            id: "agent-a".into(),
+        },
+    )))
+    .unwrap();
+    app.drain_feed();
+    assert_eq!(
+        app.selected,
+        Some("agent-b".into()),
+        "selection moves off a removed agent"
+    );
+    // Back on agent-a's cursor for the resume check.
+    app.selected = Some("agent-a".into());
+    app.agents.insert(0, row("agent-a"));
+    tx.send(Feed::Closed("demid closed the connection".into()))
+        .unwrap();
+    app.drain_feed();
+    assert!(!app.connected && app.feed.is_none());
+    assert!(matches!(app.link, Link::Down(_)));
+    assert_eq!(app.since(), BTreeMap::from([("agent-a".into(), cursor(7))]));
+    // Lagged resubscribes at once, still from the cursor.
+    let (tx, feed) = mpsc::sync_channel(16);
+    app.feed = Some(feed);
+    app.link = Link::Up;
+    tx.send(Feed::Note(Notification::Lagged)).unwrap();
+    app.drain_feed();
+    assert!(matches!(app.link, Link::Down(at) if at <= Instant::now()));
 }
 
 /// Pumps until `until` holds for the host events seen; no foreground may run.
@@ -497,14 +843,17 @@ fn pump_events(
 }
 
 #[test]
-fn pending_attach_keeps_polling_lets_ctrl_c_interrupt_and_reports_the_outcome() {
+fn pending_attach_keeps_pushes_flowing_lets_ctrl_c_interrupt_and_reports_the_outcome() {
     let (events, rx) = mpsc::channel();
     let (release, gate) = mpsc::channel();
+    let (notes, feed) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
+        subscribe_gate: None,
         snapshot_gate: None,
         send_gate: Some(gate),
         send_error: false,
+        notes: Some(feed),
     })
     .unwrap();
     let mut app = app();
@@ -519,11 +868,24 @@ fn pending_attach_keeps_polling_lets_ctrl_c_interrupt_and_reports_the_outcome() 
     pump_events(&mut app, &worker, &rx, &mut seen, |e| {
         e.contains(&"prepare")
     });
-    let polls = |e: &[&str]| e.iter().filter(|e| **e == "snapshot").count();
-    let before = polls(&seen);
+    // Pushed rows still apply while the attach waits on its own thread.
     pump_events(&mut app, &worker, &rx, &mut seen, |e| {
-        polls(e) >= before + 2
+        e.contains(&"subscribe")
     });
+    let mut busy = row("agent-b");
+    busy.status = RunStatus::Thinking;
+    notes.send(Notification::Row(busy.clone())).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while app.agents[1] != busy {
+        assert!(app.pump(&worker).is_none(), "foreground before ready");
+        app.drain_feed();
+        assert!(
+            Instant::now() < end,
+            "pushed row not applied: {}",
+            app.status
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     app.key(ctrl('c'));
     assert!(app.mutation_pending, "{}", app.status);
     pump_events(&mut app, &worker, &rx, &mut seen, |e| {
@@ -555,9 +917,11 @@ fn q_quits_while_attach_prepare_waits() {
     let (_release, gate) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
+        subscribe_gate: None,
         snapshot_gate: None,
         send_gate: Some(gate),
         send_error: false,
+        notes: None,
     })
     .unwrap();
     let mut app = app();
@@ -779,29 +1143,57 @@ fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
     assert_eq!(natural_cmp("w9", "w10"), std::cmp::Ordering::Less);
 }
 
+fn opened(r: InteractionRequest, seq: u64) -> Notification {
+    Notification::Event(EventEnvelope {
+        agent_id: r.agent_id.clone(),
+        cursor: cursor(seq),
+        at: demi_protocol::ids::Timestamp(seq),
+        event: AgentEvent::InteractionOpen(r),
+    })
+}
+fn closed(id: &str, seq: u64) -> Notification {
+    serde_json::from_value(json!({"method":"event","params":{"agentId":"agent-b",
+        "cursor":cursor(seq),"at":seq,"event":{"type":"interaction_close",
+        "data":{"request_id":id,"outcome":"answered"}}}}))
+    .unwrap()
+}
+
 #[test]
 fn a_new_open_question_rings_once() {
     let mut app = app();
-    let snapshot = |requests: Vec<InteractionRequest>| {
-        Ok(Snapshot {
-            agents: vec![row("agent-a"), row("agent-b")],
-            requests,
-            reconnected: false,
-        })
-    };
-    // Questions already open when the TUI starts do not ring.
-    app.apply_snapshot(snapshot(vec![text_request("A", "agent-a")]));
+    let (tx, feed) = mpsc::sync_channel(16);
+    app.feed = Some(feed);
+    // Pushes before the first list don't ring, nor do questions already
+    // open when the TUI starts.
+    tx.send(Feed::Note(opened(text_request("A", "agent-a"), 1)))
+        .unwrap();
+    app.drain_feed();
+    app.apply_snapshot(Ok(Snapshot {
+        agents: vec![row("agent-a"), row("agent-b")],
+        requests: vec![text_request("A", "agent-a")],
+    }));
     assert!(!std::mem::take(&mut app.bell));
-    app.apply_snapshot(snapshot(vec![text_request("A", "agent-a")]));
+    assert_eq!(app.requests.len(), 1);
+    tx.send(Feed::Note(opened(text_request("A", "agent-a"), 2)))
+        .unwrap();
+    app.drain_feed();
     assert!(!std::mem::take(&mut app.bell));
-    app.apply_snapshot(snapshot(vec![
-        text_request("A", "agent-a"),
-        text_request("B", "agent-b"),
-    ]));
+    assert_eq!(app.requests.len(), 1, "no duplicate");
+    tx.send(Feed::Note(opened(text_request("B", "agent-b"), 3)))
+        .unwrap();
+    app.drain_feed();
     assert!(std::mem::take(&mut app.bell));
-    app.apply_snapshot(Err("gone".into()));
-    app.apply_snapshot(snapshot(vec![text_request("B", "agent-b")]));
+    assert_eq!(app.requests.len(), 2);
+    tx.send(Feed::Note(closed("B", 4))).unwrap();
+    app.drain_feed();
+    assert_eq!(app.requests.len(), 1);
+    // Opened and closed within one batch (a replay): no ring.
+    tx.send(Feed::Note(opened(text_request("C", "agent-b"), 5)))
+        .unwrap();
+    tx.send(Feed::Note(closed("C", 6))).unwrap();
+    app.drain_feed();
     assert!(!std::mem::take(&mut app.bell));
+    assert_eq!(app.requests.len(), 1);
 }
 
 #[test]

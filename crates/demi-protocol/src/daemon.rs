@@ -84,12 +84,21 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
-/// Server push after `events.subscribe`: method `event` or `row`.
+/// Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Notification {
     Event(EventEnvelope),
+    /// An agent row changed (or appeared).
     Row(AgentRow),
+    /// The agent was removed.
+    RowRemoved(IdParams),
+    /// This agent's events after the `since` cursor no longer exist (logs
+    /// pruned): fetch `transcript.get` again. Later events still follow.
+    Resync(IdParams),
+    /// The subscriber fell too far behind and this subscription ended:
+    /// subscribe again `since` the last cursor seen.
+    Lagged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

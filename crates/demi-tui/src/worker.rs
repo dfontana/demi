@@ -1,18 +1,29 @@
 //! One transport owner, one in-flight operation and bounded mailboxes. The UI
 //! never joins these threads: an unresponsive host must not trap terminal
-//! cleanup. A host action runs on its own thread, so a long wait (attach
-//! waiting for a turn to settle) never stalls polling, hydration or interrupts.
+//! cleanup. The push stream is read on its own thread, and a host action runs
+//! on its own thread, so a long wait (attach waiting for a turn to settle)
+//! never stalls pushed updates, hydration or interrupts.
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
-use demi_protocol::daemon::{SendMode, TranscriptResult};
-use demi_protocol::ids::{AgentId, RequestId};
+use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
-use crate::app::{ActionJob, ForegroundAction, Host, HostAction, Snapshot};
+use crate::app::{ActionJob, ForegroundAction, Host, HostAction, Snapshot, Subscription};
+
+/// Notifications buffered between the stream reader and the UI. A UI this
+/// far behind stops reading; demid then reports it lagged.
+const FEED: usize = 1024;
 
 pub(crate) enum Work {
+    Subscribe(BTreeMap<AgentId, Cursor>),
     Snapshot,
-    Hydrate(AgentId),
+    Hydrate {
+        id: AgentId,
+        before: Option<TranscriptPosition>,
+    },
     Send {
         id: AgentId,
         text: String,
@@ -29,8 +40,13 @@ pub(crate) enum Work {
 }
 
 pub(crate) enum Completion {
+    Subscribed(Result<Box<dyn Subscription>, String>),
     Snapshot(Result<Snapshot, String>),
-    Hydrated(AgentId, Result<TranscriptResult, String>),
+    Hydrated {
+        id: AgentId,
+        before: Option<TranscriptPosition>,
+        result: Result<TranscriptPage, String>,
+    },
     Sent {
         revision: u64,
         result: Result<(), String>,
@@ -64,10 +80,11 @@ impl Worker {
             .spawn(move || {
                 while let Ok(work) = rx.recv() {
                     let reply = match work {
+                        Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                         Work::Snapshot => Completion::Snapshot(host.snapshot()),
-                        Work::Hydrate(id) => {
-                            let result = host.hydrate(&id);
-                            Completion::Hydrated(id, result)
+                        Work::Hydrate { id, before } => {
+                            let result = host.transcript(&id, before);
+                            Completion::Hydrated { id, before, result }
                         }
                         Work::Send {
                             id,
@@ -125,4 +142,40 @@ pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<Actio
         })
         .map_err(|e| format!("start host action: {e}"))?;
     Ok(events)
+}
+
+/// What the stream reader hands the UI.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Feed {
+    Note(Notification),
+    /// The connection ended; nothing more comes from this reader.
+    Closed(String),
+}
+
+/// Reads one subscription until it ends, the subscriber lags, or the UI
+/// drops the receiver (a newer subscription replaced it).
+pub(crate) fn spawn_feed(mut sub: Box<dyn Subscription>) -> Result<Receiver<Feed>, String> {
+    let (tx, feed) = mpsc::sync_channel(FEED);
+    std::thread::Builder::new()
+        .name("demi-events".into())
+        .spawn(move || {
+            loop {
+                let item = match sub.next() {
+                    Ok(Notification::Lagged) => {
+                        let _ = tx.send(Feed::Note(Notification::Lagged));
+                        return;
+                    }
+                    Ok(n) => Feed::Note(n),
+                    Err(e) => {
+                        let _ = tx.send(Feed::Closed(e));
+                        return;
+                    }
+                };
+                if tx.send(item).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| format!("start event reader: {e}"))?;
+    Ok(feed)
 }

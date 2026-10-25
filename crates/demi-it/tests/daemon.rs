@@ -30,6 +30,11 @@ impl World {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir(tmp.path().join("home")).unwrap();
         fs::create_dir(tmp.path().join("work")).unwrap();
+        fs::write(
+            tmp.path().join("jj.toml"),
+            "[snapshot]\nauto-update-stale = false\n",
+        )
+        .unwrap();
         World {
             tmp,
             daemon: None,
@@ -47,7 +52,9 @@ impl World {
 
     fn env(&self, c: &mut Command) {
         let home = self.path("home");
-        c.env_clear()
+        c.current_dir(self.path("work"))
+            .env_clear()
+            .env("JJ_CONFIG", self.path("jj.toml"))
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &home)
             .env("XDG_STATE_HOME", home.join("state"))
@@ -620,4 +627,216 @@ fn a_failed_relaunch_does_not_block_the_next() {
         w.agent_dir(&id).join("events.3.log").exists(),
         "launch 2 failed, 3 ran"
     );
+}
+
+fn key(c: &Value) -> (u64, u64, u64) {
+    (
+        c["launch"].as_u64().unwrap(),
+        c["seq"].as_u64().unwrap(),
+        c["idx"].as_u64().unwrap(),
+    )
+}
+
+fn cursor(launch: u64, seq: u64, idx: u64) -> Value {
+    json!({"launch": launch, "seq": seq, "idx": idx})
+}
+
+impl Client {
+    /// A subscriber whose replay is read until it goes quiet: `(cursor, event)`.
+    fn replay(sock: &Path, id: &str, since: Value) -> (Client, Vec<(Value, Value)>) {
+        let mut c = Client::connect(sock);
+        c.ok(
+            "hello",
+            json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
+        );
+        c.ok("events.subscribe", json!({"since": {id: since}}));
+        c.r.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(n) = c.note() {
+            if n["method"] == "event" && n["params"]["agentId"] == id {
+                out.push((n["params"]["cursor"].clone(), n["params"]["event"].clone()));
+            }
+        }
+        c.r.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+        (c, out)
+    }
+
+    /// Notifications until one satisfies `f` (which is returned).
+    fn note_until(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let n = self.note().expect("notification");
+            if f(&n) {
+                return n;
+            }
+        }
+    }
+}
+
+/// Ticket 16: a cursor older than the ring replays from the logs, across a
+/// finished launch into the live one, exactly as the ring would serve it,
+/// then continues live without repeats.
+#[test]
+fn subscribe_since_an_old_cursor_replays_the_logs_then_goes_live() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&id, "waiting", |r| r["status"] == "waiting_input");
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    c.until(&id, "parked", |r| r["lifecycle"]["state"] == "parked");
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": "two"})),
+        "relaunched"
+    );
+    c.idle(&id);
+    let sock = w.runtime().join("demid.sock");
+    // Launch 2 is live: the ring serves it from its start; the logs serve all.
+    let (_, ring) = Client::replay(&sock, &id, cursor(2, 0, 0));
+    let (_, all) = Client::replay(&sock, &id, cursor(0, 0, 0));
+    let live: Vec<_> = all
+        .iter()
+        .filter(|(c, _)| c["launch"] == 2)
+        .cloned()
+        .collect();
+    assert!(!ring.is_empty());
+    assert_eq!(ring, live, "ring == log replay");
+    assert!(all.windows(2).all(|p| key(&p[0].0) < key(&p[1].0)));
+    // The park closed launch 1's dialog with a synthetic close; it is there.
+    let closes: Vec<_> = all
+        .iter()
+        .filter(|(c, e)| c["launch"] == 1 && e["type"] == "interaction_close")
+        .collect();
+    assert_eq!(closes.len(), 1, "{all:?}");
+
+    let mid = all.len() / 3;
+    assert_eq!(all[mid].0["launch"], 1);
+    let (mut sub, tail) = Client::replay(&sock, &id, all[mid].0.clone());
+    assert_eq!(tail, all[mid + 1..], "no gap, no repeat");
+    c.ok("agents.send", json!({"id": id, "text": "three"}));
+    let last = key(&tail.last().unwrap().0);
+    let n = sub.note_until(|n| {
+        n["method"] == "event" && n["params"]["event"]["data"]["content"]["text"] == "ok: three"
+    });
+    assert!(key(&n["params"]["cursor"]) > last);
+}
+
+#[test]
+fn synthetic_exit_closes_replay_with_the_live_cursors_even_after_restart() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&id, "waiting", |r| r["status"] == "waiting_input");
+    let since = c.transcript(&id)["cursor"].clone();
+    let sock = w.runtime().join("demid.sock");
+    let (mut sub, mut live) = Client::replay(&sock, &id, since.clone());
+    c.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+    loop {
+        let n = sub.note().expect("exit closes must be pushed");
+        if n["method"] != "event" {
+            continue;
+        }
+        let e = &n["params"]["event"];
+        live.push((n["params"]["cursor"].clone(), e.clone()));
+        if e["type"] == "interaction_close" {
+            break;
+        }
+    }
+    c.until(&id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    assert!(
+        live.iter().any(|(_, e)| e["data"]["status"] == "failed"),
+        "open tool also closes"
+    );
+    assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
+    w.kill_daemon();
+    w.start();
+    assert_eq!(Client::replay(&sock, &id, since).1, live);
+}
+
+/// A single live launch really overflows the 10k ring, then resumes from
+/// its start through disk replay (not a truncated in-memory suffix).
+#[test]
+fn subscribe_replays_a_live_launch_after_the_ring_really_overflows() {
+    let mut w = World::new();
+    w.start();
+    let script = w.path("turn.jsonl");
+    let tools = vec![json!({"name":"bash", "args":{"command":"true"}, "result":"ok"}); 1800];
+    fs::write(
+        &script,
+        format!("{}\n", json!({"tools":tools,"reply":"done"})),
+    )
+    .unwrap();
+    let mut c = w.client();
+    let spawned = c.ok(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":w.path("work"),
+        "task":"large scripted turn", "env":{"DEMI_FAKE_SCRIPT":script}}),
+    );
+    let id = spawned["id"].as_str().unwrap();
+    c.idle(id);
+    let (_, events) = Client::replay(&w.runtime().join("demid.sock"), id, cursor(1, 0, 0));
+    assert!(events.len() > 10_000, "more than a ring: {}", events.len());
+    assert!(events.windows(2).all(|p| key(&p[0].0) < key(&p[1].0)));
+    let user = events
+        .iter()
+        .find(|(_, e)| e["data"]["sessionUpdate"] == "user_message_chunk")
+        .unwrap();
+    assert_eq!(
+        user.1["data"]["content"]["text"], "large scripted turn",
+        "the evicted prefix is present"
+    );
+    let completed = events
+        .iter()
+        .filter(|(_, e)| {
+            e["data"]["sessionUpdate"] == "tool_call_update" && e["data"]["status"] == "completed"
+        })
+        .count();
+    assert_eq!(
+        completed, 1800,
+        "every tool completion, including the prefix"
+    );
+}
+
+/// Ticket 16: when logs are gone the subscriber is told to resync instead of
+/// silently missing events; removal and synthetic closes are pushed live.
+#[test]
+fn pruned_logs_resync_and_closes_and_removals_are_pushed() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "one");
+    c.idle(&id);
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    c.until(&id, "parked", |r| r["lifecycle"]["state"] == "parked");
+    c.ok(
+        "agents.send",
+        json!({"id": id, "text": &ask("select", json!({}))}),
+    );
+    c.until(&id, "waiting", |r| r["status"] == "waiting_input");
+    fs::remove_file(w.agent_dir(&id).join("events.1.log")).unwrap();
+
+    let mut sub = w.client();
+    sub.ok(
+        "events.subscribe",
+        json!({"since": {id.clone(): cursor(1, 1, 0)}}),
+    );
+    let n = sub.note_until(|n| n["method"] != "row");
+    assert_eq!(
+        n,
+        json!({"jsonrpc": "2.0", "method": "resync", "params": {"id": id}})
+    );
+
+    // A kill mid-dialog: the expiry demid synthesizes reaches subscribers.
+    c.ok("agents.stop", json!({"id": id, "mode": "kill"}));
+    let n = sub.note_until(|n| n["params"]["event"]["type"] == "interaction_close");
+    assert_eq!(n["params"]["event"]["data"]["outcome"], "expired");
+    let n = sub.note_until(|n| n["method"] == "row");
+    assert_eq!(n["params"]["id"], id.as_str());
+    c.until(&id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+
+    c.ok("agents.remove", json!({"id": id}));
+    let n = sub.note_until(|n| n["method"] == "row_removed");
+    assert_eq!(n["params"]["id"], id.as_str());
 }

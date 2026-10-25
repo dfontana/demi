@@ -125,8 +125,30 @@ listener.listen()
 listener.settimeout(.1)
 done, release, interrupted = threading.Event(), threading.Event(), threading.Event()
 sent, responses, interrupts, calls, connections = [], [], [], [], []
-begins, ends = [], []
+begins, ends, subscribers = [], [], []
+wire = threading.RLock()
+seq = 0
+entries = []
 requests = []
+def send(c, value):
+    with wire: c.sendall((json.dumps({'jsonrpc':'2.0', **value})+'\n').encode())
+def push(method, params):
+    for c in list(subscribers):
+        try: send(c, {'method':method, 'params':params})
+        except OSError: pass
+def event(agent, value):
+    global seq
+    seq += 1
+    push('event', {'agentId':agent, 'cursor':{'launch':1,'seq':seq,'idx':0}, 'at':seq, 'event':value})
+def rows():
+    ids = ['w1','w2','w3'] if mode == 'help-mouse' else ['w1','w2']
+    return [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ids]
+def open_request(req):
+    requests.append(req)
+    event(req['agentId'], {'type':'interaction_open', 'data':req})
+def close_request(req):
+    requests[:] = [r for r in requests if r['id'] != req['id']]
+    event(req['agentId'], {'type':'interaction_close', 'data':{'request_id':req['id'], 'outcome':'answered'}})
 def text_request(id, agent):
     return {'id':id, 'agentId':agent, 'createdAt':1, 'nativeId':id, 'body':{'kind':'elicitation','request':{'mode':'form','sessionId':'s','message':'Compose reply '+id,'requestedSchema':{'type':'object','properties':{'answer':{'type':'string','default':'default-'+id}}}}}}
 if mode == 'inbox': requests = [text_request('A','w1'), text_request('B','w2')]
@@ -140,11 +162,27 @@ def connection(c):
             if mode == 'hung':
                 done.wait(10)
                 return
-            if m == 'agents.list':
-                ids = ['w1','w2','w3'] if mode == 'help-mouse' else ['w1','w2']
-                result = [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ids]
-            elif m == 'requests.list': result = list(requests)
-            elif m == 'transcript.get': result = {'entries':[], 'cursor':None}
+            if m == 'transcript.get' and mode == 'push' and len(subscribers) > 1:
+                # Force replay to arrive before the new snapshot.
+                time.sleep(.15)
+            if m == 'events.subscribe':
+                subscribers.append(c)
+                if mode == 'push' and len(subscribers) > 1:
+                    # Replay from the requested cursor, including a repeated
+                    # boundary to prove client-side deduplication as well.
+                    assert req['params']['since']['w1']['seq'] == 1, req
+                    send(c, {'method':'event', 'params':{'agentId':'w1','cursor':{'launch':1,'seq':1,'idx':0},'at':1,'event':{'type':'update','data':entries[0]['update']}}})
+                result = {}
+            elif m == 'agents.list': result = rows()
+            elif m == 'requests.list':
+                result = list(requests)
+                if mode == 'snapshot-race':
+                    busy = rows()[1]
+                    busy['status'] = 'thinking'
+                    push('row', busy)
+                    open_request(text_request('R','w2'))
+                    time.sleep(.5) # let the TUI drain pushes before this snapshot completes
+            elif m == 'transcript.get': result = {'entries':list(entries), 'cursor':{'launch':1,'seq':seq,'idx':0} if seq else None, 'before':None, 'unavailableLaunches':[]}
             elif m == 'agents.send':
                 sent.append(req['params'])
                 if mode == 'pending': release.wait(10)
@@ -163,10 +201,10 @@ def connection(c):
                 result = {'leaseId':'L1','state':'attached','zmxSession':'demi-w1-L1','startedAt':1,'notice':'fake notice'}
             elif m == 'requests.respond':
                 responses.append(req['params'])
-                requests[:] = [r for r in requests if r['id'] != req['params']['requestId']]
+                close_request(next(r for r in requests if r['id'] == req['params']['requestId']))
                 result = None
             else: result = None
-            c.sendall((json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result})+'\n').encode())
+            send(c, {'id':req['id'],'result':result})
     except (OSError, ValueError): pass
 def serve():
     while not done.is_set():
@@ -271,7 +309,14 @@ try:
         wait_exit()
     else:
         wait_for(lambda: shown('w1') and calls.count('transcript.get')>=1)
-        if mode == 'paste':
+        if mode == 'snapshot-race':
+            wait_for(lambda: shown('thinking'))
+            assert len(requests)==1 and requests[0]['id']=='R', (requests,screen.text())
+            key(b'r')
+            wait_for(lambda: shown('Compose reply R') and shown('default-R'))
+            assert calls.count('agents.list') == 1 and calls.count('requests.list') == 1, calls
+            quit_ui()
+        elif mode == 'paste':
             key(b'iPRIVATE DRAFT'+ESC)
             paste(b'%diINJECTED\r\nq')
             wait_for(lambda: shown('PRIVATE DRAFT%diINJECTED'))
@@ -303,8 +348,8 @@ try:
             wait_for(lambda: shown('Compose reply A'))
             paste(b' DRAFT FOR A')
             wait_for(lambda: shown('default-A DRAFT FOR A'))
-            # A disappears between polls; B must start with its own fresh draft.
-            requests[:] = [text_request('B','w2')]
+            # A disappears by push; B must start with its own fresh draft.
+            close_request(requests[0])
             wait_for(lambda: shown('Compose reply B') and not shown('Compose reply A'))
             assert shown('default-B') and not shown('DRAFT FOR A'), screen.text()
             mark = len(buf)
@@ -331,6 +376,7 @@ try:
             wait_for(lambda: len(interrupts)==1)
             assert interrupts[0]['id']=='w2', interrupts
             assert responses==[], responses
+            wait_for(lambda: shown('Action confirmed'))
             key(b'\x18')
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B' and responses[0]['response']['response']['action']=='cancel', responses
@@ -360,9 +406,12 @@ try:
         elif mode == 'attach':
             key(b' a')
             wait_for(lambda: len(begins)==1 and shown("waiting for w1's turn to settle"))
-            # attach.begin waits on its own connection; polling continues.
-            polls = calls.count('agents.list')
-            wait_for(lambda: calls.count('agents.list') >= polls+2)
+            # attach.begin waits on its own connection; pushes continue.
+            busy = rows()[1]
+            busy['status'] = 'thinking'
+            push('row', busy)
+            wait_for(lambda: shown('thinking'))
+            assert calls.count('agents.list') == 1, calls
             key(b'\x03')
             wait_for(lambda: len(interrupts)==1)
             assert interrupts[0]['id']=='w1', interrupts
@@ -372,17 +421,42 @@ try:
             quit_ui()
         elif mode == 'bell':
             assert shown('? help · q quit'), screen.text()
-            requests.append(text_request('A','w1'))
+            open_request(text_request('A','w1'))
             wait_for(lambda: buf.count(b'\x07')==1)
-            polls = calls.count('requests.list')
-            wait_for(lambda: calls.count('requests.list') >= polls+3)
+            collect(.8)
+            assert calls.count('requests.list') == 1, calls
             assert buf.count(b'\x07')==1, 'rang again for the same question'
-            requests.append(text_request('B','w2'))
+            open_request(text_request('B','w2'))
             wait_for(lambda: buf.count(b'\x07')==2)
             key(b'?')
             wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
             key(ESC)
             wait_for(lambda: not shown('Keys'))
+            quit_ui()
+        elif mode == 'push':
+            update = {'sessionUpdate':'agent_message_chunk','messageId':'m1','content':{'type':'text','text':'PUSHED_HELLO'}}
+            entries.append({'at':1,'update':update})
+            event('w1', {'type':'update','data':update})
+            wait_for(lambda: shown('PUSHED_HELLO'))
+            first = subscribers[0]
+            first.shutdown(socket.SHUT_RDWR)
+            first.close()
+            wait_for(lambda: calls.count('events.subscribe') == 2 and calls.count('transcript.get') == 2)
+            wait_for(lambda: shown('PUSHED_HELLO') and not shown('Disconnected'))
+            assert not shown('PUSHED_HELLOPUSHED_HELLO'), screen.text()
+            send(subscribers[-1], {'method':'lagged'})
+            wait_for(lambda: calls.count('events.subscribe') == 3 and calls.count('transcript.get') == 3)
+            send(subscribers[-1], {'method':'resync', 'params':{'id':'w1'}})
+            wait_for(lambda: calls.count('transcript.get') == 4)
+            busy = rows()[1]
+            busy['status'] = 'thinking'
+            push('row', busy)
+            wait_for(lambda: shown('thinking'))
+            key(b'j')
+            wait_for(lambda: calls.count('transcript.get') == 5 and shown('w2 Pi'))
+            collect(.8)
+            assert calls.count('agents.list') == 3 and calls.count('requests.list') == 3, calls
+            assert calls.count('transcript.get') == 5, calls
             quit_ui()
         elif mode == 'attach-quit':
             key(b' a')
@@ -410,6 +484,8 @@ fn adversarial_pty(case: &str) {
     let output = Command::new("python3")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(tmp.path())
+        .env("JJ_CONFIG", tmp.path().join("jj.toml"))
         .env("HOME", tmp.path())
         .env("XDG_STATE_HOME", tmp.path().join("state"))
         .env("XDG_DATA_HOME", tmp.path().join("data"))
@@ -433,6 +509,11 @@ fn adversarial_pty(case: &str) {
 #[test]
 fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     adversarial_pty("bell");
+}
+
+#[test]
+fn snapshot_race_keeps_rows_and_inbox_pushes_that_arrive_during_the_list_fetch() {
+    adversarial_pty("snapshot-race");
 }
 
 #[test]
@@ -466,7 +547,12 @@ fn help_mouse_events_cannot_change_the_selected_interrupt_target() {
 }
 
 #[test]
-fn pending_attach_keeps_polling_and_ctrl_c_interrupts_its_wait() {
+fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
+    adversarial_pty("push");
+}
+
+#[test]
+fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     adversarial_pty("attach");
 }
 #[test]

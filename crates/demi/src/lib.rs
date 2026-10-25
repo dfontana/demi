@@ -4,6 +4,7 @@
 mod attach;
 mod client;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,9 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
-use demi_protocol::daemon::{SendMode, TranscriptResult};
-use demi_protocol::ids::{AgentId, RequestId};
+use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use serde_json::{Value, json};
 
@@ -176,7 +178,6 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
 struct TuiHost {
     paths: Paths,
     client: Option<Client>,
-    reconnected: bool,
 }
 
 impl TuiHost {
@@ -184,14 +185,12 @@ impl TuiHost {
         Self {
             paths,
             client: None,
-            reconnected: false,
         }
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         if self.client.is_none() {
             self.client = Some(Client::connect(&self.paths)?);
-            self.reconnected = true;
         }
         let result = self
             .client
@@ -199,30 +198,47 @@ impl TuiHost {
             .expect("connected")
             .call(method, params);
         if result.is_err() {
-            // The next bounded poll reconnects, says hello again and forces a
-            // fresh transcript hydration in the TUI.
+            // The next call reconnects and says hello again.
             self.client = None;
         }
         result
     }
 }
 
+/// The TUI's push stream: its own connection, read on the TUI's reader thread.
+struct Subscription(Client);
+
+impl demi_tui::Subscription for Subscription {
+    fn next(&mut self) -> Result<Notification> {
+        let v = self.0.notification()?;
+        serde_json::from_value(v).map_err(|e| format!("decode notification: {e}"))
+    }
+}
+
 impl demi_tui::Host for TuiHost {
+    fn subscribe(
+        &mut self,
+        since: BTreeMap<AgentId, Cursor>,
+    ) -> Result<Box<dyn demi_tui::Subscription>> {
+        let mut client = Client::connect(&self.paths)?;
+        client.call("events.subscribe", json!({"since": since}))?;
+        Ok(Box::new(Subscription(client)))
+    }
+
     fn snapshot(&mut self) -> Result<demi_tui::Snapshot> {
         let agents = serde_json::from_value(self.rpc("agents.list", json!({}))?)
             .map_err(|e| format!("decode agent rows: {e}"))?;
         let requests = serde_json::from_value(self.rpc("requests.list", json!({}))?)
             .map_err(|e| format!("decode inbox: {e}"))?;
-        let reconnected = std::mem::take(&mut self.reconnected);
-        Ok(demi_tui::Snapshot {
-            agents,
-            requests,
-            reconnected,
-        })
+        Ok(demi_tui::Snapshot { agents, requests })
     }
 
-    fn hydrate(&mut self, id: &AgentId) -> Result<TranscriptResult> {
-        serde_json::from_value(self.rpc("transcript.get", json!({"id": id}))?)
+    fn transcript(
+        &mut self,
+        id: &AgentId,
+        before: Option<TranscriptPosition>,
+    ) -> Result<TranscriptPage> {
+        serde_json::from_value(self.rpc("transcript.get", json!({"id": id, "before": before}))?)
             .map_err(|e| format!("decode transcript: {e}"))
     }
 

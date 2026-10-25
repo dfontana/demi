@@ -84,6 +84,16 @@ impl Transcript {
         }
     }
 
+    /// Puts an earlier page's entries before these. A page boundary never
+    /// splits a message or tool call, so re-applying keeps every entry.
+    pub fn prepend(&mut self, older: &[TranscriptEntry]) {
+        let mut t = Transcript::default();
+        for e in older.iter().chain(&self.entries) {
+            t.apply(e.at, &e.update);
+        }
+        *self = t;
+    }
+
     fn push(&mut self, key: Option<Key>, at: Timestamp, update: SessionUpdate) {
         if let Some(k) = key {
             self.index.insert(k, self.entries.len());
