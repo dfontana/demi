@@ -68,7 +68,8 @@ enum Cmd {
     /// Remove a stopped agent and its Demi logs, freeing its name.
     Remove {
         agent: String,
-        /// Also forget/delete its owned workspace. Merge/check changes first.
+        /// Also forget its owned workspace and delete the directory, as
+        /// `demi forget --delete-dir`. Merge/check changes first.
         #[arg(long)]
         forget_workspace: bool,
     },
@@ -477,11 +478,14 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
             )?;
             println!("{}: removed", a.name);
-            if !forget_workspace && let Some(path) = r["workspacePath"].as_str() {
+            if r["workspaceForgotten"] != true
+                && let Some(path) = r["workspacePath"].as_str()
+            {
                 // The agent is gone, so `demi forget <agent>` can no longer find it.
                 println!(
-                    "Workspace kept at {path}; forget it with `jj workspace forget {}` (next time, `demi forget` before removing).",
-                    r["jjWorkspace"].as_str().unwrap_or("demi-<id>")
+                    "Workspace kept at {path}; forget it from its repo with `jj workspace forget {}`. Next time, run `demi forget {}` before `demi remove`.",
+                    r["jjWorkspace"].as_str().unwrap_or("demi-<id>"),
+                    a.name
                 );
             }
         }

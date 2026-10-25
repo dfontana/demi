@@ -64,5 +64,6 @@ pub struct RemoveResult {
     pub workspace_path: Option<PathBuf>,
     /// The jj workspace name, for `jj workspace forget` when kept.
     pub jj_workspace: Option<String>,
+    /// The workspace is forgotten, by this removal or an earlier forget.
     pub workspace_forgotten: bool,
 }

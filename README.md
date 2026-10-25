@@ -7,7 +7,7 @@
 - One TUI shows every agent's live transcript, context %, cache hits and cost, and gathers their **questions into one inbox**.
 - **Steer** any agent without stopping it, or **attach** to its real Pi or Claude Code TUI (via zmx) and hand it back.
 
-History is loaded lazily from Demi's launch logs; `transcript.get` pages it with `before`/`limit` (latest 200 entries by default). Finished logs expire after 30 days, configurable as `[logs] retention_days = 30` in `~/.config/demi/config.toml` (XDG config respected). `demi remove <agent>` frees a stopped agent's name and logs; `--forget-workspace` explicitly forgets/deletes its owned workspace after you've checked/merged it. Harness session files are never deleted. Older-page TUI navigation and a session-file fallback for expired logs are not built yet.
+History is loaded lazily from Demi's launch logs; `transcript.get` pages it with `before`/`limit` (latest 200 entries by default). Finished logs expire after 30 days, configurable as `[logs] retention_days = 30` in `~/.config/demi/config.toml` (XDG config respected). `demi remove <agent>` frees a stopped agent's name and logs; run `demi forget <agent>` first, or pass `--forget-workspace` to forget and delete its owned workspace in the same step, after you've checked/merged it. Harness session files are never deleted. Older-page TUI navigation and a session-file fallback for expired logs are not built yet.
 
 Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary) plus a thin TypeScript Pi extension, and it targets Linux and macOS only.
 

@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
-use crate::registry::{AgentRecord, Registry};
+use crate::registry::{AgentRecord, Registry, WorkspaceRecord};
 use crate::shim;
 use crate::util::{Result, ctx, now, ulid};
 use crate::workspace::Jj;
@@ -130,67 +130,9 @@ impl Daemon {
             Some(ws_id) => self.reg.workspace(ws_id)?,
             None => None,
         };
-        let mut forgotten = false;
         if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
-            if ws.state != "forgotten" {
-                let owned = self.reg.workspace_owned(&ws.id)?;
-                let root = self.cfg.paths.workspaces();
-                // A workspace directory already deleted by hand is still
-                // registered in jj: skip the delete, but forget it.
-                let canonical_path = match std::fs::canonicalize(&ws.path) {
-                    Ok(p) => Some(p),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("workspace path: {e}")),
-                };
-                let outside = match &canonical_path {
-                    Some(p) => {
-                        let canonical_root =
-                            std::fs::canonicalize(&root).map_err(ctx("workspace root"))?;
-                        *p == canonical_root || !p.starts_with(&canonical_root)
-                    }
-                    None => false,
-                };
-                if !owned || outside {
-                    return Err("refusing to delete an unowned workspace".into());
-                }
-                for other in self.reg.agents()? {
-                    if other.id == *id {
-                        continue;
-                    }
-                    let uses = other.workspace_id.as_ref() == Some(&ws.id)
-                        || other.cwd.starts_with(&ws.path)
-                        || canonical_path.as_ref().is_some_and(|p| {
-                            std::fs::canonicalize(&other.cwd).is_ok_and(|cwd| cwd.starts_with(p))
-                        });
-                    if uses
-                        && (crate::history::protected(self, &other.id)?
-                            || matches!(
-                                other.lifecycle,
-                                Lifecycle::Starting
-                                    | Lifecycle::Queued
-                                    | Lifecycle::Running
-                                    | Lifecycle::Attached
-                            ))
-                    {
-                        return Err(format!("workspace is still in use by {}", other.name));
-                    }
-                }
-                let plan = crate::workspace::Plan {
-                    repo: ws.repo_root.clone(),
-                    path: ws.path.clone(),
-                    name: ws.jj_name.clone(),
-                    base: ws.base.clone(),
-                };
-                let jj = self.cfg.jj.clone();
-                let delete = canonical_path.is_some();
-                tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete))
-                    .await
-                    .map_err(ctx("workspace forget"))?
-                    .map_err(|e| e.to_string())?;
-                self.reg.set_workspace_state(&ws.id, "forgotten")?;
-            }
-            forgotten = true;
+            self.forget_workspace(ws, true, Some(id)).await?;
         }
         for launch in self.reg.launches(id)? {
             crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
@@ -200,9 +142,87 @@ impl Daemon {
         Ok(RemoveResult {
             workspace_id: rec.workspace_id,
             workspace_path: ws.as_ref().map(|w| w.path.clone()),
+            workspace_forgotten: ws
+                .as_ref()
+                .is_some_and(|w| workspace == RemoveWorkspace::Forget || w.state == "forgotten"),
             jj_workspace: ws.map(|w| w.jj_name),
-            workspace_forgotten: forgotten,
         })
+    }
+
+    /// The one workspace forget (`workspaces.forget`, `agents.remove`).
+    /// Refuses while another agent uses the workspace; `Jj::forget`
+    /// snapshots first and deletes only a Demi-owned directory under the
+    /// workspaces root. A forgotten workspace's leftover directory may still
+    /// be deleted.
+    pub async fn forget_workspace(
+        &self,
+        ws: &WorkspaceRecord,
+        delete_dir: bool,
+        except: Option<&AgentId>,
+    ) -> Result<()> {
+        let forgotten = ws.state == "forgotten";
+        if ws.state != "active" && !(forgotten && delete_dir) {
+            return Err(format!("workspace is {}", ws.state));
+        }
+        let users = self.workspace_users(ws, except)?;
+        if !users.is_empty() {
+            return Err(format!(
+                "workspace is still used by agent(s): {}",
+                users.join(", ")
+            ));
+        }
+        let plan = crate::workspace::Plan {
+            repo: ws.repo_root.clone(),
+            path: ws.path.clone(),
+            name: ws.jj_name.clone(),
+            base: ws.base.clone(),
+        };
+        let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
+        tokio::task::spawn_blocking(move || {
+            if forgotten {
+                crate::workspace::remove_dir(&root, &plan, owned)
+            } else {
+                jj.forget(&root, &plan, owned, delete_dir)
+            }
+        })
+        .await
+        .map_err(ctx("jj forget task"))?
+        .map_err(|e| e.to_string())?;
+        self.reg.forget_workspace(&ws.id)
+    }
+
+    /// Agents that run in the workspace now or after a restart: members by
+    /// id, or by cwd (canonical aliases too). Parked and ended agents don't
+    /// block a forget unless a live shim or attach lease remains; a later
+    /// resume fails because the workspace is forgotten.
+    fn workspace_users(
+        &self,
+        ws: &WorkspaceRecord,
+        except: Option<&AgentId>,
+    ) -> Result<Vec<String>> {
+        let path = std::fs::canonicalize(&ws.path).ok();
+        let mut users = Vec::new();
+        for a in self.reg.agents()? {
+            if except == Some(&a.id) {
+                continue;
+            }
+            let uses = a.workspace_id.as_ref() == Some(&ws.id)
+                || a.cwd.starts_with(&ws.path)
+                || path.as_ref().is_some_and(|p| {
+                    std::fs::canonicalize(&a.cwd).is_ok_and(|cwd| cwd.starts_with(p))
+                });
+            let ended = matches!(
+                a.lifecycle,
+                Lifecycle::Parked
+                    | Lifecycle::Exited
+                    | Lifecycle::Failed { .. }
+                    | Lifecycle::Stopped(_)
+            );
+            if uses && (!ended || crate::history::protected(self, &a.id)?) {
+                users.push(a.name);
+            }
+        }
+        Ok(users)
     }
 
     pub fn publish_row(&self, id: &AgentId) {
@@ -543,7 +563,7 @@ mod history_tests {
             d.remove(&rec.id, RemoveWorkspace::Forget)
                 .await
                 .unwrap_err()
-                .contains("unowned")
+                .contains("not a Demi-created workspace")
         );
         assert!(outside.is_dir());
         assert!(d.reg.agent(&rec.id).unwrap().is_some());

@@ -455,14 +455,6 @@ impl Registry {
         })
     }
 
-    pub fn workspace_owned(&self, id: &WorkspaceId) -> Result<bool> {
-        self.with(|c| {
-            c.query_row("SELECT owned FROM workspaces WHERE id = ?1", [&id.0], |r| {
-                r.get(0)
-            })
-        })
-    }
-
     pub fn insert_workspace(&self, w: &WorkspaceRecord) -> Result<()> {
         self.with(|c| {
             c.execute(
@@ -539,39 +531,6 @@ impl Registry {
                 |r| from_json(&r.get::<_, String>(0)?),
             )
             .optional()
-        })
-    }
-
-    /// Names of agents that still own or join this workspace and run in it
-    /// now or after a restart. Parked and ended agents don't block a forget;
-    /// a later resume fails because the workspace is forgotten.
-    pub fn workspace_users(&self, id: &WorkspaceId) -> Result<Vec<String>> {
-        self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT name, lifecycle FROM agents WHERE workspace_id = ?1 ORDER BY created_at, id",
-            )?;
-            let rows = st.query_map([&id.0], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    from_json::<Lifecycle>(&r.get::<_, String>(1)?)?,
-                ))
-            })?;
-            rows.filter_map(|row| match row {
-                Ok((name, lifecycle))
-                    if !matches!(
-                        lifecycle,
-                        Lifecycle::Parked
-                            | Lifecycle::Exited
-                            | Lifecycle::Failed { .. }
-                            | Lifecycle::Stopped(_)
-                    ) =>
-                {
-                    Some(Ok(name))
-                }
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
         })
     }
 

@@ -439,16 +439,30 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
         refused["message"]
             .as_str()
             .unwrap()
-            .contains("still in use"),
+            .contains("still used by agent(s): reviewer"),
         "{refused}"
     );
     assert!(ws_path.is_dir());
     c.park(&reviewer);
+    fs::write(ws_path.join("unsaved.txt"), "agent edit\n").unwrap();
     assert!(
         w.cli(&["remove", "owner", "--forget-workspace"])
             .contains("owner: removed")
     );
     assert!(!ws_path.exists());
+    let log = w.jj(&[
+        "log",
+        "-r",
+        "all()",
+        "--summary",
+        "--no-graph",
+        "-T",
+        "\"\"",
+    ]);
+    assert!(
+        log.contains("unsaved.txt"),
+        "removal's forget snapshots before deleting: {log}"
+    );
     c.ok("agents.remove", json!({"id":reviewer}));
     assert!(
         w.path("work/source.txt").is_file(),
@@ -477,14 +491,22 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     };
     let kept = isolated("kept");
     let gone = isolated("gone");
+    let pre = isolated("pre");
+    assert!(w.cli(&["forget", "pre"]).contains("pre: forgotten"));
+    let out = w.cli(&["remove", "pre"]);
+    assert!(!out.contains("Workspace kept"), "already forgotten: {out}");
+    assert!(PathBuf::from(&pre).is_dir());
     let out = w.cli(&["remove", "kept"]);
     assert!(
         out.contains(&format!(
-            "Workspace kept at {kept}; forget it with `jj workspace forget demi-"
+            "Workspace kept at {kept}; forget it from its repo with `jj workspace forget demi-"
         )),
         "{out}"
     );
-    assert!(out.contains("`demi forget` before removing"), "{out}");
+    assert!(
+        out.contains("run `demi forget kept` before `demi remove`"),
+        "{out}"
+    );
     assert!(PathBuf::from(&kept).is_dir());
     let jj_name = out
         .split("`jj workspace forget ")
