@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use std::time::Instant;
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
 use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec};
+use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::AgentId;
@@ -34,6 +36,9 @@ pub struct Config {
     pub paths: Paths,
     /// The command that starts a shim; `demi shim` in the product.
     pub shim: Vec<String>,
+    /// The attach helper that runs the interactive harness holding
+    /// `shim.lock`: `demi attach-exec`.
+    pub exec: Vec<String>,
     /// The harness every agent runs on (only Pi in M1).
     pub harness: Arc<dyn Harness>,
     /// zmx command prefix (DEMI_ZMX_COMMAND, a JSON string array).
@@ -62,7 +67,8 @@ impl Config {
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.state, &paths.data)?;
         Ok(Config {
             paths,
-            shim: argv("DEMI_SHIM_COMMAND", vec![exe, "shim".into()])?,
+            shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
+            exec: vec![exe, "attach-exec".into()],
             harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
@@ -99,11 +105,21 @@ impl Daemon {
             self.clone(),
             id.clone(),
             Boot::Restore {
-                live: shim::alive(&self.cfg.paths.agent_dir(id)),
+                live: self.rpc_live(id)?,
             },
         );
         agents.insert(id.clone(), h.clone());
         Ok(h)
+    }
+
+    /// A live RPC shim holds `shim.lock`; while attached, the interactive
+    /// helper holds it instead.
+    fn rpc_live(&self, id: &AgentId) -> Result<bool> {
+        let attached = self
+            .reg
+            .lease(id)?
+            .is_some_and(|l| l.status.state == LeaseState::Attached);
+        Ok(!attached && shim::alive(&self.cfg.paths.agent_dir(id)))
     }
 
     pub fn existing_handle(&self, id: &AgentId) -> Option<Handle> {
@@ -124,8 +140,6 @@ impl Daemon {
         {
             return Err("the agent has a live shim or active lease; stop it before removal".into());
         }
-        // Failed leases can still have a live writer: never remove its logs.
-        crate::writer::reap(&self.cfg, id, &self.reg.launches(id)?)?;
         let ws = match &rec.workspace_id {
             Some(ws_id) => self.reg.workspace(ws_id)?,
             None => None,
@@ -297,7 +311,7 @@ impl Daemon {
             let dir = self.cfg.paths.agent_dir(&rec.id);
             // Any agent whose shim still runs is reattached, whatever the
             // registry says: a live harness is never left unread.
-            let live = shim::alive(&dir);
+            let live = self.rpc_live(&rec.id)?;
             let launch = self.reg.latest_launch(&rec.id)?;
             let attached = self.reg.lease(&rec.id)?.is_some_and(|l| l.active());
             if attached {
@@ -324,20 +338,25 @@ impl Daemon {
                     let n = launch.as_ref().map_or(0, |l| l.n);
                     let exit_file = dir.join(format!("exit.{n}.json"));
                     let exited = exit_file.exists();
-                    if let Ok(text) = std::fs::read_to_string(&exit_file)
-                        && let Ok(info) = serde_json::from_str::<serde_json::Value>(&text)
-                    {
-                        self.reg.set_launch_exit(&rec.id, n, &info)?;
+                    let info = std::fs::read_to_string(&exit_file)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                    if let Some(info) = &info {
+                        self.reg.set_launch_exit(&rec.id, n, info)?;
                     }
                     match (exited, rec.stop_intent) {
                         (true, Some(StopMode::Park)) => Lifecycle::Parked,
                         (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
-                        (true, None) => Lifecycle::Exited,
-                        (false, _) => {
-                            self.reg
-                                .set_last_status_before_interrupt(&rec.id, Some(rec.run_status))?;
-                            Lifecycle::Interrupted
-                        }
+                        _ => match crash_reason(&dir, n, info.as_ref()) {
+                            None => Lifecycle::Exited,
+                            reason => {
+                                self.reg.set_last_status_before_interrupt(
+                                    &rec.id,
+                                    Some(rec.run_status),
+                                )?;
+                                Lifecycle::Interrupted { reason }
+                            }
+                        },
                     }
                 };
                 self.reg.set_stop_intent(&rec.id, None)?;
@@ -352,6 +371,45 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// Lines of the harness's stderr kept in an interrupted agent's reason.
+const STDERR_TAIL: usize = 20;
+
+/// Why launch `n` ended abnormally: its exit code or signal (or a missing
+/// exit record) plus the tail of `stderr.<n>.log`. None for a clean exit.
+pub(crate) fn crash_reason(
+    agent_dir: &Path,
+    n: u32,
+    exit: Option<&serde_json::Value>,
+) -> Option<String> {
+    let head = match exit {
+        None => "the shim ended without recording the harness's exit".to_owned(),
+        Some(e) => match (e["code"].as_i64(), e["signal"].as_str()) {
+            (Some(0), _) => return None,
+            (Some(code), _) => format!("exit code {code}"),
+            (None, Some(sig)) => format!("killed by {sig}"),
+            (None, None) => format!("ended abnormally: {e}"),
+        },
+    };
+    // Read at most 16 KiB, not the whole log (which may be arbitrarily large).
+    let stderr = (|| -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(agent_dir.join(format!("stderr.{n}.log")))?;
+        let start = file.metadata()?.len().saturating_sub(16 << 10);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        file.take(16 << 10).read_to_end(&mut tail)?;
+        Ok(tail)
+    })()
+    .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(STDERR_TAIL)..].join("\n");
+    Some(if tail.is_empty() {
+        head
+    } else {
+        format!("{head}\n{tail}")
+    })
 }
 
 /// Runs demid until `daemon.shutdown`. One per user: the lock is held for
@@ -416,6 +474,42 @@ pub fn run(cfg: Config) -> Result<()> {
 }
 
 #[cfg(test)]
+mod crash_tests {
+    use super::crash_reason;
+    use serde_json::json;
+
+    #[test]
+    fn a_clean_exit_is_no_crash_and_a_crash_keeps_its_stderr_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(crash_reason(dir.path(), 1, Some(&json!({"code": 0}))), None);
+        assert_eq!(
+            crash_reason(dir.path(), 1, Some(&json!({"code": 2}))).as_deref(),
+            Some("exit code 2")
+        );
+        let lines: Vec<String> = (0..25).map(|n| format!("line {n}")).collect();
+        std::fs::write(dir.path().join("stderr.1.log"), lines.join("\n\n")).unwrap();
+        let reason = crash_reason(
+            dir.path(),
+            1,
+            Some(&json!({"code": null, "signal": "SIGSEGV"})),
+        )
+        .unwrap();
+        assert_eq!(
+            reason,
+            format!("killed by SIGSEGV\n{}", lines[5..].join("\n"))
+        );
+        assert!(
+            crash_reason(dir.path(), 1, None)
+                .unwrap()
+                .starts_with("the shim ended without")
+        );
+        std::fs::write(dir.path().join("stderr.1.log"), "x".repeat(1 << 20)).unwrap();
+        let reason = crash_reason(dir.path(), 1, Some(&json!({"code": 1}))).unwrap();
+        assert_eq!(reason.len(), "exit code 1\n".len() + (16 << 10));
+    }
+}
+
+#[cfg(test)]
 mod history_tests {
     use super::*;
     use demi_adapters::driver::{Drift, Driver, Launch};
@@ -464,6 +558,7 @@ mod history_tests {
             cfg: Config {
                 paths,
                 shim: vec![],
+                exec: vec![],
                 harness: Arc::new(NoReplay),
                 zmx: vec![],
                 jj: Jj::default(),

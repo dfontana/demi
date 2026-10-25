@@ -48,10 +48,15 @@ pub(crate) enum Completion {
         result: Result<TranscriptPage, String>,
     },
     Sent {
+        id: AgentId,
         revision: u64,
         result: Result<(), String>,
     },
-    Interrupted(Result<(), String>),
+    /// The agent and texts the interrupt cleared from its queue.
+    Interrupted {
+        id: AgentId,
+        result: Result<Vec<String>, String>,
+    },
     Responded {
         id: RequestId,
         revision: u64,
@@ -91,11 +96,18 @@ impl Worker {
                             text,
                             mode,
                             revision,
-                        } => Completion::Sent {
-                            revision,
-                            result: host.send(&id, text, mode),
+                        } => {
+                            let result = host.send(&id, text, mode);
+                            Completion::Sent {
+                                id,
+                                revision,
+                                result,
+                            }
+                        }
+                        Work::Interrupt(id) => Completion::Interrupted {
+                            result: host.interrupt(&id),
+                            id,
                         },
-                        Work::Interrupt(id) => Completion::Interrupted(host.interrupt(&id)),
                         Work::Respond {
                             id,
                             response,

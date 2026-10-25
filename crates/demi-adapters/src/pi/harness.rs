@@ -171,6 +171,15 @@ impl Driver for PiDriver {
                         Err(r.error.unwrap_or_else(|| "get_entries refused".into()))
                     }));
                 }
+                Decoded::Response(r) if r.command == "clear_queue" => {
+                    // Pi answers `{steering:[…], followUp:[…]}`; steers were due first.
+                    let texts = ["steering", "followUp"]
+                        .iter()
+                        .flat_map(|k| r.data[*k].as_array().cloned().unwrap_or_default())
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    out.push(Output::QueueCleared(texts));
+                }
                 Decoded::Response(_) => {}
             }
         }
@@ -380,6 +389,16 @@ mod tests {
         let reply = r#"{"type":"response","id":"d1","command":"get_state","success":true,"data":{"isStreaming":false}}"#;
         assert_eq!(d.decode(reply.as_bytes(), Timestamp(2)), [Output::Probed]);
         assert_eq!(d.idle(), Idle::Confirmed);
+
+        let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
+        assert_eq!(
+            d.decode(cleared.as_bytes(), Timestamp(2)),
+            [Output::QueueCleared(vec![
+                "s1".into(),
+                "f1".into(),
+                "f2".into()
+            ])]
+        );
 
         let request = d.encode(&AgentCommand::Hydrate { since: None }).unwrap();
         d.decode_input(request[0].as_bytes(), Timestamp(2));

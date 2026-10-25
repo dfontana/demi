@@ -190,7 +190,7 @@ def connection(c):
             elif m == 'agents.interrupt':
                 interrupts.append(req['params'])
                 interrupted.set()
-                result = None
+                result = {'cleared':[]}
             elif m == 'attach.begin':
                 # Like demid's default wait: the turn settles after an interrupt.
                 begins.append(req['params'])
@@ -376,7 +376,7 @@ try:
             wait_for(lambda: len(interrupts)==1)
             assert interrupts[0]['id']=='w2', interrupts
             assert responses==[], responses
-            wait_for(lambda: shown('Action confirmed'))
+            wait_for(lambda: shown('Interrupt confirmed for w2'))
             key(b'\x18')
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B' and responses[0]['response']['response']['action']=='cancel', responses
@@ -466,6 +466,8 @@ try:
         if mode == 'attach-quit':
             notice = bytes(buf).decode('utf-8','replace')
             assert 'lease `releasing`' in notice and '`demi attach w1`' in notice, notice
+            assert 'restarts first, it keeps waiting' in notice, notice
+            assert 'parked' not in notice and 'demi resume' not in notice, notice
 finally:
     release.set(); done.set()
     if status is None:
@@ -481,6 +483,18 @@ finally:
 
 fn adversarial_pty(case: &str) {
     let tmp = tempfile::tempdir().unwrap();
+    let jj_config = tmp.path().join("jj.toml");
+    fs::write(
+        &jj_config,
+        r#"[user]
+name = "TUI fake test"
+email = "tui@example.invalid"
+
+[snapshot]
+auto-update-stale = false
+"#,
+    )
+    .unwrap();
     let output = Command::new("python3")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -491,11 +505,13 @@ fn adversarial_pty(case: &str) {
         .env("XDG_DATA_HOME", tmp.path().join("data"))
         .env("XDG_CONFIG_HOME", tmp.path().join("config"))
         .env("DEMI_RUNTIME_DIR", tmp.path().join("rt"))
+        .env("JJ_CONFIG", &jj_config)
         .env("DEMI_BIN", BIN)
         .env("PTY_CASE", case)
         .env("EDITOR", "true")
         .env("TERM", "xterm-256color")
         .args(["-c", ADVERSARIAL_PTY])
+        .current_dir(tmp.path())
         .output()
         .expect("Python standard-library PTY required");
     assert!(

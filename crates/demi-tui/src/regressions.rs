@@ -33,6 +33,7 @@ fn app() -> App {
     App {
         agents: vec![row("agent-a"), row("agent-b")],
         selected: Some("agent-a".into()),
+        editor_agent: Some("agent-a".into()),
         connected: true,
         ..App::default()
     }
@@ -104,6 +105,130 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
         serde_json::to_value(response).unwrap()["response"]["action"],
         "cancel"
     );
+}
+
+#[test]
+fn interrupt_returns_cleared_queue_to_the_draft() {
+    let mut app = app();
+    app.complete(Completion::Interrupted {
+        id: "agent-a".into(),
+        result: Ok(vec!["first".into(), "second".into()]),
+    });
+    assert_eq!(app.editor.text(), "first\n\nsecond");
+    app.editor.set_text("my draft\n");
+    app.complete(Completion::Interrupted {
+        id: "agent-a".into(),
+        result: Ok(vec!["third".into()]),
+    });
+    assert_eq!(app.editor.text(), "my draft\n\nthird");
+    assert!(app.status.contains("1 queued message"), "{}", app.status);
+    app.complete(Completion::Interrupted {
+        id: "agent-a".into(),
+        result: Ok(vec![]),
+    });
+    assert_eq!(app.editor.text(), "my draft\n\nthird");
+    app.editor.set_text("keep trailing spaces  ");
+    app.complete(Completion::Interrupted {
+        id: "agent-a".into(),
+        result: Ok(vec!["fourth".into()]),
+    });
+    assert_eq!(app.editor.text(), "keep trailing spaces  \n\nfourth");
+}
+
+#[test]
+fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
+    let mut app = App {
+        agents: vec![row("w1"), row("w2")],
+        selected: Some("w1".into()),
+        editor_agent: Some("w1".into()),
+        connected: true,
+        ..App::default()
+    };
+    app.focus = Focus::Input;
+    app.paste("draft for w1");
+    app.key(ctrl('c'));
+    assert!(matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("w1")));
+
+    app.focus = Focus::Tree;
+    app.key(key('j'));
+    assert_eq!(app.selected, Some("w2".into()));
+    app.focus = Focus::Input;
+    app.paste("draft for w2");
+
+    app.complete(Completion::Interrupted {
+        id: "w1".into(),
+        result: Ok(vec!["queued for w1".into()]),
+    });
+    assert_eq!(app.editor.text(), "draft for w2");
+    assert!(app.status.contains("w1"), "{}", app.status);
+    assert!(
+        app.pending.is_none(),
+        "queue restoration must not auto-send"
+    );
+
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Send { id, text, .. }) = app.pending.take() else {
+        panic!("Enter did not send the current agent's draft")
+    };
+    assert_eq!(id, AgentId::from("w2"));
+    assert_eq!(text, "draft for w2");
+
+    app.focus = Focus::Tree;
+    app.key(key('k'));
+    app.sync_editor_agent();
+    assert_eq!(app.selected, Some("w1".into()));
+    assert_eq!(app.editor.text(), "draft for w1\n\nqueued for w1");
+}
+
+#[test]
+fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() {
+    let mut app = app();
+    app.editor.set_text("sent from a");
+    let revision = app.editor_revision;
+    app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+        id: "agent-a".into(),
+    }));
+    assert_eq!(app.selected, Some("agent-b".into()));
+    assert_eq!(app.editor_agent, app.selected);
+    assert_eq!(app.editor.text(), "");
+    app.focus = Focus::Input;
+    app.paste("draft for b");
+
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert_eq!(app.editor.text(), "draft for b");
+    assert_eq!(app.drafts[&AgentId::from("agent-a")].text, "");
+    app.complete(Completion::Interrupted {
+        id: "agent-a".into(),
+        result: Ok(vec!["queued for a".into()]),
+    });
+    assert_eq!(app.editor.text(), "draft for b");
+    assert_eq!(app.drafts[&AgentId::from("agent-a")].text, "queued for a");
+}
+
+#[test]
+fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
+    let mut app = app();
+    app.requests = vec![text_request("B", "agent-b")];
+    app.open_inbox();
+    app.key(ctrl('c'));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+    );
+
+    app.complete(Completion::Interrupted {
+        id: "agent-b".into(),
+        result: Ok(vec!["queued for agent-b".into()]),
+    });
+    assert_eq!(app.editor.text(), "");
+    assert!(app.status.contains("agent-b"), "{}", app.status);
+
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    assert_eq!(app.editor.text(), "queued for agent-b");
 }
 
 #[test]
@@ -342,9 +467,9 @@ impl Host for FakeHost {
             Ok(())
         }
     }
-    fn interrupt(&mut self, _: &AgentId) -> Result<(), String> {
+    fn interrupt(&mut self, _: &AgentId) -> Result<Vec<String>, String> {
         self.events.send("interrupt").unwrap();
-        Ok(())
+        Ok(Vec::new())
     }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
         Ok(())
@@ -934,6 +1059,14 @@ fn q_quits_while_attach_prepare_waits() {
     assert!(app.quit);
     let notice = app.exit_notice().unwrap();
     assert!(notice.contains("releasing") && notice.contains("demi attach agent-a"));
+    assert!(
+        notice.contains("restarts first, it keeps waiting"),
+        "{notice}"
+    );
+    assert!(
+        !notice.contains("parked") && !notice.contains("demi resume"),
+        "{notice}"
+    );
 }
 
 fn agent(id: &str, lifecycle: Value, status: &str, extra: Value) -> AgentRow {

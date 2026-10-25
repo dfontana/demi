@@ -3,6 +3,7 @@
 
 mod attach;
 mod client;
+mod exec;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
-use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::daemon::{InterruptResult, Notification, SendMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -100,6 +101,10 @@ enum Cmd {
         /// Interrupt the current turn instead of waiting for it to settle.
         #[arg(long)]
         force: bool,
+        /// End a stuck lease and park the agent. Refused while the
+        /// interactive harness or its zmx session is live.
+        #[arg(long, conflicts_with = "force")]
+        release: bool,
     },
     /// Run or manage the daemon. Without an action, runs it in the foreground.
     Daemon {
@@ -143,6 +148,9 @@ pub fn main(args: Vec<String>) -> i32 {
     if args.get(1).map(String::as_str) == Some("shim") {
         demi_shim::main(&args[2..]);
     }
+    if args.get(1).map(String::as_str) == Some("attach-exec") {
+        return exec::main(&args[2..]);
+    }
     let cli = Cli::parse_from(&args);
     let r = Paths::from_env().and_then(|p| run(&p, cli.cmd));
     match r {
@@ -163,9 +171,18 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Daemon {
             action: Some(action),
         }) => daemon(paths, action),
-        Some(Cmd::Attach { agent, force }) => {
+        Some(Cmd::Attach {
+            agent,
+            force,
+            release,
+        }) => {
             let mut client = Client::connect(paths)?;
             let agent = resolve(&mut client, &agent)?;
+            if release {
+                client.call("attach.release", json!({"id": agent.id}))?;
+                println!("{}: lease released; parked", agent.name);
+                return Ok(());
+            }
             attach::run(&mut client, &agent.id, force)
         }
         Some(cmd) => {
@@ -247,9 +264,11 @@ impl demi_tui::Host for TuiHost {
         Ok(())
     }
 
-    fn interrupt(&mut self, id: &AgentId) -> Result<()> {
-        self.rpc("agents.interrupt", json!({"id": id}))?;
-        Ok(())
+    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>> {
+        let r: InterruptResult =
+            serde_json::from_value(self.rpc("agents.interrupt", json!({"id": id}))?)
+                .map_err(|e| format!("decode interrupt: {e}"))?;
+        Ok(r.cleared)
     }
 
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
@@ -414,7 +433,17 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
                 "NAME", "STATE", "STATUS", "CTX", "COST", "?", "DIFF"
             );
+            let mut reasons = Vec::new();
             for r in rows {
+                match &r.lifecycle {
+                    Lifecycle::Interrupted {
+                        reason: Some(reason),
+                    }
+                    | Lifecycle::Failed { message: reason } => {
+                        reasons.push((r.name.clone(), lifecycle(&r.lifecycle), reason.clone()));
+                    }
+                    _ => {}
+                }
                 let status = serde_json::to_value(r.status).unwrap();
                 let ctx = r
                     .usage
@@ -448,6 +477,13 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     r.cwd.display()
                 );
             }
+            for (name, state, reason) in reasons {
+                let mut lines = reason.lines();
+                println!("\n{name} {state}: {}", lines.next().unwrap_or(""));
+                for line in lines {
+                    println!("  | {line}");
+                }
+            }
         }
         Cmd::Send {
             agent,
@@ -471,13 +507,22 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
         }
         Cmd::Interrupt { agent } => {
             let a = resolve(c, &agent)?;
-            c.call("agents.interrupt", json!({"id": a.id}))?;
+            let r: InterruptResult =
+                serde_json::from_value(c.call("agents.interrupt", json!({"id": a.id}))?)
+                    .map_err(|e| e.to_string())?;
+            // Default V: queued messages come back to the owner, not lost.
+            for text in r.cleared {
+                println!("{}: cleared from the queue: {text}", a.name);
+            }
         }
         Cmd::Stop { agent, kill } => {
             let a = resolve(c, &agent)?;
             let mode = if kill { "kill" } else { "park" };
             c.call("agents.stop", json!({"id": a.id, "mode": mode}))?;
-            println!("{}: {}", a.name, if kill { "stopped" } else { "parked" });
+            // Report what the agent is now: stopping a failed or exited
+            // agent changes nothing.
+            let now = resolve(c, &a.id.0)?;
+            println!("{}: {}", a.name, lifecycle(&now.lifecycle));
         }
         Cmd::Resume { agent } => {
             let a = resolve(c, &agent)?;

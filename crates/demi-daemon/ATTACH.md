@@ -8,8 +8,8 @@ CLI/TUI integration:
    answerable through `requests.respond` while waiting, and `agents.interrupt`
    is accepted until stdin closes: it is the user's "stop waiting" and sends
    the same ordered cancel-dialogs / clear-queue / abort sequence that
-   `force:true` sends up front. Other writer commands are refused throughout
-   release, attach, and RPC return.
+   `force:true` sends up front (and returns the cleared queue, `{cleared}`).
+   Other writer commands are refused throughout release, attach, and RPC return.
 3. Result (camelCase exactly):
    ```json
    {"leaseId":"…", "argv":["zmx","attach","demi-ID-LEASE"],
@@ -26,6 +26,8 @@ CLI/TUI integration:
    check, **not** a writer release. Ctrl-\\ detaches without ending Pi. A still-live
    session remains `attached`; calling begin again returns the same lease/command.
    An old/unknown leaseId is refused, so a late client cannot release a new lease.
+   `attach.end` checks zmx and the lock itself before answering, so after Pi
+   exits it reports `resuming` (or `completed`), never a stale `attached`.
 5. `attach.status {"id":"…"}` returns null before any attach, otherwise
    `{leaseId,state,zmxSession,startedAt,notice?}`. States are `releasing`,
    `attached`, `resuming`, `completed`, `failed`. `startedAt` is Unix milliseconds.
@@ -35,19 +37,24 @@ CLI/TUI integration:
 
 A second begin during release/return is refused; the first request owns the
 handoff. Disconnecting that request does not cancel the persisted intent.
-`attach.end` can briefly report an old state until the next watch tick (250 ms).
+`attach.release {"id":"…"}` (`demi attach --release <agent>`) is the owner's
+escape hatch for a stuck lease. It is refused while `shim.lock` is held (an RPC
+shim, or the interactive helper) or while zmx lists the session; a zmx probe
+error alone does not block it. Otherwise the lease becomes `failed` with a
+notice and the agent `parked`; a later send relaunches it.
 
 The CLI (`crates/demi/src/attach.rs`) and the TUI share this flow and its
 outcome messages. The TUI runs `attach.begin` on its own connection and thread,
-so polling, hydration, the inbox and Ctrl+C keep working while it waits; its
+so pushed updates, hydration, the inbox and Ctrl+C keep working while it waits; its
 status line reads `attach: waiting for <agent>'s turn to settle — ctrl+c
 interrupts it`. Quitting the TUI (`q`) during that wait drops the begin
 connection but not the intent: the lease stays `releasing`, and the daemon
 carries on. Once the turn settles it creates the agent's zmx session (state
 `attached`) with no client, and a later `demi attach`/`space a` returns that
-same lease. Before then a new begin reports the handoff in progress; if demid
-restarts first, the lease fails and the agent parks (send/resume or a new
-attach recovers it). The TUI prints this on exit.
+same lease. Before then a new begin reports the handoff in progress. A demid
+restart does not change this: the restarted daemon replays the live launch and
+keeps waiting under the persisted lease, closing stdin only once the turn is
+confirmed idle. The TUI prints this on exit.
 
 ## Process and durability boundary
 
@@ -64,30 +71,36 @@ any prompt receipt is outstanding. A missing receipt retains the lease
 rather than discarding unaccepted work through EOF. RPC stdout drains through the
 shim, then the child exits and the shim releases its lifetime lock before the TUI
 starts.
-The daemon creates `zmx attach --labels demi_agent=ID NAME sh -c WRAPPER` with
-null stdin; every zmx call has private `ZMX_DIR` and removes inherited
-`ZMX_SESSION`. The host only attaches to the already-created session. No `zmx
-wait` blocks a Tokio thread: asynchronous, timeout-bounded `zmx list` probes watch
-for exit. The POSIX shell wrapper atomically publishes an exit receipt; zmx's
-client exit code is not the interactive process's exit code.
+The daemon creates `zmx attach --labels demi_agent=ID NAME DEMI attach-exec
+--lock AGENTDIR/shim.lock --exit AGENTDIR/attach.LEASE.exit -- PI_ARGV…` with
+null stdin and no shell; every zmx call has private `ZMX_DIR` and removes
+inherited `ZMX_SESSION`. The host only attaches to the already-created session.
+No `zmx wait` blocks a Tokio thread: asynchronous, timeout-bounded `zmx list`
+probes watch for exit.
 
-`agents/ID/writer/` is an atomic-mkdir cross-process fence shared by RPC launch
-and the interactive shell. This closes the late-create race after daemon death
-or a zmx timeout: only one launcher can acquire it. Known stale owners are
-reclaimed only after an RPC exit receipt or both interactive wrapper/child PIDs
-are gone. PID reuse, a partial fence, or a surviving child is deliberately
-fail-closed. The error names the fence; an owner can inspect it and remove it
-**only after independently establishing that no writer remains**. Demi never
-silently removes uncertain ownership. This is coordination, not a security or
-sandbox guarantee.
+Writer exclusivity is one flock, `agents/ID/shim.lock` (owner decision B). The
+RPC shim holds it for its whole life; `demi attach-exec` takes it
+non-blocking before starting interactive Pi (exit 125, Pi never started, if it
+is held) and keeps it until Pi exits. Pi runs as a foreground child in the
+helper's process group with default SIGINT/SIGQUIT/SIGHUP; the helper ignores
+those while it waits, then atomically writes `{"code":…,"signal":…}` to the
+receipt. zmx's client exit code is not the interactive process's exit code. The
+lock fd is close-on-exec (as in the shim), so Pi's own children never hold it.
+The kernel releases the lock when the helper dies, so a crash leaves nothing to
+judge or remove by hand. This closes the late-create race after daemon death or
+a zmx timeout: whichever of the RPC shim and the helper locks first runs, the
+other refuses. While a lease is `attached`, a held lock belongs to the helper,
+so the daemon never mistakes it for a live RPC shim. This is coordination, not a
+security or sandbox guarantee.
 
 On restart:
 - a live attached zmx session retains the lease; send/resume cannot compete;
 - an exit receipt settles drift, starts **idle** RPC, and hydrates via
   `get_entries` with the lease's `since`; there is no task replay or resume message;
-- a release interrupted by daemon death parks rather than starting a TUI;
-- a missing zmx session without a receipt parks without automatic RPC launch,
-  unless an uncertain/live fence requires retaining the lease;
+- a release interrupted by daemon death keeps waiting for idle (it never closes
+  stdin on a busy agent), then creates the zmx session with no client;
+- a missing zmx session with the lock free ends the attach like a receipt does,
+  with a notice if the receipt is missing; a held lock retains the lease;
 - probe errors retain the lease. A failed create is retryable with begin. If its
   late-created session now exists, begin recovers that exact lease/name.
 - a daemon death during RPC return reconciles a surviving shim; otherwise it
@@ -133,7 +146,7 @@ reset), so log replay rebuilds the same display without a new read.
 The Pi pieces (argv, bridge install, idle and receipt gating, hydration, drift
 settlement) live in `demi_adapters::pi::{PiHarness, PiDriver}` behind the
 neutral `demi_adapters::driver::{Harness, Driver}`; demid keeps the lease, zmx,
-the writer fence and Demi's identity env.
+the lock-holding helper command and Demi's identity env.
 
 Overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` are JSON
 argv arrays; `DEMI_BRIDGE_PATH` selects an explicit hook. Empty command prefixes
@@ -147,15 +160,14 @@ No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 
-Validation at implementation time (Linux, Rust 1.96.1, then a shared
-CARGO_TARGET_DIR and CARGO_INCREMENTAL=0): fmt check, strict workspace/all-target
-Clippy, the then 211 workspace tests, 9 attach tests 10/10 repeated runs, the
-bridge generated-type check, the host API TypeScript check (installed TypeScript
-5.9.3 / @types/node 24.12.4 / Pi 1.2.0 **types only**) and 3 Node hook tests.
-The shared target was later dropped: Cargo reused another jj workspace's
-compiled crate (STATUS, 2026-10-25), so each workspace now builds into its own
-`target/`. Current figures are in STATUS: 270 workspace tests, of which 13 are
-attach tests in `crates/demi-it/tests/attach.rs`. CI has not run.
+Ticket 18 validation (Linux, Rust 1.96.1, this workspace's own `target/`):
+`cargo fmt --all -- --check`, strict workspace/all-target Clippy, and
+`cargo test --offline --workspace --locked` pass: 321 tests, 0 failed/ignored.
+The bridge generated-type check, 3 Node hook tests and the host API TypeScript
+check pass (installed TypeScript 5.9.3 / @types/node 24.12.4 / Pi 1.2.0
+**types only**). No packages were fetched. Tests/probes used disposable absolute
+cwd and temporary HOME/XDG/runtime/JJ_CONFIG; build/test scratch used a separate
+TMPDIR. No real Pi/zmx/provider or owner state was used. CI has not run.
 
 Acceptance tests in `crates/demi-it/tests/attach.rs` run real demid, shim, and
 scripted fake Pi under temp HOME, plus a Python fake zmx/interactive host. They
@@ -163,18 +175,40 @@ cover continuity/no replay, detach/re-attach, all competing writer commands,
 restart while attached and exit while down, restart during release, default wait
 and answerable dialogs, force cancellation, recoverable create/probe failure,
 trace drift outside D and unsaved /new, extension loading, private zmx env,
-persisted intent, and a late failed create fenced off from an RPC writer.
+persisted intent, and a late failed create locked out by an RPC writer.
+Ticket 18 adds `restart_during_release_keeps_waiting_under_the_persisted_lease`
+(replacing the test that asserted the park) and
+`attach_end_reports_the_exit_and_release_ends_a_stuck_lease` (receipt code,
+fresh `attach.end`, release refused under the lock, release of a lease stuck on
+zmx probe errors). The fake interactive Pi asserts that `shim.lock` is held and
+that SIGINT has its default disposition. The helper's unit test checks signal
+and non-zero receipts and refusal under an existing flock. The three CLI attach
+tests include a PTY launching `attach-exec` from ignored terminal signals: the
+child has terminal stdin/stdout/stderr, stays in the foreground process group,
+and terminal Ctrl+C kills the child while the helper survives to atomically
+write its SIGINT receipt. The 12 daemon integration tests include non-zero exit
+while demid is down, explicit resume with context, clean idle exit, signal exit,
+send-with-resume context, and queue return. CLI tests verify printed queue/reason
+and that a no-op stop reports the actual lifecycle, not `parked`.
+
+A separate built CLI/TUI journey dispatched three fake workers, answered a
+question, restored cleared queue text alongside an existing TUI draft, restarted
+demid during an attach wait, detached/re-attached, refused release of a live
+helper, quit the interactive host (fresh `attach.end`), killed a busy fake,
+inspected its reason/stderr in `ls`, explicitly resumed with context, then parked
+all workers and stopped demid. The waiting client loses its connection on daemon
+restart; after the turn settles, another attach reaches the same lease.
 
 Second-review fixes add `interrupt_ends_a_default_attach_wait` and tighten
 `async_prompt_preflight_must_finish_before_attach_releases_stdin` to require no
 `get_state` before the prompt receipt.
 
 Limitations: no real Pi/zmx or Mac run (owner authorization/dogfood still needed).
-The M1 design audit (docs/audit-m1/2-adapters-attach.md) adds: a daemon restart
-during a default wait closes stdin on a busy agent and ends its turn as `parked`;
-there is no in-product
-release for a stuck lease; and the writer fence and `sh` wrapper are under
-review.
+`demi attach-exec` has not run under real zmx yet. If the helper is killed
+while Pi keeps running (it ignores the terminal signals, so only an explicit
+kill does this), the lock is free while Pi still writes, as with a killed RPC
+shim. Queued messages cleared by `force` are dropped (only `agents.interrupt`
+returns them).
 The attached transcript is frozen until exit/rehydration; live message-granularity
 session tailing is not implemented. Images/custom Pi message forms are outside
 M1 hydration. Drift fallback cannot discover an outside-D /resume without the

@@ -30,6 +30,7 @@ impl World {
         }
         fs::write(dir.path().join("pi.py"), PI).unwrap();
         fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
+        fs::write(dir.path().join("jj.toml"), "").unwrap();
         Self { dir }
     }
 
@@ -48,6 +49,7 @@ impl World {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.path("rt"))
+            .env("JJ_CONFIG", self.path("jj.toml"))
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
             .env(
                 "DEMI_PI_COMMAND",
@@ -262,6 +264,97 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[2]["zmxDir"], calls[0]["zmxDir"]);
     assert_eq!(calls[2]["hadZmxSession"], false);
     assert_eq!(calls[2]["inherited"], "keep-this-env");
+
+    // The escape hatch refuses while the interactive Pi holds the session.
+    let refused = world.demi(&["attach", "--release", "w1"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("lock"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    // Quitting Pi returns the agent at once; no "lease retained".
+    fs::write(world.path("home/quit-pi"), "").unwrap();
+    let quit = world.ok(&["attach", "w1"]);
+    assert!(!quit.contains("lease retained"), "{quit}");
+    assert!(
+        quit.contains("lease returned to Demi") || quit.contains("back under Demi"),
+        "{quit}"
+    );
+    world.idle("w1");
+    let none = world.demi(&["attach", "--release", "w1"]);
+    assert!(
+        String::from_utf8_lossy(&none.stderr).contains("no active attach lease"),
+        "{}",
+        String::from_utf8_lossy(&none.stderr)
+    );
+}
+
+#[test]
+fn attach_exec_keeps_the_tty_foreground_and_receipts_terminal_sigint() {
+    let world = World::new();
+    let child = world.path("interactive.py");
+    fs::write(&child, r#"
+import os, signal, time
+assert all(os.isatty(fd) for fd in (0, 1, 2)), 'terminal stdio must be inherited'
+assert os.tcgetpgrp(0) == os.getpgrp() == os.getppid(), 'child must stay in the helper foreground group'
+assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'ignored SIGINT leaked'
+assert signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL
+assert signal.getsignal(signal.SIGHUP) == signal.SIG_DFL
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+print('TTY READY', flush=True)
+while True: time.sleep(1)
+"#).unwrap();
+    let driver = r#"
+import json, os, pathlib, pty, select, signal, sys, time
+root = pathlib.Path(os.environ['HOME'])
+receipt = root/'receipt.json'
+pid, fd = pty.fork()
+if pid == 0:
+    # The helper must reset the child's signals even when its launcher ignored them.
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP): signal.signal(sig, signal.SIG_IGN)
+    binary = os.environ['DEMI_BIN']
+    os.execve(binary, [binary, 'attach-exec', '--lock', str(root/'shim.lock'), '--exit', str(receipt),
+        '--', sys.executable, os.environ['INTERACTIVE']], os.environ.copy())
+buf, reaped = bytearray(), False
+try:
+    deadline = time.monotonic() + 10
+    while b'TTY READY' not in buf and time.monotonic() < deadline:
+        if select.select([fd], [], [], .05)[0]:
+            try: buf.extend(os.read(fd, 65536))
+            except OSError: break
+    assert b'TTY READY' in buf, bytes(buf)
+    os.write(fd, b'\x03') # terminal ISIG sends SIGINT to the entire foreground group
+    while time.monotonic() < deadline:
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got:
+            reaped = True
+            assert os.waitstatus_to_exitcode(status) == 130, status
+            break
+        time.sleep(.01)
+    assert reaped, 'helper did not survive SIGINT to write the receipt'
+    assert json.loads(receipt.read_text()) == {'code': None, 'signal': 'SIGINT'}
+    assert not pathlib.Path(str(receipt)+'.tmp').exists()
+finally:
+    if not reaped:
+        try: os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(pid, 0)
+    os.close(fd)
+"#;
+    let output = world
+        .cmd("python3")
+        .args(["-c", driver])
+        .env("DEMI_BIN", BIN)
+        .env("INTERACTIVE", child)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -399,7 +492,9 @@ else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
     trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
-    with open(trace.parent/'shim.lock','a') as f: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with open(trace.parent/'shim.lock','a') as f:
+        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('demi attach-exec must hold shim.lock')
+        except BlockingIOError: pass
     with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(session),'previousSessionFile':str(session),'reason':'new'})+'\n')
     while not (home/('finish-'+ident)).exists(): time.sleep(.025)
 "#;
@@ -435,6 +530,10 @@ elif args[0]=='attach':
     with open(home/'host-calls.jsonl','a') as f:
         f.write(json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd(),'zmxDir':os.environ.get('ZMX_DIR'),
             'hadZmxSession':'ZMX_SESSION' in os.environ,'inherited':os.environ.get('DEMI_ATTACH_INHERITED')})+'\n')
+    if (home/'quit-pi').exists():
+        # The owner quits Pi: the session ends before the client returns.
+        name=args[1]; (home/('finish-'+name.split('-')[1])).touch()
+        while (root/(name+'.json')).exists(): time.sleep(.025)
     sys.exit(0) # Ctrl-\\: client returns, zmx session stays alive
 else: sys.exit(2)
 "#;

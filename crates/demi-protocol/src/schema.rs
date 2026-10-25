@@ -6,8 +6,8 @@ use crate::attach::{
     AttachBeginParams, AttachEndParams, AttachResult, AttachStatus, SessionTraceRecord,
 };
 use crate::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams,
-    RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
+    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
+    RespondParams, RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
     TranscriptResult,
 };
 use crate::event::{EventEnvelope, TranscriptEntry};
@@ -43,6 +43,7 @@ struct DemiProtocol {
     respond_params: RespondParams,
     subscribe_params: SubscribeParams,
     spawn_result: SpawnResult,
+    interrupt_result: InterruptResult,
     transcript_result: TranscriptResult,
     transcript_params: TranscriptParams,
     transcript_page: TranscriptPage,

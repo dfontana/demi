@@ -77,6 +77,8 @@ pub enum Output {
     Probed,
     /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
     Hydrated(Result<Hydration, String>),
+    /// The texts an interrupt took out of the harness's queue, in order.
+    QueueCleared(Vec<String>),
 }
 
 pub trait Driver: Send {

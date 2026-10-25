@@ -57,8 +57,13 @@ pub enum Cmd {
         mode: SendMode,
         reply: oneshot::Sender<Result<Disposition>>,
     },
+    /// Replies with the texts cleared from the harness's queue.
     Interrupt {
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<Vec<String>>>,
+    },
+    /// The owner's escape hatch for a stuck lease.
+    AttachRelease {
+        reply: oneshot::Sender<Result<AttachStatus>>,
     },
     Respond {
         native_id: String,
@@ -191,13 +196,13 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         lease: None,
         attach_replies: Vec::new(),
         attach_closed: false,
-        recovering_attach: false,
         awaiting_input: false,
         awaiting_hydrate: false,
         checking_idle: false,
         removed: false,
         replaces_history: false,
         want_diffstat: false,
+        clearing: VecDeque::new(),
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -238,7 +243,6 @@ struct Actor {
     lease: Option<Lease>,
     attach_replies: Vec<oneshot::Sender<Result<AttachResult>>>,
     attach_closed: bool,
-    recovering_attach: bool,
     awaiting_input: bool,
     awaiting_hydrate: bool,
     checking_idle: bool,
@@ -246,6 +250,9 @@ struct Actor {
     /// The live launch hydrated a snapshot that supersedes older launches.
     replaces_history: bool,
     want_diffstat: bool,
+    /// One entry per interrupt written, awaiting its cleared queue; `None`
+    /// for interrupts no client waits on (park, forced attach).
+    clearing: VecDeque<Option<oneshot::Sender<Result<Vec<String>>>>>,
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -280,10 +287,8 @@ impl Actor {
                 }
             }
         }
+        // A lease still releasing after a restart keeps waiting for idle.
         if let Ok(lease) = self.d.reg.lease(&self.id) {
-            self.recovering_attach = lease
-                .as_ref()
-                .is_some_and(|l| l.status.state == LeaseState::Releasing);
             self.lease = lease;
         }
         let mut attach_tick = tokio::time::interval(Duration::from_millis(250));
@@ -530,19 +535,15 @@ impl Actor {
         .map_err(ctx("launch manifest"))?;
 
         if shim::alive(&agent_dir) {
-            return Err("the agent's previous shim is still running".into());
+            return Err(
+                "another writer (a shim or attached Pi) still holds the agent's session lock"
+                    .into(),
+            );
         }
-        // Persist intent before the cross-process fence or any external launch.
-        // Failed attempts still consume their launch number.
+        // Persist intent before any external launch. Failed attempts still
+        // consume their launch number.
         self.d.reg.insert_launch(&self.id, n)?;
         self.launch = n;
-        if let Err(e) = crate::writer::claim_rpc(cfg, &self.id, n, &self.d.reg.launches(&self.id)?)
-        {
-            self.d
-                .reg
-                .set_launch_exit(&self.id, n, &json!({"error": e}))?;
-            return Err(e);
-        }
         self.codec = None;
         self.conn = None;
         self.pending.clear();
@@ -581,9 +582,6 @@ impl Actor {
                     .d
                     .reg
                     .set_launch_exit(&self.id, n, &json!({"error": e}));
-                if !shim::alive(&agent_dir) {
-                    crate::writer::release_rpc(cfg, &self.id, n);
-                }
                 return Err(e);
             }
         };
@@ -747,10 +745,9 @@ impl Actor {
         self.attach_replies.push(reply);
         self.attach_closed = false;
         self.checking_idle = false;
-        self.recovering_attach = false;
         if force
             && self.conn.is_some()
-            && let Err(e) = self.write_cmd(AgentCommand::Interrupt).await
+            && let Err(e) = self.interrupt(None).await
         {
             self.attach_failed(e);
         }
@@ -784,9 +781,9 @@ impl Actor {
                 if self.conn.is_some() {
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
                         && !self.awaiting_input;
-                    if (candidate || self.recovering_attach) && !self.attach_closed {
+                    if candidate && !self.attach_closed {
                         let idle = self.codec.as_ref().map(|c| c.idle());
-                        if self.recovering_attach || idle == Some(Idle::Confirmed) {
+                        if idle == Some(Idle::Confirmed) {
                             self.attach_closed = true;
                             self.close_stdin().await;
                         } else if !self.checking_idle && idle != Some(Idle::AwaitingReceipts) {
@@ -801,12 +798,6 @@ impl Actor {
                 if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
                     return;
                 }
-                if self.recovering_attach {
-                    self.attach_failed(
-                        "daemon restarted during release; parked without starting a TUI".into(),
-                    );
-                    return;
-                }
                 let rec = match self.record() {
                     Ok(r) => r,
                     Err(e) => {
@@ -814,14 +805,6 @@ impl Actor {
                         return;
                     }
                 };
-                if let Err(e) = crate::writer::reap(
-                    &self.d.cfg,
-                    &self.id,
-                    &self.d.reg.launches(&self.id).unwrap_or_default(),
-                ) {
-                    self.attach_failed(e);
-                    return;
-                }
                 // The RPC writer is gone, so its saved tail is final.
                 l.since = self.d.cfg.harness.entry_tail(&rec.session_ref);
                 // Claim the attached phase before external creation. Reconcile checks
@@ -878,25 +861,19 @@ impl Actor {
                     }
                     Ok(false) => {}
                 }
-                if !l.exit.is_file() {
-                    if crate::writer::dir(&self.d.cfg, &self.id).exists()
-                        && crate::writer::reap(&self.d.cfg, &self.id, &[]).is_err()
-                    {
-                        l.status.notice = Some("zmx missing but a live or uncertain writer fence remains; lease retained".into());
-                        self.lease = Some(l);
-                        let _ = self.save_attach();
-                        return;
-                    }
-                    self.attach_failed(
-                        "zmx session missing without an exit receipt; parked, not auto-resumed"
-                            .into(),
-                    );
+                // The helper holds shim.lock while the interactive harness runs.
+                if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
                     return;
                 }
                 l.status.state = LeaseState::Resuming;
                 let (session, note) =
                     tokio::task::block_in_place(|| attach::settle(&self.d.cfg, &l));
-                l.status.notice = note;
+                let missing = (!l.exit.is_file())
+                    .then(|| "the interactive harness left no exit receipt".to_owned());
+                l.status.notice = match (note, missing) {
+                    (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                    (a, b) => a.or(b),
+                };
                 if let Err(e) = self.d.reg.set_session(&self.id, &session) {
                     self.attach_failed(e);
                     return;
@@ -932,6 +909,33 @@ impl Actor {
         }
     }
 
+    /// Ends an active lease and parks the agent, unless a harness holds the
+    /// session lock or the zmx session is still live.
+    async fn attach_release(&mut self) -> Result<AttachStatus> {
+        let Some(l) = self.lease.clone().filter(Lease::active) else {
+            return Err("no active attach lease".into());
+        };
+        if self.conn.is_some() || shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+            return Err(
+                "a harness still holds the agent's session lock; quit it (or `demi interrupt` a waiting handoff) first".into(),
+            );
+        }
+        // The lock is what guards the session; a zmx probe error alone
+        // doesn't keep the lease.
+        if attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true) {
+            return Err(format!(
+                "zmx session {} is live; attach and quit Pi first",
+                l.status.zmx_session
+            ));
+        }
+        self.awaiting_hydrate = false;
+        self.attach_failed("released by the owner; parked".into());
+        self.lease
+            .as_ref()
+            .map(|l| l.status.clone())
+            .ok_or_else(|| "lease lost".into())
+    }
+
     /// Append what followed the lease's tail; a session that changed while
     /// attached (or had nothing saved) is read whole and replaces the display.
     async fn hydrate(&mut self) -> Result<()> {
@@ -961,7 +965,10 @@ impl Actor {
             && !during_wait
             && !matches!(
                 &c,
-                Cmd::AttachBegin { .. } | Cmd::AttachEnd { .. } | Cmd::Transcript { .. }
+                Cmd::AttachBegin { .. }
+                    | Cmd::AttachEnd { .. }
+                    | Cmd::AttachRelease { .. }
+                    | Cmd::Transcript { .. }
             )
         {
             match c {
@@ -971,10 +978,10 @@ impl Actor {
                 Cmd::Remove { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
-                Cmd::Interrupt { reply }
-                | Cmd::Respond { reply, .. }
-                | Cmd::Stop { reply, .. }
-                | Cmd::Resume { reply } => {
+                Cmd::Interrupt { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Respond { reply, .. } | Cmd::Stop { reply, .. } | Cmd::Resume { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 _ => unreachable!(),
@@ -984,18 +991,36 @@ impl Actor {
         match c {
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
+                // Detach is NOT release; observe the interactive exit now
+                // rather than answering from the last watch tick.
+                let ours = self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.status.lease_id == lease_id);
+                if ours
+                    && self
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.status.state == LeaseState::Attached)
+                {
+                    self.attach_poll().await;
+                }
                 let r = match &self.lease {
-                    Some(l) if l.status.lease_id == lease_id => Ok(l.status.clone()),
+                    Some(l) if ours => Ok(l.status.clone()),
                     _ => Err("stale or unknown attach lease".into()),
                 };
-                // Detach is NOT release. Polling observes the interactive exit.
                 let _ = reply.send(r);
             }
             Cmd::Send { text, mode, reply } => {
                 let _ = reply.send(self.send(text, mode).await);
             }
             Cmd::Interrupt { reply } => {
-                let _ = reply.send(self.write_cmd(AgentCommand::Interrupt).await);
+                if let Err(e) = self.interrupt(Some(reply)).await {
+                    eprintln!("demid: {}: interrupt: {e}", self.id);
+                }
+            }
+            Cmd::AttachRelease { reply } => {
+                let _ = reply.send(self.attach_release().await);
             }
             Cmd::Respond {
                 native_id,
@@ -1059,6 +1084,26 @@ impl Actor {
         }
     }
 
+    /// Cancel dialogs, clear the queue and abort; `reply` gets the cleared
+    /// texts once the harness reports them (or none if it exits first).
+    async fn interrupt(
+        &mut self,
+        reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+    ) -> Result<()> {
+        match self.write_cmd(AgentCommand::Interrupt).await {
+            Ok(()) => {
+                self.clearing.push_back(reply);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(r) = reply {
+                    let _ = r.send(Err(e.clone()));
+                }
+                Err(e)
+            }
+        }
+    }
+
     async fn write_cmd(&mut self, cmd: AgentCommand) -> Result<()> {
         self.write_tagged(cmd, None).await
     }
@@ -1082,21 +1127,62 @@ impl Actor {
         Ok(())
     }
 
-    async fn send(&mut self, text: String, mode: SendMode) -> Result<Disposition> {
+    /// A send to a stopped agent relaunches it; one interrupted mid-turn
+    /// gets the resume message ahead of the text, as `resume` would send.
+    async fn send(&mut self, mut text: String, mode: SendMode) -> Result<Disposition> {
         let mut disposition = Disposition::Sent;
         if self.conn.is_none() {
-            match self.record()?.lifecycle {
+            let rec = self.record()?;
+            match rec.lifecycle {
                 Lifecycle::Attached => return Err("the agent is attached".into()),
                 Lifecycle::Queued | Lifecycle::Starting => {
                     return Err("the agent is still starting".into());
                 }
                 _ => {}
             }
+            let resume = self.resume_text(&rec);
             self.launch().await?;
+            self.d
+                .reg
+                .set_last_status_before_interrupt(&self.id, None)?;
+            if let Some(r) = resume {
+                text = format!("{r}\n\n{text}");
+            }
             disposition = Disposition::Relaunched;
         }
         self.write_cmd(AgentCommand::Send { text, mode }).await?;
         Ok(disposition)
+    }
+
+    /// The resume message for an agent interrupted mid-turn (DESIGN §4).
+    fn resume_text(&self, rec: &AgentRecord) -> Option<String> {
+        let Lifecycle::Interrupted { reason } = &rec.lifecycle else {
+            return None;
+        };
+        let mid_turn = matches!(
+            rec.last_status_before_interrupt,
+            Some(
+                RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+                    | RunStatus::WaitingInput
+            )
+        );
+        let why = reason
+            .as_deref()
+            .and_then(|r| r.lines().next())
+            .map_or("its process ended".into(), |r| {
+                format!("its process ended: {r}")
+            });
+        let when = self.last_at.unwrap_or(rec.created_at);
+        mid_turn.then(|| {
+            self.d
+                .cfg
+                .resume_message
+                .replace("{reason}", &why)
+                .replace("{time}", &crate::util::iso8601(when))
+        })
     }
 
     /// Relaunches a stopped agent. An agent cut off mid-turn gets the resume
@@ -1112,34 +1198,22 @@ impl Actor {
         ) {
             return Err("the agent is not stopped".into());
         }
-        let mid_turn = rec.lifecycle == Lifecycle::Interrupted
-            && matches!(
-                rec.last_status_before_interrupt,
-                Some(
-                    RunStatus::Thinking
-                        | RunStatus::Tool
-                        | RunStatus::Compacting
-                        | RunStatus::Retrying
-                        | RunStatus::WaitingInput
-                )
-            );
-        let when = self.last_at.unwrap_or(rec.created_at);
+        let resume = self.resume_text(&rec);
         self.launch().await?;
         self.d
             .reg
             .set_last_status_before_interrupt(&self.id, None)?;
-        if mid_turn {
-            let text = self
-                .d
-                .cfg
-                .resume_message
-                .replace("{reason}", "its process ended")
-                .replace("{time}", &crate::util::iso8601(when));
+        if let Some(text) = resume {
             self.write_cmd(AgentCommand::Send {
                 text,
                 mode: SendMode::Auto,
             })
             .await?;
+        } else {
+            // Nothing to continue: a fresh launch with no prompt is idle.
+            self.status = RunStatus::Idle;
+            self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+            self.d.publish_row(&self.id);
         }
         Ok(())
     }
@@ -1181,7 +1255,7 @@ impl Actor {
                 let busy = self.status != RunStatus::Idle && self.status != RunStatus::Starting;
                 let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
-                    let _ = self.write_cmd(AgentCommand::Interrupt).await;
+                    let _ = self.interrupt(None).await;
                 } else {
                     self.close_stdin().await;
                     s.escalated = true;
@@ -1243,6 +1317,7 @@ impl Actor {
         let Some(codec) = self.codec.as_mut() else {
             return;
         };
+        let live = r.seq > self.replay_until;
         let events: Vec<AgentEvent> = match r.dir {
             Dir::Out => {
                 let decoded = codec.decode(&r.body, r.at);
@@ -1285,6 +1360,11 @@ impl Actor {
                             self.awaiting_hydrate = false;
                             self.attach_failed(e);
                         }
+                        Output::QueueCleared(texts) => {
+                            if live && let Some(Some(r)) = self.clearing.pop_front() {
+                                let _ = r.send(Ok(texts));
+                            }
+                        }
                     }
                 }
                 markers.extend(events);
@@ -1299,7 +1379,6 @@ impl Actor {
         if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
             self.awaiting_input = false;
         }
-        let live = r.seq > self.replay_until;
         for (i, e) in events.into_iter().enumerate() {
             let cursor = Cursor {
                 launch: self.launch,
@@ -1451,6 +1530,9 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        for r in self.clearing.drain(..).flatten() {
+            let _ = r.send(Ok(Vec::new()));
+        }
         if let Some(mut codec) = self.codec.take() {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
@@ -1469,8 +1551,8 @@ impl Actor {
     }
 
     async fn exited(&mut self, info: serde_json::Value) {
+        let before = self.status;
         self.finish_launch();
-        crate::writer::release_rpc(&self.d.cfg, &self.id, self.launch);
         if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
             eprintln!("demid: {}: {e}", self.id);
         }
@@ -1490,11 +1572,26 @@ impl Actor {
                     StopMode::Kill => Lifecycle::Stopped(StopReason::User),
                 }
             }
-            None => Lifecycle::Exited,
+            None => self.ended(Some(&info), before),
         };
         self.set_lifecycle(lifecycle);
         self.release_history();
         self.snapshot_diffstat().await;
+    }
+
+    /// An unrequested end: `exited` when clean, else `interrupted` with why.
+    fn ended(&mut self, exit: Option<&serde_json::Value>, before: RunStatus) -> Lifecycle {
+        let dir = self.d.cfg.paths.agent_dir(&self.id);
+        match crate::daemon::crash_reason(&dir, self.launch, exit) {
+            None => Lifecycle::Exited,
+            reason => {
+                let _ = self
+                    .d
+                    .reg
+                    .set_last_status_before_interrupt(&self.id, Some(before));
+                Lifecycle::Interrupted { reason }
+            }
+        }
     }
 
     /// The connection dropped without an exit event. A shim that still
@@ -1545,26 +1642,18 @@ impl Actor {
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
         let had_exit = exit.is_some();
-        if let Some(info) = exit {
-            let _ = self.d.reg.set_launch_exit(&self.id, self.launch, &info);
+        if let Some(info) = &exit {
+            let _ = self.d.reg.set_launch_exit(&self.id, self.launch, info);
         }
         let before = self.status;
         self.persist_stop(None);
         self.finish_launch();
-        let stop = self.stopping.as_ref().map(|s| s.mode);
-        if had_exit {
-            self.set_lifecycle(match stop {
-                Some(StopMode::Park) => Lifecycle::Parked,
-                Some(StopMode::Kill) => Lifecycle::Stopped(StopReason::User),
-                None => Lifecycle::Exited,
-            });
-        } else {
-            let _ = self
-                .d
-                .reg
-                .set_last_status_before_interrupt(&self.id, Some(before));
-            self.set_lifecycle(Lifecycle::Interrupted);
-        }
+        let lifecycle = match (had_exit, self.stopping.as_ref().map(|s| s.mode)) {
+            (true, Some(StopMode::Park)) => Lifecycle::Parked,
+            (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
+            _ => self.ended(exit.as_ref(), before),
+        };
+        self.set_lifecycle(lifecycle);
         for r in self.stopping.take().map(|s| s.replies).unwrap_or_default() {
             let _ = r.send(Ok(()));
         }

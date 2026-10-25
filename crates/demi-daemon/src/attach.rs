@@ -143,32 +143,27 @@ pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
         .any(|l| l.split_whitespace().any(|t| t == format!("name={name}"))))
 }
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Result<()> {
     demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
-    let argv = argv(cfg, rec, false)?;
     let mut env = env(cfg, rec, false);
     env.insert(
         "DEMI_SESSION_TRACE".into(),
         lease.trace.to_string_lossy().into_owned(),
     );
-    let gate = crate::writer::dir(cfg, &rec.id);
-    let shell = format!(
-        "old_umask=$(umask); umask 077; mkdir {gate} || exit 125; printf '%s' {owner} > {owner_file}; \
-         umask \"$old_umask\"; {command} <&0 & child=$!; umask 077; printf '%s\\n%s\\n' \"$$\" \"$child\" > {pids}; \
-         wait \"$child\"; rc=$?; rm -f {owner_file} {pids}; rmdir {gate}; \
-         printf '%s\\n' \"$rc\" > {tmp}; mv {tmp} {exit}; exit \"$rc\"",
-        gate = quote(&gate.to_string_lossy()),
-        owner = quote(&format!("attach-{}", lease.status.lease_id)),
-        owner_file = quote(&gate.join("owner").to_string_lossy()),
-        pids = quote(&gate.join("pids").to_string_lossy()),
-        command = argv.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "),
-        tmp = quote(&format!("{}.tmp", lease.exit.display())),
-        exit = quote(&lease.exit.to_string_lossy()),
-    );
+    // The helper takes the same lock as the RPC shim: one writer at a time.
+    let mut helper = cfg.exec.clone();
+    helper.extend([
+        "--lock".into(),
+        cfg.paths
+            .agent_dir(&rec.id)
+            .join("shim.lock")
+            .to_string_lossy()
+            .into_owned(),
+        "--exit".into(),
+        lease.exit.to_string_lossy().into_owned(),
+        "--".into(),
+    ]);
+    helper.extend(argv(cfg, rec, false)?);
     let mut c = zmx(cfg)?;
     c.current_dir(&rec.cwd)
         .envs(env)
@@ -177,7 +172,7 @@ pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Re
         .arg("--labels")
         .arg(format!("demi_agent={}", rec.id))
         .arg(&lease.status.zmx_session)
-        .args(["sh", "-c", &shell]);
+        .args(helper);
     let out = tokio::time::timeout(Duration::from_secs(10), c.output())
         .await
         .map_err(|_| "zmx create timed out (lease retained until reconciled)".to_string())?
@@ -199,13 +194,4 @@ pub(crate) fn settle(cfg: &Config, lease: &Lease) -> (SessionRef, Option<String>
         session_dir: &lease.session_dir,
         since: lease.status.started_at,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn shell_quoting_is_literal() {
-        assert_eq!(quote("a'b $x"), "'a'\\''b $x'");
-    }
 }

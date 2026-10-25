@@ -107,7 +107,7 @@ fn walk(
                     match output {
                         Output::Event(e) => events.push(Step::Event(e)),
                         Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),
-                        Output::Hydrated(Err(_)) | Output::Probed => {}
+                        Output::Hydrated(Err(_)) | Output::Probed | Output::QueueCleared(_) => {}
                     }
                 }
             }
@@ -335,6 +335,83 @@ mod tests {
     use demi_adapters::driver::Harness;
     use demi_adapters::pi::PiHarness;
     use serde_json::json;
+
+    /// A queue receipt has no event of its own, but still anchors synthetic
+    /// closes; a resetting hydration retains its own cursor before those.
+    #[test]
+    fn resetting_hydration_and_queue_receipt_keep_synthetic_close_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = PiHarness::from_env(dir.path(), dir.path()).unwrap();
+        let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
+        let records = [
+            (
+                'o',
+                json!({"type":"tool_execution_start", "toolCallId":"t", "toolName":"bash", "args":{}}),
+            ),
+            (
+                'o',
+                json!({"type":"extension_ui_request", "id":"q", "method":"select", "title":"Pick", "options":["a"]}),
+            ),
+            ('i', json!({"type":"get_entries", "id":"d1"})),
+            (
+                'o',
+                json!({"type":"response", "id":"d1", "command":"get_entries", "success":true,
+                "data":{"entries":[], "leafId":null}}),
+            ),
+            (
+                'o',
+                json!({"type":"response", "id":"d2", "command":"clear_queue", "success":true,
+                "data":{"steering":["queued"], "followUp":[]}}),
+            ),
+        ];
+        let log = dir.path().join("events.1.log");
+        let text: String = records
+            .iter()
+            .enumerate()
+            .map(|(i, (direction, body))| format!("{}\t{direction}\t{}\t{body}\n", i + 1, i + 1))
+            .collect();
+        std::fs::write(&log, text).unwrap();
+        let mut marker = None;
+        let mut closes = Vec::new();
+        walk(&log, driver(), 1, true, |cursor, _, step| {
+            match step {
+                Step::Hydrated(h) => {
+                    assert!(h.reset);
+                    marker = Some(cursor);
+                }
+                Step::Event(e) if cursor.seq == 5 => closes.push((cursor, e)),
+                _ => {}
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            marker,
+            Some(Cursor {
+                launch: 1,
+                seq: 4,
+                idx: 0
+            })
+        );
+        assert_eq!(
+            closes.len(),
+            2,
+            "open tool and request close, receipt is not an event"
+        );
+        for (idx, (cursor, _)) in closes.iter().enumerate() {
+            assert_eq!(
+                *cursor,
+                Cursor {
+                    launch: 1,
+                    seq: 5,
+                    idx: idx as u32
+                }
+            );
+        }
+        let reduced = replay(&log, driver(), 1).unwrap().unwrap();
+        assert!(reduced.replaces_history);
+        assert_eq!(reduced.cursor, Some(closes.last().unwrap().0));
+    }
 
     /// A logged snapshot is one `hydrated` event, first in its record, with
     /// the cursor the actor gives it; the reducer applies its entries.

@@ -70,6 +70,9 @@
     "spawnResult": {
       "$ref": "#/$defs/SpawnResult"
     },
+    "interruptResult": {
+      "$ref": "#/$defs/InterruptResult"
+    },
     "transcriptResult": {
       "$ref": "#/$defs/TranscriptResult"
     },
@@ -121,6 +124,7 @@
     "respondParams",
     "subscribeParams",
     "spawnResult",
+    "interruptResult",
     "transcriptResult",
     "transcriptParams",
     "transcriptPage",
@@ -812,9 +816,15 @@
           ]
         },
         {
-          "description": "The shim or host died; resumes only on request, never automatically.",
+          "description": "The harness crashed (non-zero exit or signal) or its shim died;\nresumes only on request, never automatically. `reason` gives the exit\ncode or signal and the tail of the harness's stderr.",
           "type": "object",
           "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "state": {
               "type": "string",
               "const": "interrupted"
@@ -4824,6 +4834,21 @@
       "required": [
         "id",
         "name"
+      ]
+    },
+    "InterruptResult": {
+      "description": "`agents.interrupt`: the queued messages the interrupt cancelled, in the\norder they would have run. Clients give them back to the owner.",
+      "type": "object",
+      "properties": {
+        "cleared": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "cleared"
       ]
     },
     "TranscriptResult": {

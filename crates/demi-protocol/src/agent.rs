@@ -67,8 +67,13 @@ pub enum Lifecycle {
     /// The owner holds the attach lease; demid does not hold the session.
     Attached,
     Exited,
-    /// The shim or host died; resumes only on request, never automatically.
-    Interrupted,
+    /// The harness crashed (non-zero exit or signal) or its shim died;
+    /// resumes only on request, never automatically. `reason` gives the exit
+    /// code or signal and the tail of the harness's stderr.
+    Interrupted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Failed {
         message: String,
     },

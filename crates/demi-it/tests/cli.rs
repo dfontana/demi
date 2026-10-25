@@ -270,3 +270,41 @@ fn daemon_restart_and_stop_leave_agents_running() {
     assert_eq!(w.row("w1")["lifecycle"]["state"], "running");
     assert_eq!(w.daemon_log().matches("demid: ready").count(), 3);
 }
+
+#[test]
+fn interrupt_prints_the_cleared_queue_and_ls_shows_why_an_agent_crashed() {
+    let w = World::new();
+    let slow = fake(json!({"reply": "a b c d e f g h", "chunks": 8, "delay_ms": 500}));
+    w.ok(&["dispatch", &slow]);
+    w.until("w1", "thinking", |r| r["status"] == "thinking");
+    w.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
+    let out = w.ok(&["interrupt", "w1"]);
+    assert_eq!(out, "w1: cleared from the queue: do this next\n");
+    w.idle("w1");
+
+    w.ok(&["send", "w1", &slow]);
+    w.until("w1", "thinking", |r| r["status"] == "thinking");
+    let id = w.row("w1")["id"].as_str().unwrap().to_owned();
+    let stderr = w.path(&format!("home/state/demi/agents/{id}/stderr.1.log"));
+    fs::write(&stderr, "Error: provider exploded\n").unwrap();
+    let pgrep = Command::new("pgrep")
+        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8(pgrep.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    w.until("w1", "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    let ls = w.ok(&["ls"]);
+    assert!(
+        ls.contains("w1 interrupted: killed by SIGKILL\n  | Error: provider exploded"),
+        "{ls}"
+    );
+    // Stopping an agent that is not running says what it is, not "parked".
+    assert_eq!(w.ok(&["stop", "w1"]), "w1: interrupted\n");
+}

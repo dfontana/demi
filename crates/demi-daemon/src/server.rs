@@ -10,8 +10,8 @@ use demi_protocol::agent::Lifecycle;
 use demi_protocol::agent::SpawnSpec;
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams, RpcError,
-    RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
+    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
+    RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
 };
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
@@ -355,8 +355,8 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
         }
         "agents.interrupt" => {
             let p: IdParams = params(p)?;
-            ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
-            ok(json!({}))
+            let cleared = ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
+            ok(InterruptResult { cleared })
         }
         "agents.stop" => {
             let p: StopParams = params(p)?;
@@ -447,6 +447,10 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
                 reply,
             })
             .await?)
+        }
+        "attach.release" => {
+            let p: IdParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::AttachRelease { reply }).await?)
         }
         "attach.status" => {
             let p: IdParams = params(p)?;

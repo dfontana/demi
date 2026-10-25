@@ -35,6 +35,7 @@ impl World {
             "[snapshot]\nauto-update-stale = false\n",
         )
         .unwrap();
+
         World {
             tmp,
             daemon: None,
@@ -66,11 +67,16 @@ impl World {
     }
 
     fn start(&mut self) {
+        self.start_with_pi(json!([BIN, "fake-pi"]));
+    }
+
+    fn start_with_pi(&mut self, command: Value) {
         self.starts += 1;
         let log = fs::File::create(self.path(&format!("demid.{}.log", self.starts))).unwrap();
         let mut c = Command::new(BIN);
         c.arg("daemon").stdin(Stdio::null()).stderr(log);
         self.env(&mut c);
+        c.env("DEMI_PI_COMMAND", command.to_string());
         self.daemon = Some(c.spawn().unwrap());
         let sock = self.runtime().join("demid.sock");
         assert!(
@@ -839,4 +845,226 @@ fn pruned_logs_resync_and_closes_and_removals_are_pushed() {
     c.ok("agents.remove", json!({"id": id}));
     let n = sub.note_until(|n| n["method"] == "row_removed");
     assert_eq!(n["params"]["id"], id.as_str());
+}
+
+/// The pid of the agent's fake Pi (its argv names the agent's session),
+/// not its shim's (whose argv ends with the same command).
+fn harness_pid(id: &str) -> i32 {
+    let out = Command::new("pgrep")
+        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("fake pi running")
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn a_harness_killed_mid_turn_is_interrupted_with_its_reason_and_send_resumes_it() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 500));
+    c.until(&id, "thinking", |r| r["status"] == "thinking");
+    let mut stderr = fs::OpenOptions::new()
+        .append(true)
+        .open(w.agent_dir(&id).join("stderr.1.log"))
+        .unwrap();
+    for n in 0..30 {
+        writeln!(stderr, "trace line {n}").unwrap();
+    }
+    writeln!(stderr, "FATAL: out of memory").unwrap();
+    kill(Pid::from_raw(harness_pid(&id)), Signal::SIGKILL).unwrap();
+    let row = c.until(&id, "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    let reason = row["lifecycle"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("killed by SIGKILL\n"), "{reason}");
+    assert!(reason.ends_with("FATAL: out of memory"), "{reason}");
+    assert_eq!(reason.lines().count(), 21, "headline and a 20-line tail");
+
+    // A send to an agent cut off mid-turn carries the resume context.
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": "carry on"})),
+        "relaunched"
+    );
+    c.idle(&id);
+    let msgs = c.messages(&id);
+    let resumed = msgs.iter().any(|(k, t)| {
+        k == "agent_message_chunk"
+            && t.starts_with(
+                "ok: Demi: your previous turn was interrupted (its process ended: killed by SIGKILL",
+            )
+            && t.ends_with("carry on")
+    });
+    assert!(resumed, "{msgs:?}");
+
+    // A crash at idle is interrupted too, but nothing was cut off: resume
+    // sends no resume message.
+    let pid = harness_pid(&id);
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    let row = c.until(&id, "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    assert!(
+        row["lifecycle"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("killed by SIGKILL")
+    );
+    c.ok("agents.resume", json!({"id": id}));
+    c.idle(&id);
+    assert_eq!(
+        c.messages(&id)
+            .iter()
+            .filter(|(_, t)| t.contains("Demi: your previous turn"))
+            .count(),
+        2,
+        "an idle crash is resumed without a resume message: {:?}",
+        c.messages(&id)
+    );
+}
+
+/// Ticket 18's crash classification and ticket 16's synthetic closes must
+/// agree live, from logs, and after restart (no actor for this dead launch).
+#[test]
+fn crash_reason_and_synthetic_closes_survive_push_replay_and_restart() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&id, "waiting", |r| r["status"] == "waiting_input");
+    let since = c.transcript(&id)["cursor"].clone();
+    let sock = w.runtime().join("demid.sock");
+    let (mut sub, mut live) = Client::replay(&sock, &id, since.clone());
+    kill(Pid::from_raw(harness_pid(&id)), Signal::SIGKILL).unwrap();
+    loop {
+        let n = sub.note().expect("crash closes must be pushed");
+        if n["method"] == "event" && n["params"]["agentId"] == id {
+            live.push((n["params"]["cursor"].clone(), n["params"]["event"].clone()));
+        }
+        if n["method"] == "row" && n["params"]["lifecycle"]["state"] == "interrupted" {
+            assert_eq!(n["params"]["lifecycle"]["reason"], "killed by SIGKILL");
+            break;
+        }
+    }
+    assert!(live.iter().any(|(_, e)| e["data"]["status"] == "failed"));
+    assert!(
+        live.iter().any(|(_, e)| {
+            e["type"] == "interaction_close" && e["data"]["outcome"] == "expired"
+        })
+    );
+    assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
+    w.kill_daemon();
+    w.start();
+    assert_eq!(Client::replay(&sock, &id, since).1, live);
+}
+
+#[test]
+fn nonzero_exit_across_restart_resumes_with_context_but_clean_idle_exit_is_exited() {
+    let mut w = World::new();
+    let script = w.path("exiting-pi.py");
+    fs::write(&script, r#"
+import json, os, pathlib, sys, time
+home = pathlib.Path(os.environ['HOME'])
+ident = os.environ['DEMI_AGENT_ID']
+finished = home/('finished-'+ident)
+if finished.exists(): os.execv(sys.argv[1], [sys.argv[1], 'fake-pi']+sys.argv[2:])
+code = int(os.environ.get('DEMI_TEST_EXIT', '0'))
+for line in sys.stdin:
+    r = json.loads(line)
+    if r['type'] != 'prompt': continue
+    for event in [dict(type='response', command='prompt', id=r['id'], success=True, data={'disposition':'started'}), dict(type='agent_start')]:
+        print(json.dumps(event), flush=True)
+    if code:
+        while not (home/('exit-'+ident)).exists(): time.sleep(.01)
+        print('FATAL: fake startup failed', file=sys.stderr, flush=True)
+    else:
+        print(json.dumps(dict(type='agent_settled', aborted=False)), flush=True)
+    finished.touch()
+    sys.exit(code)
+"#).unwrap();
+    let pi = json!(["python3", script, BIN]);
+    w.start_with_pi(pi.clone());
+    let mut c = w.client();
+    let id = c.ok(
+        "agents.spawn",
+        json!({"task":"work", "role":"worker", "cwd":w.path("work"), "env":{"DEMI_TEST_EXIT":"7"}}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.until(&id, "thinking", |r| r["status"] == "thinking");
+    w.kill_daemon();
+    fs::write(w.path(&format!("home/exit-{id}")), "").unwrap();
+    assert!(wait(|| w.agent_dir(&id).join("exit.1.json").is_file()));
+    w.start_with_pi(pi);
+    let mut c = w.client();
+    let row = c.until(&id, "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    assert_eq!(
+        row["lifecycle"]["reason"],
+        "exit code 7\nFATAL: fake startup failed"
+    );
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    assert!(
+        c.messages(&id)
+            .iter()
+            .any(|(k, t)| k == "agent_message_chunk"
+                && t.contains("previous turn was interrupted (its process ended: exit code 7")
+                && t.contains("Re-check the current state"))
+    );
+
+    let clean = c.spawn(&w.path("work"), "clean idle exit");
+    let row = c.until(&clean, "exited", |r| r["lifecycle"]["state"] == "exited");
+    assert_eq!(row["status"], "idle");
+}
+
+#[test]
+fn interrupt_returns_the_cleared_queue() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 500));
+    c.until(&id, "thinking", |r| r["status"] == "thinking");
+    for text in ["later one", "later two"] {
+        c.ok(
+            "agents.send",
+            json!({"id": id, "text": text, "mode": "follow_up"}),
+        );
+    }
+    // The merged interrupt API must not disturb pushed event cursors: the
+    // clear_queue receipt is driver output, not an indexed AgentEvent.
+    let since = c.transcript(&id)["cursor"].clone();
+    let sock = w.runtime().join("demid.sock");
+    let (mut sub, mut live) = Client::replay(&sock, &id, since.clone());
+    let r = c.ok("agents.interrupt", json!({"id": id}));
+    assert_eq!(r, json!({"cleared": ["later one", "later two"]}));
+    c.idle(&id);
+    assert_eq!(
+        c.ok("agents.interrupt", json!({"id": id})),
+        json!({"cleared": []})
+    );
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    loop {
+        let n = sub.note().expect("pushes through park");
+        if n["method"] == "event" && n["params"]["agentId"] == id {
+            live.push((n["params"]["cursor"].clone(), n["params"]["event"].clone()));
+        }
+        if n["method"] == "row" && n["params"]["lifecycle"]["state"] == "parked" {
+            break;
+        }
+    }
+    assert!(!live.is_empty());
+    assert!(live.windows(2).all(|p| key(&p[0].0) < key(&p[1].0)));
+    assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
+    w.kill_daemon();
+    w.start();
+    assert_eq!(Client::replay(&sock, &id, since).1, live);
 }

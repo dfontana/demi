@@ -16,8 +16,8 @@ worker, so the tree, transcript, inbox and Ctrl+C keep working while
 for <agent>'s turn to settle — ctrl+c interrupts it`; Ctrl+C sends the daemon
 interrupt (the same Pi sequence as `demi attach --force`), which ends the wait.
 Once the lease is ready the TUI suspends the terminal, runs the attach command,
-then shows the `attach.end` outcome the CLI prints (for example `lease
-retained … Ctrl-\`). Only one attach runs at a time. `q` still quits at once
+then shows the `attach.end` outcome the CLI prints (`lease retained … Ctrl-\`
+only after a detach; after quitting Pi, that Demi is resuming the agent). Only one attach runs at a time. `q` still quits at once
 while an attach waits; the persisted lease intent stays `releasing`, and the
 TUI prints after exit what happens next and that `demi attach <agent>` reaches
 the same lease (see `crates/demi-daemon/ATTACH.md`).
@@ -60,7 +60,8 @@ the same lease (see `crates/demi-daemon/ATTACH.md`).
   (never dispatched as keys, never sent) and, as in Helix, normalizes line
   endings to LF. Enter sends with `auto`,
   Alt+Enter queues a follow-up. Ctrl+C invokes the current daemon interrupt,
-  which cancels open Pi dialogs and clears the Pi queue before aborting.
+  which cancels open Pi dialogs and clears the Pi queue before aborting; the
+  cleared messages come back appended to the input box (Default V).
 - The inbox handles ACP's simple single-select string enum, boolean confirm,
   string input/editor, and permission-option forms. Arbitrary multi-property
   forms and multi-select questions are not implemented in this M1 surface.

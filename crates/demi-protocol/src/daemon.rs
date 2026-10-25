@@ -168,6 +168,14 @@ pub struct SpawnResult {
     pub name: String,
 }
 
+/// `agents.interrupt`: the queued messages the interrupt cancelled, in the
+/// order they would have run. Clients give them back to the owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptResult {
+    pub cleared: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptResult {

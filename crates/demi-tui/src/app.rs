@@ -76,7 +76,8 @@ pub trait Host {
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage, String>;
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
-    fn interrupt(&mut self, id: &AgentId) -> Result<(), String>;
+    /// Returns the queued messages the interrupt cleared (Default V).
+    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
@@ -129,6 +130,12 @@ enum Link {
     Up,
 }
 
+#[derive(Default)]
+struct AgentDraft {
+    text: String,
+    revision: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Tree,
@@ -141,6 +148,8 @@ struct App {
     agents: Vec<AgentRow>,
     requests: Vec<InteractionRequest>,
     selected: Option<AgentId>,
+    editor_agent: Option<AgentId>,
+    drafts: HashMap<AgentId, AgentDraft>,
     focus: Focus,
     prior_focus: Focus,
     editor: Editor,
@@ -200,6 +209,8 @@ impl Default for App {
             agents: Vec::new(),
             requests: Vec::new(),
             selected: None,
+            editor_agent: None,
+            drafts: HashMap::new(),
             focus: Focus::Tree,
             prior_focus: Focus::Tree,
             editor: Editor::default(),
@@ -368,7 +379,7 @@ impl App {
             )
         } else {
             format!(
-                "demi: quit while the attach to {name} was waiting for its turn to settle. demid keeps the handoff (lease `releasing`) and, once the turn settles, starts {name}'s own TUI under zmx; `demi attach {name}` then reaches it with the same lease. Until then a new attach reports the handoff in progress. If demid restarts first, {name} is parked; `demi resume {name}` or another attach recovers it."
+                "demi: quit while the attach to {name} was waiting for its turn to settle. demid keeps the handoff (lease `releasing`) and, once the turn settles, starts {name}'s own TUI under zmx; `demi attach {name}` then reaches it with the same lease. Until then a new attach reports the handoff in progress. If demid restarts first, it keeps waiting for the turn to settle; `demi attach {name}` reaches the same lease once ready."
             )
         })
     }
@@ -453,6 +464,7 @@ impl App {
         {
             self.selected = self.agents.first().map(|r| r.id.clone());
         }
+        self.sync_editor_agent();
         self.clamp_tree_scroll();
     }
 
@@ -707,6 +719,7 @@ impl App {
     }
 
     fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
+        self.sync_editor_agent();
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
@@ -818,6 +831,7 @@ impl App {
     }
 
     fn complete(&mut self, reply: Completion) {
+        self.sync_editor_agent();
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
@@ -832,11 +846,14 @@ impl App {
                 }
             }
             Completion::Hydrated { .. } => {}
-            Completion::Sent { revision, result } => {
+            Completion::Sent {
+                id,
+                revision,
+                result,
+            } => {
                 self.mutation_pending = false;
-                if result.is_ok() && revision == self.editor_revision {
-                    self.editor.clear();
-                    self.editor_revision += 1;
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
                 }
                 self.report(result.map(|()| "Message accepted".into()));
             }
@@ -855,20 +872,31 @@ impl App {
                 }
                 self.report(result.map(|()| "Inbox response accepted".into()));
             }
-            Completion::Interrupted(result) => {
+            Completion::Interrupted { id, result } => {
                 self.mutation_pending = false;
                 let during_attach = std::mem::take(&mut self.interrupt_during_attach);
+                let name = self.agent_name(&id);
+                let result = result.map(|cleared| self.restore_queue(&id, cleared));
                 match (&self.action, result) {
                     (_, Err(error)) => self.report(Err(error)),
-                    (Some(pending), Ok(())) if !pending.ready => {
+                    (Some(pending), Ok(n)) if !pending.ready => {
+                        let restored = if n == 0 {
+                            String::new()
+                        } else {
+                            format!("; {n} queued message(s) returned to {name}'s draft")
+                        };
                         self.status = format!(
-                            "Interrupt sent; attach to {} proceeds once the turn settles",
+                            "Interrupt sent to {name}{restored}; attach to {} proceeds once the turn settles",
                             self.agent_name(&pending.agent)
                         );
+                        self.dirty = true;
                     }
                     // The attach it ended may already have reported its outcome.
-                    (_, Ok(())) if during_attach => {}
-                    (_, Ok(())) => self.report(Ok("Action confirmed".into())),
+                    (_, Ok(0)) if during_attach => {}
+                    (_, Ok(0)) => self.report(Ok(format!("Interrupt confirmed for {name}"))),
+                    (_, Ok(n)) => self.report(Ok(format!(
+                        "Interrupted {name}; {n} queued message(s) returned to {name}'s draft"
+                    ))),
                 }
             }
             Completion::Action(result) => match result.and_then(spawn_action) {
@@ -885,7 +913,93 @@ impl App {
         }
     }
 
+    /// Switches the shared editor to the selected agent, keeping each draft
+    /// and revision bound to its owner.
+    fn sync_editor_agent(&mut self) {
+        if self.editor_agent == self.selected {
+            return;
+        }
+
+        let was_unbound = self.editor_agent.is_none();
+        if let Some(previous) = self.editor_agent.take() {
+            self.drafts.insert(
+                previous,
+                AgentDraft {
+                    text: self.editor.text(),
+                    revision: self.editor_revision,
+                },
+            );
+        }
+
+        if let Some(next) = self.selected.clone() {
+            if let Some(draft) = self.drafts.remove(&next) {
+                self.editor.set_text(&draft.text);
+                self.editor_revision = draft.revision;
+            } else if !was_unbound {
+                self.editor.clear();
+                self.editor_revision = 0;
+            }
+        } else {
+            self.editor.clear();
+            self.editor_revision = 0;
+        }
+        self.editor_agent = self.selected.clone();
+        self.dirty = true;
+    }
+
+    fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
+        if self.editor_agent.as_ref() == Some(id) {
+            if self.editor_revision == revision {
+                self.editor.clear();
+                self.editor_revision += 1;
+            }
+        } else if let Some(draft) = self.drafts.get_mut(id)
+            && draft.revision == revision
+        {
+            draft.text.clear();
+            draft.revision += 1;
+        }
+    }
+
+    /// Appends an interrupt's cleared texts to the originating agent's draft.
+    fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
+        if cleared.is_empty() {
+            return 0;
+        }
+
+        let active = self.editor_agent.as_ref() == Some(id);
+        let (mut draft, revision) = if active {
+            (self.editor.text(), self.editor_revision)
+        } else {
+            let draft = self.drafts.remove(id).unwrap_or_default();
+            (draft.text, draft.revision)
+        };
+        if !draft.is_empty() {
+            if !draft.ends_with('\n') {
+                draft.push('\n');
+            }
+            draft.push('\n');
+        }
+        draft.push_str(&cleared.join("\n\n"));
+        let revision = revision + 1;
+        if active {
+            self.editor.set_text(&draft);
+            self.editor_revision = revision;
+        } else {
+            self.drafts.insert(
+                id.clone(),
+                AgentDraft {
+                    text: draft,
+                    revision,
+                },
+            );
+        }
+        self.dirty = true;
+        cleared.len()
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        self.sync_editor_agent();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
         {
             let target = if self.focus == Focus::Inbox {
@@ -1073,6 +1187,7 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        self.sync_editor_agent();
         if self.help {
             return;
         }
@@ -2462,7 +2577,10 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
         Lifecycle::Stopped(reason) => format!("stopped:{reason:?}").to_lowercase(),
         Lifecycle::Attached => "attached".into(),
         Lifecycle::Exited => "exited".into(),
-        Lifecycle::Interrupted => "interrupted".into(),
+        Lifecycle::Interrupted { reason } => reason
+            .as_deref()
+            .and_then(|r| r.lines().next())
+            .map_or("interrupted".into(), |r| format!("interrupted: {r}")),
         Lifecycle::Failed { .. } => "failed".into(),
     }
 }
@@ -2470,7 +2588,7 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
 fn lifecycle_style(lifecycle: &Lifecycle) -> Style {
     match lifecycle {
         Lifecycle::Failed { .. } => Style::default().fg(Color::Red),
-        Lifecycle::Interrupted | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
+        Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
         Lifecycle::Running => Style::default().fg(Color::Green),
         Lifecycle::Parked | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
         _ => Style::default().fg(Color::Blue),

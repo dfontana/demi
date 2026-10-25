@@ -482,7 +482,8 @@ impl PiCodec {
                 self.response(r, at, out);
             }
             // Known records with nothing to show: run/turn edges, queue echoes
-            // (the driver reads the queue from clear_queue), config changes.
+            // (an interrupt returns the queue from clear_queue's response,
+            // `Output::QueueCleared`), config changes.
             "turn_start"
             | "turn_end"
             | "agent_end"

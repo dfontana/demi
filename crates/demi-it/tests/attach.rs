@@ -27,6 +27,7 @@ impl World {
         }
         fs::write(dir.path().join("pi.py"), PI).unwrap();
         fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
+        fs::write(dir.path().join("jj.toml"), "").unwrap();
         Self {
             dir,
             daemon: None,
@@ -41,6 +42,7 @@ impl World {
         let home = self.path("home");
         let mut cmd = Command::new(BIN);
         cmd.arg("daemon")
+            .current_dir(self.path("work"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &home)
@@ -48,6 +50,7 @@ impl World {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.path("rt"))
+            .env("JJ_CONFIG", self.path("jj.toml"))
             .env("ZMX_SESSION", "owner-parent-must-not-leak")
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
             .env(
@@ -589,13 +592,14 @@ fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
 }
 
 #[test]
-fn restart_during_release_parks_instead_of_launching_a_tui() {
+fn restart_during_release_keeps_waiting_under_the_persisted_lease() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
+    let reply = "very slow ".repeat(20);
     let task = format!(
         "fake:{}",
-        json!({"reply":"very slow","chunks":100,"delay_ms":100})
+        json!({"reply":reply.trim_end(),"chunks":20,"delay_ms":150})
     );
     let id = c.spawn(&w, &task, json!({}));
     assert!(wait(|| c.row(&id)["status"] == "thinking"));
@@ -607,18 +611,100 @@ fn restart_during_release_parks_instead_of_launching_a_tui() {
     )
     .unwrap();
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    let lease = c.state(&id)["leaseId"].clone();
     w.kill();
     w.start();
     let mut c = w.client();
-    assert!(wait(|| c.state(&id)["state"] == "failed"));
-    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
+    // Still waiting: the busy turn is never cut off by closing stdin.
+    assert_eq!(c.state(&id)["state"], "releasing");
+    assert!(c.call("agents.send", json!({"id":id,"text":"no"})).is_err());
+    assert!(wait(|| c.state(&id)["state"] == "attached"), "{}", w.logs());
+    assert_eq!(c.begin(&id, false)["leaseId"], lease);
+    let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
+    assert_eq!(said, reply.trim_end(), "the whole turn finished first");
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
     assert_eq!(
         w.launches().len(),
-        1,
-        "restart must not automatically create a TUI or send a task"
+        2,
+        "one RPC, then the TUI the owner asked for"
     );
-    c.ok("agents.send", json!({"id":id,"text":"explicit restart"}));
-    assert!(wait(|| c.messages(&id).contains("ok: explicit restart")));
+    w.finish(&id);
+    c.completed(&id);
+}
+
+#[test]
+fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({"DEMI_TEST_TUI_EXIT":"3"}));
+    c.idle(&id);
+    let a = c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    let lease = json!({"id":id,"leaseId":a["leaseId"]});
+    // The interactive harness holds the lock, so the lease is not stuck.
+    let refused = c.call("attach.release", json!({"id":id})).unwrap_err();
+    assert!(refused.to_string().contains("lock"), "{refused}");
+    w.finish(&id);
+    assert!(wait(|| !w
+        .path(&format!(
+            "rt/zmx/{}.json",
+            a["zmxSession"].as_str().unwrap()
+        ))
+        .exists()));
+    // No 250 ms tick in between: attach.end observes the exit itself.
+    let state = c.ok("attach.end", lease.clone())["state"].clone();
+    assert!(state == "resuming" || state == "completed", "{state}");
+    c.completed(&id);
+    let receipt = w.path(&format!(
+        "home/state/demi/agents/{id}/attach.{}.exit",
+        a["leaseId"].as_str().unwrap()
+    ));
+    let receipt: Value = serde_json::from_str(&fs::read_to_string(receipt).unwrap()).unwrap();
+    assert_eq!(receipt["code"], 3);
+    assert!(
+        c.call("attach.release", json!({"id":id})).is_err(),
+        "nothing to release"
+    );
+
+    // A zmx that can no longer be listed leaves the lease stuck after Pi quits.
+    for f in ["finish", "attached"] {
+        fs::remove_file(w.path(&format!("home/{f}-{id}"))).unwrap();
+    }
+    let b = c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    fs::write(w.path("home/zmx-list-fail"), "").unwrap();
+    w.finish(&id);
+    assert!(wait(|| !w
+        .path(&format!(
+            "rt/zmx/{}.json",
+            b["zmxSession"].as_str().unwrap()
+        ))
+        .exists()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.state(&id)["state"], "attached");
+    assert!(c.call("agents.send", json!({"id":id,"text":"no"})).is_err());
+    // A listed zmx session also blocks release, independently of the flock.
+    let listed = w.path(&format!(
+        "rt/zmx/{}.json",
+        b["zmxSession"].as_str().unwrap()
+    ));
+    fs::write(
+        &listed,
+        json!({"name":b["zmxSession"], "pid":0}).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
+    let refused = c.call("attach.release", json!({"id":id})).unwrap_err();
+    assert!(refused.to_string().contains("zmx session"), "{refused}");
+    fs::write(w.path("home/zmx-list-fail"), "").unwrap();
+    fs::remove_file(listed).unwrap();
+    let released = c.ok("attach.release", json!({"id":id}));
+    assert_eq!(released["state"], "failed");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
+    fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
+    c.ok("agents.send", json!({"id":id,"text":"back"}));
+    assert!(wait(|| c.messages(&id).contains("ok: back")));
 }
 
 #[test]
@@ -705,8 +791,13 @@ else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
     trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
-    # Interactive cannot start until the old shim has actually released its lock.
-    with open(trace.parent/'shim.lock','a') as f: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    # demi attach-exec holds shim.lock for the whole interactive run, so no
+    # RPC shim can start beside it (and none was still running before).
+    with open(trace.parent/'shim.lock','a') as f:
+        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('shim.lock was not held')
+        except BlockingIOError: pass
+    import signal
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'SIGINT must not be ignored'
     target=pathlib.Path(os.environ.get('DEMI_TEST_DRIFT',str(session)))
     unsaved=os.environ.get('DEMI_TEST_UNSAVED')=='1'
     def trace_start(path, previous, reason):
@@ -732,6 +823,7 @@ else:
             f.write('{"event":"session_start"\n')
     (home/('attached-'+ident)).touch()
     while not (home/('finish-'+ident)).exists(): time.sleep(.025)
+    sys.exit(int(os.environ.get('DEMI_TEST_TUI_EXIT','0')))
 "#;
 const ZMX: &str = r#"
 import sys,os,json,pathlib,subprocess,time

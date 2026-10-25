@@ -13,6 +13,5 @@ mod server;
 mod shim;
 pub mod util;
 pub mod workspace;
-mod writer;
 
 pub use daemon::{Config, RESUME_MESSAGE, run};
