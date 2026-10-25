@@ -99,8 +99,17 @@ impl Drop for Shim {
 }
 
 impl Shim {
+    /// The log with receive times dropped: `<seq>\t<o|i>\t<line>` per line.
+    /// Every time must be a plausible Unix-ms stamp.
     fn log(&self) -> String {
-        fs::read_to_string(self.dir.join("events.1.log")).unwrap_or_default()
+        let raw = fs::read_to_string(self.dir.join("events.1.log")).unwrap_or_default();
+        raw.lines()
+            .map(|l| {
+                let f: Vec<&str> = l.splitn(4, '\t').collect();
+                assert!(f[2].parse::<u64>().unwrap() > 1_600_000_000_000, "{l}");
+                format!("{}\t{}\t{}\n", f[0], f[1], f[3])
+            })
+            .collect()
     }
 
     fn exit_json(&self) -> Option<Value> {
@@ -132,10 +141,18 @@ fn ps(pid: i32, field: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// One log record: `<seq>\t<o|i>\t<unix ms>\t<line>`.
+#[derive(Debug, Clone, PartialEq)]
+struct Rec {
+    seq: u64,
+    dir: u8,
+    body: Vec<u8>,
+}
+
 /// One line from the shim: a log record or a JSON message.
 #[derive(Debug)]
 enum Msg {
-    Rec(u64, Vec<u8>),
+    Rec(Rec),
     Json(Value),
 }
 
@@ -143,7 +160,7 @@ struct Client {
     r: BufReader<UnixStream>,
     w: UnixStream,
     /// Records that arrived while waiting for a reply.
-    pending: Vec<(u64, Vec<u8>)>,
+    pending: Vec<Rec>,
 }
 
 impl Client {
@@ -171,9 +188,13 @@ impl Client {
                 if buf.first() == Some(&b'{') {
                     Some(Msg::Json(serde_json::from_slice(&buf).unwrap()))
                 } else {
-                    let tab = buf.iter().position(|&b| b == b'\t').unwrap();
-                    let seq = std::str::from_utf8(&buf[..tab]).unwrap().parse().unwrap();
-                    Some(Msg::Rec(seq, buf[tab + 1..].to_vec()))
+                    let mut f = buf.splitn(4, |&b| b == b'\t');
+                    let mut num = || std::str::from_utf8(f.next().unwrap()).unwrap().to_owned();
+                    let seq = num().parse().unwrap();
+                    let dir = num().as_bytes()[0];
+                    assert!(num().parse::<u64>().is_ok());
+                    let body = f.next().unwrap().to_vec();
+                    Some(Msg::Rec(Rec { seq, dir, body }))
                 }
             }
         }
@@ -185,7 +206,7 @@ impl Client {
         self.send(v);
         loop {
             match self.next().expect("reply") {
-                Msg::Rec(s, b) => self.pending.push((s, b)),
+                Msg::Rec(r) => self.pending.push(r),
                 Msg::Json(j) if j.get("op") == Some(&op) || j.get("event").is_none() => return j,
                 Msg::Json(_) => {}
             }
@@ -193,33 +214,43 @@ impl Client {
     }
 
     /// Reads until the exit event, returning the records before it.
-    fn until_exit(&mut self) -> (Vec<(u64, Vec<u8>)>, Value) {
+    fn until_exit(&mut self) -> (Vec<Rec>, Value) {
         let mut recs = std::mem::take(&mut self.pending);
         loop {
             match self.next().expect("exit event") {
-                Msg::Rec(s, b) => recs.push((s, b)),
+                Msg::Rec(r) => recs.push(r),
                 Msg::Json(j) if j["event"] == "exit" => return (recs, j),
                 Msg::Json(_) => {}
             }
         }
     }
 
-    /// Returns the next `n` records, keeping any surplus for later.
-    fn records(&mut self, n: usize) -> Vec<(u64, Vec<u8>)> {
+    /// Returns the next `n` records of either direction, keeping any
+    /// surplus for later.
+    fn records(&mut self, n: usize) -> Vec<Rec> {
         while self.pending.len() < n {
             match self.next().expect("record") {
-                Msg::Rec(s, b) => self.pending.push((s, b)),
+                Msg::Rec(r) => self.pending.push(r),
                 Msg::Json(_) => {}
             }
         }
         let rest = self.pending.split_off(n);
         std::mem::replace(&mut self.pending, rest)
     }
+
+    /// Returns the next `n` stdout records, skipping stdin records.
+    fn outputs(&mut self, n: usize) -> Vec<Rec> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            out.extend(self.records(1).into_iter().filter(|r| r.dir == b'o'));
+        }
+        out
+    }
 }
 
-fn text(recs: &[(u64, Vec<u8>)]) -> Vec<(u64, String)> {
+fn text(recs: &[Rec]) -> Vec<(u64, String)> {
     recs.iter()
-        .map(|(s, b)| (*s, String::from_utf8(b.clone()).unwrap()))
+        .map(|r| (r.seq, String::from_utf8(r.body.clone()).unwrap()))
         .collect()
 }
 
@@ -234,19 +265,23 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
         c.req(json!({"op": "read", "from": 1})),
         json!({"ok": true, "op": "read", "from": 1, "seq": 0})
     );
-    for i in 0..3 {
+    // Each write is logged as an `i` record before its echo comes back.
+    for i in 0..3u64 {
+        let line = format!("m{i}");
+        let reply = c.req(json!({"op": "write", "line": line}));
+        assert_eq!(reply, json!({"ok": true, "op": "write", "seq": 2 * i + 1}));
+        let got = c.records(2);
         assert_eq!(
-            c.req(json!({"op": "write", "line": format!("m{i}")}))["ok"],
-            true
+            got.iter().map(|r| (r.seq, r.dir)).collect::<Vec<_>>(),
+            [(2 * i + 1, b'i'), (2 * i + 2, b'o')]
         );
+        assert!(got.iter().all(|r| r.body == line.as_bytes()));
     }
-    let got = text(&c.records(3));
-    assert_eq!(got, [(1, "m0".into()), (2, "m1".into()), (3, "m2".into())]);
 
     let st = c.req(json!({"op": "status"}));
     assert_eq!(
         (st["childPid"].as_i64(), st["seq"].as_u64()),
-        (Some(shim.child as i64), Some(3))
+        (Some(shim.child as i64), Some(6))
     );
     assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
@@ -262,11 +297,11 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
             exit["signal"].is_null(),
             exit["lastSeq"].as_u64()
         ),
-        (Some(0), true, Some(3))
+        (Some(0), true, Some(6))
     );
     assert!(wait_for(3000, || !alive(shim.child)));
     let ej = shim.exit_json().expect("exit.1.json");
-    assert_eq!(ej["lastSeq"], 3);
+    assert_eq!(ej["lastSeq"], 6);
     assert!(!shim.dir.join("exit.1.json.tmp").exists());
 
     // After exit: writes fail, single-pid signals are refused, group signals are allowed.
@@ -285,7 +320,10 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
         "shim exits after ack_exit"
     );
     assert!(!shim.sock.exists() && !shim.dir.join("shim.sock").exists());
-    assert_eq!(shim.log(), "1\tm0\n2\tm1\n3\tm2\n");
+    assert_eq!(
+        shim.log(),
+        "1\ti\tm0\n2\to\tm0\n3\ti\tm1\n4\to\tm1\n5\ti\tm2\n6\to\tm2\n"
+    );
 }
 
 #[test]
@@ -301,24 +339,22 @@ fn drains_without_a_client_and_replays_from_any_seq() {
     let mut c = Client::connect(&shim.sock);
     assert_eq!(c.req(json!({"op": "read", "from": 700}))["from"], 700);
     let got = c.records(301);
-    assert!(
-        got.iter()
-            .enumerate()
-            .all(|(i, (s, b))| *s == 700 + i as u64 && *b == format!("r{s}").into_bytes())
-    );
+    assert!(got.iter().enumerate().all(|(i, r)| r.seq == 700 + i as u64
+        && r.dir == b'o'
+        && r.body == format!("r{}", r.seq).into_bytes()));
 
     // Reconnecting resumes from the client's own cursor; out-of-range clamps.
     drop(c);
     let mut c = Client::connect(&shim.sock);
     assert_eq!(c.req(json!({"op": "read", "from": 0}))["from"], 1);
-    assert_eq!(c.records(1)[0].0, 1);
+    assert_eq!(c.records(1)[0].seq, 1);
     let mut c = Client::connect(&shim.sock);
     assert_eq!(
         c.req(json!({"op": "read", "from": 5000})),
         json!({"ok": true, "op": "read", "from": 1001, "seq": 1000})
     );
-    c.req(json!({"op": "write", "line": "after"}));
-    assert_eq!(text(&c.records(1)), [(1001, "after".into())]);
+    assert_eq!(c.req(json!({"op": "write", "line": "after"}))["seq"], 1001);
+    assert_eq!(text(&c.outputs(1)), [(1002, "after".into())]);
     c.req(json!({"op": "close_stdin"}));
     c.until_exit();
     c.req(json!({"op": "ack_exit"}));
@@ -381,11 +417,12 @@ fn large_records_and_unicode_separators_are_byte_exact() {
     let mut c = Client::connect(&shim.sock);
     c.req(json!({"op": "read", "from": 1}));
     let recs = c.records(2);
-    assert_eq!(recs[0].1.len(), 2 * 1024 * 1024);
-    assert!(recs[0].1.iter().all(|&b| b == b'a'));
-    assert_eq!(recs[1], (2, "x\u{2028}y\u{2029}z".as_bytes().to_vec()));
+    assert_eq!(recs[0].body.len(), 2 * 1024 * 1024);
+    assert!(recs[0].body.iter().all(|&b| b == b'a'));
+    assert_eq!(text(&recs[1..]), [(2, "x\u{2028}y\u{2029}z".to_owned())]);
     let raw = fs::read(shim.dir.join("events.1.log")).unwrap();
-    assert!(raw.ends_with("2\tx\u{2028}y\u{2029}z\n".as_bytes()));
+    assert!(raw.ends_with("\tx\u{2028}y\u{2029}z\n".as_bytes()));
+    assert!(shim.log().ends_with("2\to\tx\u{2028}y\u{2029}z\n"));
 }
 
 #[test]
@@ -394,7 +431,7 @@ fn group_signal_reaches_grandchildren() {
     let shim = env.start("g", &[], "sleep 300 & echo $!; wait");
     let mut c = Client::connect(&shim.sock);
     c.req(json!({"op": "read", "from": 1}));
-    let gc: i32 = String::from_utf8(c.records(1)[0].1.clone())
+    let gc: i32 = String::from_utf8(c.records(1)[0].body.clone())
         .unwrap()
         .parse()
         .unwrap();
@@ -422,7 +459,7 @@ fn killed_shim_leaves_interrupted_state_and_relaunch_repairs_the_log() {
     let mut c = Client::connect(&shim.sock);
     c.req(json!({"op": "read", "from": 1}));
     c.req(json!({"op": "write", "line": "one"}));
-    c.records(1);
+    c.outputs(1);
 
     kill(Pid::from_raw(shim.pid), Signal::SIGKILL).unwrap();
     assert!(
@@ -437,14 +474,14 @@ fn killed_shim_leaves_interrupted_state_and_relaunch_repairs_the_log() {
         .append(true)
         .open(shim.dir.join("events.1.log"))
         .unwrap()
-        .write_all(b"2\ttorn")
+        .write_all(b"3\to\t1\ttorn")
         .unwrap();
     let again = env.start("k", &[], ECHO);
     let mut c = Client::connect(&again.sock);
-    c.req(json!({"op": "write", "line": "two"}));
+    assert_eq!(c.req(json!({"op": "write", "line": "two"}))["seq"], 3);
     c.req(json!({"op": "read", "from": 1}));
-    assert_eq!(text(&c.records(2)), [(1, "one".into()), (2, "two".into())]);
-    assert_eq!(again.log(), "1\tone\n2\ttwo\n");
+    assert_eq!(text(&c.outputs(2)), [(2, "one".into()), (4, "two".into())]);
+    assert_eq!(again.log(), "1\ti\tone\n2\to\tone\n3\ti\ttwo\n4\to\ttwo\n");
     c.req(json!({"op": "close_stdin"}));
     c.until_exit();
     c.req(json!({"op": "ack_exit"}));
@@ -461,7 +498,7 @@ fn unacked_exit_lingers_then_cleans_up() {
         "exits after the linger timeout"
     );
     assert!(!shim.sock.exists());
-    assert_eq!(shim.log(), "1\tbye\n");
+    assert_eq!(shim.log(), "1\to\tbye\n");
 }
 
 #[test]
@@ -514,10 +551,14 @@ fn eviction_mid_write_does_not_tear_stdin_lines() {
     let mut c2 = Client::connect(&shim.sock);
     assert_eq!(c2.req(json!({"op": "write", "line": "small"}))["ok"], true);
     c2.req(json!({"op": "read", "from": 1}));
-    let recs = c2.records(2);
-    assert_eq!(recs[0].1.len(), big.len());
-    assert!(recs[0].1.iter().all(|&b| b == b'x'));
-    assert_eq!(recs[1], (2, b"small".to_vec()));
+    // Both inputs are whole and logged in write order, then both echoes.
+    let recs = c2.records(4);
+    let dirs: Vec<u8> = recs.iter().map(|r| r.dir).collect();
+    assert_eq!(dirs.iter().filter(|&&d| d == b'i').count(), 2);
+    let outs: Vec<&Rec> = recs.iter().filter(|r| r.dir == b'o').collect();
+    assert_eq!(outs[0].body.len(), big.len());
+    assert!(outs[0].body.iter().all(|&b| b == b'x'));
+    assert_eq!(outs[1].body, b"small");
     c2.req(json!({"op": "close_stdin"}));
     c2.until_exit();
     c2.req(json!({"op": "ack_exit"}));

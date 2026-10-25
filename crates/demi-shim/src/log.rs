@@ -9,8 +9,29 @@ use crate::{Res, err};
 /// Byte offset of every 256th record is kept in memory.
 const INDEX_EVERY: u64 = 256;
 
-/// The per-launch record log. The file is the buffer: the child is never
-/// throttled, and clients copy record-aligned byte ranges from it.
+/// Which pipe a record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dir {
+    /// The harness's stdout.
+    Out,
+    /// A line the shim wrote to the harness's stdin.
+    In,
+}
+
+impl Dir {
+    fn tag(self) -> char {
+        match self {
+            Dir::Out => 'o',
+            Dir::In => 'i',
+        }
+    }
+}
+
+/// The per-launch record log, one record per line:
+/// `<seq>\t<o|i>\t<unix ms>\t<line>`. Both directions share one sequence,
+/// so replaying the log reproduces the exact order the shim saw. The file is
+/// the buffer: the child is never throttled, and clients copy record-aligned
+/// byte ranges from it.
 pub(crate) struct Log {
     file: File,
     pub(crate) size: u64,
@@ -56,14 +77,15 @@ impl Log {
         })
     }
 
-    /// Appends one record. Returns false once the log is stopped.
-    pub(crate) fn append(&mut self, line: &[u8]) -> io::Result<bool> {
+    /// Appends one record and returns its seq, or `None` once the log is
+    /// stopped.
+    pub(crate) fn append(&mut self, dir: Dir, at_ms: u64, line: &[u8]) -> io::Result<Option<u64>> {
         if self.stopped {
-            return Ok(false);
+            return Ok(None);
         }
         let seq = self.seq + 1;
-        let mut rec = Vec::with_capacity(line.len() + 24);
-        rec.extend_from_slice(format!("{seq}\t").as_bytes());
+        let mut rec = Vec::with_capacity(line.len() + 40);
+        rec.extend_from_slice(format!("{seq}\t{}\t{at_ms}\t", dir.tag()).as_bytes());
         rec.extend_from_slice(line);
         rec.push(b'\n');
         if let Err(e) = self.file.write_all(&rec) {
@@ -76,7 +98,7 @@ impl Log {
         }
         self.seq = seq;
         self.size += rec.len() as u64;
-        Ok(true)
+        Ok(Some(seq))
     }
 
     /// Clamps `from` to `1..=seq+1` and finds its byte offset (sparse index
@@ -111,14 +133,21 @@ mod tests {
         let p = path.to_str().unwrap();
         let mut log = Log::open(p).unwrap();
         for i in 0..600 {
-            assert!(log.append(format!("r{i}").as_bytes()).unwrap());
+            let dir = if i % 2 == 0 { Dir::Out } else { Dir::In };
+            assert_eq!(
+                log.append(dir, 1000 + i, format!("r{i}").as_bytes())
+                    .unwrap(),
+                Some(i + 1)
+            );
         }
         let reader = File::open(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         for from in [1u64, 2, 256, 257, 513, 600] {
             let (seq, off) = log.locate(&reader, from).unwrap();
             assert_eq!(seq, from);
-            assert!(text[off as usize..].starts_with(&format!("{from}\tr{}\n", from - 1)));
+            let dir = if from % 2 == 1 { 'o' } else { 'i' };
+            let rec = format!("{from}\t{dir}\t{}\tr{}\n", 999 + from, from - 1);
+            assert!(text[off as usize..].starts_with(&rec));
         }
         assert_eq!(log.locate(&reader, 0).unwrap().0, 1);
         assert_eq!(log.locate(&reader, 9999).unwrap(), (601, log.size));
@@ -133,15 +162,15 @@ mod tests {
         let mut log = Log::open(p).unwrap();
         assert_eq!(log.seq, 600);
         assert_eq!(fs::metadata(&path).unwrap().len(), log.size);
-        log.append(b"next").unwrap();
+        log.append(Dir::Out, 7, b"next").unwrap();
         assert!(
             fs::read_to_string(&path)
                 .unwrap()
-                .ends_with("600\tr599\n601\tnext\n")
+                .ends_with("600\ti\t1599\tr599\n601\to\t7\tnext\n")
         );
 
         log.stopped = true;
-        assert!(!log.append(b"late").unwrap());
+        assert_eq!(log.append(Dir::Out, 8, b"late").unwrap(), None);
         assert_eq!(log.seq, 601);
     }
 }

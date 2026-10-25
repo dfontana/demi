@@ -50,7 +50,7 @@ fn rate_limited_stop_shape() {
 fn tool_call_with_diff_rides_as_acp_update() {
     let wire = json!({
         "agentId": "01JAGENT",
-        "cursor": {"launch": 1, "seq": 42},
+        "cursor": {"launch": 1, "seq": 42, "idx": 0},
         "at": 1,
         "event": {"type": "update", "data": {
             "sessionUpdate": "tool_call",

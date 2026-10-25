@@ -18,15 +18,16 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fsutil::private_dir;
-use crate::log::Log;
+use crate::log::{Dir, Log};
 use crate::{Opts, Res, SUN_PATH_MAX, err};
 
 const CHUNK: usize = 64 * 1024;
 /// Grandchildren may hold stdout open after the child exits.
 const EOF_GRACE: Duration = Duration::from_secs(5);
 
-/// A line for the harness and where to report the write's result.
-type StdinTx = mpsc::UnboundedSender<(Vec<u8>, oneshot::Sender<io::Result<()>>)>;
+/// A line for the harness and where to report the write's result: the seq
+/// of the line's `i` record.
+type StdinTx = mpsc::UnboundedSender<(Vec<u8>, oneshot::Sender<io::Result<u64>>)>;
 
 struct Shared {
     log: Mutex<Log>,
@@ -48,6 +49,13 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl Shared {
     fn diag(&self, m: &str) {
         let _ = writeln!(self.diag.lock().unwrap(), "{} {m}", now());
@@ -57,13 +65,14 @@ impl Shared {
         self.bump.send_modify(|g| *g += 1);
     }
 
-    fn append(&self, line: &[u8]) {
-        let r = self.log.lock().unwrap().append(line);
-        match r {
-            Ok(true) => self.notify(),
-            Ok(false) => {}
+    fn append(&self, dir: Dir, line: &[u8]) -> io::Result<Option<u64>> {
+        let r = self.log.lock().unwrap().append(dir, now_ms(), line);
+        match &r {
+            Ok(Some(_)) => self.notify(),
+            Ok(None) => {}
             Err(e) => self.diag(&format!("log write: {e}")),
         }
+        r
     }
 
     fn cleanup_and_exit(&self, why: &str) -> ! {
@@ -166,12 +175,13 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
         log: Mutex::new(log),
         reader,
         bump: watch::channel(0).0,
-        stdin: Mutex::new(child.stdin.take().map(stdin_writer)),
+        stdin: Mutex::new(None),
         child: child_pid,
         client: Mutex::new(None),
         diag: Mutex::new(diag),
         socks: ["shim.sock".into(), short.clone()],
     });
+    *sh.stdin.lock().unwrap() = child.stdin.take().map(|w| stdin_writer(sh.clone(), w));
     sh.diag(&format!(
         "shim pid={} child pid={child_pid} launch={n} argv={:?}",
         std::process::id(),
@@ -192,7 +202,7 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
                         line.pop();
                     }
                     // An unterminated final line is flushed as a record too.
-                    s2.append(&line);
+                    let _ = s2.append(Dir::Out, &line);
                     if line.capacity() > 1 << 20 {
                         line = Vec::new(); // don't pin a multi-MiB buffer
                     }
@@ -252,14 +262,23 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
     Ok(())
 }
 
-fn stdin_writer(
-    mut w: ChildStdin,
-) -> mpsc::UnboundedSender<(Vec<u8>, oneshot::Sender<io::Result<()>>)> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<(Vec<u8>, oneshot::Sender<io::Result<()>>)>();
+fn stdin_writer(sh: Arc<Shared>, mut w: ChildStdin) -> StdinTx {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Vec<u8>, oneshot::Sender<io::Result<u64>>)>();
     tokio::spawn(async move {
         // Ends, closing the pipe, when every sender is dropped (close_stdin).
         while let Some((line, done)) = rx.recv().await {
-            let r = w.write_all(&line).await;
+            // Logged before the write, so the input always precedes any
+            // output it causes. A line that is logged but then fails to write
+            // means the child is gone.
+            let r = match sh.append(Dir::In, &line) {
+                Ok(Some(seq)) => {
+                    let mut framed = line;
+                    framed.push(b'\n');
+                    w.write_all(&framed).await.map(|()| seq)
+                }
+                Ok(None) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "child exited")),
+                Err(e) => Err(e),
+            };
             let failed = r.is_err();
             let _ = done.send(r);
             if failed {
@@ -308,8 +327,8 @@ async fn client(sh: Arc<Shared>, s: UnixStream) {
     ));
 }
 
-/// Output is multiplexed: log records start with a digit, JSON replies and
-/// the exit event start with `{`.
+/// Output is multiplexed: log records (`<seq>\t<o|i>\t<ms>\t<line>`) start
+/// with a digit, JSON replies and the exit event start with `{`.
 async fn serve(sh: &Shared, s: UnixStream) -> io::Result<()> {
     let (rh, mut wh) = s.into_split();
     let mut rh = BufReader::new(rh);
@@ -403,11 +422,11 @@ async fn handle(
                 return fail("stdin closed".into());
             };
             let (done, result) = oneshot::channel();
-            if tx.send((format!("{line}\n").into_bytes(), done)).is_err() {
+            if tx.send((line.as_bytes().to_vec(), done)).is_err() {
                 return fail("stdin closed".into());
             }
             match result.await {
-                Ok(Ok(())) => (json!({"ok": true, "op": op}), false),
+                Ok(Ok(seq)) => (json!({"ok": true, "op": op, "seq": seq}), false),
                 Ok(Err(e)) => {
                     *sh.stdin.lock().unwrap() = None;
                     fail(e.to_string())

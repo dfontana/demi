@@ -1,4 +1,5 @@
-//! Replays every S3 recording in `fixtures/pi/` through the codec and
+//! Replays every S3 recording in `fixtures/pi/` (stdout and stdin records)
+//! through the codec and
 //! compares the normalized output with `tests/snapshots/pi/<name>.jsonl`.
 //! Regenerate with `DEMI_UPDATE_SNAPSHOTS=1 cargo test -p demi-adapters`.
 
@@ -44,12 +45,19 @@ fn fixtures_match_snapshots() {
         let mut raw = 0;
         for line in fs::read_to_string(&path).unwrap().lines() {
             let rec: Value = serde_json::from_str(line).unwrap();
-            if rec["dir"] != "out" {
-                continue;
-            }
             let at = Timestamp((rec["t"].as_f64().unwrap() * 1000.0) as u64);
             let bytes = serde_json::to_vec(&rec["rec"]).unwrap();
-            for d in codec.decode(&bytes, at) {
+            // Both directions, in recorded order, as the shim log holds them.
+            let decoded = match rec["dir"].as_str() {
+                Some("out") => codec.decode(&bytes, at),
+                Some("in") => codec
+                    .decode_input(&bytes, at)
+                    .into_iter()
+                    .map(Decoded::Event)
+                    .collect(),
+                _ => continue,
+            };
+            for d in decoded {
                 if matches!(d, Decoded::Event(demi_protocol::event::AgentEvent::Raw(_))) {
                     raw += 1;
                 }

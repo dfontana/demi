@@ -1,5 +1,11 @@
 //! Pure Pi RPC codec: stdout records in, `AgentEvent`s out; commands in,
 //! stdin lines out. It keeps just enough state to reassemble streams.
+//!
+//! State changes come only from decoding the shim log, both directions:
+//! `decode` for stdout and `decode_input` for the stdin lines the shim wrote.
+//! `encode` validates and allocates ids but changes nothing else, so
+//! replaying a launch's log through a fresh codec rebuilds exactly the state
+//! and events the live run had (DESIGN §4 Daemon restart).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,13 +40,6 @@ pub enum Decoded {
     Event(AgentEvent),
     /// A command response, for the driver (correlated by `id`).
     Response(PiResponse),
-}
-
-/// Encoded stdin lines and the events the command implies.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Encoded {
-    pub lines: Vec<String>,
-    pub events: Vec<AgentEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +81,8 @@ enum Method {
 struct Dialog {
     method: Method,
     options: Vec<String>,
+    /// Pi resolves the dialog itself at this time, with no event.
+    deadline: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,10 +173,47 @@ impl PiCodec {
         RequestId(format!("{}/{native}", self.agent_id))
     }
 
-    /// Forgets a dialog the daemon already closed (replaying a log after a
-    /// restart). Returns whether it was open.
-    pub fn close_dialog(&mut self, native: &str) -> bool {
-        self.dialogs.remove(native).is_some()
+    /// Expires dialogs whose Pi `timeout` has passed by `now`. Pi resolves
+    /// them silently, so nothing else would close them. `decode` and
+    /// `decode_input` call this with each record's time; the daemon also
+    /// calls it from a timer when no record arrives.
+    pub fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        self.expire_into(now, &mut out);
+        events_only(out)
+    }
+
+    fn expire_into(&mut self, now: Timestamp, out: &mut Vec<Decoded>) {
+        let due: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(|(_, d)| d.deadline.is_some_and(|t| t <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for native in due {
+            self.dialogs.remove(&native);
+            let request_id = self.request_id(&native);
+            Self::event(
+                out,
+                AgentEvent::InteractionClose {
+                    request_id,
+                    outcome: CloseOutcome::Expired,
+                },
+            );
+            self.dialog_resolved(out);
+        }
+    }
+
+    /// The earliest dialog deadline, for the daemon's expiry timer.
+    pub fn next_deadline(&self) -> Option<Timestamp> {
+        self.dialogs.values().filter_map(|d| d.deadline).min()
+    }
+
+    /// After a dialog closes, a blocked tool resumes.
+    fn dialog_resolved(&mut self, out: &mut Vec<Decoded>) {
+        if self.running && self.dialogs.is_empty() {
+            self.set_status(out, RunStatus::Tool, None);
+        }
     }
 
     /// Closes everything still open when the harness process is gone: tool
@@ -195,12 +233,7 @@ impl PiCodec {
         }
         self.running = false;
         self.pending_error = None;
-        out.into_iter()
-            .filter_map(|d| match d {
-                Decoded::Event(e) => Some(e),
-                Decoded::Response(_) => None,
-            })
-            .collect()
+        events_only(out)
     }
 
     /// Marks unfinished tool calls failed (interrupt, crash): DESIGN §6
@@ -220,6 +253,7 @@ impl PiCodec {
     /// Decodes one stdout record (without its LF).
     pub fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded> {
         let mut out = Vec::new();
+        self.expire_into(at, &mut out);
         match serde_json::from_slice::<Value>(line) {
             Ok(rec) if rec["type"].is_string() => self.record(&rec, at, &mut out),
             Ok(rec) => out.push(Decoded::Event(AgentEvent::Raw(rec))),
@@ -228,6 +262,45 @@ impl PiCodec {
             )))),
         }
         out
+    }
+
+    /// Decodes one stdin line the shim wrote (an `i` record). Answers and
+    /// cancels close their dialogs here, at the exact point in the log where
+    /// Pi received them. Unparseable input is ignored: Demi wrote it.
+    pub fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        self.expire_into(at, &mut out);
+        let Ok(r) = serde_json::from_slice::<Value>(line) else {
+            return events_only(out);
+        };
+        // Keep allocating past every id already sent, even after a restart.
+        if let Some(n) = r["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix('d'))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            self.commands = self.commands.max(n);
+        }
+        if r["type"] == "extension_ui_response"
+            && let Some(native) = r["id"].as_str()
+            && self.dialogs.remove(native).is_some()
+        {
+            let outcome = if r["cancelled"] == true {
+                CloseOutcome::Cancelled
+            } else {
+                CloseOutcome::Answered
+            };
+            let request_id = self.request_id(native);
+            Self::event(
+                &mut out,
+                AgentEvent::InteractionClose {
+                    request_id,
+                    outcome,
+                },
+            );
+            self.dialog_resolved(&mut out);
+        }
+        events_only(out)
     }
 
     fn event(out: &mut Vec<Decoded>, e: AgentEvent) {
@@ -654,8 +727,15 @@ impl PiCodec {
         let request =
             CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), message)
                 .meta(with_meta(&meta));
-        self.dialogs
-            .insert(native.clone(), Dialog { method, options });
+        let deadline = r["timeout"].as_u64().map(|ms| Timestamp(at.0 + ms));
+        self.dialogs.insert(
+            native.clone(),
+            Dialog {
+                method,
+                options,
+                deadline,
+            },
+        );
         Self::event(
             out,
             AgentEvent::InteractionOpen(InteractionRequest {
@@ -714,11 +794,11 @@ impl PiCodec {
         format!("d{}", self.commands)
     }
 
-    /// Encodes a command as stdin lines (no LF; ids are `d<n>`) plus the
-    /// events it implies: requests it answers or cancels, and the status.
-    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Encoded, EncodeError> {
+    /// Encodes a command as stdin lines (no LF; ids are `d<n>`). Only the id
+    /// counter changes; what the lines do (closing dialogs) takes effect when
+    /// they are decoded back from the log with `decode_input`.
+    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
         let line = |v: Value| v.to_string();
-        let mut events = Vec::new();
         let lines = match cmd {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
             // rejects a busy prompt without it. `steer`/`follow_up` on an
@@ -736,17 +816,13 @@ impl PiCodec {
             // `abort` neither cancels a pending dialog nor runs queued
             // follow-ups, so cancel dialogs and clear the queue first.
             AgentCommand::Interrupt => {
-                let mut v = Vec::new();
-                for native in std::mem::take(&mut self.dialogs).into_keys() {
-                    v.push(line(
-                        json!({"type": "extension_ui_response", "id": native, "cancelled": true}),
-                    ));
-                    let request_id = self.request_id(&native);
-                    events.push(AgentEvent::InteractionClose {
-                        request_id,
-                        outcome: CloseOutcome::Cancelled,
-                    });
-                }
+                let mut v: Vec<String> = self
+                    .dialogs
+                    .keys()
+                    .map(|native| {
+                        line(json!({"type": "extension_ui_response", "id": native, "cancelled": true}))
+                    })
+                    .collect();
                 let (a, b) = (self.next_id(), self.next_id());
                 v.push(line(json!({"id": a, "type": "clear_queue"})));
                 v.push(line(json!({"id": b, "type": "abort"})));
@@ -775,30 +851,13 @@ impl PiCodec {
             AgentCommand::Respond {
                 native_id,
                 response,
-            } => {
-                let reply = self.respond(native_id, response)?;
-                let request_id = self.request_id(native_id);
-                events.push(AgentEvent::InteractionClose {
-                    request_id,
-                    outcome: CloseOutcome::Answered,
-                });
-                // The blocked tool resumes.
-                if self.running && self.dialogs.is_empty() {
-                    let mut out = Vec::new();
-                    self.set_status(&mut out, RunStatus::Tool, None);
-                    events.extend(out.into_iter().filter_map(|d| match d {
-                        Decoded::Event(e) => Some(e),
-                        Decoded::Response(_) => None,
-                    }));
-                }
-                vec![line(reply)]
-            }
+            } => vec![line(self.respond(native_id, response)?)],
             AgentCommand::GetState => self.simple("get_state"),
             AgentCommand::GetStats => self.simple("get_session_stats"),
             AgentCommand::GetCommands => self.simple("get_commands"),
             AgentCommand::GetMessages => self.simple("get_messages"),
         };
-        Ok(Encoded { lines, events })
+        Ok(lines)
     }
 
     fn simple(&mut self, kind: &str) -> Vec<String> {
@@ -806,11 +865,7 @@ impl PiCodec {
         vec![json!({"id": id, "type": kind}).to_string()]
     }
 
-    fn respond(
-        &mut self,
-        native: &str,
-        response: &InteractionResponse,
-    ) -> Result<Value, EncodeError> {
+    fn respond(&self, native: &str, response: &InteractionResponse) -> Result<Value, EncodeError> {
         let dialog = self
             .dialogs
             .get(native)
@@ -847,9 +902,17 @@ impl PiCodec {
             }
             _ => json!({"type": "extension_ui_response", "id": native, "cancelled": true}),
         };
-        self.dialogs.remove(native);
         Ok(reply)
     }
+}
+
+fn events_only(out: Vec<Decoded>) -> Vec<AgentEvent> {
+    out.into_iter()
+        .filter_map(|d| match d {
+            Decoded::Event(e) => Some(e),
+            Decoded::Response(_) => None,
+        })
+        .collect()
 }
 
 /// ACP diffs from Pi `edit` (`edits[]`) and `write` arguments.

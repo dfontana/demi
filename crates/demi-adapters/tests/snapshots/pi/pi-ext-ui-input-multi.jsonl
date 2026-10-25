@@ -7,7 +7,12 @@
 {"event":{"type":"status","data":{"status":"tool","detail":"ask_user_question"}}}
 {"event":{"type":"interaction_open","data":{"id":"w1/77e13d1f-a219-4455-93c5-f403a2a0eda8","agentId":"w1","createdAt":2136,"nativeId":"77e13d1f-a219-4455-93c5-f403a2a0eda8","body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1","requestedSchema":{"type":"object","properties":{"answer":{"type":"string","enum":["1. red — Choose red.","2. blue — Choose blue.","3. Type something."]}},"required":["answer"]},"message":"[Color] Which color?"}}}}}
 {"event":{"type":"status","data":{"status":"waiting_input"}}}
+{"event":{"type":"interaction_close","data":{"request_id":"w1/77e13d1f-a219-4455-93c5-f403a2a0eda8","outcome":"answered"}}}
+{"event":{"type":"status","data":{"status":"tool"}}}
 {"event":{"type":"interaction_open","data":{"id":"w1/1cd17d8d-44e9-4a6c-b609-6ef89ca4756d","agentId":"w1","createdAt":2138,"nativeId":"1cd17d8d-44e9-4a6c-b609-6ef89ca4756d","body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1","requestedSchema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]},"message":"[Color] Which color?\n\nType your answer:"}}}}}
+{"event":{"type":"status","data":{"status":"waiting_input"}}}
+{"event":{"type":"interaction_close","data":{"request_id":"w1/1cd17d8d-44e9-4a6c-b609-6ef89ca4756d","outcome":"answered"}}}
+{"event":{"type":"status","data":{"status":"tool"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_9a61dbfe69324ec382997d4958963f5f|fc_0c99834d20fa92a0016adbff4afe9081a39aa36cd20d65ed91","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User has answered your questions: \"Which color?\"=\"green\". You can now continue with the user's answers in mind."}}],"rawOutput":{"content":[{"type":"text","text":"User has answered your questions: \"Which color?\"=\"green\". You can now continue with the user's answers in mind."}],"details":{"answers":[{"questionIndex":0,"question":"Which color?","kind":"custom","answer":"green"}],"cancelled":false}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"green"},"messageId":"L1m3"}}}
@@ -21,6 +26,8 @@
 {"event":{"type":"status","data":{"status":"tool","detail":"ask_user_question"}}}
 {"event":{"type":"interaction_open","data":{"id":"w1/7258269f-1de6-4e35-80d9-991b99cf8007","agentId":"w1","createdAt":4155,"nativeId":"7258269f-1de6-4e35-80d9-991b99cf8007","body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1","requestedSchema":{"type":"object","properties":{"answer":{"type":"string","description":"1,3"}},"required":["answer"]},"message":"[Fruits] Which fruits?\n\n1. apple — Choose apple.\n2. pear — Choose pear.\n3. plum — Choose plum.\n\nEnter the numbers of all that apply, comma-separated (e.g. \"1,3\"), or type a custom answer as plain text."}}}}}
 {"event":{"type":"status","data":{"status":"waiting_input"}}}
+{"event":{"type":"interaction_close","data":{"request_id":"w1/7258269f-1de6-4e35-80d9-991b99cf8007","outcome":"answered"}}}
+{"event":{"type":"status","data":{"status":"tool"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_284f4a560a724b2b8b1c0f1bbb0bb9da|fc_0c99834d20fa92a0016adbff4cebb481a3a4c83a0b5ebcb374","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User has answered your questions: \"Which fruits?\"=\"apple, plum\". You can now continue with the user's answers in mind."}}],"rawOutput":{"content":[{"type":"text","text":"User has answered your questions: \"Which fruits?\"=\"apple, plum\". You can now continue with the user's answers in mind."}],"details":{"answers":[{"questionIndex":0,"question":"Which fruits?","kind":"multi","answer":null,"selected":["apple","plum"]}],"cancelled":false}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"apple"},"messageId":"L1m6"}}}

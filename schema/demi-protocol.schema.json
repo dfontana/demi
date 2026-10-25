@@ -815,7 +815,7 @@
       ]
     },
     "Cursor": {
-      "description": "Position of an event in an agent's history: launch number, then the shim\nlog sequence within that launch. Replay is at-least-once; consumers dedupe\nby cursor.",
+      "description": "Position of an event in an agent's history: launch number, the shim log\nrecord within that launch, then the event's index among those the record\ndecoded to (one record can yield several events). Replay is\nat-least-once; consumers dedupe by cursor.",
       "type": "object",
       "properties": {
         "launch": {
@@ -827,11 +827,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "idx": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
         "launch",
-        "seq"
+        "seq",
+        "idx"
       ]
     },
     "AgentEvent": {

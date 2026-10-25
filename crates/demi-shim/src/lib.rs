@@ -1,8 +1,9 @@
 //! Per-agent process holder (DESIGN §4), ported from spike S2b.
 //!
 //! The shim is protocol-ignorant: it owns the harness's stdin/stdout, appends
-//! every stdout line to a per-launch log as `<seq>\t<line>\n`, and serves one
-//! client at a time over a Unix socket. It detaches with `setsid` only.
+//! every stdout line and every stdin line it writes to a per-launch log as
+//! `<seq>\t<o|i>\t<unix ms>\t<line>\n`, and serves one client at a time over
+//! a Unix socket. It detaches with `setsid` only.
 //!
 //! Usage: `demi shim --dir <agentDir> --id <agent-id> --launch <n> [--linger-secs S] -- <argv...>`.
 //! The foreground process prints `ready <shim-pid> <child-pid> <socket>` (exit 0)

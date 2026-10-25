@@ -45,13 +45,27 @@ fn answer(v: impl Into<ElicitationContentValue>) -> InteractionResponse {
     InteractionResponse::Elicitation(CreateElicitationResponse::new(accept))
 }
 
+/// Encodes a command and decodes its lines back as the shim would log them,
+/// returning the lines and the events the input side produced.
+fn run(c: &mut PiCodec, cmd: AgentCommand) -> Result<(Vec<String>, Vec<AgentEvent>), EncodeError> {
+    let lines = c.encode(&cmd)?;
+    let events = lines
+        .iter()
+        .flat_map(|l| c.decode_input(l.as_bytes(), Timestamp(8)))
+        .collect();
+    Ok((lines, events))
+}
+
 fn respond(c: &mut PiCodec, native: &str, r: InteractionResponse) -> Result<Value, EncodeError> {
-    let lines = c.encode(&AgentCommand::Respond {
-        native_id: native.into(),
-        response: r,
-    })?;
-    assert_eq!(lines.lines.len(), 1);
-    Ok(serde_json::from_str(&lines.lines[0]).unwrap())
+    let (lines, _) = run(
+        c,
+        AgentCommand::Respond {
+            native_id: native.into(),
+            response: r,
+        },
+    )?;
+    assert_eq!(lines.len(), 1);
+    Ok(serde_json::from_str(&lines[0]).unwrap())
 }
 
 fn statuses(events: &[AgentEvent]) -> Vec<(RunStatus, Option<String>)> {
@@ -164,15 +178,23 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
         &mut c,
         &[json!({"type": "extension_ui_request", "id": "u9", "method": "input", "title": "x"})],
     );
-    let enc = c.encode(&AgentCommand::Interrupt).unwrap();
+    // Encoding alone changes nothing; the dialog closes when the cancel is
+    // decoded back from the log.
+    c.encode(&AgentCommand::Interrupt).unwrap();
+    assert_eq!(c.open_dialogs().count(), 1);
+    let mut c = codec();
+    feed(
+        &mut c,
+        &[json!({"type": "extension_ui_request", "id": "u9", "method": "input", "title": "x"})],
+    );
+    let (lines, events) = run(&mut c, AgentCommand::Interrupt).unwrap();
     assert_eq!(
-        enc.events,
+        events,
         [AgentEvent::InteractionClose {
             request_id: RequestId("w1/u9".into()),
             outcome: CloseOutcome::Cancelled
         }]
     );
-    let lines = enc.lines;
     let v: Vec<Value> = lines
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -198,8 +220,7 @@ fn send_always_prompts_with_streaming_behavior() {
                 text: "hi\nthere".into(),
                 mode,
             })
-            .unwrap()
-            .lines[0],
+            .unwrap()[0],
         )
         .unwrap()
     };
@@ -218,7 +239,7 @@ fn send_always_prompts_with_streaming_behavior() {
         })
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&compact.lines[0]).unwrap()["customInstructions"],
+        serde_json::from_str::<Value>(&compact[0]).unwrap()["customInstructions"],
         "keep diffs"
     );
     let m = c
@@ -228,7 +249,7 @@ fn send_always_prompts_with_streaming_behavior() {
         })
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&m.lines[0]).unwrap()["modelId"],
+        serde_json::from_str::<Value>(&m[0]).unwrap()["modelId"],
         "sonnet"
     );
 }
@@ -502,14 +523,16 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
             json!({"type": "extension_ui_request", "id": "q", "method": "input", "title": "?"}),
         ],
     );
-    let enc = c
-        .encode(&AgentCommand::Respond {
+    let (_, events) = run(
+        &mut c,
+        AgentCommand::Respond {
             native_id: "q".into(),
             response: answer("hi"),
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(
-        enc.events,
+        events,
         [
             AgentEvent::InteractionClose {
                 request_id: RequestId("w1/q".into()),
@@ -534,7 +557,183 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
         outcome: CloseOutcome::Expired
     }));
     assert_eq!(c.open_dialogs().count(), 0);
-    assert!(!c.close_dialog("nope"));
+}
+
+#[test]
+fn dialog_timeouts_expire_at_the_deadline() {
+    let mut c = codec();
+    // Opened at t=7 with a 100 ms timeout: due at 107.
+    feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "extension_ui_request", "id": "t", "method": "confirm", "title": "?", "timeout": 100}),
+            json!({"type": "extension_ui_request", "id": "n", "method": "confirm", "title": "?"}),
+        ],
+    );
+    assert_eq!(c.next_deadline(), Some(Timestamp(107)));
+    assert!(c.expire(Timestamp(106)).is_empty());
+    assert_eq!(
+        c.expire(Timestamp(107)),
+        [AgentEvent::InteractionClose {
+            request_id: RequestId("w1/t".into()),
+            outcome: CloseOutcome::Expired
+        }]
+    );
+    assert_eq!(c.open_dialogs().collect::<Vec<_>>(), ["n"]);
+    assert_eq!(c.next_deadline(), None);
+
+    // During replay, the first record stamped past the deadline expires it.
+    let mut c = codec();
+    feed(
+        &mut c,
+        &[
+            json!({"type": "extension_ui_request", "id": "t", "method": "input", "title": "?", "timeout": 100}),
+        ],
+    );
+    let ev = c.decode(br#"{"type":"turn_end"}"#, Timestamp(500));
+    assert!(ev.contains(&Decoded::Event(AgentEvent::InteractionClose {
+        request_id: RequestId("w1/t".into()),
+        outcome: CloseOutcome::Expired
+    })));
+}
+
+#[test]
+fn input_side_restores_the_id_counter_and_ignores_strangers() {
+    let mut c = codec();
+    assert!(
+        c.decode_input(br#"{"id":"d41","type":"abort"}"#, Timestamp(1))
+            .is_empty()
+    );
+    assert!(c.decode_input(b"not json", Timestamp(1)).is_empty());
+    // An answer to a dialog that isn't open closes nothing.
+    assert!(
+        c.decode_input(
+            br#"{"type":"extension_ui_response","id":"zz","value":"x"}"#,
+            Timestamp(1)
+        )
+        .is_empty()
+    );
+    let next: Value = serde_json::from_str(&c.encode(&AgentCommand::GetState).unwrap()[0]).unwrap();
+    assert_eq!(next["id"], "d42");
+}
+
+/// Replaying a launch's whole log (both directions, in order) through a fresh
+/// codec yields exactly the events the live codec produced, so a restarted
+/// daemon can rebuild state and skip what it already emitted.
+#[test]
+fn replaying_the_log_reproduces_the_live_events() {
+    enum Rec {
+        Out(Value),
+        In(String),
+    }
+    let mut live = codec();
+    let mut log = Vec::new();
+    let mut live_events = Vec::new();
+    let out = |c: &mut PiCodec,
+               log: &mut Vec<(u64, Rec)>,
+               ev: &mut Vec<AgentEvent>,
+               at: u64,
+               v: Value| {
+        ev.extend(
+            c.decode(v.to_string().as_bytes(), Timestamp(at))
+                .into_iter()
+                .filter_map(|d| match d {
+                    Decoded::Event(e) => Some(e),
+                    Decoded::Response(_) => None,
+                }),
+        );
+        log.push((at, Rec::Out(v)));
+    };
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        1,
+        json!({"type": "agent_start"}),
+    );
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        2,
+        json!({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "ask_user_question", "args": {}}),
+    );
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        3,
+        json!({"type": "extension_ui_request", "id": "a", "method": "select", "title": "?", "options": ["x", "y"]}),
+    );
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        4,
+        json!({"type": "extension_ui_request", "id": "b", "method": "input", "title": "?", "timeout": 50}),
+    );
+    for line in live
+        .encode(&AgentCommand::Respond {
+            native_id: "a".into(),
+            response: answer("y"),
+        })
+        .unwrap()
+    {
+        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(5)));
+        log.push((5, Rec::In(line)));
+    }
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        90,
+        json!({"type": "tool_execution_end", "toolCallId": "t1", "toolName": "ask_user_question", "result": {"content": []}, "isError": false}),
+    );
+    for line in live.encode(&AgentCommand::Interrupt).unwrap() {
+        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(91)));
+        log.push((91, Rec::In(line)));
+    }
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        92,
+        json!({"type": "agent_settled", "aborted": true}),
+    );
+
+    let mut replay = codec();
+    let mut replayed = Vec::new();
+    for (at, rec) in &log {
+        match rec {
+            Rec::Out(v) => replayed.extend(
+                replay
+                    .decode(v.to_string().as_bytes(), Timestamp(*at))
+                    .into_iter()
+                    .filter_map(|d| match d {
+                        Decoded::Event(e) => Some(e),
+                        Decoded::Response(_) => None,
+                    }),
+            ),
+            Rec::In(l) => replayed.extend(replay.decode_input(l.as_bytes(), Timestamp(*at))),
+        }
+    }
+    assert_eq!(replayed, live_events);
+    // Answered, then expired by time, with nothing left open.
+    let closes: Vec<CloseOutcome> = live_events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::InteractionClose { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closes, [CloseOutcome::Answered, CloseOutcome::Expired]);
+    assert_eq!(replay.open_dialogs().count(), 0);
+    // The replayed codec allocates after the ids the live one sent.
+    assert_eq!(
+        replay.encode(&AgentCommand::GetState).unwrap(),
+        live.encode(&AgentCommand::GetState).unwrap()
+    );
 }
 
 #[test]

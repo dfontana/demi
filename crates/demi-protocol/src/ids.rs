@@ -44,13 +44,15 @@ string_id!(
 #[serde(transparent)]
 pub struct Timestamp(pub u64);
 
-/// Position of an event in an agent's history: launch number, then the shim
-/// log sequence within that launch. Replay is at-least-once; consumers dedupe
-/// by cursor.
+/// Position of an event in an agent's history: launch number, the shim log
+/// record within that launch, then the event's index among those the record
+/// decoded to (one record can yield several events). Replay is
+/// at-least-once; consumers dedupe by cursor.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 pub struct Cursor {
     pub launch: u32,
     pub seq: u64,
+    pub idx: u32,
 }
