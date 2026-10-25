@@ -72,6 +72,15 @@ enum Cmd {
         #[arg(long)]
         forget_workspace: bool,
     },
+    /// Show the full jj diff for an agent's workspace.
+    Diff { agent: String },
+    /// Forget an agent's jj workspace; keep its directory unless requested.
+    Forget {
+        agent: String,
+        /// Also delete the Demi-created workspace directory.
+        #[arg(long)]
+        delete_dir: bool,
+    },
     /// List open questions from all agents.
     Inbox,
     /// Answer an open question (a value from `demi inbox`), or cancel it.
@@ -104,7 +113,7 @@ struct Dispatch {
     /// Work in a new jj workspace of the repo containing `--cwd`.
     #[arg(long)]
     isolated: bool,
-    /// Base revision for the workspace (implies --isolated; default `trunk()`).
+    /// Base revision for the workspace (implies --isolated; otherwise `trunk()`, or frozen parent for nested dispatch).
     #[arg(long)]
     base: Option<String>,
     #[arg(long)]
@@ -158,7 +167,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         }
         Some(cmd) => {
             let mut c = Client::connect(paths)?;
-            command(&mut c, cmd)
+            command(&mut c, cmd, paths)
         }
     }
 }
@@ -306,6 +315,18 @@ impl Client {
     }
 }
 
+/// Attribute a nested CLI dispatch only when it inherited the active daemon's
+/// socket identity from a Demi-launched harness.
+fn inherited_parent(paths: &Paths) -> Option<String> {
+    let socket = std::env::var_os("DEMI_SOCKET")?;
+    if socket != paths.socket().as_os_str() {
+        return None;
+    }
+    std::env::var("DEMI_AGENT_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 fn rows(c: &mut Client) -> Result<Vec<AgentRow>> {
     serde_json::from_value(c.call("agents.list", json!({}))?).map_err(|e| e.to_string())
 }
@@ -337,7 +358,7 @@ fn lifecycle(l: &Lifecycle) -> String {
     }
 }
 
-fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
+fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
     match cmd {
         Cmd::Dispatch(d) => {
             let cwd = match d.cwd {
@@ -349,6 +370,9 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             let mut spec = json!({"task": d.task.join(" "), "role": "worker", "cwd": cwd});
             if d.isolated || d.base.is_some() {
                 spec["workspace"] = json!({"kind": "isolated", "base": d.base});
+            }
+            if let Some(parent) = inherited_parent(paths) {
+                spec["parentId"] = json!(parent);
             }
             if let Some(n) = d.name {
                 spec["name"] = json!(n);
@@ -370,8 +394,8 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3}  CWD",
-                "NAME", "STATE", "STATUS", "CTX", "COST", "?"
+                "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
+                "NAME", "STATE", "STATUS", "CTX", "COST", "?", "DIFF"
             );
             for r in rows {
                 let status = serde_json::to_value(r.status).unwrap();
@@ -390,14 +414,20 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 } else {
                     "-".into()
                 };
+                let diff = r
+                    .diffstat
+                    .as_ref()
+                    .filter(|d| d.files > 0)
+                    .map_or(String::new(), |d| format!("+{} -{}", d.added, d.removed));
                 println!(
-                    "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3}  {}",
+                    "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  {}",
                     r.name,
                     lifecycle(&r.lifecycle),
                     status.as_str().unwrap_or("?"),
                     ctx,
                     cost,
                     req,
+                    diff,
                     r.cwd.display()
                 );
             }
@@ -500,6 +530,30 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 if let Some(line) = entry_line(&e["update"]) {
                     println!("{line}");
                 }
+            }
+        }
+        Cmd::Diff { agent } => {
+            let a = resolve(c, &agent)?;
+            let diff = c.call("workspaces.diff", json!({"id": a.id}))?;
+            match diff.as_str().unwrap_or_default() {
+                "" => println!("(no changes)"),
+                diff => print!("{diff}"),
+            }
+        }
+        Cmd::Forget { agent, delete_dir } => {
+            let a = resolve(c, &agent)?;
+            let result = c.call(
+                "workspaces.forget",
+                json!({"id": a.id, "deleteDir": delete_dir}),
+            )?;
+            if delete_dir {
+                println!("{}: forgotten; directory deleted", a.name);
+            } else {
+                println!(
+                    "{}: forgotten; directory kept at {}",
+                    a.name,
+                    result["path"].as_str().unwrap_or("?")
+                );
             }
         }
         Cmd::Inbox => {

@@ -15,6 +15,7 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
+use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -324,6 +325,93 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
             let p: IdParams = params(p)?;
             ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
             ok(json!({}))
+        }
+        "workspaces.diff" => {
+            let p: WorkspaceParams = params(p)?;
+            let agent = d
+                .reg
+                .agent(&p.id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
+            let workspace_id = agent
+                .workspace_id
+                .ok_or_else(|| refused(format!("agent {} has no workspace", p.id)))?;
+            let workspace = d
+                .reg
+                .workspace(&workspace_id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown workspace {workspace_id}")))?;
+            if workspace.state != "active" {
+                return Err(refused(format!("workspace is {}", workspace.state)));
+            }
+            let base = workspace
+                .base_commit
+                .ok_or_else(|| refused("workspace has no pinned base"))?;
+            let (jj, path) = (d.cfg.jj.clone(), workspace.path.clone());
+            let result = tokio::task::spawn_blocking(move || jj.diff_with_stat(&path, &base))
+                .await
+                .map_err(|e| refused(format!("jj diff task: {e}")))?
+                .map_err(|e| refused(e.to_string()))?;
+            d.reg
+                .set_workspace_diffstat(&workspace_id, &result.1)
+                .map_err(refused)?;
+            d.publish_row(&agent.id);
+            ok(result.0)
+        }
+        "workspaces.forget" => {
+            let p: ForgetWorkspaceParams = params(p)?;
+            let agent = d
+                .reg
+                .agent(&p.id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
+            let workspace_id = agent
+                .workspace_id
+                .ok_or_else(|| refused(format!("agent {} has no workspace", p.id)))?;
+            let workspace = d
+                .reg
+                .workspace(&workspace_id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown workspace {workspace_id}")))?;
+            // A forgotten workspace's leftover directory may still be deleted.
+            let forgotten = workspace.state == "forgotten";
+            if workspace.state != "active" && !(forgotten && p.delete_dir) {
+                return Err(refused(format!("workspace is {}", workspace.state)));
+            }
+            let users = d.reg.workspace_users(&workspace_id).map_err(refused)?;
+            if !users.is_empty() {
+                return Err(refused(format!(
+                    "workspace is still used by agent(s): {}",
+                    users.join(", ")
+                )));
+            }
+            let plan = crate::workspace::Plan {
+                repo: workspace.repo_root.clone(),
+                path: workspace.path.clone(),
+                name: workspace.jj_name.clone(),
+                base: workspace.base.clone(),
+            };
+            let (jj, workspaces_root, owned, delete_dir) = (
+                d.cfg.jj.clone(),
+                d.cfg.paths.workspaces(),
+                workspace.owned,
+                p.delete_dir,
+            );
+            tokio::task::spawn_blocking(move || {
+                if forgotten {
+                    crate::workspace::remove_dir(&workspaces_root, &plan, owned)
+                } else {
+                    jj.forget(&workspaces_root, &plan, owned, delete_dir)
+                }
+            })
+            .await
+            .map_err(|e| refused(format!("jj forget task: {e}")))?
+            .map_err(|e| refused(e.to_string()))?;
+            d.reg.forget_workspace(&workspace_id).map_err(refused)?;
+            Ok(json!({
+                "path": workspace.path,
+                "directoryDeleted": p.delete_dir,
+            }))
         }
         "attach.begin" => {
             let p: AttachBeginParams = params(p)?;

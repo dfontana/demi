@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use demi_protocol::agent::{
-    AgentRow, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
+    AgentRow, Diffstat, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS workspaces(
   id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, path TEXT NOT NULL, vcs TEXT NOT NULL,
   owned INTEGER NOT NULL, jj_name TEXT NOT NULL, base TEXT NOT NULL, base_commit TEXT,
   colocated INTEGER, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS workspace_stats(
+  workspace_id TEXT PRIMARY KEY, diffstat TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attach_leases(
   lease_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests(
@@ -124,6 +126,8 @@ pub struct WorkspaceRecord {
     pub base: String,
     pub base_commit: Option<String>,
     pub colocated: Option<bool>,
+    /// True only after Demi's `jj workspace add` succeeded.
+    pub owned: bool,
     /// `creating` (intent written, jj not yet run), `active`, `failed`,
     /// `forgotten`.
     pub state: String,
@@ -464,7 +468,7 @@ impl Registry {
             c.execute(
                 "INSERT INTO workspaces(id, repo_root, path, vcs, owned, jj_name, base, base_commit,
                    colocated, state, created_at)
-                 VALUES (?1, ?2, ?3, 'jj', 1, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, 'jj', 0, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     w.id.0,
                     w.repo_root.to_string_lossy(),
@@ -489,7 +493,7 @@ impl Registry {
     ) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE workspaces SET state = 'active', base_commit = ?1, colocated = ?2 WHERE id = ?3",
+                "UPDATE workspaces SET state = 'active', owned = 1, base_commit = ?1, colocated = ?2 WHERE id = ?3",
                 params![base_commit, colocated, id.0],
             )
             .map(drop)
@@ -506,10 +510,89 @@ impl Registry {
         })
     }
 
+    pub fn set_workspace_base(&self, id: &WorkspaceId, base: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE workspaces SET base = ?1 WHERE id = ?2",
+                params![base, id.0],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_workspace_diffstat(&self, id: &WorkspaceId, diffstat: &Diffstat) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO workspace_stats(workspace_id, diffstat) VALUES (?1, ?2)
+                 ON CONFLICT(workspace_id) DO UPDATE SET diffstat = excluded.diffstat",
+                params![id.0, to_json(diffstat)],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn workspace_diffstat(&self, id: &WorkspaceId) -> Result<Option<Diffstat>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT diffstat FROM workspace_stats WHERE workspace_id = ?1",
+                [&id.0],
+                |r| from_json(&r.get::<_, String>(0)?),
+            )
+            .optional()
+        })
+    }
+
+    /// Names of agents that still own or join this workspace and run in it
+    /// now or after a restart. Parked and ended agents don't block a forget;
+    /// a later resume fails because the workspace is forgotten.
+    pub fn workspace_users(&self, id: &WorkspaceId) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT name, lifecycle FROM agents WHERE workspace_id = ?1 ORDER BY created_at, id",
+            )?;
+            let rows = st.query_map([&id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    from_json::<Lifecycle>(&r.get::<_, String>(1)?)?,
+                ))
+            })?;
+            rows.filter_map(|row| match row {
+                Ok((name, lifecycle))
+                    if !matches!(
+                        lifecycle,
+                        Lifecycle::Parked
+                            | Lifecycle::Exited
+                            | Lifecycle::Failed { .. }
+                            | Lifecycle::Stopped(_)
+                    ) =>
+                {
+                    Some(Ok(name))
+                }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect()
+        })
+    }
+
+    pub fn forget_workspace(&self, id: &WorkspaceId) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM workspace_stats WHERE workspace_id = ?1",
+                [&id.0],
+            )?;
+            c.execute(
+                "UPDATE workspaces SET state = 'forgotten' WHERE id = ?1",
+                [&id.0],
+            )
+            .map(drop)
+        })
+    }
+
     pub fn workspace(&self, id: &WorkspaceId) -> Result<Option<WorkspaceRecord>> {
         self.with(|c| {
             c.query_row(
-                "SELECT id, repo_root, path, jj_name, base, base_commit, colocated, state
+                "SELECT id, repo_root, path, jj_name, base, base_commit, colocated, state, owned
                  FROM workspaces WHERE id = ?1",
                 [&id.0],
                 |r| {
@@ -522,6 +605,7 @@ impl Registry {
                         base_commit: r.get(5)?,
                         colocated: r.get(6)?,
                         state: r.get(7)?,
+                        owned: r.get(8)?,
                     })
                 },
             )
@@ -592,6 +676,12 @@ impl Registry {
                 |r| r.get(0),
             )
         })?;
+        let diffstat = a
+            .workspace_id
+            .as_ref()
+            .map(|id| self.workspace_diffstat(id))
+            .transpose()?
+            .flatten();
         Ok(AgentRow {
             id: a.id.clone(),
             name: a.name.clone(),
@@ -608,7 +698,7 @@ impl Registry {
             open_requests: open,
             subagents_running: 0,
             last_activity: None,
-            diffstat: None,
+            diffstat,
         })
     }
 }

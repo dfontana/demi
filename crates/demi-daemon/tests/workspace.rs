@@ -129,8 +129,23 @@ fn colocated_workspace_lifecycle() {
     );
     assert!(!repo.join("b.txt").exists());
 
+    // An edit nobody snapshotted survives forget --delete-dir as a commit.
+    fs::write(plan.path.join("c.txt"), "unsaved\n").unwrap();
     sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
     assert!(!plan.path.exists());
+    let kept = sb.sh(
+        &repo,
+        "jj",
+        &[
+            "--ignore-working-copy",
+            "file",
+            "show",
+            "-r",
+            "all() ~ ::@",
+            "c.txt",
+        ],
+    );
+    assert_eq!(kept, "unsaved\n");
     let worktrees = sb.sh(&repo, "git", &["worktree", "list"]);
     assert!(
         !worktrees.contains(plan.path.to_str().unwrap()),
@@ -141,17 +156,14 @@ fn colocated_workspace_lifecycle() {
 }
 
 #[test]
-fn default_base_is_trunk_and_plain_jj_repos_get_no_git_worktree() {
+fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
     let sb = Sandbox::new();
     let repo = sb.repo("plain", false);
-    let plan = workspace::plan(&sb.workspaces, &repo, "w2", None);
+    let plan = workspace::plan(&sb.workspaces, &repo, "w2", Some("main"));
     let created = sb.jj.create(&plan).unwrap();
     assert!(!created.colocated);
     assert!(!plan.path.join(".git").exists());
-    assert_eq!(
-        created.base_commit,
-        sb.jj.resolve(&repo, "trunk()").unwrap()
-    );
+    assert_eq!(created.base_commit, sb.jj.resolve(&repo, "main").unwrap());
     assert_eq!(
         sb.jj.diffstat(&plan.path, &created.base_commit).unwrap(),
         Diffstat {
@@ -164,6 +176,53 @@ fn default_base_is_trunk_and_plain_jj_repos_get_no_git_worktree() {
     assert!(
         plan.path.exists(),
         "forget without delete keeps the directory"
+    );
+}
+
+#[test]
+fn root_commit_is_never_an_accepted_base() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("root-base", true);
+    let plan = workspace::plan(&sb.workspaces, &repo, "root", Some("root()"));
+    assert!(
+        matches!(sb.jj.create(&plan), Err(Error::BadBase(message)) if message.contains("root commit"))
+    );
+    assert!(!plan.path.exists());
+}
+
+#[test]
+fn nested_base_freezes_parent_without_touching_owner_checkout() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("nested", true);
+    let parent = workspace::plan(&sb.workspaces, &repo, "parent", Some("main"));
+    sb.jj.create(&parent).unwrap();
+    fs::write(parent.path.join("parent.txt"), "parent before child\n").unwrap();
+    let owner_at = sb.jj.resolve(&repo, "@").unwrap();
+
+    let frozen = sb.jj.freeze_parent(&parent.path).unwrap();
+    assert_eq!(sb.jj.resolve(&parent.path, "@-").unwrap(), frozen);
+    assert_eq!(sb.jj.resolve(&repo, "@").unwrap(), owner_at);
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert!(!repo.join("parent.txt").exists());
+
+    let child = workspace::plan(&sb.workspaces, &repo, "child", Some(&frozen));
+    sb.jj.create(&child).unwrap();
+    assert_eq!(
+        fs::read_to_string(child.path.join("parent.txt")).unwrap(),
+        "parent before child\n"
+    );
+    fs::write(parent.path.join("later.txt"), "after child base\n").unwrap();
+    assert!(!child.path.join("later.txt").exists());
+    assert_eq!(
+        sb.jj.diffstat(&child.path, &frozen).unwrap(),
+        Diffstat {
+            files: 0,
+            added: 0,
+            removed: 0
+        }
     );
 }
 

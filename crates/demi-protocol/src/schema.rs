@@ -13,6 +13,7 @@ use crate::daemon::{
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
 
 /// Root of the exported schema; one field per top-level wire type.
@@ -49,6 +50,8 @@ struct DemiProtocol {
     remove_result: RemoveResult,
     agent_detail: AgentDetail,
     daemon_status: DaemonStatus,
+    workspace_params: WorkspaceParams,
+    forget_workspace_params: ForgetWorkspaceParams,
 }
 
 /// The schema as pretty JSON with a trailing newline.

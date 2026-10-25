@@ -5,6 +5,10 @@
 //! owner's own working copy; diffs run inside the agent's workspace so they
 //! see its unsnapshotted edits. Demi deletes a directory only if it created
 //! it and it lies under the workspaces root.
+//!
+//! One exception: `jj workspace add` must run with a working copy (jj 0.46
+//! fails it under `--ignore-working-copy`), so creating a non-nested
+//! workspace snapshots the owner's working copy, as any jj command would.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -114,7 +118,7 @@ impl Jj {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Read-only query against the owner's repo: never snapshot their working copy.
+    /// Read-only query against a repo: never snapshot its working copy.
     fn query<I, S>(&self, repo: &Path, args: I) -> Result<String>
     where
         I: IntoIterator<Item = S>,
@@ -128,6 +132,8 @@ impl Jj {
         let out = self
             .command()
             .args([
+                "--config",
+                "snapshot.auto-update-stale=false",
                 "root",
                 "--ignore-working-copy",
                 "--no-pager",
@@ -168,7 +174,21 @@ impl Jj {
     /// Creates the workspace at `plan.path`. Colocated repos (a `.git` at the
     /// root) also get a git worktree, for tools that expect one.
     pub fn create(&self, plan: &Plan) -> Result<Created> {
-        let base_commit = self.resolve(&plan.repo, &plan.base)?;
+        self.create_from(plan, &plan.repo)
+    }
+
+    /// Creates in the same repository but from a chosen existing workspace.
+    /// Nested dispatch uses the parent's workspace so jj never advances the
+    /// owner's checkout while creating the child.
+    pub fn create_from(&self, plan: &Plan, command_workspace: &Path) -> Result<Created> {
+        let base_commit = self.resolve(command_workspace, &plan.base)?;
+        let root_commit = self.resolve(command_workspace, "root()")?;
+        if base_commit == root_commit {
+            return Err(Error::BadBase(format!(
+                "{} resolves to the root commit; choose a non-root base with --base",
+                plan.base
+            )));
+        }
         if let Some(parent) = plan.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -184,14 +204,14 @@ impl Jj {
             base_commit.as_ref(),
             plan.path.as_os_str(),
         ]);
-        self.run(&plan.repo, &[], args)?;
+        self.run(command_workspace, &[], args)?;
         Ok(Created {
             base_commit,
             colocated,
         })
     }
 
-    /// The workspace's changes since its base, in git format.
+    /// Snapshot the working copy and return its diff from the pinned base.
     pub fn diff(&self, path: &Path, base_commit: &str) -> Result<String> {
         self.run(
             path,
@@ -200,14 +220,33 @@ impl Jj {
         )
     }
 
-    /// Files changed, lines added and removed since the base.
-    pub fn diffstat(&self, path: &Path, base_commit: &str) -> Result<Diffstat> {
-        Ok(count(&self.diff(path, base_commit)?))
+    /// Snapshot the working copy and return its diff with line counts.
+    pub fn diff_with_stat(&self, path: &Path, base_commit: &str) -> Result<(String, Diffstat)> {
+        let diff = self.diff(path, base_commit)?;
+        let stat = count(&diff);
+        Ok((diff, stat))
     }
 
-    /// Forgets the jj workspace (and its git worktree, if colocated). Deletes
-    /// the directory only when `delete_dir`, `owned`, and it lies under
-    /// `workspaces_root`; callers confirm first when it has unmerged changes.
+    /// Files changed, lines added and removed since the base.
+    pub fn diffstat(&self, path: &Path, base_commit: &str) -> Result<Diffstat> {
+        Ok(self.diff_with_stat(path, base_commit)?.1)
+    }
+
+    /// Snapshot a parent workspace, create its next working-copy commit and
+    /// return the now-frozen previous commit (`@-`) for a nested child.
+    pub fn freeze_parent(&self, path: &Path) -> Result<String> {
+        self.run(path, &[], ["new"])?;
+        self.resolve(path, "@-")
+    }
+
+    /// Records the workspace's current files in its working-copy commit.
+    pub fn snapshot(&self, path: &Path) -> Result<()> {
+        self.run(path, &[], ["util", "snapshot"]).map(drop)
+    }
+
+    /// Forgets the jj workspace (and its git worktree, if colocated). An
+    /// existing directory is snapshotted first so unsaved agent edits survive
+    /// as a visible commit; that snapshot must succeed before deleting.
     pub fn forget(
         &self,
         workspaces_root: &Path,
@@ -216,9 +255,12 @@ impl Jj {
         delete_dir: bool,
     ) -> Result<()> {
         if delete_dir {
-            let inside = plan.path.starts_with(workspaces_root) && plan.path != workspaces_root;
-            if !owned || !inside {
-                return Err(Error::NotOwned(plan.path.clone()));
+            check_owned(workspaces_root, plan, owned)?;
+        }
+        if plan.path.exists() {
+            let snapshot = self.snapshot(&plan.path);
+            if delete_dir {
+                snapshot?;
             }
         }
         self.run(
@@ -226,11 +268,28 @@ impl Jj {
             &["--ignore-working-copy"],
             ["workspace", "forget", plan.name.as_str()],
         )?;
-        if delete_dir && plan.path.exists() {
-            std::fs::remove_dir_all(&plan.path)?;
+        if delete_dir {
+            remove_dir(workspaces_root, plan, owned)?;
         }
         Ok(())
     }
+}
+
+fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
+    let inside = plan.path.starts_with(workspaces_root) && plan.path != workspaces_root;
+    if !owned || !inside {
+        return Err(Error::NotOwned(plan.path.clone()));
+    }
+    Ok(())
+}
+
+/// Deletes the directory only when Demi created it under `workspaces_root`.
+pub fn remove_dir(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
+    check_owned(workspaces_root, plan, owned)?;
+    if plan.path.exists() {
+        std::fs::remove_dir_all(&plan.path)?;
+    }
+    Ok(())
 }
 
 /// FNV-1a: a stable, dependency-free short hash for directory names.

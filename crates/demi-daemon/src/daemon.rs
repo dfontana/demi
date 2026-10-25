@@ -535,6 +535,7 @@ mod history_tests {
                 base: "trunk()".into(),
                 base_commit: None,
                 colocated: None,
+                owned: true,
                 state: "active".into(),
             })
             .unwrap();

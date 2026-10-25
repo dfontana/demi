@@ -130,7 +130,7 @@ impl UsageSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspaceReq {
-    /// A new colocated jj workspace; `base` defaults to `trunk()`.
+    /// A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested.
     Isolated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,

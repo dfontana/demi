@@ -3,6 +3,7 @@ use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::Timestamp;
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_protocol::meta::{DemiMeta, Origin};
+use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use demi_protocol::{acp, schema};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,6 +29,25 @@ fn schema_snapshot_is_current() {
     assert!(
         committed == fresh,
         "schema/demi-protocol.schema.json is stale; rerun with DEMI_UPDATE_SCHEMA=1"
+    );
+}
+
+#[test]
+fn workspace_rpc_parameter_shapes() {
+    round_trip::<WorkspaceParams>(json!({"id": "01JAGENT"}));
+    assert_eq!(
+        round_trip::<ForgetWorkspaceParams>(json!({"id": "01JAGENT"})),
+        ForgetWorkspaceParams {
+            id: "01JAGENT".into(),
+            delete_dir: false,
+        }
+    );
+    assert!(
+        round_trip::<ForgetWorkspaceParams>(json!({
+            "id": "01JAGENT",
+            "deleteDir": true
+        }))
+        .delete_dir
     );
 }
 

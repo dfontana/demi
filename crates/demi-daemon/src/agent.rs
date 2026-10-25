@@ -151,6 +151,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         checking_idle: false,
         removed: false,
         replaces_history: false,
+        want_diffstat: false,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -198,6 +199,7 @@ struct Actor {
     removed: bool,
     /// The live launch hydrated a snapshot that supersedes older launches.
     replaces_history: bool,
+    want_diffstat: bool,
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -333,6 +335,9 @@ impl Actor {
                     .reg
                     .workspace(workspace_id)?
                     .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
+                if ws.state != "active" {
+                    return Err(format!("workspace is {}", ws.state));
+                }
                 self.d.reg.set_cwd(&self.id, &ws.path, Some(workspace_id))?;
             }
             Some(WorkspaceReq::Shared) | None => {}
@@ -353,16 +358,50 @@ impl Actor {
     async fn create_workspace(&mut self, rec: &AgentRecord, base: Option<String>) -> Result<()> {
         let jj = self.d.cfg.jj.clone();
         let cwd = rec.cwd.clone();
-        let repo = tokio::task::spawn_blocking(move || jj.repo_root(&cwd))
+        let source = tokio::task::spawn_blocking(move || jj.repo_root(&cwd))
             .await
             .map_err(ctx("jj"))?
             .map_err(|e| e.to_string())?;
+
+        // A nested dispatch is identified by the Demi-provided parent id and
+        // the actual jj workspace containing its cwd. Never infer it from a
+        // path alone: ordinary dispatches in the owner's checkout stay normal.
+        let nested = if let Some(parent_id) = &rec.spec.parent_id {
+            if let Some(parent) = self.d.reg.agent(parent_id)? {
+                if let Some(workspace_id) = &parent.workspace_id {
+                    self.d.reg.workspace(workspace_id)?.filter(|ws| {
+                        let source = std::fs::canonicalize(&source).unwrap_or(source.clone());
+                        let parent_path =
+                            std::fs::canonicalize(&ws.path).unwrap_or_else(|_| ws.path.clone());
+                        source == parent_path
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let repo = nested
+            .as_ref()
+            .map_or_else(|| source.clone(), |parent| parent.repo_root.clone());
+        let command_workspace = nested
+            .as_ref()
+            .map_or_else(|| source.clone(), |parent| parent.path.clone());
+        let freeze_parent = base.is_none() && nested.is_some();
+        let initial_base = if freeze_parent {
+            "@-"
+        } else {
+            base.as_deref().unwrap_or(workspace::DEFAULT_BASE)
+        };
         let ws_id = WorkspaceId(self.id.0.to_lowercase());
-        let plan = workspace::plan(
+        let mut plan = workspace::plan(
             &self.d.cfg.paths.workspaces(),
             &repo,
             &ws_id.0,
-            base.as_deref(),
+            Some(initial_base),
         );
         self.d.reg.insert_workspace(&WorkspaceRecord {
             id: ws_id.clone(),
@@ -372,13 +411,35 @@ impl Actor {
             base: plan.base.clone(),
             base_commit: None,
             colocated: None,
+            owned: false,
             state: "creating".into(),
         })?;
         self.d.reg.set_cwd(&self.id, &plan.path, Some(&ws_id))?;
+
+        if freeze_parent {
+            let parent_path = nested.as_ref().expect("nested parent").path.clone();
+            let jj = self.d.cfg.jj.clone();
+            let frozen = tokio::task::spawn_blocking(move || jj.freeze_parent(&parent_path))
+                .await
+                .map_err(ctx("jj"))?
+                .map_err(|e| e.to_string());
+            match frozen {
+                Ok(base_commit) => {
+                    plan.base = base_commit.clone();
+                    self.d.reg.set_workspace_base(&ws_id, &base_commit)?;
+                }
+                Err(e) => {
+                    self.d.reg.set_workspace_state(&ws_id, "failed")?;
+                    return Err(format!("workspace: snapshot parent: {e}"));
+                }
+            }
+        }
+
         let jj = self.d.cfg.jj.clone();
-        let created = tokio::task::spawn_blocking(move || jj.create(&plan))
-            .await
-            .map_err(ctx("jj"))?;
+        let created =
+            tokio::task::spawn_blocking(move || jj.create_from(&plan, &command_workspace))
+                .await
+                .map_err(ctx("jj"))?;
         match created {
             Ok(c) => self
                 .d
@@ -394,6 +455,16 @@ impl Actor {
     /// Starts launch n+1 under a new shim and begins reading its log.
     async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
+        if let Some(workspace_id) = &rec.workspace_id {
+            let workspace = self
+                .d
+                .reg
+                .workspace(workspace_id)?
+                .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
+            if workspace.state != "active" {
+                return Err(format!("agent workspace is {}", workspace.state));
+            }
+        }
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
         crate::daemon::private_dirs(&agent_dir)?;
@@ -1012,6 +1083,14 @@ impl Actor {
 
     async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
         if self.conn.is_none() {
+            // Killing a parked agent ends it for good: it won't be resumed.
+            if mode == StopMode::Kill
+                && self
+                    .record()
+                    .is_ok_and(|r| r.lifecycle == Lifecycle::Parked)
+            {
+                self.set_lifecycle(Lifecycle::Stopped(StopReason::User));
+            }
             let _ = reply.send(Ok(()));
             return;
         }
@@ -1171,6 +1250,35 @@ impl Actor {
         }
     }
 
+    /// Snapshot the settled working copy and persist the tree's diffstat.
+    async fn snapshot_diffstat(&mut self) {
+        let Ok(rec) = self.record() else {
+            return;
+        };
+        let Some(workspace_id) = rec.workspace_id else {
+            return;
+        };
+        let Ok(Some(workspace)) = self.d.reg.workspace(&workspace_id) else {
+            return;
+        };
+        let Some(base_commit) = workspace.base_commit else {
+            return;
+        };
+        let (jj, path) = (self.d.cfg.jj.clone(), workspace.path);
+        let stat = tokio::task::spawn_blocking(move || jj.diffstat(&path, &base_commit)).await;
+        match stat {
+            Ok(Ok(stat)) => {
+                if let Err(e) = self.d.reg.set_workspace_diffstat(&workspace_id, &stat) {
+                    eprintln!("demid: {}: workspace diffstat: {e}", self.id);
+                } else {
+                    self.d.publish_row(&self.id);
+                }
+            }
+            Ok(Err(e)) => eprintln!("demid: {}: workspace diffstat: {e}", self.id),
+            Err(e) => eprintln!("demid: {}: workspace diffstat task: {e}", self.id),
+        }
+    }
+
     /// Follow-up actions once a live record is in.
     async fn after_record(&mut self) {
         if std::mem::take(&mut self.want_stats) {
@@ -1178,6 +1286,9 @@ impl Actor {
         }
         let settled = self.status == RunStatus::Idle
             && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
+        if settled && std::mem::take(&mut self.want_diffstat) {
+            self.snapshot_diffstat().await;
+        }
         if settled
             && let Some(s) = self.stopping.as_mut()
             && s.mode == StopMode::Park
@@ -1215,6 +1326,7 @@ impl Actor {
             AgentEvent::Status { status, .. } => {
                 if live && *status == RunStatus::Idle && self.status != RunStatus::Idle {
                     self.want_stats = true;
+                    self.want_diffstat = true;
                 }
                 self.status = *status;
                 row = true;
@@ -1305,6 +1417,7 @@ impl Actor {
         };
         self.set_lifecycle(lifecycle);
         self.release_history();
+        self.snapshot_diffstat().await;
     }
 
     /// The connection dropped without an exit event. A shim that still

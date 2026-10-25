@@ -90,6 +90,12 @@
     },
     "daemonStatus": {
       "$ref": "#/$defs/DaemonStatus"
+    },
+    "workspaceParams": {
+      "$ref": "#/$defs/WorkspaceParams"
+    },
+    "forgetWorkspaceParams": {
+      "$ref": "#/$defs/ForgetWorkspaceParams"
     }
   },
   "required": [
@@ -121,7 +127,9 @@
     "removeParams",
     "removeResult",
     "agentDetail",
-    "daemonStatus"
+    "daemonStatus",
+    "workspaceParams",
+    "forgetWorkspaceParams"
   ],
   "$defs": {
     "Hello": {
@@ -481,7 +489,7 @@
     "WorkspaceReq": {
       "oneOf": [
         {
-          "description": "A new colocated jj workspace; `base` defaults to `trunk()`.",
+          "description": "A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested.",
           "type": "object",
           "properties": {
             "base": {
@@ -4979,6 +4987,33 @@
         "running",
         "pid",
         "uptimeMs"
+      ]
+    },
+    "WorkspaceParams": {
+      "description": "Identifies the agent whose isolated workspace is being inspected.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ForgetWorkspaceParams": {
+      "description": "Forgets a workspace, optionally deleting its Demi-created directory.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "deleteDir": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
       ]
     }
   }
