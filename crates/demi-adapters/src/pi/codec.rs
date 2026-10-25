@@ -931,7 +931,7 @@ impl PiCodec {
             AgentCommand::GetState => self.simple("get_state"),
             AgentCommand::GetStats => self.simple("get_session_stats"),
             AgentCommand::GetCommands => self.simple("get_commands"),
-            AgentCommand::GetMessages => self.simple("get_messages"),
+            AgentCommand::Hydrate => self.simple("get_messages"),
         };
         Ok(lines)
     }

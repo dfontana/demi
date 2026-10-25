@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use crate::attach::{self, Lease};
 use demi_adapters::command::AgentCommand;
-use demi_adapters::pi::{Decoded, PiCodec};
-use demi_protocol::agent::{Lifecycle, RunStatus, SessionRef, StopReason, WorkspaceReq};
+use demi_adapters::driver::{Driver, Idle, Output};
+use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode, TranscriptResult};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
@@ -159,7 +159,7 @@ struct Actor {
     id: AgentId,
     /// The current (or last) launch number; 0 before the first.
     launch: u32,
-    codec: Option<PiCodec>,
+    codec: Option<Box<dyn Driver>>,
     conn: Option<ShimConn>,
     transcript: Transcript,
     cursor: Option<Cursor>,
@@ -234,7 +234,7 @@ impl Actor {
             let deadline = self
                 .codec
                 .as_ref()
-                .and_then(PiCodec::next_deadline)
+                .and_then(|c| c.next_deadline())
                 .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             tokio::select! {
@@ -379,17 +379,12 @@ impl Actor {
     async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
         let cfg = &self.d.cfg;
-        let SessionRef::Pi { session_file } = &rec.session_ref else {
-            return Err("only Pi agents are supported in M1".into());
-        };
-        let session_dir = session_file.parent().ok_or("bad session path")?.to_owned();
         let agent_dir = cfg.paths.agent_dir(&self.id);
         crate::daemon::private_dirs(&agent_dir)?;
-        std::fs::create_dir_all(&session_dir).map_err(ctx("pi session dir"))?;
 
         let n = self.launch + 1;
-        let (argv, env) = attach::pi_plan(cfg, &rec, true)?;
-        let env: Vec<_> = env.into_iter().collect();
+        let argv = attach::argv(cfg, &rec, true)?;
+        let env: Vec<_> = attach::env(cfg, &rec, true).into_iter().collect();
         let manifest = json!({
             "argv": argv,
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -484,7 +479,7 @@ impl Actor {
                 return Err(e);
             }
         };
-        self.codec = Some(PiCodec::new(self.id.clone(), n, self.id.0.clone(), rec.cwd));
+        self.codec = Some(cfg.harness.driver(self.id.clone(), n, rec.cwd));
         self.conn = Some(conn);
         self.pending.push_back(None);
         self.last_seq = 0;
@@ -494,7 +489,7 @@ impl Actor {
         self.set_lifecycle(Lifecycle::Running);
         if self.d.reg.lease(&self.id)?.is_some() {
             self.awaiting_hydrate = true;
-            self.write_cmd(AgentCommand::GetMessages).await?;
+            self.write_cmd(AgentCommand::Hydrate).await?;
         }
         Ok(())
     }
@@ -508,12 +503,12 @@ impl Actor {
         let last = launches.last().map(|l| l.n);
         for l in &launches {
             self.launch = l.n;
-            self.codec = Some(PiCodec::new(
-                self.id.clone(),
-                l.n,
-                self.id.0.clone(),
-                rec.cwd.clone(),
-            ));
+            self.codec = Some(
+                self.d
+                    .cfg
+                    .harness
+                    .driver(self.id.clone(), l.n, rec.cwd.clone()),
+            );
             self.last_seq = 0;
             if live && Some(l.n) == last {
                 let sock = l.shim_sock.clone().unwrap_or_else(|| {
@@ -539,7 +534,7 @@ impl Actor {
                         escalated: mode == StopMode::Kill,
                     });
                 }
-                // A completed attach's get_messages response is already in
+                // A completed attach's hydration response is already in
                 // this launch's log. Replay that snapshot at its original
                 // boundary, then append subsequent deltas. A fresh snapshot
                 // here can omit an in-flight assistant and erase its prefix.
@@ -603,8 +598,8 @@ impl Actor {
             }
         };
         let dir = self.d.cfg.paths.agent_dir(&self.id);
-        if let Err(e) =
-            crate::daemon::private_dirs(&dir).and_then(|()| attach::bridge(&self.d.cfg).map(|_| ()))
+        if let Err(e) = crate::daemon::private_dirs(&dir)
+            .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
         {
             let _ = reply.send(Err(e));
             return;
@@ -657,21 +652,11 @@ impl Actor {
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
                         && !self.awaiting_input;
                     if (candidate || self.recovering_attach) && !self.attach_closed {
-                        // Pi handles commands concurrently: get_state can be
-                        // idle during prompt input/auth preflight. Require all
-                        // correlated prompt receipts, then a fresh idle sample.
-                        let confirmed = self
-                            .codec
-                            .as_ref()
-                            .is_some_and(|c| c.idle_confirmed() && !c.is_busy());
-                        if self.recovering_attach || confirmed {
+                        let idle = self.codec.as_ref().map(|c| c.idle());
+                        if self.recovering_attach || idle == Some(Idle::Confirmed) {
                             self.attach_closed = true;
                             self.close_stdin().await;
-                        } else if !self.checking_idle
-                            && !self.codec.as_ref().is_some_and(PiCodec::awaiting_receipts)
-                        {
-                            // A sample taken before every prompt receipt is
-                            // ignored, so polling Pi meanwhile only adds noise.
+                        } else if !self.checking_idle && idle != Some(Idle::AwaitingReceipts) {
                             self.checking_idle = true;
                             if let Err(e) = self.write_cmd(AgentCommand::GetState).await {
                                 self.attach_failed(e);
@@ -774,7 +759,8 @@ impl Actor {
                     return;
                 }
                 l.status.state = LeaseState::Resuming;
-                let (session, note) = tokio::task::block_in_place(|| attach::settle(&l));
+                let (session, note) =
+                    tokio::task::block_in_place(|| attach::settle(&self.d.cfg, &l));
                 l.status.notice = note;
                 if let Err(e) = self.d.reg.set_session(&self.id, &session) {
                     self.attach_failed(e);
@@ -789,7 +775,7 @@ impl Actor {
                 if let Err(e) = self.launch().await {
                     self.attach_failed(e);
                 }
-                // The logged get_messages response completes the lease, not
+                // The logged hydration response completes the lease, not
                 // merely the shim readiness line.
             }
             LeaseState::Resuming => {
@@ -798,7 +784,7 @@ impl Actor {
                 if self.conn.is_some() {
                     if !self.awaiting_hydrate {
                         self.awaiting_hydrate = true;
-                        if let Err(e) = self.write_cmd(AgentCommand::GetMessages).await {
+                        if let Err(e) = self.write_cmd(AgentCommand::Hydrate).await {
                             self.attach_failed(e);
                         }
                     }
@@ -904,7 +890,7 @@ impl Actor {
         let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
             return Err("the agent is not running".into());
         };
-        let lines = codec.encode(&cmd).map_err(|e| e.to_string())?;
+        let lines = codec.encode(&cmd)?;
         if matches!(cmd, AgentCommand::Send { .. }) {
             self.awaiting_input = true;
         }
@@ -1008,10 +994,7 @@ impl Actor {
         match mode {
             StopMode::Park => {
                 let busy = self.status != RunStatus::Idle && self.status != RunStatus::Starting;
-                let dialogs = self
-                    .codec
-                    .as_ref()
-                    .is_some_and(|c| c.open_dialogs().next().is_some());
+                let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
                     let _ = self.write_cmd(AgentCommand::Interrupt).await;
                 } else {
@@ -1081,58 +1064,35 @@ impl Actor {
                 let mut events = Vec::new();
                 for d in decoded {
                     match d {
-                        Decoded::Event(e) => events.push(e),
-                        Decoded::Response(resp) if resp.command == "get_state" => {
-                            self.checking_idle = false;
-                        }
-                        Decoded::Response(resp)
-                            if resp.command == "get_messages" && resp.success =>
-                        {
-                            match demi_adapters::pi::hydrate_messages(
-                                self.id.clone(),
-                                0,
-                                &self.record().map(|r| r.cwd).unwrap_or_default(),
-                                &resp.data,
-                                r.at,
-                            ) {
-                                Ok(entries) => {
-                                    self.transcript = Transcript::default();
-                                    for e in entries {
-                                        self.transcript.apply(e.at, &e.update);
-                                    }
-                                    self.awaiting_hydrate = false;
-                                    // A fresh RPC return with no prompt is idle. Do
-                                    // not race a send already queued behind hydration.
-                                    if self.status == RunStatus::Starting
-                                        && !self.awaiting_input
-                                        && !self.codec.as_ref().is_some_and(PiCodec::is_busy)
-                                    {
-                                        self.status = RunStatus::Idle;
-                                        let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
-                                    }
-                                    if let Some(l) = &mut self.lease
-                                        && l.status.state == LeaseState::Resuming
-                                    {
-                                        l.status.state = LeaseState::Completed;
-                                        let _ = self.save_attach();
-                                    }
-                                    self.d.publish_row(&self.id);
-                                }
-                                Err(e) => {
-                                    self.awaiting_hydrate = false;
-                                    self.attach_failed(e);
-                                }
+                        Output::Event(e) => events.push(e),
+                        Output::Probed => self.checking_idle = false,
+                        Output::Hydrated(Ok(entries)) => {
+                            self.transcript = Transcript::default();
+                            for e in entries {
+                                self.transcript.apply(e.at, &e.update);
                             }
-                        }
-                        Decoded::Response(resp)
-                            if resp.command == "get_messages" && !resp.success =>
-                        {
                             self.awaiting_hydrate = false;
-                            self.attach_failed(
-                                resp.error.unwrap_or_else(|| "get_messages refused".into()),
-                            );
+                            // A fresh RPC return with no prompt is idle. Do
+                            // not race a send already queued behind hydration.
+                            if self.status == RunStatus::Starting
+                                && !self.awaiting_input
+                                && !self.codec.as_ref().is_some_and(|c| c.is_busy())
+                            {
+                                self.status = RunStatus::Idle;
+                                let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
+                            }
+                            if let Some(l) = &mut self.lease
+                                && l.status.state == LeaseState::Resuming
+                            {
+                                l.status.state = LeaseState::Completed;
+                                let _ = self.save_attach();
+                            }
+                            self.d.publish_row(&self.id);
                         }
-                        _ => {}
+                        Output::Hydrated(Err(e)) => {
+                            self.awaiting_hydrate = false;
+                            self.attach_failed(e);
+                        }
                     }
                 }
                 events
@@ -1143,7 +1103,7 @@ impl Actor {
                 codec.expire(r.at)
             }
         };
-        if self.codec.as_ref().is_some_and(PiCodec::is_busy) {
+        if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
             self.awaiting_input = false;
         }
         let live = r.seq > self.replay_until;
@@ -1171,10 +1131,7 @@ impl Actor {
             let _ = self.write_cmd(AgentCommand::GetStats).await;
         }
         let settled = self.status == RunStatus::Idle
-            && self
-                .codec
-                .as_ref()
-                .is_some_and(|c| c.open_dialogs().next().is_none());
+            && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
         if settled
             && let Some(s) = self.stopping.as_mut()
             && s.mode == StopMode::Park

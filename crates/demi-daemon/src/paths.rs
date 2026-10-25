@@ -14,7 +14,7 @@ pub struct Paths {
     pub runtime: PathBuf,
     /// Registry and per-agent logs: `$XDG_STATE_HOME/demi`.
     pub state: PathBuf,
-    /// Pi sessions and workspaces: `$XDG_DATA_HOME/demi`.
+    /// Harness sessions and workspaces: `$XDG_DATA_HOME/demi`.
     pub data: PathBuf,
 }
 
@@ -48,11 +48,6 @@ impl Paths {
 
     pub fn agent_dir(&self, id: &AgentId) -> PathBuf {
         self.state.join("agents").join(&id.0)
-    }
-
-    /// Pi's `--session-dir` for one agent; never deleted automatically.
-    pub fn pi_sessions(&self, id: &AgentId) -> PathBuf {
-        self.data.join("pi-sessions").join(&id.0)
     }
 
     pub fn workspaces(&self) -> PathBuf {

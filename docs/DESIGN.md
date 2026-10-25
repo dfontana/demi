@@ -151,7 +151,7 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | `fixtures/` | recorded harness sessions `fixtures/<harness>/<scenario>.jsonl` | — |
 
 **Rules**
-- Only `demi-adapters` knows harness wire formats. Render and TUI code see only `demi-protocol` types; the `demi-render` public input is normalized protocol data only. No crate depends on a model-provider SDK. M1 as built: `demi-daemon` hard-codes `PiCodec`, matches Pi command names, builds the Pi argv (`attach.rs` `pi_plan`) and settles session drift; the codec carries attach idle-gating. Move these into an adapter driver before M4 (audits 1 and 2).
+- Only `demi-adapters` knows harness wire formats. Render and TUI code see only `demi-protocol` types; the `demi-render` public input is normalized protocol data only. No crate depends on a model-provider SDK. M1 as built (ticket 14): `demi-daemon` drives harnesses only through `demi_adapters::driver::{Harness, Driver}` (§6); the Pi argv, bridge install, command names, idle and receipt gating, hydration and drift settlement live in `demi_adapters::pi` (`PiHarness`, `PiDriver`). The daemon still picks Pi as its only harness and advertises the `attach.pi.zmx` capability.
 - Decode harness protocols tolerantly: unknown records become `raw` events and never crash anything. Every harness version bump reruns the codec fixture tests. Untested versions get a warning, never a refusal (M1 as built: no version check or warning).
 - Harness session files are the truth, and Demi never edits them. The registry is rebuildable metadata.
 - One writer per session, enforced by the attach lease. No automatic replay or resume.
@@ -232,7 +232,7 @@ Paths come from `etcetera`'s XDG base strategy on both OSes (never `dirs`, which
   6. send the task;
   7. move the agent to `running`.
 
-  M1 as built: there is no `LaunchPlan` type; `demi-daemon` builds the Pi argv and env itself (`pi_plan`), and the `HarnessAdapter` trait is deferred to M4 (§6). There is no `get_state` handshake (step 5). Spawn is asynchronous: a workspace or launch failure leaves the agent `failed` after `demi dispatch` has already printed success, and the reason shows only in `demi ls --json` and `demid.log`. The client that starts the daemon passes its environment and cwd to every later shim and harness, as tmux does.
+  M1 as built: there is no `LaunchPlan` type; the harness returns the argv (`Harness::argv`, which also installs the bridge and creates the session dir), and the daemon adds Demi's identity env (§5 env). There is no `get_state` handshake (step 5). Spawn is asynchronous: a workspace or launch failure leaves the agent `failed` after `demi dispatch` has already printed success, and the reason shows only in `demi ls --json` and `demid.log`. The client that starts the daemon passes its environment and cwd to every later shim and harness, as tmux does.
 
   A Pi session file doesn't exist until the first prompt's user message completes, so park, hydrate and attach treat a missing file as an empty transcript.
 - **Daemon restart:**
@@ -390,7 +390,7 @@ struct LaunchPlan { argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String,String
 // Implemented for Pi (demi-adapters::command, pi::PiCodec):
 enum AgentCommand { Send{text, mode: Auto|Steer|FollowUp}, Interrupt, Compact{instructions}, SetModel{provider, model},
                     SetThinking(String), Respond{native_id, response: InteractionResponse},
-                    GetState, GetStats, GetCommands, GetMessages }
+                    GetState, GetStats, GetCommands, Hydrate }
 impl PiCodec {
     fn new(agent_id, launch: u32, session_id, cwd) -> Self;
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded /*Event(AgentEvent) | Response(PiResponse)*/>;
@@ -400,8 +400,24 @@ impl PiCodec {
     fn next_deadline(&self) -> Option<Timestamp>;
     fn finish(&mut self) -> Vec<AgentEvent>;     // the harness died: close open tools, expire open dialogs
 }
-// Still to come: images and `origin` on Send (origin rides in `_meta.demi`), Claude's Interrupt{cancel_queued}, and a
-// `HarnessAdapter` trait once Claude is the second implementation (plan, interactive, capabilities, hydrate).
+// demid sees only these (demi-adapters::driver; Pi: pi::{PiHarness, PiDriver}, which wraps PiCodec):
+trait Harness {
+    fn id(&self) -> HarnessId;
+    fn new_session(&self, agent) -> SessionRef;      // Pi: pi-sessions/<id>/<id>.jsonl
+    fn session_dir(&self, agent) -> PathBuf;         // bounds drift settlement
+    fn argv(&self, &Launch{agent, session, model, thinking, headless}) -> Result<Vec<String>>;
+    fn driver(&self, agent, launch: u32, cwd) -> Box<dyn Driver>;
+    fn settle(&self, &Drift{trace, original, session_dir, since}) -> (SessionRef, Option<String>);  // §8
+}
+trait Driver {   // one launch's codec state
+    fn encode(&mut self, &AgentCommand) -> Result<Vec<String>>;
+    fn decode(&mut self, line, at) -> Vec<Output /*Event | Probed (GetState answered) | Hydrated(Result<entries>)*/>;
+    fn decode_input / expire / next_deadline / finish;  // as PiCodec
+    fn is_busy(&self) -> bool; fn has_open_requests(&self) -> bool;
+    fn idle(&self) -> Idle /*Confirmed | Unconfirmed: probe with GetState | AwaitingReceipts*/;  // attach release
+}
+// Still to come: images and `origin` on Send (origin rides in `_meta.demi`), Claude's Interrupt{cancel_queued}, and
+// capabilities once Claude is the second implementation. Demi's identity env (DEMI_*) stays in the daemon.
 struct Capabilities {   // drives the UI: features degrade, never break
     steer: bool, follow_up: bool, interrupt: bool, compact: Compact /*Instructions|Plain|No*/,
     stats: (bool /*context*/, bool /*cache*/, bool /*cost*/), interactions: Vec<RequestKind>,
@@ -582,6 +598,7 @@ headless ─attach.begin─▶ releasing ─child exited─▶ attached ─TUI e
 - States: `releasing`, `attached`, `resuming`, plus `completed` and `failed`, persisted in `attach_leases` before each external step. zmx sessions and files are named per lease (`demi-<id>-<lease>`, `attach.<lease>.exit`, `session-trace.<lease>.jsonl`).
 - Release: with the default wait, open dialogs stay answerable through `requests.respond` until the turn settles, and `agents.interrupt` ends the wait; `force` cancels dialogs, clears the queue and aborts up front. Release needs every logged prompt's own receipt and then an idle `get_state` sampled after them (Pi handles RPC commands concurrently). While a lease is active, `send`, `stop`, `kill` and `resume` are refused. Fail-closed states (missing receipt, probe error, uncertain fence) clear only by a daemon restart or by hand; there is no in-product release.
 - The transcript is **frozen** while attached and re-hydrated after exit (§6 Hydration); no session file is tailed.
+- Drift settlement (the bridge's trace, then the newest saved file in the agent's session dir) and the idle gate are the harness's (`Harness::settle`, `Driver::idle`); the lease, zmx and the writer fence stay in the daemon.
 - A daemon restart during a default wait closes stdin on the agent even when it is busy, which ends the running turn; the agent ends `parked`, not `interrupted`, so no resume message is sent.
 - An mkdir writer fence (`agents/<id>/writer/`) with PID files is shared by RPC launches and the interactive wrapper; a reused PID after a crash or reboot makes it fail closed and needs manual removal.
 

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
-use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec};
+use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec};
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::ids::AgentId;
 use nix::fcntl::{Flock, FlockArg};
@@ -32,20 +33,18 @@ pub struct Config {
     pub paths: Paths,
     /// The command that starts a shim; `demi shim` in the product.
     pub shim: Vec<String>,
-    /// The Pi command; Demi appends `--mode rpc --session …`.
-    pub pi: Vec<String>,
+    /// The harness every agent runs on (only Pi in M1).
+    pub harness: Arc<dyn Harness>,
     /// zmx command prefix (DEMI_ZMX_COMMAND, a JSON string array).
     pub zmx: Vec<String>,
-    /// Optional explicit hook path; otherwise embedded bridge is installed in state.
-    pub bridge: Option<PathBuf>,
     pub jj: Jj,
     pub resume_message: String,
 }
 
 impl Config {
     /// Paths from the XDG environment. `DEMI_SHIM_COMMAND` and
-    /// `DEMI_PI_COMMAND` (JSON string arrays) override the commands until
-    /// the config file lands (ticket 08).
+    /// `DEMI_ZMX_COMMAND` (JSON string arrays) override the commands; the
+    /// harness reads its own overrides.
     pub fn from_env() -> Result<Config> {
         let argv = |var: &str, default: Vec<String>| -> Result<Vec<String>> {
             match std::env::var(var) {
@@ -57,12 +56,13 @@ impl Config {
             .map_err(ctx("current exe"))?
             .to_string_lossy()
             .into_owned();
+        let paths = Paths::from_env()?;
+        let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.state, &paths.data)?;
         Ok(Config {
-            paths: Paths::from_env()?,
+            paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe, "shim".into()])?,
-            pi: argv("DEMI_PI_COMMAND", vec!["pi".into()])?,
+            harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
-            bridge: std::env::var_os("DEMI_BRIDGE_PATH").map(PathBuf::from),
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
         })
@@ -104,8 +104,9 @@ impl Daemon {
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub fn spawn(self: &Arc<Self>, spec: SpawnSpec) -> Result<SpawnResult> {
-        if !matches!(spec.harness, None | Some(HarnessId::Pi)) {
-            return Err("only Pi agents are supported in M1".into());
+        let harness = self.cfg.harness.id();
+        if let Some(h) = spec.harness.as_ref().filter(|h| **h != harness) {
+            return Err(format!("harness {h:?} is not supported in M1"));
         }
         if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
             return Err(format!(
@@ -129,18 +130,18 @@ impl Daemon {
             Some(n) => n.clone(),
             None => self.reg.next_name()?,
         };
-        let session_file = self.cfg.paths.pi_sessions(&id).join(format!("{id}.jsonl"));
+        let session_ref = self.cfg.harness.new_session(&id);
         let rec = AgentRecord {
             id: id.clone(),
             name: name.clone(),
             role: spec.role,
             parent_id: spec.parent_id.clone(),
             depth,
-            harness: HarnessId::Pi,
+            harness,
             model: spec.model.clone(),
             cwd: spec.cwd.clone(),
             workspace_id: None,
-            session_ref: SessionRef::Pi { session_file },
+            session_ref,
             lifecycle: Lifecycle::Starting,
             run_status: RunStatus::Starting,
             last_status_before_interrupt: None,

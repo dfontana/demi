@@ -5,9 +5,10 @@ use crate::{
     registry::AgentRecord,
     util::{Result, ctx, now, ulid},
 };
+use demi_adapters::driver::{Drift, Launch};
 use demi_protocol::{
     agent::SessionRef,
-    attach::{AttachResult, AttachStatus, LeaseState, SessionTraceRecord, TraceEvent},
+    attach::{AttachResult, AttachStatus, LeaseState},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
@@ -37,7 +38,7 @@ impl Lease {
             original: rec.session_ref.clone(),
             trace: dir.join(format!("session-trace.{token}.jsonl")),
             exit: dir.join(format!("attach.{token}.exit")),
-            session_dir: cfg.paths.pi_sessions(&rec.id),
+            session_dir: cfg.harness.session_dir(&rec.id),
             force,
         }
     }
@@ -64,58 +65,19 @@ impl Lease {
     }
 }
 
-pub(crate) fn bridge(cfg: &Config) -> Result<PathBuf> {
-    if let Some(p) = &cfg.bridge {
-        if !p.is_file() || !p.is_absolute() {
-            return Err("DEMI_BRIDGE_PATH must name an absolute extension file".into());
-        }
-        return Ok(p.clone());
-    }
-    // Bundle the tiny hook in the binary. No source-tree or ~/.pi dependency.
-    let dir = cfg.paths.state.join("bridge-v1");
-    crate::daemon::private_dirs(&dir)?;
-    let path = dir.join("index.ts");
-    if std::fs::read_to_string(&path).ok().as_deref()
-        != Some(include_str!("../../../bridge/index.ts"))
-    {
-        let tmp = dir.join(format!("{}.tmp", ulid()));
-        std::fs::write(&tmp, include_str!("../../../bridge/index.ts"))
-            .map_err(ctx("bundle bridge"))?;
-        std::fs::rename(tmp, &path).map_err(ctx("install bridge"))?;
-    }
-    Ok(path)
+/// The harness argv for `rec`, headless or for the interactive TUI.
+pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
+    cfg.harness.argv(&Launch {
+        agent: &rec.id,
+        session: &rec.session_ref,
+        model: rec.model.as_deref(),
+        thinking: rec.spec.thinking.as_deref(),
+        headless,
+    })
 }
 
-/// Shared flags and identity for EVERY Pi launch, including hydration.
-pub(crate) fn pi_plan(
-    cfg: &Config,
-    rec: &AgentRecord,
-    headless: bool,
-) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-    let SessionRef::Pi { session_file } = &rec.session_ref else {
-        return Err("attach supports Pi only".into());
-    };
-    let mut argv = cfg.pi.clone();
-    if headless {
-        argv.extend(["--mode".into(), "rpc".into()]);
-    }
-    argv.extend([
-        "--session".into(),
-        session_file.to_string_lossy().into_owned(),
-        "--session-dir".into(),
-        cfg.paths
-            .pi_sessions(&rec.id)
-            .to_string_lossy()
-            .into_owned(),
-        "--extension".into(),
-        bridge(cfg)?.to_string_lossy().into_owned(),
-    ]);
-    if let Some(m) = &rec.model {
-        argv.extend(["--model".into(), m.clone()]);
-    }
-    if let Some(t) = &rec.spec.thinking {
-        argv.extend(["--thinking".into(), t.clone()]);
-    }
+/// Demi's identity env for EVERY harness launch, including hydration.
+pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<String, String> {
     let mut env = rec.spec.env.clone();
     // Identity wins over user extras. Clear inherited headless/trace values in launchers.
     env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
@@ -145,7 +107,7 @@ pub(crate) fn pi_plan(
         "DEMI_HEADLESS".into(),
         if headless { "1" } else { "" }.into(),
     );
-    Ok((argv, env))
+    env
 }
 
 fn zmx(cfg: &Config) -> Result<Command> {
@@ -182,7 +144,8 @@ fn quote(s: &str) -> String {
 
 pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Result<()> {
     demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
-    let (argv, mut env) = pi_plan(cfg, rec, false)?;
+    let argv = argv(cfg, rec, false)?;
+    let mut env = env(cfg, rec, false);
     env.insert(
         "DEMI_SESSION_TRACE".into(),
         lease.trace.to_string_lossy().into_owned(),
@@ -223,82 +186,14 @@ pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Re
     Ok(())
 }
 
-/// Trace includes switches outside Demi's session dir. Skip unsaved /new starts
-/// in favor of the last saved start, not necessarily the original reference.
-/// Malformed/torn tail is ignored.
-pub(crate) fn settle(lease: &Lease) -> (SessionRef, Option<String>) {
-    let trace = std::fs::read_to_string(&lease.trace).unwrap_or_default();
-    let mut skipped_unsaved = false;
-    for r in trace
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str::<SessionTraceRecord>(l).ok())
-        .filter(|r| r.event == TraceEvent::SessionStart)
-    {
-        let Some(path) = r.session_file.filter(|p| p.is_absolute() && p.is_file()) else {
-            skipped_unsaved = true;
-            continue;
-        };
-        let s = SessionRef::Pi { session_file: path };
-        let mut note =
-            (s != lease.original).then(|| format!("session changed while attached: {}", r.reason));
-        if skipped_unsaved {
-            let warning = "latest attached session was not saved; keeping last saved session";
-            note = Some(match note {
-                Some(n) => format!("{n}; {warning}"),
-                None => warning.into(),
-            });
-        }
-        return (s, note);
-    }
-    if skipped_unsaved {
-        return (
-            lease.original.clone(),
-            Some("attached session was not saved; keeping previous session".into()),
-        );
-    }
-    // Missing trace: bounded fallback inside the original agent's session dir.
-    // Pi message shapes stay in the adapter, filesystem selection stays here.
-    {
-        let newest = std::fs::read_dir(&lease.session_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    return None;
-                }
-                let modified = e
-                    .metadata()
-                    .ok()?
-                    .modified()
-                    .ok()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
-                    .as_millis();
-                if modified < u128::from(lease.status.started_at.0) {
-                    return None;
-                }
-                let bytes = std::fs::read(&p).ok()?;
-                demi_adapters::pi::session_has_messages(&bytes).then_some((modified, p))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        if let Some((_, p)) = newest {
-            return (
-                SessionRef::Pi { session_file: p },
-                Some(
-                    "no session trace; selected newest saved session (outside-dir drift unknown)"
-                        .into(),
-                ),
-            );
-        }
-    }
-    (
-        lease.original.clone(),
-        Some("no session trace; keeping previous session (drift may be unknown)".into()),
-    )
+/// The session to continue on after the interactive harness exited.
+pub(crate) fn settle(cfg: &Config, lease: &Lease) -> (SessionRef, Option<String>) {
+    cfg.harness.settle(&Drift {
+        trace: &lease.trace,
+        original: &lease.original,
+        session_dir: &lease.session_dir,
+        since: lease.status.started_at,
+    })
 }
 
 #[cfg(test)]

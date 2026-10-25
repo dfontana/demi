@@ -122,6 +122,11 @@ thoughts, tools/results) through the existing codec. Hydrated message ids use th
 reserved L0 namespace; normal launches start at L1. Log replay encounters the
 same logged hydration responses, so attached turns survive daemon restarts.
 
+The Pi pieces (argv, bridge install, idle and receipt gating, hydration, drift
+settlement) live in `demi_adapters::pi::{PiHarness, PiDriver}` behind the
+neutral `demi_adapters::driver::{Harness, Driver}`; demid keeps the lease, zmx,
+the writer fence and Demi's identity env.
+
 Overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` are JSON
 argv arrays; `DEMI_BRIDGE_PATH` selects an explicit hook. Empty command prefixes
 are refused by launchers. No real Pi was launched during implementation.

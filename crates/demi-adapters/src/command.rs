@@ -28,5 +28,6 @@ pub enum AgentCommand {
     GetState,
     GetStats,
     GetCommands,
-    GetMessages,
+    /// The session's transcript from the harness, answered as `Output::Hydrated`.
+    Hydrate,
 }
