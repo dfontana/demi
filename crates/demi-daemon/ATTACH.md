@@ -32,8 +32,12 @@ CLI/TUI integration:
    `{leaseId,state,zmxSession,startedAt,notice?}`. States are `releasing`,
    `attached`, `resuming`, `completed`, `failed`. `startedAt` is Unix milliseconds.
    The daemon watches zmx even if the client disconnects. On `completed`, reload
-   `transcript.get`: hydration replaces the branch snapshot, not a stream of new
-   message chunks. Show `notice` (session drift, missing trace, or recovery).
+   the relevant `transcript.get` page: for the same saved session, hydration
+   normally appends entries after the saved `since` entry; a session switch or
+   missing baseline resets/replaces the displayed transcript. A branch change
+   within the same session can append after a notice. This is a hydration
+   snapshot, not a stream of message chunks. Show `notice` (session drift,
+   missing trace, or recovery).
 
 A second begin during release/return is refused; the first request owns the
 handoff. Disconnecting that request does not cancel the persisted intent.
@@ -160,14 +164,17 @@ No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 
-Ticket 18 validation (Linux, Rust 1.96.1, this workspace's own `target/`):
+Final integrated tickets 16/18 validation (Linux, Rust 1.96.1):
 `cargo fmt --all -- --check`, strict workspace/all-target Clippy, and
-`cargo test --offline --workspace --locked` pass: 321 tests, 0 failed/ignored.
-The bridge generated-type check, 3 Node hook tests and the host API TypeScript
-check pass (installed TypeScript 5.9.3 / @types/node 24.12.4 / Pi 1.2.0
-**types only**). No packages were fetched. Tests/probes used disposable absolute
-cwd and temporary HOME/XDG/runtime/JJ_CONFIG; build/test scratch used a separate
-TMPDIR. No real Pi/zmx/provider or owner state was used. CI has not run.
+`cargo test --workspace --locked` pass: 341 tests, 0 failed, 0 ignored.
+Bridge generated types are current; `npm test` passes 3/3 and the host API
+TypeScript check passes (Pi 1.2.0 **types only**). No packages were fetched.
+Tests/probes used disposable absolute cwd and temporary HOME/XDG/runtime/JJ_CONFIG;
+build/test scratch used a separate TMPDIR. No real Pi/zmx/provider or owner state
+was used. CI has not run. The final independent Sol xhigh adversarial review of
+16/18 and fake-harness owner CLI/TUI journey found no remaining P1/P2 findings.
+The [recovery readiness audit](../../docs/audit-m1/6-recovery-readiness.md)
+records model selection, evidence, size-target limitations and remaining gates.
 
 Acceptance tests in `crates/demi-it/tests/attach.rs` run real demid, shim, and
 scripted fake Pi under temp HOME, plus a Python fake zmx/interactive host. They
@@ -213,5 +220,6 @@ The attached transcript is frozen until exit/rehydration; live message-granulari
 session tailing is not implemented. Images/custom Pi message forms are outside
 M1 hydration. Drift fallback cannot discover an outside-D /resume without the
 trace. A hung Pi shutdown retains the lease rather than killing a default-wait
-turn on a timer. Profile/MCP resolution remains the daemon's existing M1 scope;
-this adds no director/dispatch tools, Claude handling, or trust configuration.
+turn on a timer. `SpawnSpec.profile`, `.mcp` and `.limits` remain accepted but
+ignored; attach adds no director/dispatch tools, Claude handling, or trust
+configuration.
