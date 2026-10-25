@@ -779,9 +779,9 @@ The TUI is built on ratatui and crossterm, with the kitty keyboard protocol enab
 
 **Layout**
 - **Left:** the agent tree. Directors are shown with their workers nested; parked and exited agents are collapsible. The inbox count sits at the bottom.
-- **Right:** the focused agent's transcript. Its header shows harness · model · thinking · workspace · diffstat · context bar. M1 as built: thinking and diffstat show "—" and the model comes from the spawn spec; a tree row shows only name, status glyph, lifecycle and `?N` (no context, cost or current activity), and idle agents read "running".
+- **Right:** the focused agent's transcript. Its header shows harness · model · thinking · workspace · diffstat · context bar. M1 as built: thinking and diffstat show "—" and the model comes from the spawn spec. Tree rows show a live status/activity (and the selected agent's running tool name when available), context percentage and cost when reported, and `?N`; non-live rows show lifecycle, so idle is not mislabeled "running". Names sort naturally (`w2` before `w10`).
 - **Bottom:** the input box, which is `demi-editor` on `helix-core`. **The behavioural spec is Helix itself** (owner: the Pi `helix-mode` extension was best-effort). Where they differ, Helix wins, including motions that select as they move, `r` keeping the cursor, `w` stopping at punctuation and newlines, `v y` on one char, `N` after `*`, and `s` selecting all matches. S6's Pi-quirk cases get rewritten to Helix expectations. `handle_key` returns an `Outcome`: `Ignored` keys fall through to the TOML keymap (editor bindings win), `Submit(Default|FollowUp)` sends, `Escape` goes to the host chain, `ExternalEditor` uses the attach suspend path, and `Yank(s)` is copied by the host (OSC 52 or arboard). The mode indicator and border colour show the send mode. The inbox `editor` request reuses the same widget.
-- **Overlays:** inbox, workspace diff summary, spawn form, command palette (the agent's `/` commands), help. M1 as built: only the inbox; help is one status line, truncated at narrow widths.
+- **Overlays:** inbox, workspace diff summary, spawn form, command palette (the agent's `/` commands), help. M1 as built: inbox and a centered, modal help overlay; clicks, scrolling and paste do not reach the hidden panes while it is open. In an inbox text form, `?` is offered to the editor first and opens help only when the editor ignores it. Other overlays are not implemented.
 - **Narrow terminals:** the tree collapses into a one-line agent switcher.
 
 **Keys (Normal)**
@@ -790,15 +790,16 @@ The TUI is built on ratatui and crossterm, with the kitty keyboard protocol enab
 |---|---|
 | `j`/`k` | next/previous agent (tree focus); `J`/`K` next/previous agent needing input |
 | `tab` | cycle focus: tree → transcript → input |
-| `,` / `.` | previous/next tool row (transcript); `enter` expand; `t` toggle thinking |
+| `,` / `.` | previous/next tool or thinking row (transcript); `enter` or click expands/collapses |
 | `i` | Insert in the input box; `enter` sends (`auto`), `alt+enter` sends as follow-up |
 | `space` | leader: `d` dispatch, `a` attach inline, `A` attach in kitty tab, `t` terminal in workspace, `e` `$EDITOR` in workspace, `r` inbox, `w` workspace (diff/forget), `c` compact, `m` model, `s` park, `x` kill, `p` profiles |
 | `ctrl+c` | interrupt; press twice to also cancel queued messages |
 | `g` | `gd` director, `gp` parent, `gi` inbox, `gw` jump labels |
 | `ctrl+g` | edit the input in `$EDITOR` |
-| `q` | quit the UI; agents keep running |
+| `?` | open the help overlay (outside the input) |
+| `q` | quit the UI from the agents pane; agents keep running |
 
-M1 as built (no TOML keymap): `j`/`k` move between agents only with the tree focused; a bare `r` opens the inbox; a bare `g` jumps to the director (no `g` chords); the leader has only `a` (attach inline), `r` (inbox), `?` (help line) and a `d` stub; `space A/t/e/w/c/m/s/x/p` and the second `ctrl+c` (cancel queued) are not built; the footer shows "q quit" in focuses where `q` does nothing. The input starts in Insert, Enter submits, `/` inserts a slash (no Helix search), and `0`/`$` are vim-style aliases ([DIVERGENCES.md](../crates/demi-editor/DIVERGENCES.md)). Yank uses arboard only, which can lose the clipboard on Linux without a clipboard manager. The palette is hard-coded dark (Default O names a light theme).
+M1 as built (no TOML keymap): `j`/`k` move between agents only with the tree focused; a bare `r` opens the inbox; a bare `g` jumps to the director (no `g` chords); the leader has `a` (attach inline), `r` (inbox), `d` (points to `demi dispatch`), and `?` (help); `space A/t/e/w/c/m/s/x/p` and the second `ctrl+c` (cancel queued) are not built. The footer offers `? help` and shows `q quit` only in the agents pane. The input starts in Insert, Enter submits, `/` inserts a slash (no Helix search), and `0`/`$` are unbound; use `gh`/`gl` or Home/End ([DIVERGENCES.md](../crates/demi-editor/DIVERGENCES.md)). Yank uses arboard only, which can lose the clipboard on Linux without a clipboard manager. Rendered transcript and tree colors use terminal palette slots and leave backgrounds at the terminal default; this is covered by a deterministic `TestBackend` assertion for no explicit background/RGB colors, not a visual run on a real light terminal or Mac.
 
 **Attach gestures.**
 - `space a` suspends the TUI (leaves the alt screen, disables raw mode and keyboard flags), runs `zmx attach …` in the foreground, then re-initializes and redraws.
@@ -820,13 +821,13 @@ Answering calls `requests.respond`.
 - a desktop notification via the `notify-rust` crate (one API for both OSes);
 - a kitty tab title badge `demi (2)`.
 
-They are debounced per agent, and suppressed for the agent focused in a visible TUI. M1 as built: none; an open question shows only as `?N` in the tree.
+They are debounced per agent, and suppressed for the agent focused in a visible TUI. M1 as built: the TUI emits a terminal BEL once when one or more newly opened requests appear in a polled snapshot; questions already open at startup do not ring. This is not yet suppressed for the selected agent; desktop notifications and the kitty title badge are not implemented.
 
 **Rendering.**
 - `demi-render` accepts normalized `demi-protocol` transcript items only (ticket 09: `acp.rs` maps `TranscriptEntry`s to its items, and `TranscriptView::sync` re-renders only changed entries); no harness wire types, session/provider I/O, or terminal backend belong in the library. The TUI owns crossterm; the standalone spike demo uses it, but `demi-render` has neither crossterm nor tokio.
-- **Density first (owner):** about 90% of tool calls collapse to one physical row, `name <state> <params…> → <summary>`. Mouse-clicking a tool row or pressing `enter` on the focused row expands it; edits show a syntax-highlighted unified diff, execute rows show wrapped terminal output, and other tool kinds expose details. Full harness detail remains available by attaching.
+- **Density first (owner):** about 90% of tool calls collapse to one physical row, `name <state> <params…> → <summary>`. Mouse-clicking a tool row or pressing `enter` on the focused row expands it; edits show a syntax-highlighted unified diff, execute rows show wrapped terminal output, and other tool kinds expose details. Transcript items have no added blank separator rows. Thinking is a one-row, expandable tool-style item in sequence with tools; Enter or click expands it. User messages use a `›` marker and hanging indent. Full harness detail remains available by attaching.
 - Layout and interaction share one row map: after wrapping, scrolling and clipping, map viewport `(column,row)` to the tool `ItemId`; expanded body rows are clickable, separators are not. Mouse and Enter toggle the same item. Return already-wrapped lines (one `Line` per screen row; do not ratatui-wrap them again). Cache item rendering by `(id, content revision, width, view, theme)` and invalidate on any key change. Rebuild the map/cache on reflow or resize; the host validates coordinates against the viewport.
-- Assistant markdown uses the pinned crate stack; highlight top-level fenced code, thinking is collapsible, and compaction appears as markers. The current choice, quality caveats and engine trade-off are in [REFERENCE › S5b](REFERENCE.md#s5b-pinned-render-crates).
+- Assistant markdown uses the pinned crate stack; top-level fenced code uses the two-face `ansi` theme (terminal palette slots, not fixed RGB), and compaction appears as markers. Diff changes use red/green foreground gutters rather than background tints. Transcript, diff, and tree rendering do not set a background, so the terminal's own background is preserved. The deterministic palette test checks this with ratatui's `TestBackend`; it does not validate contrast on every terminal palette or replace the real-Mac check. The current renderer choice, quality caveats and engine trade-off are in [REFERENCE › S5b](REFERENCE.md#s5b-pinned-render-crates).
 - **Streaming is not tail-only.** The S5b prototype re-renders the full document on each update and reports a conservative stable prefix before a top-level blank-line boundary; possible forward-link references (`[`) are held back because later definitions can change earlier spans. No tail-only cache is implemented. In tested fixtures/regressions, frozen rows did not change and final text/styles equalled one-shot output for the tested widths and both highlighting engines; cross-fence footnote numbering remains a limitation, not a universal equality guarantee. Resize recreates the stream. Incremental/context APIs and performance budgets are M1 work.
 - Demi wraps tool output itself (markdown renderers typically leave code blocks unwrapped). Mermaid uses pinned `merman` (owner preference); on parse, unsupported-family or width overflow, show a notice plus the source. Use `OverflowPolicy::Error`, not `Fallback` (which produced a ~200-line key/value dump).
 - S1 remains the visual reference; S5 is the historical extraction baseline, not the product dependency recommendation. Image previews are later scope, not part of the M1 markdown/diff stack.
@@ -834,7 +835,7 @@ They are debounced per agent, and suppressed for the agent focused in a visible 
 **Performance.**
 - S5b measured first-use grammar compilation in the prototype (not end-to-end first paint); no measured `<50 ms` first-paint guarantee exists. Build, binary-size and engine figures are in [REFERENCE › Crates and libraries](REFERENCE.md#crates-and-libraries).
 - Only the focused transcript should render; cache settled item lines under the key above. Other agents update only their tree row, throttled to 4 Hz. M1 must set end-to-end budgets.
-- M1 as built: no budgets are set. The TUI polls full snapshots at 4 Hz and never subscribes (§5 Snapshot then subscribe), costing 43–70% of a core idle on 200–400-entry transcripts; streaming text re-renders the whole message on each poll.
+- M1 as built: no budgets are set. The TUI still polls full snapshots at 4 Hz and never subscribes (§5 Snapshot then subscribe), costing 43–70% of a core idle on 200–400-entry transcripts; streaming text re-renders the whole message on each poll. Ticket 20 changes rendering density, not this polling cost.
 
 ## 13. Roadmap and risks
 

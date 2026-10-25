@@ -31,6 +31,19 @@ the same lease (see `crates/demi-daemon/ATTACH.md`).
   connection recovery start with a fresh hydration. This avoids missing
   intermediate transcript chunks at the cost of polling and full-snapshot
   transfer; the daemon API has no transcript paging yet.
+- Transcript entries are rendered without extra blank separator rows. Thinking
+  appears as a one-line expandable row alongside tools; Enter or a click
+  expands either. `,`/`.` move between expandable rows. Tree rows show live
+  activity (or lifecycle when not live), context percentage and cost when
+  available, open-question count, and naturally sorted names. A new open
+  question emits terminal BEL once (not suppressed for the selected agent);
+  questions present at startup do not ring.
+- Transcript and tree styling leave the terminal background at its default.
+  Code highlighting uses ANSI palette colors rather than fixed RGB. A
+  deterministic `TestBackend` regression checks for no explicit backgrounds
+  or RGB foregrounds; it does not prove contrast with every custom palette or
+  stand in for the real-Mac/light-terminal dogfood check. Desktop notifications
+  and kitty title badges are not implemented.
 - The input is the Helix-behaviour `demi-editor`. Bracketed paste is literal
   (never dispatched as keys, never sent) and, as in Helix, normalizes line
   endings to LF. Enter sends with `auto`,
@@ -39,9 +52,11 @@ the same lease (see `crates/demi-daemon/ATTACH.md`).
 - The inbox handles ACP's simple single-select string enum, boolean confirm,
   string input/editor, and permission-option forms. Arbitrary multi-property
   forms and multi-select questions are not implemented in this M1 surface.
-- Shell/workspace operations, dispatch forms, commands, help/keymap
-  configuration, notifications, queue-cancel-via-second-Ctrl+C, and M2
-  directors/limits/notification behavior remain deferred.
+- Shell/workspace operations, dispatch forms, command palette, keymap
+  configuration, desktop notifications and kitty title badges,
+  queue-cancel-via-second-Ctrl+C, and M2 directors/limits remain deferred.
+  `?` opens the in-product help overlay outside the input; the footer shows
+  `q quit` only while the agents pane is focused.
 - `$EDITOR` is parsed as an argv command and run as a child while the terminal
   is suspended. Clipboard yanks use `arboard`; failures are shown in the UI.
   Terminal state (raw mode, alternate screen, mouse capture, and kitty keyboard

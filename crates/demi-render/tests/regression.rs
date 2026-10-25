@@ -40,7 +40,6 @@ fn fixture_widths_including_tiny_and_zero_are_physical_rows() {
             for expanded in [false, true] {
                 if expanded {
                     v.expanded = v.items.iter().map(|i| i.id).collect();
-                    v.show_thinking = true;
                 }
                 physical(v.layout(width), width);
                 if width == 0 {
@@ -154,12 +153,13 @@ fn words_are_not_broken_just_because_inline_styles_change() {
 fn terminal_buffer_rows_and_hit_map_agree_with_scroll() {
     let mut v = TranscriptView::new(fixtures::dense());
     v.layout(100);
-    assert_eq!(v.hit(1), None); // explicit item separator
-    assert_eq!(v.hit(5), Some(Hit::Tool(5)));
-    assert!(v.click(5));
+    assert_eq!(v.hit(0), Some(Hit::Item(1)));
+    assert_eq!(v.hit(1), Some(Hit::Tool(2))); // no separator rows
+    assert_eq!(v.hit(4), Some(Hit::Tool(5)));
+    assert!(v.click(4));
     v.layout(100);
-    assert_eq!(v.hit(6), Some(Hit::Tool(5))); // body hits its tool too
-    v.scroll = 5;
+    assert_eq!(v.hit(5), Some(Hit::Tool(5))); // body hits its tool too
+    v.scroll = 4;
     let rows = v.visible(4).to_vec();
     let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 4)).unwrap();
     terminal
@@ -208,7 +208,6 @@ fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
         let mut f = TranscriptView::new(items);
         f.expanded = v.expanded.clone();
         f.focused = v.focused;
-        f.show_thinking = v.show_thinking;
         plain(f.layout(width))
     }
     let mut v = TranscriptView::new(fixtures::dense());
@@ -231,7 +230,7 @@ fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
         match step {
             0 => v.toggle(tool),
             1 => v.focused = Some(tool),
-            2 => v.show_thinking = !v.show_thinking,
+            2 => v.expanded.clear(),
             3 => v.focused = None,
             4 => v.toggle(tool),
             _ => v.items.truncate(1),
@@ -447,7 +446,14 @@ fn diff_counts_colours_noop_new_file_and_missing_newline() {
     assert!(demi_render::diff::diff_lines("x.rs", Some("a\n"), "a\n", 40).is_empty());
     let rows = demi_render::diff::diff_lines("x.rs", Some("let a = 1;"), "let a = 2;\n", 40);
     assert!(plain(&rows).contains("No newline at end of file"));
-    assert!(rows.iter().any(|l| l.style.bg.is_some()));
+    let gutter = |sign: &str| {
+        rows.iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.content == sign)
+            .and_then(|s| s.style.fg)
+    };
+    assert_eq!(gutter("-"), Some(Color::Red));
+    assert_eq!(gutter("+"), Some(Color::Green));
     physical(
         &demi_render::diff::diff_lines("new.rs", None, "fn main() {}\n", 2),
         2,
@@ -477,4 +483,92 @@ fn every_collapsed_tool_is_one_row_and_long_body_notices_fit() {
             }
         }
     }
+}
+
+#[test]
+fn items_stack_without_blank_separator_rows() {
+    let mut v = TranscriptView::new(fixtures::dense());
+    let rows = v.layout(100).to_vec();
+    assert!(rows.iter().all(|r| r.width() > 0), "{}", plain(&rows));
+    let mut v = TranscriptView::new(fixtures::pi());
+    v.layout(80);
+    let firsts: Vec<usize> = (0..v.layout(80).len())
+        .filter(|&y| y == 0 || v.hit(y) != v.hit(y - 1))
+        .collect();
+    assert_eq!(firsts.len(), v.items.len());
+    for y in firsts.into_iter().skip(1) {
+        assert!(v.layout(80)[y - 1].width() > 0, "blank row before {y}");
+    }
+}
+
+#[test]
+fn thinking_is_a_one_row_expandable_tool_style_row() {
+    let mut v = TranscriptView::new(fixtures::pi());
+    let rows = plain(v.layout(60))
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows[1],
+        "thinking The user mentions an off-by-one. I should read the…"
+    );
+    assert_eq!(rows[2], "Let me look at the file first.");
+    assert_eq!(v.hit(1), Some(Hit::Tool(2)));
+    v.focus_step(true, 30);
+    assert_eq!(v.focused, Some(2));
+    v.toggle_focused();
+    let rows = plain(v.layout(60));
+    assert!(
+        rows.contains("\n  The user mentions an off-by-one."),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("\n  first, then edit the loop bound."),
+        "{rows}"
+    );
+    assert_eq!(v.hit(3), Some(Hit::Tool(2)));
+    assert!(v.click(1));
+    assert!(!v.expanded.contains(&2));
+    let redacted = demi_render::tool::thinking_lines("secret", true, 30, true, false);
+    assert!(!plain(&redacted).contains("secret"));
+}
+
+/// The palette follows the terminal: no RGB colour anywhere and no background at all, so
+/// text keeps the terminal's own background on light and dark themes.
+#[test]
+fn rendered_rows_use_terminal_palette_colours_and_no_backgrounds() {
+    for make in [fixtures::pi, fixtures::claude, fixtures::dense] {
+        let mut v = TranscriptView::new(make());
+        v.expanded = v.items.iter().map(|i| i.id).collect();
+        v.focused = Some(2);
+        for row in v.layout(100) {
+            for style in std::iter::once(row.style).chain(row.spans.iter().map(|s| s.style)) {
+                assert!(style.bg.is_none(), "background in {row:?}");
+                assert!(!matches!(style.fg, Some(Color::Rgb(..))), "RGB in {row:?}");
+            }
+        }
+    }
+    let code = demi_render::highlight::highlight("fn main() { let x = \"s\"; } // c\n", "rs");
+    let foregrounds: Vec<_> = code.iter().flatten().filter_map(|s| s.style.fg).collect();
+    assert!(
+        foregrounds.iter().any(|color| matches!(
+            color,
+            Color::Black
+                | Color::Red
+                | Color::Green
+                | Color::Yellow
+                | Color::Blue
+                | Color::Magenta
+                | Color::Cyan
+                | Color::Gray
+                | Color::Indexed(_)
+        )),
+        "expected ANSI palette colors, got {foregrounds:?}"
+    );
+    assert!(
+        foregrounds
+            .iter()
+            .all(|color| !matches!(color, Color::Rgb(..))),
+        "RGB foregrounds: {foregrounds:?}"
+    );
 }

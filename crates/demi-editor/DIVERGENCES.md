@@ -26,7 +26,7 @@ Source links below refer to the pinned tag:
 | --- | --- |
 | T08, D01 | `r B` keeps the block cursor on the replaced grapheme, not one char to its right. `replace` builds one transaction over the selections and exits Select, without an insert-mode cursor step ([commands.rs 1689–1730](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L1689-L1730)). |
 | T11, R25, D02, D03 | `w` selects through the word-start **boundary**; its head is exclusive and its cursor is the preceding grapheme. On `alpha beta`, the first `w` selects `alpha `, cursor column 5. On `foo, bar` or `foo\nbar`, it selects `foo`, cursor column 2, stopping before punctuation/newline rather than skipping it. Select mode keeps the original anchor; Normal word motion reanchors on each command. See the core/command word-motion links above. |
-| T09, T10 | `$` is Demi's alias for Helix `gl`: the last grapheme **before** the newline, not the newline or EOF. To test newline deletion/joining, T09 now uses `$l` before `d`. T10's cursor is column 34, not 35 ([goto_line_end_impl, 807–820](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L807-L820)). |
+| T09, T10 | Helix `gl` goes to the last grapheme **before** the newline, not the newline or EOF. To test newline deletion/joining, T09 now uses `gll` before `d`. S6's `0`/`$` keys are not Helix and are not bound; T10 uses `gh`/`gl`. T10's cursor is column 34, not 35 ([goto_line_end_impl, 807–820](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L807-L820)). |
 | T12 | `ge` goes to column zero of the last non-phantom line, not the end of the buffer ([goto_last_line_impl, 3821–3846](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L3821-L3846)). |
 | T13, T14 | `gw` skips the current word, alternates forward/backward candidates, skips one-grapheme words, and selects the **whole** target word. Its cursor lands on the word's last grapheme, not the label's first char. At the start of `the dog goes`, labels are `the aag abes`; `ab` selects `goes` ([jump_to_label/jump_to_word, 6640–6827](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L6640-L6827)). |
 | R10, R11, R17, H05, H07 | A nonempty selection is not synonymous with Select **mode**. `x`, `miw`, `C` and `,` retain Normal mode. `>`/`<` exit Select. R17's mapped selection excludes the first newly inserted indent but includes the later line's indent: transactions map existing endpoints, not a new whole-line selection ([extend_line_impl, 2693–2729](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L2693-L2729), [indent/unindent, 4856–4914](https://github.com/helix-editor/helix/blob/25.07.1/helix-term/src/commands.rs#L4856-L4914)). |
@@ -77,7 +77,8 @@ is involved.
   `ExternalEditor`; Escape in Normal returns `Escape`; unclaimed keys return
   `Ignored`. These are host intents, never I/O.
 - `/` enters Insert and inserts a literal slash for harness slash commands;
-  it does not open Helix's search prompt. `0` and `$` alias `gh` and `gl`.
+  it does not open Helix's search prompt. There are no vim aliases: use
+  `gh`/`gl` (or Home/End), not `0`/`$`.
 - `y` returns `Yank(String)` for the host to copy. Multiple fragments are
   joined with LF. There is no clipboard I/O, register UI or `p`/`P` paste
   command; `d`/`c` do not perform a system-clipboard yank.

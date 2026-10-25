@@ -1,13 +1,9 @@
- Call ask_user_question once with one single-choice question 'Which color?'
- options 'red','blue'. Then reply with the answer only.
-
+› Call ask_user_question once with one single-choice question 'Which color?'
+  options 'red','blue'. Then reply with the answer only.
 ask_user_question ✓  → User has answered your questions: "Which color?"="green"…
-
 green
-
- Call ask_user_question once with one MULTI-select question (multiSelect true)
- 'Which fruits?' options 'apple','pear','plum'. Then reply with the answer only.
-
+› Call ask_user_question once with one MULTI-select question (multiSelect true)
+  'Which fruits?' options 'apple','pear','plum'. Then reply with the answer
+  only.
 ask_user_question ✓  → User has answered your questions: "Which fruits?"="apple…
-
 apple, plum

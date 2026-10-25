@@ -166,6 +166,46 @@ pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// A thinking block as a tool-style row: `thinking <first words…>`, with the full text as its
+/// expanded body.
+pub fn thinking_lines(
+    text: &str,
+    redacted: bool,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let text = if redacted { "(redacted)" } else { text };
+    let gist = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut head = truncate(
+        Line::from(vec![
+            Span::from("thinking").bold().italic(),
+            " ".into(),
+            Span::from(gist).dim().italic(),
+        ]),
+        width,
+    );
+    if focused {
+        head = head.style(Style::new().reversed());
+    }
+    let mut v = vec![head];
+    if expanded {
+        let indent = width.saturating_sub(1).min(2);
+        v.extend(
+            text.lines()
+                .flat_map(|l| wrap_line(Line::from(l.to_string()).dim().italic(), width - indent))
+                .map(|mut l| {
+                    l.spans.insert(0, Span::raw(" ".repeat(indent)));
+                    l
+                }),
+        );
+    }
+    v
+}
+
 pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();

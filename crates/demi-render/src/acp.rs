@@ -9,7 +9,7 @@ use demi_protocol::acp::{
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::meta::{DemiMeta, ExtraToolKind};
 
-use crate::model::{Block, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
+use crate::model::{Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
 
 fn text(b: &ContentBlock) -> String {
     match b {
@@ -100,13 +100,11 @@ fn tool(t: &ToolCall) -> Tool {
 fn body(u: &SessionUpdate) -> ItemBody {
     match u {
         SessionUpdate::UserMessageChunk(c) => ItemBody::User(text(&c.content)),
-        SessionUpdate::AgentMessageChunk(c) => {
-            ItemBody::Assistant(vec![Block::Text(text(&c.content))])
-        }
-        SessionUpdate::AgentThoughtChunk(c) => ItemBody::Assistant(vec![Block::Thinking {
+        SessionUpdate::AgentMessageChunk(c) => ItemBody::Assistant(text(&c.content)),
+        SessionUpdate::AgentThoughtChunk(c) => ItemBody::Thinking {
             text: text(&c.content),
             redacted: false,
-        }]),
+        },
         SessionUpdate::ToolCall(t) => ItemBody::Tool(tool(t)),
         SessionUpdate::Plan(p) => {
             let md: Vec<String> = p
@@ -121,7 +119,7 @@ fn body(u: &SessionUpdate) -> ItemBody {
                     format!("- {mark} {}", e.content)
                 })
                 .collect();
-            ItemBody::Assistant(vec![Block::Text(md.join("\n"))])
+            ItemBody::Assistant(md.join("\n"))
         }
         SessionUpdate::Notice(n) => ItemBody::Notice {
             level: match n.severity {

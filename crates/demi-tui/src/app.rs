@@ -127,6 +127,11 @@ struct App {
     hydrated: Option<TranscriptResult>,
     dirty: bool,
     leader: bool,
+    help: bool,
+    /// Open requests already seen; `None` until the first snapshot, so
+    /// questions that were open at startup do not ring.
+    known_requests: Option<HashSet<RequestId>>,
+    bell: bool,
     connected: bool,
     status: String,
     last_poll: Instant,
@@ -170,6 +175,9 @@ impl Default for App {
             hydrated: None,
             dirty: true,
             leader: false,
+            help: false,
+            known_requests: None,
+            bell: false,
             connected: false,
             status: "Connecting to demid…".into(),
             last_poll: Instant::now() - POLL_INTERVAL,
@@ -215,6 +223,13 @@ impl App {
                 self.status = "Foreground command returned; confirming with demid…".into();
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
+            }
+            if std::mem::take(&mut self.bell) {
+                let backend = terminal.backend_mut();
+                backend
+                    .write_all(b"\x07")
+                    .and_then(|()| Write::flush(backend))
+                    .map_err(|e| format!("ring bell: {e}"))?;
             }
             if self.dirty {
                 terminal
@@ -335,6 +350,12 @@ impl App {
                     || snapshot.reconnected
                     || self.agents != snapshot.agents
                     || self.requests != snapshot.requests;
+                let ids: HashSet<RequestId> =
+                    snapshot.requests.iter().map(|r| r.id.clone()).collect();
+                if let Some(known) = &self.known_requests {
+                    self.bell |= ids.iter().any(|id| !known.contains(id));
+                }
+                self.known_requests = Some(ids);
                 self.connected = true;
                 self.agents = snapshot.agents;
                 self.requests = snapshot.requests;
@@ -541,6 +562,16 @@ impl App {
             return None;
         }
 
+        if self.help {
+            if matches!(
+                key.code,
+                CrosstermKeyCode::Esc | CrosstermKeyCode::Enter | CrosstermKeyCode::Char('?' | 'q')
+            ) {
+                self.help = false;
+            }
+            return None;
+        }
+
         if self.focus == Focus::Inbox {
             self.inbox_key(key);
             return None;
@@ -569,9 +600,9 @@ impl App {
             CrosstermKeyCode::BackTab => self.cycle_focus(true),
             CrosstermKeyCode::Char(' ') => {
                 self.leader = true;
-                self.status =
-                    "Leader: a attach · r inbox · d dispatch (not available) · ? help".into();
+                self.status = "Leader: a attach · r inbox · ? help".into();
             }
+            CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
             CrosstermKeyCode::Char('r') => self.open_inbox(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
@@ -593,11 +624,11 @@ impl App {
                 None
             }
             CrosstermKeyCode::Char('d') => {
-                self.status = "TUI dispatch form is not part of this ticket".into();
+                self.status = "Dispatch from the terminal: `demi dispatch`".into();
                 None
             }
             CrosstermKeyCode::Char('?') => {
-                self.status = "j/k agents · J/K needs input · tab panes · ,/. tools · enter expand · i input · r inbox · ctrl+c interrupt · q quit".into();
+                self.help = true;
                 None
             }
             CrosstermKeyCode::Esc => None,
@@ -644,9 +675,6 @@ impl App {
                 self.transcript.focus_step(false, h);
             }
             CrosstermKeyCode::Enter => self.transcript.toggle_focused(),
-            CrosstermKeyCode::Char('t') => {
-                self.transcript.show_thinking = !self.transcript.show_thinking
-            }
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
             _ => {}
         }
@@ -705,6 +733,9 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.help {
+            return;
+        }
         if self.focus == Focus::Input {
             self.editor.paste(text);
             self.editor_revision += 1;
@@ -715,6 +746,9 @@ impl App {
     }
 
     fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        if self.help {
+            return;
+        }
         match kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                 if self.tree_rect.contains(Position::new(x, y)) {
@@ -904,8 +938,10 @@ impl App {
             return;
         }
         let Some(form) = self.selected_form() else {
-            if key.code == CrosstermKeyCode::Esc {
-                self.focus = self.prior_focus;
+            match key.code {
+                CrosstermKeyCode::Esc => self.focus = self.prior_focus,
+                CrosstermKeyCode::Char('?') => self.help = true,
+                _ => {}
             }
             return;
         };
@@ -937,6 +973,7 @@ impl App {
                     Err(error) => self.status = format!("Clipboard unavailable: {error}"),
                 },
                 Outcome::Handled => {}
+                Outcome::Ignored if key.code == CrosstermKeyCode::Char('?') => self.help = true,
                 Outcome::Ignored if key.code == CrosstermKeyCode::Tab => {
                     self.focus = self.prior_focus
                 }
@@ -967,6 +1004,7 @@ impl App {
                 self.choice_index = 1;
                 self.answer_inbox(false);
             }
+            CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Enter => self.answer_inbox(false),
             _ => {}
         }
@@ -1024,7 +1062,7 @@ impl App {
                 .push(agent);
         }
         for agents in children.values_mut() {
-            agents.sort_by(|a, b| a.name.cmp(&b.name));
+            agents.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         }
         let mut out = Vec::with_capacity(self.agents.len());
         let mut visited = HashSet::new();
@@ -1136,17 +1174,32 @@ impl App {
             self.draw_tree(frame, tree_area);
         }
         self.draw_agent(frame, right_area);
-        let footer_line = if self.connected {
-            format!("{}  ·  {}  ·  q quit", self.status, self.focus_label())
-        } else {
-            format!("{}  ·  q quit", self.status)
+        let mut footer_line = self.status.clone();
+        if self.connected {
+            footer_line += &format!("  ·  {}", self.focus_label());
+        }
+        let typing = match self.focus {
+            Focus::Input => self.editor.mode() == demi_editor::Mode::Insert,
+            Focus::Inbox => {
+                self.inbox_editor_active() && self.inbox_editor.mode() == demi_editor::Mode::Insert
+            }
+            _ => false,
         };
+        if !typing {
+            footer_line += "  ·  ? help";
+        }
+        if self.focus == Focus::Tree {
+            footer_line += " · q quit";
+        }
         frame.render_widget(
             Paragraph::new(footer_line).style(Style::default().fg(Color::DarkGray)),
             footer,
         );
         if self.focus == Focus::Inbox {
             self.draw_inbox(frame, area);
+        }
+        if self.help {
+            draw_help(frame, area);
         }
     }
 
@@ -1242,37 +1295,19 @@ impl App {
                 } else {
                     "·"
                 };
-                let name = format!(
-                    "{}{} {}",
-                    "  ".repeat(agent.depth as usize),
+                let selected = self.selected.as_ref() == Some(&agent.id);
+                let tool = if selected {
+                    self.transcript.running_tool()
+                } else {
+                    None
+                };
+                ListItem::new(tree_row(
+                    agent,
                     disclosure,
-                    agent.name
-                );
-                let state = format!(
-                    "{} {}",
-                    status_glyph(agent),
-                    lifecycle_name(&agent.lifecycle)
-                );
-                let requests = if agent.open_requests > 0 {
-                    format!(" ?{}", agent.open_requests)
-                } else {
-                    String::new()
-                };
-                let style = if self.selected.as_ref() == Some(&agent.id) {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else if matches!(agent.lifecycle, Lifecycle::Parked | Lifecycle::Exited) {
-                    Style::default().fg(Color::DarkGray)
-                } else {
-                    Style::default()
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(name, style),
-                    Span::raw("  "),
-                    Span::styled(state, lifecycle_style(&agent.lifecycle)),
-                    Span::styled(requests, Style::default().fg(Color::Yellow)),
-                ]))
+                    tool,
+                    selected,
+                    inner.width as usize,
+                ))
             })
             .collect();
         frame.render_widget(List::new(items).block(block), area);
@@ -1390,7 +1425,7 @@ impl App {
     fn draw_transcript(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let focused = self.focus == Focus::Transcript;
         let block = Block::default()
-            .title(" Transcript · ,/. tool · enter expand · t thinking ")
+            .title(" Transcript · ,/. row · enter expand ")
             .borders(Borders::ALL)
             .border_style(if focused {
                 Color::Cyan
@@ -1814,6 +1849,258 @@ fn status_name(status: RunStatus) -> &'static str {
         RunStatus::Retrying => "retrying",
         RunStatus::RateLimited => "rate limited",
         RunStatus::Error => "error",
+    }
+}
+
+/// One tree row: keep a recognizable name and selection before optional
+/// activity detail. Open questions, cost and context are retained before a
+/// long status/tool name is allowed to consume their space.
+fn tree_row(
+    agent: &AgentRow,
+    disclosure: &str,
+    tool: Option<&str>,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
+    let live = matches!(agent.lifecycle, Lifecycle::Running | Lifecycle::Starting);
+    let (word, word_style) = if live {
+        let word = match (agent.status, tool, &agent.last_activity) {
+            (RunStatus::Tool, Some(tool), _) => tool.to_owned(),
+            (RunStatus::Thinking | RunStatus::Tool, _, Some(activity)) => activity.summary.clone(),
+            (status, _, _) => status_name(status).to_owned(),
+        };
+        (word, status_style(agent.status))
+    } else {
+        (
+            lifecycle_name(&agent.lifecycle),
+            lifecycle_style(&agent.lifecycle),
+        )
+    };
+    let usage = agent.usage.as_ref();
+    let percent = usage
+        .and_then(|u| u.context.as_ref()?.percent)
+        .map(|p| Span::styled(format!(" {p:.0}%"), Style::default().dim()));
+    let cost = usage
+        .and_then(|u| u.cost_usd)
+        .map(|cost| Span::styled(format!(" {}", dollars(cost)), Style::default().dim()));
+    let requests = (agent.open_requests > 0).then(|| {
+        Span::styled(
+            format!(" ?{}", agent.open_requests),
+            Style::default().fg(Color::Yellow).bold(),
+        )
+    });
+
+    // Identity wins over optional metadata; keep the glyph and question badge
+    // alongside it, reducing indentation first when the row is tight.
+    let name_width = Line::from(agent.name.as_str()).width();
+    let fixed_width = 4 + requests.as_ref().map_or(0, Span::width);
+    let min_name_width = name_width.min(width.saturating_sub(fixed_width)).max(1);
+    let indent_width = (agent.depth as usize)
+        .saturating_mul(2)
+        .min(width.saturating_sub(min_name_width.saturating_add(fixed_width)));
+    let prefix = format!("{}{} ", " ".repeat(indent_width), disclosure);
+    let full_name = format!("{prefix}{}", agent.name);
+    let name_floor = Span::raw(prefix.clone()).width() + min_name_width;
+    let meta_budget = width.saturating_sub(name_floor.saturating_add(1));
+
+    // After the name, prioritize questions, cost and context over activity
+    // prose. The glyph still conveys state when its word does not fit.
+    let glyph = Span::raw(status_glyph(agent).to_owned());
+    let mut used = glyph.width();
+    let include_requests = requests
+        .as_ref()
+        .is_some_and(|span| used + span.width() <= meta_budget);
+    if include_requests {
+        used += requests.as_ref().unwrap().width();
+    }
+    let include_cost = cost
+        .as_ref()
+        .is_some_and(|span| used + span.width() <= meta_budget);
+    if include_cost {
+        used += cost.as_ref().unwrap().width();
+    }
+    let include_percent = percent
+        .as_ref()
+        .is_some_and(|span| used + span.width() <= meta_budget);
+    if include_percent {
+        used += percent.as_ref().unwrap().width();
+    }
+    let word_budget = meta_budget.saturating_sub(used.saturating_add(1));
+    let word = (word_budget >= 3).then(|| {
+        demi_render::wrap::truncate(Line::from(Span::styled(word, word_style)), word_budget)
+    });
+
+    let mut meta_spans = vec![glyph];
+    if let Some(word) = word {
+        meta_spans.push(Span::raw(" "));
+        meta_spans.extend(word.spans);
+    }
+    if include_percent {
+        meta_spans.push(percent.unwrap());
+    }
+    if include_cost {
+        meta_spans.push(cost.unwrap());
+    }
+    if include_requests {
+        meta_spans.push(requests.unwrap());
+    }
+    let meta = Line::from(meta_spans);
+    let name_room = width.saturating_sub(meta.width().saturating_add(1));
+    let name = demi_render::wrap::truncate(Line::from(full_name), name_room);
+    let name_style = if selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else if live {
+        Style::default()
+    } else {
+        Style::default().dim()
+    };
+    let pad = width.saturating_sub(name.width() + meta.width()).max(1);
+    let mut spans: Vec<Span<'static>> = name
+        .spans
+        .into_iter()
+        .map(|s| s.patch_style(name_style))
+        .collect();
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(meta.spans);
+    demi_render::wrap::truncate(Line::from(spans), width)
+}
+
+fn dollars(cost: f64) -> String {
+    if cost < 10.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.0}")
+    }
+}
+
+/// Orders names with digit runs compared as numbers: `w2` before `w10`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a, b);
+    loop {
+        let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) else {
+            return a.len().cmp(&b.len());
+        };
+        let ord = if x.is_ascii_digit() && y.is_ascii_digit() {
+            let run = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+            let (na, nb) = (run(a), run(b));
+            let (da, db) = (
+                a[..na].trim_start_matches('0'),
+                b[..nb].trim_start_matches('0'),
+            );
+            let ord = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+            a = &a[na..];
+            b = &b[nb..];
+            ord
+        } else {
+            a = &a[x.len_utf8()..];
+            b = &b[y.len_utf8()..];
+            x.cmp(&y)
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+}
+
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Anywhere (outside typing)",
+        &[
+            ("tab/shift+tab", "next/prev pane"),
+            ("i", "type a message"),
+            ("r", "inbox"),
+            ("?", "this help"),
+            ("ctrl+c", "interrupt agent"),
+            ("space a", "attach to own TUI"),
+            ("space r", "inbox"),
+            ("space d", "dispatch from terminal"),
+            ("q", "quit (agents pane)"),
+        ],
+    ),
+    (
+        "Agents",
+        &[
+            ("j/k", "next/prev agent"),
+            ("J/K", "next/prev needing input"),
+            ("pgup/pgdn", "move 10 agents"),
+            ("enter", "fold/unfold subagents"),
+            ("g", "the director"),
+        ],
+    ),
+    (
+        "Transcript",
+        &[
+            ("j/k, pgup/pgdn", "scroll"),
+            (",/.", "prev/next expandable row"),
+            ("enter/click", "expand/collapse"),
+        ],
+    ),
+    (
+        "Message",
+        &[
+            ("enter", "send"),
+            ("alt+enter", "send follow-up"),
+            ("shift+enter, ctrl+j", "new line"),
+            ("esc", "normal mode / leave input"),
+            ("ctrl+g", "edit in $EDITOR"),
+            ("/", "slash command"),
+        ],
+    ),
+    (
+        "Inbox",
+        &[
+            ("j/k, enter", "choose/answer"),
+            ("y/n", "yes/no"),
+            ("x, ctrl+x", "decline"),
+            ("alt+←/→", "prev/next request"),
+            ("esc", "close"),
+        ],
+    ),
+];
+
+fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect) {
+    let height = 24.min(area.height);
+    let width = 90.min(area.width);
+    let modal = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered().title(" Keys · esc / ? closes ");
+    let inner = block.inner(modal);
+    frame.render_widget(Clear, modal);
+    frame.render_widget(block, modal);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+    let mut lines = [Vec::new(), Vec::new()];
+    for (i, (section, keys)) in HELP.iter().enumerate() {
+        let column = usize::from(i >= 2);
+        lines[column].push(Line::from(*section).bold());
+        for (key, what) in *keys {
+            lines[column].push(Line::from(vec![
+                Span::styled(format!("  {key}  "), Style::default().fg(Color::Cyan)),
+                Span::raw(*what),
+            ]));
+        }
+    }
+    for (area, lines) in columns.iter().zip(lines) {
+        frame.render_widget(Paragraph::new(lines), *area);
+    }
+}
+
+fn status_style(status: RunStatus) -> Style {
+    match status {
+        RunStatus::Idle => Style::default().dim(),
+        RunStatus::Error => Style::default().fg(Color::Red),
+        RunStatus::WaitingInput | RunStatus::RateLimited | RunStatus::Retrying => {
+            Style::default().fg(Color::Yellow)
+        }
+        _ => Style::default().fg(Color::Cyan),
     }
 }
 

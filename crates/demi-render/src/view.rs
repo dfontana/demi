@@ -1,14 +1,15 @@
 //! Transcript layout with per-item line cache, expand/collapse state and row hit-testing.
 //! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
-use crate::model::{Block, Item, ItemBody, ItemId, Level};
-use crate::wrap::wrap_line;
+use crate::model::{Item, ItemBody, ItemId, Level};
+use crate::wrap::{wrap_line, wrap_line_indent};
 use demi_protocol::event::TranscriptEntry;
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
+    /// A tool or thinking row (header or expanded body): these expand.
     Tool(ItemId),
     Item(ItemId),
 }
@@ -19,14 +20,13 @@ struct Placed {
     len: usize,
     tool: bool,
 }
-type Key = (u64, usize, bool, bool, bool); // rev, width, expanded, focused, thinking
+type Key = (u64, usize, bool, bool); // rev, width, expanded, focused
 
 #[derive(Default)]
 pub struct TranscriptView {
     pub items: Vec<Item>,
     pub expanded: HashSet<ItemId>,
     pub focused: Option<ItemId>,
-    pub show_thinking: bool,
     pub scroll: usize,
     cache: HashMap<ItemId, (Key, Vec<Line<'static>>)>,
     /// The entries the items were last built from (see [`Self::sync`]).
@@ -41,51 +41,20 @@ pub struct TranscriptView {
 struct Stamp {
     width: usize,
     focused: Option<ItemId>,
-    thinking: bool,
     expanded: HashSet<ItemId>,
     items: Vec<(ItemId, u64)>,
 }
 
-fn render_item(
-    item: &Item,
-    width: usize,
-    expanded: bool,
-    focused: bool,
-    thinking: bool,
-) -> Vec<Line<'static>> {
+fn render_item(item: &Item, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
     match &item.body {
-        ItemBody::User(text) => {
-            let bg = Style::new().bg(Color::Rgb(52, 53, 65));
-            wrap_line(Line::from(Span::raw(format!(" {text}"))), width)
-                .into_iter()
-                .map(|l| {
-                    let pad = width.saturating_sub(l.width());
-                    let mut l = l;
-                    l.spans.push(Span::raw(" ".repeat(pad)));
-                    l.style(bg)
-                })
-                .collect()
-        }
-        ItemBody::Assistant(blocks) => {
-            let mut out = Vec::new();
-            for (i, b) in blocks.iter().enumerate() {
-                if i > 0 {
-                    out.push(Line::default());
-                }
-                match b {
-                    Block::Text(md) => out.extend(crate::markdown(md, width)),
-                    Block::Thinking { .. } if !thinking => {
-                        out.extend(wrap_line(Line::from("Thinking…".dim().italic()), width))
-                    }
-                    Block::Thinking { text, redacted } => {
-                        let t = if *redacted { "(redacted)" } else { text };
-                        out.extend(t.lines().flat_map(|l| {
-                            wrap_line(Line::from(l.to_string().dim().italic()), width)
-                        }));
-                    }
-                }
-            }
-            out
+        ItemBody::User(text) => wrap_line_indent(
+            Line::from(vec![Span::raw("› "), Span::raw(text.clone())]).bold(),
+            width,
+            Some(2),
+        ),
+        ItemBody::Assistant(md) => crate::markdown(md, width),
+        ItemBody::Thinking { text, redacted } => {
+            crate::tool::thinking_lines(text, *redacted, width, expanded, focused)
         }
         ItemBody::Tool(t) => crate::tool::tool_lines(t, width, expanded, focused),
         ItemBody::Notice { level, text } => {
@@ -148,7 +117,6 @@ impl TranscriptView {
         if self.stamp.as_ref().is_some_and(|stamp| {
             stamp.width == width
                 && stamp.focused == self.focused
-                && stamp.thinking == self.show_thinking
                 && stamp.expanded == self.expanded
                 && stamp.items.len() == self.items.len()
                 && stamp
@@ -162,7 +130,6 @@ impl TranscriptView {
         self.stamp = Some(Stamp {
             width,
             focused: self.focused,
-            thinking: self.show_thinking,
             expanded: self.expanded.clone(),
             items: self.items.iter().map(|item| (item.id, item.rev)).collect(),
         });
@@ -173,26 +140,20 @@ impl TranscriptView {
         if width == 0 {
             return &self.rows;
         }
-        let mut prev_tool = false;
         for item in &self.items {
-            let tool = matches!(item.body, ItemBody::Tool(_));
+            let tool = matches!(item.body, ItemBody::Tool(_) | ItemBody::Thinking { .. });
             let key = (
                 item.rev,
                 width,
                 self.expanded.contains(&item.id),
                 self.focused == Some(item.id),
-                self.show_thinking,
             );
             let entry = self
                 .cache
                 .entry(item.id)
                 .or_insert_with(|| (key, Vec::new()));
             if entry.0 != key || entry.1.is_empty() {
-                *entry = (key, render_item(item, width, key.2, key.3, key.4));
-            }
-            // Consecutive tool rows stack densely; everything else gets a blank separator.
-            if !(self.rows.is_empty() || tool && prev_tool) {
-                self.rows.push(Line::default());
+                *entry = (key, render_item(item, width, key.2, key.3));
             }
             self.placed.push(Placed {
                 id: item.id,
@@ -201,7 +162,6 @@ impl TranscriptView {
                 tool,
             });
             self.rows.extend(entry.1.iter().cloned());
-            prev_tool = tool;
         }
         &self.rows
     }
@@ -233,7 +193,7 @@ impl TranscriptView {
         }
     }
 
-    /// Mouse click: focus + toggle a tool row. Returns whether anything changed.
+    /// Mouse click: focus + toggle a tool or thinking row. Returns whether anything changed.
     pub fn click(&mut self, y: usize) -> bool {
         match self.hit(y) {
             Some(Hit::Tool(id)) => {
@@ -245,7 +205,7 @@ impl TranscriptView {
         }
     }
 
-    /// `,`/`.`: move focus between tool rows and keep the header on screen.
+    /// `,`/`.`: move focus between tool and thinking rows and keep the header on screen.
     pub fn focus_step(&mut self, forward: bool, height: usize) {
         if height == 0 {
             return;
@@ -271,6 +231,16 @@ impl TranscriptView {
                 self.scroll = p.start + 1 - height;
             }
         }
+    }
+
+    /// The name of the latest tool call still running, if any.
+    pub fn running_tool(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match &item.body {
+            ItemBody::Tool(t) if t.status == crate::model::ToolStatus::Running => {
+                Some(t.name.as_str())
+            }
+            _ => None,
+        })
     }
 
     pub fn toggle_focused(&mut self) {

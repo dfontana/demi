@@ -117,6 +117,29 @@ fn x_cancels_choices_but_remains_literal_in_text() {
 }
 
 #[test]
+fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
+    let mut app = app();
+    app.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+
+    for key_event in [
+        code(CrosstermKeyCode::Esc),
+        key('g'),
+        key('h'),
+        key('r'),
+        key('?'),
+        key('Z'),
+    ] {
+        app.key(key_event);
+    }
+
+    assert!(!app.help);
+    assert_eq!(app.focus, Focus::Inbox);
+    assert_eq!(app.inbox_editor.text(), "?efault-A");
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
     for normal in [false, true] {
         let mut app = app();
@@ -547,4 +570,403 @@ fn q_quits_while_attach_prepare_waits() {
     assert!(app.quit);
     let notice = app.exit_notice().unwrap();
     assert!(notice.contains("releasing") && notice.contains("demi attach agent-a"));
+}
+
+fn agent(id: &str, lifecycle: Value, status: &str, extra: Value) -> AgentRow {
+    let mut v = json!({"id":id,"name":id,"role":"worker","depth":0,"harness":"pi","cwd":"/tmp",
+        "lifecycle":lifecycle,"status":status,"openRequests":0,"subagentsRunning":0});
+    v.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(v).unwrap()
+}
+
+fn usage(percent: f32, cost: f64) -> Value {
+    json!({"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"costUsd":cost,"at":1,
+        "context":{"window":200000,"percent":percent}}})
+}
+
+#[test]
+fn tree_rows_preserve_names_selection_and_question_badges_under_metadata_pressure() {
+    let running = json!({"state":"running"});
+    let waiting = agent(
+        "w3",
+        running.clone(),
+        "waiting_input",
+        json!({"openRequests":1,"usage":usage(34.0, 1.23)["usage"].clone()}),
+    );
+    let mut app = App {
+        agents: vec![row("w1"), row("w2"), waiting],
+        selected: Some("w3".into()),
+        connected: true,
+        ..App::default()
+    };
+    for width in [100, 92] {
+        let text = screen(&mut app, width, 28);
+        let (row_index, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.starts_with("│") && line.contains("w3"))
+            .expect("waiting worker name should remain visible in its tree row");
+        assert!(
+            line.contains("34%") && line.contains("$1.23") && line.contains("?1"),
+            "{width} columns: {line}"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let name_column = line[..line.find("w3").unwrap()].chars().count() as u16;
+        assert!(
+            terminal.backend().buffer()[(name_column, row_index as u16)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "selected name must retain its highlight at {width} columns: {line}"
+        );
+    }
+
+    let tool_agent = agent(
+        "w2",
+        running,
+        "tool",
+        json!({"openRequests":1,"usage":usage(34.0, 1.23)["usage"].clone()}),
+    );
+    app.agents = vec![row("w1"), tool_agent, row("w3")];
+    app.selected = Some("w2".into());
+    app.transcript = TranscriptView::new(vec![demi_render::model::Item {
+        id: 0,
+        rev: 0,
+        body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
+            name: "functions.web_search".into(),
+            kind: demi_render::model::ToolKind::Mcp,
+            params: String::new(),
+            status: demi_render::model::ToolStatus::Running,
+            output: vec![],
+            summary: None,
+        }),
+    }]);
+    for width in [100, 92] {
+        let text = screen(&mut app, width, 28);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("│") && line.contains("w2"))
+            .unwrap();
+        assert!(
+            line.contains("?1") && line.contains("34%") && line.contains("$1.23"),
+            "{width} columns: {line}"
+        );
+    }
+}
+
+#[test]
+fn tree_rows_keep_common_prefix_names_distinguishable_before_optional_metadata() {
+    let mut app = App {
+        agents: ["backend-impl", "backend-tests"]
+            .into_iter()
+            .map(|name| {
+                agent(
+                    name,
+                    json!({"state":"running"}),
+                    "waiting_input",
+                    json!({"depth":1,"openRequests":1,"usage":usage(38.0, 1.23)["usage"].clone()}),
+                )
+            })
+            .collect(),
+        selected: Some("backend-tests".into()),
+        connected: true,
+        ..App::default()
+    };
+    for width in [92, 100, 120] {
+        let text = screen(&mut app, width, 28);
+        for name in ["backend-impl", "backend-tests"] {
+            let line = text
+                .lines()
+                .find(|line| line.starts_with('│') && line.contains(name))
+                .unwrap_or_else(|| panic!("{name} missing at {width} columns: {text}"));
+            assert!(line.contains("?1"), "{width} columns: {line}");
+        }
+    }
+}
+
+#[test]
+fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
+    let mut app = app();
+    app.agents = vec![row("w1"), row("w2"), row("w3")];
+    app.selected = Some("w2".into());
+    screen(&mut app, 100, 28);
+    app.help = true;
+    let tree = app.tree_rect;
+    let transcript = app.transcript_inner;
+    app.transcript.scroll = 4;
+
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        tree.x + 2,
+        tree.y + 3,
+    );
+    app.mouse(
+        MouseEventKind::ScrollDown,
+        transcript.x + 1,
+        transcript.y + 1,
+    );
+
+    assert_eq!(app.selected, Some("w2".into()));
+    assert_eq!(app.focus, Focus::Tree);
+    assert_eq!(app.transcript.scroll, 4);
+
+    app.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    let draft = app.inbox_editor.text();
+    app.paste("hidden paste");
+    assert_eq!(app.inbox_editor.text(), draft);
+}
+
+#[test]
+fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
+    let running = json!({"state":"running"});
+    let mut app = App {
+        agents: vec![
+            agent("w10", running.clone(), "idle", usage(12.0, 0.5)),
+            agent(
+                "w2",
+                running.clone(),
+                "waiting_input",
+                json!({"openRequests":2}),
+            ),
+            agent("w1", running.clone(), "tool", usage(34.4, 1.234)),
+            agent("w3", json!({"state":"parked"}), "idle", usage(80.0, 12.5)),
+        ],
+        selected: Some("w1".into()),
+        connected: true,
+        ..App::default()
+    };
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    assert_eq!(names, ["w1", "w2", "w3", "w10"]);
+    let rows = |app: &mut App| -> Vec<String> {
+        screen(app, 100, 10)
+            .lines()
+            .skip(1)
+            .take(4)
+            .map(|l| l.chars().take(33).collect::<String>())
+            .collect()
+    };
+    let text = rows(&mut app);
+    assert!(
+        text[0].contains("w1") && text[0].contains("⚙ tool 34% $1.23"),
+        "{text:?}"
+    );
+    assert!(text[1].contains("? waiting input ?2"), "{text:?}");
+    assert!(text[2].contains("○ parked 80% $12"), "{text:?}");
+    assert!(text[3].contains("○ idle 12% $0.50"), "{text:?}");
+    assert!(!text.iter().any(|l| l.contains("running")), "{text:?}");
+    // The focused agent's running tool replaces the bare "tool".
+    app.transcript = TranscriptView::new(vec![demi_render::model::Item {
+        id: 0,
+        rev: 0,
+        body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
+            name: "bash".into(),
+            kind: demi_render::model::ToolKind::Execute,
+            params: "cargo test".into(),
+            status: demi_render::model::ToolStatus::Running,
+            output: vec![],
+            summary: None,
+        }),
+    }]);
+    assert!(rows(&mut app)[0].contains("⚙ bash 34%"));
+    assert_eq!(natural_cmp("a02b", "a2c"), std::cmp::Ordering::Less);
+    assert_eq!(natural_cmp("w9", "w10"), std::cmp::Ordering::Less);
+}
+
+#[test]
+fn a_new_open_question_rings_once() {
+    let mut app = app();
+    let snapshot = |requests: Vec<InteractionRequest>| {
+        Ok(Snapshot {
+            agents: vec![row("agent-a"), row("agent-b")],
+            requests,
+            reconnected: false,
+        })
+    };
+    // Questions already open when the TUI starts do not ring.
+    app.apply_snapshot(snapshot(vec![text_request("A", "agent-a")]));
+    assert!(!std::mem::take(&mut app.bell));
+    app.apply_snapshot(snapshot(vec![text_request("A", "agent-a")]));
+    assert!(!std::mem::take(&mut app.bell));
+    app.apply_snapshot(snapshot(vec![
+        text_request("A", "agent-a"),
+        text_request("B", "agent-b"),
+    ]));
+    assert!(std::mem::take(&mut app.bell));
+    app.apply_snapshot(Err("gone".into()));
+    app.apply_snapshot(snapshot(vec![text_request("B", "agent-b")]));
+    assert!(!std::mem::take(&mut app.bell));
+}
+
+#[test]
+fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
+    let mut app = app();
+    let text = screen(&mut app, 100, 30);
+    assert!(
+        text.lines().last().unwrap().contains("? help · q quit"),
+        "{text}"
+    );
+    app.key(code(CrosstermKeyCode::Tab));
+    let text = screen(&mut app, 100, 30);
+    assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
+    app.key(key('?'));
+    let text = screen(&mut app, 80, 24);
+    for want in [
+        "Keys",
+        "ctrl+c",
+        "alt+enter",
+        "needing input",
+        "Inbox",
+        "alt+←/→",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    // Pane-local keys are swallowed until the overlay closes.
+    app.key(key('i'));
+    assert!(app.help && app.focus == Focus::Transcript);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help);
+    app.key(key(' '));
+    app.key(key('?'));
+    assert!(app.help);
+    app.key(key('q'));
+    assert!(!app.help && !app.quit);
+    // The input box keeps `?` as text.
+    app.key(key('i'));
+    app.key(key('?'));
+    assert!(!app.help && app.editor.text().ends_with('?'));
+    let text = screen(&mut app, 100, 30);
+    assert!(
+        !text.lines().last().unwrap().ends_with("· ? help"),
+        "{text}"
+    );
+    app.focus = Focus::Inbox;
+    app.key(key('?'));
+    assert!(app.help);
+}
+
+/// A light-terminal check: the whole screen, with every kind of transcript
+/// row and the tree, keeps the terminal's own background. Set
+/// `DEMI_SCREEN_DUMP=1` to print it.
+#[test]
+fn full_screen_uses_the_terminal_background_and_palette() {
+    use demi_render::model::{Item, ItemBody, Tool, ToolKind, ToolOut, ToolStatus};
+    let tool = |name: &str, kind, params: &str, status, output| {
+        ItemBody::Tool(Tool {
+            name: name.into(),
+            kind,
+            params: params.into(),
+            status,
+            output,
+            summary: None,
+        })
+    };
+    let old = "fn range(n: u32) -> Vec<u32> {\n    (0..=n).collect()\n}\n";
+    let bodies = vec![
+        ItemBody::User("Fix the off-by-one in range() and run the tests.".into()),
+        ItemBody::Thinking {
+            text: "The user mentions an off-by-one. Read the file, then fix the bound.".into(),
+            redacted: false,
+        },
+        ItemBody::Assistant("Let me look at `src/range.rs` first.".into()),
+        tool(
+            "read",
+            ToolKind::Read,
+            "src/range.rs",
+            ToolStatus::Done,
+            vec![ToolOut::Text(old.into())],
+        ),
+        tool(
+            "edit",
+            ToolKind::Edit,
+            "src/range.rs",
+            ToolStatus::Done,
+            vec![ToolOut::Diff {
+                path: "src/range.rs".into(),
+                old: Some(old.into()),
+                new: old.replace("0..=n", "0..n"),
+            }],
+        ),
+        tool(
+            "bash",
+            ToolKind::Execute,
+            "cargo test",
+            ToolStatus::Failed,
+            vec![ToolOut::Terminal {
+                text: "error[E0308]: mismatched types".into(),
+                exit_code: Some(101),
+            }],
+        ),
+        tool(
+            "bash",
+            ToolKind::Execute,
+            "cargo test",
+            ToolStatus::Running,
+            vec![],
+        ),
+        ItemBody::Assistant("Fixed the **bound**; the build is running again.".into()),
+    ];
+    let running = json!({"state":"running"});
+    let mut app = App {
+        agents: vec![
+            agent("director", running.clone(), "thinking", usage(41.0, 0.82)),
+            agent("w2", running.clone(), "tool", usage(34.0, 0.31)),
+            agent(
+                "w10",
+                running.clone(),
+                "waiting_input",
+                json!({"openRequests":1}),
+            ),
+            agent("w3", json!({"state":"parked"}), "idle", usage(12.0, 0.05)),
+        ],
+        selected: Some("w2".into()),
+        connected: true,
+        transcript: TranscriptView::new(
+            bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| Item {
+                    id: i as u64,
+                    rev: 0,
+                    body,
+                })
+                .collect(),
+        ),
+        ..App::default()
+    };
+    app.transcript.expanded.insert(4);
+    app.transcript.focused = Some(5);
+    app.status = "Connected".into();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let text = screen(&mut app, 100, 30);
+    if std::env::var_os("DEMI_SCREEN_DUMP").is_some() {
+        println!("{text}");
+    }
+    for want in [
+        "› Fix the off-by-one",
+        "thinking The user mentions",
+        "edit ✓ src/range.rs → +1 -1",
+        "- ",
+        "+ ",
+        "w2",
+        "⚙ bash 34% $0.31",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    for cell in buffer.content() {
+        assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
+        assert!(
+            !matches!(cell.fg, Color::Rgb(..)),
+            "RGB on {:?}",
+            cell.symbol()
+        );
+    }
 }

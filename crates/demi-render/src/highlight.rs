@@ -1,4 +1,8 @@
 //! syntect (selectable onig/fancy backend) + two-face's bat syntax/theme dumps.
+//!
+//! The theme is bat's `ansi`: it names terminal palette slots instead of RGB values, so code
+//! takes the owner's terminal colours and stays legible on light and dark themes alike. A fixed
+//! RGB theme is tuned for one background (the old Base16OceanDark was pale-on-light).
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::sync::LazyLock;
@@ -9,7 +13,7 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 static THEME: LazyLock<Theme> = LazyLock::new(|| {
     two_face::theme::extra()
-        .get(two_face::theme::EmbeddedThemeName::Base16OceanDark)
+        .get(two_face::theme::EmbeddedThemeName::Ansi)
         .clone()
 });
 
@@ -30,6 +34,26 @@ pub fn lang_for_path(path: &str) -> &str {
         .unwrap_or("")
 }
 
+/// bat's encoding for terminal themes: alpha 0 means `r` is a palette index, alpha 1 means the
+/// terminal's default colour.
+fn ansi(c: syntect::highlighting::Color) -> Option<Color> {
+    match c.a {
+        0 => Some(match c.r {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            4 => Color::Blue,
+            5 => Color::Magenta,
+            6 => Color::Cyan,
+            7 => Color::Gray,
+            n => Color::Indexed(n),
+        }),
+        1 => None,
+        _ => Some(Color::Rgb(c.r, c.g, c.b)),
+    }
+}
+
 /// One Vec<Span> per source line; foreground only so callers can lay a diff tint underneath.
 pub fn highlight(src: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
     let Some(syn) = syntax(lang) else {
@@ -45,11 +69,10 @@ pub fn highlight(src: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
             Ok(parts) => parts
                 .into_iter()
                 .map(|(st, t)| {
-                    let mut s = Style::default().fg(Color::Rgb(
-                        st.foreground.r,
-                        st.foreground.g,
-                        st.foreground.b,
-                    ));
+                    let mut s = Style::default();
+                    if let Some(fg) = ansi(st.foreground) {
+                        s = s.fg(fg);
+                    }
                     if st.font_style.contains(FontStyle::BOLD) {
                         s = s.add_modifier(Modifier::BOLD);
                     }

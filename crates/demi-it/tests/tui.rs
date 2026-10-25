@@ -130,7 +130,7 @@ requests = []
 def text_request(id, agent):
     return {'id':id, 'agentId':agent, 'createdAt':1, 'nativeId':id, 'body':{'kind':'elicitation','request':{'mode':'form','sessionId':'s','message':'Compose reply '+id,'requestedSchema':{'type':'object','properties':{'answer':{'type':'string','default':'default-'+id}}}}}}
 if mode == 'inbox': requests = [text_request('A','w1'), text_request('B','w2')]
-if mode == 'cancel': requests = [text_request('B','w2')]
+if mode in ('cancel','inbox-help'): requests = [text_request('B','w2')]
 def connection(c):
     try:
         for line in c.makefile('rb'):
@@ -141,7 +141,8 @@ def connection(c):
                 done.wait(10)
                 return
             if m == 'agents.list':
-                result = [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ['w1','w2']]
+                ids = ['w1','w2','w3'] if mode == 'help-mouse' else ['w1','w2']
+                result = [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ids]
             elif m == 'requests.list': result = list(requests)
             elif m == 'transcript.get': result = {'entries':[], 'cursor':None}
             elif m == 'agents.send':
@@ -336,6 +337,26 @@ try:
             # The completion resets the inbox editor; quit only after it.
             wait_for(lambda: shown('Inbox response accepted'))
             quit_ui()
+        elif mode == 'inbox-help':
+            key(b'r')
+            wait_for(lambda: shown('Compose reply B') and shown('default-B'))
+            # Helix `gh r ?` puts `?` through the pending replace command.
+            # It is not a global help keystroke until the editor ignores it.
+            key(ESC+b'ghr?Z')
+            wait_for(lambda: shown('?efault-B') and not shown('Keys'))
+            assert sent==[] and responses==[], (sent,responses)
+            quit_ui()
+        elif mode == 'help-mouse':
+            key(b'j')
+            wait_for(lambda: shown('w2 Pi'))
+            key(b'?')
+            wait_for(lambda: shown('Keys'))
+            key(b'\x1b[<0;20;4M')
+            assert shown('Keys')
+            key(b'\x03')
+            wait_for(lambda: len(interrupts)==1)
+            assert interrupts[0]['id']=='w2', interrupts
+            quit_ui()
         elif mode == 'attach':
             key(b' a')
             wait_for(lambda: len(begins)==1 and shown("waiting for w1's turn to settle"))
@@ -348,6 +369,20 @@ try:
             wait_for(lambda: (root/'foreground-ran').exists())
             wait_for(lambda: shown('lease retained for demi-w1-L1'))
             assert ends == [{'id':'w1','leaseId':'L1'}], ends
+            quit_ui()
+        elif mode == 'bell':
+            assert shown('? help · q quit'), screen.text()
+            requests.append(text_request('A','w1'))
+            wait_for(lambda: buf.count(b'\x07')==1)
+            polls = calls.count('requests.list')
+            wait_for(lambda: calls.count('requests.list') >= polls+3)
+            assert buf.count(b'\x07')==1, 'rang again for the same question'
+            requests.append(text_request('B','w2'))
+            wait_for(lambda: buf.count(b'\x07')==2)
+            key(b'?')
+            wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
+            key(ESC)
+            wait_for(lambda: not shown('Keys'))
             quit_ui()
         elif mode == 'attach-quit':
             key(b' a')
@@ -396,6 +431,11 @@ fn adversarial_pty(case: &str) {
 }
 
 #[test]
+fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
+    adversarial_pty("bell");
+}
+
+#[test]
 fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() {
     adversarial_pty("paste");
 }
@@ -414,6 +454,15 @@ fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
 #[test]
 fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
     adversarial_pty("cancel");
+}
+
+#[test]
+fn inbox_pending_editor_command_gets_question_mark_before_help() {
+    adversarial_pty("inbox-help");
+}
+#[test]
+fn help_mouse_events_cannot_change_the_selected_interrupt_target() {
+    adversarial_pty("help-mouse");
 }
 
 #[test]

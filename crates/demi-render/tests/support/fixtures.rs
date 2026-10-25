@@ -50,15 +50,13 @@ pub fn pi() -> Vec<Item> {
     use {ToolKind::*, ToolStatus::*};
     items(vec![
         ItemBody::User(s("Fix the off-by-one in `src/range.ts` and run the tests.")),
-        ItemBody::Assistant(vec![
-            Block::Thinking {
-                text: s(
-                    "The user mentions an off-by-one. I should read the file first, then edit the loop bound.",
-                ),
-                redacted: false,
-            },
-            Block::Text(s("Let me look at the file first.")),
-        ]),
+        ItemBody::Thinking {
+            text: s(
+                "The user mentions an off-by-one. I should read the file first, then edit the loop bound.",
+            ),
+            redacted: false,
+        },
+        ItemBody::Assistant(s("Let me look at the file first.")),
         tool(
             "read",
             Read,
@@ -66,9 +64,9 @@ pub fn pi() -> Vec<Item> {
             Done,
             vec![ToolOut::Text(s(RANGE_OLD))],
         ),
-        ItemBody::Assistant(vec![Block::Text(s(
+        ItemBody::Assistant(s(
             "The loop uses `<=`, so `range(3)` yields four items. Fixing:",
-        ))]),
+        )),
         tool(
             "edit",
             Edit,
@@ -90,13 +88,11 @@ pub fn pi() -> Vec<Item> {
                 exit_code: Some(0),
             }],
         ),
-        ItemBody::Assistant(vec![
-            Block::Thinking {
-                text: s("All seven tests pass. Summarise with a table."),
-                redacted: false,
-            },
-            Block::Text(s(FINAL_MD)),
-        ]),
+        ItemBody::Thinking {
+            text: s("All seven tests pass. Summarise with a table."),
+            redacted: false,
+        },
+        ItemBody::Assistant(s(FINAL_MD)),
     ])
 }
 
@@ -105,13 +101,11 @@ pub fn claude() -> Vec<Item> {
     let old = "def greet(name):\n    return f\"Hello {name}\"\n";
     items(vec![
         ItemBody::User(s("Rename the greeting and show me the test output.")),
-        ItemBody::Assistant(vec![
-            Block::Thinking {
-                text: s("Need to edit greet.py then run pytest."),
-                redacted: false,
-            },
-            Block::Text(s("I'll update `greet.py`.")),
-        ]),
+        ItemBody::Thinking {
+            text: s("Need to edit greet.py then run pytest."),
+            redacted: false,
+        },
+        ItemBody::Assistant(s("I'll update `greet.py`.")),
         tool(
             "Edit",
             Edit,
@@ -151,9 +145,9 @@ pub fn claude() -> Vec<Item> {
             Failed,
             vec![ToolOut::Text(s("MCP server 'linear' not connected"))],
         ),
-        ItemBody::Assistant(vec![Block::Text(s(
+        ItemBody::Assistant(s(
             "Renamed and typed `greet`; **1 test passes**. The Linear lookup failed (server offline).",
-        ))]),
+        )),
     ])
 }
 
@@ -279,9 +273,9 @@ pub fn dense() -> Vec<Item> {
             Pending,
             vec![],
         ),
-        ItemBody::Assistant(vec![Block::Text(s(
+        ItemBody::Assistant(s(
             "Build fails on `src/lib.rs:12`; delegated the fix to **w3**.",
-        ))]),
+        )),
     ])
 }
 

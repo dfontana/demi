@@ -19,7 +19,7 @@ fn chars(editor: &mut Editor, text: &str) {
 
 fn normal_at(editor: &mut Editor, column: usize) {
     key(editor, KeyCode::Esc);
-    chars(editor, "0");
+    chars(editor, "gh");
     for _ in 0..column {
         chars(editor, "l");
     }
@@ -259,8 +259,8 @@ fn review_secondary_cursors_cover_wide_graphemes_and_virtual_line_end_cells() {
     for (text, setup, cursor_x, width) in [
         ("界b\n界d", "ggC", 1, 2),
         ("\tab\n\tcd", "ggC", 1, 4),
-        ("ab\ncd", "gg$lC", 3, 1),
-        ("ab\r\ncd", "gg$lC", 3, 1),
+        ("ab\ncd", "gggllC", 3, 1),
+        ("ab\r\ncd", "gggllC", 3, 1),
         ("\n", "ggC", 1, 1),
     ] {
         for suffix in ["", "v", "i"] {

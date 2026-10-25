@@ -18,7 +18,7 @@ Two runs, in this order: the Linux dogfood run, then the real-Mac check (Q28), l
    demi dispatch --isolated --base main --name c "Ask me which of two approaches to take with your ask_user_question tool, then do it"
    ```
    The first command starts the daemon. `demi ls` shows each agent's state and workspace; a dispatch that fails later (bad base, not a repo) still prints success, so check `demi ls` for `failed` and `demi ls --json` for the reason. Without `--isolated`, an agent works in your own checkout. Names can't be reused, even after a failure.
-2. **Watch in the TUI.** Run `demi`. Tree on the left, transcript on the right, input at the bottom. Keys: `j`/`k` move between agents only with the tree focused, `Tab` cycles tree → transcript → input, `,`/`.` move between tools (transcript focused), `Enter` expands a tool, `t` toggles thinking, `i` focuses input (Enter sends, Alt+Enter queues a follow-up), `Ctrl+C` interrupts the selected agent, `r` opens the inbox, `Space` then `?` shows help as one status line (cut off in a narrow terminal), `q` quits from the tree. Send a steer to one busy agent.
+2. **Watch in the TUI.** Run `demi`. Tree on the left, transcript on the right, input at the bottom. Tree rows show activity/status, context %, cost and open-question count when available; numeric name runs sort naturally (`w2` before `w10`). A newly opened question rings the terminal bell once. Keys: `j`/`k` move between agents only with the tree focused, `Tab` cycles tree → transcript → input, `,`/`.` move between tool and thinking rows (transcript focused), `Enter` or a click expands/collapses the focused row, `i` focuses input (Enter sends, Alt+Enter queues a follow-up), `Ctrl+C` interrupts the selected agent, `r` opens the inbox, `?` opens the help overlay outside the input, and `q` quits only from the tree. Send a steer to one busy agent.
 3. **Close the terminal** while at least one agent is working — close the window, not `q`. Agents keep running under their shims and the daemon.
 4. **Reopen** a terminal and run `demi`. Every agent should be there with its transcript intact, and busy ones still streaming.
 5. **Answer the question.** Agent `c`'s question shows in the inbox (`r` in the TUI, or `demi inbox` then `demi answer <id> <value>`; the CLI needs the full request id and the exact option label, so the TUI is easier). Inside the inbox, `j`/`k` choose, `Enter` answers, `Ctrl+X` cancels. The agent should continue.
@@ -30,12 +30,10 @@ Also worth trying if you have time: `demi daemon restart` mid-turn; a slow `$EDI
 
 ## Known M1 limits you will notice
 
-- The TUI polls full transcripts four times a second; its CPU use grows with transcript length (around half a core on a few hundred entries).
-- Tree rows show "running" for idle agents and no context or cost; select the agent and read its header.
+- The TUI still polls full transcripts four times a second; its CPU use grows with transcript length (around half a core on a few hundred entries).
 - `Ctrl+C` drops any queued steers and follow-ups instead of returning them to the input box.
 - A crashed Pi shows as `exited` with no reason. Check `~/.local/state/demi/agents/<id>/stderr.*.log`.
-- No bell or notification when an agent asks a question; watch for `?N` in the tree.
-- Dark palette only; on a light terminal your own messages may be hard to read.
+- The TUI rings BEL for newly opened questions, but does not send desktop notifications or set a kitty title badge. Questions already open when the TUI starts do not ring. The deterministic palette regression checks that the tested screen leaves backgrounds at the terminal default and avoids RGB foregrounds; no visual light-terminal or real-Mac run has been done.
 - No live transcript while attached; it catches up after you exit Pi. After an attach, older history from before a Pi compaction may disappear from Demi's view.
 - Restarting the daemon while `demi attach` waits for a turn ends that turn and parks the agent.
 - The TUI can't stop, park or resume an agent or show a workspace diff; use the CLI and jj.

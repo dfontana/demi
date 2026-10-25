@@ -51,9 +51,9 @@ fn press(ed: &mut Editor, keys: &str) -> Vec<Outcome> {
     parse(keys).into_iter().map(|k| ed.handle_key(k)).collect()
 }
 
-/// Pi `moveToCol`: `0` then `l` × n (after entering Normal).
+/// Pi `moveToCol`, in Helix keys: `gh` then `l` × n (after entering Normal).
 fn col(n: usize) -> String {
-    format!("<esc>0{}", "l".repeat(n))
+    format!("<esc>gh{}", "l".repeat(n))
 }
 
 #[test]
@@ -335,9 +335,9 @@ fn t08_r_replaces_char_without_insert_helix_cursor() {
 fn t09_d_at_line_end_joins_lines() {
     let ed = check(
         "alpha beta gamma\nzeta eta theta iota kappa",
-        // gl/$ stops on the last non-newline grapheme. Explicitly select
+        // gl stops on the last non-newline grapheme. Explicitly select
         // the newline before deleting (commands::goto_line_end_impl).
-        "<esc>gg$ld",
+        "<esc>ggglld",
         "alpha beta gammazeta eta theta iota kappa",
         (0, 16),
         Mode::Normal,
@@ -350,10 +350,10 @@ fn t09_d_at_line_end_joins_lines() {
 }
 
 #[test]
-fn t10_zero_and_dollar_are_logical_on_wrapped_line() {
+fn t10_gh_and_gl_are_logical_on_wrapped_line() {
     let mut ed = check(
         "alpha beta gamma delta epsilon zeta",
-        "<esc>gg$",
+        "<esc>gggl",
         "alpha beta gamma delta epsilon zeta",
         (0, 34),
         Mode::Normal,
@@ -363,8 +363,17 @@ fn t10_zero_and_dollar_are_logical_on_wrapped_line() {
         render_body(&ed, W),
         ["alpha beta gamma delta epsilon", "zeta"]
     );
-    press(&mut ed, "0");
+    press(&mut ed, "gh");
     assert_eq!(ed.cursor(), (0, 0));
+}
+
+#[test]
+fn vim_line_aliases_are_not_bound() {
+    let mut ed = Editor::new("alpha beta");
+    press(&mut ed, "<esc>ghll");
+    assert_eq!(press(&mut ed, "0$"), [Outcome::Ignored, Outcome::Ignored]);
+    assert_eq!(ed.cursor(), (0, 2));
+    assert_eq!(ed.text(), "alpha beta");
 }
 
 #[test]
@@ -455,7 +464,7 @@ fn r02_escape_insert_to_normal_keeps_cursor() {
 fn r03_escape_select_to_normal() {
     check(
         "hello",
-        "<esc>0vll<esc>",
+        "<esc>ghvll<esc>",
         "hello",
         (0, 2),
         Mode::Normal,
@@ -474,7 +483,7 @@ fn r04_escape_in_normal_goes_to_host() {
 fn r05_i_inserts_before_selection() {
     check(
         "hello world",
-        "<esc>0vllliX",
+        "<esc>ghvllliX",
         "Xhello world",
         (0, 1),
         Mode::Insert,
@@ -485,7 +494,7 @@ fn r05_i_inserts_before_selection() {
 fn r06_a_appends_after_selection() {
     check(
         "hello world",
-        "<esc>0vllllaX",
+        "<esc>ghvllllaX",
         "helloX world",
         (0, 6),
         Mode::Insert,
@@ -494,7 +503,7 @@ fn r06_a_appends_after_selection() {
 }
 #[test]
 fn r07_a_appends_after_cursor() {
-    check("abc", "<esc>0aX", "aXbc", (0, 2), Mode::Insert, None);
+    check("abc", "<esc>ghaX", "aXbc", (0, 2), Mode::Insert, None);
 }
 #[test]
 fn r08_o_opens_below() {
@@ -554,7 +563,7 @@ fn r12_x_then_d_deletes_line() {
 #[test]
 fn r13_y_yanks_selection_and_returns_to_normal() {
     let mut ed = Editor::new("hello world");
-    let out = press(&mut ed, "<esc>0vllllly");
+    let out = press(&mut ed, "<esc>ghvllllly");
     assert_eq!(out.last(), Some(&Outcome::Yank("hello ".into())));
     assert_eq!(ed.mode(), Mode::Normal);
 }
@@ -562,7 +571,7 @@ fn r13_y_yanks_selection_and_returns_to_normal() {
 fn r14_y_in_normal_yanks_the_block_cursor() {
     let mut ed = Editor::new("hello");
     assert_eq!(
-        press(&mut ed, "<esc>0y").last(),
+        press(&mut ed, "<esc>ghy").last(),
         Some(&Outcome::Yank("h".into()))
     );
 }
@@ -572,7 +581,7 @@ fn r15_indent_cursor_line() {
 }
 #[test]
 fn r16_unindent_up_to_two_spaces() {
-    check("    a", "<esc>0<lt>", "  a", (0, 0), Mode::Normal, None);
+    check("    a", "<esc>gh<lt>", "  a", (0, 0), Mode::Normal, None);
 }
 #[test]
 fn r17_indent_selected_lines() {
@@ -589,7 +598,7 @@ fn r17_indent_selected_lines() {
 fn r18_star_sets_search_from_selection_without_moving() {
     check(
         "foo bar foo baz",
-        "<esc>0miw*",
+        "<esc>ghmiw*",
         "foo bar foo baz",
         (0, 2),
         Mode::Normal,
@@ -600,7 +609,7 @@ fn r18_star_sets_search_from_selection_without_moving() {
 fn r19_n_wraps() {
     check(
         "foo bar foo baz",
-        "<esc>0miw*nn",
+        "<esc>ghmiw*nn",
         "foo bar foo baz",
         (0, 2),
         Mode::Normal,
@@ -611,7 +620,7 @@ fn r19_n_wraps() {
 fn r20_big_n_goes_back() {
     check(
         "foo bar foo baz",
-        "<esc>0miw*nN",
+        "<esc>ghmiw*nN",
         "foo bar foo baz",
         (0, 2),
         Mode::Normal,
@@ -622,7 +631,7 @@ fn r20_big_n_goes_back() {
 fn r21_star_is_word_bounded() {
     check(
         "foo food foo",
-        "<esc>0miw*n",
+        "<esc>ghmiw*n",
         "foo food foo",
         (0, 11),
         Mode::Normal,
@@ -649,7 +658,7 @@ fn r23_slash_enters_insert_with_slash() {
 fn r24_select_mode_label_counts_chars() {
     let ed = check(
         "hello",
-        "<esc>0vl",
+        "<esc>ghvl",
         "hello",
         (0, 1),
         Mode::Select,
@@ -661,7 +670,7 @@ fn r24_select_mode_label_counts_chars() {
 fn r25_select_mode_w_extends() {
     check(
         "alpha beta",
-        "<esc>0vw",
+        "<esc>ghvw",
         "alpha beta",
         (0, 5),
         Mode::Select,
@@ -683,7 +692,7 @@ fn r26_j_k_move_lines() {
 }
 #[test]
 fn r27_unknown_g_suffix_ignored() {
-    check("abc", "<esc>0gz", "abc", (0, 0), Mode::Normal, None);
+    check("abc", "<esc>ghgz", "abc", (0, 0), Mode::Normal, None);
 }
 #[test]
 fn r28_submit_keys() {
@@ -737,7 +746,7 @@ fn r32_prompt_escape_cancels() {
 
 #[test]
 fn h01_undo_redo() {
-    let mut ed = check("abc", "<esc>0du", "abc", (0, 0), Mode::Normal, None);
+    let mut ed = check("abc", "<esc>ghdu", "abc", (0, 0), Mode::Normal, None);
     press(&mut ed, "U");
     assert_eq!(ed.text(), "bc");
 }
@@ -771,7 +780,7 @@ fn h04_s_all_matches_then_change() {
 fn h05_match_inside_word() {
     check(
         "foo bar",
-        "<esc>0llllmiw",
+        "<esc>ghllllmiw",
         "foo bar",
         (0, 6),
         Mode::Normal,
@@ -789,7 +798,14 @@ fn h07_keep_primary() {
 }
 #[test]
 fn h08_r_in_select_replaces_every_grapheme() {
-    check("abc", "<esc>0vlrx", "xxc", (0, 1), Mode::Normal, Some("xx"));
+    check(
+        "abc",
+        "<esc>ghvlrx",
+        "xxc",
+        (0, 1),
+        Mode::Normal,
+        Some("xx"),
+    );
 }
 
 // ── D: previously ignored Pi cases, now Helix expectations ────────────────
@@ -809,7 +825,7 @@ fn d01_replace_keeps_cursor_on_the_replaced_char() {
 fn d02_word_motion_stops_before_punctuation() {
     check(
         "foo, bar",
-        "<esc>0w",
+        "<esc>ghw",
         "foo, bar",
         (0, 2),
         Mode::Normal,
@@ -831,7 +847,7 @@ fn d03_word_motion_stops_before_newline() {
 fn r33_j_from_line_end_clamps_like_pi() {
     check(
         "abcdef\nab\nx",
-        "<esc>gg$j",
+        "<esc>ggglj",
         "abcdef\nab\nx",
         (1, 2),
         Mode::Normal,
@@ -842,7 +858,7 @@ fn r33_j_from_line_end_clamps_like_pi() {
 fn d05_v_y_yanks_one_grapheme() {
     let mut ed = Editor::new("abc");
     assert_eq!(
-        press(&mut ed, "<esc>0vy").last(),
+        press(&mut ed, "<esc>ghvy").last(),
         Some(&Outcome::Yank("a".into()))
     );
 }
@@ -850,7 +866,7 @@ fn d05_v_y_yanks_one_grapheme() {
 fn d06_previous_search_starts_before_the_selection() {
     check(
         "foo bar foo baz",
-        "<esc>0miw*n*N",
+        "<esc>ghmiw*n*N",
         "foo bar foo baz",
         (0, 2),
         Mode::Normal,
@@ -906,10 +922,10 @@ fn normal_char_motion_collapses_but_select_motion_extends() {
 }
 
 #[test]
-fn dollar_d_deletes_last_character_not_newline() {
+fn gl_d_deletes_last_character_not_newline() {
     check(
         "one\ntwo",
-        "<esc>gg$d",
+        "<esc>gggld",
         "on\ntwo",
         (0, 2),
         Mode::Normal,
@@ -983,7 +999,7 @@ fn copy_selection_skips_lines_too_short_for_its_columns() {
 fn vertical_motion_remembers_display_column_on_short_lines() {
     check(
         "abcdef\nx\nuvwxyz",
-        "<esc>gg$jj",
+        "<esc>gggljj",
         "abcdef\nx\nuvwxyz",
         (2, 5),
         Mode::Normal,

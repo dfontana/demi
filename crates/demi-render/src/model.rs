@@ -3,10 +3,6 @@
 use std::path::PathBuf;
 
 pub type ItemId = u64;
-pub enum Block {
-    Text(String),
-    Thinking { text: String, redacted: bool },
-}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolKind {
     Read,
@@ -57,7 +53,13 @@ pub enum Level {
 }
 pub enum ItemBody {
     User(String),
-    Assistant(Vec<Block>),
+    /// Markdown.
+    Assistant(String),
+    /// Collapsed to one tool-style row; expands like a tool.
+    Thinking {
+        text: String,
+        redacted: bool,
+    },
     Tool(Tool),
     /// Harness or Demi notices, compaction markers.
     Notice {

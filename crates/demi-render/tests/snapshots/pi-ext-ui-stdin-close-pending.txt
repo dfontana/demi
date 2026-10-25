@@ -1,5 +1,4 @@
- Call the ask_user_question tool exactly once to ask me one single-choice
- question: 'Which color?' with options 'red' and 'blue'. Then reply with the
- chosen color only.
-
+› Call the ask_user_question tool exactly once to ask me one single-choice
+  question: 'Which color?' with options 'red' and 'blue'. Then reply with the
+  chosen color only.
 ask_user_question ◐  → …
