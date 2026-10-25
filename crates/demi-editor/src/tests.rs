@@ -56,6 +56,61 @@ fn col(n: usize) -> String {
     format!("<esc>0{}", "l".repeat(n))
 }
 
+#[test]
+fn literal_paste_is_atomic_mode_independent_and_never_dispatches_keys() {
+    let payload = "%diINJECTED\n\r\u{1b}[31m表🙂";
+    for mode in [Mode::Insert, Mode::Normal, Mode::Select] {
+        let mut ed = Editor::new("original");
+        if mode != Mode::Insert {
+            press(&mut ed, "<esc>%");
+            ed.mode = mode;
+        }
+        ed.paste(payload);
+        assert_eq!(ed.mode(), mode);
+        assert_eq!(ed.text(), if mode == Mode::Insert {
+            format!("original{payload}")
+        } else { payload.to_owned() });
+        ed.undo_redo(true);
+        assert_eq!(ed.text(), "original");
+        ed.undo_redo(false);
+        assert!(ed.text().ends_with(payload));
+    }
+}
+
+#[test]
+fn literal_paste_cancels_pending_commands_and_isolates_undo_from_typing() {
+    let mut ed = Editor::new("");
+    press(&mut ed, "before");
+    ed.paste("\n pasted\n");
+    press(&mut ed, "after<esc>u");
+    assert_eq!(ed.text(), "before\n pasted\n");
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), "before");
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), "");
+    press(&mut ed, "r");
+    ed.paste("literal");
+    assert!(matches!(ed.pending, super::Pending::None));
+    assert_eq!(ed.text(), "literal");
+}
+
+#[test]
+fn literal_paste_replaces_all_selections_and_preserves_private_sentinel() {
+    use helix_core::{Range, Selection};
+    let mut ed = Editor::new("a表c🙂e\r");
+    ed.mode = Mode::Select;
+    ed.set_sel(Selection::new(vec![Range::new(1, 2), Range::new(3, 4)].into(), 1));
+    ed.paste("\nQ\r");
+    assert_eq!(ed.text(), "a\nQ\rc\nQ\re\r");
+    assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
+    ed.undo_redo(true);
+    assert_eq!(ed.text(), "a表c🙂e\r");
+    ed.mode = Mode::Insert;
+    ed.paste("X");
+    assert_eq!(ed.text(), "aX表cX🙂e\r");
+}
+
 const W: usize = 32;
 const WRAPPED: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
 

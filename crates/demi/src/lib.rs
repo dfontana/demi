@@ -138,8 +138,7 @@ pub fn main(args: Vec<String>) -> i32 {
 fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
     match cmd {
         None | Some(Cmd::Tui) => {
-            let mut host = TuiHost::new(paths.clone());
-            demi_tui::run(&mut host)
+            demi_tui::run(TuiHost::new(paths.clone()))
         }
         Some(Cmd::Daemon { action: None }) => {
             demi_daemon::Config::from_env().and_then(demi_daemon::run)
@@ -163,6 +162,7 @@ struct TuiHost {
     paths: Paths,
     client: Option<Client>,
     reconnected: bool,
+    pending_attach: Option<(AgentId, String)>,
 }
 
 impl TuiHost {
@@ -171,6 +171,7 @@ impl TuiHost {
             paths,
             client: None,
             reconnected: false,
+            pending_attach: None,
         }
     }
 
@@ -230,15 +231,50 @@ impl demi_tui::Host for TuiHost {
         Ok(())
     }
 
-    fn host_action(&mut self, action: demi_tui::HostAction) -> Result<()> {
+    fn prepare_action(&mut self, action: demi_tui::HostAction) -> Result<demi_tui::ForegroundAction> {
         match action {
             demi_tui::HostAction::Attach(id) => {
                 if self.client.is_none() {
-                    self.client = Some(Client::connect(&self.paths).map_err(|e| e.to_string())?);
+                    self.client = Some(Client::connect(&self.paths)?);
                 }
-                attach::run(self.client.as_mut().expect("connected"), &id, false)
-                    .map_err(|e| e.to_string())
+                // attach.begin may wait for a busy turn. It runs on the host
+                // worker, never while the UI owns a suspended terminal.
+                let begin = self.client.as_mut().expect("connected").attach_begin(&id, false)?;
+                let lease_id = begin.get("leaseId").and_then(Value::as_str)
+                    .ok_or_else(|| "attach.begin response did not include a leaseId".to_owned())?
+                    .to_owned();
+                self.pending_attach = Some((id, lease_id));
+                let result = match serde_json::from_value::<demi_protocol::attach::AttachResult>(begin) {
+                    Ok(result) => result,
+                    Err(error) => return self.finish_action(Err(format!("invalid attach.begin: {error}")))
+                        .map(|()| Box::new(|| Ok(())) as demi_tui::ForegroundAction),
+                };
+                Ok(Box::new(move || {
+                    let (program, args) = result.argv.split_first()
+                        .filter(|(program, _)| !program.is_empty())
+                        .ok_or_else(|| "attach.begin returned an empty command argv".to_owned())?;
+                    let mut command = std::process::Command::new(program);
+                    command.args(args).current_dir(&result.cwd).envs(&result.env);
+                    for key in &result.unset_env { command.env_remove(key); }
+                    let status = command.status().map_err(|e| format!("run attach command: {e}"))?;
+                    if status.success() { Ok(()) } else { Err(format!("attach command exited: {status}")) }
+                }))
             }
+        }
+    }
+
+    fn finish_action(&mut self, result: Result<()>) -> Result<()> {
+        let Some((id, lease_id)) = self.pending_attach.take() else { return result; };
+        let end = self.client.as_mut().ok_or_else(|| "attach transport disconnected".to_owned())?
+            .attach_end(&id, &lease_id).and_then(|value| {
+                serde_json::from_value::<demi_protocol::attach::AttachStatus>(value)
+                    .map_err(|e| format!("invalid attach.end response: {e}"))
+            });
+        match (result, end) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(error), Ok(_)) => Err(error),
+            (Ok(()), Err(error)) => Err(format!("attach.end did not confirm lease: {error}")),
+            (Err(error), Err(end)) => Err(format!("{error}; attach.end also failed: {end}")),
         }
     }
 }

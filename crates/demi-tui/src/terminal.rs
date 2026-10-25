@@ -6,12 +6,13 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -36,8 +37,8 @@ fn restore_terminal() {
         out,
         PopKeyboardEnhancementFlags,
         DisableMouseCapture,
-        LeaveAlternateScreen,
-        Clear(ClearType::All)
+        DisableBracketedPaste,
+        LeaveAlternateScreen
     );
     let _ = disable_raw_mode();
     let _ = out.flush();
@@ -51,6 +52,7 @@ fn initialize_terminal() -> io::Result<()> {
         out,
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableBracketedPaste,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES

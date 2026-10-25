@@ -112,6 +112,202 @@ impl Drop for World {
     }
 }
 
+// These adversarial PTYs use only a disposable Unix socket, never a real
+// daemon/harness. The peer deliberately accepts requests without replying.
+const ADVERSARIAL_PTY: &str = r#"
+import fcntl, json, os, pathlib, pty, select, signal, socket, struct, sys, termios, threading, time
+binary, mode = os.environ['DEMI_BIN'], os.environ['PTY_CASE']
+root = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(str(root / 'demid.sock'))
+listener.listen()
+listener.settimeout(.1)
+done, release = threading.Event(), threading.Event()
+sent, responses, interrupts, calls, connections = [], [], [], [], []
+requests = []
+def text_request(id, agent):
+    return {'id':id, 'agentId':agent, 'createdAt':1, 'nativeId':id, 'body':{'kind':'elicitation','request':{'mode':'form','sessionId':'s','message':'Compose reply '+id,'requestedSchema':{'type':'object','properties':{'answer':{'type':'string','default':'default-'+id}}}}}}
+if mode == 'inbox': requests = [text_request('A','w1'), text_request('B','w2')]
+if mode == 'cancel': requests = [text_request('B','w2')]
+def connection(c):
+    try:
+        for line in c.makefile('rb'):
+            req = json.loads(line)
+            m = req['method']
+            calls.append(m)
+            if mode == 'hung':
+                done.wait(10)
+                return
+            if m == 'agents.list':
+                result = [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ['w1','w2']]
+            elif m == 'requests.list': result = list(requests)
+            elif m == 'transcript.get': result = {'entries':[], 'cursor':None}
+            elif m == 'agents.send':
+                sent.append(req['params'])
+                if mode == 'pending': release.wait(10)
+                result = None
+            elif m == 'agents.interrupt':
+                interrupts.append(req['params'])
+                result = None
+            elif m == 'requests.respond':
+                responses.append(req['params'])
+                requests[:] = [r for r in requests if r['id'] != req['params']['requestId']]
+                result = None
+            else: result = None
+            c.sendall((json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result})+'\n').encode())
+    except (OSError, ValueError): pass
+def serve():
+    while not done.is_set():
+        try: c, _ = listener.accept()
+        except socket.timeout: continue
+        except OSError: break
+        connections.append(c)
+        threading.Thread(target=connection,args=(c,),daemon=True).start()
+threading.Thread(target=serve,daemon=True).start()
+pid, fd = pty.fork()
+if pid == 0: os.execve(binary,[binary],os.environ.copy())
+fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
+buf, status = bytearray(), None
+def collect(duration=.15):
+    end = time.monotonic()+duration
+    while time.monotonic()<end:
+        readable, _, _ = select.select([fd],[],[],.02)
+        if readable:
+            try: data = os.read(fd,65536)
+            except OSError: break
+            if not data: break
+            buf.extend(data)
+def wait_for(predicate, timeout=4):
+    end = time.monotonic()+timeout
+    while not predicate():
+        collect(.03)
+        assert time.monotonic()<end, ('condition timed out',mode,bytes(buf[-800:]),calls,sent,responses)
+def key(data, delay=.15):
+    os.write(fd,data)
+    collect(delay)
+def paste(data): key(b'\x1b[200~'+data+b'\x1b[201~')
+def quit_ui():
+    key(b'\x1b'); key(b'\x1b'); key(b'q')
+def wait_exit():
+    global status
+    end = time.monotonic()+2
+    while time.monotonic()<end:
+        got, st = os.waitpid(pid,os.WNOHANG)
+        if got:
+            status = st
+            collect(.1)
+            assert os.WIFEXITED(st) and os.WEXITSTATUS(st)==0, st
+            attrs = termios.tcgetattr(fd)
+            assert attrs[3] & termios.ICANON and attrs[3] & termios.ECHO
+            assert b'\x1b[?2004l' in buf and b'\x1b[?1049l' in buf
+            assert b'\x1b[?1049l\x1b[2J' not in buf, 'normal screen was erased'
+            return
+        collect(.02)
+    raise AssertionError('q did not exit promptly while host was stalled')
+try:
+    wait_for(lambda: b'\x1b[?2004h' in buf)
+    if mode == 'hung':
+        wait_for(lambda: 'hello' in calls)
+        key(b'q',.05)
+        wait_exit()
+    else:
+        wait_for(lambda: b'w1' in buf and calls.count('transcript.get')>=1)
+        if mode == 'paste':
+            key(b'iPRIVATE DRAFT'); key(b'\x1b')
+            paste(b'%diINJECTED\r\nq')
+            collect(.4)
+            assert sent == [], sent
+            # No full redraw or terminal traffic at 35 ms idle cadence.
+            collect(.4)
+            before = len(buf)
+            collect(.55)
+            assert len(buf)==before, 'idle frontend kept drawing'
+            quit_ui()
+        elif mode == 'pending':
+            key(b'ioriginal\r')
+            wait_for(lambda: len(sent)==1)
+            key(b' new draft\r')
+            assert len(sent)==1, sent
+            release.set()
+            wait_for(lambda: b'Message accepted' in buf)
+            key(b'\r')
+            wait_for(lambda: len(sent)==2)
+            assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
+            quit_ui()
+        elif mode == 'inbox':
+            key(b'r')
+            wait_for(lambda: b'Compose reply A' in buf)
+            paste(b' DRAFT FOR A')
+            # A disappears between polls; B must start with its own fresh draft.
+            requests[:] = [text_request('B','w2')]
+            wait_for(lambda: b'Compose reply B' in buf)
+            mark = len(buf)
+            key(b'\x07',.35) # external $EDITOR=true
+            after = bytes(buf[mark:])
+            assert b'\x1b[?1049h' in after, after
+            redraw = after.rsplit(b'\x1b[?1049h',1)[1]
+            assert b'Compose reply B' in redraw and b'Inbox' in redraw, redraw
+            key(b'\r')
+            wait_for(lambda: len(responses)==1)
+            assert responses[0]['requestId']=='B', responses
+            assert responses[0]['response']['response']['content']['answer']=='default-B', responses
+            quit_ui()
+        elif mode == 'cancel':
+            key(b'r[]x')
+            key(b'\x03')
+            wait_for(lambda: len(interrupts)==1)
+            assert interrupts[0]['id']=='w2', interrupts
+            assert responses==[], responses
+            key(b'\x18')
+            wait_for(lambda: len(responses)==1)
+            assert responses[0]['requestId']=='B' and responses[0]['response']['response']['action']=='cancel', responses
+            quit_ui()
+        wait_exit()
+finally:
+    release.set(); done.set()
+    if status is None:
+        try: os.kill(pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(pid,0)
+    for c in connections:
+        try: c.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        c.close()
+    listener.close(); os.close(fd)
+"#;
+
+fn adversarial_pty(case: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new("python3")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", tmp.path())
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("DEMI_RUNTIME_DIR", tmp.path().join("rt"))
+        .env("DEMI_BIN", BIN)
+        .env("PTY_CASE", case)
+        .env("EDITOR", "true")
+        .env("TERM", "xterm-256color")
+        .args(["-c", ADVERSARIAL_PTY])
+        .output().expect("Python standard-library PTY required");
+    assert!(output.status.success(), "{case}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() { adversarial_pty("paste"); }
+#[test]
+fn hung_daemon_still_allows_q_and_restores_raw_mode() { adversarial_pty("hung"); }
+#[test]
+fn pending_send_keeps_new_draft_and_never_duplicates() { adversarial_pty("pending"); }
+#[test]
+fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() { adversarial_pty("inbox"); }
+#[test]
+fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() { adversarial_pty("cancel"); }
+
 #[test]
 fn tui_sends_from_editor_and_restores_the_terminal() {
     let world = World::new();

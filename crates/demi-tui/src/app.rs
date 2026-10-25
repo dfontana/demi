@@ -23,6 +23,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
 use crate::terminal::{TerminalGuard, with_terminal_suspended};
+use crate::worker::{Completion, Work, Worker};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const EVENT_POLL: Duration = Duration::from_millis(35);
@@ -53,10 +54,16 @@ pub trait Host {
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
     fn interrupt(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
-    /// Called while the terminal is suspended. Hosts may implement attach
-    /// here once their lease API is ready; the TUI makes no API assumptions.
-    fn host_action(&mut self, action: HostAction) -> Result<(), String>;
+    /// Prepare off the UI thread, including any wait for a handoff. Only the
+    /// returned interactive foreground command runs with the terminal suspended.
+    fn prepare_action(&mut self, action: HostAction) -> Result<ForegroundAction, String>;
+    /// Finish off the UI thread (e.g. lease notification RPC), without retries.
+    fn finish_action(&mut self, result: Result<(), String>) -> Result<(), String> {
+        result
+    }
 }
+
+pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>; 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -80,7 +87,20 @@ struct App {
     collapsed: HashSet<AgentId>,
     tree_scroll: usize,
     inbox_index: usize,
+    inbox_request: Option<RequestId>,
+    inbox_scroll: usize,
+    prompt_scroll: u16,
     choice_index: usize,
+    choice_scroll: usize,
+    switcher_start: usize,
+    editor_revision: u64,
+    inbox_revision: u64,
+    pending: Option<Work>,
+    busy: bool,
+    mutation_pending: bool,
+    hydrate_due: bool,
+    hydrated: Option<TranscriptResult>,
+    dirty: bool,
     leader: bool,
     connected: bool,
     status: String,
@@ -108,7 +128,20 @@ impl Default for App {
             collapsed: HashSet::new(),
             tree_scroll: 0,
             inbox_index: 0,
+            inbox_request: None,
+            inbox_scroll: 0,
+            prompt_scroll: 0,
             choice_index: 0,
+            choice_scroll: 0,
+            switcher_start: 0,
+            editor_revision: 0,
+            inbox_revision: 0,
+            pending: None,
+            busy: false,
+            mutation_pending: false,
+            hydrate_due: false,
+            hydrated: None,
+            dirty: true,
             leader: false,
             connected: false,
             status: "Connecting to demid…".into(),
@@ -124,36 +157,39 @@ impl Default for App {
 
 /// Run the TUI until `q` is pressed in the tree. A normal quit never stops
 /// agents; the daemon and shims continue independently.
-pub fn run(host: &mut impl Host) -> Result<(), String> {
+pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
     let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup: {e}"))?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| format!("terminal backend: {e}"))?;
 
+    let worker = Worker::start(host)?;
     let mut app = App::default();
     loop {
-        if app.last_poll.elapsed() >= POLL_INTERVAL {
-            app.refresh(host);
+        if let Some(action) = app.pump(&worker) {
+            let result = with_terminal_suspended(action)
+                .map_err(|e| format!("suspend terminal: {e}"))?;
+            app.pending = Some(Work::Finish(result));
+            app.dirty = true;
+            terminal.clear().map_err(|e| format!("redraw after host action: {e}"))?;
         }
-        terminal
-            .draw(|frame| app.draw(frame))
-            .map_err(|e| format!("draw TUI: {e}"))?;
+        if app.dirty {
+            terminal.draw(|frame| app.draw(frame))
+                .map_err(|e| format!("draw TUI: {e}"))?;
+            app.dirty = false;
+        }
 
         if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
             continue;
         }
         let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
+        app.dirty = true;
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                let action = app.key(host, key);
-                if let Some(action) = action {
-                    let result = with_terminal_suspended(|| host.host_action(action))
-                        .map_err(|e| format!("suspend terminal: {e}"))?;
-                    app.report(result.map(|()| "Host action returned".to_owned()));
-                    terminal
-                        .clear()
-                        .map_err(|e| format!("redraw after host action: {e}"))?;
-                } else if app.quit {
+                if let Some(action) = app.key(key) {
+                    app.queue(Work::Prepare(action));
+                }
+                if app.quit {
                     break;
                 } else if app.redraw_after_external {
                     app.redraw_after_external = false;
@@ -190,13 +226,14 @@ fn prewarm_common_syntax() {
 }
 
 impl App {
-    fn refresh(&mut self, host: &mut impl Host) {
-        self.last_poll = Instant::now();
+    fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
         let previously_connected = self.connected;
-        match host.snapshot() {
+        match result {
             Ok(mut snapshot) => {
                 snapshot.requests.sort_by_key(|r| r.created_at);
                 let rehydrate = !previously_connected || snapshot.reconnected;
+                self.dirty |= !previously_connected || snapshot.reconnected
+                    || self.agents != snapshot.agents || self.requests != snapshot.requests;
                 self.connected = true;
                 self.agents = snapshot.agents;
                 self.requests = snapshot.requests;
@@ -210,52 +247,132 @@ impl App {
                 self.clamp_tree_scroll();
                 self.clamp_inbox();
                 if rehydrate {
-                    self.transcript = TranscriptView::default();
-                    self.transcript_agent = None;
-                    self.cursor = None;
+                    self.reset_transcript();
                     self.status = "Connected; transcript rehydrated".into();
                 }
-                self.hydrate_focused(host, rehydrate);
+                self.hydrate_due = true;
             }
             Err(error) => {
+                let status = format!("Disconnected: {error}; retrying reads…");
+                self.dirty |= self.connected || self.status != status;
                 self.connected = false;
-                self.status = format!("Disconnected: {error}; retrying…");
+                self.status = status;
             }
         }
     }
 
-    fn hydrate_focused(&mut self, host: &mut impl Host, force: bool) {
-        let Some(id) = self.selected.clone() else {
-            self.transcript = TranscriptView::default();
-            self.transcript_agent = None;
-            self.cursor = None;
+    fn reset_transcript(&mut self) {
+        self.transcript = TranscriptView::default();
+        self.transcript_agent = None;
+        self.cursor = None;
+        self.hydrated = None;
+        self.previous_transcript_max = 0;
+        self.dirty = true;
+    }
+
+    fn queue(&mut self, work: Work) {
+        if self.mutation_pending {
+            self.status = "Action pending; not sent again. Draft retained.".into();
             return;
-        };
-        let changed_focus = self.transcript_agent.as_ref() != Some(&id);
-        if force || changed_focus {
-            self.transcript = TranscriptView::default();
-            self.transcript_agent = Some(id.clone());
-            self.cursor = None;
         }
-        // The daemon's subscribe ring is intentionally bounded. Fetching the
-        // full reducer snapshot at a bounded 4 Hz avoids dropping intermediate
-        // chunk updates while keeping this client independent of push I/O.
-        match host.hydrate(&id) {
-            Ok(TranscriptResult { entries, cursor }) => {
-                self.transcript.sync(&entries);
-                self.cursor = cursor;
-            }
-            Err(error) => {
-                self.status = format!("Transcript refresh failed: {error}");
-            }
-        }
+        self.pending = Some(work);
+        self.mutation_pending = true;
+        self.status = "Action pending; draft retained until confirmed".into();
     }
 
-    fn key(&mut self, host: &mut impl Host, key: KeyEvent) -> Option<HostAction> {
+    fn pump(&mut self, worker: &Worker) -> Option<ForegroundAction> {
+        if let Ok(reply) = worker.replies.try_recv() {
+            self.busy = false;
+            if let Some(action) = self.complete(reply) {
+                return Some(action);
+            }
+        }
+        if self.transcript_agent != self.selected {
+            self.reset_transcript();
+            self.transcript_agent = self.selected.clone();
+            self.hydrate_due = self.selected.is_some();
+        }
+        if self.busy { return None; }
+        let work = if let Some(work) = self.pending.take() {
+            Some(work)
+        } else if self.mutation_pending {
+            None
+        } else if self.hydrate_due && self.selected.is_some() {
+            self.hydrate_due = false;
+            self.selected.clone().map(Work::Hydrate)
+        } else if self.last_poll.elapsed() >= POLL_INTERVAL {
+            self.last_poll = Instant::now();
+            Some(Work::Snapshot)
+        } else {
+            None
+        };
+        if let Some(work) = work {
+            match worker.commands.try_send(work) {
+                Ok(()) => self.busy = true,
+                Err(error) => {
+                    self.mutation_pending = false;
+                    self.report(Err(format!("Host worker unavailable: {error}")));
+                }
+            }
+        }
+        None
+    }
+
+    fn complete(&mut self, reply: Completion) -> Option<ForegroundAction> {
+        match reply {
+            Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::Hydrated(id, result) if self.selected.as_ref() == Some(&id) => {
+                match result {
+                    Ok(result) => {
+                        if self.hydrated.as_ref() != Some(&result) {
+                            self.transcript.sync(&result.entries);
+                            self.cursor = result.cursor;
+                            self.hydrated = Some(result);
+                            self.dirty = true;
+                        }
+                    }
+                    Err(error) => self.report(Err(format!("Transcript refresh: {error}"))),
+                }
+            }
+            Completion::Hydrated(_, _) => {}
+            Completion::Sent { revision, result } => {
+                self.mutation_pending = false;
+                if result.is_ok() && revision == self.editor_revision {
+                    self.editor.clear();
+                    self.editor_revision += 1;
+                }
+                self.report(result.map(|()| "Message accepted".into()));
+            }
+            Completion::Responded { id, revision, result } => {
+                self.mutation_pending = false;
+                if result.is_ok() && self.inbox_request.as_ref() == Some(&id)
+                    && revision == self.inbox_revision {
+                    self.inbox_editor.clear();
+                    self.inbox_revision += 1;
+                }
+                self.report(result.map(|()| "Inbox response accepted".into()));
+            }
+            Completion::Interrupted(result) | Completion::Finished(result) => {
+                self.mutation_pending = false;
+                self.report(result.map(|()| "Action confirmed".into()));
+            }
+            Completion::Prepared(Ok(action)) => return Some(action),
+            Completion::Prepared(Err(error)) => {
+                self.mutation_pending = false;
+                self.report(Err(error));
+            }
+        }
+        None
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
         {
-            if let Some(id) = self.selected.clone() {
-                self.report(host.interrupt(&id).map(|()| "Interrupt requested".into()));
+            let target = if self.focus == Focus::Inbox {
+                self.requests.get(self.inbox_index).map(|r| r.agent_id.clone())
+            } else { self.selected.clone() };
+            if let Some(id) = target {
+                self.queue(Work::Interrupt(id));
             } else {
                 self.status = "No focused agent to interrupt".into();
             }
@@ -263,7 +380,7 @@ impl App {
         }
 
         if self.focus == Focus::Inbox {
-            self.inbox_key(host, key);
+            self.inbox_key(key);
             return None;
         }
 
@@ -273,43 +390,31 @@ impl App {
         }
 
         if self.focus != Focus::Input {
-            match key.code {
-                CrosstermKeyCode::Tab => {
-                    self.cycle_focus(false);
-                    return None;
-                }
-                CrosstermKeyCode::BackTab => {
-                    self.cycle_focus(true);
-                    return None;
-                }
-                CrosstermKeyCode::Char(' ') => {
-                    self.leader = true;
-                    self.status =
-                        "Leader: a attach · r inbox · d dispatch (not available) · ? help".into();
-                    return None;
-                }
-                CrosstermKeyCode::Char('i') => {
-                    self.focus = Focus::Input;
-                    return None;
-                }
-                CrosstermKeyCode::Char('r') => {
-                    self.open_inbox();
-                    return None;
-                }
-                CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => {
-                    self.quit = true;
-                    return None;
-                }
-                _ => {}
-            }
+            if self.shared_key(key) { return None; }
         }
 
         match self.focus {
             Focus::Tree => self.tree_key(key),
             Focus::Transcript => self.transcript_key(key),
-            Focus::Input => self.input_key(host, key),
+            Focus::Input => self.input_key(key),
             Focus::Inbox => unreachable!(),
         }
+    }
+
+    fn shared_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            CrosstermKeyCode::Tab => self.cycle_focus(false),
+            CrosstermKeyCode::BackTab => self.cycle_focus(true),
+            CrosstermKeyCode::Char(' ') => {
+                self.leader = true;
+                self.status = "Leader: a attach · r inbox · d dispatch (not available) · ? help".into();
+            }
+            CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
+            CrosstermKeyCode::Char('r') => self.open_inbox(),
+            CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
+            _ => return false,
+        }
+        true
     }
 
     fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
@@ -347,8 +452,8 @@ impl App {
             CrosstermKeyCode::Char('J') => self.jump_needing_input(true),
             CrosstermKeyCode::Char('K') => self.jump_needing_input(false),
             CrosstermKeyCode::Enter => self.toggle_tree_row(),
-            CrosstermKeyCode::PageUp => self.tree_scroll = self.tree_scroll.saturating_sub(10),
-            CrosstermKeyCode::PageDown => self.tree_scroll = self.tree_scroll.saturating_add(10),
+            CrosstermKeyCode::PageUp => self.move_tree(-10),
+            CrosstermKeyCode::PageDown => self.move_tree(10),
             CrosstermKeyCode::Char('g') => self.focus_director(),
             _ => {}
         }
@@ -385,9 +490,10 @@ impl App {
         None
     }
 
-    fn input_key(&mut self, host: &mut impl Host, event: KeyEvent) -> Option<HostAction> {
-        let key = editor_key(event)?;
-        let outcome = self.editor.handle_key(key);
+    fn input_key(&mut self, event: KeyEvent) -> Option<HostAction> {
+        let before = self.editor.text();
+        let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
+        if self.editor.text() != before { self.editor_revision += 1; }
         match outcome {
             Outcome::Submit(kind) => {
                 let Some(id) = self.selected.clone() else {
@@ -402,23 +508,14 @@ impl App {
                 if text.trim().is_empty() {
                     self.status = "Message is empty".into();
                 } else {
-                    match host.send(&id, text, mode) {
-                        Ok(()) => {
-                            self.editor.clear();
-                            self.status = match mode {
-                                SendMode::FollowUp => "Follow-up queued".into(),
-                                _ => "Message sent".into(),
-                            };
-                        }
-                        Err(error) => self.status = format!("Error: {error}"),
-                    }
+                    self.queue(Work::Send { id, text, mode, revision: self.editor_revision });
                 }
             }
             Outcome::Escape => self.focus = Focus::Tree,
             Outcome::ExternalEditor => {
                 self.redraw_after_external = true;
                 match external_edit(&self.editor.text()) {
-                    Ok(text) => self.editor.set_text(&text),
+                    Ok(text) => { self.editor.set_text(&text); self.editor_revision += 1; }
                     Err(error) => self.status = error,
                 }
             }
@@ -427,26 +524,18 @@ impl App {
                 Err(error) => self.status = format!("Clipboard unavailable: {error}"),
             },
             Outcome::Handled => {}
-            Outcome::Ignored => match event.code {
-                CrosstermKeyCode::Tab => self.cycle_focus(false),
-                CrosstermKeyCode::Char('q') if self.editor.mode() == demi_editor::Mode::Normal => {
-                    self.focus = Focus::Tree
-                }
-                _ => {}
-            },
+            Outcome::Ignored => { self.shared_key(event); },
         }
         None
     }
 
     fn paste(&mut self, text: &str) {
         if self.focus == Focus::Input {
-            for ch in text.chars() {
-                let _ = self.editor.handle_key(Key::char(ch));
-            }
+            self.editor.paste(text);
+            self.editor_revision += 1;
         } else if self.focus == Focus::Inbox && self.inbox_editor_active() {
-            for ch in text.chars() {
-                let _ = self.inbox_editor.handle_key(Key::char(ch));
-            }
+            self.inbox_editor.paste(text);
+            self.inbox_revision += 1;
         }
     }
 
@@ -458,7 +547,7 @@ impl App {
                     if self.tree_rect.height <= 1 {
                         let mut col = 6usize;
                         let target = x.saturating_sub(self.tree_rect.x) as usize;
-                        for agent in visible {
+                        for agent in visible.into_iter().skip(self.switcher_start) {
                             let width = agent.name.chars().count().saturating_add(4);
                             if (col..col.saturating_add(width)).contains(&target) {
                                 self.selected = Some(agent.id.clone());
@@ -566,16 +655,15 @@ impl App {
     fn open_inbox(&mut self) {
         self.prior_focus = self.focus;
         self.focus = Focus::Inbox;
-        self.inbox_index = 0;
-        self.choice_index = 0;
-        self.reset_inbox_editor();
+        self.clamp_inbox();
     }
 
     fn clamp_inbox(&mut self) {
-        if self.requests.is_empty() {
-            self.inbox_index = 0;
-        } else {
-            self.inbox_index = self.inbox_index.min(self.requests.len() - 1);
+        self.inbox_index = self.inbox_request.as_ref()
+            .and_then(|id| self.requests.iter().position(|r| &r.id == id)).unwrap_or(0);
+        let identity = self.requests.get(self.inbox_index).map(|r| r.id.clone());
+        if identity != self.inbox_request {
+            self.reset_inbox_editor();
         }
         self.choice_index = self.selected_form().map_or(0, |form| {
             self.choice_index.min(form.choices.len().saturating_sub(1))
@@ -597,6 +685,11 @@ impl App {
     }
 
     fn reset_inbox_editor(&mut self) {
+        self.inbox_request = self.requests.get(self.inbox_index).map(|r| r.id.clone());
+        self.inbox_revision += 1;
+        self.choice_index = 0;
+        self.choice_scroll = 0;
+        self.prompt_scroll = 0;
         self.inbox_editor = self
             .selected_form()
             .and_then(|form| form.initial_text)
@@ -605,22 +698,27 @@ impl App {
             .unwrap_or_default();
     }
 
-    fn inbox_key(&mut self, host: &mut impl Host, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
-        {
-            if let Some(request) = self.requests.get(self.inbox_index) {
-                self.report(
-                    host.interrupt(&request.agent_id)
-                        .map(|()| "Interrupt requested".into()),
-                );
-            }
+    fn inbox_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x') {
+            self.answer_inbox(true);
             return;
         }
-        if key.code == CrosstermKeyCode::Char('[') {
+        if key.code == CrosstermKeyCode::PageDown {
+            self.prompt_scroll = self.prompt_scroll.saturating_add(3);
+            return;
+        }
+        if key.code == CrosstermKeyCode::PageUp {
+            self.prompt_scroll = self.prompt_scroll.saturating_sub(3);
+            return;
+        }
+        let text_form = self.inbox_editor_active();
+        if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Left)
+            || (!text_form && key.code == CrosstermKeyCode::Char('[')) {
             self.change_request(-1);
             return;
         }
-        if key.code == CrosstermKeyCode::Char(']') {
+        if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Right)
+            || (!text_form && key.code == CrosstermKeyCode::Char(']')) {
             self.change_request(1);
             return;
         }
@@ -635,12 +733,18 @@ impl App {
             let Some(editor_key) = editor_key(key) else {
                 return;
             };
-            match self.inbox_editor.handle_key(editor_key) {
-                Outcome::Submit(_) => self.answer_inbox(host, false),
+            let before = self.inbox_editor.text();
+            let outcome = self.inbox_editor.handle_key(editor_key);
+            if before != self.inbox_editor.text() { self.inbox_revision += 1; }
+            match outcome {
+                Outcome::Submit(_) => self.answer_inbox(false),
                 Outcome::Escape => self.focus = self.prior_focus,
-                Outcome::ExternalEditor => match external_edit(&self.inbox_editor.text()) {
-                    Ok(text) => self.inbox_editor.set_text(&text),
-                    Err(error) => self.status = error,
+                Outcome::ExternalEditor => {
+                    self.redraw_after_external = true;
+                    match external_edit(&self.inbox_editor.text()) {
+                        Ok(text) => { self.inbox_editor.set_text(&text); self.inbox_revision += 1; }
+                        Err(error) => self.status = error,
+                    }
                 },
                 Outcome::Yank(text) => match Clipboard::new().and_then(|mut c| c.set_text(text)) {
                     Ok(()) => self.status = "Copied to clipboard".into(),
@@ -657,7 +761,7 @@ impl App {
 
         match key.code {
             CrosstermKeyCode::Esc => self.focus = self.prior_focus,
-            CrosstermKeyCode::Char('x') => self.answer_inbox(host, true),
+            CrosstermKeyCode::Char('x') => self.answer_inbox(true),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
                 if !form.choices.is_empty() {
                     self.choice_index = (self.choice_index + 1) % form.choices.len();
@@ -671,13 +775,13 @@ impl App {
             }
             CrosstermKeyCode::Char('y') if form.boolean => {
                 self.choice_index = 0;
-                self.answer_inbox(host, false);
+                self.answer_inbox(false);
             }
             CrosstermKeyCode::Char('n') if form.boolean => {
                 self.choice_index = 1;
-                self.answer_inbox(host, false);
+                self.answer_inbox(false);
             }
-            CrosstermKeyCode::Enter => self.answer_inbox(host, false),
+            CrosstermKeyCode::Enter => self.answer_inbox(false),
             CrosstermKeyCode::Char('i') if form.is_text => {
                 self.focus = Focus::Inbox;
                 self.inbox_editor = Editor::new(form.initial_text.as_deref().unwrap_or(""));
@@ -686,7 +790,7 @@ impl App {
         }
     }
 
-    fn answer_inbox(&mut self, host: &mut impl Host, cancel: bool) {
+    fn answer_inbox(&mut self, cancel: bool) {
         let Some(request) = self.requests.get(self.inbox_index) else {
             return;
         };
@@ -709,10 +813,7 @@ impl App {
         match response_for(request, answer, cancel) {
             Ok(response) => {
                 let request_id = request.id.clone();
-                self.report(
-                    host.respond(&request_id, response)
-                        .map(|()| "Inbox response sent".into()),
-                );
+                self.queue(Work::Respond { id: request_id, response, revision: self.inbox_revision });
             }
             Err(error) => self.status = format!("Cannot encode inbox response: {error}"),
         }
@@ -812,8 +913,9 @@ impl App {
     fn report(&mut self, result: Result<String, String>) {
         self.status = match result {
             Ok(message) => message,
-            Err(error) => format!("Error: {error}"),
+            Err(error) => format!("Error: {error}. Not retried; draft retained; verify before resending."),
         };
+        self.dirty = true;
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
@@ -869,9 +971,14 @@ impl App {
         }
     }
 
-    fn draw_switcher(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn draw_switcher(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let mut items = Vec::new();
-        for agent in self.visible_agents() {
+        let visible = self.visible_agents();
+        let start = self.selected.as_ref()
+            .and_then(|id| visible.iter().position(|a| &a.id == id)).unwrap_or(0);
+        let rows: Vec<_> = visible.into_iter().skip(start).cloned().collect();
+        self.switcher_start = start;
+        for agent in rows {
             let selected = self.selected.as_ref() == Some(&agent.id);
             let style = if selected {
                 Style::default()
@@ -881,7 +988,7 @@ impl App {
                 Style::default()
             };
             items.push(Span::styled(
-                format!(" {} {} ", agent.name, status_glyph(agent)),
+                format!(" {} {} ", agent.name, status_glyph(&agent)),
                 style,
             ));
         }
@@ -1109,7 +1216,7 @@ impl App {
         let modal = centered_rect(88, 84, area);
         frame.render_widget(Clear, modal);
         let title = format!(
-            " Inbox · {}/{} · [ / ] request · x cancel · esc close ",
+            " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc close ",
             self.inbox_index.saturating_add(1).min(self.requests.len()),
             self.requests.len()
         );
@@ -1123,10 +1230,16 @@ impl App {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
             .split(inner);
+        let list_height = cols[0].height.saturating_sub(2) as usize;
+        self.inbox_scroll = self.inbox_scroll.min(self.inbox_index);
+        if self.inbox_index >= self.inbox_scroll.saturating_add(list_height) {
+            self.inbox_scroll = self.inbox_index.saturating_add(1).saturating_sub(list_height);
+        }
         let list_items = self
             .requests
             .iter()
             .enumerate()
+            .skip(self.inbox_scroll)
             .map(|(i, request)| {
                 let agent = self
                     .agents
@@ -1158,45 +1271,23 @@ impl App {
         let content = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(2),
+                Constraint::Percentage(40),
                 Constraint::Length(1),
-                Constraint::Length(5),
+                Constraint::Min(3),
             ])
             .split(detail);
-        let mut detail_lines = vec![Line::from(form.message.clone()).bold(), Line::default()];
+        let mut detail_lines: Vec<_> = form.message.lines().map(|l| Line::from(l.to_owned()).bold()).collect();
         if let Some(hint) = &form.hint {
-            detail_lines.push(Line::from(hint.clone()).dim());
+            detail_lines.extend(hint.lines().map(|l| Line::from(l.to_owned()).dim()));
         }
-        if form.is_text {
-            detail_lines.push(
-                Line::from("Type an answer; Enter submits, ctrl+g opens $EDITOR, x cancels.").dim(),
-            );
-        } else if form.choices.is_empty() {
-            detail_lines
-                .push(Line::from("No simple form field found. Press x to cancel.").yellow());
-        } else {
-            for (i, choice) in form.choices.iter().enumerate() {
-                let mark = if i == self.choice_index { "›" } else { " " };
-                let style = if i == self.choice_index {
-                    Style::default().fg(Color::Yellow).bold()
-                } else {
-                    Style::default()
-                };
-                detail_lines.push(Line::from(vec![
-                    Span::styled(format!("{mark} "), style),
-                    Span::styled(choice.label.clone(), style),
-                ]));
-                if let Some(description) = &choice.description {
-                    detail_lines.push(Line::from(format!("    {description}")).dim());
-                }
-            }
-            detail_lines
-                .push(Line::from("j/k choose · Enter submit · y/n confirm · x cancel").dim());
-        }
-        frame.render_widget(
-            Paragraph::new(detail_lines).wrap(ratatui::widgets::Wrap { trim: true }),
-            content[0],
-        );
+        detail_lines.push(Line::from("PgUp/PgDn scroll prompt · ctrl+x cancel").dim());
+        let prompt_rows: Vec<_> = detail_lines.into_iter().flat_map(|line|
+            demi_render::wrap::wrap_line(line, content[0].width as usize)).collect();
+        let max_scroll = prompt_rows.len().saturating_sub(content[0].height as usize)
+            .min(u16::MAX as usize) as u16;
+        self.prompt_scroll = self.prompt_scroll.min(max_scroll);
+        frame.render_widget(Paragraph::new(prompt_rows.into_iter().skip(self.prompt_scroll as usize)
+            .take(content[0].height as usize).collect::<Vec<_>>()), content[0]);
         frame.render_widget(
             Paragraph::new(self.status.clone()).style(Style::default().fg(Color::DarkGray)),
             content[1],
@@ -1210,7 +1301,31 @@ impl App {
                 frame.set_cursor_position(cursor);
             }
         } else {
-            frame.render_widget(Block::bordered().title(" Answer "), content[2]);
+            let block = Block::bordered().title(" j/k choose · Enter submit · x cancel ");
+            let choices_area = block.inner(content[2]);
+            let mut lines = Vec::new();
+            let mut selected_row = 0;
+            for (i, choice) in form.choices.iter().enumerate() {
+                let selected = i == self.choice_index;
+                if selected { selected_row = lines.len(); }
+                let style = if selected { Style::default().fg(Color::Yellow).bold() }
+                    else { Style::default() };
+                let mark = if selected { "›" } else { " " };
+                lines.extend(demi_render::wrap::wrap_line(
+                    Line::styled(format!("{mark} {}", choice.label), style), choices_area.width as usize));
+                if let Some(description) = &choice.description {
+                    lines.extend(demi_render::wrap::wrap_line(Line::from(description.clone()).dim(),
+                        choices_area.width as usize));
+                }
+            }
+            let height = choices_area.height as usize;
+            if selected_row < self.choice_scroll { self.choice_scroll = selected_row; }
+            if selected_row >= self.choice_scroll.saturating_add(height) {
+                self.choice_scroll = selected_row.saturating_add(1).saturating_sub(height);
+            }
+            frame.render_widget(block, content[2]);
+            frame.render_widget(Paragraph::new(lines.into_iter().skip(self.choice_scroll)
+                .take(height).collect::<Vec<_>>()), choices_area);
         }
     }
 }
@@ -1490,6 +1605,10 @@ fn compact(tokens: u64) -> String {
         tokens.to_string()
     }
 }
+
+#[cfg(test)]
+#[path = "regressions.rs"]
+mod regressions;
 
 #[cfg(test)]
 mod tests {

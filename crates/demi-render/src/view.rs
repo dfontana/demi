@@ -134,8 +134,8 @@ impl TranscriptView {
     pub fn layout(&mut self, width: usize) -> &[Line<'static>] {
         self.rows.clear();
         self.placed.clear();
-        self.cache
-            .retain(|id, _| self.items.iter().any(|item| item.id == *id));
+        let live_ids: HashSet<_> = self.items.iter().map(|item| item.id).collect();
+        self.cache.retain(|id, _| live_ids.contains(id));
         if width == 0 {
             return &self.rows;
         }

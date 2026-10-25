@@ -241,6 +241,29 @@ impl Editor {
         self.commit();
     }
 
+    /// Insert literal terminal paste at every cursor in Insert mode, or replace
+    /// each selection in Normal/Select mode. No characters are dispatched as
+    /// keys (including newlines and escape sequences). One paste is one undo
+    /// group, isolated from typing before and after it; the mode is unchanged.
+    pub fn paste(&mut self, text: &str) {
+        self.cancel_pending();
+        self.restore_cursor = false;
+        self.commit();
+        if text.is_empty() {
+            return;
+        }
+        let selection = if self.mode == Mode::Insert {
+            self.sel.clone().cursors(self.doc.slice(..))
+        } else {
+            self.sel.clone().transform(|r| self.clip(r))
+        };
+        let tx = Transaction::change_by_selection(&self.doc, &selection, |r| {
+            (r.from(), r.to(), Some(Tendril::from(text)))
+        });
+        self.apply(tx);
+        self.commit();
+    }
+
     /// After a successful submit: empty, in Insert mode.
     pub fn clear(&mut self) {
         self.set_text("");

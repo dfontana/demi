@@ -4,6 +4,7 @@
 
 mod app;
 mod terminal;
+mod worker;
 
-pub use app::{Host, HostAction, Snapshot, run};
+pub use app::{ForegroundAction, Host, HostAction, Snapshot, run};
 pub use terminal::with_terminal_suspended;
