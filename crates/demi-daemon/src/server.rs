@@ -53,9 +53,27 @@ pub async fn serve(d: Arc<Daemon>, listener: UnixListener) {
     }
 }
 
+/// Lines queued for one client. Bounded: a subscriber that falls this far
+/// behind is told it lagged and dropped, rather than buffered without limit.
+const OUTBOX: usize = 4096;
+
+fn response(id: Value, result: RpcResult) -> String {
+    let (result, error) = match result {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
+    let r = RpcResponse {
+        jsonrpc: "2.0".into(),
+        id,
+        result,
+        error,
+    };
+    serde_json::to_string(&r).expect("responses serialize")
+}
+
 async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let (r, mut w) = s.into_split();
-    let (out, mut rx) = mpsc::unbounded_channel::<String>();
+    let (out, mut rx) = mpsc::channel::<String>(OUTBOX);
     let writer = tokio::spawn(async move {
         while let Some(mut line) = rx.recv().await {
             line.push('\n');
@@ -67,7 +85,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     let mut greeted = false;
-    let mut subs = Vec::new();
+    let mut tasks = Vec::new();
     loop {
         buf.clear();
         match r.read_until(b'\n', &mut buf).await {
@@ -77,56 +95,63 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         let req: RpcRequest = match serde_json::from_slice(&buf) {
             Ok(r) => r,
             Err(e) => {
-                let resp = RpcResponse {
-                    jsonrpc: "2.0".into(),
-                    id: Value::Null,
-                    result: None,
-                    error: Some(RpcError::new(RpcError::PARSE, e.to_string())),
-                };
-                let _ = out.send(serde_json::to_string(&resp).unwrap());
+                let err = Err(RpcError::new(RpcError::PARSE, e.to_string()));
+                let _ = out.send(response(Value::Null, err)).await;
                 continue;
             }
         };
+        let id = req.id.clone();
         // `daemon.shutdown` needs no hello, so `demi daemon restart` works
         // across protocol versions.
-        let result = if !greeted && req.method != "hello" && req.method != "daemon.shutdown" {
-            Err(RpcError::new(RpcError::VERSION, "call hello first"))
-        } else if req.method == "events.subscribe" {
-            match params::<SubscribeParams>(req.params) {
-                Ok(p) => {
-                    subs.push(tokio::spawn(forward(d.clone(), p, out.clone())));
-                    Ok(json!({}))
-                }
-                Err(e) => Err(e),
+        if !greeted && req.method != "hello" && req.method != "daemon.shutdown" {
+            if let Some(id) = id {
+                let err = Err(RpcError::new(RpcError::VERSION, "call hello first"));
+                let _ = out.send(response(id, err)).await;
             }
-        } else {
-            let r = call(&d, &req.method, req.params).await;
-            if req.method == "hello" && r.is_ok() {
-                greeted = true;
-            }
-            r
-        };
-        let Some(id) = req.id else { continue };
-        let (result, error) = match result {
-            Ok(v) => (Some(v), None),
-            Err(e) => (None, Some(e)),
-        };
-        let resp = RpcResponse {
-            jsonrpc: "2.0".into(),
-            id,
-            result,
-            error,
-        };
-        let _ = out.send(serde_json::to_string(&resp).unwrap());
-        if req.method == "daemon.shutdown" {
-            // Let the reply go out; shims and agents keep running.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let _ = std::fs::remove_file(d.cfg.paths.socket());
-            std::process::exit(0);
+            continue;
         }
+        match req.method.as_str() {
+            "hello" => {
+                let r = call(&d, "hello", req.params).await;
+                greeted |= r.is_ok();
+                if let Some(id) = id {
+                    let _ = out.send(response(id, r)).await;
+                }
+            }
+            "daemon.shutdown" => {
+                if let Some(id) = id {
+                    let _ = out.send(response(id, Ok(json!({})))).await;
+                }
+                // Let the reply go out; shims and agents keep running.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = std::fs::remove_file(d.cfg.paths.socket());
+                std::process::exit(0);
+            }
+            "events.subscribe" => {
+                let r = params::<SubscribeParams>(req.params).map(|p| {
+                    tasks.push(tokio::spawn(forward(d.clone(), p, out.clone())));
+                    json!({})
+                });
+                if let Some(id) = id {
+                    let _ = out.send(response(id, r)).await;
+                }
+            }
+            // Everything else runs concurrently: a slow park doesn't hold up
+            // the connection's other requests. Replies carry their ids.
+            _ => {
+                let (d, out) = (d.clone(), out.clone());
+                tasks.push(tokio::spawn(async move {
+                    let r = call(&d, &req.method, req.params).await;
+                    if let Some(id) = id {
+                        let _ = out.send(response(id, r)).await;
+                    }
+                }));
+            }
+        }
+        tasks.retain(|t| !t.is_finished());
     }
-    for s in subs {
-        s.abort();
+    for t in tasks {
+        t.abort();
     }
     drop(out);
     let _ = writer.await;
@@ -134,13 +159,23 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
 
 /// Pushes events and rows to one subscriber: first the ring's events after
 /// each `since` cursor, then live ones, never repeating a cursor.
-async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::UnboundedSender<String>) {
+async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::Sender<String>) {
     let mut rx = d.bus.subscribe();
     let wanted = |id: &AgentId| p.ids.as_ref().is_none_or(|ids| ids.contains(id));
+    let lagged = || json!({"jsonrpc": "2.0", "method": "lagged", "params": {}}).to_string();
+    // false: stop forwarding (the client is gone or too far behind).
     let send = |n: &Notification| {
         let mut v = serde_json::to_value(n).expect("notifications serialize");
         v["jsonrpc"] = json!("2.0");
-        out.send(v.to_string()).is_ok()
+        match out.try_send(v.to_string()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let out = out.clone();
+                tokio::spawn(async move { out.send(lagged()).await });
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     };
     let mut sent: HashMap<AgentId, Cursor> = HashMap::new();
     for (id, since) in &p.since {
@@ -175,8 +210,7 @@ async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::UnboundedSender<
             }
             // Too slow: the client must resubscribe from its last cursor.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                let _ = out
-                    .send(json!({"jsonrpc": "2.0", "method": "lagged", "params": {}}).to_string());
+                let _ = out.send(lagged()).await;
                 return;
             }
             Err(broadcast::error::RecvError::Closed) => return,

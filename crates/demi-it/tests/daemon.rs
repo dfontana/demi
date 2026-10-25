@@ -514,3 +514,110 @@ fn one_daemon_per_user_and_hello_comes_first() {
     assert_eq!(mode(&w.runtime()), 0o700);
     assert_eq!(mode(&w.path("home/state/demi")), 0o700);
 }
+
+impl Client {
+    /// Every event a fresh subscriber gets from the ring, until it goes
+    /// quiet: `(cursor, event)` pairs.
+    fn history(sock: &Path, id: &str) -> Vec<(Value, Value)> {
+        let mut c = Client::connect(sock);
+        c.ok(
+            "hello",
+            json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
+        );
+        let zero = json!({"launch": 0, "seq": 0, "idx": 0});
+        c.ok(
+            "events.subscribe",
+            json!({"ids": [id], "since": {id: zero}}),
+        );
+        c.r.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(n) = c.note() {
+            if n["method"] == "event" {
+                out.push((n["params"]["cursor"].clone(), n["params"]["event"].clone()));
+            }
+        }
+        out
+    }
+}
+
+/// Review finding 1/2: a dialog that timed out and one that was answered
+/// replay to exactly the live events, cursors included, however long after
+/// the deadlines demid restarts.
+#[test]
+fn replay_after_deadlines_reproduces_the_live_events() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let timed = json!({"method": "confirm", "title": "Quick?", "timeout": 300});
+    let picked = json!({"method": "select", "title": "Pick", "options": ["red", "blue"]});
+    let task = fake(json!({"tools": [
+        {"name": "ask_user_question", "args": {}, "result": "a", "ask": timed},
+        {"name": "ask_user_question", "args": {}, "result": "b", "ask": picked}],
+        "reply": "done"}));
+    let id = c.spawn(&w.path("work"), &task);
+    let req = loop {
+        let reqs = c.ok("requests.list", json!({}));
+        if let Some(r) = reqs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["body"]["request"]["message"] == "Pick")
+        {
+            break r["id"].clone();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let answer = json!({"kind": "elicitation", "response": {"action": "accept", "content": {"answer": "red"}}});
+    c.ok(
+        "requests.respond",
+        json!({"requestId": req, "response": answer}),
+    );
+    c.idle(&id);
+    let sock = w.runtime().join("demid.sock");
+    let live = Client::history(&sock, &id);
+    let closes: Vec<&Value> = live
+        .iter()
+        .filter(|(_, e)| e["type"] == "interaction_close")
+        .map(|(_, e)| &e["data"]["outcome"])
+        .collect();
+    assert_eq!(closes, [&json!("expired"), &json!("answered")], "{live:?}");
+
+    for _ in 0..2 {
+        w.kill_daemon();
+        std::thread::sleep(Duration::from_millis(350));
+        w.start();
+        w.client().idle(&id);
+        assert_eq!(Client::history(&sock, &id), live, "replay == live");
+    }
+}
+
+/// Review finding 3: a launch that fails doesn't block the next one.
+#[test]
+fn a_failed_relaunch_does_not_block_the_next() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let dir = w.path("work/gone");
+    fs::create_dir(&dir).unwrap();
+    let id = c.spawn(&dir, "one");
+    c.idle(&id);
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    c.until(&id, "parked", |r| r["lifecycle"]["state"] == "parked");
+    fs::remove_dir(&dir).unwrap();
+    assert!(
+        c.call("agents.send", json!({"id": id, "text": "two"}))
+            .is_err()
+    );
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": "three"})),
+        "relaunched"
+    );
+    c.idle(&id);
+    assert!(
+        w.agent_dir(&id).join("events.3.log").exists(),
+        "launch 2 failed, 3 ran"
+    );
+}

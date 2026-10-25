@@ -21,6 +21,8 @@ use crate::util::{Result, ctx};
 pub enum Dir {
     Out,
     In,
+    /// A time mark demid asked for; empty body.
+    Tick,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,7 @@ pub fn parse_record(line: &[u8]) -> Option<Record> {
     let dir = match f.next()? {
         b"o" => Dir::Out,
         b"i" => Dir::In,
+        b"t" => Dir::Tick,
         _ => return None,
     };
     let at = Timestamp(num(f.next()?)?);

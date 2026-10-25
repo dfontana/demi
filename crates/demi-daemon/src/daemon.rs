@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use demi_protocol::agent::StopReason;
 use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec};
-use demi_protocol::daemon::{Notification, SpawnResult};
+use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::ids::AgentId;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
@@ -138,6 +139,7 @@ impl Daemon {
             run_status: RunStatus::Starting,
             last_status_before_interrupt: None,
             usage: None,
+            stop_intent: None,
             spec: spec.clone(),
             created_at: now(),
         };
@@ -153,26 +155,46 @@ impl Daemon {
     /// is resumed.
     fn reconcile(self: &Arc<Self>) -> Result<()> {
         for rec in self.reg.agents()? {
-            let live = match rec.lifecycle {
-                Lifecycle::Starting | Lifecycle::Running => {
-                    let dir = self.cfg.paths.agent_dir(&rec.id);
-                    let alive = shim::alive(&dir);
-                    if !alive {
-                        let n = self.reg.launches(&rec.id)?.last().map_or(0, |l| l.n);
-                        let exited = dir.join(format!("exit.{n}.json")).exists();
-                        let l = if exited {
-                            Lifecycle::Exited
-                        } else {
+            let dir = self.cfg.paths.agent_dir(&rec.id);
+            // Any agent whose shim still runs is reattached, whatever the
+            // registry says: a live harness is never left unread.
+            let live = shim::alive(&dir);
+            let launches = self.reg.launches(&rec.id)?;
+            if live {
+                if rec.lifecycle != Lifecycle::Running {
+                    self.reg.set_lifecycle(&rec.id, &Lifecycle::Running)?;
+                }
+            } else if matches!(rec.lifecycle, Lifecycle::Starting | Lifecycle::Running) {
+                let l = if launches.is_empty() {
+                    // demid stopped while preparing the workspace or launch.
+                    if let Some(ws) = &rec.workspace_id
+                        && self
+                            .reg
+                            .workspace(ws)?
+                            .is_some_and(|w| w.state == "creating")
+                    {
+                        self.reg.set_workspace_state(ws, "failed")?;
+                    }
+                    Lifecycle::Failed {
+                        message: "demid stopped before the agent started".into(),
+                    }
+                } else {
+                    let n = launches.last().map_or(0, |l| l.n);
+                    let exited = dir.join(format!("exit.{n}.json")).exists();
+                    match (exited, rec.stop_intent) {
+                        (true, Some(StopMode::Park)) => Lifecycle::Parked,
+                        (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
+                        (true, None) => Lifecycle::Exited,
+                        (false, _) => {
                             self.reg
                                 .set_last_status_before_interrupt(&rec.id, Some(rec.run_status))?;
                             Lifecycle::Interrupted
-                        };
-                        self.reg.set_lifecycle(&rec.id, &l)?;
+                        }
                     }
-                    alive
-                }
-                _ => false,
-            };
+                };
+                self.reg.set_stop_intent(&rec.id, None)?;
+                self.reg.set_lifecycle(&rec.id, &l)?;
+            }
             let handle = agent::start(self.clone(), rec.id.clone(), Boot::Restore { live });
             self.agents.lock().unwrap().insert(rec.id, handle);
         }

@@ -464,6 +464,13 @@ async fn handle(
                 false,
             )
         }
+        // A time mark in the log (demid's timers, e.g. a dialog deadline).
+        "tick" if exited => fail("child exited".into()),
+        "tick" => match sh.append(Dir::Tick, b"") {
+            Ok(Some(seq)) => (json!({"ok": true, "op": op, "seq": seq}), false),
+            Ok(None) => fail("log stopped".into()),
+            Err(e) => fail(e.to_string()),
+        },
         "close_stdin" => {
             // Queued writes still go out first; then the pipe closes.
             *sh.stdin.lock().unwrap() = None;

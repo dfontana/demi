@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use demi_protocol::agent::{
     AgentRow, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
 };
+use demi_protocol::daemon::StopMode;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS agents(
   depth INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT, cwd TEXT NOT NULL,
   workspace_id TEXT, session_ref TEXT NOT NULL, lifecycle TEXT NOT NULL,
   run_status TEXT NOT NULL, last_status_before_interrupt TEXT, usage TEXT,
-  spec TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  stop_intent TEXT, spec TEXT NOT NULL, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS launches(
   agent_id TEXT NOT NULL, n INTEGER NOT NULL, shim_sock TEXT, shim_pid INTEGER,
   child_pid INTEGER, started_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
@@ -72,6 +74,8 @@ pub struct AgentRecord {
     pub run_status: RunStatus,
     pub last_status_before_interrupt: Option<RunStatus>,
     pub usage: Option<UsageSnapshot>,
+    /// A park or kill under way (persisted so a restarted daemon finishes it).
+    pub stop_intent: Option<StopMode>,
     pub spec: SpawnSpec,
     pub created_at: Timestamp,
 }
@@ -93,6 +97,7 @@ impl AgentRecord {
             run_status: from_json(&r.get::<_, String>("run_status")?)?,
             last_status_before_interrupt: opt_json(r.get("last_status_before_interrupt")?)?,
             usage: opt_json(r.get("usage")?)?,
+            stop_intent: opt_json(r.get("stop_intent")?)?,
             spec: from_json(&r.get::<_, String>("spec")?)?,
             created_at: Timestamp(r.get::<_, i64>("created_at")? as u64),
         })
@@ -283,6 +288,10 @@ impl Registry {
         self.set(id, "last_status_before_interrupt", s.as_ref().map(to_json))
     }
 
+    pub fn set_stop_intent(&self, id: &AgentId, mode: Option<StopMode>) -> Result<()> {
+        self.set(id, "stop_intent", mode.as_ref().map(to_json))
+    }
+
     pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
         self.set(id, "usage", Some(to_json(u)))
     }
@@ -452,7 +461,8 @@ impl Registry {
     pub fn close_request(&self, id: &RequestId, outcome: CloseOutcome) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = ?1 WHERE id = ?2",
+                // Only an open request closes: an answer is never overwritten.
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'open'",
                 params![to_json(&outcome).trim_matches('"'), id.0],
             )
             .map(drop)
@@ -536,6 +546,7 @@ mod tests {
             run_status: RunStatus::Starting,
             last_status_before_interrupt: None,
             usage: None,
+            stop_intent: None,
             spec: SpawnSpec {
                 task: Some("t".into()),
                 name: None,

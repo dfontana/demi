@@ -2,7 +2,8 @@
 //!
 //! The shim is protocol-ignorant: it owns the harness's stdin/stdout, appends
 //! every stdout line and every stdin line it writes to a per-launch log as
-//! `<seq>\t<o|i>\t<unix ms>\t<line>\n`, and serves one client at a time over
+//! `<seq>\t<o|i|t>\t<unix ms>\t<line>\n` (`t`: a time mark a
+//! client asked for), and serves one client at a time over
 //! a Unix socket. It detaches with `setsid` only.
 //!
 //! Usage: `demi shim --dir <agentDir> --id <agent-id> --launch <n> [--linger-secs S] -- <argv...>`.

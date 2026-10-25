@@ -16,6 +16,9 @@ pub(crate) enum Dir {
     Out,
     /// A line the shim wrote to the harness's stdin.
     In,
+    /// A client-requested time mark with an empty line (`tick`), so time
+    /// can pass in the log without harness output.
+    Tick,
 }
 
 impl Dir {
@@ -23,12 +26,13 @@ impl Dir {
         match self {
             Dir::Out => 'o',
             Dir::In => 'i',
+            Dir::Tick => 't',
         }
     }
 }
 
 /// The per-launch record log, one record per line:
-/// `<seq>\t<o|i>\t<unix ms>\t<line>`. Both directions share one sequence,
+/// `<seq>\t<o|i|t>\t<unix ms>\t<line>`. Both directions share one sequence,
 /// so replaying the log reproduces the exact order the shim saw. The file is
 /// the buffer: the child is never throttled, and clients copy record-aligned
 /// byte ranges from it.

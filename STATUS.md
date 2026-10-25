@@ -101,9 +101,25 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
   - attach not yet available.
 - **Evidence:** 75 tests pass; fmt and strict Clippy clean.
 
-**Independent review of 06a/06b (2026-10-24).** 9 findings; fixes are in the next revision (see below).
+**Independent review of 06a/06b (2026-10-24).** A read-only Opus reviewer reported 9 findings. All are fixed in revision 06c except the last item of #9, which is documented.
+1. **Replay could turn an answered request into "expired".** After a restart, the dialog timer raced the replayed answer. Expiry now comes only from log times: when a deadline passes with no record, demid asks the shim for a `tick`, a new empty record of direction `t` with its own seq and time. Timers wait until replay has caught up, and `close_request` only closes requests that are still open.
+2. **Synthetic expiry got cursors that replay couldn't reproduce.** Fixed by the same `tick` mechanism. New test: a timed-out dialog plus an answered one, restarted twice past the deadline; the replayed event stream equals the live one, cursors included.
+3. **A failed launch blocked every later one.** The launch number is now claimed, and the fixed socket path recorded, before any external work. A shim that starts but can't be reached is killed, and the launch records an exit error. New test: a relaunch that fails because its cwd is gone, then a successful one.
+4. **Commands were handled against half-replayed codec state.** Commands now wait until the replay has caught up.
+5. **A lost connection dropped the end of the log or orphaned a live shim.** Now a live shim is retried for 5 s and never declared interrupted. A dead one has the rest of its log read before the launch is finished, and its exit file is recorded. Reconcile reattaches any agent whose shim is alive, whatever its lifecycle; `launch` refuses while an old shim lives, so a resume can't start a second Pi on the same session.
+6. **Stop intent lived only in memory.** It is now persisted (`agents.stop_intent`), restored after a restart, and used to label the exit as parked or stopped. A kill now overrides a park in progress.
+7. **A refused answer stayed "answered" forever.** Shim replies are now matched to requests in order, so a refused write un-answers its request.
+8. **Startup edge cases.** The socket is recorded before spawn. An agent that never launched is marked failed, along with any workspace still `creating`.
+9. **Resource use.**
+   - A subscriber's outbox is bounded: a client that falls behind gets `lagged` and is dropped.
+   - Requests on one connection run concurrently.
+   - Replayed history goes only to the ring, not the broadcast.
+   - Log files are read off the async threads.
+   - Not changed: registry calls stay on the async threads; they are short, single-row queries.
 
-**Next action.** Fix the 06 review findings, then tickets 09 (render) and 10 (editor); 11 (TUI) needs both. Remind the owner: the real-Mac run comes last, before M1 exit.
+No regression tests for #4, #6, #7 or #8; those fixes are argued, not tested. **Evidence:** 77 tests pass; fmt and strict Clippy clean; 10/10 repeated runs of the shim, daemon and CLI tests; no leftover processes.
+
+**Next action.** Tickets 09 (render) and 10 (editor); 11 (TUI) needs both. Remind the owner: the real-Mac run comes last, before M1 exit.
 
 ## Earlier: design/research reconciliation
 

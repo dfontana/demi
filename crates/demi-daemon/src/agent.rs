@@ -34,6 +34,10 @@ const RING: usize = 10_000;
 /// How long a park waits for the turn to settle before closing stdin anyway.
 const PARK_GRACE: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
+/// A park found under way after a restart closes stdin this soon.
+const RESTORED_STOP: Duration = Duration::from_secs(1);
+/// How long a lost connection to a live shim is retried.
+const RECONNECT: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
     Send {
@@ -118,6 +122,8 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         stopping: None,
         answered: HashSet::new(),
         want_stats: false,
+        pending: VecDeque::new(),
+        tick_for: None,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -150,6 +156,11 @@ struct Actor {
     /// Native ids answered but not yet read back from the log.
     answered: HashSet<String>,
     want_stats: bool,
+    /// One entry per shim request awaiting its reply, in order: the native
+    /// id for an answer's write, so a refused write un-answers it.
+    pending: VecDeque<Option<String>>,
+    /// The dialog deadline a `tick` was already requested for.
+    tick_for: Option<Timestamp>,
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -185,21 +196,58 @@ impl Actor {
             }
         }
         loop {
-            let dialog_due = self
+            // Until the replay of a live launch has caught up, the codec's
+            // state is partial: commands wait, and so do dialog timers.
+            let caught_up = self.caught_up();
+            let deadline = self
                 .codec
                 .as_ref()
                 .and_then(PiCodec::next_deadline)
-                .map(instant_of);
+                .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             tokio::select! {
-                cmd = rx.recv() => match cmd {
+                cmd = rx.recv(), if caught_up => match cmd {
                     Some(c) => self.command(c).await,
                     None => break,
                 },
                 msg = next_msg(&mut self.conn) => self.shim_msg(msg).await,
-                () = sleep_until(dialog_due) => self.expire(),
+                () = sleep_until(deadline.map(instant_of)) => {
+                    // Expiry must have a place in the log, so a replay
+                    // expires the dialog at the same point: ask for a tick.
+                    self.tick_for = deadline;
+                    self.req(json!({"op": "tick"}), None).await;
+                }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
             }
+        }
+    }
+
+    fn caught_up(&self) -> bool {
+        self.conn.is_none() || self.last_seq >= self.replay_until
+    }
+
+    /// Sends a shim request; `tag` marks an answer's write.
+    async fn req(&mut self, v: serde_json::Value, tag: Option<String>) -> bool {
+        let Some(c) = self.conn.as_mut() else {
+            return false;
+        };
+        match c.request(v).await {
+            Ok(()) => {
+                self.pending.push_back(tag);
+                true
+            }
+            Err(e) => {
+                eprintln!("demid: {}: {e}", self.id);
+                false
+            }
+        }
+    }
+
+    /// Persists (or clears) why the agent is being stopped, so a restarted
+    /// daemon finishes the job and labels the exit right.
+    fn persist_stop(&self, mode: Option<StopMode>) {
+        if let Err(e) = self.d.reg.set_stop_intent(&self.id, mode) {
+            eprintln!("demid: {}: {e}", self.id);
         }
     }
 
@@ -343,7 +391,22 @@ impl Actor {
         )
         .map_err(ctx("launch manifest"))?;
 
+        if shim::alive(&agent_dir) {
+            return Err("the agent's previous shim is still running".into());
+        }
+        // Claim the launch number first, so a failure below never makes the
+        // next attempt reuse it. The socket path is fixed, so record it too.
         self.d.reg.insert_launch(&self.id, n)?;
+        self.launch = n;
+        self.codec = None;
+        self.conn = None;
+        self.pending.clear();
+        let sock = cfg
+            .paths
+            .runtime
+            .join("s")
+            .join(format!("{}.sock", self.id));
+        self.d.reg.set_launch_shim(&self.id, n, &sock, 0, 0)?;
         let (shim_cmd, id, cwd) = (cfg.shim.clone(), self.id.0.clone(), rec.cwd.clone());
         let dir = agent_dir.clone();
         let ready = tokio::task::spawn_blocking(move || {
@@ -358,15 +421,52 @@ impl Actor {
             })
         })
         .await
-        .map_err(ctx("shim"))??;
-        self.d
-            .reg
-            .set_launch_shim(&self.id, n, &ready.sock, ready.shim_pid, ready.child_pid)?;
-        let mut conn = ShimConn::connect(&ready.sock).await?;
-        conn.request(json!({"op": "read", "from": 1})).await?;
-        self.launch = n;
+        .map_err(ctx("shim"))?;
+        let ready = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .d
+                    .reg
+                    .set_launch_exit(&self.id, n, &json!({"error": e}));
+                return Err(e);
+            }
+        };
+        let connected = async {
+            self.d.reg.set_launch_shim(
+                &self.id,
+                n,
+                &ready.sock,
+                ready.shim_pid,
+                ready.child_pid,
+            )?;
+            let mut conn = ShimConn::connect(&ready.sock).await?;
+            conn.request(json!({"op": "read", "from": 1})).await?;
+            Ok::<_, String>(conn)
+        }
+        .await;
+        let conn = match connected {
+            Ok(c) => c,
+            Err(e) => {
+                // Don't leave a harness running that nobody reads.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(ready.shim_pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(ready.child_pid),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+                let _ = self
+                    .d
+                    .reg
+                    .set_launch_exit(&self.id, n, &json!({"error": e}));
+                return Err(e);
+            }
+        };
         self.codec = Some(PiCodec::new(self.id.clone(), n, self.id.0.clone(), rec.cwd));
         self.conn = Some(conn);
+        self.pending.push_back(None);
         self.last_seq = 0;
         self.replay_until = 0;
         self.status = RunStatus::Starting;
@@ -392,17 +492,34 @@ impl Actor {
             ));
             self.last_seq = 0;
             if live && Some(l.n) == last {
-                let sock = l.shim_sock.clone().ok_or("live launch without a socket")?;
+                let sock = l.shim_sock.clone().unwrap_or_else(|| {
+                    self.d
+                        .cfg
+                        .paths
+                        .runtime
+                        .join("s")
+                        .join(format!("{}.sock", self.id))
+                });
                 let mut conn = ShimConn::connect(&sock).await?;
                 conn.request(json!({"op": "read", "from": 1})).await?;
                 self.conn = Some(conn);
+                self.pending.push_back(None);
                 self.replay_until = l.last_seq;
                 self.status = rec.run_status;
+                // Finish a stop that was under way when demid went down.
+                if let Some(mode) = rec.stop_intent {
+                    self.stopping = Some(Stopping {
+                        mode,
+                        replies: Vec::new(),
+                        deadline: Instant::now() + RESTORED_STOP,
+                        escalated: mode == StopMode::Kill,
+                    });
+                }
                 return Ok(());
             }
             self.replay_until = u64::MAX;
             let path = agent_dir.join(format!("events.{}.log", l.n));
-            for r in shim::read_log(&path)? {
+            for r in tokio::task::block_in_place(|| shim::read_log(&path))? {
                 self.on_record(r).await;
             }
             self.finish_launch();
@@ -428,10 +545,14 @@ impl Actor {
                 let r = if self.answered.contains(&native_id) {
                     Err("already answered".into())
                 } else {
-                    self.write_cmd(AgentCommand::Respond {
-                        native_id: native_id.clone(),
-                        response,
-                    })
+                    let tag = Some(native_id.clone());
+                    self.write_tagged(
+                        AgentCommand::Respond {
+                            native_id: native_id.clone(),
+                            response,
+                        },
+                        tag,
+                    )
                     .await
                 };
                 if r.is_ok() {
@@ -453,12 +574,21 @@ impl Actor {
     }
 
     async fn write_cmd(&mut self, cmd: AgentCommand) -> Result<()> {
-        let (Some(codec), Some(conn)) = (self.codec.as_mut(), self.conn.as_mut()) else {
+        self.write_tagged(cmd, None).await
+    }
+
+    async fn write_tagged(&mut self, cmd: AgentCommand, tag: Option<String>) -> Result<()> {
+        let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
             return Err("the agent is not running".into());
         };
         let lines = codec.encode(&cmd).map_err(|e| e.to_string())?;
         for line in lines {
-            conn.request(json!({"op": "write", "line": line})).await?;
+            if !self
+                .req(json!({"op": "write", "line": line}), tag.clone())
+                .await
+            {
+                return Err("the shim connection failed".into());
+            }
         }
         Ok(())
     }
@@ -532,8 +662,17 @@ impl Actor {
         }
         if let Some(s) = self.stopping.as_mut() {
             s.replies.push(reply);
+            // A kill overrides a park in progress.
+            if mode == StopMode::Kill && s.mode == StopMode::Park {
+                s.mode = StopMode::Kill;
+                s.escalated = true;
+                s.deadline = Instant::now() + KILL_GRACE;
+                self.persist_stop(Some(StopMode::Kill));
+                self.signal("SIGTERM").await;
+            }
             return;
         }
+        self.persist_stop(Some(mode));
         let mut s = Stopping {
             mode,
             replies: vec![reply],
@@ -578,17 +717,12 @@ impl Actor {
     }
 
     async fn close_stdin(&mut self) {
-        if let Some(c) = self.conn.as_mut() {
-            let _ = c.request(json!({"op": "close_stdin"})).await;
-        }
+        self.req(json!({"op": "close_stdin"}), None).await;
     }
 
     async fn signal(&mut self, sig: &str) {
-        if let Some(c) = self.conn.as_mut() {
-            let _ = c
-                .request(json!({"op": "signal", "sig": sig, "group": true}))
-                .await;
-        }
+        self.req(json!({"op": "signal", "sig": sig, "group": true}), None)
+            .await;
     }
 
     // ---- the log --------------------------------------------------------
@@ -597,8 +731,13 @@ impl Actor {
         match m {
             ShimMsg::Record(r) => self.on_record(r).await,
             ShimMsg::Reply(v) => {
+                let tag = self.pending.pop_front().flatten();
                 if v["ok"] == false {
                     eprintln!("demid: {}: shim refused: {v}", self.id);
+                    // The answer never reached the harness.
+                    if let Some(native) = tag {
+                        self.answered.remove(&native);
+                    }
                 }
             }
             ShimMsg::Exit(v) => self.exited(v).await,
@@ -622,6 +761,10 @@ impl Actor {
                 })
                 .collect(),
             Dir::In => codec.decode_input(&r.body, r.at),
+            Dir::Tick => {
+                self.tick_for = None;
+                codec.expire(r.at)
+            }
         };
         let live = r.seq > self.replay_until;
         for (i, e) in events.into_iter().enumerate() {
@@ -678,17 +821,6 @@ impl Actor {
         }
     }
 
-    fn expire(&mut self) {
-        let Some(codec) = self.codec.as_mut() else {
-            return;
-        };
-        let at = now();
-        for e in codec.expire(at) {
-            let cursor = self.next_cursor();
-            self.emit(cursor, at, e, true);
-        }
-    }
-
     fn emit(&mut self, cursor: Cursor, at: Timestamp, event: AgentEvent, live: bool) {
         let reg = &self.d.reg;
         let mut row = false;
@@ -736,7 +868,11 @@ impl Actor {
             event,
         };
         self.ring.lock().unwrap().push(env.clone());
-        let _ = self.d.bus.send(Notification::Event(env));
+        // Replayed history goes to the ring only; subscribers that reconnect
+        // after a restart ask for it with `since`.
+        if live {
+            let _ = self.d.bus.send(Notification::Event(env));
+        }
         if row {
             self.d.publish_row(&self.id);
         }
@@ -758,10 +894,10 @@ impl Actor {
         if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
             eprintln!("demid: {}: {e}", self.id);
         }
-        if let Some(c) = self.conn.as_mut() {
-            let _ = c.request(json!({"op": "ack_exit"})).await;
-        }
+        self.req(json!({"op": "ack_exit"}), None).await;
         self.conn = None;
+        self.pending.clear();
+        self.persist_stop(None);
         self.status = RunStatus::Idle;
         let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
         let lifecycle = match self.stopping.take() {
@@ -784,32 +920,62 @@ impl Actor {
     /// means the agent was interrupted.
     async fn lost(&mut self) {
         self.conn = None;
+        self.pending.clear();
         let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
-        if shim::alive(&agent_dir) {
-            let sock = self
-                .d
-                .reg
-                .launches(&self.id)
-                .ok()
-                .and_then(|ls| ls.into_iter().find(|l| l.n == self.launch))
-                .and_then(|l| l.shim_sock);
-            if let Some(sock) = sock
-                && let Ok(mut c) = ShimConn::connect(&sock).await
+        let sock = self
+            .d
+            .cfg
+            .paths
+            .runtime
+            .join("s")
+            .join(format!("{}.sock", self.id));
+        let end = Instant::now() + RECONNECT;
+        while shim::alive(&agent_dir) {
+            if let Ok(mut c) = ShimConn::connect(&sock).await
                 && c.request(json!({"op": "read", "from": self.last_seq + 1}))
                     .await
                     .is_ok()
             {
                 self.conn = Some(c);
+                self.pending.push_back(None);
                 return;
             }
+            if Instant::now() >= end {
+                // Never mark a live harness interrupted: a resume would
+                // start a second one on the same session.
+                eprintln!("demid: {}: shim alive but unreachable", self.id);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let had_exit = agent_dir
-            .join(format!("exit.{}.json", self.launch))
-            .exists();
+        // The shim is gone. Take in whatever it logged that we hadn't read.
+        let log = agent_dir.join(format!("events.{}.log", self.launch));
+        let rest: Vec<Record> = tokio::task::block_in_place(|| shim::read_log(&log))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.seq > self.last_seq)
+            .collect();
+        for r in rest {
+            self.on_record(r).await;
+        }
+        let exit_file = agent_dir.join(format!("exit.{}.json", self.launch));
+        let exit = std::fs::read_to_string(&exit_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let had_exit = exit.is_some();
+        if let Some(info) = exit {
+            let _ = self.d.reg.set_launch_exit(&self.id, self.launch, &info);
+        }
         let before = self.status;
+        self.persist_stop(None);
         self.finish_launch();
+        let stop = self.stopping.as_ref().map(|s| s.mode);
         if had_exit {
-            self.set_lifecycle(Lifecycle::Exited);
+            self.set_lifecycle(match stop {
+                Some(StopMode::Park) => Lifecycle::Parked,
+                Some(StopMode::Kill) => Lifecycle::Stopped(StopReason::User),
+                None => Lifecycle::Exited,
+            });
         } else {
             let _ = self
                 .d

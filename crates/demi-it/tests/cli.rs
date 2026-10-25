@@ -162,7 +162,13 @@ fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
 fn concurrent_first_commands_start_one_daemon() {
     let w = World::new();
     let kids: Vec<_> = (0..6)
-        .map(|_| w.cmd(BIN).arg("ls").spawn().unwrap())
+        .map(|_| {
+            w.cmd(BIN)
+                .arg("ls")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
         .collect();
     for mut k in kids {
         assert!(k.wait().unwrap().success());

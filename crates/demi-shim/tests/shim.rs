@@ -278,10 +278,15 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
         assert!(got.iter().all(|r| r.body == line.as_bytes()));
     }
 
+    // A tick is an empty, timed record.
+    assert_eq!(c.req(json!({"op": "tick"}))["seq"], 7);
+    let tick = c.records(1);
+    assert_eq!((tick[0].seq, tick[0].dir, tick[0].body.len()), (7, b't', 0));
+
     let st = c.req(json!({"op": "status"}));
     assert_eq!(
         (st["childPid"].as_i64(), st["seq"].as_u64()),
-        (Some(shim.child as i64), Some(6))
+        (Some(shim.child as i64), Some(7))
     );
     assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
@@ -297,11 +302,11 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
             exit["signal"].is_null(),
             exit["lastSeq"].as_u64()
         ),
-        (Some(0), true, Some(6))
+        (Some(0), true, Some(7))
     );
     assert!(wait_for(3000, || !alive(shim.child)));
     let ej = shim.exit_json().expect("exit.1.json");
-    assert_eq!(ej["lastSeq"], 6);
+    assert_eq!(ej["lastSeq"], 7);
     assert!(!shim.dir.join("exit.1.json.tmp").exists());
 
     // After exit: writes fail, single-pid signals are refused, group signals are allowed.
@@ -313,6 +318,7 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
         c.req(json!({"op": "signal", "sig": "SIGTERM"}))["error"],
         "child exited"
     );
+    assert_eq!(c.req(json!({"op": "tick"}))["error"], "child exited");
 
     assert_eq!(c.req(json!({"op": "ack_exit"}))["ok"], true);
     assert!(
@@ -322,7 +328,7 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
     assert!(!shim.sock.exists() && !shim.dir.join("shim.sock").exists());
     assert_eq!(
         shim.log(),
-        "1\ti\tm0\n2\to\tm0\n3\ti\tm1\n4\to\tm1\n5\ti\tm2\n6\to\tm2\n"
+        "1\ti\tm0\n2\to\tm0\n3\ti\tm1\n4\to\tm1\n5\ti\tm2\n6\to\tm2\n7\tt\t\n"
     );
 }
 
