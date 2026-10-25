@@ -467,14 +467,13 @@ fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
     assert_eq!(w.launches().len(), 3);
     let log =
         fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.1.log"))).unwrap();
-    let state = log
-        .find("\"command\":\"get_state\"")
-        .expect("state answered during preflight");
     let receipt = log.find("\"command\":\"prompt\"").expect("prompt receipt");
-    assert!(
-        state < receipt,
-        "get_state must overtake the awaiting prompt"
+    assert_eq!(
+        log[..receipt].matches("\"type\":\"get_state\"").count(),
+        0,
+        "no idle sample is polled while the prompt awaits its receipt: {log}"
     );
+    assert!(log.matches("\"type\":\"get_state\"").count() <= 3, "{log}");
     assert_eq!(
         log.matches("\"message\":\"async preflight work\"").count(),
         1
@@ -643,6 +642,33 @@ fn default_wait_keeps_an_open_dialog_answerable() {
     w.finish(&id);
     c.completed(&id);
     assert!(wait(|| c.messages(&id).contains("done")));
+}
+
+#[test]
+fn interrupt_ends_a_default_attach_wait() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let reply = "word ".repeat(300);
+    let task = format!(
+        "fake:{}",
+        json!({"reply":reply,"chunks":300,"delay_ms":200})
+    );
+    let id = c.spawn(&w, &task, json!({}));
+    assert!(wait(|| c.row(&id)["status"] == "thinking"));
+    let mut pending = w.client();
+    let copy = id.clone();
+    // The turn takes a minute; begin's read deadline is WAIT.
+    let join = std::thread::spawn(move || pending.begin(&copy, false));
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    c.ok("agents.interrupt", json!({"id":id}));
+    let result = join.join().unwrap();
+    assert_eq!(result["leaseId"], c.state(&id)["leaseId"]);
+    assert!(c.call("agents.interrupt", json!({"id":id})).is_err());
+    w.finish(&id);
+    c.completed(&id);
+    let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
+    assert!(said.len() < reply.len(), "{said}");
 }
 
 const PI: &str = r#"

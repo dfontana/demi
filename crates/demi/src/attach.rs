@@ -2,6 +2,7 @@
 
 use std::process::Command;
 
+use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::{
     attach::{AttachResult, AttachStatus, LeaseState},
@@ -15,33 +16,90 @@ use crate::Client;
 /// `attach.end` is deliberately not a release: a detached zmx session keeps
 /// its writer lease until the daemon observes the interactive process exit.
 pub(crate) fn run(client: &mut Client, id: &AgentId, force: bool) -> Result<()> {
+    let (lease_id, result) = begin(client, id, force)?;
+    // Keep the end notification on every path after begin returned a lease,
+    // including an invalid result, an unlaunchable command, or a nonzero exit.
+    let command = result.and_then(|result| execute(&result));
+    let (status, command) = conclude(command, end(client, id, &lease_id))?;
+    println!(
+        "{}",
+        describe(&status, &format!("run `demi attach {id}` to reconnect"))
+    );
+    if let Some(detail) = &status.notice {
+        println!("Demi: {detail}");
+    }
+    command
+}
+
+/// The TUI's attach: its own connection and thread, so the TUI keeps polling
+/// (and can interrupt the turn) while `attach.begin` waits.
+pub(crate) struct TuiAttach {
+    paths: Paths,
+    id: AgentId,
+    lease: Option<(Client, String)>,
+}
+
+impl TuiAttach {
+    pub(crate) fn new(paths: Paths, id: AgentId) -> Self {
+        Self {
+            paths,
+            id,
+            lease: None,
+        }
+    }
+}
+
+impl demi_tui::ActionJob for TuiAttach {
+    fn prepare(&mut self) -> Result<demi_tui::ForegroundAction> {
+        let mut client = Client::connect(&self.paths)?;
+        let (lease_id, result) = begin(&mut client, &self.id, false)?;
+        self.lease = Some((client, lease_id));
+        match result {
+            Ok(result) => Ok(Box::new(move || execute(&result))),
+            Err(error) => Err(self.finish(Err(error)).err().unwrap_or_default()),
+        }
+    }
+
+    fn finish(&mut self, command: Result<()>) -> Result<String> {
+        let Some((client, lease_id)) = &mut self.lease else {
+            return command.map(|()| String::new());
+        };
+        let end = end(client, &self.id, lease_id);
+        let (status, command) = conclude(command, end)?;
+        let mut message = describe(&status, "press space a to reconnect");
+        if let Some(detail) = &status.notice {
+            message = format!("{message} Demi: {detail}");
+        }
+        command
+            .map(|()| message.clone())
+            .map_err(|error| format!("{error}; {message}"))
+    }
+}
+
+/// The lease id, and the parsed result (whose failure still needs `end`).
+fn begin(client: &mut Client, id: &AgentId, force: bool) -> Result<(String, Result<AttachResult>)> {
     let begin = client.attach_begin(id, force)?;
     let lease_id = begin
         .get("leaseId")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "attach.begin response did not include a leaseId".to_owned())?;
+    let result = serde_json::from_value::<AttachResult>(begin)
+        .map_err(|error| format!("invalid attach.begin response: {error}"));
+    Ok((lease_id, result))
+}
 
-    // Keep the end notification on every path after begin returned a lease,
-    // including an invalid result, an unlaunchable command, or a nonzero exit.
-    let command_result = match serde_json::from_value::<AttachResult>(begin) {
-        Ok(result) => execute(&result),
-        Err(error) => Err(format!("invalid attach.begin response: {error}")),
-    };
-    let end_result = client.attach_end(id, &lease_id).and_then(|value| {
+fn end(client: &mut Client, id: &AgentId, lease_id: &str) -> Result<AttachStatus> {
+    client.attach_end(id, lease_id).and_then(|value| {
         serde_json::from_value::<AttachStatus>(value)
             .map_err(|error| format!("invalid attach.end response: {error}"))
-    });
+    })
+}
 
-    match (command_result, end_result) {
-        (Ok(()), Ok(status)) => {
-            report(id, &status);
-            Ok(())
-        }
-        (Err(command_error), Ok(status)) => {
-            report(id, &status);
-            Err(command_error)
-        }
+/// The detach status with the command's own result; Err if `end` failed.
+fn conclude(command: Result<()>, end: Result<AttachStatus>) -> Result<(AttachStatus, Result<()>)> {
+    match (command, end) {
+        (command, Ok(status)) => Ok((status, command)),
         (Ok(()), Err(end_error)) => Err(format!(
             "attach command returned, but attach.end could not confirm the lease: {end_error}"
         )),
@@ -77,14 +135,14 @@ fn execute(result: &AttachResult) -> Result<()> {
     Ok(())
 }
 
-fn report(id: &AgentId, status: &AttachStatus) {
-    let notice = match status.state {
+fn describe(status: &AttachStatus, reconnect: &str) -> String {
+    match status.state {
         LeaseState::Releasing => format!(
             "Attach handoff for {} is still releasing; the lease remains with Demi.",
             status.zmx_session
         ),
         LeaseState::Attached => format!(
-            "Attach client returned; lease retained for {}. Detach with Ctrl-\\ to return here; run `demi attach {id}` to reconnect.",
+            "Attach client returned; lease retained for {}. Detach with Ctrl-\\ to return here; {reconnect}.",
             status.zmx_session
         ),
         LeaseState::Resuming => format!(
@@ -99,9 +157,5 @@ fn report(id: &AgentId, status: &AttachStatus) {
             "Attach lease for {} failed; Demi has not resumed the agent automatically.",
             status.zmx_session
         ),
-    };
-    println!("{notice}");
-    if let Some(detail) = &status.notice {
-        println!("Demi: {detail}");
     }
 }

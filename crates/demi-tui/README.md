@@ -3,10 +3,24 @@
 `demi-tui` is the terminal frontend only. It depends on `demi-protocol`,
 `demi-render`, and `demi-editor`; the embedding `demi` crate supplies daemon
 RPC and host actions. `HostAction::Attach(AgentId)` is a
-protocol-neutral callback; the `demi` crate runs the ticket 12 attach flow
-behind it (`crates/demi/src/attach.rs`).
+protocol-neutral callback: the host returns an `ActionJob`, and the `demi`
+crate runs the ticket 12 attach flow in it (`crates/demi/src/attach.rs`).
 `with_terminal_suspended` is the public helper for host commands that need the
 foreground terminal.
+
+## Attach (`space a`)
+
+The job runs on its own thread and daemon connection, never on the polling
+worker, so the tree, transcript, inbox and Ctrl+C keep working while
+`attach.begin` waits for a busy turn. The status line reads `attach: waiting
+for <agent>'s turn to settle — ctrl+c interrupts it`; Ctrl+C sends the daemon
+interrupt (the same Pi sequence as `demi attach --force`), which ends the wait.
+Once the lease is ready the TUI suspends the terminal, runs the attach command,
+then shows the `attach.end` outcome the CLI prints (for example `lease
+retained … Ctrl-\`). Only one attach runs at a time. `q` still quits at once
+while an attach waits; the persisted lease intent stays `releasing`, and the
+TUI prints after exit what happens next and that `demi attach <agent>` reaches
+the same lease (see `crates/demi-daemon/ATTACH.md`).
 
 ## Current behavior and boundaries
 
@@ -17,7 +31,9 @@ foreground terminal.
   connection recovery start with a fresh hydration. This avoids missing
   intermediate transcript chunks at the cost of polling and full-snapshot
   transfer; the daemon API has no transcript paging yet.
-- The input is the Helix-behaviour `demi-editor`. Enter sends with `auto`,
+- The input is the Helix-behaviour `demi-editor`. Bracketed paste is literal
+  (never dispatched as keys, never sent) and, as in Helix, normalizes line
+  endings to LF. Enter sends with `auto`,
   Alt+Enter queues a follow-up. Ctrl+C invokes the current daemon interrupt,
   which cancels open Pi dialogs and clears the Pi queue before aborting.
 - The inbox handles ACP's simple single-select string enum, boolean confirm,

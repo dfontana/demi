@@ -57,8 +57,9 @@ fn col(n: usize) -> String {
 }
 
 #[test]
-fn literal_paste_is_atomic_mode_independent_and_never_dispatches_keys() {
-    let payload = "%diINJECTED\n\r\u{1b}[31m表🙂";
+fn literal_paste_is_atomic_normalized_and_never_dispatches_keys() {
+    let payload = "%diINJECTED\r\n\r\u{1b}[31m表🙂";
+    let pasted = "%diINJECTED\n\n\u{1b}[31m表🙂";
     for mode in [Mode::Insert, Mode::Normal, Mode::Select] {
         let mut ed = Editor::new("original");
         if mode != Mode::Insert {
@@ -66,20 +67,36 @@ fn literal_paste_is_atomic_mode_independent_and_never_dispatches_keys() {
             ed.mode = mode;
         }
         ed.paste(payload);
-        assert_eq!(ed.mode(), mode);
-        assert_eq!(
-            ed.text(),
-            if mode == Mode::Insert {
-                format!("original{payload}")
-            } else {
-                format!("{payload}original")
-            }
-        );
+        let (text, after) = match mode {
+            // Helix: Insert/Select paste at the cursor, Normal before the selection.
+            Mode::Insert => (format!("original{pasted}"), Mode::Insert),
+            Mode::Normal => (format!("{pasted}original"), Mode::Normal),
+            Mode::Select => (format!("origina{pasted}l"), Mode::Normal),
+        };
+        assert_eq!(ed.text(), text);
+        assert_eq!(ed.mode(), after);
         ed.undo_redo(true);
         assert_eq!(ed.text(), "original");
         ed.undo_redo(false);
-        assert_eq!(ed.text().replacen(payload, "", 1), "original");
+        assert_eq!(ed.text(), text);
     }
+}
+
+#[test]
+fn normal_paste_selects_the_text_and_linewise_paste_goes_to_line_start() {
+    let mut ed = Editor::new("one\ntwo");
+    press(&mut ed, "<esc>gh");
+    ed.paste("X\r\n");
+    assert_eq!(ed.text(), "one\nX\ntwo");
+    assert_eq!(ed.selection_text().as_deref(), Some("X\n"));
+    assert_eq!(ed.mode(), Mode::Normal);
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), "one\ntwo");
+    let mut ed = Editor::new("one two");
+    press(&mut ed, "<esc>b");
+    ed.paste("new ");
+    assert_eq!(ed.text(), "one new two");
+    assert_eq!(ed.selection_text().as_deref(), Some("new "));
 }
 
 #[test]
@@ -112,7 +129,7 @@ fn literal_paste_cancels_pending_commands_and_isolates_undo_from_typing() {
 }
 
 #[test]
-fn literal_paste_inserts_before_all_selections_and_preserves_private_sentinel() {
+fn select_paste_inserts_at_every_cursor_and_preserves_private_sentinel() {
     use helix_core::{Range, Selection};
     let mut ed = Editor::new("a表c🙂e\r");
     ed.mode = Mode::Select;
@@ -121,8 +138,9 @@ fn literal_paste_inserts_before_all_selections_and_preserves_private_sentinel() 
         1,
     ));
     ed.paste("\nQ\r");
-    assert_eq!(ed.text(), "a\nQ\r表c\nQ\r🙂e\r");
+    assert_eq!(ed.text(), "a\nQ\n表c\nQ\n🙂e\r");
     assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.mode(), Mode::Normal);
     assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
     ed.undo_redo(true);
     assert_eq!(ed.text(), "a表c🙂e\r");

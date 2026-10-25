@@ -1,12 +1,14 @@
 //! One transport owner, one in-flight operation and bounded mailboxes. The UI
-//! never joins this thread: an unresponsive host must not trap terminal cleanup.
-use std::sync::mpsc::{self, Receiver, SyncSender};
+//! never joins these threads: an unresponsive host must not trap terminal
+//! cleanup. A host action runs on its own thread, so a long wait (attach
+//! waiting for a turn to settle) never stalls polling, hydration or interrupts.
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use demi_protocol::daemon::{SendMode, TranscriptResult};
 use demi_protocol::ids::{AgentId, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
-use crate::app::{ForegroundAction, Host, HostAction, Snapshot};
+use crate::app::{ActionJob, ForegroundAction, Host, HostAction, Snapshot};
 
 pub(crate) enum Work {
     Snapshot,
@@ -23,8 +25,7 @@ pub(crate) enum Work {
         response: InteractionResponse,
         revision: u64,
     },
-    Prepare(HostAction),
-    Finish(Result<(), String>),
+    Action(HostAction),
 }
 
 pub(crate) enum Completion {
@@ -40,8 +41,13 @@ pub(crate) enum Completion {
         revision: u64,
         result: Result<(), String>,
     },
-    Prepared(Result<ForegroundAction, String>),
-    Finished(Result<(), String>),
+    Action(Result<Box<dyn ActionJob>, String>),
+}
+
+pub(crate) enum ActionEvent {
+    /// Run this with the terminal suspended and send back its result.
+    Ready(ForegroundAction, Sender<Result<(), String>>),
+    Done(Result<String, String>),
 }
 
 pub(crate) struct Worker {
@@ -85,8 +91,7 @@ impl Worker {
                                 result,
                             }
                         }
-                        Work::Prepare(action) => Completion::Prepared(host.prepare_action(action)),
-                        Work::Finish(result) => Completion::Finished(host.finish_action(result)),
+                        Work::Action(action) => Completion::Action(host.action(action)),
                     };
                     if tx.send(reply).is_err() {
                         break;
@@ -96,4 +101,28 @@ impl Worker {
             .map_err(|e| format!("start host worker: {e}"))?;
         Ok(Self { commands, replies })
     }
+}
+
+pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<ActionEvent>, String> {
+    let (tx, events) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("demi-action".into())
+        .spawn(move || {
+            let done = match job.prepare() {
+                Ok(foreground) => {
+                    let (result_tx, result) = mpsc::channel();
+                    if tx.send(ActionEvent::Ready(foreground, result_tx)).is_err() {
+                        return;
+                    }
+                    let Ok(result) = result.recv() else {
+                        return;
+                    };
+                    job.finish(result)
+                }
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(ActionEvent::Done(done));
+        })
+        .map_err(|e| format!("start host action: {e}"))?;
+    Ok(events)
 }

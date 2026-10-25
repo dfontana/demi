@@ -1,13 +1,15 @@
 # M1 attach host contract
 
-CLI/TUI integration (ticket 12; no changes to the CLI/TUI in this workspace):
+CLI/TUI integration:
 
 1. `hello` as usual; capability `attach.pi.zmx` advertises this implementation.
 2. `attach.begin {"id":"…", "force":false}`. This **waits** for idle by default,
    including any queued prompt not yet reflected by `agent_start`. Dialogs remain
-   answerable through `requests.respond` while waiting. `force:true` sends Pi's
-   ordered cancel-dialogs / clear-queue / abort sequence instead. Other writer
-   commands are refused throughout release, attach, and RPC return.
+   answerable through `requests.respond` while waiting, and `agents.interrupt`
+   is accepted until stdin closes: it is the user's "stop waiting" and sends
+   the same ordered cancel-dialogs / clear-queue / abort sequence that
+   `force:true` sends up front. Other writer commands are refused throughout
+   release, attach, and RPC return.
 3. Result (camelCase exactly):
    ```json
    {"leaseId":"…", "argv":["zmx","attach","demi-ID-LEASE"],
@@ -35,6 +37,18 @@ A second begin during release/return is refused; the first request owns the
 handoff. Disconnecting that request does not cancel the persisted intent.
 `attach.end` can briefly report an old state until the next watch tick (250 ms).
 
+The CLI (`crates/demi/src/attach.rs`) and the TUI share this flow and its
+outcome messages. The TUI runs `attach.begin` on its own connection and thread,
+so polling, hydration, the inbox and Ctrl+C keep working while it waits; its
+status line reads `attach: waiting for <agent>'s turn to settle — ctrl+c
+interrupts it`. Quitting the TUI (`q`) during that wait drops the begin
+connection but not the intent: the lease stays `releasing`, and the daemon
+carries on. Once the turn settles it creates the agent's zmx session (state
+`attached`) with no client, and a later `demi attach`/`space a` returns that
+same lease. Before then a new begin reports the handoff in progress; if demid
+restarts first, the lease fails and the agent parks (send/resume or a new
+attach recovers it). The TUI prints this on exit.
+
 ## Process and durability boundary
 
 The registry's additive `attach_leases` table retains every interval as JSON.
@@ -45,7 +59,8 @@ correlated success/error receipt (`started`, `queued`, and `handled` all resolve
 preflight, not run completion). Neither an idle state response nor an unrelated
 `agent_settled` clears unresolved prompt IDs. Release then requires an idle
 `get_state` sample requested **after** those receipts and the last run edge;
-earlier outstanding samples are invalidated. A missing receipt retains the lease
+earlier outstanding samples are invalidated, and no `get_state` is sent while
+any prompt receipt is outstanding. A missing receipt retains the lease
 rather than discarding unaccepted work through EOF. RPC stdout drains through the
 shim, then the child exits and the shim releases its lifetime lock before the TUI
 starts.
@@ -135,6 +150,10 @@ restart while attached and exit while down, restart during release, default wait
 and answerable dialogs, force cancellation, recoverable create/probe failure,
 trace drift outside D and unsaved /new, extension loading, private zmx env,
 persisted intent, and a late failed create fenced off from an RPC writer.
+
+Second-review fixes add `interrupt_ends_a_default_attach_wait` and tighten
+`async_prompt_preflight_must_finish_before_attach_releases_stdin` to require no
+`get_state` before the prompt receipt.
 
 Limitations: no real Pi/zmx or Mac run (owner authorization/dogfood still needed).
 The attached transcript is frozen until exit/rehydration; live message-granularity

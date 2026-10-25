@@ -179,6 +179,12 @@ impl PiCodec {
         self.running || !self.pending_prompts.is_empty()
     }
 
+    /// Prompts written whose correlated receipt has not arrived. A get_state
+    /// requested meanwhile cannot confirm idle.
+    pub fn awaiting_receipts(&self) -> bool {
+        !self.pending_prompts.is_empty()
+    }
+
     /// An idle state sample requested after every outstanding prompt receipt.
     /// get_state alone is NOT a barrier: Pi handles RPC commands asynchronously.
     pub fn idle_confirmed(&self) -> bool {

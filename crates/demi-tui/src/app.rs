@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::process::Command;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
@@ -23,7 +24,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
 use crate::terminal::{TerminalGuard, with_terminal_suspended};
-use crate::worker::{Completion, Work, Worker};
+use crate::worker::{ActionEvent, Completion, Work, Worker, spawn_action};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const EVENT_POLL: Duration = Duration::from_millis(35);
@@ -54,16 +55,38 @@ pub trait Host {
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
     fn interrupt(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
-    /// Prepare off the UI thread, including any wait for a handoff. Only the
-    /// returned interactive foreground command runs with the terminal suspended.
-    fn prepare_action(&mut self, action: HostAction) -> Result<ForegroundAction, String>;
-    /// Finish off the UI thread (e.g. lease notification RPC), without retries.
-    fn finish_action(&mut self, result: Result<(), String>) -> Result<(), String> {
-        result
-    }
+    /// Create the job for an action without blocking: it is called on the
+    /// polling thread, and the job then runs on its own thread and transport.
+    fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
+}
+
+/// A host action that may wait, e.g. attach waiting for a turn to settle.
+/// Polling, hydration and interrupts continue meanwhile.
+pub trait ActionJob: Send {
+    /// May block. Only the returned interactive foreground command runs with
+    /// the terminal suspended.
+    fn prepare(&mut self) -> Result<ForegroundAction, String>;
+    /// Called once with the foreground command's result, without retries
+    /// (e.g. the lease notification). Returns the status-line message.
+    fn finish(&mut self, result: Result<(), String>) -> Result<String, String>;
 }
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// A foreground command handed back by the action thread.
+struct Foreground {
+    action: ForegroundAction,
+    done: Sender<Result<(), String>>,
+}
+
+/// At most one host action at a time. `request` is not yet sent to the
+/// worker; `events` arrive from the action's own thread.
+struct PendingAction {
+    agent: AgentId,
+    request: Option<HostAction>,
+    events: Option<Receiver<ActionEvent>>,
+    ready: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -98,6 +121,8 @@ struct App {
     pending: Option<Work>,
     busy: bool,
     mutation_pending: bool,
+    action: Option<PendingAction>,
+    interrupt_during_attach: bool,
     hydrate_due: bool,
     hydrated: Option<TranscriptResult>,
     dirty: bool,
@@ -139,6 +164,8 @@ impl Default for App {
             pending: None,
             busy: false,
             mutation_pending: false,
+            action: None,
+            interrupt_during_attach: false,
             hydrate_due: false,
             hydrated: None,
             dirty: true,
@@ -159,52 +186,113 @@ impl Default for App {
 /// agents; the daemon and shims continue independently.
 pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
-    let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup: {e}"))?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .map_err(|e| format!("terminal backend: {e}"))?;
-
-    let worker = Worker::start(host)?;
-    let mut app = App::default();
-    loop {
-        if let Some(action) = app.pump(&worker) {
-            let result =
-                with_terminal_suspended(action).map_err(|e| format!("suspend terminal: {e}"))?;
-            app.pending = Some(Work::Finish(result));
-            app.dirty = true;
-            repaint_all(&mut terminal).map_err(|e| format!("redraw after host action: {e}"))?;
-        }
-        if app.dirty {
-            terminal
-                .draw(|frame| app.draw(frame))
-                .map_err(|e| format!("draw TUI: {e}"))?;
-            app.dirty = false;
-        }
-
-        if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
-            continue;
-        }
-        let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
-        app.dirty = true;
-        match event {
-            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                if let Some(action) = app.key(key) {
-                    app.queue(Work::Prepare(action));
-                }
-                if app.quit {
-                    break;
-                } else if app.redraw_after_external {
-                    app.redraw_after_external = false;
-                    repaint_all(&mut terminal)
-                        .map_err(|e| format!("redraw after external command: {e}"))?;
-                }
-            }
-            Event::Mouse(mouse) => app.mouse(mouse.kind, mouse.column, mouse.row),
-            Event::Paste(text) => app.paste(&text),
-            Event::Resize(_, _) => {}
-            _ => {}
-        }
+    let notice = {
+        let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup: {e}"))?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+            .map_err(|e| format!("terminal backend: {e}"))?;
+        let worker = Worker::start(host)?;
+        let mut app = App::default();
+        app.event_loop(&mut terminal, &worker)?;
+        app.exit_notice()
+    };
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
     }
     Ok(())
+}
+
+impl App {
+    fn event_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        worker: &Worker,
+    ) -> Result<(), String> {
+        loop {
+            if let Some(foreground) = self.pump(worker) {
+                let result = with_terminal_suspended(foreground.action)
+                    .map_err(|e| format!("suspend terminal: {e}"))?;
+                let _ = foreground.done.send(result);
+                self.status = "Foreground command returned; confirming with demid…".into();
+                self.dirty = true;
+                repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
+            }
+            if self.dirty {
+                terminal
+                    .draw(|frame| self.draw(frame))
+                    .map_err(|e| format!("draw TUI: {e}"))?;
+                self.dirty = false;
+            }
+
+            if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
+                continue;
+            }
+            let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
+            self.dirty = true;
+            match event {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if let Some(action) = self.key(key) {
+                        self.start_action(action);
+                    }
+                    if self.quit {
+                        return Ok(());
+                    } else if self.redraw_after_external {
+                        self.redraw_after_external = false;
+                        repaint_all(terminal)
+                            .map_err(|e| format!("redraw after external command: {e}"))?;
+                    }
+                }
+                Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
+                Event::Paste(text) => self.paste(&text),
+                Event::Resize(_, _) => {}
+                _ => {}
+            }
+        }
+    }
+
+    fn start_action(&mut self, action: HostAction) {
+        let HostAction::Attach(agent) = &action;
+        if let Some(pending) = &self.action {
+            self.status = format!(
+                "attach: {} is already pending; not started again",
+                self.agent_name(&pending.agent)
+            );
+            return;
+        }
+        self.status = format!(
+            "attach: waiting for {}'s turn to settle — ctrl+c interrupts it",
+            self.agent_name(agent)
+        );
+        self.action = Some(PendingAction {
+            agent: agent.clone(),
+            request: Some(action),
+            events: None,
+            ready: false,
+        });
+    }
+
+    fn agent_name(&self, id: &AgentId) -> String {
+        self.agents
+            .iter()
+            .find(|r| &r.id == id)
+            .map_or_else(|| id.0.clone(), |r| r.name.clone())
+    }
+
+    /// Printed after the terminal is restored when `q` left an attach behind.
+    fn exit_notice(&self) -> Option<String> {
+        let pending = self.action.as_ref()?;
+        let name = self.agent_name(&pending.agent);
+        Some(if pending.ready {
+            format!(
+                "demi: quit before demid confirmed the attach to {name}; the lease stays with that session. Run `demi attach {name}` to reach it."
+            )
+        } else {
+            format!(
+                "demi: quit while the attach to {name} was waiting for its turn to settle. demid keeps the handoff (lease `releasing`) and, once the turn settles, starts {name}'s own TUI under zmx; `demi attach {name}` then reaches it with the same lease. Until then a new attach reports the handoff in progress. If demid restarts first, {name} is parked; `demi resume {name}` or another attach recovers it."
+            )
+        })
+    }
 }
 
 /// Force the next draw to repaint every cell after the terminal was handed to
@@ -293,12 +381,13 @@ impl App {
         self.status = "Action pending; draft retained until confirmed".into();
     }
 
-    fn pump(&mut self, worker: &Worker) -> Option<ForegroundAction> {
+    fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
+        if let Some(foreground) = self.action_event() {
+            return Some(foreground);
+        }
         if let Ok(reply) = worker.replies.try_recv() {
             self.busy = false;
-            if let Some(action) = self.complete(reply) {
-                return Some(action);
-            }
+            self.complete(reply);
         }
         if self.transcript_agent != self.selected {
             self.reset_transcript();
@@ -310,6 +399,8 @@ impl App {
         }
         let work = if let Some(work) = self.pending.take() {
             Some(work)
+        } else if let Some(action) = self.action.as_mut().and_then(|a| a.request.take()) {
+            Some(Work::Action(action))
         } else if self.mutation_pending {
             None
         } else if self.hydrate_due && self.selected.is_some() {
@@ -326,14 +417,41 @@ impl App {
                 Ok(()) => self.busy = true,
                 Err(error) => {
                     self.mutation_pending = false;
-                    self.report(Err(format!("Host worker unavailable: {error}")));
+                    let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
+                    if matches!(work, Work::Action(_)) {
+                        self.action = None;
+                    }
+                    self.report(Err("Host worker unavailable".into()));
                 }
             }
         }
         None
     }
 
-    fn complete(&mut self, reply: Completion) -> Option<ForegroundAction> {
+    fn action_event(&mut self) -> Option<Foreground> {
+        let pending = self.action.as_mut()?;
+        let event = match pending.events.as_ref()?.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                ActionEvent::Done(Err("host action ended without a result".into()))
+            }
+        };
+        match event {
+            ActionEvent::Ready(action, done) => {
+                pending.ready = true;
+                Some(Foreground { action, done })
+            }
+            ActionEvent::Done(result) => {
+                self.action = None;
+                self.status = result.unwrap_or_else(|error| format!("Attach failed: {error}"));
+                self.dirty = true;
+                None
+            }
+        }
+    }
+
+    fn complete(&mut self, reply: Completion) {
         match reply {
             Completion::Snapshot(result) => self.apply_snapshot(result),
             Completion::Hydrated(id, result) if self.selected.as_ref() == Some(&id) => match result
@@ -372,17 +490,34 @@ impl App {
                 }
                 self.report(result.map(|()| "Inbox response accepted".into()));
             }
-            Completion::Interrupted(result) | Completion::Finished(result) => {
+            Completion::Interrupted(result) => {
                 self.mutation_pending = false;
-                self.report(result.map(|()| "Action confirmed".into()));
+                let during_attach = std::mem::take(&mut self.interrupt_during_attach);
+                match (&self.action, result) {
+                    (_, Err(error)) => self.report(Err(error)),
+                    (Some(pending), Ok(())) if !pending.ready => {
+                        self.status = format!(
+                            "Interrupt sent; attach to {} proceeds once the turn settles",
+                            self.agent_name(&pending.agent)
+                        );
+                    }
+                    // The attach it ended may already have reported its outcome.
+                    (_, Ok(())) if during_attach => {}
+                    (_, Ok(())) => self.report(Ok("Action confirmed".into())),
+                }
             }
-            Completion::Prepared(Ok(action)) => return Some(action),
-            Completion::Prepared(Err(error)) => {
-                self.mutation_pending = false;
-                self.report(Err(error));
-            }
+            Completion::Action(result) => match result.and_then(spawn_action) {
+                Ok(events) => {
+                    if let Some(pending) = &mut self.action {
+                        pending.events = Some(events);
+                    }
+                }
+                Err(error) => {
+                    self.action = None;
+                    self.status = format!("Attach failed: {error}");
+                }
+            },
         }
-        None
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
@@ -396,6 +531,9 @@ impl App {
                 self.selected.clone()
             };
             if let Some(id) = target {
+                if !self.mutation_pending {
+                    self.interrupt_during_attach = self.action.is_some();
+                }
                 self.queue(Work::Interrupt(id));
             } else {
                 self.status = "No focused agent to interrupt".into();

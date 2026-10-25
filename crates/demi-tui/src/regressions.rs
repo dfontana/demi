@@ -127,15 +127,15 @@ fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
             assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
             assert_eq!(app.focus, Focus::Input);
         }
-        let payload = "%diINJECTED\r\n\u{1b}q";
-        app.paste(payload);
-        assert_eq!(app.editor.text().replacen(payload, "", 1), "PRIVATE DRAFT");
+        app.paste("%diINJECTED\r\n\u{1b}q");
+        let pasted = "%diINJECTED\n\u{1b}q";
+        assert_eq!(app.editor.text().replacen(pasted, "", 1), "PRIVATE DRAFT");
         assert!(!app.mutation_pending);
         assert!(!app.quit);
         app.requests = vec![text_request("A", "agent-a")];
         app.open_inbox();
         app.paste("[]x\r\n");
-        assert!(app.inbox_editor.text().ends_with("[]x\r\n"));
+        assert!(app.inbox_editor.text().ends_with("[]x\n"));
         assert!(!app.mutation_pending);
     }
 }
@@ -247,6 +247,27 @@ struct FakeHost {
     send_gate: Option<Receiver<()>>,
     send_error: bool,
 }
+struct FakeJob {
+    events: Sender<&'static str>,
+    gate: Option<Receiver<()>>,
+}
+impl ActionJob for FakeJob {
+    fn prepare(&mut self) -> Result<ForegroundAction, String> {
+        self.events.send("prepare").unwrap();
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.recv();
+        }
+        let events = self.events.clone();
+        Ok(Box::new(move || {
+            events.send("foreground").unwrap();
+            Ok(())
+        }))
+    }
+    fn finish(&mut self, result: Result<(), String>) -> Result<String, String> {
+        self.events.send("finish").unwrap();
+        result.map(|()| "lease retained".into())
+    }
+}
 impl Host for FakeHost {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         self.events.send("snapshot").unwrap();
@@ -276,17 +297,17 @@ impl Host for FakeHost {
         }
     }
     fn interrupt(&mut self, _: &AgentId) -> Result<(), String> {
+        self.events.send("interrupt").unwrap();
         Ok(())
     }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
         Ok(())
     }
-    fn prepare_action(&mut self, _: HostAction) -> Result<ForegroundAction, String> {
-        self.events.send("prepare").unwrap();
-        if let Some(gate) = self.send_gate.take() {
-            gate.recv().unwrap();
-        }
-        Ok(Box::new(|| Ok(())))
+    fn action(&mut self, _: HostAction) -> Result<Box<dyn ActionJob>, String> {
+        Ok(Box::new(FakeJob {
+            events: self.events.clone(),
+            gate: self.send_gate.take(),
+        }))
     }
 }
 fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) {
@@ -435,8 +456,25 @@ fn focus_and_reconnect_reset_tail_follow_and_unchanged_refresh_stays_clean() {
     assert!(!app.dirty);
 }
 
+/// Pumps until `until` holds for the host events seen; no foreground may run.
+fn pump_events(
+    app: &mut App,
+    worker: &Worker,
+    rx: &Receiver<&'static str>,
+    seen: &mut Vec<&'static str>,
+    until: impl Fn(&[&'static str]) -> bool,
+) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !until(seen) {
+        assert!(app.pump(worker).is_none(), "foreground before ready");
+        seen.extend(rx.try_iter());
+        assert!(Instant::now() < end, "{seen:?}: {}", app.status);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
-fn slow_attach_preparation_does_not_block_event_dispatch() {
+fn pending_attach_keeps_polling_lets_ctrl_c_interrupt_and_reports_the_outcome() {
     let (events, rx) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let worker = Worker::start(FakeHost {
@@ -447,10 +485,66 @@ fn slow_attach_preparation_does_not_block_event_dispatch() {
     })
     .unwrap();
     let mut app = app();
-    app.queue(Work::Prepare(HostAction::Attach("agent-a".into())));
-    app.pump(&worker);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "prepare");
+    app.start_action(HostAction::Attach("agent-a".into()));
+    assert!(
+        app.status
+            .contains("waiting for agent-a's turn to settle — ctrl+c interrupts it"),
+        "{}",
+        app.status
+    );
+    let mut seen = Vec::new();
+    pump_events(&mut app, &worker, &rx, &mut seen, |e| {
+        e.contains(&"prepare")
+    });
+    let polls = |e: &[&str]| e.iter().filter(|e| **e == "snapshot").count();
+    let before = polls(&seen);
+    pump_events(&mut app, &worker, &rx, &mut seen, |e| {
+        polls(e) >= before + 2
+    });
+    app.key(ctrl('c'));
+    assert!(app.mutation_pending, "{}", app.status);
+    pump_events(&mut app, &worker, &rx, &mut seen, |e| {
+        e.contains(&"interrupt")
+    });
+    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    assert!(app.status.starts_with("Interrupt sent"), "{}", app.status);
+    assert!(app.exit_notice().unwrap().contains("demi attach agent-a"));
+    release.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let foreground = loop {
+        if let Some(foreground) = app.pump(&worker) {
+            break foreground;
+        }
+        assert!(Instant::now() < end, "attach never became ready");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    foreground.done.send((foreground.action)()).unwrap();
+    pump_until(&mut app, &worker, |a| a.action.is_none());
+    assert_eq!(app.status, "lease retained");
+    seen.extend(rx.try_iter());
+    assert!(seen.contains(&"foreground") && seen.contains(&"finish"));
+    assert!(app.exit_notice().is_none());
+}
+
+#[test]
+fn q_quits_while_attach_prepare_waits() {
+    let (events, rx) = mpsc::channel();
+    let (_release, gate) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        snapshot_gate: None,
+        send_gate: Some(gate),
+        send_error: false,
+    })
+    .unwrap();
+    let mut app = app();
+    app.start_action(HostAction::Attach("agent-a".into()));
+    pump_until(&mut app, &worker, |a| {
+        a.action.as_ref().is_some_and(|p| p.events.is_some())
+    });
+    assert!(rx.iter().any(|e| e == "prepare"));
     app.key(key('q'));
     assert!(app.quit);
-    release.send(()).unwrap();
+    let notice = app.exit_notice().unwrap();
+    assert!(notice.contains("releasing") && notice.contains("demi attach agent-a"));
 }

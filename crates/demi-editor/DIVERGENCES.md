@@ -79,8 +79,14 @@ is involved.
 - `/` enters Insert and inserts a literal slash for harness slash commands;
   it does not open Helix's search prompt. `0` and `$` alias `gh` and `gl`.
 - `y` returns `Yank(String)` for the host to copy. Multiple fragments are
-  joined with LF. There is no clipboard I/O, register UI or paste command;
-  `d`/`c` do not perform a system-clipboard yank.
+  joined with LF. There is no clipboard I/O, register UI or `p`/`P` paste
+  command; `d`/`c` do not perform a system-clipboard yank.
+- `paste` is Helix's `paste_bracketed_value` for one terminal paste (count 1):
+  CRLF, CR and LF become LF; Insert and Select paste at each cursor and Select
+  returns to Normal; Normal pastes before each selection, at line start when
+  the text ends with a line ending, and selects the pasted text. The text is
+  never dispatched as keys and is one undo step. Unlike typed or `set_text`
+  input, pasted line endings are therefore not preserved literally.
 - Plain text only: no syntax services, auto-pairs, comments, completion,
   snippets, LSP or syntax-aware indentation. Indent is two spaces, tab width
   four; `o`/`O` and newlines use Helix's plain-text fallback indent level.

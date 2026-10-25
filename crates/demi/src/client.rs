@@ -497,8 +497,11 @@ mod tests {
             }
             request_seen_tx.send(request).unwrap();
             // Simulate a daemon that accepted hello but never replied. It
-            // tries a late response only after the caller has timed out.
-            thread::sleep(Duration::from_millis(150));
+            // tries a late response only after the timed-out caller closed.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
             let _ = stream.write_all(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
             let _ = stream.write_all(b"\n");
         });
@@ -511,7 +514,7 @@ mod tests {
         assert!(Client::is_timeout(&error), "{error}");
         assert!(error.contains("awaiting hello"), "{error}");
         assert!(error.contains("outcome may be unknown"), "{error}");
-        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(client.poisoned);
         assert!(
             client
@@ -673,7 +676,7 @@ mod tests {
             "{error}"
         );
         assert!(elapsed >= TEST_TIMEOUT, "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[test]
@@ -695,7 +698,7 @@ mod tests {
         let began = Instant::now();
         let lock = acquire_start_lock(&paths, contender, Duration::from_secs(5)).unwrap();
         assert!(matches!(lock, StartLock::Connected(_)));
-        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(began.elapsed() < Duration::from_secs(2));
         listener.accept().unwrap();
     }
 

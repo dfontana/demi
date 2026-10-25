@@ -123,8 +123,9 @@ listener = socket.socket(socket.AF_UNIX)
 listener.bind(str(root / 'demid.sock'))
 listener.listen()
 listener.settimeout(.1)
-done, release = threading.Event(), threading.Event()
+done, release, interrupted = threading.Event(), threading.Event(), threading.Event()
 sent, responses, interrupts, calls, connections = [], [], [], [], []
+begins, ends = [], []
 requests = []
 def text_request(id, agent):
     return {'id':id, 'agentId':agent, 'createdAt':1, 'nativeId':id, 'body':{'kind':'elicitation','request':{'mode':'form','sessionId':'s','message':'Compose reply '+id,'requestedSchema':{'type':'object','properties':{'answer':{'type':'string','default':'default-'+id}}}}}}
@@ -149,7 +150,16 @@ def connection(c):
                 result = None
             elif m == 'agents.interrupt':
                 interrupts.append(req['params'])
+                interrupted.set()
                 result = None
+            elif m == 'attach.begin':
+                # Like demid's default wait: the turn settles after an interrupt.
+                begins.append(req['params'])
+                (interrupted if mode == 'attach' else done).wait(10)
+                result = {'leaseId':'L1','argv':['touch',str(root/'foreground-ran')],'cwd':str(root),'env':{},'unsetEnv':[],'zmxSession':'demi-w1-L1'}
+            elif m == 'attach.end':
+                ends.append(req['params'])
+                result = {'leaseId':'L1','state':'attached','zmxSession':'demi-w1-L1','startedAt':1,'notice':'fake notice'}
             elif m == 'requests.respond':
                 responses.append(req['params'])
                 requests[:] = [r for r in requests if r['id'] != req['params']['requestId']]
@@ -223,12 +233,19 @@ def wait_for(predicate, timeout=4):
     while not predicate():
         collect(.03)
         assert time.monotonic()<end, ('condition timed out',mode,screen.text(),calls,sent,responses)
-def key(data, delay=.15):
+def key(data, delay=.05):
     os.write(fd,data)
     collect(delay)
+# The TUI enables kitty keyboard flags, so Escape is the unambiguous CSI u
+# form: a raw ESC followed by another key could parse as Alt+key.
+ESC = b'\x1b[27u'
 def paste(data): key(b'\x1b[200~'+data+b'\x1b[201~')
+def quiet(period):
+    before = len(buf)
+    collect(period)
+    return len(buf) == before
 def quit_ui():
-    key(b'\x1b'); key(b'\x1b'); key(b'q')
+    key(ESC+ESC+b'q')
 def wait_exit():
     global status
     end = time.monotonic()+2
@@ -244,7 +261,7 @@ def wait_exit():
             assert b'\x1b[?1049l\x1b[2J' not in buf, 'normal screen was erased'
             return
         collect(.02)
-    raise AssertionError('q did not exit promptly while host was stalled')
+    raise AssertionError(('q did not exit promptly', mode, screen.text(), calls))
 try:
     wait_for(lambda: b'\x1b[?2004h' in buf)
     if mode == 'hung':
@@ -254,21 +271,24 @@ try:
     else:
         wait_for(lambda: shown('w1') and calls.count('transcript.get')>=1)
         if mode == 'paste':
-            key(b'iPRIVATE DRAFT'); key(b'\x1b')
+            key(b'iPRIVATE DRAFT'+ESC)
             paste(b'%diINJECTED\r\nq')
-            collect(.4)
-            assert sent == [], sent
             wait_for(lambda: shown('PRIVATE DRAFT%diINJECTED'))
-            # No full redraw or terminal traffic at 35 ms idle cadence.
-            collect(.4)
-            before = len(buf)
-            collect(.55)
-            assert len(buf)==before, 'idle frontend kept drawing'
+            assert sent == [], sent
+            # No full redraw or terminal traffic at 35 ms idle cadence: the
+            # output settles, then stays silent across several polls.
+            wait_for(lambda: quiet(.3))
+            assert quiet(1), 'idle frontend kept drawing'
+            # Helix normalizes pasted line endings to the document's LF.
+            key(b'\r')
+            wait_for(lambda: len(sent)==1)
+            assert sent[0]['text'] == 'PRIVATE DRAFT%diINJECTED\nq', sent
             quit_ui()
         elif mode == 'pending':
             key(b'ioriginal\r')
             wait_for(lambda: len(sent)==1)
             key(b' new draft\r')
+            wait_for(lambda: shown('not sent again') and shown('original new draft'))
             assert len(sent)==1, sent
             release.set()
             wait_for(lambda: shown('Message accepted'))
@@ -301,6 +321,7 @@ try:
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B', responses
             assert responses[0]['response']['response']['content']['answer']=='default-B', responses
+            wait_for(lambda: shown('Inbox response accepted'))
             quit_ui()
         elif mode == 'cancel':
             key(b'r[]x')
@@ -312,8 +333,30 @@ try:
             key(b'\x18')
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B' and responses[0]['response']['response']['action']=='cancel', responses
+            # The completion resets the inbox editor; quit only after it.
+            wait_for(lambda: shown('Inbox response accepted'))
             quit_ui()
+        elif mode == 'attach':
+            key(b' a')
+            wait_for(lambda: len(begins)==1 and shown("waiting for w1's turn to settle"))
+            # attach.begin waits on its own connection; polling continues.
+            polls = calls.count('agents.list')
+            wait_for(lambda: calls.count('agents.list') >= polls+2)
+            key(b'\x03')
+            wait_for(lambda: len(interrupts)==1)
+            assert interrupts[0]['id']=='w1', interrupts
+            wait_for(lambda: (root/'foreground-ran').exists())
+            wait_for(lambda: shown('lease retained for demi-w1-L1'))
+            assert ends == [{'id':'w1','leaseId':'L1'}], ends
+            quit_ui()
+        elif mode == 'attach-quit':
+            key(b' a')
+            wait_for(lambda: len(begins)==1)
+            key(b'q')
         wait_exit()
+        if mode == 'attach-quit':
+            notice = bytes(buf).decode('utf-8','replace')
+            assert 'lease `releasing`' in notice and '`demi attach w1`' in notice, notice
 finally:
     release.set(); done.set()
     if status is None:
@@ -371,6 +414,15 @@ fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
 #[test]
 fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
     adversarial_pty("cancel");
+}
+
+#[test]
+fn pending_attach_keeps_polling_and_ctrl_c_interrupts_its_wait() {
+    adversarial_pty("attach");
+}
+#[test]
+fn quitting_during_an_attach_wait_explains_the_retained_lease() {
+    adversarial_pty("attach-quit");
 }
 
 #[test]
@@ -433,7 +485,7 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
     );
 
     let driver = r#"
-import fcntl, os, pty, select, signal, struct, sys, termios, time
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 binary = os.environ['DEMI_BIN']
 pid, fd = pty.fork()
 if pid == 0:
@@ -460,20 +512,27 @@ if not collect(b'w1', 12):
     os.waitpid(pid, 0)
     print('TUI did not render the agent tree', file=sys.stderr)
     sys.exit(2)
-time.sleep(0.15)
+# Escape is sent in the kitty CSI u form the TUI enables, so a following
+# key can never be read as Alt+key, however the bytes are batched.
+esc = b'\x1b[27u'
 # Open the inbox and accept the first single-select option.
+def until_cli(args, predicate):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        out = subprocess.run([binary] + args, capture_output=True, text=True).stdout
+        if predicate(out):
+            return
+        collect(b'__never__', 0.1)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print('timed out waiting for demi %r' % args, file=sys.stderr)
+    sys.exit(2)
 os.write(fd, b'r\r')
-time.sleep(0.45)
-os.write(fd, b'\x1b')
-time.sleep(0.12)
-os.write(fd, b'\t\tmessage from pty\r')
-# Give the local daemon request time to land before leaving the UI.
-collect(b'message from pty', 3)
-os.write(fd, b'\x1b')
-time.sleep(0.12)
-os.write(fd, b'\x1b')
-time.sleep(0.12)
-os.write(fd, b'q')
+until_cli(['inbox'], lambda out: out.strip() == '')
+os.write(fd, esc + b'\t\tmessage from pty\r')
+# The send must land before q, which would drop a still-queued request.
+until_cli(['show', 'w1'], lambda out: '> message from pty' in out)
+os.write(fd, esc + esc + b'q')
 deadline = time.monotonic() + 8
 status = None
 done = False

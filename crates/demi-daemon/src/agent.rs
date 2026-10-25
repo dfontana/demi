@@ -667,7 +667,11 @@ impl Actor {
                         if self.recovering_attach || confirmed {
                             self.attach_closed = true;
                             self.close_stdin().await;
-                        } else if !self.checking_idle {
+                        } else if !self.checking_idle
+                            && !self.codec.as_ref().is_some_and(PiCodec::awaiting_receipts)
+                        {
+                            // A sample taken before every prompt receipt is
+                            // ignored, so polling Pi meanwhile only adds noise.
                             self.checking_idle = true;
                             if let Err(e) = self.write_cmd(AgentCommand::GetState).await {
                                 self.attach_failed(e);
@@ -811,14 +815,16 @@ impl Actor {
     // ---- commands -------------------------------------------------------
 
     async fn command(&mut self, c: Cmd) {
-        let answering_wait = matches!(&c, Cmd::Respond { .. })
+        // While a default attach waits, dialogs stay answerable and an
+        // interrupt ends the wait early, like `force`.
+        let during_wait = matches!(&c, Cmd::Respond { .. } | Cmd::Interrupt { .. })
             && !self.attach_closed
             && self
                 .lease
                 .as_ref()
                 .is_some_and(|l| l.status.state == LeaseState::Releasing);
         if self.lease.as_ref().is_some_and(Lease::active)
-            && !answering_wait
+            && !during_wait
             && !matches!(
                 &c,
                 Cmd::AttachBegin { .. } | Cmd::AttachEnd { .. } | Cmd::Transcript { .. }

@@ -147,7 +147,18 @@ No regression tests for #4, #6, #7 or #8; those fixes are argued, not tested. **
 
 **Still not done in M1.** No real Pi, zmx or Mac run yet (ticket 13). No push subscription in the TUI; no transcript paging; desktop notifications; configurable keymap/theme; multi-property and multi-select inbox forms; end-to-end performance budgets. A prompt that never gets its reply keeps the attach lease (by design, fail-closed). `connect()` on the daemon socket has no deadline.
 
-**Next action.** An independent recheck of the fix round is running. Then ticket 13 prep (the owner's run guide), then the owner-requested design audit: Opus agents at xhigh effort critically compare DESIGN/M1/REFERENCE with the implementation (gaps, deviations, whether the design held, faithfulness to the product's spirit); discussion points go to the owner. Only after that come the owner's Linux dogfood run and, last, the real-Mac run (Q28).
+**Second review (2026-10-25).** An independent Opus reviewer confirmed all 15 findings fixed and found 1 P2 and 4 P3, all fixed with regressions:
+- **P2:** a pending attach blocked the TUI's single host worker (stale UI, Ctrl+C dropped). Host actions now run as jobs on their own thread and connection; polling and the inbox keep working; Ctrl+C interrupts the turn the attach waits for (demid now accepts `agents.interrupt` during the default wait); the status line says so. `q` during the wait quits and explains the retained `releasing` lease.
+- **P3:**
+  - paste now follows Helix's `paste_bracketed_value` (line endings normalized to LF; Select exits to Normal; Normal pastes before the selection, linewise at line start, and selects the text);
+  - no `get_state` polling while a prompt awaits its receipt;
+  - the TUI shows the `attach.end` outcome, sharing the CLI's attach code;
+  - timing-sensitive test bounds were loosened or replaced with event waits.
+- **Evidence:** fmt, strict Clippy and 270 tests pass (0 failed, 0 ignored); the attach and TUI test files passed 3/3 runs, `tui.rs` 20/20.
+
+**Ticket 13 prep.** [docs/DOGFOOD.md](docs/DOGFOOD.md) is the owner's step-by-step guide for the Linux run and the Mac check, with a log table.
+
+**Next action.** The owner-requested design audit: Opus agents at xhigh effort critically compare DESIGN/M1/REFERENCE with the implementation (gaps, deviations, whether the design held, faithfulness to the product's spirit); discussion points go to the owner. Only after that come the owner's Linux dogfood run and, last, the real-Mac run (Q28).
 
 ## Earlier: design/research reconciliation
 

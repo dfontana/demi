@@ -24,7 +24,7 @@ pub mod widget;
 use helix_core::doc_formatter::TextFormat;
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use helix_core::history::{History, State};
-use helix_core::line_ending::line_end_char_index;
+use helix_core::line_ending::{self, line_end_char_index};
 use helix_core::movement::{self, Direction, Movement};
 use helix_core::text_annotations::TextAnnotations;
 use helix_core::textobject::{TextObject, textobject_word};
@@ -241,11 +241,12 @@ impl Editor {
         self.commit();
     }
 
-    /// Insert literal terminal paste at every cursor: in Insert mode at the
-    /// cursor, otherwise before each selection (Helix bracketed paste). Text is
-    /// never replaced and no characters are dispatched as keys (including
-    /// newlines and escape sequences). One paste is one undo group, isolated
-    /// from typing before and after it; the mode is unchanged.
+    /// Helix `paste_bracketed_value`: literal terminal paste with CRLF/CR/LF
+    /// normalized to LF. Insert and Select paste at each cursor; Select then
+    /// returns to Normal. Normal pastes before each selection (at line start
+    /// when the text ends with a line ending) and selects the pasted text.
+    /// No characters are dispatched as keys, and one paste is one undo group,
+    /// isolated from typing before and after it.
     pub fn paste(&mut self, text: &str) {
         self.cancel_pending();
         self.restore_cursor = false;
@@ -253,19 +254,31 @@ impl Editor {
         if text.is_empty() {
             return;
         }
-        let selection = if self.mode == Mode::Insert {
-            self.sel.clone().cursors(self.doc.slice(..))
-        } else {
-            self.sel.clone().transform(|r| {
-                let at = self.clip(r).from();
-                Range::new(at, at)
-            })
-        };
-        let tx = Transaction::change_by_selection(&self.doc, &selection, |r| {
-            (r.from(), r.from(), Some(Tendril::from(text)))
+        let linewise = line_ending::get_line_ending_of_str(text).is_some();
+        let value = Tendril::from(text.replace("\r\n", "\n").replace('\r', "\n"));
+        let len = value.chars().count();
+        let doc = self.doc.slice(..);
+        let mut offset = 0;
+        let mut ranges = SmallVec::with_capacity(self.sel.len());
+        let tx = Transaction::change_by_selection(&self.doc, &self.sel, |r| {
+            let r = self.clip(*r);
+            let at = match (self.mode, linewise) {
+                (Mode::Insert | Mode::Select, _) => r.cursor(doc),
+                (Mode::Normal, true) => doc.line_to_char(doc.char_to_line(r.from())),
+                (Mode::Normal, false) => r.from(),
+            };
+            ranges.push(Range::new(offset + at, offset + at + len).with_direction(r.direction()));
+            offset += len;
+            (at, at, Some(value.clone()))
         });
+        let tx = if self.mode == Mode::Normal {
+            tx.with_selection(Selection::new(ranges, self.sel.primary_index()))
+        } else {
+            tx
+        };
         self.apply(tx);
         self.commit();
+        self.exit_select();
     }
 
     /// After a successful submit: empty, in Insert mode.
