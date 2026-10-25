@@ -63,8 +63,15 @@ enum Cmd {
     /// Relaunch a stopped agent; one cut off mid-turn is told to re-check
     /// its state and continue.
     Resume { agent: String },
-    /// Show an agent's transcript.
+    /// Show an agent's whole transcript.
     Show { agent: String },
+    /// Remove a stopped agent and its Demi logs, freeing its name.
+    Remove {
+        agent: String,
+        /// Also forget/delete its owned workspace. Merge/check changes first.
+        #[arg(long)]
+        forget_workspace: bool,
+    },
     /// List open questions from all agents.
     Inbox,
     /// Answer an open question (a value from `demi inbox`), or cancel it.
@@ -430,10 +437,66 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             c.call("agents.resume", json!({"id": a.id}))?;
             println!("{}: resumed", a.name);
         }
+        Cmd::Remove {
+            agent,
+            forget_workspace,
+        } => {
+            let a = resolve(c, &agent)?;
+            let r = c.call(
+                "agents.remove",
+                json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
+            )?;
+            println!("{}: removed", a.name);
+            if !forget_workspace && let Some(path) = r["workspacePath"].as_str() {
+                // The agent is gone, so `demi forget <agent>` can no longer find it.
+                println!(
+                    "Workspace kept at {path}; forget it with `jj workspace forget {}` (next time, `demi forget` before removing).",
+                    r["jjWorkspace"].as_str().unwrap_or("demi-<id>")
+                );
+            }
+        }
         Cmd::Show { agent } => {
             let a = resolve(c, &agent)?;
-            let t = c.call("transcript.get", json!({"id": a.id}))?;
-            for e in t["entries"].as_array().into_iter().flatten() {
+            let mut entries = Vec::new();
+            let mut unavailable = std::collections::BTreeSet::new();
+            let mut before = Value::Null;
+            loop {
+                let mut t = c.call(
+                    "transcript.get",
+                    json!({"id": a.id, "limit": 1000, "before": before}),
+                )?;
+                let mut page = match t["entries"].take() {
+                    Value::Array(v) => v,
+                    _ => Vec::new(),
+                };
+                page.append(&mut entries);
+                entries = page;
+                unavailable.extend(
+                    t["unavailableLaunches"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_u64),
+                );
+                before = t["before"].take();
+                if before.is_null() {
+                    break;
+                }
+            }
+            if !unavailable.is_empty() {
+                let days = demi_daemon::config::logs_from_env()
+                    .map_or_else(|_| "N".into(), |l| l.retention_days.to_string());
+                let session = match a.harness {
+                    demi_protocol::agent::HarnessId::Pi => "Pi's session file",
+                    _ => "the harness session file",
+                };
+                for n in unavailable {
+                    eprintln!(
+                        "launch {n}'s log expired after {days} days (logs.retention_days); {session} still has it"
+                    );
+                }
+            }
+            for e in &entries {
                 if let Some(line) = entry_line(&e["update"]) {
                     println!("{line}");
                 }

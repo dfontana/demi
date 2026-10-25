@@ -12,6 +12,7 @@ pub mod agent;
 pub mod attach;
 pub mod daemon;
 pub mod event;
+pub mod history;
 pub mod ids;
 pub mod interaction;
 pub mod meta;

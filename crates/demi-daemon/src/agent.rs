@@ -3,7 +3,7 @@
 //! folds them into the transcript and registry, and publishes them.
 //!
 //! All state comes from the shim log. After a daemon restart the actor
-//! replays each launch from seq 1 through a fresh codec; registry writes
+//! replays only the current live launch from seq 1; registry writes
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::attach::{self, Lease};
+use crate::history::Live;
 use demi_adapters::command::AgentCommand;
 use demi_adapters::driver::{Driver, Idle, Output};
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
-use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode, TranscriptResult};
+use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
+use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::transcript::Transcript;
@@ -71,7 +73,13 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<()>>,
     },
     Transcript {
-        reply: oneshot::Sender<TranscriptResult>,
+        before: Option<TranscriptPosition>,
+        limit: usize,
+        reply: oneshot::Sender<Option<Live>>,
+    },
+    Remove {
+        workspace: RemoveWorkspace,
+        reply: oneshot::Sender<Result<RemoveResult>>,
     },
 }
 
@@ -141,6 +149,8 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         awaiting_input: false,
         awaiting_hydrate: false,
         checking_idle: false,
+        removed: false,
+        replaces_history: false,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -185,6 +195,9 @@ struct Actor {
     awaiting_input: bool,
     awaiting_hydrate: bool,
     checking_idle: bool,
+    removed: bool,
+    /// The live launch hydrated a snapshot that supersedes older launches.
+    replaces_history: bool,
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -251,6 +264,9 @@ impl Actor {
                 }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
                 _ = attach_tick.tick(), if caught_up && self.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
+            }
+            if self.removed {
+                break;
             }
         }
     }
@@ -413,6 +429,8 @@ impl Actor {
         self.codec = None;
         self.conn = None;
         self.pending.clear();
+        self.transcript = Transcript::default();
+        self.replaces_history = false;
         let sock = cfg
             .paths
             .runtime
@@ -494,59 +512,42 @@ impl Actor {
         Ok(())
     }
 
-    /// Rebuilds state after a daemon restart: finished launches from their
-    /// log files, then the live launch through its shim from seq 1.
+    /// Finished history is query-only. Restore just the latest live codec;
+    /// a dormant actor created for a command needs only the launch number.
     async fn restore(&mut self, live: bool) -> Result<()> {
         let rec = self.record()?;
-        let launches = self.d.reg.launches(&self.id)?;
-        let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
-        let last = launches.last().map(|l| l.n);
-        for l in &launches {
-            self.launch = l.n;
-            self.codec = Some(
-                self.d
-                    .cfg
-                    .harness
-                    .driver(self.id.clone(), l.n, rec.cwd.clone()),
-            );
-            self.last_seq = 0;
-            if live && Some(l.n) == last {
-                let sock = l.shim_sock.clone().unwrap_or_else(|| {
-                    self.d
-                        .cfg
-                        .paths
-                        .runtime
-                        .join("s")
-                        .join(format!("{}.sock", self.id))
-                });
-                let mut conn = ShimConn::connect(&sock).await?;
-                conn.request(json!({"op": "read", "from": 1})).await?;
-                self.conn = Some(conn);
-                self.pending.push_back(None);
-                self.replay_until = l.last_seq;
-                self.status = rec.run_status;
-                // Finish a stop that was under way when demid went down.
-                if let Some(mode) = rec.stop_intent {
-                    self.stopping = Some(Stopping {
-                        mode,
-                        replies: Vec::new(),
-                        deadline: Instant::now() + RESTORED_STOP,
-                        escalated: mode == StopMode::Kill,
-                    });
-                }
-                // A completed attach's hydration response is already in
-                // this launch's log. Replay that snapshot at its original
-                // boundary, then append subsequent deltas. A fresh snapshot
-                // here can omit an in-flight assistant and erase its prefix.
-                return Ok(());
-            }
-            self.replay_until = u64::MAX;
-            let path = agent_dir.join(format!("events.{}.log", l.n));
-            for r in tokio::task::block_in_place(|| shim::read_log(&path))? {
-                self.on_record(r).await;
-            }
-            self.finish_launch();
+        self.status = rec.run_status;
+        let Some(l) = self.d.reg.latest_launch(&self.id)? else {
+            return Ok(());
+        };
+        self.launch = l.n;
+        if !live {
+            return Ok(());
         }
+        self.codec = Some(self.d.cfg.harness.driver(self.id.clone(), l.n, rec.cwd));
+        let sock = l.shim_sock.unwrap_or_else(|| {
+            self.d
+                .cfg
+                .paths
+                .runtime
+                .join("s")
+                .join(format!("{}.sock", self.id))
+        });
+        let mut conn = ShimConn::connect(&sock).await?;
+        conn.request(json!({"op": "read", "from": 1})).await?;
+        self.conn = Some(conn);
+        self.pending.push_back(None);
+        self.replay_until = l.last_seq;
+        if let Some(mode) = rec.stop_intent {
+            self.stopping = Some(Stopping {
+                mode,
+                replies: Vec::new(),
+                deadline: Instant::now() + RESTORED_STOP,
+                escalated: mode == StopMode::Kill,
+            });
+        }
+        // Replay the logged hydration at its original boundary; never fetch
+        // a new snapshot during restore (it can erase an in-flight prefix).
         Ok(())
     }
 
@@ -820,6 +821,9 @@ impl Actor {
                 Cmd::Send { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
+                Cmd::Remove { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
                 Cmd::Interrupt { reply }
                 | Cmd::Respond { reply, .. }
                 | Cmd::Stop { reply, .. }
@@ -873,11 +877,31 @@ impl Actor {
             Cmd::Resume { reply } => {
                 let _ = reply.send(self.resume().await);
             }
-            Cmd::Transcript { reply } => {
-                let _ = reply.send(TranscriptResult {
-                    entries: self.transcript.entries().to_vec(),
+            Cmd::Transcript {
+                before,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(self.conn.as_ref().map(|_| Live {
+                    launch: self.launch,
                     cursor: self.cursor,
-                });
+                    replaces_history: self.replaces_history,
+                    page: crate::history::select(
+                        self.transcript.entries(),
+                        self.launch,
+                        before,
+                        limit + 1,
+                    ),
+                }));
+            }
+            Cmd::Remove { workspace, reply } => {
+                let result = if self.conn.is_some() {
+                    Err("the agent has a live shim; stop it before removal".into())
+                } else {
+                    self.d.remove(&self.id, workspace).await
+                };
+                self.removed = result.is_ok();
+                let _ = reply.send(result);
             }
         }
     }
@@ -1071,6 +1095,7 @@ impl Actor {
                             for e in entries {
                                 self.transcript.apply(e.at, &e.update);
                             }
+                            self.replaces_history = true;
                             self.awaiting_hydrate = false;
                             // A fresh RPC return with no prompt is idle. Do
                             // not race a send already queued behind hydration.
@@ -1226,6 +1251,13 @@ impl Actor {
         }
     }
 
+    /// Finished launches retain neither transcript data nor replay-ring data.
+    fn release_history(&mut self) {
+        self.transcript = Transcript::default();
+        self.replaces_history = false;
+        *self.ring.lock().unwrap() = Ring::default();
+    }
+
     async fn exited(&mut self, info: serde_json::Value) {
         self.finish_launch();
         crate::writer::release_rpc(&self.d.cfg, &self.id, self.launch);
@@ -1251,6 +1283,7 @@ impl Actor {
             None => Lifecycle::Exited,
         };
         self.set_lifecycle(lifecycle);
+        self.release_history();
     }
 
     /// The connection dropped without an exit event. A shim that still
@@ -1324,5 +1357,6 @@ impl Actor {
         for r in self.stopping.take().map(|s| s.replies).unwrap_or_default() {
             let _ = r.send(Ok(()));
         }
+        self.release_history();
     }
 }

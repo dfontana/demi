@@ -399,6 +399,66 @@ impl Registry {
         })
     }
 
+    /// Only the current launch is needed at startup, regardless of lifetime history.
+    pub fn latest_launch(&self, id: &AgentId) -> Result<Option<LaunchRecord>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT n, shim_sock, last_seq, exit, child_pid FROM launches WHERE agent_id = ?1 ORDER BY n DESC LIMIT 1",
+                [&id.0],
+                |r| Ok(LaunchRecord {
+                    n: r.get(0)?,
+                    shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    child_pid: r.get(4)?,
+                    last_seq: r.get::<_, i64>(2)? as u64,
+                    exit: opt_json(r.get(3)?)?,
+                }),
+            ).optional()
+        })
+    }
+
+    /// Metadata-only retention candidates. Do not even stat recent logs.
+    pub fn expired_logs(&self, cutoff: Timestamp) -> Result<Vec<(AgentId, u32)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT l.agent_id, l.n FROM launches l JOIN agents a ON a.id = l.agent_id
+                 WHERE COALESCE(1000 * json_extract(l.exit, '$.at'), a.updated_at) <= ?1
+                 AND json_extract(a.lifecycle, '$.state') NOT IN ('starting', 'queued', 'running', 'attached')",
+            )?;
+            st.query_map([cutoff.0 as i64], |r| Ok((AgentId(r.get(0)?), r.get(1)?)))?.collect()
+        })
+    }
+
+    /// Requests from a dead launch cannot be answered. No log replay needed.
+    pub fn expire_requests(&self, id: &AgentId) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state = 'open'",
+                [&id.0],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Delete only registry metadata. Harness sessions and workspaces are separate.
+    pub fn remove_agent(&self, id: &AgentId) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for table in ["requests", "attach_leases", "launches"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
+            }
+            tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
+            tx.commit()
+        })
+    }
+
+    pub fn workspace_owned(&self, id: &WorkspaceId) -> Result<bool> {
+        self.with(|c| {
+            c.query_row("SELECT owned FROM workspaces WHERE id = ?1", [&id.0], |r| {
+                r.get(0)
+            })
+        })
+    }
+
     pub fn insert_workspace(&self, w: &WorkspaceRecord) -> Result<()> {
         self.with(|c| {
             c.execute(

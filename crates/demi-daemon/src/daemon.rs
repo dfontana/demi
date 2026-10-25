@@ -11,6 +11,7 @@ use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
 use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec};
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
+use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::AgentId;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
@@ -39,6 +40,7 @@ pub struct Config {
     pub zmx: Vec<String>,
     pub jj: Jj,
     pub resume_message: String,
+    pub logs: crate::config::Logs,
 }
 
 impl Config {
@@ -65,6 +67,7 @@ impl Config {
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
+            logs: crate::config::logs_from_env()?,
         })
     }
 }
@@ -84,13 +87,122 @@ pub fn private_dirs(dir: &Path) -> Result<()> {
 }
 
 impl Daemon {
-    pub fn handle(&self, id: &AgentId) -> Result<Handle> {
-        self.agents
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("unknown agent {id}"))
+    pub fn handle(self: &Arc<Self>, id: &AgentId) -> Result<Handle> {
+        let mut agents = self.agents.lock().unwrap();
+        if let Some(h) = agents.get(id) {
+            return Ok(h.clone());
+        }
+        self.reg
+            .agent(id)?
+            .ok_or_else(|| format!("unknown agent {id}"))?;
+        let h = agent::start(
+            self.clone(),
+            id.clone(),
+            Boot::Restore {
+                live: shim::alive(&self.cfg.paths.agent_dir(id)),
+            },
+        );
+        agents.insert(id.clone(), h.clone());
+        Ok(h)
+    }
+
+    pub fn existing_handle(&self, id: &AgentId) -> Option<Handle> {
+        self.agents.lock().unwrap().get(id).cloned()
+    }
+
+    /// Called inside the agent actor, serialized with send/resume/attach.
+    pub async fn remove(&self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
+        let rec = self
+            .reg
+            .agent(id)?
+            .ok_or_else(|| format!("unknown agent {id}"))?;
+        if crate::history::protected(self, id)?
+            || matches!(
+                rec.lifecycle,
+                Lifecycle::Starting | Lifecycle::Queued | Lifecycle::Running | Lifecycle::Attached
+            )
+        {
+            return Err("the agent has a live shim or active lease; stop it before removal".into());
+        }
+        // Failed leases can still have a live writer: never remove its logs.
+        crate::writer::reap(&self.cfg, id, &self.reg.launches(id)?)?;
+        let ws = match &rec.workspace_id {
+            Some(ws_id) => self.reg.workspace(ws_id)?,
+            None => None,
+        };
+        let mut forgotten = false;
+        if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() {
+            let ws = ws.as_ref().ok_or("workspace metadata missing")?;
+            if ws.state != "forgotten" {
+                let owned = self.reg.workspace_owned(&ws.id)?;
+                let root = self.cfg.paths.workspaces();
+                // A workspace directory already deleted by hand is still
+                // registered in jj: skip the delete, but forget it.
+                let canonical_path = match std::fs::canonicalize(&ws.path) {
+                    Ok(p) => Some(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("workspace path: {e}")),
+                };
+                let outside = match &canonical_path {
+                    Some(p) => {
+                        let canonical_root =
+                            std::fs::canonicalize(&root).map_err(ctx("workspace root"))?;
+                        *p == canonical_root || !p.starts_with(&canonical_root)
+                    }
+                    None => false,
+                };
+                if !owned || outside {
+                    return Err("refusing to delete an unowned workspace".into());
+                }
+                for other in self.reg.agents()? {
+                    if other.id == *id {
+                        continue;
+                    }
+                    let uses = other.workspace_id.as_ref() == Some(&ws.id)
+                        || other.cwd.starts_with(&ws.path)
+                        || canonical_path.as_ref().is_some_and(|p| {
+                            std::fs::canonicalize(&other.cwd).is_ok_and(|cwd| cwd.starts_with(p))
+                        });
+                    if uses
+                        && (crate::history::protected(self, &other.id)?
+                            || matches!(
+                                other.lifecycle,
+                                Lifecycle::Starting
+                                    | Lifecycle::Queued
+                                    | Lifecycle::Running
+                                    | Lifecycle::Attached
+                            ))
+                    {
+                        return Err(format!("workspace is still in use by {}", other.name));
+                    }
+                }
+                let plan = crate::workspace::Plan {
+                    repo: ws.repo_root.clone(),
+                    path: ws.path.clone(),
+                    name: ws.jj_name.clone(),
+                    base: ws.base.clone(),
+                };
+                let jj = self.cfg.jj.clone();
+                let delete = canonical_path.is_some();
+                tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete))
+                    .await
+                    .map_err(ctx("workspace forget"))?
+                    .map_err(|e| e.to_string())?;
+                self.reg.set_workspace_state(&ws.id, "forgotten")?;
+            }
+            forgotten = true;
+        }
+        for launch in self.reg.launches(id)? {
+            crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
+        }
+        self.reg.remove_agent(id)?;
+        self.agents.lock().unwrap().remove(id);
+        Ok(RemoveResult {
+            workspace_id: rec.workspace_id,
+            workspace_path: ws.as_ref().map(|w| w.path.clone()),
+            jj_workspace: ws.map(|w| w.jj_name),
+            workspace_forgotten: forgotten,
+        })
     }
 
     pub fn publish_row(&self, id: &AgentId) {
@@ -166,7 +278,7 @@ impl Daemon {
             // Any agent whose shim still runs is reattached, whatever the
             // registry says: a live harness is never left unread.
             let live = shim::alive(&dir);
-            let launches = self.reg.launches(&rec.id)?;
+            let launch = self.reg.latest_launch(&rec.id)?;
             let attached = self.reg.lease(&rec.id)?.is_some_and(|l| l.active());
             if attached {
                 // The actor reconciles the persisted lease before accepting writers.
@@ -175,7 +287,7 @@ impl Daemon {
                     self.reg.set_lifecycle(&rec.id, &Lifecycle::Running)?;
                 }
             } else if matches!(rec.lifecycle, Lifecycle::Starting | Lifecycle::Running) {
-                let l = if launches.is_empty() {
+                let l = if launch.is_none() {
                     // demid stopped while preparing the workspace or launch.
                     if let Some(ws) = &rec.workspace_id
                         && self
@@ -189,8 +301,14 @@ impl Daemon {
                         message: "demid stopped before the agent started".into(),
                     }
                 } else {
-                    let n = launches.last().map_or(0, |l| l.n);
-                    let exited = dir.join(format!("exit.{n}.json")).exists();
+                    let n = launch.as_ref().map_or(0, |l| l.n);
+                    let exit_file = dir.join(format!("exit.{n}.json"));
+                    let exited = exit_file.exists();
+                    if let Ok(text) = std::fs::read_to_string(&exit_file)
+                        && let Ok(info) = serde_json::from_str::<serde_json::Value>(&text)
+                    {
+                        self.reg.set_launch_exit(&rec.id, n, &info)?;
+                    }
                     match (exited, rec.stop_intent) {
                         (true, Some(StopMode::Park)) => Lifecycle::Parked,
                         (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
@@ -205,8 +323,12 @@ impl Daemon {
                 self.reg.set_stop_intent(&rec.id, None)?;
                 self.reg.set_lifecycle(&rec.id, &l)?;
             }
-            let handle = agent::start(self.clone(), rec.id.clone(), Boot::Restore { live });
-            self.agents.lock().unwrap().insert(rec.id, handle);
+            if live || attached {
+                let handle = agent::start(self.clone(), rec.id.clone(), Boot::Restore { live });
+                self.agents.lock().unwrap().insert(rec.id, handle);
+            } else {
+                self.reg.expire_requests(&rec.id)?;
+            }
         }
         Ok(())
     }
@@ -251,8 +373,216 @@ pub fn run(cfg: Config) -> Result<()> {
             started: Instant::now(),
         });
         d.reconcile()?;
+        // Retention is metadata-driven and never reads finished logs. Sweep
+        // once on startup, then hourly; protect every live shim/active lease.
+        let maintenance = d.clone();
+        tokio::spawn(async move {
+            loop {
+                let d = maintenance.clone();
+                if let Err(e) =
+                    tokio::task::spawn_blocking(move || crate::history::sweep(&d, now()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                {
+                    eprintln!("demid: retention: {e}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
         eprintln!("demid: ready on {}", sock.display());
         crate::server::serve(d, listener).await;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use demi_adapters::driver::{Drift, Driver, Launch};
+    use demi_protocol::agent::SessionRef;
+    use demi_protocol::ids::Timestamp;
+    use serde_json::json;
+
+    /// Any attempted historical replay is a deterministic failure, independent
+    /// of timing/RSS and even if log opening would otherwise silently fail.
+    #[derive(Debug)]
+    struct NoReplay;
+    impl Harness for NoReplay {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn new_session(&self, _: &AgentId) -> SessionRef {
+            SessionRef::Pi {
+                session_file: "/unused".into(),
+            }
+        }
+        fn session_dir(&self, _: &AgentId) -> PathBuf {
+            "/unused".into()
+        }
+        fn argv(&self, _: &Launch) -> Result<Vec<String>> {
+            panic!("unexpected launch")
+        }
+        fn driver(&self, _: AgentId, _: u32, _: PathBuf) -> Box<dyn Driver> {
+            panic!("finished history replayed")
+        }
+        fn settle(&self, _: &Drift) -> (SessionRef, Option<String>) {
+            panic!("unexpected settle")
+        }
+    }
+
+    fn daemon(dir: &Path) -> Arc<Daemon> {
+        let paths = Paths {
+            runtime: dir.join("runtime"),
+            state: dir.join("state"),
+            data: dir.join("data"),
+        };
+        Arc::new(Daemon {
+            reg: Registry::open(&paths.db()).unwrap(),
+            cfg: Config {
+                paths,
+                shim: vec![],
+                harness: Arc::new(NoReplay),
+                zmx: vec![],
+                jj: Jj::default(),
+                resume_message: RESUME_MESSAGE.into(),
+                logs: crate::config::Logs::default(),
+            },
+            bus: broadcast::channel(16).0,
+            agents: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+        })
+    }
+
+    fn record(id: AgentId) -> AgentRecord {
+        let spec: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker","cwd":"/unused"})).unwrap();
+        AgentRecord {
+            name: id.0.clone(),
+            id,
+            role: Role::Worker,
+            parent_id: None,
+            depth: 1,
+            harness: HarnessId::Pi,
+            model: None,
+            cwd: spec.cwd.clone(),
+            workspace_id: None,
+            session_ref: SessionRef::Pi {
+                session_file: "/unused".into(),
+            },
+            lifecycle: Lifecycle::Parked,
+            run_status: RunStatus::Idle,
+            last_status_before_interrupt: None,
+            usage: None,
+            stop_intent: None,
+            spec,
+            created_at: now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn finished_launches_create_no_replay_tasks_or_resident_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let rec = record(AgentId("H".into()));
+        d.reg.insert_agent(&rec).unwrap();
+        for n in 1..=3 {
+            d.reg.insert_launch(&rec.id, n).unwrap();
+            d.reg
+                .set_launch_exit(&rec.id, n, &json!({"code":0,"at":now().0 / 1000}))
+                .unwrap();
+        }
+        // Old code would attempt to read this directory as a log and fail.
+        std::fs::create_dir_all(d.cfg.paths.agent_dir(&rec.id).join("events.1.log")).unwrap();
+        d.reconcile().unwrap();
+        assert!(
+            d.agents.lock().unwrap().is_empty(),
+            "no dormant actors/rings/transcripts"
+        );
+        assert_eq!(
+            Arc::strong_count(&d),
+            1,
+            "no background replay tasks own the daemon"
+        );
+        assert!(
+            d.reg
+                .agents()
+                .unwrap()
+                .iter()
+                .all(|a| a.lifecycle == Lifecycle::Parked)
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_never_deletes_a_workspace_outside_the_owned_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let mut rec = record(AgentId("OUTSIDE".into()));
+        let ws_id = demi_protocol::ids::WorkspaceId("outside".into());
+        rec.workspace_id = Some(ws_id.clone());
+        let outside = temp.path().join("user-workspace");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(d.cfg.paths.workspaces()).unwrap();
+        d.reg.insert_agent(&rec).unwrap();
+        d.reg
+            .insert_workspace(&crate::registry::WorkspaceRecord {
+                id: ws_id,
+                repo_root: outside.clone(),
+                path: outside.clone(),
+                jj_name: "user-workspace".into(),
+                base: "trunk()".into(),
+                base_commit: None,
+                colocated: None,
+                state: "active".into(),
+            })
+            .unwrap();
+        assert!(
+            d.remove(&rec.id, RemoveWorkspace::Forget)
+                .await
+                .unwrap_err()
+                .contains("unowned")
+        );
+        assert!(outside.is_dir());
+        assert!(d.reg.agent(&rec.id).unwrap().is_some());
+        d.remove(&rec.id, RemoveWorkspace::Keep).await.unwrap();
+        assert!(outside.is_dir());
+    }
+
+    #[tokio::test]
+    async fn removal_and_retention_refuse_active_leases_and_live_shim_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let rec = record(AgentId("LEASE".into()));
+        d.reg.insert_agent(&rec).unwrap();
+        let mut lease = crate::attach::Lease::new(&d.cfg, &rec, false);
+        d.reg.save_lease(&rec.id, &lease).unwrap();
+        assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
+        let dir = d.cfg.paths.agent_dir(&rec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        d.reg.insert_launch(&rec.id, 1).unwrap();
+        d.reg
+            .set_launch_exit(&rec.id, 1, &json!({"code":0,"at":1}))
+            .unwrap();
+        std::fs::write(dir.join("events.1.log"), "protected").unwrap();
+        crate::history::sweep(&d, now()).unwrap();
+        assert!(dir.join("events.1.log").exists());
+        lease.status.state = demi_protocol::attach::LeaseState::Completed;
+        d.reg.save_lease(&rec.id, &lease).unwrap();
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("shim.lock"))
+            .unwrap();
+        let held = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
+        assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
+        crate::history::sweep(&d, now()).unwrap();
+        assert!(dir.join("events.1.log").exists());
+        drop(held);
+        // Default is 30 days, measured against the recorded exit, not mtime.
+        crate::history::sweep(&d, Timestamp(30 * 86_400_000)).unwrap();
+        assert!(dir.join("events.1.log").exists());
+        crate::history::sweep(&d, Timestamp(30 * 86_400_000 + 1000)).unwrap();
+        assert!(!dir.join("events.1.log").exists());
+        assert!(dir.join("shim.lock").exists());
+    }
 }

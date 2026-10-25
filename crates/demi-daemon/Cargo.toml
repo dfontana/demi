@@ -16,6 +16,8 @@ nix.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Already present in the lockfile through Helix; parse the owner's TOML config.
+toml = "=0.8.23"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 
 [dev-dependencies]

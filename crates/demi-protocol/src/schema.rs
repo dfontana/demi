@@ -11,6 +11,7 @@ use crate::daemon::{
     TranscriptResult,
 };
 use crate::event::{EventEnvelope, TranscriptEntry};
+use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use crate::interaction::{InteractionRequest, InteractionResponse};
 use schemars::JsonSchema;
 
@@ -42,6 +43,10 @@ struct DemiProtocol {
     subscribe_params: SubscribeParams,
     spawn_result: SpawnResult,
     transcript_result: TranscriptResult,
+    transcript_params: TranscriptParams,
+    transcript_page: TranscriptPage,
+    remove_params: RemoveParams,
+    remove_result: RemoveResult,
     agent_detail: AgentDetail,
     daemon_status: DaemonStatus,
 }

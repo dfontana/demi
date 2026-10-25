@@ -4,7 +4,9 @@
 
 mod agent;
 mod attach;
+pub mod config;
 mod daemon;
+mod history;
 pub mod paths;
 pub mod registry;
 mod server;

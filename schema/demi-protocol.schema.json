@@ -73,6 +73,18 @@
     "transcriptResult": {
       "$ref": "#/$defs/TranscriptResult"
     },
+    "transcriptParams": {
+      "$ref": "#/$defs/TranscriptParams"
+    },
+    "transcriptPage": {
+      "$ref": "#/$defs/TranscriptPage"
+    },
+    "removeParams": {
+      "$ref": "#/$defs/RemoveParams"
+    },
+    "removeResult": {
+      "$ref": "#/$defs/RemoveResult"
+    },
     "agentDetail": {
       "$ref": "#/$defs/AgentDetail"
     },
@@ -104,6 +116,10 @@
     "subscribeParams",
     "spawnResult",
     "transcriptResult",
+    "transcriptParams",
+    "transcriptPage",
+    "removeParams",
+    "removeResult",
     "agentDetail",
     "daemonStatus"
   ],
@@ -4752,6 +4768,168 @@
       },
       "required": [
         "entries"
+      ]
+    },
+    "TranscriptParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TranscriptPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "limit": {
+          "description": "Latest 200 entries by default; 1..=1000. Results are chronological.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "TranscriptPosition": {
+      "description": "Exclusive boundary in a launch's reduced display transcript. Positions\nremain stable while entries are appended; they are not event cursors.",
+      "type": "object",
+      "properties": {
+        "launch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "launch",
+        "index"
+      ]
+    },
+    "TranscriptPage": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          }
+        },
+        "cursor": {
+          "description": "The last event folded into `entries`; subscribe `since` it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "before": {
+          "description": "Pass this as `before` for the preceding page. None means exhausted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TranscriptPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unavailableLaunches": {
+          "description": "Missing/pruned launch logs encountered while looking for this page.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "entries",
+        "unavailableLaunches"
+      ]
+    },
+    "RemoveParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workspace": {
+          "$ref": "#/$defs/RemoveWorkspace",
+          "default": "keep"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "RemoveWorkspace": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "keep"
+          ]
+        },
+        {
+          "description": "Explicitly forget and delete the Demi-owned workspace. Refused if\nanother active agent uses it. The owner checks/merges changes first.",
+          "type": "string",
+          "const": "forget"
+        }
+      ]
+    },
+    "RemoveResult": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspacePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jjWorkspace": {
+          "description": "The jj workspace name, for `jj workspace forget` when kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaceForgotten": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "workspaceForgotten"
       ]
     },
     "AgentDetail": {

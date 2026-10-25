@@ -13,6 +13,7 @@ use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams, RpcError,
     RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
 };
+use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -183,7 +184,9 @@ async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::Sender<String>) 
         if !wanted(id) {
             continue;
         }
-        let Ok(h) = d.handle(id) else { continue };
+        let Some(h) = d.existing_handle(id) else {
+            continue;
+        };
         sent.insert(id.clone(), *since);
         let backlog = h.ring.lock().unwrap().after(*since);
         for e in backlog {
@@ -221,7 +224,7 @@ async fn forward(d: Arc<Daemon>, p: SubscribeParams, out: mpsc::Sender<String>) 
 
 /// Sends a command to an agent's actor and waits for its answer.
 async fn ask<T>(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     id: &AgentId,
     make: impl FnOnce(oneshot::Sender<crate::util::Result<T>>) -> Cmd,
 ) -> std::result::Result<T, RpcError> {
@@ -309,6 +312,14 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
             ask(d, &p.id, |reply| Cmd::Stop { mode, reply }).await?;
             ok(json!({}))
         }
+        "agents.remove" => {
+            let p: RemoveParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::Remove {
+                workspace: p.workspace,
+                reply,
+            })
+            .await?)
+        }
         "agents.resume" => {
             let p: IdParams = params(p)?;
             ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
@@ -332,16 +343,46 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
         }
         "attach.status" => {
             let p: IdParams = params(p)?;
-            d.handle(&p.id).map_err(refused)?;
+            d.reg
+                .agent(&p.id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
             ok(d.reg.lease(&p.id).map_err(refused)?.map(|l| l.status))
         }
         "transcript.get" => {
-            let p: IdParams = params(p)?;
-            let h = d.handle(&p.id).map_err(refused)?;
-            let (tx, rx) = oneshot::channel();
-            h.tx.send(Cmd::Transcript { reply: tx })
+            let p: TranscriptParams = params(p)?;
+            let limit = p.limit.unwrap_or(crate::history::DEFAULT_LIMIT);
+            if !(1..=1000).contains(&limit) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "transcript limit must be between 1 and 1000",
+                ));
+            }
+            let rec = d
+                .reg
+                .agent(&p.id)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
+            let before = p.before;
+            let live = if let Some(h) = d.existing_handle(&p.id) {
+                let (tx, rx) = oneshot::channel();
+                h.tx.send(Cmd::Transcript {
+                    before,
+                    limit,
+                    reply: tx,
+                })
                 .map_err(|_| refused("agent task ended"))?;
-            ok(rx.await.map_err(|_| refused("agent task ended"))?)
+                rx.await.map_err(|_| refused("agent task ended"))?
+            } else {
+                None
+            };
+            let d = d.clone();
+            ok(tokio::task::spawn_blocking(move || {
+                crate::history::page(&d, rec, before, limit, live)
+            })
+            .await
+            .map_err(|e| refused(e.to_string()))?
+            .map_err(refused)?)
         }
         "requests.list" => {
             let id = p.get("agentId").and_then(Value::as_str).map(AgentId::from);
