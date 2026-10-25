@@ -98,10 +98,10 @@ parent's trace; daemon launch plans reset that marker. It obtains the active
 file from `ctx.sessionManager.getSessionFile()` (not an assumed event field).
 Last usable saved session_start wins, even outside Demi's session directory;
 unsaved /new starts are skipped. Thus A → saved clone B → unsaved /new C returns
-to B, not A, and reports that the latest session was not saved. With no usable trace, fallback selects the newest saved
-message-bearing file modified since attach inside that agent's session dir and
-warns. Torn/malformed trace lines are ignored. Pi interprets the session tree;
-Demi never edits it. The small pure adapter API
+to B, not A, and reports that the latest session was not saved. With no usable
+trace, fallback selects the newest saved message-bearing file modified since
+attach inside that agent's session dir and warns. Torn/malformed trace lines are
+ignored. Pi interprets the session tree; Demi never edits it. The small pure adapter API
 `demi_adapters::pi::hydrate_messages` normalizes `get_messages` snapshots (text,
 thoughts, tools/results) through the existing codec. Hydrated message ids use the
 reserved L0 namespace; normal launches start at L1. Log replay encounters the

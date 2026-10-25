@@ -198,6 +198,55 @@ fn cache_invalidates_for_revision_width_and_view_and_prunes_removed_items() {
 }
 
 #[test]
+fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
+    fn fresh(v: &TranscriptView, width: usize) -> String {
+        let mut items = fixtures::dense();
+        if let ItemBody::Tool(t) = &mut items[1].body {
+            t.params = "unrevised".into();
+        }
+        items.truncate(v.items.len());
+        let mut f = TranscriptView::new(items);
+        f.expanded = v.expanded.clone();
+        f.focused = v.focused;
+        f.show_thinking = v.show_thinking;
+        plain(f.layout(width))
+    }
+    let mut v = TranscriptView::new(fixtures::dense());
+    let initial = plain(v.layout(100));
+    // A body edit without a revision bump is invisible to the cache by contract,
+    // so an unchanged view proves layout() reused its rows.
+    if let ItemBody::Tool(t) = &mut v.items[1].body {
+        t.params = "unrevised".into();
+    }
+    assert_eq!(plain(v.layout(100)), initial);
+    v.items[1].rev += 1;
+    assert!(plain(v.layout(100)).contains("unrevised"));
+    let tool = v
+        .items
+        .iter()
+        .rposition(|i| matches!(i.body, ItemBody::Tool(_)))
+        .unwrap();
+    let tool = v.items[tool].id;
+    for step in 0..6 {
+        match step {
+            0 => v.toggle(tool),
+            1 => v.focused = Some(tool),
+            2 => v.show_thinking = !v.show_thinking,
+            3 => v.focused = None,
+            4 => v.toggle(tool),
+            _ => v.items.truncate(1),
+        }
+        for width in [100, 30] {
+            assert_eq!(
+                plain(v.layout(width)),
+                fresh(&v, width),
+                "step {step} width {width}"
+            );
+        }
+    }
+}
+
+#[test]
 fn keyboard_focus_and_expand_work_after_reflow() {
     let mut v = TranscriptView::new(fixtures::dense());
     v.layout(100);

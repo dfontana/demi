@@ -67,14 +67,31 @@ fn literal_paste_is_atomic_mode_independent_and_never_dispatches_keys() {
         }
         ed.paste(payload);
         assert_eq!(ed.mode(), mode);
-        assert_eq!(ed.text(), if mode == Mode::Insert {
-            format!("original{payload}")
-        } else { payload.to_owned() });
+        assert_eq!(
+            ed.text(),
+            if mode == Mode::Insert {
+                format!("original{payload}")
+            } else {
+                format!("{payload}original")
+            }
+        );
         ed.undo_redo(true);
         assert_eq!(ed.text(), "original");
         ed.undo_redo(false);
-        assert!(ed.text().ends_with(payload));
+        assert_eq!(ed.text().replacen(payload, "", 1), "original");
     }
+}
+
+#[test]
+fn literal_paste_in_normal_mode_never_overwrites_the_cursor_character() {
+    let mut ed = Editor::new("PRIVATE DRAFT");
+    press(&mut ed, "<esc>");
+    ed.paste("X");
+    assert_eq!(ed.text(), "PRIVATE DRAFTX");
+    let mut ed = Editor::new("PRIVATE DRAFT");
+    press(&mut ed, &col(8));
+    ed.paste("X");
+    assert_eq!(ed.text(), "PRIVATE XDRAFT");
 }
 
 #[test]
@@ -95,13 +112,16 @@ fn literal_paste_cancels_pending_commands_and_isolates_undo_from_typing() {
 }
 
 #[test]
-fn literal_paste_replaces_all_selections_and_preserves_private_sentinel() {
+fn literal_paste_inserts_before_all_selections_and_preserves_private_sentinel() {
     use helix_core::{Range, Selection};
     let mut ed = Editor::new("a表c🙂e\r");
     ed.mode = Mode::Select;
-    ed.set_sel(Selection::new(vec![Range::new(1, 2), Range::new(3, 4)].into(), 1));
+    ed.set_sel(Selection::new(
+        vec![Range::new(1, 2), Range::new(3, 4)].into(),
+        1,
+    ));
     ed.paste("\nQ\r");
-    assert_eq!(ed.text(), "a\nQ\rc\nQ\re\r");
+    assert_eq!(ed.text(), "a\nQ\r表c\nQ\r🙂e\r");
     assert_eq!(ed.selection().len(), 2);
     assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
     ed.undo_redo(true);

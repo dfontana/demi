@@ -33,6 +33,17 @@ pub struct TranscriptView {
     entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
     placed: Vec<Placed>,
+    /// What `rows` was last built from; an unchanged view skips re-flattening.
+    stamp: Option<Stamp>,
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    width: usize,
+    focused: Option<ItemId>,
+    thinking: bool,
+    expanded: HashSet<ItemId>,
+    items: Vec<(ItemId, u64)>,
 }
 
 fn render_item(
@@ -110,9 +121,11 @@ impl TranscriptView {
     /// grew) get a new revision, so only they are re-rendered.
     pub fn sync(&mut self, entries: &[TranscriptEntry]) {
         if entries.len() < self.entries.len() {
-            // A different transcript (e.g. re-hydrated): start over.
+            // A different transcript (e.g. re-hydrated): start over. Item ids
+            // and revisions restart too, so cached lines are no longer valid.
             self.entries.clear();
             self.items.clear();
+            self.cache.clear();
         }
         for (i, e) in entries.iter().enumerate() {
             match self.entries.get(i) {
@@ -132,6 +145,27 @@ impl TranscriptView {
 
     /// Re-flatten (cheap: cached per item by revision/width/view state).
     pub fn layout(&mut self, width: usize) -> &[Line<'static>] {
+        if self.stamp.as_ref().is_some_and(|stamp| {
+            stamp.width == width
+                && stamp.focused == self.focused
+                && stamp.thinking == self.show_thinking
+                && stamp.expanded == self.expanded
+                && stamp.items.len() == self.items.len()
+                && stamp
+                    .items
+                    .iter()
+                    .zip(&self.items)
+                    .all(|(&(id, rev), item)| id == item.id && rev == item.rev)
+        }) {
+            return &self.rows;
+        }
+        self.stamp = Some(Stamp {
+            width,
+            focused: self.focused,
+            thinking: self.show_thinking,
+            expanded: self.expanded.clone(),
+            items: self.items.iter().map(|item| (item.id, item.rev)).collect(),
+        });
         self.rows.clear();
         self.placed.clear();
         let live_ids: HashSet<_> = self.items.iter().map(|item| item.id).collect();

@@ -129,3 +129,16 @@ fn sync_rerenders_only_changed_entries() {
     v.sync(&entries);
     assert_eq!(v.items.len(), revs.len() + 1);
 }
+
+#[test]
+fn shorter_rehydrated_transcript_never_reuses_stale_cached_lines() {
+    let mut all = transcripts();
+    all.sort_by_key(|(_, entries)| entries.len());
+    let (short, long) = (&all[0].1, &all[all.len() - 1].1);
+    assert!(short.len() < long.len());
+    let mut v = TranscriptView::from_entries(long);
+    v.layout(80);
+    v.sync(short);
+    let fresh = plain(TranscriptView::from_entries(short).layout(80));
+    assert_eq!(plain(v.layout(80)), fresh);
+}

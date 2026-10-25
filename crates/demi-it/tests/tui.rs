@@ -115,7 +115,7 @@ impl Drop for World {
 // These adversarial PTYs use only a disposable Unix socket, never a real
 // daemon/harness. The peer deliberately accepts requests without replying.
 const ADVERSARIAL_PTY: &str = r#"
-import fcntl, json, os, pathlib, pty, select, signal, socket, struct, sys, termios, threading, time
+import codecs, fcntl, json, os, pathlib, pty, re, select, signal, socket, struct, sys, termios, threading, time
 binary, mode = os.environ['DEMI_BIN'], os.environ['PTY_CASE']
 root = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
 root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -168,6 +168,45 @@ threading.Thread(target=serve,daemon=True).start()
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
+# Ratatui writes only changed cells, so text checks need a screen model:
+# cursor moves, clears and the alternate screen; styles are ignored.
+CSI = re.compile(r'\x1b\[([0-?]*)([ -/]*)([@-~])')
+class Screen:
+    def __init__(s):
+        s.decoder, s.tail = codecs.getincrementaldecoder('utf-8')('replace'), ''
+        s.clear()
+    def clear(s):
+        s.grid, s.r, s.c = [[' ']*110 for _ in range(28)], 0, 0
+    def feed(s, data):
+        t, s.tail, i = s.tail + s.decoder.decode(bytes(data)), '', 0
+        while i < len(t):
+            ch = t[i]
+            if ch == '\x1b':
+                m = CSI.match(t, i)
+                if m:
+                    p, final = m.group(1), m.group(3)
+                    if final == 'H' and not p.startswith('?'):
+                        row, col = (p.split(';') + ['', ''])[:2]
+                        s.r, s.c = int(row or 1)-1, int(col or 1)-1
+                    elif (final == 'J' and p in ('2', '3')) or (p == '?1049' and final in 'hl'):
+                        s.clear()
+                    i = m.end()
+                    continue
+                if i+1 == len(t) or t[i+1] == '[':
+                    s.tail = t[i:]
+                    break
+                i += 2
+                continue
+            if ch == '\r': s.c = 0
+            elif ch == '\n': s.r = min(s.r+1, 27)
+            elif ch >= ' ':
+                if s.r < 28 and s.c < 110: s.grid[s.r][s.c] = ch
+                s.c += 1
+            i += 1
+    def text(s):
+        return '\n'.join(''.join(row) for row in s.grid)
+screen = Screen()
+def shown(text): return text in screen.text()
 buf, status = bytearray(), None
 def collect(duration=.15):
     end = time.monotonic()+duration
@@ -178,11 +217,12 @@ def collect(duration=.15):
             except OSError: break
             if not data: break
             buf.extend(data)
+            screen.feed(data)
 def wait_for(predicate, timeout=4):
     end = time.monotonic()+timeout
     while not predicate():
         collect(.03)
-        assert time.monotonic()<end, ('condition timed out',mode,bytes(buf[-800:]),calls,sent,responses)
+        assert time.monotonic()<end, ('condition timed out',mode,screen.text(),calls,sent,responses)
 def key(data, delay=.15):
     os.write(fd,data)
     collect(delay)
@@ -212,12 +252,13 @@ try:
         key(b'q',.05)
         wait_exit()
     else:
-        wait_for(lambda: b'w1' in buf and calls.count('transcript.get')>=1)
+        wait_for(lambda: shown('w1') and calls.count('transcript.get')>=1)
         if mode == 'paste':
             key(b'iPRIVATE DRAFT'); key(b'\x1b')
             paste(b'%diINJECTED\r\nq')
             collect(.4)
             assert sent == [], sent
+            wait_for(lambda: shown('PRIVATE DRAFT%diINJECTED'))
             # No full redraw or terminal traffic at 35 ms idle cadence.
             collect(.4)
             before = len(buf)
@@ -230,24 +271,32 @@ try:
             key(b' new draft\r')
             assert len(sent)==1, sent
             release.set()
-            wait_for(lambda: b'Message accepted' in buf)
+            wait_for(lambda: shown('Message accepted'))
+            wait_for(lambda: shown('original new draft'))
             key(b'\r')
             wait_for(lambda: len(sent)==2)
             assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
             quit_ui()
         elif mode == 'inbox':
             key(b'r')
-            wait_for(lambda: b'Compose reply A' in buf)
+            wait_for(lambda: shown('Compose reply A'))
             paste(b' DRAFT FOR A')
+            wait_for(lambda: shown('default-A DRAFT FOR A'))
             # A disappears between polls; B must start with its own fresh draft.
             requests[:] = [text_request('B','w2')]
-            wait_for(lambda: b'Compose reply B' in buf)
+            wait_for(lambda: shown('Compose reply B') and not shown('Compose reply A'))
+            assert shown('default-B') and not shown('DRAFT FOR A'), screen.text()
             mark = len(buf)
-            key(b'\x07',.35) # external $EDITOR=true
-            after = bytes(buf[mark:])
-            assert b'\x1b[?1049h' in after, after
-            redraw = after.rsplit(b'\x1b[?1049h',1)[1]
-            assert b'Compose reply B' in redraw and b'Inbox' in redraw, redraw
+            key(b'\x07') # external $EDITOR=true
+            # Re-entering the alternate screen shows a blank screen; the TUI must
+            # repaint it from bytes written after that point.
+            def repainted():
+                after = bytes(buf[mark:])
+                if b'\x1b[?1049h' not in after: return False
+                redraw = Screen()
+                redraw.feed(after.rsplit(b'\x1b[?1049h',1)[1])
+                return 'Compose reply B' in redraw.text() and 'Inbox' in redraw.text()
+            wait_for(repainted)
             key(b'\r')
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B', responses
@@ -255,6 +304,7 @@ try:
             quit_ui()
         elif mode == 'cancel':
             key(b'r[]x')
+            wait_for(lambda: shown('default-B[]x'))
             key(b'\x03')
             wait_for(lambda: len(interrupts)==1)
             assert interrupts[0]['id']=='w2', interrupts
@@ -292,21 +342,36 @@ fn adversarial_pty(case: &str) {
         .env("EDITOR", "true")
         .env("TERM", "xterm-256color")
         .args(["-c", ADVERSARIAL_PTY])
-        .output().expect("Python standard-library PTY required");
-    assert!(output.status.success(), "{case}: {}\n{}",
-        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        .output()
+        .expect("Python standard-library PTY required");
+    assert!(
+        output.status.success(),
+        "{case}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
-fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() { adversarial_pty("paste"); }
+fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() {
+    adversarial_pty("paste");
+}
 #[test]
-fn hung_daemon_still_allows_q_and_restores_raw_mode() { adversarial_pty("hung"); }
+fn hung_daemon_still_allows_q_and_restores_raw_mode() {
+    adversarial_pty("hung");
+}
 #[test]
-fn pending_send_keeps_new_draft_and_never_duplicates() { adversarial_pty("pending"); }
+fn pending_send_keeps_new_draft_and_never_duplicates() {
+    adversarial_pty("pending");
+}
 #[test]
-fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() { adversarial_pty("inbox"); }
+fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
+    adversarial_pty("inbox");
+}
 #[test]
-fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() { adversarial_pty("cancel"); }
+fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
+    adversarial_pty("cancel");
+}
 
 #[test]
 fn tui_sends_from_editor_and_restores_the_terminal() {

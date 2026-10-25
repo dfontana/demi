@@ -578,6 +578,7 @@ dependencies = [
  "demi-tui",
  "nix",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

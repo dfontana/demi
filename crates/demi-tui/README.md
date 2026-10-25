@@ -2,8 +2,9 @@
 
 `demi-tui` is the terminal frontend only. It depends on `demi-protocol`,
 `demi-render`, and `demi-editor`; the embedding `demi` crate supplies daemon
-RPC and host actions. `HostAction::Attach(AgentId)` is an intentionally
-protocol-neutral callback. It is not wired to the M1 ticket 12 attach lease.
+RPC and host actions. `HostAction::Attach(AgentId)` is a
+protocol-neutral callback; the `demi` crate runs the ticket 12 attach flow
+behind it (`crates/demi/src/attach.rs`).
 `with_terminal_suspended` is the public helper for host commands that need the
 foreground terminal.
 
@@ -22,10 +23,9 @@ foreground terminal.
 - The inbox handles ACP's simple single-select string enum, boolean confirm,
   string input/editor, and permission-option forms. Arbitrary multi-property
   forms and multi-select questions are not implemented in this M1 surface.
-- Attach, shell/workspace operations, dispatch forms, commands, help/keymap
+- Shell/workspace operations, dispatch forms, commands, help/keymap
   configuration, notifications, queue-cancel-via-second-Ctrl+C, and M2
-  directors/limits/notification behavior remain deferred. The attach gesture
-  invokes only the host callback; this crate does not guess ticket 12 APIs.
+  directors/limits/notification behavior remain deferred.
 - `$EDITOR` is parsed as an argv command and run as a child while the terminal
   is suspended. Clipboard yanks use `arboard`; failures are shown in the UI.
   Terminal state (raw mode, alternate screen, mouse capture, and kitty keyboard

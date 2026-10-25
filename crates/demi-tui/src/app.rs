@@ -15,7 +15,7 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_render::TranscriptView;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
@@ -63,7 +63,7 @@ pub trait Host {
     }
 }
 
-pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>; 
+pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -167,14 +167,15 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     let mut app = App::default();
     loop {
         if let Some(action) = app.pump(&worker) {
-            let result = with_terminal_suspended(action)
-                .map_err(|e| format!("suspend terminal: {e}"))?;
+            let result =
+                with_terminal_suspended(action).map_err(|e| format!("suspend terminal: {e}"))?;
             app.pending = Some(Work::Finish(result));
             app.dirty = true;
-            terminal.clear().map_err(|e| format!("redraw after host action: {e}"))?;
+            repaint_all(&mut terminal).map_err(|e| format!("redraw after host action: {e}"))?;
         }
         if app.dirty {
-            terminal.draw(|frame| app.draw(frame))
+            terminal
+                .draw(|frame| app.draw(frame))
                 .map_err(|e| format!("draw TUI: {e}"))?;
             app.dirty = false;
         }
@@ -193,8 +194,7 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
                     break;
                 } else if app.redraw_after_external {
                     app.redraw_after_external = false;
-                    terminal
-                        .clear()
+                    repaint_all(&mut terminal)
                         .map_err(|e| format!("redraw after external command: {e}"))?;
                 }
             }
@@ -204,6 +204,17 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// Force the next draw to repaint every cell after the terminal was handed to
+/// another program. Unlike `Terminal::clear`, this never queries the cursor
+/// position, which can stall or fail on a terminal that does not answer.
+fn repaint_all(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    terminal.backend_mut().clear_region(ClearType::All)?;
+    // Each swap resets the buffer it makes current, so two reset both.
+    terminal.swap_buffers();
+    terminal.swap_buffers();
     Ok(())
 }
 
@@ -232,8 +243,10 @@ impl App {
             Ok(mut snapshot) => {
                 snapshot.requests.sort_by_key(|r| r.created_at);
                 let rehydrate = !previously_connected || snapshot.reconnected;
-                self.dirty |= !previously_connected || snapshot.reconnected
-                    || self.agents != snapshot.agents || self.requests != snapshot.requests;
+                self.dirty |= !previously_connected
+                    || snapshot.reconnected
+                    || self.agents != snapshot.agents
+                    || self.requests != snapshot.requests;
                 self.connected = true;
                 self.agents = snapshot.agents;
                 self.requests = snapshot.requests;
@@ -292,7 +305,9 @@ impl App {
             self.transcript_agent = self.selected.clone();
             self.hydrate_due = self.selected.is_some();
         }
-        if self.busy { return None; }
+        if self.busy {
+            return None;
+        }
         let work = if let Some(work) = self.pending.take() {
             Some(work)
         } else if self.mutation_pending {
@@ -321,19 +336,18 @@ impl App {
     fn complete(&mut self, reply: Completion) -> Option<ForegroundAction> {
         match reply {
             Completion::Snapshot(result) => self.apply_snapshot(result),
-            Completion::Hydrated(id, result) if self.selected.as_ref() == Some(&id) => {
-                match result {
-                    Ok(result) => {
-                        if self.hydrated.as_ref() != Some(&result) {
-                            self.transcript.sync(&result.entries);
-                            self.cursor = result.cursor;
-                            self.hydrated = Some(result);
-                            self.dirty = true;
-                        }
+            Completion::Hydrated(id, result) if self.selected.as_ref() == Some(&id) => match result
+            {
+                Ok(result) => {
+                    if self.hydrated.as_ref() != Some(&result) {
+                        self.transcript.sync(&result.entries);
+                        self.cursor = result.cursor;
+                        self.hydrated = Some(result);
+                        self.dirty = true;
                     }
-                    Err(error) => self.report(Err(format!("Transcript refresh: {error}"))),
                 }
-            }
+                Err(error) => self.report(Err(format!("Transcript refresh: {error}"))),
+            },
             Completion::Hydrated(_, _) => {}
             Completion::Sent { revision, result } => {
                 self.mutation_pending = false;
@@ -343,10 +357,16 @@ impl App {
                 }
                 self.report(result.map(|()| "Message accepted".into()));
             }
-            Completion::Responded { id, revision, result } => {
+            Completion::Responded {
+                id,
+                revision,
+                result,
+            } => {
                 self.mutation_pending = false;
-                if result.is_ok() && self.inbox_request.as_ref() == Some(&id)
-                    && revision == self.inbox_revision {
+                if result.is_ok()
+                    && self.inbox_request.as_ref() == Some(&id)
+                    && revision == self.inbox_revision
+                {
                     self.inbox_editor.clear();
                     self.inbox_revision += 1;
                 }
@@ -369,8 +389,12 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
         {
             let target = if self.focus == Focus::Inbox {
-                self.requests.get(self.inbox_index).map(|r| r.agent_id.clone())
-            } else { self.selected.clone() };
+                self.requests
+                    .get(self.inbox_index)
+                    .map(|r| r.agent_id.clone())
+            } else {
+                self.selected.clone()
+            };
             if let Some(id) = target {
                 self.queue(Work::Interrupt(id));
             } else {
@@ -389,8 +413,8 @@ impl App {
             return self.leader_key(key);
         }
 
-        if self.focus != Focus::Input {
-            if self.shared_key(key) { return None; }
+        if self.focus != Focus::Input && self.shared_key(key) {
+            return None;
         }
 
         match self.focus {
@@ -407,7 +431,8 @@ impl App {
             CrosstermKeyCode::BackTab => self.cycle_focus(true),
             CrosstermKeyCode::Char(' ') => {
                 self.leader = true;
-                self.status = "Leader: a attach · r inbox · d dispatch (not available) · ? help".into();
+                self.status =
+                    "Leader: a attach · r inbox · d dispatch (not available) · ? help".into();
             }
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
             CrosstermKeyCode::Char('r') => self.open_inbox(),
@@ -493,7 +518,9 @@ impl App {
     fn input_key(&mut self, event: KeyEvent) -> Option<HostAction> {
         let before = self.editor.text();
         let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
-        if self.editor.text() != before { self.editor_revision += 1; }
+        if self.editor.text() != before {
+            self.editor_revision += 1;
+        }
         match outcome {
             Outcome::Submit(kind) => {
                 let Some(id) = self.selected.clone() else {
@@ -508,14 +535,22 @@ impl App {
                 if text.trim().is_empty() {
                     self.status = "Message is empty".into();
                 } else {
-                    self.queue(Work::Send { id, text, mode, revision: self.editor_revision });
+                    self.queue(Work::Send {
+                        id,
+                        text,
+                        mode,
+                        revision: self.editor_revision,
+                    });
                 }
             }
             Outcome::Escape => self.focus = Focus::Tree,
             Outcome::ExternalEditor => {
                 self.redraw_after_external = true;
                 match external_edit(&self.editor.text()) {
-                    Ok(text) => { self.editor.set_text(&text); self.editor_revision += 1; }
+                    Ok(text) => {
+                        self.editor.set_text(&text);
+                        self.editor_revision += 1;
+                    }
                     Err(error) => self.status = error,
                 }
             }
@@ -524,7 +559,9 @@ impl App {
                 Err(error) => self.status = format!("Clipboard unavailable: {error}"),
             },
             Outcome::Handled => {}
-            Outcome::Ignored => { self.shared_key(event); },
+            Outcome::Ignored => {
+                self.shared_key(event);
+            }
         }
         None
     }
@@ -545,10 +582,10 @@ impl App {
                 if self.tree_rect.contains(Position::new(x, y)) {
                     let visible = self.visible_agents();
                     if self.tree_rect.height <= 1 {
-                        let mut col = 6usize;
+                        let mut col = SWITCHER_PREFIX.len();
                         let target = x.saturating_sub(self.tree_rect.x) as usize;
                         for agent in visible.into_iter().skip(self.switcher_start) {
-                            let width = agent.name.chars().count().saturating_add(4);
+                            let width = Span::raw(switcher_label(agent)).width();
                             if (col..col.saturating_add(width)).contains(&target) {
                                 self.selected = Some(agent.id.clone());
                                 self.focus = Focus::Tree;
@@ -659,8 +696,11 @@ impl App {
     }
 
     fn clamp_inbox(&mut self) {
-        self.inbox_index = self.inbox_request.as_ref()
-            .and_then(|id| self.requests.iter().position(|r| &r.id == id)).unwrap_or(0);
+        self.inbox_index = self
+            .inbox_request
+            .as_ref()
+            .and_then(|id| self.requests.iter().position(|r| &r.id == id))
+            .unwrap_or(0);
         let identity = self.requests.get(self.inbox_index).map(|r| r.id.clone());
         if identity != self.inbox_request {
             self.reset_inbox_editor();
@@ -699,7 +739,8 @@ impl App {
     }
 
     fn inbox_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x') {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x')
+        {
             self.answer_inbox(true);
             return;
         }
@@ -713,12 +754,14 @@ impl App {
         }
         let text_form = self.inbox_editor_active();
         if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Left)
-            || (!text_form && key.code == CrosstermKeyCode::Char('[')) {
+            || (!text_form && key.code == CrosstermKeyCode::Char('['))
+        {
             self.change_request(-1);
             return;
         }
         if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Right)
-            || (!text_form && key.code == CrosstermKeyCode::Char(']')) {
+            || (!text_form && key.code == CrosstermKeyCode::Char(']'))
+        {
             self.change_request(1);
             return;
         }
@@ -735,17 +778,22 @@ impl App {
             };
             let before = self.inbox_editor.text();
             let outcome = self.inbox_editor.handle_key(editor_key);
-            if before != self.inbox_editor.text() { self.inbox_revision += 1; }
+            if before != self.inbox_editor.text() {
+                self.inbox_revision += 1;
+            }
             match outcome {
                 Outcome::Submit(_) => self.answer_inbox(false),
                 Outcome::Escape => self.focus = self.prior_focus,
                 Outcome::ExternalEditor => {
                     self.redraw_after_external = true;
                     match external_edit(&self.inbox_editor.text()) {
-                        Ok(text) => { self.inbox_editor.set_text(&text); self.inbox_revision += 1; }
+                        Ok(text) => {
+                            self.inbox_editor.set_text(&text);
+                            self.inbox_revision += 1;
+                        }
                         Err(error) => self.status = error,
                     }
-                },
+                }
                 Outcome::Yank(text) => match Clipboard::new().and_then(|mut c| c.set_text(text)) {
                     Ok(()) => self.status = "Copied to clipboard".into(),
                     Err(error) => self.status = format!("Clipboard unavailable: {error}"),
@@ -782,10 +830,6 @@ impl App {
                 self.answer_inbox(false);
             }
             CrosstermKeyCode::Enter => self.answer_inbox(false),
-            CrosstermKeyCode::Char('i') if form.is_text => {
-                self.focus = Focus::Inbox;
-                self.inbox_editor = Editor::new(form.initial_text.as_deref().unwrap_or(""));
-            }
             _ => {}
         }
     }
@@ -813,7 +857,11 @@ impl App {
         match response_for(request, answer, cancel) {
             Ok(response) => {
                 let request_id = request.id.clone();
-                self.queue(Work::Respond { id: request_id, response, revision: self.inbox_revision });
+                self.queue(Work::Respond {
+                    id: request_id,
+                    response,
+                    revision: self.inbox_revision,
+                });
             }
             Err(error) => self.status = format!("Cannot encode inbox response: {error}"),
         }
@@ -913,7 +961,9 @@ impl App {
     fn report(&mut self, result: Result<String, String>) {
         self.status = match result {
             Ok(message) => message,
-            Err(error) => format!("Error: {error}. Not retried; draft retained; verify before resending."),
+            Err(error) => {
+                format!("Error: {error}. Not retried; draft retained; verify before resending.")
+            }
         };
         self.dirty = true;
     }
@@ -972,32 +1022,45 @@ impl App {
     }
 
     fn draw_switcher(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let mut items = Vec::new();
-        let visible = self.visible_agents();
-        let start = self.selected.as_ref()
-            .and_then(|id| visible.iter().position(|a| &a.id == id)).unwrap_or(0);
-        let rows: Vec<_> = visible.into_iter().skip(start).cloned().collect();
+        let visible: Vec<_> = self.visible_agents().into_iter().cloned().collect();
+        let labels: Vec<_> = visible.iter().map(switcher_label).collect();
+        let widths: Vec<_> = labels
+            .iter()
+            .map(|l| Span::raw(l.as_str()).width())
+            .collect();
+        let suffix = format!("  inbox:{}", self.requests.len());
+        let room = (area.width as usize).saturating_sub(SWITCHER_PREFIX.len() + suffix.len());
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|id| visible.iter().position(|a| &a.id == id))
+            .unwrap_or(0);
+        // Scroll horizontally only as far as needed to keep the selection shown.
+        let mut start = self.switcher_start.min(selected);
+        while start < selected && widths[start..=selected].iter().sum::<usize>() > room {
+            start += 1;
+        }
         self.switcher_start = start;
-        for agent in rows {
-            let selected = self.selected.as_ref() == Some(&agent.id);
-            let style = if selected {
+        let mut spans = vec![Span::styled(
+            SWITCHER_PREFIX,
+            Style::default().fg(Color::Cyan).bold(),
+        )];
+        let mut used = 0;
+        for (index, label) in labels.into_iter().enumerate().skip(start) {
+            if index != start && used + widths[index] > room {
+                break;
+            }
+            used += widths[index];
+            let style = if index == selected && self.selected.is_some() {
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 Style::default()
             };
-            items.push(Span::styled(
-                format!(" {} {} ", agent.name, status_glyph(&agent)),
-                style,
-            ));
+            spans.push(Span::styled(label, style));
         }
-        let mut spans = vec![Span::styled(
-            " demi ",
-            Style::default().fg(Color::Cyan).bold(),
-        )];
-        spans.extend(items);
-        spans.push(Span::raw(format!("  inbox:{}", self.requests.len())));
+        spans.push(Span::raw(suffix));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -1233,7 +1296,10 @@ impl App {
         let list_height = cols[0].height.saturating_sub(2) as usize;
         self.inbox_scroll = self.inbox_scroll.min(self.inbox_index);
         if self.inbox_index >= self.inbox_scroll.saturating_add(list_height) {
-            self.inbox_scroll = self.inbox_index.saturating_add(1).saturating_sub(list_height);
+            self.inbox_scroll = self
+                .inbox_index
+                .saturating_add(1)
+                .saturating_sub(list_height);
         }
         let list_items = self
             .requests
@@ -1276,18 +1342,34 @@ impl App {
                 Constraint::Min(3),
             ])
             .split(detail);
-        let mut detail_lines: Vec<_> = form.message.lines().map(|l| Line::from(l.to_owned()).bold()).collect();
+        let mut detail_lines: Vec<_> = form
+            .message
+            .lines()
+            .map(|l| Line::from(l.to_owned()).bold())
+            .collect();
         if let Some(hint) = &form.hint {
             detail_lines.extend(hint.lines().map(|l| Line::from(l.to_owned()).dim()));
         }
         detail_lines.push(Line::from("PgUp/PgDn scroll prompt · ctrl+x cancel").dim());
-        let prompt_rows: Vec<_> = detail_lines.into_iter().flat_map(|line|
-            demi_render::wrap::wrap_line(line, content[0].width as usize)).collect();
-        let max_scroll = prompt_rows.len().saturating_sub(content[0].height as usize)
+        let prompt_rows: Vec<_> = detail_lines
+            .into_iter()
+            .flat_map(|line| demi_render::wrap::wrap_line(line, content[0].width as usize))
+            .collect();
+        let max_scroll = prompt_rows
+            .len()
+            .saturating_sub(content[0].height as usize)
             .min(u16::MAX as usize) as u16;
         self.prompt_scroll = self.prompt_scroll.min(max_scroll);
-        frame.render_widget(Paragraph::new(prompt_rows.into_iter().skip(self.prompt_scroll as usize)
-            .take(content[0].height as usize).collect::<Vec<_>>()), content[0]);
+        frame.render_widget(
+            Paragraph::new(
+                prompt_rows
+                    .into_iter()
+                    .skip(self.prompt_scroll as usize)
+                    .take(content[0].height as usize)
+                    .collect::<Vec<_>>(),
+            ),
+            content[0],
+        );
         frame.render_widget(
             Paragraph::new(self.status.clone()).style(Style::default().fg(Color::DarkGray)),
             content[1],
@@ -1307,25 +1389,44 @@ impl App {
             let mut selected_row = 0;
             for (i, choice) in form.choices.iter().enumerate() {
                 let selected = i == self.choice_index;
-                if selected { selected_row = lines.len(); }
-                let style = if selected { Style::default().fg(Color::Yellow).bold() }
-                    else { Style::default() };
+                if selected {
+                    selected_row = lines.len();
+                }
+                let style = if selected {
+                    Style::default().fg(Color::Yellow).bold()
+                } else {
+                    Style::default()
+                };
                 let mark = if selected { "›" } else { " " };
                 lines.extend(demi_render::wrap::wrap_line(
-                    Line::styled(format!("{mark} {}", choice.label), style), choices_area.width as usize));
+                    Line::styled(format!("{mark} {}", choice.label), style),
+                    choices_area.width as usize,
+                ));
                 if let Some(description) = &choice.description {
-                    lines.extend(demi_render::wrap::wrap_line(Line::from(description.clone()).dim(),
-                        choices_area.width as usize));
+                    lines.extend(demi_render::wrap::wrap_line(
+                        Line::from(description.clone()).dim(),
+                        choices_area.width as usize,
+                    ));
                 }
             }
             let height = choices_area.height as usize;
-            if selected_row < self.choice_scroll { self.choice_scroll = selected_row; }
+            if selected_row < self.choice_scroll {
+                self.choice_scroll = selected_row;
+            }
             if selected_row >= self.choice_scroll.saturating_add(height) {
                 self.choice_scroll = selected_row.saturating_add(1).saturating_sub(height);
             }
             frame.render_widget(block, content[2]);
-            frame.render_widget(Paragraph::new(lines.into_iter().skip(self.choice_scroll)
-                .take(height).collect::<Vec<_>>()), choices_area);
+            frame.render_widget(
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .skip(self.choice_scroll)
+                        .take(height)
+                        .collect::<Vec<_>>(),
+                ),
+                choices_area,
+            );
         }
     }
 }
@@ -1542,6 +1643,12 @@ fn input_border(focus: Focus, editor: &Editor) -> Color {
     } else {
         Color::DarkGray
     }
+}
+
+const SWITCHER_PREFIX: &str = " demi ";
+
+fn switcher_label(agent: &AgentRow) -> String {
+    format!(" {} {} ", agent.name, status_glyph(agent))
 }
 
 fn status_glyph(row: &AgentRow) -> &'static str {

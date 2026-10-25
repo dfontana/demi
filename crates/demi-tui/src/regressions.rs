@@ -1,14 +1,21 @@
 use super::*;
-use std::sync::mpsc::{self, Receiver, Sender};
 use ratatui::backend::TestBackend;
+use std::sync::mpsc::{self, Receiver, Sender};
 
-fn key(c: char) -> KeyEvent { KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::NONE) }
-fn code(c: CrosstermKeyCode) -> KeyEvent { KeyEvent::new(c, KeyModifiers::NONE) }
-fn ctrl(c: char) -> KeyEvent { KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::CONTROL) }
+fn key(c: char) -> KeyEvent {
+    KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::NONE)
+}
+fn code(c: CrosstermKeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::CONTROL)
+}
 fn row(id: &str) -> AgentRow {
     serde_json::from_value(json!({"id":id,"name":id,"role":"worker","depth":0,
         "harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"idle",
-        "openRequests":0,"subagentsRunning":0})).unwrap()
+        "openRequests":0,"subagentsRunning":0}))
+    .unwrap()
 }
 fn request(id: &str, agent: &str, property: Value) -> InteractionRequest {
     serde_json::from_value(json!({"id":id,"agentId":agent,"createdAt":1,"nativeId":id,
@@ -16,18 +23,32 @@ fn request(id: &str, agent: &str, property: Value) -> InteractionRequest {
         "message":format!("question-{id}"),"requestedSchema":{"type":"object","properties":{"answer":property}}}}})).unwrap()
 }
 fn text_request(id: &str, agent: &str) -> InteractionRequest {
-    request(id, agent, json!({"type":"string","default":format!("default-{id}")}))
+    request(
+        id,
+        agent,
+        json!({"type":"string","default":format!("default-{id}")}),
+    )
 }
 fn app() -> App {
-    App { agents: vec![row("agent-a"), row("agent-b")], selected: Some("agent-a".into()),
-        connected: true, ..App::default() }
+    App {
+        agents: vec![row("agent-a"), row("agent-b")],
+        selected: Some("agent-a".into()),
+        connected: true,
+        ..App::default()
+    }
 }
 fn screen(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
-    (0..height).map(|y| (0..width).map(|x| buffer[(x,y)].symbol()).collect::<String>())
-        .collect::<Vec<_>>().join("\n")
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -48,9 +69,14 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
     assert_eq!(app.inbox_request, Some("B".into()));
     assert_eq!(app.inbox_editor.text(), "default-B");
     app.answer_inbox(false);
-    let Some(Work::Respond { id, response, .. }) = app.pending else { panic!("no answer") };
+    let Some(Work::Respond { id, response, .. }) = app.pending else {
+        panic!("no answer")
+    };
     assert_eq!(id, RequestId::from("B"));
-    assert_eq!(serde_json::to_value(response).unwrap()["response"]["content"]["answer"], "default-B");
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["response"]["content"]["answer"],
+        "default-B"
+    );
 }
 
 #[test]
@@ -59,16 +85,25 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
     app.requests = vec![text_request("B", "agent-b")];
     app.open_inbox();
     app.key(ctrl('c'));
-    assert!(matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b")));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+    );
     app.mutation_pending = false;
-    for ch in "[]x".chars() { app.key(key(ch)); }
+    for ch in "[]x".chars() {
+        app.key(key(ch));
+    }
     assert_eq!(app.inbox_editor.text(), "default-B[]x");
     assert_eq!(app.inbox_request, Some("B".into()));
     assert!(app.pending.is_none());
     app.key(ctrl('x'));
-    let Some(Work::Respond { id, response, .. }) = app.pending else { panic!("no cancel") };
+    let Some(Work::Respond { id, response, .. }) = app.pending else {
+        panic!("no cancel")
+    };
     assert_eq!(id, RequestId::from("B"));
-    assert_eq!(serde_json::to_value(response).unwrap()["response"]["action"], "cancel");
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["response"]["action"],
+        "cancel"
+    );
 }
 
 #[test]
@@ -87,9 +122,14 @@ fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
         let mut app = app();
         app.focus = Focus::Input;
         app.editor = Editor::new("PRIVATE DRAFT");
-        if normal { app.key(code(CrosstermKeyCode::Esc)); }
-        app.paste("%diINJECTED\r\n\u{1b}q");
-        assert!(app.editor.text().contains("%diINJECTED\r\n\u{1b}q"));
+        if normal {
+            app.key(code(CrosstermKeyCode::Esc));
+            assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+            assert_eq!(app.focus, Focus::Input);
+        }
+        let payload = "%diINJECTED\r\n\u{1b}q";
+        app.paste(payload);
+        assert_eq!(app.editor.text().replacen(payload, "", 1), "PRIVATE DRAFT");
         assert!(!app.mutation_pending);
         assert!(!app.quit);
         app.requests = vec![text_request("A", "agent-a")];
@@ -120,11 +160,17 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
     // Keep a prompt much taller than the viewport, independently of choices.
     if let RequestBody::Elicitation(ref mut elicitation) = app.requests[0].body {
         let mut wire = serde_json::to_value(&*elicitation).unwrap();
-        wire["message"] = json!((0..100).map(|n| format!("prompt-{n:02}\n")).collect::<String>());
+        wire["message"] = json!(
+            (0..100)
+                .map(|n| format!("prompt-{n:02}\n"))
+                .collect::<String>()
+        );
         *elicitation = serde_json::from_value(wire).unwrap();
     }
     app.open_inbox();
-    for _ in 0..40 { app.key(key('j')); }
+    for _ in 0..40 {
+        app.key(key('j'));
+    }
     let text = screen(&mut app, 110, 28);
     assert!(text.contains("› option-40"), "{text}");
     assert!(text.contains("prompt-00"));
@@ -133,10 +179,17 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
     assert!(text.contains("prompt-03"), "{text}");
     assert!(text.contains("› option-40"));
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Respond { response, .. }) = app.pending.take() else { panic!() };
-    assert_eq!(serde_json::to_value(response).unwrap()["response"]["content"]["answer"], "option-40");
+    let Some(Work::Respond { response, .. }) = app.pending.take() else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["response"]["content"]["answer"],
+        "option-40"
+    );
     app.mutation_pending = false;
-    for _ in 0..40 { app.key(key(']')); }
+    for _ in 0..40 {
+        app.key(key(']'));
+    }
     let text = screen(&mut app, 110, 28);
     assert!(text.contains("question-40"), "{text}");
     assert!(app.inbox_scroll > 0);
@@ -156,6 +209,36 @@ fn tree_page_moves_selection_and_narrow_switcher_shows_it() {
     assert!(text.lines().next().unwrap().contains("agent-10"), "{text}");
     app.key(code(CrosstermKeyCode::PageUp));
     assert_eq!(app.selected, Some("agent-00".into()));
+    // Room for three labels: the strip scrolls only when the selection leaves it.
+    let first = |app: &mut App| screen(app, 60, 16).lines().next().unwrap().to_owned();
+    assert!(first(&mut app).contains("inbox:0"));
+    app.key(key('j'));
+    app.key(key('j'));
+    let line = first(&mut app);
+    assert!(
+        line.contains("agent-00") && line.contains("agent-02"),
+        "{line}"
+    );
+    app.key(key('j'));
+    let line = first(&mut app);
+    assert!(
+        !line.contains("agent-00") && line.contains("agent-03"),
+        "{line}"
+    );
+    assert!(line.contains("inbox:0"), "{line}");
+    app.key(key('k'));
+    let line = first(&mut app);
+    assert!(
+        line.contains("agent-01") && line.contains("agent-03"),
+        "{line}"
+    );
+    let column = line.find("agent-03").unwrap() as u16;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column,
+        0,
+    );
+    assert_eq!(app.selected, Some("agent-03".into()));
 }
 
 struct FakeHost {
@@ -167,22 +250,42 @@ struct FakeHost {
 impl Host for FakeHost {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         self.events.send("snapshot").unwrap();
-        if let Some(gate) = self.snapshot_gate.take() { gate.recv().unwrap(); }
-        Ok(Snapshot { agents: vec![row("agent-a"), row("agent-b")], ..Snapshot::default() })
+        if let Some(gate) = self.snapshot_gate.take() {
+            gate.recv().unwrap();
+        }
+        Ok(Snapshot {
+            agents: vec![row("agent-a"), row("agent-b")],
+            ..Snapshot::default()
+        })
     }
     fn hydrate(&mut self, _: &AgentId) -> Result<TranscriptResult, String> {
-        Ok(TranscriptResult { entries: vec![], cursor: None })
+        Ok(TranscriptResult {
+            entries: vec![],
+            cursor: None,
+        })
     }
     fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> Result<(), String> {
         self.events.send("send").unwrap();
-        if let Some(gate) = self.send_gate.take() { gate.recv().unwrap(); }
-        if self.send_error { Err("ambiguous transport failure".into()) } else { Ok(()) }
+        if let Some(gate) = self.send_gate.take() {
+            gate.recv().unwrap();
+        }
+        if self.send_error {
+            Err("ambiguous transport failure".into())
+        } else {
+            Ok(())
+        }
     }
-    fn interrupt(&mut self, _: &AgentId) -> Result<(), String> { Ok(()) }
-    fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> { Ok(()) }
+    fn interrupt(&mut self, _: &AgentId) -> Result<(), String> {
+        Ok(())
+    }
+    fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
+        Ok(())
+    }
     fn prepare_action(&mut self, _: HostAction) -> Result<ForegroundAction, String> {
         self.events.send("prepare").unwrap();
-        if let Some(gate) = self.send_gate.take() { gate.recv().unwrap(); }
+        if let Some(gate) = self.send_gate.take() {
+            gate.recv().unwrap();
+        }
         Ok(Box::new(|| Ok(())))
     }
 }
@@ -190,7 +293,11 @@ fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) 
     let end = Instant::now() + Duration::from_secs(3);
     while !predicate(app) {
         app.pump(worker);
-        assert!(Instant::now() < end, "host did not complete: {}", app.status);
+        assert!(
+            Instant::now() < end,
+            "host did not complete: {}",
+            app.status
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -200,8 +307,13 @@ fn async_pending_send_survives_poll_in_flight_and_cannot_be_duplicated() {
     let (events, rx) = mpsc::channel();
     let (release_snapshot, snapshot_gate) = mpsc::channel();
     let (release_send, send_gate) = mpsc::channel();
-    let worker = Worker::start(FakeHost { events, snapshot_gate: Some(snapshot_gate),
-        send_gate: Some(send_gate), send_error: false }).unwrap();
+    let worker = Worker::start(FakeHost {
+        events,
+        snapshot_gate: Some(snapshot_gate),
+        send_gate: Some(send_gate),
+        send_error: false,
+    })
+    .unwrap();
     let mut app = App::default();
     app.pump(&worker);
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "snapshot");
@@ -216,7 +328,10 @@ fn async_pending_send_survives_poll_in_flight_and_cannot_be_duplicated() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
     app.paste(" new draft");
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(app.pending.is_none(), "duplicate queued while send in flight");
+    assert!(
+        app.pending.is_none(),
+        "duplicate queued while send in flight"
+    );
     release_send.send(()).unwrap();
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
     assert_eq!(app.editor.text(), "original new draft");
@@ -227,14 +342,23 @@ fn async_pending_send_survives_poll_in_flight_and_cannot_be_duplicated() {
 fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
     for error in [false, true] {
         let (events, rx) = mpsc::channel();
-        let worker = Worker::start(FakeHost { events, snapshot_gate: None, send_gate: None, send_error: error }).unwrap();
+        let worker = Worker::start(FakeHost {
+            events,
+            snapshot_gate: None,
+            send_gate: None,
+            send_error: error,
+        })
+        .unwrap();
         let mut app = app();
         app.focus = Focus::Input;
         app.paste("draft");
         app.key(code(CrosstermKeyCode::Enter));
         pump_until(&mut app, &worker, |a| !a.mutation_pending);
         assert_eq!(app.editor.text(), if error { "draft" } else { "" });
-        for _ in 0..20 { app.pump(&worker); std::thread::sleep(Duration::from_millis(1)); }
+        for _ in 0..20 {
+            app.pump(&worker);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(rx.try_iter().filter(|e| *e == "send").count(), 1);
     }
 }
@@ -248,18 +372,32 @@ fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     app.change_request(1);
     app.paste("B draft");
     let draft = app.inbox_editor.text();
-    app.complete(Completion::Responded { id: "A".into(), revision, result: Ok(()) });
+    app.complete(Completion::Responded {
+        id: "A".into(),
+        revision,
+        result: Ok(()),
+    });
     assert_eq!(app.inbox_editor.text(), draft);
     let revision = app.inbox_revision;
     app.paste(" edited");
-    app.complete(Completion::Responded { id: "B".into(), revision, result: Ok(()) });
+    app.complete(Completion::Responded {
+        id: "B".into(),
+        revision,
+        result: Ok(()),
+    });
     assert!(app.inbox_editor.text().ends_with(" edited"));
 }
 
 #[test]
 fn focus_and_reconnect_reset_tail_follow_and_unchanged_refresh_stays_clean() {
     let (events, _rx) = mpsc::channel();
-    let worker = Worker::start(FakeHost { events, snapshot_gate: None, send_gate: None, send_error: false }).unwrap();
+    let worker = Worker::start(FakeHost {
+        events,
+        snapshot_gate: None,
+        send_gate: None,
+        send_error: false,
+    })
+    .unwrap();
     let mut app = app();
     app.previous_transcript_max = 900;
     app.transcript.scroll = 50;
@@ -269,15 +407,31 @@ fn focus_and_reconnect_reset_tail_follow_and_unchanged_refresh_stays_clean() {
     assert_eq!(app.previous_transcript_max, 0);
     assert_eq!(app.transcript.scroll, 0);
     app.previous_transcript_max = 900;
-    app.apply_snapshot(Ok(Snapshot { agents: app.agents.clone(), reconnected: true, ..Snapshot::default() }));
+    app.apply_snapshot(Ok(Snapshot {
+        agents: app.agents.clone(),
+        reconnected: true,
+        ..Snapshot::default()
+    }));
     assert_eq!(app.previous_transcript_max, 0);
     app.dirty = false;
-    app.apply_snapshot(Ok(Snapshot { agents: app.agents.clone(), ..Snapshot::default() }));
+    app.apply_snapshot(Ok(Snapshot {
+        agents: app.agents.clone(),
+        ..Snapshot::default()
+    }));
     assert!(!app.dirty);
-    let transcript = TranscriptResult { entries: vec![], cursor: None };
-    app.complete(Completion::Hydrated(app.selected.clone().unwrap(), Ok(transcript.clone())));
+    let transcript = TranscriptResult {
+        entries: vec![],
+        cursor: None,
+    };
+    app.complete(Completion::Hydrated(
+        app.selected.clone().unwrap(),
+        Ok(transcript.clone()),
+    ));
     app.dirty = false;
-    app.complete(Completion::Hydrated(app.selected.clone().unwrap(), Ok(transcript)));
+    app.complete(Completion::Hydrated(
+        app.selected.clone().unwrap(),
+        Ok(transcript),
+    ));
     assert!(!app.dirty);
 }
 
@@ -285,7 +439,13 @@ fn focus_and_reconnect_reset_tail_follow_and_unchanged_refresh_stays_clean() {
 fn slow_attach_preparation_does_not_block_event_dispatch() {
     let (events, rx) = mpsc::channel();
     let (release, gate) = mpsc::channel();
-    let worker = Worker::start(FakeHost { events, snapshot_gate: None, send_gate: Some(gate), send_error: false }).unwrap();
+    let worker = Worker::start(FakeHost {
+        events,
+        snapshot_gate: None,
+        send_gate: Some(gate),
+        send_error: false,
+    })
+    .unwrap();
     let mut app = app();
     app.queue(Work::Prepare(HostAction::Attach("agent-a".into())));
     app.pump(&worker);
