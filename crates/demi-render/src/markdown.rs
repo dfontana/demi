@@ -1,0 +1,194 @@
+//! Assistant markdown: top-level fenced code blocks are split out (highlighted by two-face /
+//! routed to merman); everything else goes through tui-markdown, then gets wrapped to width.
+use crate::highlight::highlight;
+use crate::wrap::wrap_line;
+use pulldown_cmark::{CodeBlockKind, Event, Options as P, Parser, Tag, TagEnd};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use std::fmt::Write as _;
+use tui_markdown::{Options, StyleSheet};
+
+#[derive(Clone)]
+struct DemiStyle;
+impl StyleSheet for DemiStyle {
+    fn heading(&self, level: u8) -> Style {
+        if level == 1 {
+            Style::new().bold().underlined()
+        } else {
+            Style::new().bold()
+        }
+    }
+    fn heading_marker(&self, _: u8) -> &str {
+        ""
+    }
+    fn code(&self) -> Style {
+        Style::new().cyan()
+    }
+    fn link(&self) -> Style {
+        Style::new().cyan().underlined()
+    }
+    fn blockquote(&self) -> Style {
+        Style::new().dim()
+    }
+    fn table_border(&self) -> Style {
+        Style::new().dark_gray()
+    }
+    fn table_header(&self) -> Style {
+        Style::new().bold()
+    }
+}
+
+pub(crate) fn parse_opts() -> P {
+    P::ENABLE_TABLES
+        | P::ENABLE_STRIKETHROUGH
+        | P::ENABLE_TASKLISTS
+        | P::ENABLE_GFM
+        | P::ENABLE_MATH
+        | P::ENABLE_FOOTNOTES
+        | P::ENABLE_DEFINITION_LIST
+        | P::ENABLE_HEADING_ATTRIBUTES
+}
+
+enum Seg<'a> {
+    Md(&'a str),
+    Code { lang: String, body: String },
+}
+
+fn segments(src: &str) -> Vec<Seg<'_>> {
+    let mut segs = Vec::new();
+    let (mut depth, mut last) = (0usize, 0usize);
+    let mut code: Option<(String, String, usize)> = None;
+    for (ev, r) in Parser::new_ext(src, parse_opts()).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if depth == 0 => {
+                if r.start > last {
+                    segs.push(Seg::Md(&src[last..r.start]));
+                }
+                code = Some((
+                    lang.split_whitespace().next().unwrap_or("").to_string(),
+                    String::new(),
+                    r.end,
+                ));
+                depth += 1;
+            }
+            Event::Text(t) if code.is_some() => code.as_mut().unwrap().1.push_str(&t),
+            Event::End(TagEnd::CodeBlock) if depth == 1 && code.is_some() => {
+                let (lang, body, end) = code.take().unwrap();
+                segs.push(Seg::Code { lang, body });
+                last = end;
+                depth -= 1;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    if last < src.len() {
+        segs.push(Seg::Md(&src[last..]));
+    }
+    segs
+}
+
+fn owned(l: Line<'_>) -> Line<'static> {
+    Line::from(
+        l.spans
+            .into_iter()
+            .map(|s| Span::styled(s.content.into_owned(), s.style))
+            .collect::<Vec<_>>(),
+    )
+    .style(l.style)
+}
+
+pub fn code_block(body: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
+    // Code is hard-wrapped (no hanging indent) so copied text keeps its own indentation.
+    highlight(body, lang)
+        .into_iter()
+        .flat_map(|spans| crate::wrap::wrap_line_indent(Line::from(spans), width, Some(0)))
+        .collect()
+}
+
+fn mermaid(body: &str, width: usize) -> Vec<Line<'static>> {
+    let r = crate::mermaid::render(body, width);
+    match r {
+        Ok(t) => t.lines().map(|l| Line::from(l.to_string())).collect(),
+        Err(e) => {
+            let mut v = wrap_line(
+                Line::from(format!("mermaid: {e}; showing source").dim().italic()),
+                width,
+            );
+            v.extend(code_block(body, "mermaid", width));
+            v
+        }
+    }
+}
+
+// tui-markdown 0.3.12 exposes only string input, not parser events/reference context.
+// Serialize resolved definitions without their source containers. Labels from RefDefs already
+// have normalized whitespace but retain escapes/entities: escaping them again changes lookup.
+// Values, in contrast, are unescaped; protect delimiters, backslashes, entities and line breaks
+// with numeric entities so reparsing recovers exactly the parser's destination and title.
+fn reference_definitions(src: &str) -> String {
+    fn value(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if matches!(c, '&' | '\\' | '<' | '>' | '"') || c.is_ascii_whitespace() {
+                write!(out, "&#{};", c as u32).unwrap();
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let parser = Parser::new_ext(src, parse_opts());
+    let mut out = String::new();
+    for (label, def) in parser.reference_definitions().iter() {
+        write!(out, "[{label}]: <{}>", value(&def.dest)).unwrap();
+        if let Some(title) = &def.title {
+            write!(out, " \"{}\"", value(title)).unwrap();
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
+    // Preserve document-wide link definitions across our top-level code segments.
+    // Footnote numbering across fences is still a spike limitation.
+    let definitions = reference_definitions(src);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for seg in segments(src) {
+        let mut lines: Vec<Line<'static>> = match seg {
+            Seg::Md(s) if s.trim().is_empty() => continue,
+            Seg::Md(s) => {
+                // Markdown resolves duplicate labels to their first definition in the document.
+                let document = format!("{definitions}\n\n{s}");
+                tui_markdown::from_str_with_options(&document, &opts)
+                    .lines
+                    .into_iter()
+                    .flat_map(|l| wrap_line(owned(l), width))
+                    .collect()
+            }
+            Seg::Code { lang, body } if lang == "mermaid" => mermaid(&body, width),
+            Seg::Code { lang, body } => code_block(&body, &lang, width),
+        };
+        while lines.first().is_some_and(|l| l.width() == 0) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(|l| l.width() == 0) {
+            lines.pop();
+        }
+        if !out.is_empty() && !lines.is_empty() {
+            out.push(Line::default());
+        }
+        out.extend(lines);
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/reference_definitions.rs"]
+mod tests;

@@ -119,6 +119,15 @@ impl Fake {
             .collect()
     }
 
+    fn assistant_texts(&self) -> Vec<String> {
+        self.seen
+            .iter()
+            .filter(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+            .filter_map(|v| v["message"]["content"][0]["text"].as_str())
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn close(mut self) -> i32 {
         drop(self.stdin.take());
         self.child.wait().unwrap().code().unwrap()
@@ -216,6 +225,8 @@ fn idle_steer_only_queues_until_the_next_prompt() {
     f.send(prompt("p", "go"));
     f.settled();
     assert_eq!(f.user_texts(), ["go", "queued steer"]);
+    // Both reach the model at once: one turn, one reply, to the steer (S3).
+    assert_eq!(f.assistant_texts(), ["ok: queued steer"]);
     f.close();
 }
 

@@ -211,18 +211,34 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
     }
 }
 
-/// Runs one scripted turn. Returns false when the run must stop.
-async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
-    let user = json!({"role": "user", "content": [{"type": "text", "text": prompt}], "timestamp": now_ms()});
-    out(json!({"type": "turn_start"}));
+fn user_message(s: &mut State, text: &str) {
+    let user =
+        json!({"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now_ms()});
     out(json!({"type": "message_start", "message": user}));
     out(json!({"type": "message_end", "message": user}));
+    s.input_tokens += text.len() as u64;
+    s.messages.push(user.clone());
+    append_session(s, &user);
+}
+
+/// Runs one scripted turn. Returns false when the run must stop.
+async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
+    out(json!({"type": "turn_start"}));
     let script = {
         let mut s = st.borrow_mut();
-        s.input_tokens += prompt.len() as u64;
-        s.messages.push(user.clone());
-        append_session(&mut s, &user);
-        next_turn(&mut s, prompt)
+        user_message(&mut s, prompt);
+        // Steers already queued reach the model together with this message
+        // (S3: an idle steer and the next prompt got one reply, to the steer).
+        let mut last = prompt.to_owned();
+        if !s.steering.is_empty() {
+            let steers: Vec<String> = s.steering.drain(..).collect();
+            queue_update(&s);
+            for text in steers {
+                user_message(&mut s, &text);
+                last = text;
+            }
+        }
+        next_turn(&mut s, &last)
     };
 
     // Tool calls first, each in its own assistant message.

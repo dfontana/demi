@@ -84,7 +84,7 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
 
   10/10 repeated runs of the shim, fake and daemon tests passed, and no processes were left behind. `cargo check --target aarch64-apple-darwin` passes for every crate except those depending on rusqlite: bundled SQLite's C can't cross-compile from Linux without an Apple toolchain (the macOS CI lane builds natively).
 - **Not done (follow-ups in M1.md):** subscribe replay beyond the 10k-event ring; transcript paging; `agents.remove/compact/configure/commands`, `workspaces.*`, `profiles.list`; limits and queueing (M2); notifications; a test rejecting a different-uid peer.
-- **Environment note.** `/tmp` here is a nearly full tmpfs. About 6 GB is old leftovers from earlier Demi work, mostly 10,925 `demi-shell*` entries from the legacy test suite and several old `*-target` build directories. The SQLite build failed with "Disk quota exceeded" until builds and tests ran with `TMPDIR` set to the job directory. Nothing was deleted; that is the owner's call.
+- **Environment note.** `/tmp` here is a nearly full tmpfs. About 6 GB is old leftovers from earlier Demi work, mostly 10,925 `demi-shell*` entries from the legacy test suite and several old `*-target` build directories. The SQLite build failed with "Disk quota exceeded" until builds and tests ran with `TMPDIR` set to the job directory. The owner then had them cleared (2026-10-24): 14,836 own entries removed, in-use entries kept; `/tmp` went from 6.2 GB to 12 MB used.
 
 **Ticket 08 (CLI and daemon auto-start), 2026-10-24.** New crate `demi`, a library plus a thin `demi` binary.
 - **Multicall:** `demi shim …` runs before anything else, because the shim forks. `demi daemon` runs the daemon in the foreground.
@@ -119,7 +119,18 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
 
 No regression tests for #4, #6, #7 or #8; those fixes are argued, not tested. **Evidence:** 77 tests pass; fmt and strict Clippy clean; 10/10 repeated runs of the shim, daemon and CLI tests; no leftover processes.
 
-**Next action.** Tickets 09 (render) and 10 (editor); 11 (TUI) needs both. Remind the owner: the real-Mac run comes last, before M1 exit.
+**`/tmp` cleared (owner, 2026-10-24).** 14,836 of the owner's own entries were removed; entries a running process had open, and the tmux, zellij, ssh and tsx sockets, were kept. `/tmp` went from 6.2 GB to 12 MB used.
+
+**Ticket 09 (`demi-render`), 2026-10-24.** S5b's library is now `crates/demi-render`, pinned to the S5b crates with pure-Rust `fancy` highlighting only (Q32), `tui-markdown` as the only markdown renderer (Q33), and Mermaid always on. It has no terminal backend and no async runtime.
+- **ACP input:** the new `acp.rs` is the only module that knows ACP shapes. It maps transcript entries to render items: messages, thoughts, tool calls (name and params split from the adapter's one-line title; Demi's extra tool kinds from `_meta.demi`; diffs; execute output), plans, notices and compaction markers.
+- **Updates:** `TranscriptView::from_entries` and `sync(entries)` keep item ids stable and bump only the revisions of entries that changed.
+- **Tests:** S5b's 17 regressions and the unit test are ported unchanged. 3 new tests render the five recorded Pi sessions, as normalized by the codec and folded by the transcript reducer, at widths 0–120: every row fits, every collapsed tool is one row, the 80-column text goldens match, and `sync` re-renders only the changed entry.
+- **Build:** the highlighter and its regex engines are optimized in dev builds, which cut the regression run from 47 s to 11 s.
+- **Fake-harness fidelity fix found on the way:** the golden showed that real Pi answers a prompt and an idle-queued steer with one reply, to the steer, in one turn. REFERENCE said each got its own reply, and the fake did that. Both are corrected, and a fake test now asserts the recorded behaviour.
+- **Evidence:** 98 tests pass; fmt and strict Clippy clean; `cargo check -p demi-render --target aarch64-apple-darwin` passes.
+- **Not done:** listing the grammars two-face excludes, and pre-warming grammars off the UI thread (gap 24; that belongs to the TUI, ticket 11). End-to-end performance budgets are still unset.
+
+**Next action.** Ticket 10 (`demi-editor`), then 11 (TUI). Remind the owner: the real-Mac run comes last, before M1 exit.
 
 ## Earlier: design/research reconciliation
 

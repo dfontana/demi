@@ -1,0 +1,161 @@
+//! Normalized transcript entries (ACP `SessionUpdate`s plus `_meta.demi`)
+//! to render items. This is the only module that knows ACP shapes; the
+//! rest of the renderer draws [`Item`]s.
+
+use demi_protocol::acp::{
+    CompactionStatus, ContentBlock, NoticeSeverity, PlanEntryStatus, SessionUpdate, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolKind as AcpKind,
+};
+use demi_protocol::event::TranscriptEntry;
+use demi_protocol::meta::{DemiMeta, ExtraToolKind};
+
+use crate::model::{Block, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
+
+fn text(b: &ContentBlock) -> String {
+    match b {
+        ContentBlock::Text(t) => t.text.clone(),
+        ContentBlock::Image(_) => "[image]".into(),
+        _ => "[content]".into(),
+    }
+}
+
+fn kind(t: &ToolCall) -> ToolKind {
+    match DemiMeta::read(t.meta.as_ref()).tool_kind {
+        Some(ExtraToolKind::Delegate) => return ToolKind::Delegate,
+        Some(ExtraToolKind::Todo) => return ToolKind::Todo,
+        Some(ExtraToolKind::Mcp) => return ToolKind::Mcp,
+        Some(ExtraToolKind::Question) => return ToolKind::Question,
+        None => {}
+    }
+    match t.kind {
+        AcpKind::Read => ToolKind::Read,
+        AcpKind::Edit | AcpKind::Delete | AcpKind::Move => ToolKind::Edit,
+        AcpKind::Search => ToolKind::Search,
+        AcpKind::Execute => ToolKind::Execute,
+        AcpKind::Fetch => ToolKind::Fetch,
+        _ => ToolKind::Other,
+    }
+}
+
+/// `name params` from the adapter's one-line title (`read src/a.rs`,
+/// `bash: cargo test`); a title that is just the name has no params.
+fn name_and_params(t: &ToolCall) -> (String, String) {
+    let title = t.title.trim();
+    match title.split_once(' ') {
+        Some((name, rest)) => (
+            name.trim_end_matches(':').to_owned(),
+            rest.trim().to_owned(),
+        ),
+        None if !title.is_empty() => (title.to_owned(), String::new()),
+        None => (
+            t.name.clone().unwrap_or_else(|| "tool".into()),
+            String::new(),
+        ),
+    }
+}
+
+fn tool(t: &ToolCall) -> Tool {
+    let kind = kind(t);
+    let (name, params) = name_and_params(t);
+    let status = match t.status {
+        ToolCallStatus::Pending => ToolStatus::Pending,
+        ToolCallStatus::InProgress => ToolStatus::Running,
+        ToolCallStatus::Completed => ToolStatus::Done,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+        _ => ToolStatus::Pending,
+    };
+    let output = t
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            ToolCallContent::Diff(d) => Some(ToolOut::Diff {
+                path: d.path.clone(),
+                old: d.old_text.clone(),
+                new: d.new_text.clone(),
+            }),
+            ToolCallContent::Content(c) => {
+                let s = text(&c.content);
+                Some(if kind == ToolKind::Execute {
+                    ToolOut::Terminal {
+                        text: s,
+                        exit_code: None,
+                    }
+                } else {
+                    ToolOut::Text(s)
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    Tool {
+        name,
+        kind,
+        params,
+        status,
+        output,
+        summary: None,
+    }
+}
+
+fn body(u: &SessionUpdate) -> ItemBody {
+    match u {
+        SessionUpdate::UserMessageChunk(c) => ItemBody::User(text(&c.content)),
+        SessionUpdate::AgentMessageChunk(c) => {
+            ItemBody::Assistant(vec![Block::Text(text(&c.content))])
+        }
+        SessionUpdate::AgentThoughtChunk(c) => ItemBody::Assistant(vec![Block::Thinking {
+            text: text(&c.content),
+            redacted: false,
+        }]),
+        SessionUpdate::ToolCall(t) => ItemBody::Tool(tool(t)),
+        SessionUpdate::Plan(p) => {
+            let md: Vec<String> = p
+                .entries
+                .iter()
+                .map(|e| {
+                    let mark = match e.status {
+                        PlanEntryStatus::Completed => "[x]",
+                        PlanEntryStatus::InProgress => "[~]",
+                        _ => "[ ]",
+                    };
+                    format!("- {mark} {}", e.content)
+                })
+                .collect();
+            ItemBody::Assistant(vec![Block::Text(md.join("\n"))])
+        }
+        SessionUpdate::Notice(n) => ItemBody::Notice {
+            level: match n.severity {
+                NoticeSeverity::Error => Level::Error,
+                NoticeSeverity::Warning => Level::Warn,
+                _ => Level::Info,
+            },
+            text: match &n.description {
+                Some(d) if !d.is_empty() => format!("{}: {d}", n.title),
+                _ => n.title.clone(),
+            },
+        },
+        SessionUpdate::CompactionUpdate(c) => {
+            let (level, text) = match c.status {
+                CompactionStatus::InProgress => (Level::Info, "compacting context…".into()),
+                CompactionStatus::Completed => (Level::Info, "context compacted".into()),
+                CompactionStatus::Cancelled => (Level::Warn, "compaction cancelled".into()),
+                _ => (Level::Error, "compaction failed".to_owned()),
+            };
+            ItemBody::Notice { level, text }
+        }
+        _ => ItemBody::Notice {
+            level: Level::Info,
+            text: "(unsupported entry)".into(),
+        },
+    }
+}
+
+/// One item per entry; the entry's index is its id (entries are only ever
+/// appended or updated in place).
+pub fn item(id: ItemId, rev: u64, entry: &TranscriptEntry) -> Item {
+    Item {
+        id,
+        rev,
+        body: body(&entry.update),
+    }
+}
