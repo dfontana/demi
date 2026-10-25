@@ -270,11 +270,3 @@ fn daemon_restart_and_stop_leave_agents_running() {
     assert_eq!(w.row("w1")["lifecycle"]["state"], "running");
     assert_eq!(w.daemon_log().matches("demid: ready").count(), 3);
 }
-
-#[test]
-fn attach_is_not_there_yet() {
-    let w = World::new();
-    let out = w.demi(&["attach", "w1"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ticket 12"));
-}

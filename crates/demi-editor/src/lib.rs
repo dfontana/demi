@@ -1,0 +1,1322 @@
+//! `demi-editor`: the Helix-behaviour input box (DESIGN §12).
+//!
+//! The behavioural spec is Helix itself, tag 25.07.1 (owner, Q24). Each key
+//! mirrors the helix-term command bound to it (named in the comments), built
+//! on the same helix-core functions, with Helix's selection model in every
+//! mode: ranges at least one grapheme wide, grapheme-aligned, the cursor a
+//! block at `range.cursor()`, word motions that select as they move. The input
+//! buffer has a protected private trailing CRLF sentinel; unlike LF it cannot
+//! join a user's trailing CR into a grapheme. [`Editor::text`] leaves it out.
+//! This input-box boundary is documented in `DIVERGENCES.md`.
+//!
+//! Demi additions, where an input box needs more than Helix: `enter` submits
+//! and `alt+enter` queues a follow-up, `shift+enter`/`ctrl+j` insert a
+//! newline in Insert mode, `ctrl+g` asks for `$EDITOR`, `y` hands the text to the host's
+//! clipboard, `esc` in Normal goes to the host, `/` in Normal starts a slash
+//! command, and `0`/`$` alias `gh`/`gl`. The indent unit is two spaces.
+//! Divergences from Helix are listed in `DIVERGENCES.md`.
+
+pub mod layout;
+#[cfg(test)]
+mod tests;
+pub mod widget;
+
+use helix_core::doc_formatter::TextFormat;
+use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
+use helix_core::history::{History, State};
+use helix_core::line_ending::line_end_char_index;
+use helix_core::movement::{self, Direction, Movement};
+use helix_core::text_annotations::TextAnnotations;
+use helix_core::textobject::{TextObject, textobject_word};
+use helix_core::{
+    Position, Range, Rope, RopeSlice, Selection, SmallVec, Tendril, Transaction, chars,
+};
+use helix_stdx::rope::RopeSliceExt;
+
+/// The indent unit (`>`, `<`, `tab` in Insert).
+const INDENT: &str = "  ";
+const TAB_WIDTH: usize = 4;
+/// A separate line-ending grapheme even after a user's CR (CR + LF merges).
+const SENTINEL: &str = "\r\n";
+const SENTINEL_CHARS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Insert,
+    Normal,
+    Select,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Esc,
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// A key press. The TUI converts terminal events into these, so the editor
+/// depends on no terminal backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Key {
+    pub fn new(code: KeyCode) -> Key {
+        Key {
+            code,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    pub fn char(c: char) -> Key {
+        Key::new(KeyCode::Char(c))
+    }
+
+    fn plain(&self) -> bool {
+        !self.ctrl && !self.alt
+    }
+}
+
+/// What the host should do after a key. The editor never touches the
+/// clipboard, the transcript or the agent: it reports intent and the TUI
+/// acts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Key consumed (text, selection or mode may have changed).
+    Handled,
+    /// Not the editor's key: offer it to the TUI keymap.
+    Ignored,
+    /// `enter` / `alt+enter`: the host reads `text()`, sends, then `clear()`s.
+    Submit(SubmitKind),
+    /// `esc` in Normal mode: the host's to handle (interrupt, unfocus).
+    Escape,
+    /// `ctrl+g`: the host runs `$EDITOR` on `text()`, then `set_text()`.
+    ExternalEditor,
+    /// `y`: the host copies this to the system clipboard.
+    Yank(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitKind {
+    /// `enter`: the agent's default delivery (`auto`).
+    Default,
+    /// `alt+enter`: queue as a follow-up.
+    FollowUp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    SelectRegex,
+}
+
+#[derive(Clone, Debug)]
+enum Pending {
+    None,
+    G,
+    Replace,
+    Match,
+    MatchObject(TextObject),
+    /// `gw`: waiting for the first, then the second label character.
+    Label {
+        first: Option<usize>,
+    },
+    Prompt {
+        kind: PromptKind,
+        buf: String,
+        selection: Selection,
+    },
+}
+
+/// An owned selection snapshot. All positions are Unicode scalar offsets in
+/// [`Editor::text`], not bytes or display columns. `anchor` and `head` are
+/// half-open endpoints; `cursor` is the left edge of the block cursor. The
+/// private end-of-input newline is clipped out, so an EOF range can be empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub anchor: usize,
+    pub head: usize,
+    pub cursor: usize,
+}
+
+impl SelectionRange {
+    pub fn from(&self) -> usize {
+        self.anchor.min(self.head)
+    }
+
+    pub fn to(&self) -> usize {
+        self.anchor.max(self.head)
+    }
+}
+
+/// Owned `gw` labels (text, scalar offset) and an optional typed prefix.
+pub type JumpLabels = (Vec<(String, usize)>, Option<char>);
+
+pub struct Editor {
+    /// Always ends in a protected private CRLF sentinel.
+    doc: Rope,
+    sel: Selection,
+    mode: Mode,
+    pending: Pending,
+    /// `gw` jump targets, in label order.
+    labels: Vec<Range>,
+    search: Option<String>,
+    history: History,
+    /// Uncommitted edit group: (state before the group, composed changes).
+    group: Option<(State, Transaction)>,
+    /// Entered Insert with `a`: leaving it steps the cursor back (Helix).
+    restore_cursor: bool,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+fn label_alphabet() -> Vec<char> {
+    ('a'..='z').collect()
+}
+
+fn fmt() -> TextFormat {
+    TextFormat::default()
+}
+
+impl Editor {
+    /// A new editor in Insert mode with the cursor at the end.
+    pub fn new(text: &str) -> Self {
+        let doc = Rope::from(format!("{text}{SENTINEL}"));
+        let end = doc.len_chars() - SENTINEL_CHARS;
+        let mut ed = Self {
+            doc,
+            sel: Selection::point(end),
+            mode: Mode::Insert,
+            pending: Pending::None,
+            labels: Vec::new(),
+            search: None,
+            history: History::default(),
+            group: None,
+            restore_cursor: false,
+        };
+        ed.set_sel(Selection::point(end));
+        ed
+    }
+
+    // ── Host API ────────────────────────────────────────────────────────
+
+    /// The exact input without its private trailing terminator.
+    pub fn text(&self) -> String {
+        self.body().to_string()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Replaces all text (external editor result, history recall); undoable.
+    pub fn set_text(&mut self, text: &str) {
+        self.cancel_pending();
+        self.restore_cursor = false;
+        self.commit();
+        let tx = Transaction::change(
+            &self.doc,
+            [(0, self.body().len_chars(), Some(Tendril::from(text)))].into_iter(),
+        );
+        let end = text.chars().count();
+        self.apply(tx.with_selection(Selection::point(end)));
+        self.commit();
+    }
+
+    /// After a successful submit: empty, in Insert mode.
+    pub fn clear(&mut self) {
+        self.set_text("");
+        self.mode = Mode::Insert;
+        self.pending = Pending::None;
+    }
+
+    /// Mode indicator for the border: `INSERT`, `NORMAL`, `SELECT (n)`.
+    pub fn mode_label(&self) -> String {
+        match self.mode {
+            Mode::Insert => "INSERT".into(),
+            Mode::Normal => "NORMAL".into(),
+            Mode::Select => {
+                let r = self.clip(self.sel.primary());
+                format!("SELECT ({})", r.len())
+            }
+        }
+    }
+
+    /// The mini-prompt (`s`), if open.
+    pub fn prompt(&self) -> Option<(&PromptKind, &str)> {
+        match &self.pending {
+            Pending::Prompt { kind, buf, .. } => Some((kind, buf.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Active `gw` labels as (label, char offset of the word), and the
+    /// typed first character, if any.
+    pub fn labels(&self) -> Option<JumpLabels> {
+        let Pending::Label { first } = self.pending else {
+            return None;
+        };
+        let a = label_alphabet();
+        let labels = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let l: String = [a[i / a.len()], a[i % a.len()]].iter().collect();
+                (l, r.from())
+            })
+            .collect();
+        Some((labels, first.map(|i| a[i])))
+    }
+
+    /// Owned, sorted, non-overlapping ranges; no Helix types cross the API.
+    pub fn selection(&self) -> Vec<SelectionRange> {
+        let end = self.input_end();
+        self.sel
+            .iter()
+            .map(|r| SelectionRange {
+                anchor: r.anchor.min(end),
+                head: r.head.min(end),
+                cursor: r.cursor(self.doc.slice(..)).min(end),
+            })
+            .collect()
+    }
+
+    pub fn primary_selection_index(&self) -> usize {
+        self.sel.primary_index()
+    }
+
+    /// Internal rendering access, including the private trailing terminator.
+    pub(crate) fn rope(&self) -> &Rope {
+        &self.doc
+    }
+
+    /// Primary block cursor as a char offset.
+    pub fn cursor_offset(&self) -> usize {
+        self.sel
+            .primary()
+            .cursor(self.doc.slice(..))
+            .min(self.input_end())
+    }
+
+    /// Primary cursor as logical (line, char column).
+    pub fn cursor(&self) -> (usize, usize) {
+        let p = self.cursor_offset();
+        let line = self.doc.char_to_line(p);
+        (line, p - self.doc.line_to_char(line))
+    }
+
+    /// Text of the primary selection outside Insert mode (Helix shows the
+    /// selection in Normal mode too).
+    pub fn selection_text(&self) -> Option<String> {
+        (self.mode != Mode::Insert).then(|| {
+            self.clip(self.sel.primary())
+                .fragment(self.doc.slice(..))
+                .into()
+        })
+    }
+
+    /// Whether `off` is inside a selection that is wider than the cursor.
+    pub fn is_selected(&self, off: usize) -> bool {
+        let text = self.doc.slice(..);
+        self.mode != Mode::Insert
+            && self
+                .sel
+                .iter()
+                .any(|r| !r.is_single_grapheme(text) && r.from() <= off && off < r.to())
+    }
+
+    // ── Internals ───────────────────────────────────────────────────────
+
+    fn input_end(&self) -> usize {
+        self.doc.len_chars() - SENTINEL_CHARS
+    }
+
+    fn body(&self) -> RopeSlice<'_> {
+        self.doc.slice(..self.input_end())
+    }
+
+    /// A range without the buffer's trailing newline.
+    fn clip(&self, r: Range) -> Range {
+        let end = self.input_end();
+        Range::new(r.anchor.min(end), r.head.min(end))
+    }
+
+    fn movement(&self) -> Movement {
+        if self.mode == Mode::Select {
+            Movement::Extend
+        } else {
+            Movement::Move
+        }
+    }
+
+    /// Helix `Document::set_selection`, bounded to the visible input. The
+    /// sentinel supplies the EOF block cursor, but the phantom line after it
+    /// is never a cursor target, in any mode.
+    fn set_sel(&mut self, sel: Selection) {
+        let len = self.doc.len_chars();
+        let end = self.input_end();
+        self.sel = sel
+            .transform(|mut r| {
+                r.anchor = r.anchor.min(len);
+                r.head = r.head.min(len);
+                if r.is_empty() && r.head == len {
+                    r.anchor = end;
+                    r.head = end;
+                }
+                r
+            })
+            .ensure_invariants(self.doc.slice(..));
+    }
+
+    /// Helix `Document::apply`: change the text, then map the selection
+    /// through the changes (or take the transaction's own).
+    fn apply(&mut self, tx: Transaction) {
+        let selection = tx.selection().cloned();
+        let end = self.body().len_chars();
+        // Never consume or insert beyond the private sentinel. In particular,
+        // don't infer its identity from a final newline after deletion: that
+        // newline may belong to the user and must remain in text().
+        let tx = Transaction::change(
+            &self.doc,
+            tx.changes_iter()
+                .map(|(from, to, insert)| (from.min(end), to.min(end), insert)),
+        );
+        // Like Helix Document::apply_impl, selection-only transactions do not
+        // start an edit group or branch history (and so cannot erase redo).
+        if tx.changes().is_empty() {
+            if let Some(sel) = selection {
+                self.set_sel(sel);
+            }
+            return;
+        }
+        let before = State {
+            doc: self.doc.clone(),
+            selection: self.sel.clone(),
+        };
+        let old = self.sel.clone();
+        if !tx.apply(&mut self.doc) {
+            return;
+        }
+        self.set_sel(selection.unwrap_or_else(|| old.map(tx.changes())));
+        self.group = Some(match self.group.take() {
+            Some((st, acc)) => (st, acc.compose(tx)),
+            None => (before, tx),
+        });
+    }
+
+    fn commit(&mut self) {
+        if let Some((state, tx)) = self.group.take()
+            && !tx.changes().is_empty()
+        {
+            // Escape may restore an append cursor after the last text edit.
+            // History must capture that final selection, not apply()'s one.
+            let tx = tx.with_selection(self.sel.clone());
+            self.history.commit_revision(&tx, &state);
+        }
+    }
+
+    /// Helix `undo` / `redo`.
+    fn undo_redo(&mut self, undo: bool) {
+        self.commit();
+        let tx = if undo {
+            self.history.undo()
+        } else {
+            self.history.redo()
+        }
+        .cloned();
+        if let Some(tx) = tx {
+            tx.apply(&mut self.doc);
+            let sel = tx
+                .selection()
+                .cloned()
+                .unwrap_or_else(|| self.sel.clone().map(tx.changes()));
+            self.set_sel(sel);
+        }
+    }
+
+    fn transform(&mut self, f: impl Fn(RopeSlice, Range) -> Range) {
+        let text = self.doc.slice(..);
+        let sel = self.sel.clone().transform(|r| f(text, r));
+        self.set_sel(sel);
+    }
+
+    /// `move_char_*`, `move_visual_line_*` / their `extend_` variants.
+    fn move_by(&mut self, vertical: bool, dir: Direction) {
+        let behaviour = self.movement();
+        self.transform(|text, r| {
+            let mut ann = TextAnnotations::default();
+            if vertical {
+                movement::move_vertically(text, r, dir, 1, behaviour, &fmt(), &mut ann)
+            } else {
+                movement::move_horizontally(text, r, dir, 1, behaviour, &fmt(), &mut ann)
+            }
+        });
+    }
+
+    /// `move_next_word_start` etc., or `extend_…` in Select (Helix
+    /// `extend_word_impl`).
+    fn word(&mut self, f: fn(RopeSlice, Range, usize) -> Range) {
+        let extend = self.mode == Mode::Select;
+        self.transform(|text, r| {
+            let word = f(text, r, 1);
+            if extend {
+                r.put_cursor(text, word.cursor(text), true)
+            } else {
+                word
+            }
+        });
+    }
+
+    fn put_cursor(&mut self, at: impl Fn(RopeSlice, Range) -> usize) {
+        let extend = self.mode == Mode::Select;
+        self.transform(|text, r| r.put_cursor(text, at(text, r), extend));
+    }
+
+    /// `goto_line_start`.
+    fn line_start(text: RopeSlice, r: Range) -> usize {
+        text.line_to_char(r.cursor_line(text))
+    }
+
+    /// `goto_line_end`: the last grapheme before the line ending.
+    fn line_end(text: RopeSlice, r: Range) -> usize {
+        let line = r.cursor_line(text);
+        let start = text.line_to_char(line);
+        prev_grapheme_boundary(text, line_end_char_index(&text, line)).max(start)
+    }
+
+    /// `goto_last_line`: the start of the last line (a final empty line
+    /// doesn't count).
+    fn last_line(text: RopeSlice, _: Range) -> usize {
+        let n = text.len_lines();
+        let line = if text.line(n - 1).len_chars() == 0 {
+            n.saturating_sub(2)
+        } else {
+            n - 1
+        };
+        text.line_to_char(line)
+    }
+
+    fn exit_select(&mut self) {
+        if self.mode == Mode::Select {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// `insert_mode`: the cursor goes to the start of each selection.
+    fn insert_mode(&mut self) {
+        self.mode = Mode::Insert;
+        self.transform(|_, r| Range::new(r.to(), r.from()));
+    }
+
+    /// `append_mode`: the cursor goes after each selection.
+    fn append_mode(&mut self) {
+        self.mode = Mode::Insert;
+        self.restore_cursor = true;
+        // Appending at EOF stays before the private sentinel; only explicit
+        // newline/open commands may add a visible line.
+        self.transform(|text, r| Range::new(r.from(), next_grapheme_boundary(text, r.to())));
+    }
+
+    /// Helix `Editor::enter_normal_mode` from Insert.
+    fn insert_to_normal(&mut self) {
+        self.mode = Mode::Normal;
+        self.restore_blank_indent();
+        if std::mem::take(&mut self.restore_cursor) {
+            self.transform(|text, r| {
+                let mut head = r.to();
+                if r.head > r.anchor {
+                    head = prev_grapheme_boundary(text, head);
+                }
+                Range::new(r.from(), head)
+            });
+        }
+        self.commit();
+    }
+
+    /// Helix `try_restore_indent`: discard auto-indent when an insert
+    /// session did nothing but add a blank line.
+    fn restore_blank_indent(&mut self) {
+        use helix_core::Operation;
+        let Some((_, tx)) = &self.group else {
+            return;
+        };
+        let text = self.doc.slice(..);
+        let r = self.sel.primary();
+        let pos = r.cursor(text);
+        let line_end = line_end_char_index(&text, r.cursor_line(text));
+        let blank = match tx.changes().changes() {
+            [
+                Operation::Retain(at),
+                Operation::Insert(s),
+                Operation::Retain(_),
+            ] => {
+                at + s.len() == pos
+                    && s.starts_with('\n')
+                    && s.chars().all(char::is_whitespace)
+                    && pos == line_end
+            }
+            _ => false,
+        };
+        if blank {
+            let tx = Transaction::delete_by_selection(&self.doc, &self.sel, |r| {
+                (text.line_to_char(r.cursor_line(text)), pos)
+            });
+            self.apply(tx);
+        }
+    }
+
+    /// `select_mode`.
+    fn select_mode(&mut self) {
+        self.transform(|text, r| {
+            if r.is_empty() && r.head == text.len_chars() {
+                Range::new(prev_grapheme_boundary(text, r.anchor), r.head)
+            } else {
+                r
+            }
+        });
+        self.mode = Mode::Select;
+    }
+
+    /// Helix `insert_char` (no auto-pairs): insert at every cursor.
+    fn insert_str(&mut self, s: &str) {
+        let cursors = self.sel.clone().cursors(self.doc.slice(..));
+        let tx = Transaction::insert(&self.doc, &cursors, Tendril::from(s));
+        self.apply(tx);
+    }
+
+    /// Helix `insert_newline`, without syntax/comment/auto-pair services:
+    /// trim trailing whitespace, inherit the fallback indent, and preserve
+    /// insert-versus-append range direction.
+    fn insert_newline(&mut self) {
+        let text = self.doc.slice(..);
+        let sel = self.sel.clone();
+        let mut ranges = SmallVec::new();
+        let mut offset = 0isize;
+        let mut last_pos = 0;
+        let tx = Transaction::change_by_selection(&self.doc, &sel, |r| {
+            let pos = r.cursor(text);
+            let line = r.cursor_line(text);
+            let start = text.line_to_char(line);
+            let non_whitespace = text.slice(start..pos).last_non_whitespace_char();
+            let (from, to, insertion) = if let Some(i) = non_whitespace {
+                let from = (start + i + 1).clamp(last_pos, pos);
+                last_pos = pos;
+                let indent = INDENT.repeat(helix_core::indent::indent_level_for_line(
+                    text.line(line),
+                    TAB_WIDTH,
+                    INDENT.len(),
+                ));
+                (from, pos, format!("\n{indent}"))
+            } else {
+                // A whitespace-only line becomes empty; its indent moves to
+                // the new line, even when the cursor was part-way through it.
+                (start, start, "\n".into())
+            };
+            let local = insertion.chars().count() as isize - (to - from) as isize;
+            let anchor = if pos > r.anchor {
+                r.anchor as isize + offset
+            } else {
+                r.anchor as isize + local + offset
+            };
+            let head = r.head as isize + local + offset;
+            ranges.push(Range::new(anchor as usize, head as usize));
+            offset += local;
+            (from, to, Some(insertion.into()))
+        });
+        self.apply(tx.with_selection(Selection::new(ranges, sel.primary_index())));
+    }
+
+    /// `delete_char_backward`: a whole indent unit inside leading
+    /// whitespace, otherwise one grapheme.
+    fn delete_backward(&mut self) {
+        let text = self.doc.slice(..);
+        let unit = INDENT.len();
+        let tx = Transaction::delete_by_selection(&self.doc, &self.sel, |r| {
+            let pos = r.cursor(text);
+            if pos == 0 {
+                return (pos, pos);
+            }
+            let line_start = text.line_to_char(r.cursor_line(text));
+            let frag: String = text.slice(line_start..pos).chars().collect();
+            if !frag.is_empty() && frag.chars().all(|c| c == ' ' || c == '\t') {
+                if frag.ends_with('\t') {
+                    return (prev_grapheme_boundary(text, pos), pos);
+                }
+                let width: usize = frag
+                    .chars()
+                    .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
+                    .sum();
+                let mut drop = width % unit;
+                if drop == 0 {
+                    drop = unit;
+                }
+                let spaces = frag
+                    .chars()
+                    .rev()
+                    .take(drop)
+                    .take_while(|c| *c == ' ')
+                    .count();
+                (pos - spaces, pos)
+            } else {
+                (prev_grapheme_boundary(text, pos), pos)
+            }
+        });
+        self.apply(tx);
+    }
+
+    /// `delete_char_forward` (never the trailing newline).
+    fn delete_forward(&mut self) {
+        let text = self.doc.slice(..);
+        let end = self.input_end();
+        let mut ranges = SmallVec::new();
+        let tx = Transaction::delete_by_selection(&self.doc, &self.sel, |r| {
+            let pos = r.cursor(text);
+            let to = next_grapheme_boundary(text, pos).min(end).max(pos);
+            let mut r = *r;
+            if to > pos && r.head > r.anchor {
+                // Helix delete_by_selection_insert_mode: keep an appended
+                // selection from shrinking as text moves left under it.
+                r.head += 1;
+            }
+            ranges.push(r);
+            (pos, to)
+        });
+        let sel = Selection::new(ranges, self.sel.primary_index()).map(tx.changes());
+        self.apply(tx.with_selection(sel));
+    }
+
+    /// Whether every selection covers whole lines (Helix
+    /// `selection_is_linewise`).
+    fn linewise(&self) -> bool {
+        let text = self.doc.slice(..);
+        self.sel.iter().all(|r| {
+            let (a, b) = r.line_range(text);
+            r.from() == text.line_to_char(a)
+                && r.to() == text.line_to_char((b + 1).min(text.len_lines()))
+        })
+    }
+
+    /// `delete_selection` / `change_selection`.
+    fn delete_selection(&mut self, change: bool) {
+        let whole_lines = self.linewise();
+        let sel = self.sel.clone();
+        let deletes_all = sel.iter().map(|r| r.len()).sum::<usize>() == self.doc.len_chars();
+        let tx = Transaction::delete_by_selection(&self.doc, &sel, |r| (r.from(), r.to()));
+        self.apply(tx);
+        if !change {
+            self.exit_select();
+        } else if whole_lines && !deletes_all {
+            self.open(false);
+        } else {
+            // When all visible text was removed, the protected sentinel
+            // supplies the line Helix's linewise-change open_above would add.
+            self.mode = Mode::Insert;
+        }
+    }
+
+    /// `open_below` / `open_above`, copying the line's indentation (Helix's
+    /// heuristic for text without a grammar).
+    fn open(&mut self, below: bool) {
+        self.mode = Mode::Insert;
+        let text = self.doc.slice(..);
+        let mut ranges: SmallVec<[Range; 1]> = SmallVec::new();
+        let mut offs = 0;
+        let sel = self.sel.clone();
+        let tx = Transaction::change_by_selection(&self.doc, &sel, |r| {
+            let line = text.char_to_line(if below {
+                prev_grapheme_boundary(text, r.to())
+            } else {
+                r.from()
+            });
+            let new_line = if below { line + 1 } else { line };
+            let indent = INDENT.repeat(helix_core::indent::indent_level_for_line(
+                text.line(line),
+                TAB_WIDTH,
+                INDENT.len(),
+            ));
+            let (at, nl) = if new_line == 0 {
+                (0, 0)
+            } else {
+                (line_end_char_index(&text, new_line - 1), 1)
+            };
+            let insert = if new_line == 0 {
+                format!("{indent}\n")
+            } else {
+                format!("\n{indent}")
+            };
+            ranges.push(Range::point(offs + at + nl + indent.chars().count()));
+            offs += insert.chars().count();
+            (at, at, Some(insert.into()))
+        });
+        let tx = tx.with_selection(Selection::new(ranges, sel.primary_index()));
+        self.apply(tx);
+    }
+
+    /// `replace`: every grapheme of every selection becomes `ch`.
+    fn replace_with(&mut self, ch: &str) {
+        let text = self.doc.slice(..);
+        let sel = self.sel.clone();
+        let tx = Transaction::change_by_selection(&self.doc, &sel, |r| {
+            if r.is_empty() {
+                return (r.from(), r.to(), None);
+            }
+            let n = r.slice(text).graphemes().count();
+            (r.from(), r.to(), Some(ch.repeat(n).into()))
+        });
+        self.apply(tx);
+        self.exit_select();
+    }
+
+    /// `extend_line_below`.
+    fn extend_line_below(&mut self) {
+        self.transform(|text, r| {
+            let (first, last) = r.line_range(text);
+            let start = text.line_to_char(first);
+            let end = text.line_to_char((last + 1).min(text.len_lines()));
+            if r.from() == start && r.to() == end {
+                Range::new(start, text.line_to_char((last + 2).min(text.len_lines())))
+            } else {
+                Range::new(start, end)
+            }
+        });
+    }
+
+    /// `indent` / `unindent`, by two spaces; blank lines are skipped.
+    fn indent(&mut self, indent: bool) {
+        let text = self.doc.slice(..);
+        let mut lines: Vec<usize> = self
+            .sel
+            .iter()
+            .flat_map(|r| {
+                let (a, b) = r.line_range(text);
+                a..=b
+            })
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        let unit = INDENT.len();
+        let changes: Vec<_> = lines
+            .into_iter()
+            .filter_map(|l| {
+                let line = text.line(l);
+                let s = text.line_to_char(l);
+                if indent {
+                    let blank = line.chars().all(char::is_whitespace);
+                    (!blank).then(|| (s, s, Some(Tendril::from(INDENT))))
+                } else {
+                    let (mut width, mut pos) = (0, 0);
+                    for c in line.chars() {
+                        match c {
+                            ' ' => width += 1,
+                            '\t' => width = (width / TAB_WIDTH + 1) * TAB_WIDTH,
+                            _ => break,
+                        }
+                        pos += 1;
+                        if width >= unit {
+                            break;
+                        }
+                    }
+                    (pos > 0).then_some((s, s + pos, None))
+                }
+            })
+            .collect();
+        let tx = Transaction::change(&self.doc, changes.into_iter());
+        self.apply(tx);
+        self.exit_select();
+    }
+
+    /// `search_selection_detect_word_boundaries` (`*`): the selections
+    /// become the search pattern. It doesn't move.
+    fn search_selection(&mut self) {
+        let text = self.doc.slice(..);
+        let at_start = |i: usize| {
+            i < text.len_chars()
+                && chars::char_is_word(text.char(i))
+                && (i == 0 || !chars::char_is_word(text.char(i - 1)))
+        };
+        let at_end = |i: usize| {
+            i > 0
+                && i < text.len_chars()
+                && chars::char_is_word(text.char(i - 1))
+                && !chars::char_is_word(text.char(i))
+        };
+        let mut pats: Vec<String> = Vec::new();
+        for r in self.sel.iter() {
+            let p = format!(
+                "{}{}{}",
+                if at_start(r.from()) { "\\b" } else { "" },
+                helix_core::regex::escape(&r.fragment(text)),
+                if at_end(r.to()) { "\\b" } else { "" }
+            );
+            if !pats.contains(&p) {
+                pats.push(p);
+            }
+        }
+        self.search = Some(pats.join("|"));
+    }
+
+    /// `search_next` / `search_prev` (`extend_` in Select): smart case,
+    /// wrapping around.
+    fn search(&mut self, forward: bool) {
+        let Some(query) = self.search.clone() else {
+            return;
+        };
+        let insensitive = !query.chars().any(char::is_uppercase);
+        let Ok(re) = helix_stdx::rope::RegexBuilder::new()
+            .syntax(
+                helix_stdx::rope::Config::new()
+                    .case_insensitive(insensitive)
+                    .multi_line(true),
+            )
+            .build(&query)
+        else {
+            return;
+        };
+        let text = self.doc.slice(..);
+        let primary = self.sel.primary();
+        let start = if forward {
+            self.doc.char_to_byte(primary.to())
+        } else {
+            self.doc.char_to_byte(primary.from())
+        };
+        let found = if forward {
+            re.find(text.regex_input_at_bytes(start..))
+                .or_else(|| re.find(text.regex_input()))
+        } else {
+            re.find_iter(text.regex_input_at_bytes(..start))
+                .last()
+                .or_else(|| re.find_iter(text.regex_input_at_bytes(start..)).last())
+        };
+        let Some(m) = found else { return };
+        let (a, b) = (text.byte_to_char(m.start()), text.byte_to_char(m.end()));
+        if b == 0 {
+            return;
+        }
+        let range = Range::new(a, b).with_direction(primary.direction());
+        let sel = if self.mode == Mode::Select {
+            self.sel.clone().push(range)
+        } else {
+            self.sel.clone().replace(self.sel.primary_index(), range)
+        };
+        self.set_sel(sel);
+    }
+
+    /// `select_regex` (`s`): the matches inside the selections.
+    fn select_regex(&mut self, pat: &str) {
+        if pat.is_empty() {
+            return;
+        }
+        let Ok(re) = helix_stdx::rope::RegexBuilder::new()
+            .syntax(
+                helix_stdx::rope::Config::new()
+                    .case_insensitive(!pat.chars().any(char::is_uppercase))
+                    .multi_line(true),
+            )
+            .build(pat)
+        else {
+            return;
+        };
+        if let Some(sel) =
+            helix_core::selection::select_on_matches(self.doc.slice(..), &self.sel, &re)
+        {
+            self.set_sel(sel);
+        }
+    }
+
+    /// `copy_selection_on_next_line` (`C`): a copy of each selection on
+    /// the next line where the same columns exist (shorter lines are
+    /// skipped).
+    #[allow(deprecated)] // Same visual-column primitives as Helix's command.
+    fn copy_selection_down(&mut self) {
+        use helix_core::{pos_at_visual_coords, visual_coords_at_pos};
+        let text = self.doc.slice(..);
+        let mut ranges: SmallVec<[Range; 1]> = SmallVec::new();
+        ranges.extend_from_slice(self.sel.ranges());
+        let mut primary = 0;
+        for r in self.sel.iter() {
+            let is_primary = *r == self.sel.primary();
+            let (head, anchor) = if r.anchor < r.head {
+                (r.head - 1, r.anchor)
+            } else {
+                (r.head, r.anchor.saturating_sub(1))
+            };
+            let hp = visual_coords_at_pos(text, head, TAB_WIDTH);
+            let ap = visual_coords_at_pos(text, anchor, TAB_WIDTH);
+            let height = hp.row.max(ap.row) - hp.row.min(ap.row) + 1;
+            if is_primary {
+                primary = ranges.len();
+            }
+            ranges.push(*r);
+            let mut i = 0;
+            loop {
+                let offset = (i + 1) * height;
+                let (arow, hrow) = (ap.row + offset, hp.row + offset);
+                if arow >= text.len_lines() || hrow >= text.len_lines() {
+                    break;
+                }
+                let a = pos_at_visual_coords(text, Position::new(arow, ap.col), TAB_WIDTH);
+                let h = pos_at_visual_coords(text, Position::new(hrow, hp.col), TAB_WIDTH);
+                if visual_coords_at_pos(text, a, TAB_WIDTH).col == ap.col
+                    && visual_coords_at_pos(text, h, TAB_WIDTH).col == hp.col
+                {
+                    if is_primary {
+                        primary = ranges.len();
+                    }
+                    ranges.push(Range::point(a).put_cursor(text, h, true));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        self.set_sel(Selection::new(ranges, primary));
+    }
+
+    /// `goto_word` (`gw`): two-letter labels on words of at least two
+    /// word characters, alternating after and before the cursor.
+    fn word_labels(&self) -> Vec<Range> {
+        let text = self.doc.slice(..);
+        let limit = label_alphabet().len().pow(2);
+        let (start, end) = (0, text.len_chars());
+        let cursor = self.sel.primary().cursor(text);
+        let mut fwd = Range::point(cursor);
+        let mut rev = Range::point(cursor);
+        if text.get_char(cursor).is_some_and(|c| !c.is_whitespace()) {
+            let w = movement::move_next_word_end(text, fwd, 1);
+            if w.anchor == cursor {
+                fwd = w;
+            }
+            let w = movement::move_prev_word_start(text, rev, 1);
+            if w.anchor == next_grapheme_boundary(text, cursor) {
+                rev = w;
+            }
+        }
+        let two_word_chars = |s: RopeSlice, rev: bool| {
+            let g: Vec<String> = if rev {
+                s.graphemes_rev().take(2).map(|g| g.to_string()).collect()
+            } else {
+                s.graphemes().take(2).map(|g| g.to_string()).collect()
+            };
+            g.len() == 2 && g.iter().all(|g| g.chars().all(chars::char_is_word))
+        };
+        let mut words = Vec::new();
+        'outer: loop {
+            let mut changed = false;
+            while fwd.head < end {
+                fwd = movement::move_next_word_end(text, fwd, 1);
+                if !two_word_chars(text.slice(..fwd.head), true) {
+                    continue;
+                }
+                changed = true;
+                fwd.anchor += text
+                    .chars_at(fwd.anchor)
+                    .take_while(|&c| !chars::char_is_word(c))
+                    .count();
+                words.push(fwd);
+                if words.len() == limit {
+                    break 'outer;
+                }
+                break;
+            }
+            while rev.head > start {
+                rev = movement::move_prev_word_start(text, rev, 1);
+                if !two_word_chars(text.slice(rev.head..), false) {
+                    continue;
+                }
+                changed = true;
+                rev.anchor -= text
+                    .chars_at(rev.anchor)
+                    .reversed()
+                    .take_while(|&c| !chars::char_is_word(c))
+                    .count();
+                words.push(rev);
+                if words.len() == limit {
+                    break 'outer;
+                }
+                break;
+            }
+            if !changed {
+                break;
+            }
+        }
+        words
+    }
+
+    fn jump_to_label(&mut self, i: usize) {
+        let Some(&range) = self.labels.get(i) else {
+            return;
+        };
+        let range = if self.mode == Mode::Select {
+            let p = self.sel.primary();
+            let anchor = if range.anchor < range.head {
+                range.anchor.min(p.from())
+            } else {
+                range.anchor.max(p.to())
+            };
+            Range::new(anchor, range.head)
+        } else {
+            range.with_direction(Direction::Forward)
+        };
+        self.set_sel(range.into());
+    }
+
+    // ── Keys ────────────────────────────────────────────────────────────
+
+    pub fn handle_key(&mut self, key: Key) -> Outcome {
+        if key.ctrl && key.code == KeyCode::Char('g') {
+            self.cancel_pending();
+            return Outcome::ExternalEditor;
+        }
+        if let Some(out) = self.pending_key(key) {
+            return out;
+        }
+        if self.mode == Mode::Insert {
+            return self.insert_key(key);
+        }
+        let out = self.normal_key(key);
+        if self.mode != Mode::Insert {
+            // Helix records history after each Normal-mode command.
+            self.commit();
+        }
+        out
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Pending::Prompt { selection, .. } =
+            std::mem::replace(&mut self.pending, Pending::None)
+        {
+            self.set_sel(selection);
+        }
+    }
+
+    /// A key that completes a pending multi-key command.
+    fn pending_key(&mut self, key: Key) -> Option<Outcome> {
+        let c = match key.code {
+            KeyCode::Char(c) if key.plain() => Some(c),
+            _ => None,
+        };
+        match std::mem::replace(&mut self.pending, Pending::None) {
+            Pending::None => return None,
+            Pending::G => match c {
+                Some('g') => self.put_cursor(|_, _| 0),
+                Some('e') => self.put_cursor(Self::last_line),
+                Some('h') => self.put_cursor(Self::line_start),
+                Some('l') => self.put_cursor(Self::line_end),
+                Some('w') => {
+                    self.labels = self.word_labels();
+                    if !self.labels.is_empty() {
+                        self.pending = Pending::Label { first: None };
+                    }
+                }
+                _ => {}
+            },
+            Pending::Replace => {
+                let ch = match key.code {
+                    KeyCode::Char(c) if key.plain() => Some(c.to_string()),
+                    KeyCode::Enter => Some("\n".into()),
+                    KeyCode::Tab => Some("\t".into()),
+                    _ => None,
+                };
+                if let Some(ch) = ch {
+                    self.replace_with(&ch);
+                    self.commit();
+                }
+            }
+            Pending::Match => match c {
+                Some('i') => self.pending = Pending::MatchObject(TextObject::Inside),
+                Some('a') => self.pending = Pending::MatchObject(TextObject::Around),
+                _ => {}
+            },
+            Pending::MatchObject(obj) => {
+                if let Some(c @ ('w' | 'W')) = c {
+                    self.transform(|text, r| textobject_word(text, r, obj, 1, c == 'W'));
+                }
+            }
+            Pending::Label { first } => {
+                let a = label_alphabet();
+                let idx = c.and_then(|c| a.iter().position(|&x| x == c));
+                match (first, idx) {
+                    (None, Some(i)) if i * a.len() <= self.labels.len() => {
+                        self.pending = Pending::Label { first: Some(i) };
+                    }
+                    (Some(outer), Some(inner)) => self.jump_to_label(outer * a.len() + inner),
+                    _ => {}
+                }
+            }
+            Pending::Prompt {
+                kind,
+                mut buf,
+                selection,
+            } => {
+                match key.code {
+                    KeyCode::Esc => self.set_sel(selection),
+                    KeyCode::Enter => {
+                        if !buf.is_empty() {
+                            self.set_sel(selection);
+                            self.select_regex(&buf);
+                            self.search = Some(buf);
+                        }
+                    }
+                    _ => {
+                        let changed = match key.code {
+                            KeyCode::Backspace => buf.pop().is_some(),
+                            KeyCode::Char(c) if key.plain() => {
+                                buf.push(c);
+                                true
+                            }
+                            _ => false,
+                        };
+                        // Helix's regex prompt always previews from its initial
+                        // selection, not from the previous preview's matches.
+                        if changed && !buf.is_empty() {
+                            self.set_sel(selection.clone());
+                            self.select_regex(&buf);
+                        }
+                        self.pending = Pending::Prompt {
+                            kind,
+                            buf,
+                            selection,
+                        };
+                    }
+                }
+            }
+        }
+        Some(Outcome::Handled)
+    }
+
+    fn insert_key(&mut self, key: Key) -> Outcome {
+        match key.code {
+            KeyCode::Esc => self.insert_to_normal(),
+            KeyCode::Enter if key.alt => return Outcome::Submit(SubmitKind::FollowUp),
+            KeyCode::Enter if key.shift => self.insert_newline(),
+            KeyCode::Enter => return Outcome::Submit(SubmitKind::Default),
+            KeyCode::Char('j') if key.ctrl => self.insert_newline(),
+            KeyCode::Char(_) if !key.plain() => return Outcome::Ignored,
+            KeyCode::Char(c) => self.insert_str(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Tab => self.insert_str(INDENT),
+            KeyCode::Backspace => self.delete_backward(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left => self.move_by(false, Direction::Backward),
+            KeyCode::Right => self.move_by(false, Direction::Forward),
+            KeyCode::Up => self.move_by(true, Direction::Backward),
+            KeyCode::Down => self.move_by(true, Direction::Forward),
+            KeyCode::Home => self.put_cursor(Self::line_start),
+            // Insert-mode `end` is `goto_line_end_newline`: after the last char.
+            KeyCode::End => {
+                self.put_cursor(|text, r| line_end_char_index(&text, r.cursor_line(text)))
+            }
+        }
+        Outcome::Handled
+    }
+
+    fn normal_key(&mut self, key: Key) -> Outcome {
+        use KeyCode::*;
+        if !key.plain() {
+            return match key.code {
+                Enter if key.alt => Outcome::Submit(SubmitKind::FollowUp),
+                _ => Outcome::Ignored,
+            };
+        }
+        let select = self.mode == Mode::Select;
+        match key.code {
+            Esc if select => self.exit_select(),
+            Esc => return Outcome::Escape,
+            Enter => return Outcome::Submit(SubmitKind::Default),
+            Char('h') | Left => self.move_by(false, Direction::Backward),
+            Char('l') | Right => self.move_by(false, Direction::Forward),
+            Char('j') | Down => self.move_by(true, Direction::Forward),
+            Char('k') | Up => self.move_by(true, Direction::Backward),
+            Char('w') => self.word(movement::move_next_word_start),
+            Char('b') => self.word(movement::move_prev_word_start),
+            Char('e') => self.word(movement::move_next_word_end),
+            Char('W') => self.word(movement::move_next_long_word_start),
+            Char('B') => self.word(movement::move_prev_long_word_start),
+            Char('E') => self.word(movement::move_next_long_word_end),
+            Char('0') | Home => self.put_cursor(Self::line_start),
+            Char('$') | End => self.put_cursor(Self::line_end),
+            Char('g') => self.pending = Pending::G,
+            Char('i') => self.insert_mode(),
+            Char('a') => self.append_mode(),
+            Char('o') => self.open(true),
+            Char('O') => self.open(false),
+            Char('v') if select => self.mode = Mode::Normal,
+            Char('v') => self.select_mode(),
+            Char('d') => self.delete_selection(false),
+            Char('c') => self.delete_selection(true),
+            Char('y') => {
+                let text = self.doc.slice(..);
+                let s: Vec<String> = self
+                    .sel
+                    .iter()
+                    .map(|r| {
+                        let mut fragment = self.clip(*r).fragment(text).into_owned();
+                        // The private terminator represents a final LF for
+                        // Helix-style linewise yanks, never a literal user CR.
+                        if r.to() == text.len_chars() {
+                            fragment.push('\n');
+                        }
+                        fragment
+                    })
+                    .collect();
+                self.exit_select();
+                return Outcome::Yank(s.join("\n"));
+            }
+            Char('r') => self.pending = Pending::Replace,
+            Char('x') => self.extend_line_below(),
+            Char('>') => self.indent(true),
+            Char('<') => self.indent(false),
+            Char('s') => {
+                self.pending = Pending::Prompt {
+                    kind: PromptKind::SelectRegex,
+                    buf: String::new(),
+                    selection: self.sel.clone(),
+                }
+            }
+            Char('*') => self.search_selection(),
+            Char('n') => self.search(true),
+            Char('N') => self.search(false),
+            // Demi: `/` starts a slash command in the input box.
+            Char('/') => {
+                self.exit_select();
+                self.insert_mode();
+                self.insert_str("/");
+            }
+            Char('u') => self.undo_redo(true),
+            Char('U') => self.undo_redo(false),
+            Char('C') => self.copy_selection_down(),
+            Char('%') => {
+                let end = self.doc.len_chars();
+                self.set_sel(Selection::single(0, end));
+            }
+            Char(';') => self.transform(|text, r| {
+                let p = r.cursor(text);
+                Range::new(p, p)
+            }),
+            Char(',') => {
+                let p = self.sel.primary();
+                self.set_sel(Selection::single(p.anchor, p.head));
+            }
+            Char('m') => self.pending = Pending::Match,
+            _ => return Outcome::Ignored,
+        }
+        Outcome::Handled
+    }
+}

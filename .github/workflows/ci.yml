@@ -31,3 +31,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.11.1'
+      - name: Bridge generated types, Pi host typecheck, and fake hook tests
+        working-directory: bridge
+        run: |
+          npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+          npm install --no-save --package-lock=false --ignore-scripts --legacy-peer-deps --no-audit --no-fund @earendil-works/pi-coding-agent@1.2.0
+          npm run typecheck
+          npm test

@@ -1,0 +1,340 @@
+use demi_editor::layout::{render_body, rows, wrap_line};
+use demi_editor::widget::EditorView;
+use demi_editor::{Editor, Key, KeyCode, Mode};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+fn key(editor: &mut Editor, code: KeyCode) {
+    let _ = editor.handle_key(Key::new(code));
+}
+
+fn chars(editor: &mut Editor, text: &str) {
+    for ch in text.chars() {
+        let _ = editor.handle_key(Key::char(ch));
+    }
+}
+
+fn normal_at(editor: &mut Editor, column: usize) {
+    key(editor, KeyCode::Esc);
+    chars(editor, "0");
+    for _ in 0..column {
+        chars(editor, "l");
+    }
+}
+
+fn render(editor: &Editor, area: Rect) -> (Buffer, Option<Position>) {
+    let mut buffer = Buffer::empty(area);
+    let cursor = EditorView {
+        editor,
+        border: Color::Blue,
+    }
+    .render_with_cursor(area, &mut buffer);
+    (buffer, cursor)
+}
+
+#[test]
+fn trailing_terminator_does_not_add_a_visual_row() {
+    let editor = Editor::new("plain");
+    let visual_rows = rows(&editor, 40);
+    assert_eq!(visual_rows.len(), 1);
+    assert_eq!(visual_rows[0].text, "plain");
+    assert_eq!(render_body(&editor, 40), ["plain"]);
+    assert_eq!(
+        EditorView {
+            editor: &editor,
+            border: Color::Blue,
+        }
+        .desired_height(40, 10),
+        3
+    );
+
+    let multiline = Editor::new("first\nsecond");
+    let visual_rows = rows(&multiline, 40);
+    assert_eq!(
+        visual_rows.iter().map(|row| row.line).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(
+        visual_rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+
+    let explicit_blank_line = Editor::new("first\n");
+    assert_eq!(rows(&explicit_blank_line, 40).len(), 2);
+    assert_eq!(rows(&explicit_blank_line, 40)[1].text, "");
+
+    assert_eq!(
+        wrap_line("alpha beta gamma delta epsilon zeta", 31),
+        [(0, 31), (31, 35)]
+    );
+    let combined = "e\u{301}x";
+    let ranges = wrap_line(combined, 1);
+    assert_eq!(
+        ranges,
+        [(0, "e\u{301}".len()), ("e\u{301}".len(), combined.len())]
+    );
+
+    let wrapped = Editor::new("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
+    assert_eq!(
+        render_body(&wrapped, 32),
+        [
+            "alpha beta gamma delta epsilon",
+            "zeta eta theta iota kappa",
+            "lambda mu"
+        ]
+    );
+    let hard_wrapped = Editor::new("alpha beta boundarywordxyz omega theta iota kappa");
+    assert_eq!(
+        render_body(&hard_wrapped, 32),
+        ["alpha beta boundarywordxyz", "omega theta iota kappa"]
+    );
+}
+
+#[test]
+fn renders_combining_zwj_wide_and_tab_graphemes_without_splitting() {
+    let editor = Editor::new("e\u{301}👩‍👩‍👧‍👦界\tX");
+    let area = Rect::new(0, 0, 16, 4);
+    let (buffer, cursor) = render(&editor, area);
+    let y = 1;
+
+    assert_eq!(buffer[(1, y)].symbol(), "e\u{301}");
+    assert_eq!(buffer[(2, y)].symbol(), "👩‍👩‍👧‍👦");
+    assert_eq!(buffer[(4, y)].symbol(), "界");
+    assert_eq!(buffer[(6, y)].symbol(), " ");
+    assert_eq!(buffer[(7, y)].symbol(), " ");
+    assert_eq!(buffer[(8, y)].symbol(), " ");
+    assert_eq!(buffer[(9, y)].symbol(), "X");
+    assert_eq!(cursor, Some(Position::new(10, y)));
+
+    let graphemes = "e\u{301}👩‍👩‍👧‍👦界".graphemes(true).collect::<Vec<_>>();
+    assert_eq!(graphemes, ["e\u{301}", "👩‍👩‍👧‍👦", "界"]);
+    assert_eq!(graphemes[1].width(), 2);
+    assert_eq!(graphemes[2].width(), 2);
+}
+
+#[test]
+fn tiny_and_zero_sized_rectangles_are_safe() {
+    let editor = Editor::new("content");
+    for (width, height) in [(0, 0), (0, 2), (1, 1), (1, 3), (2, 2), (3, 1), (3, 3)] {
+        let area = Rect::new(5, 7, width, height);
+        let (buffer, cursor) = render(&editor, area);
+        if let Some(position) = cursor {
+            assert!(position.x >= area.x && position.x < area.right());
+            assert!(position.y >= area.y && position.y < area.bottom());
+        }
+        assert_eq!(buffer.area, area);
+    }
+
+    assert_eq!(
+        EditorView {
+            editor: &editor,
+            border: Color::Blue,
+        }
+        .desired_height(0, 0),
+        3
+    );
+}
+
+#[test]
+fn offset_area_and_wrapped_cursor_positions_are_correct() {
+    let mut editor = Editor::new("abcdef");
+    let area = Rect::new(7, 11, 8, 5);
+
+    // The inner width is six, with five content columns and one cursor cell.
+    let (buffer, cursor) = render(&editor, area);
+    assert_eq!(buffer[(8, 12)].symbol(), "a");
+    assert_eq!(cursor, Some(Position::new(9, 13)));
+
+    // A cursor exactly at the soft-wrap boundary belongs to the next row.
+    normal_at(&mut editor, 5);
+    let (_, cursor) = render(&editor, area);
+    assert_eq!(cursor, Some(Position::new(8, 13)));
+}
+
+#[test]
+fn vertical_scrolling_keeps_the_cursor_visible() {
+    let editor = Editor::new("one\ntwo\nthree\nfour\nfive");
+    let area = Rect::new(3, 4, 12, 4);
+    let (buffer, cursor) = render(&editor, area);
+
+    assert_eq!(buffer[(4, 6)].symbol(), "f");
+    assert_eq!(cursor, Some(Position::new(8, 6)));
+}
+
+#[test]
+fn cursor_on_a_newline_and_after_it_uses_the_expected_visual_line() {
+    let mut editor = Editor::new("ab\ncd");
+    key(&mut editor, KeyCode::Left);
+    key(&mut editor, KeyCode::Left);
+    key(&mut editor, KeyCode::Left);
+    assert_eq!(editor.cursor_offset(), 2);
+
+    let area = Rect::new(0, 0, 12, 5);
+    let (_, cursor) = render(&editor, area);
+    assert_eq!(cursor, Some(Position::new(3, 1)));
+
+    key(&mut editor, KeyCode::Left);
+    assert_eq!(editor.cursor_offset(), 1);
+    key(&mut editor, KeyCode::Right);
+    key(&mut editor, KeyCode::Right);
+    assert_eq!(editor.cursor_offset(), 3);
+    let (_, cursor) = render(&editor, area);
+    assert_eq!(cursor, Some(Position::new(1, 2)));
+}
+
+#[test]
+fn normal_mode_multigrapheme_selection_is_highlighted() {
+    let mut editor = Editor::new("abcd");
+    normal_at(&mut editor, 0);
+    chars(&mut editor, "vll");
+    key(&mut editor, KeyCode::Esc);
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    let area = Rect::new(0, 0, 12, 4);
+    let (buffer, _) = render(&editor, area);
+    for x in [1, 2, 3, 4] {
+        let style = buffer[(x, 1)].style();
+        let has_reverse = style.add_modifier(Modifier::REVERSED) == style;
+        assert_eq!(has_reverse, x < 4, "selection highlight at x={x}");
+    }
+}
+
+#[test]
+fn review_renders_all_visible_rows_below_the_primary_cursor() {
+    for text in ["first\nsecond\nthird", "abcdefghijklmno"] {
+        let mut editor = Editor::new(text);
+        key(&mut editor, KeyCode::Esc);
+        chars(&mut editor, "gg");
+        let area = Rect::new(4, 6, 8, 6);
+        let (buffer, cursor) = render(&editor, area);
+        assert_eq!(cursor, Some(Position::new(5, 7)));
+        for (row_index, row) in rows(&editor, 5).iter().enumerate() {
+            for (column, ch) in row.text.chars().enumerate() {
+                assert_eq!(
+                    buffer[(5 + column as u16, 7 + row_index as u16)].symbol(),
+                    ch.to_string(),
+                    "row {row_index} of {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn review_secondary_block_cursors_are_visible_in_every_mode() {
+    for (suffix, mode, column) in [
+        ("", Mode::Normal, 0),
+        ("v", Mode::Select, 0),
+        ("i", Mode::Insert, 0),
+        ("a", Mode::Insert, 1),
+    ] {
+        let mut editor = Editor::new("ab\ncd");
+        key(&mut editor, KeyCode::Esc);
+        chars(&mut editor, "ggC");
+        chars(&mut editor, suffix);
+        assert_eq!(editor.mode(), mode);
+        assert_eq!(editor.selection().len(), 2);
+        let (buffer, cursor) = render(&editor, Rect::new(0, 0, 12, 5));
+        assert_eq!(cursor, Some(Position::new(1 + column, 2)));
+        assert_eq!(buffer[(1 + column, 1)].bg, Color::Cyan, "{mode:?}/{suffix}");
+        assert_eq!(buffer[(2 - column, 1)].bg, Color::Reset);
+        if mode == Mode::Insert {
+            chars(&mut editor, "X");
+            assert_eq!(
+                editor.text(),
+                if column == 0 { "Xab\nXcd" } else { "aXb\ncXd" }
+            );
+        }
+    }
+}
+
+#[test]
+fn review_secondary_cursors_cover_wide_graphemes_and_virtual_line_end_cells() {
+    for (text, setup, cursor_x, width) in [
+        ("界b\n界d", "ggC", 1, 2),
+        ("\tab\n\tcd", "ggC", 1, 4),
+        ("ab\ncd", "gg$lC", 3, 1),
+        ("ab\r\ncd", "gg$lC", 3, 1),
+        ("\n", "ggC", 1, 1),
+    ] {
+        for suffix in ["", "v", "i"] {
+            let mut editor = Editor::new(text);
+            key(&mut editor, KeyCode::Esc);
+            chars(&mut editor, setup);
+            chars(&mut editor, suffix);
+            assert_eq!(editor.selection().len(), 2);
+            let (buffer, cursor) = render(&editor, Rect::new(2, 3, 12, 5));
+            assert_eq!(cursor, Some(Position::new(2 + cursor_x, 5)));
+            for dx in 0..width {
+                assert_eq!(
+                    buffer[(2 + cursor_x + dx, 4)].bg,
+                    Color::Cyan,
+                    "{text:?}/{suffix}"
+                );
+            }
+            assert_eq!(buffer[(2 + cursor_x + width, 4)].bg, Color::Reset);
+        }
+    }
+}
+
+#[test]
+fn review_secondary_eof_cursor_below_the_primary_is_painted_in_all_modes() {
+    for suffix in ["", "v", "i"] {
+        let mut editor = Editor::new("ab\r\ncd");
+        key(&mut editor, KeyCode::Esc);
+        chars(&mut editor, r"%s\r\n");
+        key(&mut editor, KeyCode::Enter);
+        chars(&mut editor, suffix);
+        assert_eq!(editor.selection().len(), 2);
+        assert_eq!(editor.primary_selection_index(), 0);
+        let secondary = editor.selection()[1];
+        assert_eq!(secondary.cursor, editor.text().chars().count());
+        let (buffer, cursor) = render(&editor, Rect::new(0, 0, 12, 5));
+        assert_eq!(cursor, Some(Position::new(3, 1)));
+        assert_eq!(buffer[(3, 2)].symbol(), " ");
+        assert_eq!(buffer[(3, 2)].bg, Color::Cyan);
+        if suffix == "i" {
+            chars(&mut editor, "X");
+            assert_eq!(editor.text(), "abX\r\ncdX");
+        }
+    }
+}
+
+#[test]
+fn label_prefix_hides_nonmatching_gw_targets() {
+    let text = (0..28)
+        .map(|index| format!("word{index:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut editor = Editor::new(&text);
+    key(&mut editor, KeyCode::Esc);
+    chars(&mut editor, "gggw");
+    chars(&mut editor, "b");
+
+    let (labels, prefix) = editor.labels().expect("gw labels remain active");
+    assert_eq!(prefix, Some('b'));
+    let matching = labels
+        .iter()
+        .find(|(label, _)| label.starts_with('b'))
+        .expect("at least one b-prefixed label");
+    let area = Rect::new(0, 0, 256, 4);
+    let (buffer, _) = render(&editor, area);
+    let target_x = 1 + matching.1 as u16;
+    assert_eq!(buffer[(target_x, 1)].symbol(), matching.0[..1].to_owned());
+    assert_eq!(
+        buffer[(target_x + 1, 1)].symbol(),
+        matching.0[1..].to_owned()
+    );
+    assert_eq!(
+        buffer[(1, 1)].symbol(),
+        "w",
+        "nonmatching aa labels stay hidden"
+    );
+    assert_eq!(buffer[(target_x, 1)].style().fg, Some(Color::Red));
+}

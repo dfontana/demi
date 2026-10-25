@@ -7,6 +7,21 @@
     "hello": {
       "$ref": "#/$defs/Hello"
     },
+    "attachBeginParams": {
+      "$ref": "#/$defs/AttachBeginParams"
+    },
+    "attachEndParams": {
+      "$ref": "#/$defs/AttachEndParams"
+    },
+    "attachResult": {
+      "$ref": "#/$defs/AttachResult"
+    },
+    "attachStatus": {
+      "$ref": "#/$defs/AttachStatus"
+    },
+    "sessionTraceRecord": {
+      "$ref": "#/$defs/SessionTraceRecord"
+    },
     "daemonInfo": {
       "$ref": "#/$defs/DaemonInfo"
     },
@@ -67,6 +82,11 @@
   },
   "required": [
     "hello",
+    "attachBeginParams",
+    "attachEndParams",
+    "attachResult",
+    "attachStatus",
+    "sessionTraceRecord",
     "daemonInfo",
     "spawnSpec",
     "agentRow",
@@ -113,6 +133,166 @@
         "cli",
         "bridge",
         "mcp"
+      ]
+    },
+    "AttachBeginParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "force": {
+          "description": "Interrupt the current turn (including open dialogs). Otherwise wait.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "AgentId": {
+      "description": "A ULID assigned by demid; stable for the agent's whole life.",
+      "type": "string"
+    },
+    "AttachEndParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "leaseId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "leaseId"
+      ]
+    },
+    "AttachResult": {
+      "description": "Execute this command with inherited terminal stdio, after suspending the UI.\nApply `env`, and explicitly remove EVERY key in `unsetEnv`.",
+      "type": "object",
+      "properties": {
+        "leaseId": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "unsetEnv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "zmxSession": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "leaseId",
+        "argv",
+        "cwd",
+        "env",
+        "unsetEnv",
+        "zmxSession"
+      ]
+    },
+    "AttachStatus": {
+      "type": "object",
+      "properties": {
+        "leaseId": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/LeaseState"
+        },
+        "zmxSession": {
+          "type": "string"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "notice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "leaseId",
+        "state",
+        "zmxSession",
+        "startedAt"
+      ]
+    },
+    "LeaseState": {
+      "type": "string",
+      "enum": [
+        "releasing",
+        "attached",
+        "resuming",
+        "completed",
+        "failed"
+      ]
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "SessionTraceRecord": {
+      "description": "Written by the thin Pi bridge; sessionFile comes from Pi's session manager.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/TraceEvent"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "sessionFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previousSessionFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "reason"
+      ]
+    },
+    "TraceEvent": {
+      "type": "string",
+      "enum": [
+        "session_start",
+        "session_shutdown"
       ]
     },
     "DaemonInfo": {
@@ -257,10 +437,6 @@
           "const": "director"
         }
       ]
-    },
-    "AgentId": {
-      "description": "A ULID assigned by demid; stable for the agent's whole life.",
-      "type": "string"
     },
     "HarnessId": {
       "oneOf": [
@@ -641,12 +817,6 @@
           ]
         }
       ]
-    },
-    "Timestamp": {
-      "description": "Milliseconds since the Unix epoch.",
-      "type": "integer",
-      "format": "uint64",
-      "minimum": 0
     },
     "StopReason": {
       "description": "Why an agent was stopped (not parked for memory, not crashed).",

@@ -1,6 +1,7 @@
-//! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon` and
-//! `demi shim`. The TUI (ticket 11) and `demi mcp` (M4) join later.
+//! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon`,
+//! `demi shim`, and the default terminal UI. `demi mcp` arrives in M4.
 
+mod attach;
 mod client;
 
 use std::path::PathBuf;
@@ -10,6 +11,9 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
+use demi_protocol::daemon::{SendMode, TranscriptResult};
+use demi_protocol::ids::{AgentId, RequestId};
+use demi_protocol::interaction::InteractionResponse;
 use serde_json::{Value, json};
 
 pub use client::Client;
@@ -22,11 +26,13 @@ pub use client::Client;
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the interactive terminal UI.
+    Tui,
     /// Start an agent on a task.
     Dispatch(Dispatch),
     /// List agents.
@@ -69,8 +75,13 @@ enum Cmd {
         #[arg(long)]
         cancel: bool,
     },
-    /// Hand an agent to its own TUI (ticket 12).
-    Attach { agent: String },
+    /// Hand an agent to its own TUI; detaching does not release the lease.
+    Attach {
+        agent: String,
+        /// Interrupt the current turn instead of waiting for it to settle.
+        #[arg(long)]
+        force: bool,
+    },
     /// Run or manage the daemon. Without an action, runs it in the foreground.
     Daemon {
         #[command(subcommand)]
@@ -124,16 +135,110 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
-fn run(paths: &Paths, cmd: Cmd) -> Result<()> {
+fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
     match cmd {
-        Cmd::Daemon { action: None } => demi_daemon::Config::from_env().and_then(demi_daemon::run),
-        Cmd::Daemon {
+        None | Some(Cmd::Tui) => {
+            let mut host = TuiHost::new(paths.clone());
+            demi_tui::run(&mut host)
+        }
+        Some(Cmd::Daemon { action: None }) => {
+            demi_daemon::Config::from_env().and_then(demi_daemon::run)
+        }
+        Some(Cmd::Daemon {
             action: Some(action),
-        } => daemon(paths, action),
-        Cmd::Attach { .. } => Err("attach arrives with M1 ticket 12".into()),
-        cmd => {
+        }) => daemon(paths, action),
+        Some(Cmd::Attach { agent, force }) => {
+            let mut client = Client::connect(paths)?;
+            let agent = resolve(&mut client, &agent)?;
+            attach::run(&mut client, &agent.id, force)
+        }
+        Some(cmd) => {
             let mut c = Client::connect(paths)?;
             command(&mut c, cmd)
+        }
+    }
+}
+
+struct TuiHost {
+    paths: Paths,
+    client: Option<Client>,
+    reconnected: bool,
+}
+
+impl TuiHost {
+    fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            client: None,
+            reconnected: false,
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        if self.client.is_none() {
+            self.client = Some(Client::connect(&self.paths)?);
+            self.reconnected = true;
+        }
+        let result = self
+            .client
+            .as_mut()
+            .expect("connected")
+            .call(method, params);
+        if result.is_err() {
+            // The next bounded poll reconnects, says hello again and forces a
+            // fresh transcript hydration in the TUI.
+            self.client = None;
+        }
+        result
+    }
+}
+
+impl demi_tui::Host for TuiHost {
+    fn snapshot(&mut self) -> Result<demi_tui::Snapshot> {
+        let agents = serde_json::from_value(self.rpc("agents.list", json!({}))?)
+            .map_err(|e| format!("decode agent rows: {e}"))?;
+        let requests = serde_json::from_value(self.rpc("requests.list", json!({}))?)
+            .map_err(|e| format!("decode inbox: {e}"))?;
+        let reconnected = std::mem::take(&mut self.reconnected);
+        Ok(demi_tui::Snapshot {
+            agents,
+            requests,
+            reconnected,
+        })
+    }
+
+    fn hydrate(&mut self, id: &AgentId) -> Result<TranscriptResult> {
+        serde_json::from_value(self.rpc("transcript.get", json!({"id": id}))?)
+            .map_err(|e| format!("decode transcript: {e}"))
+    }
+
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<()> {
+        self.rpc("agents.send", json!({"id": id, "text": text, "mode": mode}))?;
+        Ok(())
+    }
+
+    fn interrupt(&mut self, id: &AgentId) -> Result<()> {
+        self.rpc("agents.interrupt", json!({"id": id}))?;
+        Ok(())
+    }
+
+    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
+        self.rpc(
+            "requests.respond",
+            json!({"requestId": id, "response": response}),
+        )?;
+        Ok(())
+    }
+
+    fn host_action(&mut self, action: demi_tui::HostAction) -> Result<()> {
+        match action {
+            demi_tui::HostAction::Attach(id) => {
+                if self.client.is_none() {
+                    self.client = Some(Client::connect(&self.paths).map_err(|e| e.to_string())?);
+                }
+                attach::run(self.client.as_mut().expect("connected"), &id, false)
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -399,7 +504,9 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 json!({"requestId": request, "response": {"kind": "elicitation", "response": response}}),
             )?;
         }
-        Cmd::Attach { .. } | Cmd::Daemon { .. } => unreachable!("handled before connecting"),
+        Cmd::Tui | Cmd::Attach { .. } | Cmd::Daemon { .. } => {
+            unreachable!("handled before connecting")
+        }
     }
     Ok(())
 }

@@ -1,0 +1,581 @@
+//! Ticket 12: real daemon + shim + scripted fake Pi, with a fake interactive
+//! host and fake zmx. No credentials, network, terminal, or owner's HOME.
+use demi_protocol::PROTOCOL_VERSION;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+const WAIT: Duration = Duration::from_secs(15);
+
+struct World {
+    dir: TempDir,
+    daemon: Option<Child>,
+    starts: u32,
+}
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for p in ["home", "work"] {
+            fs::create_dir(dir.path().join(p)).unwrap();
+        }
+        fs::write(dir.path().join("pi.py"), PI).unwrap();
+        fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
+        Self {
+            dir,
+            daemon: None,
+            starts: 0,
+        }
+    }
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+    fn start(&mut self) {
+        self.starts += 1;
+        let home = self.path("home");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("daemon")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("DEMI_RUNTIME_DIR", self.path("rt"))
+            .env("ZMX_SESSION", "owner-parent-must-not-leak")
+            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
+            .env(
+                "DEMI_PI_COMMAND",
+                json!(["python3", self.path("pi.py"), BIN]).to_string(),
+            )
+            .env(
+                "DEMI_ZMX_COMMAND",
+                json!(["python3", self.path("zmx.py")]).to_string(),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(self.path(&format!("daemon-{}.log", self.starts))).unwrap());
+        self.daemon = Some(cmd.spawn().unwrap());
+        assert!(
+            wait(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok()),
+            "{}",
+            self.logs()
+        );
+    }
+    fn logs(&self) -> String {
+        (1..=self.starts)
+            .map(|n| fs::read_to_string(self.path(&format!("daemon-{n}.log"))).unwrap_or_default())
+            .collect()
+    }
+    fn kill(&mut self) {
+        if let Some(mut p) = self.daemon.take() {
+            p.kill().unwrap();
+            p.wait().unwrap();
+        }
+    }
+    fn client(&self) -> Client {
+        Client::new(&self.path("rt/demid.sock"))
+    }
+    fn finish(&self, id: &str) {
+        fs::write(self.path(&format!("home/finish-{id}")), "").unwrap();
+    }
+    fn launches(&self) -> Vec<Value> {
+        fs::read_to_string(self.path("home/launches"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("daemon logs: {}", self.logs());
+            if let Ok(agents) = self.path("home/state/demi/agents").read_dir() {
+                for a in agents.flatten() {
+                    for n in 1..=3 {
+                        if let Ok(log) =
+                            fs::read_to_string(a.path().join(format!("stderr.{n}.log")))
+                        {
+                            eprintln!("harness stderr: {log}");
+                        }
+                    }
+                }
+            }
+        }
+        self.kill();
+        let _ = Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(self.dir.path())
+            .status();
+    }
+}
+fn wait(mut f: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + WAIT;
+    while Instant::now() < until {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    f()
+}
+struct Client {
+    r: BufReader<UnixStream>,
+    w: UnixStream,
+    n: u64,
+}
+impl Client {
+    fn new(path: &Path) -> Self {
+        let s = UnixStream::connect(path).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut c = Self {
+            r: BufReader::new(s.try_clone().unwrap()),
+            w: s,
+            n: 0,
+        };
+        c.ok(
+            "hello",
+            json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
+        );
+        c
+    }
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.n += 1;
+        writeln!(
+            self.w,
+            "{}",
+            json!({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
+        )
+        .unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(self.r.read_line(&mut line).unwrap() > 0);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == self.n {
+                return if v.get("error").is_some() {
+                    Err(v["error"].clone())
+                } else {
+                    Ok(v["result"].clone())
+                };
+            }
+        }
+    }
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+    fn spawn(&mut self, w: &World, task: &str, env: Value) -> String {
+        self.ok(
+            "agents.spawn",
+            json!({"task":task,"role":"worker","cwd":w.path("work"),"env":env}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    fn row(&mut self, id: &str) -> Value {
+        self.ok("agents.get", json!({"id":id}))["row"].clone()
+    }
+    fn idle(&mut self, id: &str) {
+        let mut last = Value::Null;
+        assert!(
+            wait(|| {
+                last = self.row(id);
+                last["lifecycle"]["state"] == "running" && last["status"] == "idle"
+            }),
+            "last row: {last}"
+        );
+    }
+    fn state(&mut self, id: &str) -> Value {
+        self.ok("attach.status", json!({"id":id}))
+    }
+    fn messages(&mut self, id: &str) -> String {
+        self.ok("transcript.get", json!({"id":id})).to_string()
+    }
+    fn begin(&mut self, id: &str, force: bool) -> Value {
+        self.ok("attach.begin", json!({"id":id,"force":force}))
+    }
+    fn completed(&mut self, id: &str) {
+        assert!(wait(|| self.state(id)["state"] == "completed"));
+        self.idle(id);
+    }
+}
+
+#[test]
+fn handoff_detach_exit_hydrate_and_no_task_replay() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({}));
+    c.idle(&id);
+    let result = c.begin(&id, false);
+    assert_eq!(result["unsetEnv"], json!(["ZMX_SESSION"]));
+    assert_eq!(result["env"]["ZMX_DIR"], json!(w.path("rt/zmx")));
+    assert_eq!(c.begin(&id, false)["leaseId"], result["leaseId"]);
+    for method in [
+        "agents.send",
+        "agents.resume",
+        "agents.interrupt",
+        "agents.stop",
+    ] {
+        assert!(c.call(method,json!({"id":id,"text":"competing","mode":if method=="agents.stop" {"park"} else {"auto"}})).is_err(),"{method}");
+    }
+    // Run the exact host argv with its env/unsetEnv and inherited terminal.
+    let args = result["argv"].as_array().unwrap();
+    let mut host = Command::new(args[0].as_str().unwrap());
+    host.args(args[1..].iter().map(|s| s.as_str().unwrap()))
+        .env("HOME", w.path("home"));
+    for (k, v) in result["env"].as_object().unwrap() {
+        host.env(k, v.as_str().unwrap());
+    }
+    for k in result["unsetEnv"].as_array().unwrap() {
+        host.env_remove(k.as_str().unwrap());
+    }
+    assert!(host.status().unwrap().success());
+    assert_eq!(
+        c.ok("attach.end", json!({"id":id,"leaseId":result["leaseId"]}))["state"],
+        "attached"
+    );
+    assert!(
+        c.call("attach.end", json!({"id":id,"leaseId":"stale"}))
+            .is_err()
+    );
+    w.finish(&id);
+    c.completed(&id);
+    assert!(wait(|| {
+        let t = c.messages(&id);
+        t.contains("ok: seed") && t.contains("attached reply")
+    }));
+    c.ok("agents.send", json!({"id":id,"text":"after"}));
+    c.idle(&id);
+    assert!(wait(|| c.messages(&id).contains("ok: after")));
+    for l in w.launches() {
+        let argv = l["argv"].as_array().unwrap();
+        assert!(argv.iter().any(|a| a == "--extension"));
+        assert!(argv.iter().any(|a| a == "--session-dir"));
+    }
+    let log =
+        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
+    assert!(!log.contains("\"message\":\"seed\""));
+    assert!(!log.contains("Demi: your previous turn"));
+}
+
+#[test]
+fn restart_while_attached_and_exit_while_daemon_down() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({}));
+    c.idle(&id);
+    let a = c.begin(&id, false);
+    w.kill();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(c.begin(&id, false)["leaseId"], a["leaseId"]);
+    assert!(c.call("agents.resume", json!({"id":id})).is_err());
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "attached");
+    w.kill();
+    w.finish(&id);
+    assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|e| e
+        .unwrap()
+        .path()
+        .extension()
+        .is_none_or(|x| x != "json"))));
+    w.start();
+    let mut c = w.client();
+    c.completed(&id);
+    assert!(
+        wait(|| c.messages(&id).contains("attached reply")),
+        "{}",
+        w.logs()
+    );
+    assert_eq!(w.launches().len(), 3, "one RPC, one TUI, one idle RPC");
+}
+
+#[test]
+fn waits_without_blocking_daemon_and_force_cancels_a_dialog() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = format!(
+        "fake:{}",
+        json!({"reply":"slow response","chunks":3,"delay_ms":250})
+    );
+    let id = c.spawn(&w, &task, json!({}));
+    assert!(wait(|| c.row(&id)["status"] == "thinking"));
+    let mut other = w.client();
+    let copy = id.clone();
+    let started = Instant::now();
+    let join = std::thread::spawn(move || other.begin(&copy, false));
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    assert_eq!(c.ok("daemon.status", json!({}))["agents"], 1);
+    assert!(
+        c.call("agents.send", json!({"id":id,"text":"no race"}))
+            .is_err()
+    );
+    join.join().unwrap();
+    assert!(started.elapsed() > Duration::from_millis(250));
+    w.finish(&id);
+    c.completed(&id);
+    let task = format!(
+        "fake:{}",
+        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
+    );
+    let id2 = c.spawn(&w, &task, json!({}));
+    assert!(wait(|| c.row(&id2)["status"] == "waiting_input"));
+    let start = Instant::now();
+    c.begin(&id2, true);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(c.ok("requests.list", json!({"agentId":id2})), json!([]));
+    w.finish(&id2);
+    c.completed(&id2);
+}
+
+#[test]
+fn creation_failure_is_recoverable_and_probe_failure_is_fail_closed() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({}));
+    c.idle(&id);
+    fs::write(w.path("home/zmx-fail"), "").unwrap();
+    assert!(c.call("attach.begin", json!({"id":id})).is_err());
+    let failed = c.state(&id);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
+    fs::remove_file(w.path("home/zmx-fail")).unwrap();
+    let a = c.begin(&id, false);
+    assert_ne!(a["leaseId"], failed["leaseId"]);
+    fs::write(w.path("home/zmx-list-fail"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(c.call("agents.resume", json!({"id":id})).is_err());
+    assert_eq!(c.state(&id)["state"], "attached");
+    fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
+    w.finish(&id);
+    c.completed(&id);
+}
+
+#[test]
+fn trace_switch_outside_session_dir_and_unsaved_new() {
+    for unsaved in [false, true] {
+        let mut w = World::new();
+        w.start();
+        let mut c = w.client();
+        let path = w.path("outside session with 'quotes'.jsonl");
+        let id = c.spawn(
+            &w,
+            "seed",
+            json!({"DEMI_TEST_DRIFT":path,"DEMI_TEST_UNSAVED":if unsaved {"1"} else {"0"}}),
+        );
+        c.idle(&id);
+        c.begin(&id, false);
+        w.finish(&id);
+        c.completed(&id);
+        assert!(wait(|| w.launches().len() == 3));
+        let launches = w.launches();
+        let last = launches.last().unwrap()["argv"].as_array().unwrap();
+        let at = last.iter().position(|v| v == "--session").unwrap();
+        if unsaved {
+            assert!(
+                last[at + 1]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("{id}.jsonl"))
+            );
+        } else {
+            assert_eq!(last[at + 1], json!(path));
+            assert!(wait(|| c.messages(&id).contains("attached reply")));
+        }
+        assert!(
+            c.state(&id)["notice"]
+                .as_str()
+                .unwrap()
+                .contains(if unsaved {
+                    "not saved"
+                } else {
+                    "session changed"
+                })
+        );
+    }
+}
+
+#[test]
+fn immediate_attach_waits_for_a_prompt_not_yet_consumed_by_pi() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(
+        &w,
+        "must finish before EOF",
+        json!({"DEMI_TEST_INPUT_DELAY":"0.3"}),
+    );
+    assert!(wait(|| c.row(&id)["lifecycle"]["state"] == "running"));
+    c.begin(&id, false);
+    assert!(c.messages(&id).contains("ok: must finish before EOF"));
+    w.finish(&id);
+    c.completed(&id);
+}
+
+#[test]
+fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({}));
+    c.idle(&id);
+    fs::write(w.path("home/zmx-late"), "").unwrap();
+    assert!(c.call("attach.begin", json!({"id":id})).is_err());
+    assert_eq!(c.state(&id)["state"], "failed");
+    w.kill();
+    w.start();
+    let mut c = w.client();
+    c.ok("agents.send", json!({"id":id,"text":"RPC owns the fence"}));
+    assert!(wait(|| c.messages(&id).contains("ok: RPC owns the fence")));
+    fs::write(w.path("home/start-late"), "").unwrap();
+    assert!(wait(|| w.path("home/late-finished").exists()));
+    assert!(!w.path(&format!("home/attached-{id}")).exists());
+    assert_eq!(w.launches().len(), 2, "late zmx wrapper must not start Pi");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "running");
+}
+
+#[test]
+fn restart_during_release_parks_instead_of_launching_a_tui() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = format!(
+        "fake:{}",
+        json!({"reply":"very slow","chunks":100,"delay_ms":100})
+    );
+    let id = c.spawn(&w, &task, json!({}));
+    assert!(wait(|| c.row(&id)["status"] == "thinking"));
+    let mut pending = w.client();
+    writeln!(
+        pending.w,
+        "{}",
+        json!({"jsonrpc":"2.0","id":99,"method":"attach.begin","params":{"id":id}})
+    )
+    .unwrap();
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    w.kill();
+    w.start();
+    let mut c = w.client();
+    assert!(wait(|| c.state(&id)["state"] == "failed"));
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
+    assert_eq!(
+        w.launches().len(),
+        1,
+        "restart must not automatically create a TUI or send a task"
+    );
+    c.ok("agents.send", json!({"id":id,"text":"explicit restart"}));
+    assert!(wait(|| c.messages(&id).contains("ok: explicit restart")));
+}
+
+#[test]
+fn default_wait_keeps_an_open_dialog_answerable() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = format!(
+        "fake:{}",
+        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
+    );
+    let id = c.spawn(&w, &task, json!({}));
+    assert!(wait(|| c.row(&id)["status"] == "waiting_input"));
+    let mut pending = w.client();
+    let copy = id.clone();
+    let join = std::thread::spawn(move || pending.begin(&copy, false));
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    let req = c.ok("requests.list", json!({"agentId":id}))[0]["id"].clone();
+    c.ok("requests.respond", json!({"requestId":req,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"a"}}}}));
+    join.join().unwrap();
+    w.finish(&id);
+    c.completed(&id);
+    assert!(wait(|| c.messages(&id).contains("done")));
+}
+
+const PI: &str = r#"
+import sys,os,json,subprocess,threading,time,pathlib,fcntl
+args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
+assert '--extension' in args and pathlib.Path(args[args.index('--extension')+1]).is_file()
+with open(home/'launches','a') as f: f.write(json.dumps({'argv':args})+'\n')
+session=pathlib.Path(args[args.index('--session')+1])
+if '--mode' in args:
+    child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    lock=threading.Lock()
+    def emit(s):
+        with lock: sys.stdout.write(s); sys.stdout.flush()
+    def pump():
+        for line in child.stdout: emit(line)
+    thread=threading.Thread(target=pump); thread.start()
+    time.sleep(float(os.environ.get('DEMI_TEST_INPUT_DELAY','0')))
+    for line in sys.stdin:
+        r=json.loads(line)
+        if r['type']=='get_messages':
+            records=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
+            emit(json.dumps({'type':'response','id':r.get('id'),'command':'get_messages','success':True,'data':{'messages':[r['message'] for r in records if r.get('type')=='message']}})+'\n')
+        else: child.stdin.write(line); child.stdin.flush()
+    child.stdin.close(); child.wait(); thread.join()
+else:
+    assert 'ZMX_SESSION' not in os.environ
+    assert 'DEMI_HEADLESS' not in os.environ
+    trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
+    # Interactive cannot start until the old shim has actually released its lock.
+    with open(trace.parent/'shim.lock','a') as f: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    target=pathlib.Path(os.environ.get('DEMI_TEST_DRIFT',str(session)))
+    unsaved=os.environ.get('DEMI_TEST_UNSAVED')=='1'
+    with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(target),'previousSessionFile':str(session),'reason':'new' if unsaved else 'fork'})+'\n')
+    if not unsaved:
+        target.parent.mkdir(parents=True,exist_ok=True)
+        with open(target,'a') as f:
+            for role,text in [('user','attached user'),('assistant','attached reply')]:
+                f.write(json.dumps({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
+    (home/('attached-'+ident)).touch()
+    while not (home/('finish-'+ident)).exists(): time.sleep(.025)
+"#;
+const ZMX: &str = r#"
+import sys,os,json,pathlib,subprocess,time
+assert 'ZMX_SESSION' not in os.environ
+root=pathlib.Path(os.environ['ZMX_DIR']); root.mkdir(parents=True,exist_ok=True)
+assert root.name=='zmx'
+a=sys.argv[1:]; home=pathlib.Path(os.environ['HOME'])
+if a[0]=='__late':
+    while not (home/'start-late').exists(): time.sleep(.025)
+    subprocess.run([sys.executable,__file__,'__watch']+a[1:])
+    (home/'late-finished').touch()
+elif a[0]=='__watch':
+    name=a[1]; state=root/(name+'.json')
+    child=subprocess.Popen(a[2:])
+    state.write_text(json.dumps({'name':name,'pid':os.getpid(),'child':child.pid}))
+    child.wait(); state.unlink(missing_ok=True)
+elif a[0]=='list':
+    if (home/'zmx-list-fail').exists(): sys.exit(3)
+    for p in root.glob('*.json'):
+        r=json.loads(p.read_text()); print('name='+r['name']+' pid='+str(r['pid'])+' clients=0')
+elif a[0]=='attach':
+    if '--labels' not in a: sys.exit(0) # foreground client detached, NOT interactive exit
+    if (home/'zmx-fail').exists(): print('injected create failure',file=sys.stderr); sys.exit(4)
+    assert a[2].startswith('demi_agent=')
+    import sqlite3
+    db=sqlite3.connect(home/'state/demi/demi.db')
+    payload=json.loads(db.execute('SELECT payload FROM attach_leases ORDER BY rowid DESC LIMIT 1').fetchone()[0])
+    assert payload['status']['state']=='attached', 'lease intent must exist before zmx create'
+    db.close()
+    name=a[3]
+    if (home/'zmx-late').exists():
+        subprocess.Popen([sys.executable,__file__,'__late',name]+a[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        sys.exit(4)
+    subprocess.Popen([sys.executable,__file__,'__watch',name]+a[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    for _ in range(500):
+        if (root/(name+'.json')).exists(): break
+        time.sleep(.01)
+    else: sys.exit(5)
+else: sys.exit(2)
+"#;

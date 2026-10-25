@@ -34,6 +34,10 @@ pub struct Config {
     pub shim: Vec<String>,
     /// The Pi command; Demi appends `--mode rpc --session …`.
     pub pi: Vec<String>,
+    /// zmx command prefix (DEMI_ZMX_COMMAND, a JSON string array).
+    pub zmx: Vec<String>,
+    /// Optional explicit hook path; otherwise embedded bridge is installed in state.
+    pub bridge: Option<PathBuf>,
     pub jj: Jj,
     pub resume_message: String,
 }
@@ -57,6 +61,8 @@ impl Config {
             paths: Paths::from_env()?,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe, "shim".into()])?,
             pi: argv("DEMI_PI_COMMAND", vec!["pi".into()])?,
+            zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
+            bridge: std::env::var_os("DEMI_BRIDGE_PATH").map(PathBuf::from),
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
         })
@@ -160,7 +166,10 @@ impl Daemon {
             // registry says: a live harness is never left unread.
             let live = shim::alive(&dir);
             let launches = self.reg.launches(&rec.id)?;
-            if live {
+            let attached = self.reg.lease(&rec.id)?.is_some_and(|l| l.active());
+            if attached {
+                // The actor reconciles the persisted lease before accepting writers.
+            } else if live {
                 if rec.lifecycle != Lifecycle::Running {
                     self.reg.set_lifecycle(&rec.id, &Lifecycle::Running)?;
                 }

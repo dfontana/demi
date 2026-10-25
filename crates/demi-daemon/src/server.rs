@@ -8,6 +8,7 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::agent::SpawnSpec;
+use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, Notification, RespondParams, RpcError,
     RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
@@ -249,7 +250,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
             ok(DaemonInfo {
                 daemon_version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
-                capabilities: vec![],
+                capabilities: vec!["attach.pi.zmx".into()],
             })
         }
         "daemon.status" => {
@@ -312,6 +313,27 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
             let p: IdParams = params(p)?;
             ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
             ok(json!({}))
+        }
+        "attach.begin" => {
+            let p: AttachBeginParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::AttachBegin {
+                force: p.force,
+                reply,
+            })
+            .await?)
+        }
+        "attach.end" => {
+            let p: AttachEndParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::AttachEnd {
+                lease_id: p.lease_id,
+                reply,
+            })
+            .await?)
+        }
+        "attach.status" => {
+            let p: IdParams = params(p)?;
+            d.handle(&p.id).map_err(refused)?;
+            ok(d.reg.lease(&p.id).map_err(refused)?.map(|l| l.status))
         }
         "transcript.get" => {
             let p: IdParams = params(p)?;

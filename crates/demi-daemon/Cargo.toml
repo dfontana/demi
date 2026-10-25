@@ -16,7 +16,7 @@ nix.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

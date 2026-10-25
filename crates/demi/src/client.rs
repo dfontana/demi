@@ -12,6 +12,7 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::RpcError;
+use demi_protocol::ids::AgentId;
 use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 
@@ -63,6 +64,14 @@ impl Client {
                 e
             }
         })
+    }
+
+    pub fn attach_begin(&mut self, id: &AgentId, force: bool) -> Result<Value> {
+        self.call("attach.begin", json!({"id": id, "force": force}))
+    }
+
+    pub fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> Result<Value> {
+        self.call("attach.end", json!({"id": id, "leaseId": lease_id}))
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {

@@ -7,7 +7,7 @@
 //! replaying a launch's log through a fresh codec rebuilds exactly the state
 //! and events the live run had (DESIGN §4 Daemon restart).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use demi_protocol::acp::{
@@ -103,6 +103,9 @@ pub struct PiCodec {
     dialogs: BTreeMap<String, Dialog>,
     status: Option<(RunStatus, Option<String>)>,
     running: bool,
+    /// Prompts already written, but not yet settled (agent_start can lag stdin).
+    pending_prompts: HashSet<String>,
+    idle_confirmed: bool,
     /// An assistant error held until `agent_settled` says whether it was an abort.
     pending_error: Option<String>,
     model: Option<String>,
@@ -157,11 +160,25 @@ impl PiCodec {
             dialogs: BTreeMap::new(),
             status: None,
             running: false,
+            pending_prompts: HashSet::new(),
+            idle_confirmed: false,
             pending_error: None,
             model: None,
             compactions: 0,
             commands: 0,
         }
+    }
+
+    /// Includes work written to stdin whose agent_start has not arrived yet.
+    /// The driver must not close stdin for a waiting attach in this gap.
+    pub fn is_busy(&self) -> bool {
+        self.running || !self.pending_prompts.is_empty()
+    }
+
+    /// A get_state round trip after all preceding stdin commands observed idle.
+    /// This is stronger than a possibly delayed agent_settled stdout record.
+    pub fn idle_confirmed(&self) -> bool {
+        self.idle_confirmed
     }
 
     /// Native ids of dialogs that are open now.
@@ -234,6 +251,7 @@ impl PiCodec {
             );
         }
         self.running = false;
+        self.pending_prompts.clear();
         self.pending_error = None;
         events_only(out)
     }
@@ -282,6 +300,12 @@ impl PiCodec {
             .and_then(|n| n.parse::<u64>().ok())
         {
             self.commands = self.commands.max(n);
+        }
+        if r["type"] == "prompt"
+            && let Some(id) = r["id"].as_str()
+        {
+            self.idle_confirmed = false;
+            self.pending_prompts.insert(id.to_owned());
         }
         if r["type"] == "extension_ui_response"
             && let Some(native) = r["id"].as_str()
@@ -343,11 +367,14 @@ impl PiCodec {
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
+                self.idle_confirmed = false;
                 self.running = true;
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_settled" => {
+                self.idle_confirmed = false;
                 self.running = false;
+                self.pending_prompts.clear();
                 let aborted = r["aborted"].as_bool().unwrap_or(false);
                 if let Some(e) = self.pending_error.take()
                     && !aborted
@@ -406,7 +433,25 @@ impl PiCodec {
                 Self::update(out, SessionUpdate::SessionInfoUpdate(info));
             }
             "extension_ui_request" => self.ui_request(r, at, out),
-            "response" => self.response(r, at, out),
+            "response" => {
+                if r["command"] == "get_state" {
+                    self.idle_confirmed = r["success"] == true
+                        && r["data"]["isStreaming"] == false
+                        && r["data"]["isCompacting"] != true
+                        && r["data"]["pendingMessageCount"].as_u64().unwrap_or(0) == 0;
+                    if self.idle_confirmed {
+                        self.running = false;
+                        self.pending_prompts.clear();
+                    }
+                }
+                if r["command"] == "prompt"
+                    && (r["success"] == false || r["data"]["disposition"] == "handled")
+                    && let Some(id) = r["id"].as_str()
+                {
+                    self.pending_prompts.remove(id);
+                }
+                self.response(r, at, out);
+            }
             // Known records with nothing to show: run/turn edges, queue echoes
             // (the driver reads the queue from clear_queue), config changes.
             "turn_start"

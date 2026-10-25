@@ -11,9 +11,11 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::attach::{self, Lease};
 use demi_adapters::command::AgentCommand;
 use demi_adapters::pi::{Decoded, PiCodec};
 use demi_protocol::agent::{Lifecycle, RunStatus, SessionRef, StopReason, WorkspaceReq};
+use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode, TranscriptResult};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
@@ -40,6 +42,14 @@ const RESTORED_STOP: Duration = Duration::from_secs(1);
 const RECONNECT: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
+    AttachBegin {
+        force: bool,
+        reply: oneshot::Sender<Result<AttachResult>>,
+    },
+    AttachEnd {
+        lease_id: String,
+        reply: oneshot::Sender<Result<AttachStatus>>,
+    },
     Send {
         text: String,
         mode: SendMode,
@@ -124,6 +134,13 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         want_stats: false,
         pending: VecDeque::new(),
         tick_for: None,
+        lease: None,
+        attach_replies: Vec::new(),
+        attach_closed: false,
+        recovering_attach: false,
+        awaiting_input: false,
+        awaiting_hydrate: false,
+        checking_idle: false,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -161,6 +178,13 @@ struct Actor {
     pending: VecDeque<Option<String>>,
     /// The dialog deadline a `tick` was already requested for.
     tick_for: Option<Timestamp>,
+    lease: Option<Lease>,
+    attach_replies: Vec<oneshot::Sender<Result<AttachResult>>>,
+    attach_closed: bool,
+    recovering_attach: bool,
+    awaiting_input: bool,
+    awaiting_hydrate: bool,
+    checking_idle: bool,
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -195,6 +219,14 @@ impl Actor {
                 }
             }
         }
+        if let Ok(lease) = self.d.reg.lease(&self.id) {
+            self.recovering_attach = lease
+                .as_ref()
+                .is_some_and(|l| l.status.state == LeaseState::Releasing);
+            self.lease = lease;
+        }
+        let mut attach_tick = tokio::time::interval(Duration::from_millis(250));
+        attach_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Until the replay of a live launch has caught up, the codec's
             // state is partial: commands wait, and so do dialog timers.
@@ -218,6 +250,7 @@ impl Actor {
                     self.req(json!({"op": "tick"}), None).await;
                 }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
+                _ = attach_tick.tick(), if caught_up && self.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
             }
         }
     }
@@ -355,31 +388,8 @@ impl Actor {
         std::fs::create_dir_all(&session_dir).map_err(ctx("pi session dir"))?;
 
         let n = self.launch + 1;
-        let mut argv = cfg.pi.clone();
-        argv.extend(["--mode".into(), "rpc".into(), "--session".into()]);
-        argv.push(session_file.to_string_lossy().into_owned());
-        argv.push("--session-dir".into());
-        argv.push(session_dir.to_string_lossy().into_owned());
-        if let Some(m) = &rec.model {
-            argv.extend(["--model".into(), m.clone()]);
-        }
-        let mut env: Vec<(String, String)> = vec![
-            ("DEMI_AGENT_ID".into(), self.id.0.clone()),
-            ("DEMI_DEPTH".into(), rec.depth.to_string()),
-            (
-                "DEMI_SOCKET".into(),
-                cfg.paths.socket().to_string_lossy().into_owned(),
-            ),
-            ("DEMI_HEADLESS".into(), "1".into()),
-            (
-                "DEMI_RUNTIME_DIR".into(),
-                cfg.paths.runtime.to_string_lossy().into_owned(),
-            ),
-        ];
-        if let Some(p) = &rec.parent_id {
-            env.push(("DEMI_PARENT_ID".into(), p.0.clone()));
-        }
-        env.extend(rec.spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let (argv, env) = attach::pi_plan(cfg, &rec, true)?;
+        let env: Vec<_> = env.into_iter().collect();
         let manifest = json!({
             "argv": argv,
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -394,10 +404,17 @@ impl Actor {
         if shim::alive(&agent_dir) {
             return Err("the agent's previous shim is still running".into());
         }
-        // Claim the launch number first, so a failure below never makes the
-        // next attempt reuse it. The socket path is fixed, so record it too.
+        // Persist intent before the cross-process fence or any external launch.
+        // Failed attempts still consume their launch number.
         self.d.reg.insert_launch(&self.id, n)?;
         self.launch = n;
+        if let Err(e) = crate::writer::claim_rpc(cfg, &self.id, n, &self.d.reg.launches(&self.id)?)
+        {
+            self.d
+                .reg
+                .set_launch_exit(&self.id, n, &json!({"error": e}))?;
+            return Err(e);
+        }
         self.codec = None;
         self.conn = None;
         self.pending.clear();
@@ -429,6 +446,9 @@ impl Actor {
                     .d
                     .reg
                     .set_launch_exit(&self.id, n, &json!({"error": e}));
+                if !shim::alive(&agent_dir) {
+                    crate::writer::release_rpc(cfg, &self.id, n);
+                }
                 return Err(e);
             }
         };
@@ -472,6 +492,10 @@ impl Actor {
         self.status = RunStatus::Starting;
         self.d.reg.set_status(&self.id, RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
+        if self.d.reg.lease(&self.id)?.is_some() {
+            self.awaiting_hydrate = true;
+            self.write_cmd(AgentCommand::GetMessages).await?;
+        }
         Ok(())
     }
 
@@ -515,6 +539,9 @@ impl Actor {
                         escalated: mode == StopMode::Kill,
                     });
                 }
+                if self.d.reg.lease(&self.id)?.is_some_and(|l| !l.active()) {
+                    self.write_cmd(AgentCommand::GetMessages).await?;
+                }
                 return Ok(());
             }
             self.replay_until = u64::MAX;
@@ -527,10 +554,298 @@ impl Actor {
         Ok(())
     }
 
+    // ---- attach lease ---------------------------------------------------
+
+    fn save_attach(&self) -> Result<()> {
+        if let Some(l) = &self.lease {
+            self.d.reg.save_lease(&self.id, l)?;
+        }
+        self.d.publish_row(&self.id);
+        Ok(())
+    }
+
+    async fn attach_begin(&mut self, force: bool, reply: oneshot::Sender<Result<AttachResult>>) {
+        // A create may have completed after its client timed out or demid died.
+        // Recover that exact lease/name instead of creating another TUI.
+        if let Some(l) = &self.lease
+            && l.status.state == LeaseState::Failed
+            && self.conn.is_none()
+            && attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true)
+        {
+            if let Some(l) = &mut self.lease {
+                l.status.state = LeaseState::Attached;
+            }
+            let _ = self.save_attach();
+            self.set_lifecycle(Lifecycle::Attached);
+        }
+        if let Some(l) = &self.lease {
+            if l.status.state == LeaseState::Attached {
+                let _ = reply.send(self.record().map(|r| l.result(&self.d.cfg, &r)));
+                return;
+            }
+            if l.active() {
+                let _ = reply.send(Err(
+                    "attach handoff already in progress; inspect attach.status".into(),
+                ));
+                return;
+            }
+        }
+        if self.stopping.is_some() {
+            let _ = reply.send(Err("agent is stopping".into()));
+            return;
+        }
+        let rec = match self.record() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let dir = self.d.cfg.paths.agent_dir(&self.id);
+        if let Err(e) =
+            crate::daemon::private_dirs(&dir).and_then(|()| attach::bridge(&self.d.cfg).map(|_| ()))
+        {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        // Intent is committed before interrupt, stdin close, or zmx spawn.
+        self.lease = Some(Lease::new(&self.d.cfg, &rec, force));
+        if let Err(e) = self.save_attach() {
+            self.lease = None;
+            let _ = reply.send(Err(e));
+            return;
+        }
+        self.attach_replies.push(reply);
+        self.attach_closed = false;
+        self.checking_idle = false;
+        self.recovering_attach = false;
+        if force
+            && self.conn.is_some()
+            && let Err(e) = self.write_cmd(AgentCommand::Interrupt).await
+        {
+            self.attach_failed(e);
+        }
+        self.attach_poll().await;
+    }
+
+    fn attach_failed(&mut self, message: String) {
+        if let Some(l) = &mut self.lease {
+            l.status.state = LeaseState::Failed;
+            l.status.notice = Some(message.clone());
+        }
+        if let Err(e) = self.save_attach() {
+            eprintln!("demid: lease persistence failed: {e}");
+        }
+        self.set_lifecycle(if self.conn.is_some() {
+            Lifecycle::Running
+        } else {
+            Lifecycle::Parked
+        });
+        for r in self.attach_replies.drain(..) {
+            let _ = r.send(Err(message.clone()));
+        }
+    }
+
+    async fn attach_poll(&mut self) {
+        let Some(mut l) = self.lease.clone() else {
+            return;
+        };
+        match l.status.state {
+            LeaseState::Releasing => {
+                if self.conn.is_some() {
+                    let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
+                        && !self.awaiting_input;
+                    if (candidate || self.recovering_attach) && !self.attach_closed {
+                        // Stdout can lag a prompt already in stdin. A get_state
+                        // round trip after those writes is the release barrier.
+                        let confirmed = self
+                            .codec
+                            .as_ref()
+                            .is_some_and(|c| c.idle_confirmed() && !c.is_busy());
+                        if self.recovering_attach || confirmed {
+                            self.attach_closed = true;
+                            self.close_stdin().await;
+                        } else if !self.checking_idle {
+                            self.checking_idle = true;
+                            if let Err(e) = self.write_cmd(AgentCommand::GetState).await {
+                                self.attach_failed(e);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+                    return;
+                }
+                if self.recovering_attach {
+                    self.attach_failed(
+                        "daemon restarted during release; parked without starting a TUI".into(),
+                    );
+                    return;
+                }
+                let rec = match self.record() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.attach_failed(e);
+                        return;
+                    }
+                };
+                if let Err(e) = crate::writer::reap(
+                    &self.d.cfg,
+                    &self.id,
+                    &self.d.reg.launches(&self.id).unwrap_or_default(),
+                ) {
+                    self.attach_failed(e);
+                    return;
+                }
+                // Claim the attached phase before external creation. Reconcile checks
+                // this exact unique name if demid dies anywhere inside zmx create.
+                l.status.state = LeaseState::Attached;
+                self.lease = Some(l.clone());
+                if let Err(e) = self.save_attach() {
+                    self.attach_failed(e);
+                    return;
+                }
+                self.set_lifecycle(Lifecycle::Attached);
+                let created = attach::create(&self.d.cfg, &rec, &l).await;
+                if let Err(e) = created {
+                    match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
+                        Ok(false) => {
+                            self.attach_failed(e);
+                            return;
+                        }
+                        Ok(true) => {
+                            l.status.notice = Some(e);
+                            self.lease = Some(l.clone());
+                            let _ = self.save_attach();
+                        }
+                        Err(probe) => {
+                            // Unknown is NOT dead: retain lease; never start another writer.
+                            l.status.notice = Some(format!("{e}; {probe}; lease retained"));
+                            self.lease = Some(l);
+                            let _ = self.save_attach();
+                            for r in self.attach_replies.drain(..) {
+                                let _ =
+                                    r.send(Err("zmx state unknown; attach lease retained".into()));
+                            }
+                            return;
+                        }
+                    }
+                }
+                for r in self.attach_replies.drain(..) {
+                    let _ = r.send(Ok(l.result(&self.d.cfg, &rec)));
+                }
+            }
+            LeaseState::Attached => {
+                match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
+                    Ok(true) => {
+                        self.set_lifecycle(Lifecycle::Attached);
+                        return;
+                    }
+                    Err(e) => {
+                        if l.status.notice.as_ref() != Some(&e) {
+                            l.status.notice = Some(e);
+                            self.lease = Some(l);
+                            let _ = self.save_attach();
+                        }
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+                if !l.exit.is_file() {
+                    if crate::writer::dir(&self.d.cfg, &self.id).exists()
+                        && crate::writer::reap(&self.d.cfg, &self.id, &[]).is_err()
+                    {
+                        l.status.notice = Some("zmx missing but a live or uncertain writer fence remains; lease retained".into());
+                        self.lease = Some(l);
+                        let _ = self.save_attach();
+                        return;
+                    }
+                    self.attach_failed(
+                        "zmx session missing without an exit receipt; parked, not auto-resumed"
+                            .into(),
+                    );
+                    return;
+                }
+                l.status.state = LeaseState::Resuming;
+                let (session, note) = tokio::task::block_in_place(|| attach::settle(&l));
+                l.status.notice = note;
+                if let Err(e) = self.d.reg.set_session(&self.id, &session) {
+                    self.attach_failed(e);
+                    return;
+                }
+                self.lease = Some(l);
+                if let Err(e) = self.save_attach() {
+                    self.attach_failed(e);
+                    return;
+                }
+                // No task, no resume message, no replay. Only reconnect idle RPC.
+                if let Err(e) = self.launch().await {
+                    self.attach_failed(e);
+                }
+                // The logged get_messages response completes the lease, not
+                // merely the shim readiness line.
+            }
+            LeaseState::Resuming => {
+                // A daemon restart during return never initiates work. The existing
+                // RPC shim (if any) is reconciled, otherwise leave the agent parked.
+                if self.conn.is_some() {
+                    if !self.awaiting_hydrate {
+                        self.awaiting_hydrate = true;
+                        if let Err(e) = self.write_cmd(AgentCommand::GetMessages).await {
+                            self.attach_failed(e);
+                        }
+                    }
+                } else {
+                    self.attach_failed(
+                        "daemon restarted during RPC return; parked without resuming work".into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ---- commands -------------------------------------------------------
 
     async fn command(&mut self, c: Cmd) {
+        let answering_wait = matches!(&c, Cmd::Respond { .. })
+            && !self.attach_closed
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.status.state == LeaseState::Releasing);
+        if self.lease.as_ref().is_some_and(Lease::active)
+            && !answering_wait
+            && !matches!(
+                &c,
+                Cmd::AttachBegin { .. } | Cmd::AttachEnd { .. } | Cmd::Transcript { .. }
+            )
+        {
+            match c {
+                Cmd::Send { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Interrupt { reply }
+                | Cmd::Respond { reply, .. }
+                | Cmd::Stop { reply, .. }
+                | Cmd::Resume { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
         match c {
+            Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
+            Cmd::AttachEnd { lease_id, reply } => {
+                let r = match &self.lease {
+                    Some(l) if l.status.lease_id == lease_id => Ok(l.status.clone()),
+                    _ => Err("stale or unknown attach lease".into()),
+                };
+                // Detach is NOT release. Polling observes the interactive exit.
+                let _ = reply.send(r);
+            }
             Cmd::Send { text, mode, reply } => {
                 let _ = reply.send(self.send(text, mode).await);
             }
@@ -582,6 +897,9 @@ impl Actor {
             return Err("the agent is not running".into());
         };
         let lines = codec.encode(&cmd).map_err(|e| e.to_string())?;
+        if matches!(cmd, AgentCommand::Send { .. }) {
+            self.awaiting_input = true;
+        }
         for line in lines {
             if !self
                 .req(json!({"op": "write", "line": line}), tag.clone())
@@ -750,22 +1068,76 @@ impl Actor {
             return;
         };
         let events: Vec<AgentEvent> = match r.dir {
-            Dir::Out => codec
-                .decode(&r.body, r.at)
-                .into_iter()
-                .filter_map(|d| match d {
-                    Decoded::Event(e) => Some(e),
-                    // Responses carry nothing the daemon needs yet; stats
-                    // already arrive as `Usage` events.
-                    Decoded::Response(_) => None,
-                })
-                .collect(),
+            Dir::Out => {
+                let decoded = codec.decode(&r.body, r.at);
+                let mut events = Vec::new();
+                for d in decoded {
+                    match d {
+                        Decoded::Event(e) => events.push(e),
+                        Decoded::Response(resp) if resp.command == "get_state" => {
+                            self.checking_idle = false;
+                        }
+                        Decoded::Response(resp)
+                            if resp.command == "get_messages" && resp.success =>
+                        {
+                            match demi_adapters::pi::hydrate_messages(
+                                self.id.clone(),
+                                0,
+                                &self.record().map(|r| r.cwd).unwrap_or_default(),
+                                &resp.data,
+                                r.at,
+                            ) {
+                                Ok(entries) => {
+                                    self.transcript = Transcript::default();
+                                    for e in entries {
+                                        self.transcript.apply(e.at, &e.update);
+                                    }
+                                    self.awaiting_hydrate = false;
+                                    // A fresh RPC return with no prompt is idle. Do
+                                    // not race a send already queued behind hydration.
+                                    if self.status == RunStatus::Starting
+                                        && !self.awaiting_input
+                                        && !self.codec.as_ref().is_some_and(PiCodec::is_busy)
+                                    {
+                                        self.status = RunStatus::Idle;
+                                        let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
+                                    }
+                                    if let Some(l) = &mut self.lease
+                                        && l.status.state == LeaseState::Resuming
+                                    {
+                                        l.status.state = LeaseState::Completed;
+                                        let _ = self.save_attach();
+                                    }
+                                    self.d.publish_row(&self.id);
+                                }
+                                Err(e) => {
+                                    self.awaiting_hydrate = false;
+                                    self.attach_failed(e);
+                                }
+                            }
+                        }
+                        Decoded::Response(resp)
+                            if resp.command == "get_messages" && !resp.success =>
+                        {
+                            self.awaiting_hydrate = false;
+                            self.attach_failed(
+                                resp.error.unwrap_or_else(|| "get_messages refused".into()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                events
+            }
             Dir::In => codec.decode_input(&r.body, r.at),
             Dir::Tick => {
                 self.tick_for = None;
                 codec.expire(r.at)
             }
         };
+        if self.codec.as_ref().is_some_and(PiCodec::is_busy) {
+            self.awaiting_input = false;
+        }
         let live = r.seq > self.replay_until;
         for (i, e) in events.into_iter().enumerate() {
             let cursor = Cursor {
@@ -891,6 +1263,7 @@ impl Actor {
 
     async fn exited(&mut self, info: serde_json::Value) {
         self.finish_launch();
+        crate::writer::release_rpc(&self.d.cfg, &self.id, self.launch);
         if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
             eprintln!("demid: {}: {e}", self.id);
         }

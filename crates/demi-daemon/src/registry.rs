@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS workspaces(
   id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, path TEXT NOT NULL, vcs TEXT NOT NULL,
   owned INTEGER NOT NULL, jj_name TEXT NOT NULL, base TEXT NOT NULL, base_commit TEXT,
   colocated INTEGER, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS attach_leases(
+  lease_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests(
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, launch_n INTEGER NOT NULL,
   native_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
@@ -108,6 +110,7 @@ impl AgentRecord {
 pub struct LaunchRecord {
     pub n: u32,
     pub shim_sock: Option<PathBuf>,
+    pub child_pid: Option<i32>,
     pub last_seq: u64,
     pub exit: Option<serde_json::Value>,
 }
@@ -292,6 +295,32 @@ impl Registry {
         self.set(id, "stop_intent", mode.as_ref().map(to_json))
     }
 
+    pub(crate) fn lease(&self, id: &AgentId) -> Result<Option<crate::attach::Lease>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT payload FROM attach_leases WHERE agent_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                [&id.0],
+                |r| from_json(&r.get::<_, String>(0)?),
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn save_lease(&self, id: &AgentId, lease: &crate::attach::Lease) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO attach_leases(lease_id, agent_id, payload) VALUES (?1, ?2, ?3)
+             ON CONFLICT(lease_id) DO UPDATE SET payload = excluded.payload",
+                params![lease.status.lease_id, id.0, to_json(lease)],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_session(&self, id: &AgentId, session: &SessionRef) -> Result<()> {
+        self.set(id, "session_ref", Some(to_json(session)))
+    }
+
     pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
         self.set(id, "usage", Some(to_json(u)))
     }
@@ -352,12 +381,13 @@ impl Registry {
     pub fn launches(&self, id: &AgentId) -> Result<Vec<LaunchRecord>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n",
+                "SELECT n, shim_sock, last_seq, exit, child_pid FROM launches WHERE agent_id = ?1 ORDER BY n",
             )?;
             st.query_map([&id.0], |r| {
                 Ok(LaunchRecord {
                     n: r.get(0)?,
                     shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    child_pid: r.get(4)?,
                     last_seq: r.get::<_, i64>(2)? as u64,
                     exit: r
                         .get::<_, Option<String>>(3)?

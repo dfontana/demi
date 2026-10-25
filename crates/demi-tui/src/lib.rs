@@ -1,0 +1,9 @@
+//! The terminal frontend. This crate knows only Demi protocol types, the
+//! renderer and the editor; a host supplies daemon operations and external
+//! actions. It never connects to a daemon or harness itself.
+
+mod app;
+mod terminal;
+
+pub use app::{Host, HostAction, Snapshot, run};
+pub use terminal::with_terminal_suspended;

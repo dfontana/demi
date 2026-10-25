@@ -3,6 +3,7 @@
 //! JSON-RPC API on `<runtime>/demid.sock`.
 
 mod agent;
+mod attach;
 mod daemon;
 pub mod paths;
 pub mod registry;
@@ -10,5 +11,6 @@ mod server;
 mod shim;
 pub mod util;
 pub mod workspace;
+mod writer;
 
 pub use daemon::{Config, RESUME_MESSAGE, run};

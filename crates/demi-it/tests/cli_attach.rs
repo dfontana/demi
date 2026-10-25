@@ -1,0 +1,443 @@
+//! CLI and TUI attach handoff against the real daemon with fake Pi and zmx.
+//! The fake foreground zmx exits immediately to model Ctrl-\\ detaching while
+//! leaving its session (and the single-writer lease) alive.
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixListener,
+    path::PathBuf,
+    process::{Command, Output},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+const WAIT: Duration = Duration::from_secs(15);
+
+struct World {
+    dir: TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for p in ["home", "work", "work/agent-cwd"] {
+            fs::create_dir_all(dir.path().join(p)).unwrap();
+        }
+        fs::write(dir.path().join("pi.py"), PI).unwrap();
+        fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    fn cmd(&self, program: &str) -> Command {
+        let home = self.path("home");
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("DEMI_RUNTIME_DIR", self.path("rt"))
+            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
+            .env(
+                "DEMI_PI_COMMAND",
+                json!(["python3", self.path("pi.py"), BIN]).to_string(),
+            )
+            // Spaces and shell metacharacters prove that callers execute the
+            // daemon's argv as arguments rather than joining it into a shell.
+            .env(
+                "DEMI_ZMX_COMMAND",
+                json!([
+                    "python3",
+                    self.path("zmx.py"),
+                    "prefix with spaces",
+                    "$(not-a-shell-expansion)"
+                ])
+                .to_string(),
+            )
+            .env("ZMX_SESSION", "ambient-session-must-be-removed")
+            .env("ZMX_DIR", "ambient-zmx-dir-must-be-overridden")
+            .env("DEMI_ATTACH_INHERITED", "keep-this-env")
+            .current_dir(self.path("work"));
+        command
+    }
+
+    fn demi(&self, args: &[&str]) -> Output {
+        self.cmd(BIN).args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.demi(args);
+        assert!(
+            output.status.success(),
+            "demi {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
+    }
+
+    fn idle(&self, name: &str) {
+        let deadline = Instant::now() + WAIT;
+        let mut last = Value::Null;
+        while Instant::now() < deadline {
+            last = self
+                .rows()
+                .into_iter()
+                .find(|row| row["name"] == name)
+                .unwrap_or(Value::Null);
+            if last["lifecycle"]["state"] == "running" && last["status"] == "idle" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        panic!("{name} never became idle: {last}");
+    }
+
+    fn host_calls(&self) -> Vec<Value> {
+        let path = self.path("home/host-calls.jsonl");
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn tui_attach(&self, expected_calls: usize) {
+        let driver = r#"
+import fcntl, json, os, pty, select, signal, struct, sys, termios, time
+binary = os.environ['DEMI_BIN']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 100, 0, 0))
+buf = bytearray()
+cpr_replied = False
+def collect(until, timeout):
+    global cpr_replied
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.08)
+        if ready:
+            try: data = os.read(fd, 65536)
+            except OSError: return False
+            if not data: return False
+            buf.extend(data)
+            if bytes([27]) + b'[6n' in buf and not cpr_replied:
+                os.write(fd, bytes([27]) + b'[1;1R')
+                cpr_replied = True
+            if until in buf: return True
+    return False
+if not collect(b'w1', 12):
+    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    print('TUI did not render the agent tree', file=sys.stderr); sys.exit(2)
+time.sleep(0.12)
+os.write(fd, b' ')
+time.sleep(0.12)
+os.write(fd, b'a')
+path = os.path.join(os.environ['HOME'], 'host-calls.jsonl')
+deadline = time.monotonic() + 12
+while time.monotonic() < deadline:
+    try:
+        with open(path) as f: count = len(f.readlines())
+    except FileNotFoundError: count = 0
+    if count >= int(os.environ['DEMI_EXPECTED_CALLS']): break
+    time.sleep(0.05)
+else:
+    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    print('TUI attach callback did not invoke zmx', file=sys.stderr); sys.exit(3)
+os.write(fd, b'q')
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    got, status = os.waitpid(pid, os.WNOHANG)
+    if got == pid: break
+    collect(b'__never__', 0.1)
+else:
+    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    print('TUI did not exit after q', file=sys.stderr); sys.exit(4)
+try:
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if not ready: break
+        data = os.read(fd, 65536)
+        if not data: break
+        buf.extend(data)
+except OSError: pass
+if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+    print('TUI exited unsuccessfully: status=%r tail=%r' % (status, bytes(buf[-1000:])), file=sys.stderr); sys.exit(5)
+if b'\x1b[?1049l' not in buf:
+    print('TUI did not restore the alternate screen', file=sys.stderr); sys.exit(6)
+"#;
+        let output = self
+            .cmd("python3")
+            .arg("-c")
+            .arg(driver)
+            .env("DEMI_BIN", BIN)
+            .env("DEMI_EXPECTED_CALLS", expected_calls.to_string())
+            .output()
+            .expect("python3 with stdlib pty is required for this test");
+        assert!(
+            output.status.success(),
+            "TUI PTY failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let output = self.demi(&["daemon", "status"]);
+        if let Some(pid) = String::from_utf8_lossy(&output.stdout)
+            .split("pid ")
+            .nth(1)
+            .and_then(|part| part.split(',').next())
+            .and_then(|part| part.parse::<i32>().ok())
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let _ = Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(self.dir.path())
+            .status();
+    }
+}
+
+#[test]
+fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
+    let world = World::new();
+    let cwd = world.path("work/agent-cwd");
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "fake:{\"reply\":\"ready\"}",
+    ]);
+    world.idle("w1");
+
+    let first = world.ok(&["attach", "--force", "w1"]);
+    assert!(first.contains("lease retained"), "{first}");
+    let denied = world.demi(&["send", "w1", "must-not-write"]);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("attach lease owns the session"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+
+    let second = world.ok(&["attach", "w1"]);
+    assert!(second.contains("lease retained"), "{second}");
+    let calls = world.host_calls();
+    assert_eq!(calls.len(), 2, "each CLI attach runs one foreground client");
+    assert_eq!(calls[0]["argv"], calls[1]["argv"]);
+    assert_eq!(calls[0]["argv"][2], "attach");
+    assert_eq!(calls[0]["argv"][0], "prefix with spaces");
+    assert_eq!(calls[0]["argv"][1], "$(not-a-shell-expansion)");
+    assert_eq!(calls[0]["cwd"], json!(cwd));
+    assert_eq!(calls[0]["zmxDir"], json!(world.path("rt/zmx")));
+    assert_eq!(calls[0]["hadZmxSession"], false);
+    assert_eq!(calls[0]["inherited"], "keep-this-env");
+
+    // space-a in the TUI reaches HostAction::Attach while the terminal is
+    // suspended. Its zmx call must match the CLI's argv/env/cwd and session.
+    world.tui_attach(3);
+    let calls = world.host_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["argv"], calls[0]["argv"]);
+    assert_eq!(calls[2]["cwd"], calls[0]["cwd"]);
+    assert_eq!(calls[2]["zmxDir"], calls[0]["zmxDir"]);
+    assert_eq!(calls[2]["hadZmxSession"], false);
+    assert_eq!(calls[2]["inherited"], "keep-this-env");
+}
+
+#[test]
+fn cli_notifies_attach_end_after_the_foreground_command_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("runtime");
+    let cwd = dir.path().join("agent cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let listener = UnixListener::bind(runtime.join("demid.sock")).unwrap();
+    let expected_cwd = cwd.clone();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut calls = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            calls.push(request.clone());
+            let result = match request["method"].as_str().unwrap() {
+                "hello" => json!({"protocolVersion": demi_protocol::PROTOCOL_VERSION}),
+                "agents.list" => json!([{
+                    "id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "name":"w1",
+                    "role":"worker",
+                    "depth":0,
+                    "harness":"pi",
+                    "cwd":expected_cwd,
+                    "lifecycle":{"state":"running"},
+                    "status":"idle",
+                    "openRequests":0,
+                    "subagentsRunning":0
+                }]),
+                "attach.begin" => json!({
+                    "leaseId":"lease-after-command-failure",
+                    "argv":["python3","-c",concat!(
+                        "import json,os,pathlib,sys; ",
+                        "pathlib.Path('command-result.json').write_text(json.dumps({",
+                        "'argv':sys.argv,'cwd':os.getcwd(),",
+                        "'configured':os.getenv('ATTACH_VALUE'),",
+                        "'inherited':os.getenv('CARRY'),",
+                        "'zmxDir':os.getenv('ZMX_DIR'),",
+                        "'hasZmxSession':'ZMX_SESSION' in os.environ})); ",
+                        "sys.exit(7)"
+                    )],
+                    "cwd":expected_cwd,
+                    "env":{"ATTACH_VALUE":"from-attach-result","ZMX_DIR":"configured-zmx"},
+                    "unsetEnv":["ZMX_SESSION"],
+                    "zmxSession":"demi-w1-lease-after-command-failure"
+                }),
+                "attach.end" => json!({
+                    "leaseId":"lease-after-command-failure",
+                    "state":"attached",
+                    "zmxSession":"demi-w1-lease-after-command-failure",
+                    "startedAt":1
+                }),
+                method => panic!("unexpected RPC {method}"),
+            };
+            writeln!(
+                writer,
+                "{}",
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":request["id"],
+                    "result":result
+                })
+            )
+            .unwrap();
+            if request["method"] == "attach.end" {
+                return calls;
+            }
+        }
+    });
+
+    let result_file = cwd.join("command-result.json");
+    let output = Command::new(BIN)
+        .args(["attach", "--force", "w1"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("DEMI_RUNTIME_DIR", &runtime)
+        .env("CARRY", "inherited-value")
+        .env("ZMX_SESSION", "must-be-unset")
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "foreground process exits 7");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("exited with exit status: 7"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("lease retained"));
+    let executed: Value = serde_json::from_slice(&fs::read(result_file).unwrap()).unwrap();
+    assert_eq!(executed["cwd"], json!(cwd));
+    assert_eq!(executed["configured"], "from-attach-result");
+    assert_eq!(executed["inherited"], "inherited-value");
+    assert_eq!(executed["zmxDir"], "configured-zmx");
+    assert_eq!(executed["hasZmxSession"], false);
+
+    let calls = server.join().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| c["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["hello", "agents.list", "attach.begin", "attach.end"]
+    );
+    assert_eq!(calls[2]["params"]["force"], true);
+    assert_eq!(calls[3]["params"]["leaseId"], "lease-after-command-failure");
+}
+
+const PI: &str = r#"
+import sys,os,json,subprocess,threading,time,pathlib,fcntl
+args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
+assert '--extension' in args and pathlib.Path(args[args.index('--extension')+1]).is_file()
+session=pathlib.Path(args[args.index('--session')+1])
+if '--mode' in args:
+    child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    lock=threading.Lock()
+    def emit(s):
+        with lock: sys.stdout.write(s); sys.stdout.flush()
+    def pump():
+        for line in child.stdout: emit(line)
+    thread=threading.Thread(target=pump); thread.start()
+    for line in sys.stdin:
+        r=json.loads(line)
+        if r['type']=='get_messages':
+            records=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
+            emit(json.dumps({'type':'response','id':r.get('id'),'command':'get_messages','success':True,'data':{'messages':[r['message'] for r in records if r.get('type')=='message']}})+'\n')
+        else: child.stdin.write(line); child.stdin.flush()
+    child.stdin.close(); child.wait(); thread.join()
+else:
+    assert 'ZMX_SESSION' not in os.environ
+    assert 'DEMI_HEADLESS' not in os.environ
+    trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
+    with open(trace.parent/'shim.lock','a') as f: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(session),'previousSessionFile':str(session),'reason':'new'})+'\n')
+    while not (home/('finish-'+ident)).exists(): time.sleep(.025)
+"#;
+
+const ZMX: &str = r#"
+import sys,os,json,pathlib,subprocess,time
+home=pathlib.Path(os.environ['HOME'])
+assert 'ZMX_SESSION' not in os.environ
+if sys.argv[1]=='__watch':
+    name=sys.argv[2]; root=pathlib.Path(os.environ['ZMX_DIR']); child=subprocess.Popen(sys.argv[3:])
+    (root/(name+'.json')).write_text(json.dumps({'name':name,'pid':os.getpid(),'child':child.pid}))
+    child.wait(); (root/(name+'.json')).unlink(missing_ok=True); sys.exit(child.returncode)
+assert sys.argv[1:3]==['prefix with spaces','$(not-a-shell-expansion)'], sys.argv
+args=sys.argv[3:]
+root=pathlib.Path(os.environ['ZMX_DIR']); root.mkdir(parents=True,exist_ok=True)
+assert root.name=='zmx'
+if args[0]=='list':
+    for p in root.glob('*.json'):
+        r=json.loads(p.read_text()); print('name='+r['name']+' pid='+str(r['pid'])+' clients=0')
+elif args[0]=='attach' and '--labels' in args:
+    assert args[2].startswith('demi_agent=')
+    db=__import__('sqlite3').connect(home/'state/demi/demi.db')
+    payload=json.loads(db.execute('SELECT payload FROM attach_leases ORDER BY rowid DESC LIMIT 1').fetchone()[0])
+    assert payload['status']['state']=='attached', 'lease intent must exist before zmx create'
+    db.close()
+    name=args[3]
+    subprocess.Popen([sys.executable,__file__,'__watch',name]+args[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    for _ in range(500):
+        if (root/(name+'.json')).exists(): break
+        time.sleep(.01)
+    else: sys.exit(5)
+elif args[0]=='attach':
+    with open(home/'host-calls.jsonl','a') as f:
+        f.write(json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd(),'zmxDir':os.environ.get('ZMX_DIR'),
+            'hadZmxSession':'ZMX_SESSION' in os.environ,'inherited':os.environ.get('DEMI_ATTACH_INHERITED')})+'\n')
+    sys.exit(0) # Ctrl-\\: client returns, zmx session stays alive
+else: sys.exit(2)
+"#;

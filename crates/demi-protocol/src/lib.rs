@@ -9,6 +9,7 @@
 pub use agent_client_protocol_schema::v1 as acp;
 
 pub mod agent;
+pub mod attach;
 pub mod daemon;
 pub mod event;
 pub mod ids;
