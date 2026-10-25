@@ -116,6 +116,22 @@ impl Drop for World {
             .status();
     }
 }
+fn assistant_messages(snapshot: &Value) -> Vec<String> {
+    let snapshot: demi_protocol::daemon::TranscriptResult =
+        serde_json::from_value(snapshot.clone()).unwrap();
+    snapshot
+        .entries
+        .into_iter()
+        .filter_map(|e| match e.update {
+            demi_protocol::acp::SessionUpdate::AgentMessageChunk(c) => match c.content {
+                demi_protocol::acp::ContentBlock::Text(t) => Some(t.text),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 fn wait(mut f: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + WAIT;
     while Instant::now() < until {
@@ -424,6 +440,134 @@ fn immediate_attach_waits_for_a_prompt_not_yet_consumed_by_pi() {
 }
 
 #[test]
+fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(
+        &w,
+        "async preflight work",
+        json!({"DEMI_TEST_PREFLIGHT":"2"}),
+    );
+    assert!(wait(|| w.path(&format!("home/preflight-{id}")).exists()));
+    let start = Instant::now();
+    c.begin(&id, false);
+    let transcript = c.messages(&id);
+    assert!(
+        transcript.contains("ok: async preflight work"),
+        "{transcript}"
+    );
+    assert!(start.elapsed() > Duration::from_secs(1));
+    w.finish(&id);
+    c.completed(&id);
+    assert_eq!(
+        c.messages(&id).matches("ok: async preflight work").count(),
+        1
+    );
+    assert_eq!(w.launches().len(), 3);
+    let log =
+        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.1.log"))).unwrap();
+    let state = log
+        .find("\"command\":\"get_state\"")
+        .expect("state answered during preflight");
+    let receipt = log.find("\"command\":\"prompt\"").expect("prompt receipt");
+    assert!(
+        state < receipt,
+        "get_state must overtake the awaiting prompt"
+    );
+    assert_eq!(
+        log.matches("\"message\":\"async preflight work\"").count(),
+        1
+    );
+}
+
+#[test]
+fn saved_outside_clone_survives_a_later_unsaved_new() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let saved = w.path("outside saved clone.jsonl");
+    let id = c.spawn(
+        &w,
+        "seed",
+        json!({"DEMI_TEST_DRIFT":saved,"DEMI_TEST_UNSAVED_AFTER_DRIFT":"1"}),
+    );
+    c.idle(&id);
+    c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    w.finish(&id);
+    c.completed(&id);
+    let launches = w.launches();
+    let argv = launches.last().unwrap()["argv"].as_array().unwrap();
+    let at = argv.iter().position(|v| v == "--session").unwrap();
+    assert_eq!(argv[at + 1], json!(saved));
+    assert!(c.messages(&id).contains("attached reply"));
+    assert!(
+        c.state(&id)["notice"]
+            .as_str()
+            .unwrap()
+            .contains("not saved")
+    );
+}
+
+#[test]
+fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w, "seed", json!({}));
+    c.idle(&id);
+    c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    w.finish(&id);
+    c.completed(&id);
+    let reply = format!("BEGIN-PREFIX{}END-SUFFIX", "-middle-".repeat(50));
+    let task = format!("fake:{}", json!({"reply":reply,"chunks":30,"delay_ms":100}));
+    c.ok("agents.send", json!({"id":id,"text":task}));
+    assert!(wait(|| {
+        assistant_messages(&c.ok("transcript.get", json!({"id":id})))
+            .iter()
+            .any(|t| t.starts_with("BEGIN-PREFIX"))
+    }));
+    w.kill();
+    w.start();
+    let mut c = w.client();
+    assert!(wait(|| {
+        assistant_messages(&c.ok("transcript.get", json!({"id":id})))
+            .iter()
+            .any(|t| t.ends_with("END-SUFFIX"))
+    }));
+    c.idle(&id);
+    let finished = c.ok("transcript.get", json!({"id":id}));
+    assert_eq!(
+        assistant_messages(&finished),
+        ["ok: seed", "attached reply", &reply]
+    );
+    assert_eq!(w.launches().len(), 3, "restart must reuse the live RPC");
+    let log =
+        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
+    assert_eq!(
+        log.matches("\"type\":\"get_messages\"").count(),
+        1,
+        "reuse the logged hydration boundary"
+    );
+    assert_eq!(
+        log.matches("\"type\":\"prompt\"").count(),
+        1,
+        "never replay the task"
+    );
+    assert!(!log.contains("Demi: your previous turn"));
+    // A second restart reconstructs exactly the same snapshot and merged chunks.
+    w.kill();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(
+        c.ok("transcript.get", json!({"id":id}))["entries"],
+        finished["entries"]
+    );
+}
+
+#[test]
 fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
     let mut w = World::new();
     w.start();
@@ -515,13 +659,24 @@ if '--mode' in args:
     def pump():
         for line in child.stdout: emit(line)
     thread=threading.Thread(target=pump); thread.start()
+    input_lock=threading.Lock()
+    def forward(line):
+        with input_lock: child.stdin.write(line); child.stdin.flush()
+    def preflight(line):
+        (home/('preflight-'+ident)).touch()
+        time.sleep(float(os.environ['DEMI_TEST_PREFLIGHT']))
+        forward(line)
     time.sleep(float(os.environ.get('DEMI_TEST_INPUT_DELAY','0')))
     for line in sys.stdin:
         r=json.loads(line)
         if r['type']=='get_messages':
             records=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
             emit(json.dumps({'type':'response','id':r.get('id'),'command':'get_messages','success':True,'data':{'messages':[r['message'] for r in records if r.get('type')=='message']}})+'\n')
-        else: child.stdin.write(line); child.stdin.flush()
+        elif r['type']=='prompt' and os.environ.get('DEMI_TEST_PREFLIGHT'):
+            # Like Pi RPC, await input/auth preflight independently of get_state.
+            # EOF disposes the runtime, rather than waiting for an unaccepted prompt.
+            threading.Thread(target=preflight,args=(line,),daemon=True).start()
+        else: forward(line)
     child.stdin.close(); child.wait(); thread.join()
 else:
     assert 'ZMX_SESSION' not in os.environ
@@ -531,12 +686,22 @@ else:
     with open(trace.parent/'shim.lock','a') as f: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
     target=pathlib.Path(os.environ.get('DEMI_TEST_DRIFT',str(session)))
     unsaved=os.environ.get('DEMI_TEST_UNSAVED')=='1'
-    with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(target),'previousSessionFile':str(session),'reason':'new' if unsaved else 'fork'})+'\n')
+    def trace_start(path, previous, reason):
+        with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(path),'previousSessionFile':str(previous),'reason':reason})+'\n')
+    trace_start(session, session, 'startup')
+    trace_start(target, session, 'new' if unsaved else 'fork')
     if not unsaved:
         target.parent.mkdir(parents=True,exist_ok=True)
         with open(target,'a') as f:
             for role,text in [('user','attached user'),('assistant','attached reply')]:
                 f.write(json.dumps({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
+    if os.environ.get('DEMI_TEST_UNSAVED_AFTER_DRIFT')=='1':
+        trace_start(home/'unsaved-new.jsonl', target, 'new')
+        # Ignore shutdowns, invalid/relative starts, and a torn final trace line.
+        with open(trace,'a') as f:
+            f.write(json.dumps({'event':'session_shutdown','at':0,'sessionFile':str(session),'reason':'shutdown'})+'\n')
+            f.write(json.dumps({'event':'session_start','at':0,'sessionFile':'relative.jsonl','reason':'new'})+'\n')
+            f.write('{"event":"session_start"\n')
     (home/('attached-'+ident)).touch()
     while not (home/('finish-'+ident)).exists(): time.sleep(.025)
 "#;

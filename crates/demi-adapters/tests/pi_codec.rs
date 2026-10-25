@@ -254,6 +254,114 @@ fn send_always_prompts_with_streaming_behavior() {
     );
 }
 
+fn state_request(c: &mut PiCodec) -> Value {
+    let (lines, _) = run(c, AgentCommand::GetState).unwrap();
+    let input: Value = serde_json::from_str(&lines[0]).unwrap();
+    json!({"type":"response","command":"get_state","id":input["id"],"success":true,
+        "data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}})
+}
+
+#[test]
+fn idle_requires_each_prompt_receipt_before_a_fresh_state_sample() {
+    for receipt in [
+        json!({"success":true,"data":{"disposition":"started"}}),
+        json!({"success":true,"data":{"disposition":"queued"}}),
+        json!({"success":true,"data":{"disposition":"handled"}}),
+        json!({"success":false,"error":"preflight rejected"}),
+    ] {
+        let mut c = codec();
+        c.decode_input(
+            br#"{"type":"prompt","id":"d1","message":"one"}"#,
+            Timestamp(1),
+        );
+        c.decode_input(
+            br#"{"type":"prompt","id":"d2","message":"two"}"#,
+            Timestamp(2),
+        );
+        let early_state = state_request(&mut c);
+        feed(
+            &mut c,
+            &[
+                early_state.clone(),
+                json!({"type":"agent_settled","aborted":false}),
+            ],
+        );
+        assert!(
+            c.is_busy(),
+            "idle/settlement must not discard pending preflight"
+        );
+        assert!(!c.idle_confirmed());
+        // Strangers, missing ids, and other commands are not receipts.
+        feed(
+            &mut c,
+            &[
+                json!({"type":"response","command":"prompt","id":"stranger","success":true}),
+                json!({"type":"response","command":"prompt","success":false}),
+                json!({"type":"response","command":"get_session_stats","id":"d1","success":true}),
+                json!({"type":"response","command":"prompt","id":"d1"}),
+            ],
+        );
+        assert!(c.is_busy());
+        let mut first = receipt.clone();
+        first["type"] = json!("response");
+        first["command"] = json!("prompt");
+        first["id"] = json!("d1");
+        feed(
+            &mut c,
+            &[first, json!({"type":"agent_settled","aborted":true})],
+        );
+        assert!(c.is_busy(), "second prompt still awaits a receipt");
+        let during_preflight = state_request(&mut c);
+        let mut second = receipt.clone();
+        second["type"] = json!("response");
+        second["command"] = json!("prompt");
+        second["id"] = json!("d2");
+        feed(&mut c, &[second, during_preflight, early_state]);
+        assert!(!c.is_busy());
+        assert!(
+            !c.idle_confirmed(),
+            "even a late state reply predating receipts is stale"
+        );
+        let fresh_state = state_request(&mut c);
+        feed(&mut c, &[fresh_state]);
+        assert!(c.idle_confirmed());
+    }
+}
+
+#[test]
+fn prompt_acceptance_is_not_run_completion() {
+    let mut c = codec();
+    c.decode_input(
+        br#"{"type":"prompt","id":"d1","message":"one"}"#,
+        Timestamp(1),
+    );
+    feed(
+        &mut c,
+        &[
+            json!({"type":"response","command":"prompt","id":"d1","success":true,"data":{"disposition":"started"}}),
+            json!({"type":"agent_start"}),
+        ],
+    );
+    assert!(c.is_busy());
+    let mut busy_state = state_request(&mut c);
+    busy_state["data"]["isStreaming"] = json!(true);
+    feed(&mut c, &[busy_state]);
+    assert!(!c.idle_confirmed());
+    assert!(c.is_busy());
+    feed(&mut c, &[json!({"type":"agent_settled","aborted":false})]);
+    assert!(!c.is_busy());
+    assert!(!c.idle_confirmed());
+    let idle = state_request(&mut c);
+    feed(&mut c, &[idle]);
+    assert!(c.idle_confirmed());
+    c.decode_input(
+        br#"{"type":"prompt","id":"d9","message":"next"}"#,
+        Timestamp(9),
+    );
+    assert!(!c.idle_confirmed());
+    assert!(c.is_busy());
+}
+
 #[test]
 fn an_abort_is_not_reported_as_an_error_but_a_real_failure_is() {
     let failed_turn = |aborted: bool| {
@@ -702,6 +810,26 @@ fn replaying_the_log_reproduces_the_live_events() {
         json!({"type": "agent_settled", "aborted": true}),
     );
 
+    // Another prompt can be in async input/auth preflight while Pi is idle.
+    // Restart must preserve it even across an unrelated settled record.
+    for line in live
+        .encode(&AgentCommand::Send {
+            text: "awaiting preflight".into(),
+            mode: SendMode::Auto,
+        })
+        .unwrap()
+    {
+        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(93)));
+        log.push((93, Rec::In(line)));
+    }
+    out(
+        &mut live,
+        &mut log,
+        &mut live_events,
+        94,
+        json!({"type":"agent_settled","aborted":false}),
+    );
+
     let mut replay = codec();
     let mut replayed = Vec::new();
     for (at, rec) in &log {
@@ -729,6 +857,12 @@ fn replaying_the_log_reproduces_the_live_events() {
         .collect();
     assert_eq!(closes, [CloseOutcome::Answered, CloseOutcome::Expired]);
     assert_eq!(replay.open_dialogs().count(), 0);
+    assert!(live.is_busy());
+    assert!(
+        replay.is_busy(),
+        "pending preflight survives replay and settlement"
+    );
+    assert!(!replay.idle_confirmed());
     // The replayed codec allocates after the ids the live one sent.
     assert_eq!(
         replay.encode(&AgentCommand::GetState).unwrap(),

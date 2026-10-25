@@ -38,10 +38,17 @@ handoff. Disconnecting that request does not cancel the persisted intent.
 ## Process and durability boundary
 
 The registry's additive `attach_leases` table retains every interval as JSON.
-Intent is committed before interrupt/EOF/zmx. A Pi `get_state` round trip is the
-release barrier after preceding stdin commands: a delayed stdout idle edge alone
-cannot prove that a just-sent prompt has finished. RPC stdout drains through the shim,
-then the child exits and the shim releases its lifetime lock before the TUI starts.
+Intent is committed before interrupt/EOF/zmx. Pi handles RPC commands
+asynchronously: `get_state` can report idle while a preceding prompt awaits an
+input handler or authentication. Every logged prompt must first receive its own
+correlated success/error receipt (`started`, `queued`, and `handled` all resolve
+preflight, not run completion). Neither an idle state response nor an unrelated
+`agent_settled` clears unresolved prompt IDs. Release then requires an idle
+`get_state` sample requested **after** those receipts and the last run edge;
+earlier outstanding samples are invalidated. A missing receipt retains the lease
+rather than discarding unaccepted work through EOF. RPC stdout drains through the
+shim, then the child exits and the shim releases its lifetime lock before the TUI
+starts.
 The daemon creates `zmx attach --labels demi_agent=ID NAME sh -c WRAPPER` with
 null stdin; every zmx call has private `ZMX_DIR` and removes inherited
 `ZMX_SESSION`. The host only attaches to the already-created session. No `zmx
@@ -69,7 +76,12 @@ On restart:
 - probe errors retain the lease. A failed create is retryable with begin. If its
   late-created session now exists, begin recovers that exact lease/name.
 - a daemon death during RPC return reconciles a surviving shim; otherwise it
-  leaves the agent parked for an explicit send/resume.
+  leaves the agent parked for an explicit send/resume;
+- after a completed attach, replay applies the logged hydration snapshot at its
+  original boundary, then all subsequent streaming deltas. Restart does **not**
+  request a redundant replacement snapshot: Pi's `get_messages` can omit an
+  unfinished assistant message and erase its already-replayed prefix. A genuine
+  new RPC launch still hydrates once.
 
 ## Pi bridge, session truth, and installation
 
@@ -84,8 +96,9 @@ The bridge only records session start/shutdown events. An inherited
 `DEMI_SESSION_TRACE_OWNER` PID marker keeps Pi-spawned children from polluting the
 parent's trace; daemon launch plans reset that marker. It obtains the active
 file from `ctx.sessionManager.getSessionFile()` (not an assumed event field).
-Last saved session_start wins, even outside Demi's session directory; an unsaved
-/new keeps the old ref. With no usable trace, fallback selects the newest saved
+Last usable saved session_start wins, even outside Demi's session directory;
+unsaved /new starts are skipped. Thus A → saved clone B → unsaved /new C returns
+to B, not A, and reports that the latest session was not saved. With no usable trace, fallback selects the newest saved
 message-bearing file modified since attach inside that agent's session dir and
 warns. Torn/malformed trace lines are ignored. Pi interprets the session tree;
 Demi never edits it. The small pure adapter API
@@ -97,6 +110,12 @@ same logged hydration responses, so attached turns survive daemon restarts.
 Overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` are JSON
 argv arrays; `DEMI_BRIDGE_PATH` selects an explicit hook. Empty command prefixes
 are refused by launchers. No real Pi was launched during implementation.
+
+Static contract check for the receipt fix: installed Pi 1.2.0
+`docs/{rpc,rpc-commands,json}.md`, `dist/modes/rpc/rpc-mode.js` (prompt response
+at preflight completion; independent `void handleInputLine` dispatch), and
+`dist/core/agent-session.js` (`prompt` awaits input/auth before `_startRun`).
+No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 

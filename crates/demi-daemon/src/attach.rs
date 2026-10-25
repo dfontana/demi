@@ -223,21 +223,35 @@ pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Re
     Ok(())
 }
 
-/// Trace includes switches outside Demi's session dir. A /new without a saved
-/// message leaves no file: keep the old reference. Malformed/torn tail is ignored.
+/// Trace includes switches outside Demi's session dir. Skip unsaved /new starts
+/// in favor of the last saved start, not necessarily the original reference.
+/// Malformed/torn tail is ignored.
 pub(crate) fn settle(lease: &Lease) -> (SessionRef, Option<String>) {
     let trace = std::fs::read_to_string(&lease.trace).unwrap_or_default();
-    let last = trace
+    let mut skipped_unsaved = false;
+    for r in trace
         .lines()
+        .rev()
         .filter_map(|l| serde_json::from_str::<SessionTraceRecord>(l).ok())
-        .rfind(|r| r.event == TraceEvent::SessionStart);
-    if let Some(r) = last {
-        if let Some(path) = r.session_file.filter(|p| p.is_absolute() && p.is_file()) {
-            let s = SessionRef::Pi { session_file: path };
-            let note = (s != lease.original)
-                .then(|| format!("session changed while attached: {}", r.reason));
-            return (s, note);
+        .filter(|r| r.event == TraceEvent::SessionStart)
+    {
+        let Some(path) = r.session_file.filter(|p| p.is_absolute() && p.is_file()) else {
+            skipped_unsaved = true;
+            continue;
+        };
+        let s = SessionRef::Pi { session_file: path };
+        let mut note =
+            (s != lease.original).then(|| format!("session changed while attached: {}", r.reason));
+        if skipped_unsaved {
+            let warning = "latest attached session was not saved; keeping last saved session";
+            note = Some(match note {
+                Some(n) => format!("{n}; {warning}"),
+                None => warning.into(),
+            });
         }
+        return (s, note);
+    }
+    if skipped_unsaved {
         return (
             lease.original.clone(),
             Some("attached session was not saved; keeping previous session".into()),

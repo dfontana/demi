@@ -539,9 +539,10 @@ impl Actor {
                         escalated: mode == StopMode::Kill,
                     });
                 }
-                if self.d.reg.lease(&self.id)?.is_some_and(|l| !l.active()) {
-                    self.write_cmd(AgentCommand::GetMessages).await?;
-                }
+                // A completed attach's get_messages response is already in
+                // this launch's log. Replay that snapshot at its original
+                // boundary, then append subsequent deltas. A fresh snapshot
+                // here can omit an in-flight assistant and erase its prefix.
                 return Ok(());
             }
             self.replay_until = u64::MAX;
@@ -656,8 +657,9 @@ impl Actor {
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
                         && !self.awaiting_input;
                     if (candidate || self.recovering_attach) && !self.attach_closed {
-                        // Stdout can lag a prompt already in stdin. A get_state
-                        // round trip after those writes is the release barrier.
+                        // Pi handles commands concurrently: get_state can be
+                        // idle during prompt input/auth preflight. Require all
+                        // correlated prompt receipts, then a fresh idle sample.
                         let confirmed = self
                             .codec
                             .as_ref()

@@ -103,8 +103,11 @@ pub struct PiCodec {
     dialogs: BTreeMap<String, Dialog>,
     status: Option<(RunStatus, Option<String>)>,
     running: bool,
-    /// Prompts already written, but not yet settled (agent_start can lag stdin).
+    /// Prompts written but not yet acknowledged by their correlated receipt.
+    /// Input handlers/auth can await while Pi still reports idle.
     pending_prompts: HashSet<String>,
+    /// State requests written after all prompt receipts and the last run edge.
+    idle_checks: HashSet<String>,
     idle_confirmed: bool,
     /// An assistant error held until `agent_settled` says whether it was an abort.
     pending_error: Option<String>,
@@ -161,6 +164,7 @@ impl PiCodec {
             status: None,
             running: false,
             pending_prompts: HashSet::new(),
+            idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_error: None,
             model: None,
@@ -175,8 +179,8 @@ impl PiCodec {
         self.running || !self.pending_prompts.is_empty()
     }
 
-    /// A get_state round trip after all preceding stdin commands observed idle.
-    /// This is stronger than a possibly delayed agent_settled stdout record.
+    /// An idle state sample requested after every outstanding prompt receipt.
+    /// get_state alone is NOT a barrier: Pi handles RPC commands asynchronously.
     pub fn idle_confirmed(&self) -> bool {
         self.idle_confirmed
     }
@@ -252,6 +256,8 @@ impl PiCodec {
         }
         self.running = false;
         self.pending_prompts.clear();
+        self.idle_checks.clear();
+        self.idle_confirmed = false;
         self.pending_error = None;
         events_only(out)
     }
@@ -305,7 +311,14 @@ impl PiCodec {
             && let Some(id) = r["id"].as_str()
         {
             self.idle_confirmed = false;
+            self.idle_checks.clear();
             self.pending_prompts.insert(id.to_owned());
+        }
+        if r["type"] == "get_state"
+            && self.pending_prompts.is_empty()
+            && let Some(id) = r["id"].as_str()
+        {
+            self.idle_checks.insert(id.to_owned());
         }
         if r["type"] == "extension_ui_response"
             && let Some(native) = r["id"].as_str()
@@ -368,13 +381,16 @@ impl PiCodec {
         match s("type").unwrap_or_default() {
             "agent_start" => {
                 self.idle_confirmed = false;
+                self.idle_checks.clear();
                 self.running = true;
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_settled" => {
                 self.idle_confirmed = false;
                 self.running = false;
-                self.pending_prompts.clear();
+                self.idle_checks.clear();
+                // Settlements have no prompt id: another prompt can still be
+                // awaiting input/auth preflight, outside this settled run.
                 let aborted = r["aborted"].as_bool().unwrap_or(false);
                 if let Some(e) = self.pending_error.take()
                     && !aborted
@@ -435,20 +451,27 @@ impl PiCodec {
             "extension_ui_request" => self.ui_request(r, at, out),
             "response" => {
                 if r["command"] == "get_state" {
-                    self.idle_confirmed = r["success"] == true
+                    self.idle_confirmed = r["id"]
+                        .as_str()
+                        .is_some_and(|id| self.idle_checks.remove(id))
+                        && self.pending_prompts.is_empty()
+                        && r["success"] == true
                         && r["data"]["isStreaming"] == false
                         && r["data"]["isCompacting"] != true
                         && r["data"]["pendingMessageCount"].as_u64().unwrap_or(0) == 0;
                     if self.idle_confirmed {
                         self.running = false;
-                        self.pending_prompts.clear();
                     }
                 }
                 if r["command"] == "prompt"
-                    && (r["success"] == false || r["data"]["disposition"] == "handled")
+                    && r["success"].is_boolean()
                     && let Some(id) = r["id"].as_str()
+                    && self.pending_prompts.remove(id)
                 {
-                    self.pending_prompts.remove(id);
+                    // Both acceptance (started/queued/handled) and rejection
+                    // resolve preflight. Neither proves the whole session idle.
+                    self.idle_confirmed = false;
+                    self.idle_checks.clear();
                 }
                 self.response(r, at, out);
             }
