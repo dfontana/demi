@@ -1,11 +1,13 @@
 //! A blocking JSON-RPC client for `demid.sock`, with daemon auto-start
 //! (DESIGN §5 Start race and version skew).
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use demi_daemon::paths::Paths;
@@ -13,24 +15,58 @@ use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::RpcError;
 use demi_protocol::ids::AgentId;
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 
 const START_WAIT: Duration = Duration::from_secs(10);
+const START_LOCK_WAIT: Duration = Duration::from_secs(10);
+const START_POLL: Duration = Duration::from_millis(20);
+const CHILD_CLEANUP_WAIT: Duration = Duration::from_secs(1);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+// attach.begin waits for the worker to settle by design. Keep that operation
+// usable for a long-running turn rather than applying the ordinary RPC limit.
+// This is a safety ceiling, not a retry: after it expires, the caller must
+// inspect attach status before trying again because the intent may have stuck.
+const ATTACH_BEGIN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone, Copy)]
+struct RpcTimeouts {
+    call: Duration,
+    attach_begin: Duration,
+}
+
+impl Default for RpcTimeouts {
+    fn default() -> Self {
+        Self {
+            call: CALL_TIMEOUT,
+            attach_begin: ATTACH_BEGIN_TIMEOUT,
+        }
+    }
+}
 
 pub struct Client {
-    r: BufReader<UnixStream>,
+    r: UnixStream,
     w: UnixStream,
+    read_buf: Vec<u8>,
     next: u64,
+    timeouts: RpcTimeouts,
+    poisoned: bool,
 }
 
 impl Client {
     fn open(paths: &Paths) -> std::io::Result<Client> {
-        let s = UnixStream::connect(paths.socket())?;
+        Self::from_stream(UnixStream::connect(paths.socket())?, RpcTimeouts::default())
+    }
+
+    fn from_stream(stream: UnixStream, timeouts: RpcTimeouts) -> io::Result<Client> {
         Ok(Client {
-            w: s.try_clone()?,
-            r: BufReader::new(s),
+            w: stream.try_clone()?,
+            r: stream,
+            read_buf: Vec::new(),
             next: 0,
+            timeouts,
+            poisoned: false,
         })
     }
 
@@ -66,8 +102,13 @@ impl Client {
         })
     }
 
+    /// This RPC intentionally has a much longer deadline than ordinary
+    /// calls: the daemon may persist the lease intent and then wait for an
+    /// active turn to settle. A timeout leaves the outcome ambiguous, so this
+    /// client fails closed and never retries the mutation automatically.
     pub fn attach_begin(&mut self, id: &AgentId, force: bool) -> Result<Value> {
-        self.call("attach.begin", json!({"id": id, "force": force}))
+        let timeout = self.timeouts.attach_begin;
+        self.call_with_timeout("attach.begin", json!({"id": id, "force": force}), timeout)
     }
 
     pub fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> Result<Value> {
@@ -75,18 +116,50 @@ impl Client {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.next += 1;
+        let timeout = self.timeouts.call;
+        self.call_with_timeout(method, params, timeout)
+    }
+
+    fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        if self.poisoned {
+            return Err("demid connection is unusable after a transport failure".into());
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| "demid RPC request id exhausted".to_owned())?;
         let id = self.next;
+        // Start the deadline before serialization too, so a large request
+        // cannot silently make the nominal transport bound meaningless.
+        let deadline = Instant::now() + timeout;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.w
-            .write_all(format!("{req}\n").as_bytes())
-            .map_err(ctx("send"))?;
+        let mut bytes = serde_json::to_vec(&req).map_err(ctx("encode request"))?;
+        bytes.push(b'\n');
+        if let Err(error) = write_until(&mut self.w, &bytes, deadline) {
+            return Err(self.transport_error("send", method, timeout, error));
+        }
+
         loop {
-            let mut line = String::new();
-            if self.r.read_line(&mut line).map_err(ctx("receive"))? == 0 {
-                return Err("demid closed the connection".into());
-            }
-            let v: Value = serde_json::from_str(&line).map_err(ctx("bad reply"))?;
+            let line = match self.read_line_until(deadline) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.close();
+                    return Err("demid closed the connection".into());
+                }
+                Err(error) => return Err(self.transport_error("receive", method, timeout, error)),
+            };
+            let v: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(error) => {
+                    self.close();
+                    return Err(format!("bad reply: {error}"));
+                }
+            };
             // Notifications are for subscribers; the CLI doesn't subscribe.
             if v["id"] != id {
                 continue;
@@ -98,6 +171,103 @@ impl Client {
             return Ok(v["result"].clone());
         }
     }
+
+    fn read_line_until(&mut self, deadline: Instant) -> io::Result<Option<String>> {
+        loop {
+            if let Some(end) = self.read_buf.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.read_buf.drain(..=end).collect();
+                line.pop(); // LF framing; serde_json accepts a preceding CR as whitespace.
+                return String::from_utf8(line)
+                    .map(Some)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+
+            let remaining = remaining(deadline)?;
+            self.r.set_read_timeout(Some(remaining))?;
+            let mut chunk = [0_u8; 8192];
+            match self.r.read(&mut chunk) {
+                Ok(0) if self.read_buf.is_empty() => return Ok(None),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "demid closed during a partial reply",
+                    ));
+                }
+                Ok(count) => self.read_buf.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn transport_error(
+        &mut self,
+        action: &str,
+        method: &str,
+        timeout: Duration,
+        error: io::Error,
+    ) -> String {
+        self.close();
+        if is_timeout(&error) {
+            format!(
+                "demid RPC timeout while {action} {method} after {}; outcome may be unknown; connection closed and request not retried",
+                format_duration(timeout)
+            )
+        } else {
+            format!("{action}: {error}")
+        }
+    }
+
+    fn close(&mut self) {
+        self.poisoned = true;
+        let _ = self.r.shutdown(Shutdown::Both);
+        let _ = self.w.shutdown(Shutdown::Both);
+    }
+}
+
+fn write_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let duration = deadline.saturating_duration_since(Instant::now());
+    if duration.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "RPC deadline elapsed",
+        ))
+    } else {
+        Ok(duration)
+    }
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() >= 1 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+enum StartLock {
+    Connected(Client),
+    Acquired(Flock<File>),
 }
 
 fn start(paths: &Paths) -> Result<Client> {
@@ -109,13 +279,16 @@ fn start(paths: &Paths) -> Result<Client> {
         .mode(0o600)
         .open(paths.runtime.join("start.lock"))
         .map_err(ctx("start.lock"))?;
-    let _lock =
-        Flock::lock(f, FlockArg::LockExclusive).map_err(|(_, e)| format!("start.lock: {e}"))?;
+    let _lock = match acquire_start_lock(paths, f, START_LOCK_WAIT)? {
+        StartLock::Connected(client) => return Ok(client),
+        StartLock::Acquired(lock) => lock,
+    };
+
     // Another client may have started it while we waited for the lock.
     if let Ok(c) = Client::open(paths) {
         return Ok(c);
     }
-    std::fs::create_dir_all(&paths.state).map_err(ctx("state dir"))?;
+    fs::create_dir_all(&paths.state).map_err(ctx("state dir"))?;
     let log_path = paths.state.join("demid.log");
     let log = OpenOptions::new()
         .create(true)
@@ -131,24 +304,333 @@ fn start(paths: &Paths) -> Result<Client> {
         .stderr(log)
         .spawn()
         .map_err(ctx("start demid"))?;
-    let end = Instant::now() + START_WAIT;
-    while Instant::now() < end {
-        if let Ok(c) = Client::open(paths) {
-            return Ok(c);
+    wait_for_daemon(paths, &mut child, &log_path, START_WAIT)
+}
+
+fn acquire_start_lock(paths: &Paths, mut file: File, timeout: Duration) -> Result<StartLock> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // If the lock owner has already started the daemon, don't make this
+        // caller wait for the owner's eventual lock release.
+        if let Ok(client) = Client::open(paths) {
+            return Ok(StartLock::Connected(client));
         }
-        if let Ok(Some(st)) = child.try_wait() {
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail: Vec<&str> = tail.lines().rev().take(5).collect();
-            return Err(format!(
-                "demid exited ({st}): {}",
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-            ));
+
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => return Ok(StartLock::Acquired(lock)),
+            Err((returned_file, error)) => {
+                file = returned_file;
+                if error != Errno::EWOULDBLOCK {
+                    return Err(format!("start.lock: {error}"));
+                }
+                let delay = deadline.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    return Err(format!(
+                        "timed out waiting for start.lock after {}",
+                        format_duration(timeout)
+                    ));
+                }
+                thread::sleep(delay.min(START_POLL));
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_daemon(
+    paths: &Paths,
+    child: &mut Child,
+    log_path: &std::path::Path,
+    timeout: Duration,
+) -> Result<Client> {
+    let deadline = Instant::now() + timeout;
+    let mut child_status = None;
+    loop {
+        if let Ok(client) = Client::open(paths) {
+            return Ok(client);
+        }
+
+        if child_status.is_none() {
+            child_status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    stop_child(child);
+                    return Err(ctx("wait for demid")(error));
+                }
+            };
+        }
+        // A separately launched daemon can hold demid.lock briefly before
+        // binding its socket. Let that daemon finish instead of reporting the
+        // startup child's expected "already running" exit as a failure.
+        if child_status.is_some() && !daemon_lock_held(paths) {
+            if let Ok(client) = Client::open(paths) {
+                return Ok(client);
+            }
+            return Err(startup_exit_error(child_status.expect("checked"), log_path));
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(START_POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+
+    // The final probe closes the race with a daemon that bound its socket at
+    // the deadline. Never kill a process that is reachable as demid.
+    if let Ok(client) = Client::open(paths) {
+        return Ok(client);
+    }
+    if child_status.is_none() {
+        stop_child(child);
     }
     Err(format!(
-        "demid did not start within {}s; see {}",
-        START_WAIT.as_secs(),
+        "demid did not start within {}; see {}",
+        format_duration(timeout),
         log_path.display()
     ))
+}
+
+fn daemon_lock_held(paths: &Paths) -> bool {
+    let Ok(file) = OpenOptions::new().write(true).open(paths.lock()) else {
+        return false;
+    };
+    matches!(
+        Flock::lock(file, FlockArg::LockExclusiveNonblock),
+        Err((_, error)) if error == Errno::EWOULDBLOCK
+    )
+}
+
+fn stop_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + CHILD_CLEANUP_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) | Err(_) if Instant::now() < deadline => {
+                thread::sleep(START_POLL.min(deadline.saturating_duration_since(Instant::now())));
+            }
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+fn startup_exit_error(status: std::process::ExitStatus, log_path: &std::path::Path) -> String {
+    let tail = fs::read_to_string(log_path).unwrap_or_default();
+    let tail: Vec<&str> = tail.lines().rev().take(5).collect();
+    format!(
+        "demid exited ({status}): {}",
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use tempfile::TempDir;
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(100);
+
+    fn paths(tmp: &TempDir) -> Paths {
+        Paths {
+            runtime: tmp.path().join("runtime"),
+            state: tmp.path().join("state"),
+            data: tmp.path().join("data"),
+        }
+    }
+
+    fn deadlines() -> RpcTimeouts {
+        RpcTimeouts {
+            call: TEST_TIMEOUT,
+            attach_begin: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn no_hello_reply_times_out_and_closes_the_partial_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let (request_seen_tx, request_seen_rx) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while byte[0] != b'\n' {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            request_seen_tx.send(request).unwrap();
+            // Simulate a daemon that accepted hello but never replied. It
+            // tries a late response only after the caller has timed out.
+            thread::sleep(Duration::from_millis(150));
+            let _ = stream.write_all(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+            let _ = stream.write_all(b"\n");
+        });
+
+        let mut client =
+            Client::from_stream(UnixStream::connect(paths.socket()).unwrap(), deadlines()).unwrap();
+        let began = Instant::now();
+        let error = client.hello().unwrap_err();
+        let elapsed = began.elapsed();
+        assert!(error.contains("RPC timeout"), "{error}");
+        assert!(error.contains("outcome may be unknown"), "{error}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert!(client.poisoned);
+        assert!(
+            client
+                .call("daemon.status", json!({}))
+                .unwrap_err()
+                .contains("unusable")
+        );
+        let request = request_seen_rx.recv().unwrap();
+        assert!(
+            String::from_utf8(request)
+                .unwrap()
+                .contains("\"method\":\"hello\"")
+        );
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn attach_begin_uses_its_long_wait_policy() {
+        let (client_stream, mut daemon_stream) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || {
+            let mut byte = [0];
+            while byte[0] != b'\n' {
+                daemon_stream.read_exact(&mut byte).unwrap();
+            }
+            thread::sleep(Duration::from_millis(150));
+            daemon_stream
+                .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"leaseId":"lease"}}"#)
+                .unwrap();
+            daemon_stream.write_all(b"\n").unwrap();
+        });
+        let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
+        let began = Instant::now();
+        let result = client.attach_begin(&AgentId::from("agent"), false).unwrap();
+        assert_eq!(result["leaseId"], "lease");
+        assert!(began.elapsed() > TEST_TIMEOUT);
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_large_write_times_out_and_does_not_retry() {
+        let (client_stream, _peer) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
+        let payload = "x".repeat(8 * 1024 * 1024);
+        let began = Instant::now();
+        let error = client
+            .call("large", json!({"payload": payload}))
+            .unwrap_err();
+        let elapsed = began.elapsed();
+        assert!(error.contains("RPC timeout"), "{error}");
+        assert!(error.contains("send large"), "{error}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(client.poisoned);
+        assert!(
+            client
+                .call("large", json!({}))
+                .unwrap_err()
+                .contains("unusable")
+        );
+    }
+
+    #[test]
+    fn held_start_lock_times_out_with_temporary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let lock_path = paths.runtime.join("start.lock");
+        let holder_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        let _holder = Flock::lock(holder_file, FlockArg::LockExclusiveNonblock).unwrap();
+        let contender = OpenOptions::new()
+            .write(true)
+            .open(paths.runtime.join("start.lock"))
+            .unwrap();
+
+        let began = Instant::now();
+        let error = match acquire_start_lock(&paths, contender, TEST_TIMEOUT) {
+            Ok(_) => panic!("start lock unexpectedly acquired"),
+            Err(error) => error,
+        };
+        let elapsed = began.elapsed();
+        assert!(
+            error.contains("timed out waiting for start.lock"),
+            "{error}"
+        );
+        assert!(elapsed >= TEST_TIMEOUT, "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn timed_out_startup_kills_and_reaps_its_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let error = match wait_for_daemon(
+            &paths,
+            &mut child,
+            &tmp.path().join("demid.log"),
+            TEST_TIMEOUT,
+        ) {
+            Ok(_) => panic!("unexpected daemon startup"),
+            Err(error) => error,
+        };
+        assert!(error.contains("did not start"), "{error}");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "startup child was not reaped"
+        );
+    }
+
+    #[test]
+    fn reachable_daemon_is_not_killed_during_startup_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+        });
+        let mut child = Command::new("sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let client =
+            wait_for_daemon(&paths, &mut child, &PathBuf::from("unused"), TEST_TIMEOUT).unwrap();
+        drop(client);
+        accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        daemon.join().unwrap();
+        // wait_for_daemon intentionally leaves the child alone once a daemon
+        // socket is reachable; clean up this test's fake child explicitly.
+        stop_child(&mut child);
+        assert!(child.try_wait().unwrap().is_some());
+    }
 }
