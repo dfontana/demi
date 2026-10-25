@@ -9,7 +9,7 @@ use demi_protocol::attach::{SessionTraceRecord, TraceEvent};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
 
-use super::{Decoded, PiCodec, hydrate_messages, session_has_messages};
+use super::{Decoded, PiCodec, entry_tail, hydrate_entries, session_has_messages};
 use crate::command::AgentCommand;
 use crate::driver::{Drift, Driver, Harness, Idle, Launch, Output};
 
@@ -120,11 +120,19 @@ impl Harness for PiHarness {
             codec: PiCodec::new(agent.clone(), launch, agent.0.clone(), cwd.clone()),
             agent,
             cwd,
+            hydrating: None,
         })
     }
 
     fn settle(&self, d: &Drift) -> (SessionRef, Option<String>) {
         settle(d)
+    }
+
+    fn entry_tail(&self, session: &SessionRef) -> Option<String> {
+        let SessionRef::Pi { session_file } = session else {
+            return None;
+        };
+        entry_tail(&std::fs::read(session_file).ok()?)
     }
 }
 
@@ -132,6 +140,8 @@ pub struct PiDriver {
     codec: PiCodec,
     agent: AgentId,
     cwd: PathBuf,
+    /// The `since` of the logged `get_entries` awaiting its answer.
+    hydrating: Option<Option<String>>,
 }
 
 impl Driver for PiDriver {
@@ -145,11 +155,20 @@ impl Driver for PiDriver {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::Response(r) if r.command == "get_state" => out.push(Output::Probed),
-                Decoded::Response(r) if r.command == "get_messages" => {
+                Decoded::Response(r) if r.command == "get_entries" => {
+                    let Some(since) = self.hydrating.take() else {
+                        continue;
+                    };
                     out.push(Output::Hydrated(if r.success {
-                        hydrate_messages(self.agent.clone(), 0, &self.cwd, &r.data, at)
+                        hydrate_entries(
+                            self.agent.clone(),
+                            &self.cwd,
+                            &r.data,
+                            since.as_deref(),
+                            at,
+                        )
                     } else {
-                        Err(r.error.unwrap_or_else(|| "get_messages refused".into()))
+                        Err(r.error.unwrap_or_else(|| "get_entries refused".into()))
                     }));
                 }
                 Decoded::Response(_) => {}
@@ -159,6 +178,11 @@ impl Driver for PiDriver {
     }
 
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
+        if let Ok(r) = serde_json::from_slice::<serde_json::Value>(line)
+            && r["type"] == "get_entries"
+        {
+            self.hydrating = Some(r["since"].as_str().map(str::to_owned));
+        }
         self.codec.decode_input(line, at)
     }
 
@@ -312,6 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn hydration_since_comes_from_the_logged_request() {
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        let input = d
+            .encode(&AgentCommand::Hydrate {
+                since: Some("leaf".into()),
+            })
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            serde_json::json!({"id":"d1","type":"get_entries","since":"leaf"})
+        );
+        let reply = serde_json::json!({"type":"response","command":"get_entries","id":"d1","success":true,
+            "data":{"entries":[{"type":"message","id":"new","parentId":"leaf","message":{"role":"user","content":"attached"}}],"leafId":"new"}}).to_string();
+        // Unrequested answers are ignored; the logged request arms one.
+        assert!(d.decode(reply.as_bytes(), Timestamp(2)).is_empty());
+        d.decode_input(input.as_bytes(), Timestamp(1));
+        let out = d.decode(reply.as_bytes(), Timestamp(2));
+        assert!(matches!(&out[..], [Output::Hydrated(Ok(h))] if !h.reset && h.entries.len() == 1));
+        assert!(d.decode(reply.as_bytes(), Timestamp(2)).is_empty());
+    }
+
+    #[test]
     fn responses_become_probe_and_hydration_outputs() {
         let h = harness(Path::new("/nonexistent"));
         let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
@@ -333,10 +381,12 @@ mod tests {
         assert_eq!(d.decode(reply.as_bytes(), Timestamp(2)), [Output::Probed]);
         assert_eq!(d.idle(), Idle::Confirmed);
 
-        let refused = r#"{"type":"response","id":"d2","command":"get_messages","success":false,"error":"no"}"#;
+        let request = d.encode(&AgentCommand::Hydrate { since: None }).unwrap();
+        d.decode_input(request[0].as_bytes(), Timestamp(2));
+        let refused = r#"{"type":"response","id":"d2","command":"get_entries","success":false,"error":"Entry not found: x"}"#;
         assert_eq!(
             d.decode(refused.as_bytes(), Timestamp(3)).last(),
-            Some(&Output::Hydrated(Err("no".into())))
+            Some(&Output::Hydrated(Err("Entry not found: x".into())))
         );
     }
 }

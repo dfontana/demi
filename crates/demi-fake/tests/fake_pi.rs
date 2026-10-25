@@ -15,6 +15,46 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_demi-fake-pi");
 
+#[test]
+fn entries_keep_branches_and_compaction_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let records = [
+        json!({"type":"session","id":"s","version":3}),
+        json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"original"}}),
+        json!({"type":"message","id":"abandoned","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"abandoned"}]}}),
+        json!({"type":"message","id":"branch","parentId":"u","message":{"role":"user","content":"active"}}),
+    ];
+    std::fs::write(
+        &path,
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let mut f = Fake::start(Some(&path), None);
+    f.send(json!({"id":"e","type":"get_entries","since":"u"}));
+    let data = f.response("e")["data"].clone();
+    assert_eq!(data["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(data["leafId"], "branch");
+    f.send(json!({"id":"bad","type":"get_entries","since":"missing"}));
+    assert_eq!(f.response("bad")["error"], "Entry not found: missing");
+    f.send(json!({"id":"c","type":"compact"}));
+    f.response("c");
+    f.send(json!({"id":"raw","type":"get_entries"}));
+    let raw = f.response("raw")["data"].clone();
+    assert_eq!(raw["entries"].as_array().unwrap().len(), 4);
+    assert!(raw.to_string().contains("original"));
+    assert_eq!(f.close(), 0);
+    let mut reopened = Fake::start(Some(&path), None);
+    reopened.send(json!({"id":"again","type":"get_entries"}));
+    assert_eq!(reopened.response("again")["data"], raw);
+    assert_eq!(reopened.close(), 0);
+}
+
 struct Fake {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -314,7 +354,10 @@ fn dialog_timeout_compaction_and_unknown_commands() {
     f.send(json!({"id": "c", "type": "compact"}));
     f.until("compaction", |v| v["type"] == "compaction_end");
     // The response carries the result, so it follows compaction_end.
-    assert_eq!(f.response("c")["data"]["firstKeptEntryId"], "e1");
+    let kept = f.response("c")["data"]["firstKeptEntryId"].clone();
+    f.send(json!({"id":"entries", "type":"get_entries"}));
+    let entries = f.response("entries")["data"]["entries"].clone();
+    assert!(entries.as_array().unwrap().iter().any(|e| e["id"] == kept));
 
     f.send(json!({"id": "u", "type": "frobnicate"}));
     assert_eq!(f.response("u")["success"], false);

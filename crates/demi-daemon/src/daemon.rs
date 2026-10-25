@@ -428,6 +428,9 @@ mod history_tests {
         fn settle(&self, _: &Drift) -> (SessionRef, Option<String>) {
             panic!("unexpected settle")
         }
+        fn entry_tail(&self, _: &SessionRef) -> Option<String> {
+            panic!("unexpected entry tail")
+        }
     }
 
     fn daemon(dir: &Path) -> Arc<Daemon> {

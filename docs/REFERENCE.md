@@ -35,6 +35,25 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 | Commands | `get_commands` → extension commands, prompt templates and skills (15 with the owner's defaults, 7 with `--no-extensions` [L]). Run one with `prompt "/name"`. Built-in TUI commands are unavailable. |
 | Session | `new_session {parentSession?}`, `switch_session`, `fork`, `clone`, `set_session_name`, `export_html` |
 
+**Entry hydration (static check, ticket 17; not a new live observation).**
+Installed Pi 1.2.0 `docs/rpc-commands.md` (`get_entries`),
+`docs/{session-format,message-types,sessions,compaction}.md`,
+`dist/modes/rpc/{rpc-mode.js,rpc-types.d.ts}`, and
+`dist/core/session-manager.js` agree:
+- `get_entries{since?: string}` → `{entries: SessionEntry[], leafId: string|null}`.
+  Entries exclude the header and retain append order, including abandoned
+  branches and messages before compaction. `leafId` is independent of that order.
+- `since` is exclusive: the handler finds its id in `getEntries()` and returns
+  `slice(index + 1)`. Unknown id fails with `Entry not found: <id>`; it does not
+  silently fall back to all entries. There is no `limit`/reverse query.
+- `getBranch()` walks raw `parentId`s to the root; context projection is a
+  different API, honoring compaction and `context_edit`. A raw compaction entry
+  has `summary`, `firstKeptEntryId`, `tokensBefore`; it does not delete history.
+- Entry timestamps are ISO strings; nested message timestamps are Unix ms.
+- Every append moves the leaf to the new entry (`session-manager.js`), and
+  loading a session sets the leaf to the last entry. Navigation alone
+  (`branch`/`resetLeaf`, `/tree`) is not saved.
+
 **Events**
 - `message_update`, whose `assistantMessageEvent` carries `text_delta`, `thinking_delta`, `toolcall_delta`, and so on.
 - Tool execution start, update and end.

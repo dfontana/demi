@@ -28,6 +28,9 @@ pub enum AgentCommand {
     GetState,
     GetStats,
     GetCommands,
-    /// The session's transcript from the harness, answered as `Output::Hydrated`.
-    Hydrate,
+    /// Display history after an attach, answered as `Output::Hydrated`:
+    /// entries after `since` are appended; with no `since`, a full read resets.
+    Hydrate {
+        since: Option<String>,
+    },
 }

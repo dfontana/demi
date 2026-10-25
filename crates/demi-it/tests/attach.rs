@@ -546,7 +546,7 @@ fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
     let log =
         fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
     assert_eq!(
-        log.matches("\"type\":\"get_messages\"").count(),
+        log.matches("\"type\":\"get_entries\"").count(),
         1,
         "reuse the logged hydration boundary"
     );
@@ -695,10 +695,7 @@ if '--mode' in args:
     time.sleep(float(os.environ.get('DEMI_TEST_INPUT_DELAY','0')))
     for line in sys.stdin:
         r=json.loads(line)
-        if r['type']=='get_messages':
-            records=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
-            emit(json.dumps({'type':'response','id':r.get('id'),'command':'get_messages','success':True,'data':{'messages':[r['message'] for r in records if r.get('type')=='message']}})+'\n')
-        elif r['type']=='prompt' and os.environ.get('DEMI_TEST_PREFLIGHT'):
+        if r['type']=='prompt' and os.environ.get('DEMI_TEST_PREFLIGHT'):
             # Like Pi RPC, await input/auth preflight independently of get_state.
             # EOF disposes the runtime, rather than waiting for an unaccepted prompt.
             threading.Thread(target=preflight,args=(line,),daemon=True).start()
@@ -718,9 +715,14 @@ else:
     trace_start(target, session, 'new' if unsaved else 'fork')
     if not unsaved:
         target.parent.mkdir(parents=True,exist_ok=True)
+        records=[json.loads(l) for l in target.read_text().splitlines()] if target.exists() else []
+        parent=next((r['id'] for r in reversed(records) if r.get('type')!='session'),None)
         with open(target,'a') as f:
+            if not records: f.write(json.dumps({'type':'session','version':3,'id':'interactive','timestamp':'2026-01-01T00:00:00.000Z'})+'\n')
             for role,text in [('user','attached user'),('assistant','attached reply')]:
-                f.write(json.dumps({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
+                ident_entry=str(time.time_ns())
+                f.write(json.dumps({'type':'message','id':ident_entry,'parentId':parent,'timestamp':'2026-01-01T00:00:00.000Z','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
+                parent=ident_entry
     if os.environ.get('DEMI_TEST_UNSAVED_AFTER_DRIFT')=='1':
         trace_start(home/'unsaved-new.jsonl', target, 'new')
         # Ignore shutdowns, invalid/relative starts, and a torn final trace line.

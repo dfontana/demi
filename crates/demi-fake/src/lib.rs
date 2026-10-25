@@ -11,6 +11,8 @@
 //! - `clear_queue` returns the cleared texts;
 //! - the session file (`--session`) is written once the first user message
 //!   completes;
+//! - `get_entries{since?}` returns append-order entries plus the leaf; an
+//!   unknown `since` fails, and reopening `--session` loads the saved entries;
 //! - stdin EOF exits 0.
 //!
 //! Turns come from `$DEMI_FAKE_SCRIPT` (JSONL, one [`Turn`] per prompt), or
@@ -77,6 +79,9 @@ struct State {
     follow_up: VecDeque<String>,
     dialogs: HashMap<String, oneshot::Sender<Value>>,
     messages: Vec<Value>,
+    /// The session's append-only entries; `messages` are just the messages.
+    entries: Vec<Value>,
+    leaf: Option<String>,
     script: VecDeque<Turn>,
     session_file: Option<PathBuf>,
     session_written: bool,
@@ -129,6 +134,18 @@ fn queue_update(st: &State) {
 }
 
 fn append_session(st: &mut State, message: &Value) {
+    st.messages.push(message.clone());
+    append_entry(st, json!({"type":"message", "message":message}));
+}
+
+fn append_entry(st: &mut State, mut entry: Value) {
+    let id = format!("e{}", st.entries.len() + 1);
+    entry["id"] = json!(id);
+    entry["parentId"] = json!(st.leaf);
+    // Entry timestamps are ISO strings; nested message timestamps are Unix ms.
+    entry["timestamp"] = json!("2026-01-01T00:00:00.000Z");
+    st.leaf = Some(id);
+    st.entries.push(entry.clone());
     let Some(path) = st.session_file.clone() else {
         return;
     };
@@ -139,12 +156,12 @@ fn append_session(st: &mut State, message: &Value) {
             let _ = std::fs::create_dir_all(dir);
         }
         lines.push_str(
-            &json!({"type": "session", "version": 3, "id": "fake-session", "timestamp": now_ms()})
+            &json!({"type": "session", "version": 3, "id": "fake-session", "timestamp": "2026-01-01T00:00:00.000Z"})
                 .to_string(),
         );
         lines.push('\n');
     }
-    lines.push_str(&json!({"type": "message", "message": message}).to_string());
+    lines.push_str(&entry.to_string());
     lines.push('\n');
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -153,6 +170,32 @@ fn append_session(st: &mut State, message: &Value) {
     if let Ok(mut f) = file {
         let _ = f.write_all(lines.as_bytes());
     }
+}
+
+/// Reopening selects the last persisted entry, as Pi's SessionManager does.
+fn load_session(st: &mut State) {
+    let text = st
+        .session_file
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    st.session_written = !text.is_empty();
+    st.entries = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] != "session" && e["id"].is_string())
+        .collect();
+    st.leaf = st
+        .entries
+        .last()
+        .and_then(|e| e["id"].as_str())
+        .map(str::to_owned);
+    st.messages = st
+        .entries
+        .iter()
+        .filter(|e| e["type"] == "message")
+        .map(|e| e["message"].clone())
+        .collect();
 }
 
 /// Sleeps unless the run is aborted first. Returns false when aborted.
@@ -217,7 +260,6 @@ fn user_message(s: &mut State, text: &str) {
     out(json!({"type": "message_start", "message": user}));
     out(json!({"type": "message_end", "message": user}));
     s.input_tokens += text.len() as u64;
-    s.messages.push(user.clone());
     append_session(s, &user);
 }
 
@@ -257,7 +299,7 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
             json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_end", "contentIndex": 0, "toolCall": call}}),
         );
         out(json!({"type": "message_end", "message": assistant}));
-        st.borrow_mut().messages.push(assistant);
+        append_session(&mut st.borrow_mut(), &assistant);
         out(
             json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool.name, "args": tool.args}),
         );
@@ -276,7 +318,7 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
             json!({"type": "tool_execution_end", "toolCallId": id, "toolName": tool.name, "result": res, "isError": is_error}),
         );
         let tool_msg = json!({"role": "toolResult", "toolCallId": id, "toolName": tool.name, "content": res["content"], "isError": is_error});
-        st.borrow_mut().messages.push(tool_msg);
+        append_session(&mut st.borrow_mut(), &tool_msg);
         if !finished || st.borrow().aborted {
             return end_aborted(st, None);
         }
@@ -321,9 +363,14 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         assistant["stopReason"] = json!("error");
         assistant["errorMessage"] = json!(e);
     }
+    if let Some(thinking) = &script.thinking {
+        assistant["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type":"thinking","thinking":thinking}));
+    }
     out(json!({"type": "message_end", "message": assistant}));
     out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
-    s.messages.push(assistant.clone());
     append_session(&mut s, &assistant);
     script.error.is_none()
 }
@@ -344,7 +391,7 @@ fn end_aborted(st: &Shared, partial: Option<String>) -> bool {
         "stopReason": "error", "errorMessage": "This operation was aborted", "usage": usage(0, 0)});
     out(json!({"type": "message_end", "message": assistant}));
     out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
-    st.borrow_mut().messages.push(assistant);
+    append_session(&mut st.borrow_mut(), &assistant);
     false
 }
 
@@ -484,8 +531,35 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             let data = json!({"messages": st.borrow().messages});
             respond(&id, kind, Some(data));
         }
+        "get_entries" => {
+            let s = st.borrow();
+            let start = match cmd.get("since") {
+                None => 0,
+                Some(since) => match s.entries.iter().position(|e| e["id"] == *since) {
+                    Some(i) => i + 1,
+                    None => {
+                        return fail(
+                            &id,
+                            kind,
+                            &format!("Entry not found: {}", since.as_str().unwrap_or_default()),
+                        );
+                    }
+                },
+            };
+            respond(
+                &id,
+                kind,
+                Some(json!({"entries":s.entries[start..],"leafId":s.leaf})),
+            );
+        }
         "compact" => {
-            let result = json!({"summary": "fake summary", "firstKeptEntryId": "e1", "tokensBefore": 10,
+            let mut s = st.borrow_mut();
+            let first_kept = s.leaf.clone();
+            append_entry(
+                &mut s,
+                json!({"type":"compaction", "summary":"fake summary", "firstKeptEntryId":first_kept, "tokensBefore":10}),
+            );
+            let result = json!({"summary": "fake summary", "firstKeptEntryId": first_kept, "tokensBefore": 10,
                 "estimatedTokensAfter": 2, "details": {}});
             out(json!({"type": "compaction_start", "reason": "manual"}));
             out(
@@ -522,6 +596,7 @@ pub fn main(args: Vec<String>) {
         session_file: arg("--session").map(PathBuf::from),
         ..State::default()
     };
+    load_session(&mut state);
     if let Ok(path) = std::env::var("DEMI_FAKE_SCRIPT") {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("DEMI_FAKE_SCRIPT {path}: {e}"));

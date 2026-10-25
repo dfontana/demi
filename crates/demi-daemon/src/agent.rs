@@ -505,9 +505,13 @@ impl Actor {
         self.status = RunStatus::Starting;
         self.d.reg.set_status(&self.id, RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
-        if self.d.reg.lease(&self.id)?.is_some() {
-            self.awaiting_hydrate = true;
-            self.write_cmd(AgentCommand::Hydrate).await?;
+        if self
+            .d
+            .reg
+            .lease(&self.id)?
+            .is_some_and(|l| l.status.state == LeaseState::Resuming)
+        {
+            self.hydrate().await?;
         }
         Ok(())
     }
@@ -690,6 +694,8 @@ impl Actor {
                     self.attach_failed(e);
                     return;
                 }
+                // The RPC writer is gone, so its saved tail is final.
+                l.since = self.d.cfg.harness.entry_tail(&rec.session_ref);
                 // Claim the attached phase before external creation. Reconcile checks
                 // this exact unique name if demid dies anywhere inside zmx create.
                 l.status.state = LeaseState::Attached;
@@ -783,11 +789,10 @@ impl Actor {
                 // A daemon restart during return never initiates work. The existing
                 // RPC shim (if any) is reconciled, otherwise leave the agent parked.
                 if self.conn.is_some() {
-                    if !self.awaiting_hydrate {
-                        self.awaiting_hydrate = true;
-                        if let Err(e) = self.write_cmd(AgentCommand::Hydrate).await {
-                            self.attach_failed(e);
-                        }
+                    if !self.awaiting_hydrate
+                        && let Err(e) = self.hydrate().await
+                    {
+                        self.attach_failed(e);
                     }
                 } else {
                     self.attach_failed(
@@ -797,6 +802,20 @@ impl Actor {
             }
             _ => {}
         }
+    }
+
+    /// Append what followed the lease's tail; a session that changed while
+    /// attached (or had nothing saved) is read whole and replaces the display.
+    async fn hydrate(&mut self) -> Result<()> {
+        let rec = self.record()?;
+        let since = self
+            .d
+            .reg
+            .lease(&self.id)?
+            .filter(|l| l.original == rec.session_ref)
+            .and_then(|l| l.since);
+        self.awaiting_hydrate = true;
+        self.write_cmd(AgentCommand::Hydrate { since }).await
     }
 
     // ---- commands -------------------------------------------------------
@@ -1090,13 +1109,15 @@ impl Actor {
                     match d {
                         Output::Event(e) => events.push(e),
                         Output::Probed => self.checking_idle = false,
-                        Output::Hydrated(Ok(entries)) => {
-                            self.transcript = Transcript::default();
-                            for e in entries {
+                        Output::Hydrated(Ok(h)) => {
+                            self.awaiting_hydrate = false;
+                            if h.reset {
+                                self.transcript = Transcript::default();
+                                self.replaces_history = true;
+                            }
+                            for e in h.entries {
                                 self.transcript.apply(e.at, &e.update);
                             }
-                            self.replaces_history = true;
-                            self.awaiting_hydrate = false;
                             // A fresh RPC return with no prompt is idle. Do
                             // not race a send already queued behind hydration.
                             if self.status == RunStatus::Starting

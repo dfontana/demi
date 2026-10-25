@@ -35,7 +35,7 @@ Also worth trying if you have time: `demi daemon restart` mid-turn; a slow `$EDI
 - `Ctrl+C` drops any queued steers and follow-ups instead of returning them to the input box.
 - A crashed Pi shows as `exited` with no reason. Check `~/.local/state/demi/agents/<id>/stderr.*.log`.
 - The TUI rings BEL for newly opened questions, but does not send desktop notifications or set a kitty title badge. Questions already open when the TUI starts do not ring. The deterministic palette regression checks that the tested screen leaves backgrounds at the terminal default and avoids RGB foregrounds; no visual light-terminal or real-Mac run has been done.
-- No live transcript while attached; it catches up after you exit Pi. After an attach, older history from before a Pi compaction may disappear from Demi's view.
+- No live transcript while attached; it catches up after you exit Pi. The return appends what you did in Pi and shows a compaction marker without dropping older messages. Navigating with `/tree` alone is not saved and changes nothing; if you navigate and then type, Demi shows a "branch changed in Pi" notice and appends the new branch. Switching sessions replaces the view with the new session. This is display history only and never feeds Pi's model context.
 - Restarting the daemon while `demi attach` waits for a turn ends that turn and parks the agent.
 - The TUI can't stop, park or resume an agent or show a workspace diff; use the CLI and jj.
 

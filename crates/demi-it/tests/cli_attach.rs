@@ -393,10 +393,7 @@ if '--mode' in args:
     thread=threading.Thread(target=pump); thread.start()
     for line in sys.stdin:
         r=json.loads(line)
-        if r['type']=='get_messages':
-            records=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
-            emit(json.dumps({'type':'response','id':r.get('id'),'command':'get_messages','success':True,'data':{'messages':[r['message'] for r in records if r.get('type')=='message']}})+'\n')
-        else: child.stdin.write(line); child.stdin.flush()
+        child.stdin.write(line); child.stdin.flush()
     child.stdin.close(); child.wait(); thread.join()
 else:
     assert 'ZMX_SESSION' not in os.environ

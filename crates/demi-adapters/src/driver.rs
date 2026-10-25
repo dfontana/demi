@@ -13,6 +13,14 @@ use demi_protocol::ids::{AgentId, Timestamp};
 
 use crate::command::AgentCommand;
 
+/// Display-only history read from the harness after an attach.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hydration {
+    /// Replace the display (a full read); otherwise append.
+    pub reset: bool,
+    pub entries: Vec<TranscriptEntry>,
+}
+
 pub trait Harness: Debug + Send + Sync {
     fn id(&self) -> HarnessId;
     /// The session a new agent starts on.
@@ -27,6 +35,8 @@ pub trait Harness: Debug + Send + Sync {
     /// The session to continue on after an interactive run, with a notice
     /// when it changed or is uncertain (DESIGN §8).
     fn settle(&self, drift: &Drift) -> (SessionRef, Option<String>);
+    /// The id of the session's last saved entry: where hydration resumes.
+    fn entry_tail(&self, session: &SessionRef) -> Option<String>;
 }
 
 pub struct Launch<'a> {
@@ -65,8 +75,8 @@ pub enum Output {
     Event(AgentEvent),
     /// The answer to an idle probe arrived.
     Probed,
-    /// The answer to `AgentCommand::Hydrate`: the session's transcript.
-    Hydrated(Result<Vec<TranscriptEntry>, String>),
+    /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
+    Hydrated(Result<Hydration, String>),
 }
 
 pub trait Driver: Send {

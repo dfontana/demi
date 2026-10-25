@@ -52,8 +52,8 @@ pub(crate) fn select(
 struct Reduced {
     transcript: Transcript,
     cursor: Option<Cursor>,
-    /// A Hydrated snapshot replaces the entire earlier display history,
-    /// exactly as the actor does. Ticket 17 may change this driver contract.
+    /// A resetting Hydrated read replaces the entire earlier display
+    /// history, exactly as the actor does; an incremental one appends.
     replaces_history: bool,
 }
 
@@ -91,12 +91,14 @@ fn replay(path: &Path, mut driver: Box<dyn Driver>, n: u32) -> Result<Option<Red
                 for output in driver.decode(&r.body, r.at) {
                     match output {
                         Output::Event(e) => events.push(e),
-                        Output::Hydrated(Ok(entries)) => {
-                            reduced.transcript = Transcript::default();
-                            for e in entries {
+                        Output::Hydrated(Ok(h)) => {
+                            if h.reset {
+                                reduced.transcript = Transcript::default();
+                                reduced.replaces_history = true;
+                            }
+                            for e in h.entries {
                                 reduced.transcript.apply(e.at, &e.update);
                             }
-                            reduced.replaces_history = true;
                         }
                         Output::Hydrated(Err(_)) | Output::Probed => {}
                     }

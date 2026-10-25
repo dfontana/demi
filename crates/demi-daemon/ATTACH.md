@@ -84,7 +84,7 @@ sandbox guarantee.
 On restart:
 - a live attached zmx session retains the lease; send/resume cannot compete;
 - an exit receipt settles drift, starts **idle** RPC, and hydrates via
-  `get_messages`; there is no task replay or resume message;
+  `get_entries` with the lease's `since`; there is no task replay or resume message;
 - a release interrupted by daemon death parks rather than starting a TUI;
 - a missing zmx session without a receipt parks without automatic RPC launch,
   unless an uncertain/live fence requires retaining the lease;
@@ -94,9 +94,7 @@ On restart:
   leaves the agent parked for an explicit send/resume;
 - after a completed attach, replay applies the logged hydration snapshot at its
   original boundary, then all subsequent streaming deltas. Restart does **not**
-  request a redundant replacement snapshot: Pi's `get_messages` can omit an
-  unfinished assistant message and erase its already-replayed prefix. A genuine
-  new RPC launch still hydrates once.
+  read again; only a Resuming lease hydrates.
 
 ## Pi bridge, session truth, and installation
 
@@ -116,11 +114,21 @@ unsaved /new starts are skipped. Thus A → saved clone B → unsaved /new C ret
 to B, not A, and reports that the latest session was not saved. With no usable
 trace, fallback selects the newest saved message-bearing file modified since
 attach inside that agent's session dir and warns. Torn/malformed trace lines are
-ignored. Pi interprets the session tree; Demi never edits it. The small pure adapter API
-`demi_adapters::pi::hydrate_messages` normalizes `get_messages` snapshots (text,
-thoughts, tools/results) through the existing codec. Hydrated message ids use the
-reserved L0 namespace; normal launches start at L1. Log replay encounters the
-same logged hydration responses, so attached turns survive daemon restarts.
+ignored. Demi never edits the session tree. Once the RPC shim has exited and
+before the TUI starts, `Harness::entry_tail` reads the id of the session file's
+last complete entry into the persisted lease as `since`. On return, if the
+settled session is still the original, Demi sends `get_entries{since}` and
+appends the branch suffix; otherwise (or with nothing saved) it sends a full
+`get_entries` and replaces the display. `demi_adapters::pi::hydrate_entries`
+walks the raw parent chain from `leafId` (keeping pre-compaction messages and
+compaction markers) with stable `pi:<entry-id>` ids. If the walk does not reach
+`since`, the user navigated and typed in the TUI: the new branch is appended
+after a "branch changed in Pi" notice. `Entry not found` fails the lease with
+that notice. Only a Resuming lease hydrates; park/send relaunches do not.
+
+This is display-only: nothing hydrated goes back into Pi context. The logged
+request alone says how to apply the answer (with `since` append, without it
+reset), so log replay rebuilds the same display without a new read.
 
 The Pi pieces (argv, bridge install, idle and receipt gating, hydration, drift
 settlement) live in `demi_adapters::pi::{PiHarness, PiDriver}` behind the
@@ -164,7 +172,7 @@ Second-review fixes add `interrupt_ends_a_default_attach_wait` and tighten
 Limitations: no real Pi/zmx or Mac run (owner authorization/dogfood still needed).
 The M1 design audit (docs/audit-m1/2-adapters-attach.md) adds: a daemon restart
 during a default wait closes stdin on a busy agent and ends its turn as `parked`;
-`get_messages` hydration loses pre-compaction history; there is no in-product
+there is no in-product
 release for a stuck lease; and the writer fence and `sh` wrapper are under
 review.
 The attached transcript is frozen until exit/rehydration; live message-granularity

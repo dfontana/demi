@@ -931,7 +931,13 @@ impl PiCodec {
             AgentCommand::GetState => self.simple("get_state"),
             AgentCommand::GetStats => self.simple("get_session_stats"),
             AgentCommand::GetCommands => self.simple("get_commands"),
-            AgentCommand::Hydrate => self.simple("get_messages"),
+            AgentCommand::Hydrate { since } => {
+                let mut v = json!({"id":self.next_id(), "type":"get_entries"});
+                if let Some(since) = since {
+                    v["since"] = json!(since);
+                }
+                vec![line(v)]
+            }
         };
         Ok(lines)
     }

@@ -22,6 +22,10 @@ pub(crate) struct Lease {
     pub exit: PathBuf,
     pub session_dir: PathBuf,
     pub force: bool,
+    /// The original session's last saved entry before the TUI started;
+    /// hydration reads only what follows it.
+    #[serde(default)]
+    pub since: Option<String>,
 }
 impl Lease {
     pub fn new(cfg: &Config, rec: &AgentRecord, force: bool) -> Self {
@@ -40,6 +44,7 @@ impl Lease {
             exit: dir.join(format!("attach.{token}.exit")),
             session_dir: cfg.harness.session_dir(&rec.id),
             force,
+            since: None,
         }
     }
     pub fn active(&self) -> bool {
