@@ -1,3 +1,3 @@
-//! Test-only crate. Its `demi-it` binary stands in for the multicall `demi`
-//! (ticket 08) so the daemon tests can run `shim`, `fake-pi` and `daemon`
-//! from one executable.
+//! Test-only crate. Its `demi-it` binary is the real `demi` plus a
+//! `fake-pi` subcommand, so end-to-end tests run the daemon, shims, CLI and
+//! fake Pi from one executable.

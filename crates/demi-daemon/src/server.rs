@@ -87,7 +87,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 continue;
             }
         };
-        let result = if !greeted && req.method != "hello" {
+        // `daemon.shutdown` needs no hello, so `demi daemon restart` works
+        // across protocol versions.
+        let result = if !greeted && req.method != "hello" && req.method != "daemon.shutdown" {
             Err(RpcError::new(RpcError::VERSION, "call hello first"))
         } else if req.method == "events.subscribe" {
             match params::<SubscribeParams>(req.params) {

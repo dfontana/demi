@@ -86,7 +86,24 @@ Known and documented, not fixed: a group signal could reach a reused pgid after 
 - **Not done (follow-ups in M1.md):** subscribe replay beyond the 10k-event ring; transcript paging; `agents.remove/compact/configure/commands`, `workspaces.*`, `profiles.list`; limits and queueing (M2); notifications; a test rejecting a different-uid peer.
 - **Environment note.** `/tmp` here is a nearly full tmpfs. About 6 GB is old leftovers from earlier Demi work, mostly 10,925 `demi-shell*` entries from the legacy test suite and several old `*-target` build directories. The SQLite build failed with "Disk quota exceeded" until builds and tests ran with `TMPDIR` set to the job directory. Nothing was deleted; that is the owner's call.
 
-**Next action.** An independent review of tickets 06a/06b, then ticket 08 (CLI and daemon auto-start), which is now unblocked; 09 (render) and 10 (editor) are independent. Remind the owner: the real-Mac run comes last, before M1 exit.
+**Ticket 08 (CLI and daemon auto-start), 2026-10-24.** New crate `demi`, a library plus a thin `demi` binary.
+- **Multicall:** `demi shim …` runs before anything else, because the shim forks. `demi daemon` runs the daemon in the foreground.
+- **Commands:** `dispatch` (`--cwd`, `--isolated`, `--base`, `--name`, `--model`), `ls [--json]`, `send [--steer|--follow-up]`, `interrupt`, `stop [--kill]`, `resume`, `show`, `inbox`, `answer <request> <value>|--cancel`, and `daemon status|stop|restart`. `attach` reports that it arrives with ticket 12. Agents are named by `w<n>` or an id prefix.
+- **Auto-start:** the first command starts the daemon under `start.lock`. The daemon `setsid`s itself and logs to `<state>/demid.log`.
+- **Design fix:** DESIGN §5 had the client take the daemon's own lifetime lock before starting it, which would deadlock the daemon, so the client now uses a separate `start.lock`.
+- **Protocol:** `daemon.shutdown` is now accepted before `hello`, so a restart works across protocol versions.
+- **Tests:** `demi-it` now wraps the real `demi` entry point plus `fake-pi`. 6 new CLI tests cover:
+  - auto-start, then dispatch, send, show and ls;
+  - six concurrent first commands starting exactly one daemon;
+  - inbox and answer (a wrong option refused), then park and send-relaunch;
+  - an isolated dispatch landing in a colocated jj workspace under the data dir;
+  - `daemon restart` mid-turn and `daemon stop` leaving the agent running, with a fresh daemon finding it again;
+  - attach not yet available.
+- **Evidence:** 75 tests pass; fmt and strict Clippy clean.
+
+**Independent review of 06a/06b (2026-10-24).** 9 findings; fixes are in the next revision (see below).
+
+**Next action.** Fix the 06 review findings, then tickets 09 (render) and 10 (editor); 11 (TUI) needs both. Remind the owner: the real-Mac run comes last, before M1 exit.
 
 ## Earlier: design/research reconciliation
 

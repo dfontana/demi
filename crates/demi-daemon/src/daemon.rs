@@ -183,6 +183,10 @@ impl Daemon {
 /// Runs demid until `daemon.shutdown`. One per user: the lock is held for
 /// the daemon's whole life, so a second daemon fails at once.
 pub fn run(cfg: Config) -> Result<()> {
+    // Leave the starting client's session, so closing its terminal doesn't
+    // reach the daemon. Fails harmlessly when already a group leader (run
+    // by hand from a shell).
+    let _ = nix::unistd::setsid();
     demi_shim::private_dir(&cfg.paths.runtime)?;
     private_dirs(&cfg.paths.state)?;
     private_dirs(&cfg.paths.state.join("agents"))?;

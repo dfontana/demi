@@ -12,9 +12,8 @@ name = "demi-it"
 path = "src/bin/demi-it.rs"
 
 [dependencies]
-demi-daemon = { path = "../demi-daemon" }
+demi = { path = "../demi" }
 demi-fake = { path = "../demi-fake" }
-demi-shim = { path = "../demi-shim" }
 
 [dev-dependencies]
 demi-protocol = { path = "../demi-protocol" }

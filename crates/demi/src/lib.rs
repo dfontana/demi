@@ -1,0 +1,428 @@
+//! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon` and
+//! `demi shim`. The TUI (ticket 11) and `demi mcp` (M4) join later.
+
+mod client;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+use demi_daemon::paths::Paths;
+use demi_daemon::util::Result;
+use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
+use serde_json::{Value, json};
+
+pub use client::Client;
+
+#[derive(Parser)]
+#[command(
+    name = "demi",
+    version,
+    about = "One terminal to direct many coding agents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start an agent on a task.
+    Dispatch(Dispatch),
+    /// List agents.
+    Ls {
+        /// Print the rows as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a message: it steers a busy agent and starts a turn on an idle one.
+    Send {
+        agent: String,
+        /// Deliver after the current turn instead of steering it.
+        #[arg(long, conflicts_with = "steer")]
+        follow_up: bool,
+        #[arg(long)]
+        steer: bool,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Interrupt the current turn, cancelling open questions and the queue.
+    Interrupt { agent: String },
+    /// Park an agent (end its process to free memory), or kill it.
+    Stop {
+        agent: String,
+        #[arg(long)]
+        kill: bool,
+    },
+    /// Relaunch a stopped agent; one cut off mid-turn is told to re-check
+    /// its state and continue.
+    Resume { agent: String },
+    /// Show an agent's transcript.
+    Show { agent: String },
+    /// List open questions from all agents.
+    Inbox,
+    /// Answer an open question (a value from `demi inbox`), or cancel it.
+    Answer {
+        request: String,
+        #[arg(required_unless_present = "cancel")]
+        value: Option<String>,
+        #[arg(long)]
+        cancel: bool,
+    },
+    /// Hand an agent to its own TUI (ticket 12).
+    Attach { agent: String },
+    /// Run or manage the daemon. Without an action, runs it in the foreground.
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
+    },
+}
+
+#[derive(Args)]
+struct Dispatch {
+    /// Directory to work in (default: the current directory).
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Work in a new jj workspace of the repo containing `--cwd`.
+    #[arg(long)]
+    isolated: bool,
+    /// Base revision for the workspace (implies --isolated; default `trunk()`).
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(required = true, trailing_var_arg = true)]
+    task: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Show whether the daemon is running.
+    Status,
+    /// Stop the daemon. Agents keep running under their shims.
+    Stop,
+    /// Stop and start the daemon (after an upgrade). Agents keep running.
+    Restart,
+}
+
+/// Runs `demi` with full process arguments; returns the exit code.
+pub fn main(args: Vec<String>) -> i32 {
+    // The shim forks, so it runs before anything else touches the process.
+    if args.get(1).map(String::as_str) == Some("shim") {
+        demi_shim::main(&args[2..]);
+    }
+    let cli = Cli::parse_from(&args);
+    let r = Paths::from_env().and_then(|p| run(&p, cli.cmd));
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("demi: {e}");
+            1
+        }
+    }
+}
+
+fn run(paths: &Paths, cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Daemon { action: None } => demi_daemon::Config::from_env().and_then(demi_daemon::run),
+        Cmd::Daemon {
+            action: Some(action),
+        } => daemon(paths, action),
+        Cmd::Attach { .. } => Err("attach arrives with M1 ticket 12".into()),
+        cmd => {
+            let mut c = Client::connect(paths)?;
+            command(&mut c, cmd)
+        }
+    }
+}
+
+fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
+    match action {
+        DaemonAction::Status => match Client::connect_existing(paths) {
+            Ok(mut c) => {
+                let st = c.call("daemon.status", json!({}))?;
+                println!(
+                    "demid running: pid {}, {} agents ({} running), up {}s",
+                    st["pid"],
+                    st["agents"],
+                    st["running"],
+                    st["uptimeMs"].as_u64().unwrap_or(0) / 1000
+                );
+                Ok(())
+            }
+            Err(_) => {
+                println!("demid is not running");
+                Ok(())
+            }
+        },
+        DaemonAction::Stop => stop_daemon(paths),
+        DaemonAction::Restart => {
+            stop_daemon(paths)?;
+            Client::connect(paths)?;
+            println!("demid restarted");
+            Ok(())
+        }
+    }
+}
+
+/// `daemon.shutdown` is accepted before `hello`, so this works across
+/// protocol versions.
+fn stop_daemon(paths: &Paths) -> Result<()> {
+    let Ok(mut c) = Client::raw(paths) else {
+        println!("demid is not running");
+        return Ok(());
+    };
+    c.call("daemon.shutdown", json!({}))?;
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if Client::raw(paths).is_err() && !lock_held(paths) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("demid did not stop".into())
+}
+
+fn lock_held(paths: &Paths) -> bool {
+    use nix::fcntl::{Flock, FlockArg};
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(paths.lock()) else {
+        return false;
+    };
+    Flock::lock(f, FlockArg::LockExclusiveNonblock).is_err()
+}
+
+impl Client {
+    fn connect_existing(paths: &Paths) -> Result<Client> {
+        let mut c = Client::raw(paths)?;
+        c.call(
+            "hello",
+            json!({"client": "cli", "protocolVersion": demi_protocol::PROTOCOL_VERSION}),
+        )?;
+        Ok(c)
+    }
+}
+
+fn rows(c: &mut Client) -> Result<Vec<AgentRow>> {
+    serde_json::from_value(c.call("agents.list", json!({}))?).map_err(|e| e.to_string())
+}
+
+/// An agent by name (`w3`) or id prefix.
+fn resolve(c: &mut Client, who: &str) -> Result<AgentRow> {
+    let rows = rows(c)?;
+    if let Some(r) = rows.iter().find(|r| r.name == who) {
+        return Ok(r.clone());
+    }
+    let up = who.to_ascii_uppercase();
+    let hits: Vec<&AgentRow> = rows.iter().filter(|r| r.id.0.starts_with(&up)).collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!("no agent named {who}")),
+        _ => Err(format!("{who} matches {} agents", hits.len())),
+    }
+}
+
+fn lifecycle(l: &Lifecycle) -> String {
+    match l {
+        Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
+        Lifecycle::Stopped(StopReason::User) => "stopped".into(),
+        Lifecycle::Failed { .. } => "failed".into(),
+        other => serde_json::to_value(other).unwrap()["state"]
+            .as_str()
+            .unwrap_or("?")
+            .into(),
+    }
+}
+
+fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Dispatch(d) => {
+            let cwd = match d.cwd {
+                Some(p) => {
+                    std::fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?
+                }
+                None => std::env::current_dir().map_err(|e| e.to_string())?,
+            };
+            let mut spec = json!({"task": d.task.join(" "), "role": "worker", "cwd": cwd});
+            if d.isolated || d.base.is_some() {
+                spec["workspace"] = json!({"kind": "isolated", "base": d.base});
+            }
+            if let Some(n) = d.name {
+                spec["name"] = json!(n);
+            }
+            if let Some(m) = d.model {
+                spec["model"] = json!(m);
+            }
+            let r = c.call("agents.spawn", spec)?;
+            println!(
+                "{}  {}",
+                r["name"].as_str().unwrap_or("?"),
+                r["id"].as_str().unwrap_or("?")
+            );
+        }
+        Cmd::Ls { json } => {
+            let rows = rows(c)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                return Ok(());
+            }
+            println!(
+                "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3}  CWD",
+                "NAME", "STATE", "STATUS", "CTX", "COST", "?"
+            );
+            for r in rows {
+                let status = serde_json::to_value(r.status).unwrap();
+                let ctx = r
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.context.as_ref()?.percent)
+                    .map_or("-".into(), |p| format!("{p:.0}%"));
+                let cost = r
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.cost_usd)
+                    .map_or("-".into(), |c| format!("${c:.2}"));
+                let req = if r.open_requests > 0 {
+                    r.open_requests.to_string()
+                } else {
+                    "-".into()
+                };
+                println!(
+                    "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3}  {}",
+                    r.name,
+                    lifecycle(&r.lifecycle),
+                    status.as_str().unwrap_or("?"),
+                    ctx,
+                    cost,
+                    req,
+                    r.cwd.display()
+                );
+            }
+        }
+        Cmd::Send {
+            agent,
+            follow_up,
+            steer,
+            text,
+        } => {
+            let a = resolve(c, &agent)?;
+            let mode = if follow_up {
+                "follow_up"
+            } else if steer {
+                "steer"
+            } else {
+                "auto"
+            };
+            let r = c.call(
+                "agents.send",
+                json!({"id": a.id, "text": text.join(" "), "mode": mode}),
+            )?;
+            println!("{}: {}", a.name, r.as_str().unwrap_or("sent"));
+        }
+        Cmd::Interrupt { agent } => {
+            let a = resolve(c, &agent)?;
+            c.call("agents.interrupt", json!({"id": a.id}))?;
+        }
+        Cmd::Stop { agent, kill } => {
+            let a = resolve(c, &agent)?;
+            let mode = if kill { "kill" } else { "park" };
+            c.call("agents.stop", json!({"id": a.id, "mode": mode}))?;
+            println!("{}: {}", a.name, if kill { "stopped" } else { "parked" });
+        }
+        Cmd::Resume { agent } => {
+            let a = resolve(c, &agent)?;
+            c.call("agents.resume", json!({"id": a.id}))?;
+            println!("{}: resumed", a.name);
+        }
+        Cmd::Show { agent } => {
+            let a = resolve(c, &agent)?;
+            let t = c.call("transcript.get", json!({"id": a.id}))?;
+            for e in t["entries"].as_array().into_iter().flatten() {
+                if let Some(line) = entry_line(&e["update"]) {
+                    println!("{line}");
+                }
+            }
+        }
+        Cmd::Inbox => {
+            let names: std::collections::HashMap<String, String> =
+                rows(c)?.into_iter().map(|r| (r.id.0, r.name)).collect();
+            let reqs = c.call("requests.list", json!({}))?;
+            for r in reqs.as_array().into_iter().flatten() {
+                let agent = r["agentId"].as_str().unwrap_or("?");
+                let body = &r["body"]["request"];
+                let choices = answer_schema(body)["enum"]
+                    .as_array()
+                    .map(|o| {
+                        let o: Vec<&str> = o.iter().filter_map(Value::as_str).collect();
+                        format!("  [{}]", o.join(" | "))
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{}  {}  {}{choices}",
+                    r["id"].as_str().unwrap_or("?"),
+                    names.get(agent).map_or(agent, String::as_str),
+                    body["message"].as_str().unwrap_or("").replace('\n', " ")
+                );
+            }
+        }
+        Cmd::Answer {
+            request,
+            value,
+            cancel,
+        } => {
+            let reqs = c.call("requests.list", json!({}))?;
+            let req = reqs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["id"] == request.as_str())
+                .ok_or_else(|| format!("no open request {request}"))?;
+            let response = if cancel {
+                json!({"action": "cancel"})
+            } else {
+                let value = value.unwrap_or_default();
+                let schema = answer_schema(&req["body"]["request"]);
+                let answer = if schema["type"] == "boolean" {
+                    match value.to_ascii_lowercase().as_str() {
+                        "y" | "yes" | "true" => json!(true),
+                        "n" | "no" | "false" => json!(false),
+                        _ => return Err("answer yes or no".into()),
+                    }
+                } else {
+                    json!(value)
+                };
+                json!({"action": "accept", "content": {"answer": answer}})
+            };
+            c.call(
+                "requests.respond",
+                json!({"requestId": request, "response": {"kind": "elicitation", "response": response}}),
+            )?;
+        }
+        Cmd::Attach { .. } | Cmd::Daemon { .. } => unreachable!("handled before connecting"),
+    }
+    Ok(())
+}
+
+/// The `answer` property of a Pi dialog's form.
+fn answer_schema(body: &Value) -> &Value {
+    &body["requestedSchema"]["properties"]["answer"]
+}
+
+/// One readable line per transcript entry.
+fn entry_line(u: &Value) -> Option<String> {
+    let text = || u["content"]["text"].as_str().unwrap_or("").to_owned();
+    Some(match u["sessionUpdate"].as_str()? {
+        "user_message_chunk" => format!("> {}", text()),
+        "agent_message_chunk" => text(),
+        "agent_thought_chunk" => format!("(thinking) {}", text()),
+        "tool_call" => format!(
+            "  {} [{}]",
+            u["title"].as_str().unwrap_or("tool"),
+            u["status"].as_str().unwrap_or("pending")
+        ),
+        "notice" => format!("! {}", u["title"].as_str().unwrap_or("")),
+        "compaction_update" => "-- compacted --".into(),
+        _ => return None,
+    })
+}

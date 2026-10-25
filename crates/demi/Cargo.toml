@@ -1,0 +1,23 @@
+[package]
+name = "demi"
+description = "One terminal to direct many coding agents: the multicall binary (CLI, daemon, shim)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "demi"
+path = "src/bin/demi.rs"
+
+[dependencies]
+clap.workspace = true
+demi-daemon = { path = "../demi-daemon" }
+demi-protocol = { path = "../demi-protocol" }
+demi-shim = { path = "../demi-shim" }
+nix.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

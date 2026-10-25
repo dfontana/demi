@@ -1,0 +1,274 @@
+//! The `demi` CLI end to end (M1 ticket 08): the first command starts the
+//! daemon, then dispatch, ls, send, show, inbox/answer, stop/resume and
+//! daemon restart, all under a temporary HOME with the fake Pi.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+const WAIT: Duration = Duration::from_secs(15);
+
+struct World {
+    tmp: TempDir,
+}
+
+impl World {
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["home", "work"] {
+            fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        fs::write(
+            tmp.path().join("jj.toml"),
+            "[user]\nname = \"Test\"\nemail = \"test@example.invalid\"\n",
+        )
+        .unwrap();
+        World { tmp }
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.tmp.path().join(p)
+    }
+
+    fn cmd(&self, program: &str) -> Command {
+        let home = self.path("home");
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("DEMI_RUNTIME_DIR", self.path("rt"))
+            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            .env("JJ_CONFIG", self.path("jj.toml"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(self.path("work"));
+        c
+    }
+
+    fn demi(&self, args: &[&str]) -> Output {
+        self.cmd(BIN).args(args).output().unwrap()
+    }
+
+    /// Runs `demi`, requires success, returns stdout.
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.demi(args);
+        assert!(
+            out.status.success(),
+            "demi {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
+    }
+
+    fn row(&self, name: &str) -> Value {
+        self.rows()
+            .into_iter()
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn until(&self, name: &str, what: &str, f: impl Fn(&Value) -> bool) {
+        let end = Instant::now() + WAIT;
+        let mut last = Value::Null;
+        while Instant::now() < end {
+            last = self.row(name);
+            if f(&last) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{name} never {what}: {last}");
+    }
+
+    fn idle(&self, name: &str) {
+        self.until(name, "idle", |r| {
+            r["lifecycle"]["state"] == "running" && r["status"] == "idle"
+        });
+    }
+
+    fn daemon_log(&self) -> String {
+        fs::read_to_string(self.path("home/state/demi/demid.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // The daemon's arguments don't name the temp dir; ask it for its pid.
+        let out = self.demi(&["daemon", "status"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(pid) = text
+            .split("pid ")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let _ = Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(self.tmp.path())
+            .status();
+    }
+}
+
+fn fake(turn: Value) -> String {
+    format!("fake:{turn}")
+}
+
+#[test]
+fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
+    let w = World::new();
+    assert!(w.ok(&["daemon", "status"]).contains("not running"));
+    let out = w.ok(&["dispatch", "hello", "there"]);
+    assert!(out.starts_with("w1  "), "{out}");
+    w.idle("w1");
+    assert_eq!(w.row("w1")["cwd"], json!(w.path("work")));
+
+    assert_eq!(w.ok(&["send", "w1", "again"]), "w1: sent\n");
+    let end = Instant::now() + WAIT;
+    let mut show = String::new();
+    while Instant::now() < end && !show.contains("ok: again") {
+        show = w.ok(&["show", "w1"]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for want in ["> hello there", "ok: hello there", "> again", "ok: again"] {
+        assert!(show.contains(want), "{want} in:\n{show}");
+    }
+    let ls = w.ok(&["ls"]);
+    assert!(ls.lines().nth(1).unwrap().starts_with("w1 "), "{ls}");
+    assert!(w.ok(&["daemon", "status"]).contains("1 agents (1 running)"));
+
+    let bad = w.demi(&["send", "nobody", "x"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no agent named nobody"));
+}
+
+#[test]
+fn concurrent_first_commands_start_one_daemon() {
+    let w = World::new();
+    let kids: Vec<_> = (0..6)
+        .map(|_| w.cmd(BIN).arg("ls").spawn().unwrap())
+        .collect();
+    for mut k in kids {
+        assert!(k.wait().unwrap().success());
+    }
+    let log = w.daemon_log();
+    assert_eq!(log.matches("demid: ready").count(), 1, "{log}");
+    assert!(!log.contains("already running"), "{log}");
+}
+
+#[test]
+fn inbox_answer_park_and_relaunch() {
+    let w = World::new();
+    let ask = json!({"method": "select", "title": "Pick a colour", "options": ["red", "blue"]});
+    let task = fake(
+        json!({"tools": [{"name": "ask_user_question", "args": {}, "result": "ok", "ask": ask}],
+        "reply": "thanks"}),
+    );
+    w.ok(&["dispatch", &task]);
+    w.until("w1", "asks", |r| r["openRequests"] == 1);
+    let inbox = w.ok(&["inbox"]);
+    assert!(inbox.contains("w1  Pick a colour  [red | blue]"), "{inbox}");
+    let req = inbox.split_whitespace().next().unwrap().to_owned();
+    let wrong = w.demi(&["answer", &req, "green"]);
+    assert!(!wrong.status.success(), "not one of the options");
+    w.ok(&["answer", &req, "blue"]);
+    w.idle("w1");
+    assert_eq!(w.ok(&["inbox"]), "");
+    assert!(w.ok(&["show", "w1"]).contains("thanks"));
+
+    assert_eq!(w.ok(&["stop", "w1"]), "w1: parked\n");
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "parked");
+    assert_eq!(w.ok(&["send", "w1", "more"]), "w1: relaunched\n");
+    w.idle("w1");
+}
+
+#[test]
+fn isolated_dispatch_works_in_a_colocated_jj_workspace() {
+    let w = World::new();
+    let repo = w.path("work/repo");
+    let jj = |dir: &Path, args: &[&str]| {
+        let out = w.cmd("jj").current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    jj(&w.path("work"), &["git", "init", "--colocate", "repo"]);
+    fs::write(repo.join("a.txt"), "one\n").unwrap();
+    jj(&repo, &["commit", "-m", "base"]);
+    jj(&repo, &["bookmark", "create", "main", "-r", "@-"]);
+
+    let out = w.ok(&[
+        "dispatch",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--isolated",
+        "--base",
+        "main",
+        "hi",
+    ]);
+    let id = out.split_whitespace().nth(1).unwrap().to_owned();
+    w.idle("w1");
+    let cwd = PathBuf::from(w.row("w1")["cwd"].as_str().unwrap().to_owned());
+    assert!(
+        cwd.starts_with(w.path("home/data/demi/workspaces")),
+        "{cwd:?}"
+    );
+    assert!(cwd.ends_with(id.to_lowercase()));
+    assert_eq!(fs::read_to_string(cwd.join("a.txt")).unwrap(), "one\n");
+    assert!(
+        cwd.join(".git").exists(),
+        "a colocated workspace is a git worktree"
+    );
+    let list = w
+        .cmd("jj")
+        .current_dir(&repo)
+        .args(["workspace", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains(&format!("demi-{}", id.to_lowercase())));
+}
+
+#[test]
+fn daemon_restart_and_stop_leave_agents_running() {
+    let w = World::new();
+    let slow = fake(json!({"reply": "a b c d", "chunks": 4, "delay_ms": 300}));
+    w.ok(&["dispatch", &slow]);
+    w.until("w1", "thinks", |r| r["status"] == "thinking");
+    assert_eq!(w.ok(&["daemon", "restart"]), "demid restarted\n");
+    w.idle("w1");
+    assert!(w.ok(&["show", "w1"]).contains("a b c d"));
+
+    w.ok(&["daemon", "stop"]);
+    assert!(w.ok(&["daemon", "status"]).contains("not running"));
+    // The agent's shim outlives the daemon.
+    assert!(w.path("rt/s").read_dir().unwrap().next().is_some());
+    // The next command starts a fresh daemon that finds the agent again.
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "running");
+    assert_eq!(w.daemon_log().matches("demid: ready").count(), 3);
+}
+
+#[test]
+fn attach_is_not_there_yet() {
+    let w = World::new();
+    let out = w.demi(&["attach", "w1"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ticket 12"));
+}
