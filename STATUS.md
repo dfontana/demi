@@ -1,5 +1,18 @@
 # Demi: status
 
+## 2026-10-25: foundation tickets 14 and 20 recovered and integrated
+
+**State.** Resumed Claude session `53107344-1b55-47c2-8ac5-ad0f17ec3752` after its two implementation agents hit the session limit. Preserved both workspaces' on-disk edits, including ticket 20's changes newer than its old snapshot. Integrated ticket 14 (harness driver) and ticket 20 (TUI density/signal) into `~/code/demi`, keeping the owner's display-only hydration clarification for ticket 17. `demi-reset` had already been removed during consolidation; a compatibility symlink now points it at `demi`.
+
+- **14:** `demi-adapters::driver::{Harness, Driver}` is the daemon seam; Pi launch arguments, bridge installation, idle/receipt gating, hydration response handling and session-drift settlement live in `PiHarness`/`PiDriver`. Existing integration tests are unchanged. Independent adversarial and fake-harness user-journey reviews are clean.
+- **20:** no transcript separator rows; expandable one-row thinking; terminal-default backgrounds and ANSI-palette highlighting; naturally sorted tree rows with activity, context, cost and question badges; BEL on new questions; modal help; no `0`/`$` editor aliases. Independent reviews reproduced three P2 traps: help clicks reached hidden panes, metadata hid worker identity, and inbox help intercepted pending Helix replacement. All are fixed with regressions, including descriptive common-prefix names at 92/100/120 columns. Final adversarial and actual fake-socket PTY re-review is clean.
+
+**Integrated evidence (Linux x86_64, rustc 1.96.1).** `cargo fmt --all -- --check`, `cargo clippy --offline --workspace --all-targets --locked -- -D warnings`, and `cargo test --offline --workspace --locked` pass: **287 tests, 0 failed, 0 ignored**, including 11 TUI PTYs. In `bridge/`, generated types are current, `npm test` passes 3/3, and `npm run typecheck` passes against the installed Pi 1.2.0 API types. Missing pinned TypeScript dev tools were installed from the existing npm cache only (`npm ci --offline --ignore-scripts --legacy-peer-deps`); no dependency or lockfile changes. Journey reviews exercised dispatch, questions, interrupt, park/relaunch, attach and restart using fake Pi/zmx and disposable state. Verified leftover fake processes were terminated.
+
+**Limits.** No real Pi/provider/zmx or Mac run. Palette assertions and captured ANSI output verify terminal defaults and avoid fixed RGB; they do not prove contrast on a real light terminal. That visual check remains in DOGFOOD. Full-transcript polling and the other foundation gaps remain; tickets 15–19 are not implemented by this recovery.
+
+**Next action.** Ticket 15 (live-only restart replay, lazy paged history, retention and removal), then ticket 16's log-backed push/TUI subscription. Tickets 17–19 are also unblocked by 14; coordinate their overlapping daemon/API paths. Owner Linux dogfood and the real-Mac run (13, Mac last) remain after the foundation.
+
 ## 2026-10-24: M1 started
 
 **State.** The design reset is committed (`wuonwyvz`). M1 is under way in [docs/M1.md](docs/M1.md). Done: tickets 01–12 (below); ticket 13 is the owner's runs. Earlier entries: tickets 03 (`demi-shim`), 04 (fake Pi harness), 05 (Pi codec), 06 (`demid` core) and 07 (jj workspaces), and tickets 01 (workspace, toolchain 1.96.1, Linux and macOS CI lane) and 02 (`demi-protocol` on pinned `agent-client-protocol-schema =1.12.0`, JSON Schema snapshot at `schema/demi-protocol.schema.json`).
@@ -170,7 +183,7 @@ Found missing or unreachable by the M1 design audit (2026-10-25, [docs/audit-m1/
 
 **Design audit (2026-10-25).** Five Opus xhigh auditors compared the docs with the implementation; reports in [docs/audit-m1/](docs/audit-m1/). The design held (ACP vocabulary, pure codec, logs as truth, shim, renderer, crate rules); the drift is a polling TUI, durability machinery well past "small", Pi knowledge in the daemon, unreachable workspace operations, and user-journey traps in DOGFOOD (fixed in the doc). Doc-only corrections applied ("M1 as built" and "Under review" notes). The owner's Round 6 answers turn the rest into a foundation phase, tickets 14–20 in [docs/M1.md](docs/M1.md).
 
-**Next action.** Foundation tickets 14 (driver extraction) and 20 (TUI density) in parallel, then 15–19. The owner's dogfood run and the Mac check (ticket 13) come after the foundation, not before.
+**Next action (superseded by the recovery entry above).** Foundation tickets 14 and 20 are now integrated and reviewed; continue with 15–19. The owner's dogfood run and the Mac check (ticket 13) come after the foundation, not before.
 
 ## Earlier: design/research reconciliation
 
