@@ -45,6 +45,9 @@ unsafe_code = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+
 # The pure-Rust highlighter is very slow unoptimized; optimize just it (and
 # its regex engines) in dev and test builds.
 [profile.dev.package.syntect]
