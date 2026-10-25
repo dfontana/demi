@@ -2,6 +2,21 @@
 
 Only decisions that are yours to make: preference, policy, authorization or scope. Reply by number ("Q23: a") inline or in chat; answers get folded into DESIGN.md. Engineering choices we'll make ourselves are listed under **Defaults**; object to any by its letter. The Defaults were reviewed one by one on 2026-10-24. Evidence for Round 2 is in the spike results (`spikes/*/RESULT.md`) and [REFERENCE.md](REFERENCE.md).
 
+## 0b. Round 6 answered in chat 2026-10-25 (M1 design audit; folded into M1.md tickets 14–20)
+
+The audit reports are in [audit-m1/](audit-m1/). The owner's calls:
+- **A · Q38 nested base:** freeze the parent first (snapshot, `jj new`) and base the child on the frozen `@-`.
+- **B · Writer exclusivity:** the lease plus one flock. Drop the mkdir/PID fence and the `sh` wrapper; a small `demi` exec helper runs interactive Pi holding the agent's existing `shim.lock`. (This guards one agent's session file against Demi's RPC Pi and the attached TUI Pi at once; agents never lock each other.)
+- **C · Hydration:** use Pi's `get_entries` (keeps pre-compaction history) now.
+- **D · Poll vs push:** push now. "Polling wastefully now is pointless. If we can't get a good enough simple foundation there's bigger problems."
+- **E · History cost:** fix now: replay only what is live, load the rest lazily, add retention and removal. A foundational problem.
+- **F · Pi knowledge out of the daemon:** do now.
+- **G · Editor:** keep `/` for slash commands; drop the `0`/`$` aliases; don't add `f`/`t`/`A`/`I`/`p`.
+- **H · Density:** drop the blank lines; keep it compact. Thinking renders as another dense, expandable tool-style row for now (a frameless, paragraph-at-a-time thinking view above tool calls is a possible later step).
+- **I · Process:** avoid over-engineering niche, unconfirmed cases (no new crash-window machinery without an observed failure). Review like the user, in addition to the other reviews.
+- **J · Mac and dogfood:** after the foundation work, not before.
+- **Pre-run fixes:** all accepted (crash classification with exit code and stderr tail; restart during an attach wait keeps waiting; queue restore on interrupt; terminal-default colours; informative tree rows; bell on new questions; a lease release escape hatch; workspace snapshot, forget and root-base guard).
+
 ## 0a. Round 5 answered in chat 2026-10-24 (folded into DESIGN.md)
 
 Open questions:

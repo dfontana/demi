@@ -6,7 +6,7 @@ The single implementation design. Verified external facts and evidence: [REFEREN
 
 ## 1. Decision (ADR-0006)
 
-**Status:** Rust/dispatcher direction confirmed by the owner 2026-10-23; detailed design remains a proposal except for explicit chat decisions recorded in [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md). Proposed 2026-10-22. It supersedes ADR-0001 to ADR-0005, which have been removed from the tree. The last revision that contains them is jj change `wzoqpvnp` (commit `9131f834`).
+**Status:** Rust/dispatcher direction confirmed by the owner 2026-10-23; detailed design remains a proposal except for explicit chat decisions and the Defaults review (2026-10-24) recorded in [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md). Sections carry "M1 as built" notes where the code differs, and "Under review" notes for questions the M1 design audit ([docs/audit-m1/](audit-m1/)) raised for the owner. Proposed 2026-10-22. It supersedes ADR-0001 to ADR-0005, which have been removed from the tree. The last revision that contains them is jj change `wzoqpvnp` (commit `9131f834`).
 
 **Context.** The previous Demi reached about 85k lines of Rust in 11 days. It built its own agent loop and provider layer (Rig), effect ledger, context store, Wasm extension host, tools and TUI. None of that is the product, and it still had no prompt-cache accounting. The product the owner wants:
 - dispatch work from a central agent to many agents in any repo, each in its own jj workspace;
@@ -91,12 +91,12 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | Harnesses | Pi RPC | Claude Code stream-json (M4) | ACP (Codex, OpenCode, Cursor, Gemini) |
 | Persistence | daemon + shims; survives UI and daemon restarts; park/resume | idle auto-park | — (no adopting sessions Demi didn't start, Q19) |
 | Dispatch | `demi dispatch` CLI, human-driven | directors via `demi-bridge` / `demi mcp`; result push; `wait`; limits and queues | budgets |
-| Workspaces | jj create, diff, forget; shared mode | git-only repos: offer jj, else git worktree (Q15); stale handling (M3) | per-repo build-cache policy |
+| Workspaces | jj create, diff, forget; shared mode (M1 as built: only create is reachable; diff, diffstat and forget are library functions with no API, CLI or TUI caller) | git-only repos: offer jj, else git worktree (Q15); stale handling (M3) | per-repo build-cache policy |
 | Visibility | tree, live transcript, context/cache/cost | subagent counts, widgets, status lines, rate-limit meter | transcript search |
 | Interaction | inbox: select/confirm/input/editor | director-first routing and inbox tools (Q10); Claude permissions and questionnaires; notifications | |
 | Control | send (steer/follow-up), interrupt, stop | compact, model/thinking, slash commands | — |
 | Attach | inline handoff via zmx | kitty tab; terminal/editor in workspace (M3) | — |
-| Capabilities | profiles from `~/.pi/agent/agents/*.md` | MCP scoping, headless extension exclusions | skill scoping |
+| Capabilities | — | profiles from `~/.pi/agent/agents/*.md` and MCP scoping (M2, §13) | skill scoping |
 | Editing | helix-mode input | helix navigation in tree/transcript | — |
 | Hosts | local | remote hosts over SSH right after M4 (Q18, M5) | — |
 
@@ -141,9 +141,9 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | `demi-shim` | child supervision, seq log, control socket, flock | nix, tokio (`current_thread`), serde_json; no Demi crate (S2b: 565 lines) |
 | `demi-adapters` | `pi/`, `claude/` (`codec.rs` pure, `driver.rs`), `acp/` later; the tool classification table | protocol |
 | `demi-fake` | test-only scripted harness (`demi-fake-pi`) speaking Pi RPC from JSONL (Claude later); its tests decode every record through the Pi codec | protocol (adapters in tests) |
-| `demi-it` | test-only: a `demi-it` multicall binary (`shim`, `fake-pi`, `daemon`) standing in for `demi`, and the daemon end-to-end tests | daemon, shim, fake |
-| `demi-daemon` | registry, router, lease, limits, result delivery, notifications, workspaces | protocol, adapters |
-| `demi-render` | items → ratatui lines: pinned markdown/highlight/diff crates (S5b) + own glue: dense one-line tool rows, expand/collapse with hit-testing, diff view, `StreamingMarkdown` (full-document rendering with a conservative stable prefix), Mermaid via pinned `merman` (source fallback). No vendored code, no tokio or crossterm. | protocol |
+| `demi-it` | test-only: a `demi-it` multicall binary (`shim`, `fake-pi`, `daemon`) standing in for `demi`, and the daemon, CLI, attach and PTY end-to-end tests | demi, fake |
+| `demi-daemon` | registry, router, lease, limits, result delivery, notifications, workspaces | protocol, adapters, shim (only for `private_dir`) |
+| `demi-render` | items → ratatui lines: pinned markdown/highlight/diff crates (S5b) + own glue: dense one-line tool rows, expand/collapse with hit-testing, diff view, `StreamingMarkdown` (full-document rendering with a conservative stable prefix; M1 as built: used only by tests, the TUI re-renders whole messages), Mermaid via pinned `merman` (source fallback). No vendored code, no tokio or crossterm. | protocol |
 | `demi-editor` | Helix-behaviour input widget: `helix-core` (pinned git tag `25.07.1`; it isn't published on crates.io) for buffer, selection, transaction, undo and motions; own keymap, mode machine, labels, soft wrap and widget. Helix types never leave its API. | — |
 | `demi-tui` | app: tree, transcript, inbox, overlays, attach gestures | protocol, render, editor |
 | `demi` | multicall binary: TUI, CLI, `daemon`, `shim`, `mcp` (rmcp) | all |
@@ -151,12 +151,13 @@ The hand-written Pi and Claude serde types remain ours to maintain. S5b estimate
 | `fixtures/` | recorded harness sessions `fixtures/<harness>/<scenario>.jsonl` | — |
 
 **Rules**
-- Only `demi-adapters` knows harness wire formats. Render and TUI code see only `demi-protocol` types; the `demi-render` public input is normalized protocol data only. No crate depends on a model-provider SDK.
-- Decode harness protocols tolerantly: unknown records become `raw` events and never crash anything. Every harness version bump reruns the codec fixture tests. Untested versions get a warning, never a refusal.
+- Only `demi-adapters` knows harness wire formats. Render and TUI code see only `demi-protocol` types; the `demi-render` public input is normalized protocol data only. No crate depends on a model-provider SDK. M1 as built: `demi-daemon` hard-codes `PiCodec`, matches Pi command names, builds the Pi argv (`attach.rs` `pi_plan`) and settles session drift; the codec carries attach idle-gating. Move these into an adapter driver before M4 (audits 1 and 2).
+- Decode harness protocols tolerantly: unknown records become `raw` events and never crash anything. Every harness version bump reruns the codec fixture tests. Untested versions get a warning, never a refusal (M1 as built: no version check or warning).
 - Harness session files are the truth, and Demi never edits them. The registry is rebuildable metadata.
 - One writer per session, enforced by the attach lease. No automatic replay or resume.
 - Persist intent before external work: the agent row before the shim spawn, the workspace row before `jj workspace add`. Reconcile on daemon start. That is the full extent of the durability machinery.
-- Every jj command Demi runs sets `--config snapshot.auto-update-stale=false`. Never delete a directory Demi didn't create.
+  M1 as built, it is not: each of these fixed a real review finding, and logs are still the truth with no ledger, but the code also has replay from seq 1, `t` tick records, replay gating, reconnect logic, a persisted stop intent, answer tagging, prompt-receipt barriers, five persisted lease states with restart recovery, logged-hydration replay, and an mkdir/PID writer fence with an `sh` wrapper (§8). *Under review (M1 audit, 2026-10-25):* whether new crash-window machinery needs an observed failure first, and whether the writer fence should become an flock-holding exec helper; see [docs/audit-m1/](audit-m1/) (audits 1, 2 and 5).
+- Every jj command Demi runs sets `--config snapshot.auto-update-stale=false` (M1 as built: `jj root` omits it, harmlessly, since it passes `--ignore-working-copy`). Never delete a directory Demi didn't create.
 
 ## 4. Process model
 
@@ -206,11 +207,14 @@ Measured (S2b, Linux): 1.5 MB idle RSS (1.7 MB after relaying a 2 MiB record), a
 <runtime>/zmx/                                          Demi's own ZMX_DIR (§8)
 ~/.local/state/demi/
   demi.db                                               registry (SQLite, WAL)
+  bridge-v1/index.ts                                    installed session-trace hook (§8)
   agents/<agent-id>/
     shim.lock
+    shim.sock  shim.log                                 M1 as built: a second, unused shim socket and the shim's diagnostics
     events.<n>.log  stderr.<n>.log  exit.<n>.json       per launch n
     launch.<n>.json                                     argv, env keys (no secret values), cwd
-    attach.<n>.exit  session-trace.<n>.jsonl            attached launch n (§8)
+    attach.<lease>.exit  session-trace.<lease>.jsonl    per attach lease (§8)
+    writer/                                             M1 as built: mkdir writer fence with owner/pids files (§8)
     mcp.json                                            generated Claude MCP config, if any
 ~/.local/share/demi/pi-sessions/<agent-id>/             Pi --session-dir; never auto-deleted
 ~/.local/share/demi/workspaces/<repo-slug>/<ws-id>/     isolated workspaces
@@ -228,17 +232,22 @@ Paths come from `etcetera`'s XDG base strategy on both OSes (never `dirs`, which
   6. send the task;
   7. move the agent to `running`.
 
+  M1 as built: there is no `LaunchPlan` type; `demi-daemon` builds the Pi argv and env itself (`pi_plan`), and the `HarnessAdapter` trait is deferred to M4 (§6). There is no `get_state` handshake (step 5). Spawn is asynchronous: a workspace or launch failure leaves the agent `failed` after `demi dispatch` has already printed success, and the reason shows only in `demi ls --json` and `demid.log`. The client that starts the daemon passes its environment and cwd to every later shim and harness, as tmux does.
+
   A Pi session file doesn't exist until the first prompt's user message completes, so park, hydrate and attach treat a missing file as an empty transcript.
 - **Daemon restart:**
   - For each live shim (lock held), reconnect and replay **the current launch's log from seq 1** through a fresh codec, emitting nothing up to the persisted `last_seq`, then go live. The codec is a reducer: open dialogs, open tool calls, message ids and the held assistant error exist only in its state, so replaying from `last_seq + 1` alone would lose them (design review, 2026-10-24; S2b replays 182 MiB in 1.2 s, so this is cheap). Replay is at-least-once, so consumers dedupe by cursor, and `last_seq` is persisted after processing.
   - Answers, cancels and interrupts that demid wrote to stdin are part of that history: Pi has no "dialog closed" event, so an answered dialog is known only from the stdin side. The shim logs stdin lines in the same ordered log (§4 Log), and the codec decodes both directions. This keeps one total order (an answer racing a Pi dialog timeout, say) without a second store.
   - For each dead shim, mark the agent `exited` (an exit file exists) or `interrupted` (none exists).
   - Nothing is resumed automatically.
+  - M1 as built: restore replays **every** past launch log of every agent into memory, not only the live launch, and each agent task keeps its full transcript plus a 10k-event ring. Startup time and memory grow with lifetime history. A failed connect to a live shim on restore marks the agent `failed`, and `lost()` stops retrying after 5 s, leaving it `running`. *Under review (M1 audit, 2026-10-25):* replay only the live launch and hydrate finished launches lazily; see [docs/audit-m1/](audit-m1/1-daemon.md).
 - **Resume** (per agent, or **Resume all** from the TUI/CLI). Applies to `interrupted` agents (host sleep/reboot/logout, shim or harness crash):
   1. Relaunch the harness headless on the agent's `SessionRef` (Pi `--session <file>`, Claude `--resume <id>`). Respect `maxRunning`, queueing the rest. Directors first, then workers by last activity.
   2. If the agent was **mid-turn** when interrupted (last status thinking/tool/compacting/retrying), send a resume message with `origin: demi`. Default text (configurable): *"Demi: your previous turn was interrupted ({reason}, {time}); this was not a rejection of your last action. Re-check the current state (files, workspace, running processes) before repeating any side effect, then continue the task."* (After an interrupt, Claude treats the cut-off tool call as a user rejection and won't retry it unprompted, S4. A Pi session closed with a dialog pending ends in a tool call with no result; Pi reopens it, S3.)
   3. If it was **idle**, only relaunch. If it was **waiting on a request**, that request can't be restored (the harness dialog died with the process), so mark it `expired` and send the resume message, which makes the agent ask again if it still needs to.
   4. Never resume automatically. Never replay a recorded command.
+
+  M1 as built: any launch that left an exit file is `exited`, so a harness crash (non-zero exit, OOM kill, signal) reads `exited`, not `interrupted`, and `resume` sends no resume message for it. The exit code and signal are stored in `launches.exit` but not shown, and stderr is never read. **Resume all** is not built, the resume text isn't configurable, and the TUI can't resume. `send` relaunches any non-running agent, including `stopped` (killed), `failed` and `interrupted` ones, and sending to an `interrupted` agent skips the resume message. *Under review (M1 audit, 2026-10-25):* how to classify a harness crash; see [docs/audit-m1/](audit-m1/1-daemon.md).
 - **Shim killed, child alive:** the child gets EOF on stdin and shuts down, leaving no exit file. The agent becomes `interrupted` and is never respawned automatically.
 - **Park:**
   1. settle, or interrupt;
@@ -278,7 +287,23 @@ profiles.list() -> [Profile]                mcp.catalog(cwd) -> [{name, transpor
 
 `mode: auto` means `steer` when the agent is busy and a new turn when it is idle.
 
-**Implemented (ticket 06):** `hello`, `daemon.status`, `daemon.shutdown`, `agents.list/get/spawn/send/interrupt/stop/resume`, `transcript.get` (no paging yet), `events.subscribe` (ring replay only), `requests.list/respond`. Parameter and result types are in `demi_protocol::daemon`. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` explicitly. Until the config file lands (ticket 08), `DEMI_SHIM_COMMAND` and `DEMI_PI_COMMAND` (JSON arrays) override the shim and Pi commands.
+**M1 as built.** Parameter and result types are in `demi_protocol::daemon`; the sketch above is the target. Served:
+```
+hello(client, protocol_version) -> DaemonInfo
+daemon.status() -> {agents, running, pid, uptimeMs}      // no shims, no rss
+daemon.shutdown()                                        // no park; the daemon exits, shims keep running
+agents.list() -> [AgentRow]   agents.get(id) -> {row, requests}
+agents.spawn(SpawnSpec) -> {id, name}
+agents.send(id, text, mode) -> {disposition}             // no images, no origin
+agents.interrupt(id) -> {}                               // no cancel_queued; the cleared queue is dropped (§6)
+agents.stop(id, mode: park|kill)   agents.resume(id)
+transcript.get(id) -> {entries, cursor}                  // no paging
+events.subscribe(ids?, since: {id: cursor}) -> {}        // no subscription id, kinds or unsubscribe; ring replay only
+requests.list(agent_id?)   requests.respond(request_id, response)
+attach.begin(id, force) -> {leaseId, argv, cwd, env, unsetEnv, zmxSession}
+attach.end(id, leaseId) -> status          attach.status(id) -> {leaseId, state, zmxSession, startedAt, notice?} | null
+```
+Not served: `agents.remove/compact/commands/configure`, `workspaces.*`, `profiles.list`, `mcp.catalog`. `SpawnSpec.profile`, `.mcp` and `.limits` are accepted and silently ignored; only `harness` is checked. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. There is no config file; environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND` and `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_BRIDGE_PATH` (absolute hook file), `DEMI_RUNTIME_DIR` and `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
 
 The authoritative shapes are the Rust types in `demi-protocol` (`agent.rs`) and the generated `schema/demi-protocol.schema.json`; the sketch below mirrors them.
 
@@ -310,7 +335,9 @@ struct AgentRow {
 - `DEMI_DEPTH`;
 - `DEMI_SOCKET`;
 - `DEMI_HEADLESS=1`, on headless launches only (read only by Demi's own `demi-bridge`; the owner's other extensions get no Demi-specific code, Q12);
-- `DEMI_SESSION_TRACE=<agentDir>/session-trace.<n>.jsonl`, on attached Pi launches only (§8).
+- `DEMI_SESSION_TRACE=<agentDir>/session-trace.<lease>.jsonl`, on attached Pi launches only (§8).
+
+M1 as built: launches also set `DEMI_RUNTIME_DIR` and `DEMI_SESSION_TRACE_OWNER` (the bridge's PID marker, reset to empty by every launch plan). `DEMI_PARENT_ID`, `DEMI_HEADLESS`, `DEMI_SESSION_TRACE` and `DEMI_SESSION_TRACE_OWNER` are set to empty strings rather than left absent when they don't apply, so values inherited from the daemon's environment can't leak.
 
 Claude launches strip every inherited `CLAUDE*` variable first: a Demi started from inside Claude Code would otherwise pass `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION` and others, and the child then stops saving its transcript (S4).
 
@@ -329,15 +356,19 @@ deliveries(id PK, worker_id, director_id, turn, payload JSON, state /*pending|de
 usage(agent_id, at, snapshot JSON)        -- latest per agent is enough for the tree; keep history for cost
 ```
 
-**Config.** `$XDG_CONFIG_HOME/demi/config.toml` (default `~/.config/demi/config.toml`). State, data and runtime paths follow the XDG variables on **both** OSes (`~/.local/state/demi`, `~/.local/share/demi`), not `~/Library`, so there's one convention and no OS branch. Keys: `limits.{max_running, per_account, writers_per_repo, max_depth}`, `park.idle_minutes`, `rate_limit.patterns` (§11), `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `logs.retention_days` (30), `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profiles stay in `~/.pi/agent/agents/*.md`.
+M1 as built (`demi-daemon/src/registry.rs`, `meta.schema_version` 1): `agents` has no `profile`, `thinking`, `host` or `mcp` columns and adds `usage` (latest snapshot) and `stop_intent`; `launches` stores `child_pid`, not `child_pgid`; `workspaces` has `base`, `base_commit` and `colocated`, with no `mode` or `git_branch` (its `owned` is written as 1 at intent time and never read); `requests` keeps one `payload` with no `kind`; `attach_leases(lease_id, agent_id, payload JSON)` keeps every attach interval. There are no `deliveries` or `usage` tables.
 
-**Log retention.** Per-launch logs are kept until `agents.remove`, or `logs.retention_days` after the launch exits. Directories are 0700. Hydration prefers the logs. When a launch's log is missing or pruned, or the agent was attached for some turns (the registry records attached intervals), it falls back to the harness (§6).
+**Config.** `$XDG_CONFIG_HOME/demi/config.toml` (default `~/.config/demi/config.toml`). State, data and runtime paths follow the XDG variables on **both** OSes (`~/.local/state/demi`, `~/.local/share/demi`), not `~/Library`, so there's one convention and no OS branch. Keys: `limits.{max_running, per_account, writers_per_repo, max_depth}`, `park.idle_minutes`, `rate_limit.patterns` (§11), `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `logs.retention_days` (30), `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profiles stay in `~/.pi/agent/agents/*.md`. M1 as built: no config file exists and no ticket owns it; see the environment overrides above.
 
-**Snapshot then subscribe.** Every event carries `agent_id` and a cursor `(launch, seq, idx)`: one log record can decode to several events (a Pi `message_end` closes a message and updates status), so `idx` numbers the events within the record. Events demid makes itself, not from a log record, can't take a log seq; with stdin logged by the shim (§4 Log) almost none remain. The one known case was a Pi dialog's `timeout` (§7), which Pi resolves silently. It now has a place in the log: a dialog expires at the first record stamped at or after its deadline, and when no record comes, demid asks the shim for a `tick`. Live and replay therefore expire it at the same record (review fix, ticket 06c). Timers and commands wait until a restarted daemon's replay has caught up. `transcript.get` returns `{items, cursor}`, and `events.subscribe(ids, since: cursor)` replays from that cursor out of demid's bounded per-agent ring (last 10k events), falling back to the shim log. Clients dedupe by cursor. After a daemon restart, clients reconnect and resubscribe from their last cursor. 
+**Log retention.** Per-launch logs are kept until `agents.remove`, or `logs.retention_days` after the launch exits. Directories are 0700. Hydration prefers the logs. When a launch's log is missing or pruned, or the agent was attached for some turns (the registry records attached intervals), it falls back to the harness (§6). M1 as built: no retention and no `agents.remove`; logs, registry rows and names are kept forever, so a failed `--name a` blocks the name `a`.
+
+**Snapshot then subscribe.** Every event carries `agent_id` and a cursor `(launch, seq, idx)`: one log record can decode to several events (a Pi `message_end` closes a message and updates status), so `idx` numbers the events within the record. Events demid makes itself, not from a log record, can't take a log seq; with stdin logged by the shim (§4 Log) almost none remain. The one known case was a Pi dialog's `timeout` (§7), which Pi resolves silently. It now has a place in the log: a dialog expires at the first record stamped at or after its deadline, and when no record comes, demid asks the shim for a `tick`. Live and replay therefore expire it at the same record (review fix, ticket 06c). Timers and commands wait until a restarted daemon's replay has caught up. `transcript.get` returns `{items, cursor}`, and `events.subscribe(ids, since: cursor)` replays from that cursor out of demid's bounded per-agent ring (last 10k events), falling back to the shim log. Clients dedupe by cursor. After a daemon restart, clients reconnect and resubscribe from their last cursor.
+
+M1 as built: subscribe replays only from the ring; a `since` older than the ring is a silent gap, and synthetic closes emitted when a harness exits go out with `live=false`, so subscribers miss them. **The M1 TUI never subscribes:** every 250 ms it polls `agents.list`, `requests.list` and the focused agent's full `transcript.get`. Its CPU cost grows with transcript length (audit 4 measured 43% of a core idle on a 202-entry, 1.7 MiB transcript, 70% at 402 entries). `events.subscribe` has no product consumer yet. *Under review (M1 audit, 2026-10-25):* subscribe vs. poll, and skipping `transcript.get` while the cursor hasn't moved; see [docs/audit-m1/](audit-m1/4-tui.md).
 
 **Start race and version skew.**
 - A client connects to `<runtime>/demid.sock`. If that fails, it takes `flock(<runtime>/start.lock)`, re-checks, then spawns `demi daemon` (which `setsid`s itself, logging to `<state>/demid.log`) and waits for the socket. The daemon holds a separate `demid.lock` for its whole life, so a second daemon fails at once; the start lock only serializes clients. (The design first had one lock for both, which can't work: the client would hold the lock the daemon needs.) A stale socket is unlinked only by the daemon holding `demid.lock`. `daemon.shutdown` is accepted before `hello`, so `demi daemon restart` works across protocol versions.
-- `hello` compares `protocol_version`. On a mismatch the client exits, offering `demi daemon restart`, which parks nothing: shims survive and the new daemon reconnects. A shim reports its own version in `status`; a protocol-incompatible shim is left to finish, and its agent is relaunched on the next park.
+- `hello` compares `protocol_version`. On a mismatch the client exits, offering `demi daemon restart`, which parks nothing: shims survive and the new daemon reconnects. A shim reports its own version in `status`; a protocol-incompatible shim is left to finish, and its agent is relaunched on the next park. M1 as built: the daemon never sends `status`, so there is no shim version check; after a log-format change, unparsable lines are skipped silently.
 
 **Result delivery** (`deliveries` table, at-least-once).
 - A settled worker turn inserts one `pending` row. That includes autonomous Claude turns that Demi didn't start (a background Bash or Agent finishing, §6). A pending `wait` that covers the worker returns it and marks it `claimed`.
@@ -345,7 +376,7 @@ usage(agent_id, at, snapshot JSON)        -- latest per agent is enough for the 
 - A crash between accept and mark can deliver twice. Each block carries `id` and `turn`, and the director prompt says to ignore repeats.
 - When the director is attached, a live bridge (`hello{client:"bridge", agent_id}`) receives `deliveries.claim` pushes. Without a live bridge, rows wait for the lease to return.
 
-**Notifications.** The TUI does the bell and the kitty title badge. demid sends desktop notifications through `notify-rust` using the environment captured from the first TUI client's `hello` (`DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` on Linux; macOS needs none). If there's no desktop session, it skips desktop notifications silently and logs it once.
+**Notifications.** The TUI does the bell and the kitty title badge. demid sends desktop notifications through `notify-rust` using the environment captured from the first TUI client's `hello` (`DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` on Linux; macOS needs none). If there's no desktop session, it skips desktop notifications silently and logs it once. M1 as built: no notifications of any kind (no bell, badge or desktop notification).
 
 ## 6. Adapters
 
@@ -363,12 +394,14 @@ enum AgentCommand { Send{text, mode: Auto|Steer|FollowUp}, Interrupt, Compact{in
 impl PiCodec {
     fn new(agent_id, launch: u32, session_id, cwd) -> Self;
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded /*Event(AgentEvent) | Response(PiResponse)*/>;
-    fn encode(&mut self, cmd: &AgentCommand) -> Result<Encoded { lines, events }, EncodeError>;  // events: what the command implies (e.g. dialogs closed)
+    fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError>;  // lines only; allocates ids, changes no state
+    fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent>;  // the logged stdin side: answers, cancels, ids
+    fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent>;   // Pi dialog timeouts, driven by log times
+    fn next_deadline(&self) -> Option<Timestamp>;
     fn finish(&mut self) -> Vec<AgentEvent>;     // the harness died: close open tools, expire open dialogs
 }
-// Still to come: images and `origin` on Send (origin rides in `_meta.demi`), Claude's Interrupt{cancel_queued}, a
-// `HarnessAdapter` trait once Claude is the second implementation (plan, interactive, capabilities, hydrate), and
-// decoding the stdin side of the log (§4).
+// Still to come: images and `origin` on Send (origin rides in `_meta.demi`), Claude's Interrupt{cancel_queued}, and a
+// `HarnessAdapter` trait once Claude is the second implementation (plan, interactive, capabilities, hydrate).
 struct Capabilities {   // drives the UI: features degrade, never break
     steer: bool, follow_up: bool, interrupt: bool, compact: Compact /*Instructions|Plain|No*/,
     stats: (bool /*context*/, bool /*cache*/, bool /*cost*/), interactions: Vec<RequestKind>,
@@ -382,14 +415,14 @@ struct Capabilities {   // drives the UI: features degrade, never break
 | Launch | `pi --mode rpc --session <D>/<agent-id>.jsonl --session-dir <D>` + profile flags, with `D = ~/.local/share/demi/pi-sessions/<agent-id>`. Pi uses exactly that path even if neither file nor dir exists, so no read-back is needed; `--session-dir` keeps `/new` and `/clone` inside D. | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio --session-id <uuid>` (later `--resume <uuid>`), `--mcp-config <file> --strict-mcp-config`, and always an explicit `--permission-mode` (the owner's settings default to `auto`). Env: strip `CLAUDE*`, set `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`. Never `--bare` (it ignores subscription OAuth). Don't send `initialize.supportedDialogKinds` until Demi renders one (absent = fails closed). |
 | Send | Always `prompt{message, streamingBehavior}`: `"steer"` for steer/auto, `"followUp"` for follow-up. Pi ignores it when idle (disposition `started`) and errors when busy without it. Never use the `steer`/`follow_up` commands on an idle agent: they queue without starting a run. | user message with Demi's `uuid`: `priority:"next"` (steer) / `"later"` (follow-up), `origin:{kind:"human"}` for human input. Never `"now"`: it backgrounds the running Bash and preempts. `cancel_async_message` withdraws a queued message. |
 | Receipts | `prompt` disposition; `queue_update{steering[], followUp[]}` carries the full queue text | `command_lifecycle{command_uuid, state: queued→started→completed\|cancelled}` per message, keyed by Demi's uuid |
-| Interrupt | Cancel every open dialog (`cancelled:true`), then `clear_queue`, then `abort`. `abort` alone neither cancels a pending dialog (its response never arrives) nor runs queued follow-ups (they wait for the next prompt). The cleared texts go back into the input box. | control `interrupt{cancel_queued?}` → `{still_queued, cancelled?}`; queued messages run next unless cancelled. A pending `can_use_tool` gets `control_cancel_request`. One `ctrl+c` keeps the queue, two cancel it (§12). |
+| Interrupt | Cancel every open dialog (`cancelled:true`), then `clear_queue`, then `abort`. `abort` alone neither cancels a pending dialog (its response never arrives) nor runs queued follow-ups (they wait for the next prompt; Pi 1.2.0's docs say otherwise, REFERENCE › Pi). The cleared texts go back into the input box (M1 as built: nothing reads the `clear_queue` reply, so queued steers and follow-ups are dropped). | control `interrupt{cancel_queued?}` → `{still_queued, cancelled?}`; queued messages run next unless cancelled. A pending `can_use_tool` gets `control_cancel_request`. One `ctrl+c` keeps the queue, two cancel it (§12). |
 | Stats | `get_session_stats` (context %, cache, cost); answers mid-turn in about 1 ms | `result.usage`/`modelUsage` per turn; `get_context_usage{detail:"summary"}` (about 20 KB, so poll at turn ends and on demand, not on a timer); `rate_limit_event` after each API response; `get_usage` only tolerantly (`limits[]`, `rate_limits.five_hour\|seven_day`; network call, unstable) |
 | Status | `agent_settled{aborted}` is the edge (`agent_end` arrives in the same millisecond; drop or trim it); `get_state.isStreaming` | `session_state_changed` idle / running / requires_action drives `RunStatus`, not Demi's own sends: the CLI starts **autonomous turns** when a background Bash or Agent finishes (`result.user_message_uuids: null`), and stays `running` across queued turns. `requires_action` preceded every `can_use_tool`. |
 | Compact | `compact{customInstructions}` | `/compact` prompt; `compact_boundary` |
 | Questions | `extension_ui_request` select/confirm/input/editor. An optional `timeout` (ms) makes Pi auto-resolve the dialog with no close event (Pi docs; carried as `_meta.demi.timeoutMs`); replies to unknown ids are silently ignored. | `can_use_tool` (permissions and AskUserQuestion); `control_cancel_request` withdraws one; late answers are ignored. `elicitation`, `request_user_dialog` unexercised. |
 | MCP | owner's `mcp` extension snapshot env | strict config file: drops project, claude.ai connector and plugin MCP servers; runtime `mcp_set_servers`/`mcp_toggle` |
 | Attach | `pi --session <file> --session-dir <D>` plus the session-trace hook (§8) | `claude --resume <id>` from the recorded cwd; the first interactive run in a never-trusted cwd shows Claude's trust prompt (§8) |
-| Hydrate (no usable log) | brief `pi --mode rpc --session <file> --no-extensions` → `get_messages` → close (Pi interprets its own tree); a missing file is an empty transcript | parse `~/.claude/projects/<encoded cwd>/<id>.jsonl` with the leaf-walk recipe in [REFERENCE › Claude sessions](REFERENCE.md#claude-code-headless-v21310) |
+| Hydrate (no usable log) | brief `pi --mode rpc --session <file> --no-extensions` → `get_messages` → close (Pi interprets its own tree); a missing file is an empty transcript. M1 as built: no separate process; after any attach, the relaunched headless Pi is asked `get_messages`, and the logged reply **replaces** the transcript (§6 Hydration) | parse `~/.claude/projects/<encoded cwd>/<id>.jsonl` with the leaf-walk recipe in [REFERENCE › Claude sessions](REFERENCE.md#claude-code-headless-v21310) |
 | Session lock | none; the lease enforces it | none; the lease enforces it. A second writer **forks** the `parentUuid` tree inside the file and the next resume follows the newest leaf. Before every resume or attach, check `claude agents --json` for another process on the session id and refuse with a notice. |
 
 ACP (later) maps `session/prompt`, `session/cancel`, `session/update`, `session/request_permission` and `elicitation/create` almost one-to-one onto §7. It has no steer or follow-up, and MCP is passed through `session/new.mcpServers`. The `attach` capability depends on the agent.
@@ -425,6 +458,8 @@ ACP (later) maps `session/prompt`, `session/cancel`, `session/update`, `session/
   - keep a stderr tail;
   - escalate TERM → KILL on shutdown.
 
+  M1 as built: LF framing only. The daemon's reader has no record cap, huge `agent_end` records aren't skipped, `stderr.<n>.log` is written but never read (`exited` carries no reason), and untested Pi versions get no warning.
+
 **Tool classification.** The table below is data, not code. Unknown tools fall back to the generic compact row.
 
 | ToolKind | Pi | Claude Code |
@@ -441,9 +476,12 @@ ACP (later) maps `session/prompt`, `session/cancel`, `session/update`, `session/
 
 **Hydration.** For sessions Demi ran, rebuild the transcript from the retained shim logs if they cover the whole session (open-questions default: Claude history). Otherwise use the harness path in the table. Turns made while attached are never in shim logs, so the transcript re-hydrates from the harness after every attach. While Pi is running, `get_messages` is also available. See the log-retention gap in §14.
 
+M1 as built: after any attach, each later headless launch requests `get_messages` and replaces the transcript with it. Pi returns its projected model context, so after a compaction the older history is gone, and `hydrate.rs` drops `compactionSummary` without a marker. Agents never attached keep their full history from the logs. *Under review (M1 audit, 2026-10-25):* the hydration source (Pi's `get_entries`, which includes pre-compaction history, or accept and document the projection); see [docs/audit-m1/](audit-m1/2-adapters-attach.md).
+
 **Testing.**
 - Codec tests replay `fixtures/<harness>/*.jsonl` and snapshot the normalized events. Recording fixtures needs the owner's authorization.
 - A scripted fake harness (spirit: the owner's `subagent/fake-rpc.ts`) speaks the Pi and Claude protocols for shim, daemon and attach tests, with no network or credentials.
+- M1 as built: the five Pi fixtures contain only `bash` and `ask_user_question` tools and no thinking or compaction, so those decode paths and edit diffs from real Pi records are untested. The fake drains all busy steers at once (Pi's default is one at a time), never loads an existing session (so gap 27 can't be reached), and attach tests use a Python fake zmx and interactive host.
 
 ## 7. Normalized vocabulary
 
@@ -452,7 +490,8 @@ Every layer above the adapters speaks this vocabulary: the daemon, clients, rend
 **As implemented (tickets 02, 05):**
 - `AgentEvent` = `Update(acp::SessionUpdate)` | `Status{status, detail}` | `Usage(UsageSnapshot)` | `Widget{key, lines?}` | `StatusLine{key, text?}` | `InteractionOpen(InteractionRequest)` | `InteractionClose{request_id, outcome}` | `Raw(json)`. Cache counters live in Demi's `UsageSnapshot` (ACP's `UsageUpdate` has none); run status stays a Demi type because ACP's state updates are unstable.
 - `_meta.demi` (`DemiMeta`) carries exactly: `origin`, `multiline`, `parentToolCallId`, `toolKind` (delegate, todo, mcp, question: the kinds ACP's `ToolKind` lacks) and `timeoutMs`.
-- Streaming text is ACP message/thought chunks keyed by message id (`L<launch>m<k>` for Pi); tool calls are `ToolCall` then `ToolCallUpdate`s. `TranscriptEntry{at, update}` is one coalesced item. The reducer that merges chunks and tool updates into entries is ticket 06.
+- Streaming text is ACP message/thought chunks keyed by message id (`L<launch>m<k>` for Pi); tool calls are `ToolCall` then `ToolCallUpdate`s. `TranscriptEntry{at, update}` is one coalesced item. The reducer that merges chunks and tool updates into entries is `demi_protocol::transcript::Transcript`.
+- `origin` has no producer yet, so the resume message renders as owner text.
 - An unknown ACP `sessionUpdate` tag fails the whole event, so client and daemon must share a protocol version (`hello`).
 
 The enums below are the original **conceptual** vocabulary, kept for the mapping rationale; where they differ from the list above, the list and the Rust types win.
@@ -485,7 +524,7 @@ struct UsageSnapshot { input, output, cache_read, cache_write: u64, cost_usd: Op
     context: Option<{ used: Option<u64>, window: u64, percent: Option<f32>, auto_compact_at: Option<u64> }>, model, at }
 ```
 
-The registry stores the latest `UsageSnapshot` and status for each agent. Transcripts are served by hydration plus the live stream. Demi keeps no second copy of conversations.
+The registry stores the latest `UsageSnapshot` and status for each agent. Transcripts are served by hydration plus the live stream. Demi keeps no second copy of conversations. M1 as built: nothing is copied to disk, but each agent task holds its full transcript in memory, rebuilt from every launch's log on restart (§4 Daemon restart).
 
 **Interaction requests** form one inbox across all agents.
 
@@ -538,16 +577,26 @@ headless ─attach.begin─▶ releasing ─child exited─▶ attached ─TUI e
 | resuming | When the interactive process exits, Demi settles the `SessionRef` (drift rules below), relaunches headless and re-hydrates. |
 | crash while attached | On reconcile, a session labelled `demi_agent=<id>` in `zmx list` is still attached; a missing one returns the agent to `parked`. |
 
+**M1 as built** (contract: [`crates/demi-daemon/ATTACH.md`](../crates/demi-daemon/ATTACH.md)):
+- API: `attach.begin(id, force: bool)` (`force` = interrupt) returns `{leaseId, argv, cwd, env, unsetEnv, zmxSession}`; the client runs `argv` and removes each `unsetEnv` key. There **is** an `attach.end(id, leaseId)`, but it only reports status after the client returns; it never releases the writer. It answers from cached state updated on a 250 ms tick, so right after Pi exits it can still report the lease as retained. `attach.status(id)` returns the lease or null.
+- States: `releasing`, `attached`, `resuming`, plus `completed` and `failed`, persisted in `attach_leases` before each external step. zmx sessions and files are named per lease (`demi-<id>-<lease>`, `attach.<lease>.exit`, `session-trace.<lease>.jsonl`).
+- Release: with the default wait, open dialogs stay answerable through `requests.respond` until the turn settles, and `agents.interrupt` ends the wait; `force` cancels dialogs, clears the queue and aborts up front. Release needs every logged prompt's own receipt and then an idle `get_state` sampled after them (Pi handles RPC commands concurrently). While a lease is active, `send`, `stop`, `kill` and `resume` are refused. Fail-closed states (missing receipt, probe error, uncertain fence) clear only by a daemon restart or by hand; there is no in-product release.
+- The transcript is **frozen** while attached and re-hydrated after exit (§6 Hydration); no session file is tailed.
+- A daemon restart during a default wait closes stdin on the agent even when it is busy, which ends the running turn; the agent ends `parked`, not `interrupted`, so no resume message is sent.
+- An mkdir writer fence (`agents/<id>/writer/`) with PID files is shared by RPC launches and the interactive wrapper; a reused PID after a crash or reboot makes it fail closed and needs manual removal.
+
+*Under review (M1 audit, 2026-10-25):* restart during release, the writer fence and `sh` wrapper, a lease escape hatch, and the hydration source; see [docs/audit-m1/](audit-m1/2-adapters-attach.md).
+
 **zmx contract** (zmx 0.8.1, verified in S3). Every call runs with `ZMX_DIR=<runtime>/zmx` (short, and keeps Demi's sessions apart from the owner's) and with `ZMX_SESSION` **unset**: when Demi itself runs inside zmx, an inherited `ZMX_SESSION` makes `attach` try to switch the current client, and it fails.
 
 | Step | Command |
 |---|---|
-| create (demid) | `zmx attach --labels demi_agent=<id> demi-<id> sh -c '<argv…>; echo $? > <agentDir>/attach.<n>.exit' </dev/null`: no `--`; the client returns 0 at once and the harness keeps running in a zmx PTY. The exit-code wrapper is proposed, not yet run. |
+| create (demid) | `zmx attach --labels demi_agent=<id> demi-<id> sh -c '<argv…>; echo $? > <agentDir>/attach.<n>.exit' </dev/null`: no `--`; the client returns 0 at once and the harness keeps running in a zmx PTY. M1 as built: `zmx attach --labels demi_agent=<id> demi-<id>-<lease> sh -c '<wrapper>'` with null stdin, where the wrapper takes the writer fence, runs the harness as a background job, waits, and atomically writes `attach.<lease>.exit`. Real zmx 0.8.1 ran it with dummy commands only (audit 2): the backgrounded child gets the PTY but inherits `SIGINT` ignored. |
 | attach (TUI) | `zmx attach demi-<id>` in the foreground (`space a`), or in a kitty tab (`space A`). `ctrl+\` detaches: the client exits 0 and the session survives. |
-| exit watch (demid) | The session disappears within about 1 s of the harness exiting. `zmx wait demi-<id>` blocks until then but exits 1 ("disappeared before completing") and loses the exit code, hence the wrapper file; polling `zmx list` also works. `zmx history` is gone after exit (only `$ZMX_DIR/logs/demi-<id>.log` remains). Don't use `zmx run`: it types into a login shell that outlives the harness. |
+| exit watch (demid) | The session disappears within about 1 s of the harness exiting. `zmx wait demi-<id>` blocks until then but exits 1 ("disappeared before completing") and loses the exit code, hence the wrapper file; polling `zmx list` also works (M1 as built: timeout-bounded `zmx list` probes every 250 ms for the whole attach). `zmx history` is gone after exit (only `$ZMX_DIR/logs/demi-<id>.log` remains). Don't use `zmx run`: it types into a login shell that outlives the harness. |
 
 **Session drift while attached.**
-- **Pi:** `/clone` writes a new file in `--session-dir` at once (`parentSession` = the old file); `/new` switches to a new file that appears only after its first message. The attached launch loads `demi-bridge`'s session-trace hook (M1 ships just this part of the bridge), which appends Pi's `session_start{reason, previousSessionFile, sessionFile}` and `session_shutdown` events to `DEMI_SESSION_TRACE`. At exit, the new `SessionRef` is the last `session_start.sessionFile`, or unchanged if that file doesn't exist (a `/new` with no message). Without a trace, take the newest `*.jsonl` in D modified after attach start that has a non-empty message entry; otherwise keep the old ref and warn. Show a notice ("session changed while attached: new/clone/resume"). A `/resume` into a file outside D is caught only by the trace. `/tree` moves inside one file change what the headless child continues from, so the view re-hydrates.
+- **Pi:** `/clone` writes a new file in `--session-dir` at once (`parentSession` = the old file); `/new` switches to a new file that appears only after its first message. The attached launch loads `demi-bridge`'s session-trace hook (M1 ships just this part of the bridge), which appends Pi's `session_start` and `session_shutdown` events to `DEMI_SESSION_TRACE`. Pi 1.2.0's `session_start` carries `{reason, previousSessionFile?}` and no `sessionFile`, so the hook records the active file from `ctx.sessionManager.getSessionFile()`; `session_shutdown` carries `{reason, targetSessionFile?}`. At exit, the new `SessionRef` is the last *saved* `session_start` file (an unsaved `/new` is skipped), or unchanged if there is none. Without a trace, take the newest `*.jsonl` in D modified after attach start that has a non-empty message entry; otherwise keep the old ref and warn. Show a notice ("session changed while attached: new/clone/resume"). A `/resume` into a file outside D is caught only by the trace. `/tree` moves inside one file change what the headless child continues from, so the view re-hydrates.
 - **Claude:** `/resume` or a fork while attached changes the session id. **Decided (gap 3):** attached Claude launches get a `SessionStart` hook through a per-process `--settings` file (never the owner's settings files) that appends the current session id to `session-trace.<n>.jsonl`, like Pi's trace; at exit, cross-check with `claude agents --json`. Verify in M4.
 
 **Claude hazards.**
@@ -591,7 +640,17 @@ The profile sets the default, and the dispatcher or human can override it.
 | Stale | Surface the stale state and offer `jj workspace update-stale`. Never run it while the agent is mid-turn. |
 | Concurrency | The op log merges concurrent operations. Never point two writers at one change. |
 
-**git-only repos (owner, Q15):** before the first isolated dispatch into a repo with no jj, Demi asks whether to run `jj git init --colocate` there; it never does so without a yes. On yes the repo is a colocated jj repo and everything above applies. On no, the git fallback:
+**M1 as built:**
+- Only Create is reachable. `Jj::diff`, `diffstat` and `forget` (with the ownership and path guard) are called only from tests; no API, CLI or TUI calls them, and `AgentRow.diffstat` is always empty. The owner forgets workspaces by hand, which leaves the registry row `active`. A daemon crash after `jj workspace add` leaves a workspace that nothing can remove.
+- Nothing snapshots an agent's workspace, so from the owner's repo `jj diff -r demi-<id>@` shows no changes until some jj command runs inside the workspace (verified, audit 3).
+- `trunk()` can resolve to the root commit (for example a repo with no remote, even with a `main` bookmark), and `resolve` accepts it, creating an empty workspace (verified, audit 5). Pass `--base` explicitly.
+- `--base @` means the owner's last-snapshotted `@`, since `resolve` uses `--ignore-working-copy`.
+- Q38 is not implemented (M2, gap 30): from inside a Demi workspace, `jj root` returns that workspace, so the new one is grouped under a slug of that workspace's path and based on `trunk()`.
+- The not-a-repo badge and a configurable root don't exist; a not-a-repo `--isolated` dispatch fails asynchronously (§4 Spawn).
+
+*Under review (M1 audit, 2026-10-25):* basing a nested child on the parent's live `@` makes the child stale each time the parent is snapshotted, and its pinned-base diff counts the parent's later edits (verified, audit 3 §4.1); options are to checkpoint the parent and base on the immutable `@-`, accept the drift, or copy with `jj duplicate`. Also open: refusing a base that resolves to `root()`, and when workspaces get snapshotted (diffstat on settle writes jj operations to the owner's op log). See [docs/audit-m1/](audit-m1/3-workspaces-dispatch.md).
+
+**git-only repos (owner, Q15; M3, not built in M1, where a git-only repo makes the agent `failed`):** before the first isolated dispatch into a repo with no jj, Demi asks whether to run `jj git init --colocate` there; it never does so without a yes. On yes the repo is a colocated jj repo and everything above applies. On no, the git fallback:
 - create: `git worktree add -b demi/<id> <path> <base>`;
 - observe: `base..demi/<id>`;
 - land: owner only;
@@ -673,7 +732,7 @@ The paths are:
 
 **Interaction routing (owner, Q10, default D).** The director is the owner's envoy to every agent. A worker's question or permission request is pushed to its **parent** (the director for direct workers) like a result; a parent that can't answer escalates it up the chain toward the director (`<agent-request id=… agent="w3">…</agent-request>`) and simultaneously opens in the owner's inbox. The director answers when it knows the answer and otherwise escalates: it summarizes, batches and asks the owner in conversation (owner, Q35). This is left to the model, guided by the director prompt; there is no hard gate. The owner can always answer directly in the inbox. Requests never expire; whichever answer arrives first wins, later ones get `already answered`.
 
-**Rate limits (owner, Q9).** A rate-limited agent stops: lifecycle `Stopped{RateLimited}` (the harness process is parked to free memory), with the reset time if the harness reports it. Resume works as for `interrupted`. It is not queued and Demi never switches harness. **Detection (gap 28, decided):** Pi retries provider errors itself; when `auto_retry_end{success:false}` reports a `finalError` matching a configurable pattern list (default: `429`, `rate limit`, `usage limit`, `quota`, case-insensitive), the agent becomes `Stopped{RateLimited}`; any other exhausted retry is `Error`. Claude: `rate_limit_event` with status `rejected` (shape verified in M4). Record the real message text the first time one happens naturally; never provoke one. The director gets a settled result with that status and decides with the owner how to resume: wait and Resume, or dispatch a new agent (any harness) handed the stopped agent's session ref/transcript path. Cost is always shown (tree, `agents` rows, stats).
+**Rate limits (owner, Q9).** A rate-limited agent stops: lifecycle `Stopped{RateLimited}` (the harness process is parked to free memory), with the reset time if the harness reports it. Resume works as for `interrupted`. It is not queued and Demi never switches harness. **Detection (gap 28, decided):** Pi retries provider errors itself; when `auto_retry_end{success:false}` reports a `finalError` matching a configurable pattern list (default: `429`, `rate limit`, `usage limit`, `quota`, case-insensitive), the agent becomes `Stopped{RateLimited}`; any other exhausted retry is `Error`. Claude: `rate_limit_event` with status `rejected` (shape verified in M4). Record the real message text the first time one happens naturally; never provoke one. The director gets a settled result with that status and decides with the owner how to resume: wait and Resume, or dispatch a new agent (any harness) handed the stopped agent's session ref/transcript path. Cost is always shown (tree, `agents` rows, stats). M1 as built: nothing produces `Stopped{RateLimited}` (an exhausted retry is `Error` with a notice), and the TUI tree shows no cost; only the focused agent's header does.
 
 **Results are pushed.** When a worker's turn settles, the daemon:
 1. stores the final text and usage;
@@ -703,9 +762,9 @@ The TUI is built on ratatui and crossterm, with the kitty keyboard protocol enab
 
 **Layout**
 - **Left:** the agent tree. Directors are shown with their workers nested; parked and exited agents are collapsible. The inbox count sits at the bottom.
-- **Right:** the focused agent's transcript. Its header shows harness · model · thinking · workspace · diffstat · context bar.
+- **Right:** the focused agent's transcript. Its header shows harness · model · thinking · workspace · diffstat · context bar. M1 as built: thinking and diffstat show "—" and the model comes from the spawn spec; a tree row shows only name, status glyph, lifecycle and `?N` (no context, cost or current activity), and idle agents read "running".
 - **Bottom:** the input box, which is `demi-editor` on `helix-core`. **The behavioural spec is Helix itself** (owner: the Pi `helix-mode` extension was best-effort). Where they differ, Helix wins, including motions that select as they move, `r` keeping the cursor, `w` stopping at punctuation and newlines, `v y` on one char, `N` after `*`, and `s` selecting all matches. S6's Pi-quirk cases get rewritten to Helix expectations. `handle_key` returns an `Outcome`: `Ignored` keys fall through to the TOML keymap (editor bindings win), `Submit(Default|FollowUp)` sends, `Escape` goes to the host chain, `ExternalEditor` uses the attach suspend path, and `Yank(s)` is copied by the host (OSC 52 or arboard). The mode indicator and border colour show the send mode. The inbox `editor` request reuses the same widget.
-- **Overlays:** inbox, workspace diff summary, spawn form, command palette (the agent's `/` commands), help.
+- **Overlays:** inbox, workspace diff summary, spawn form, command palette (the agent's `/` commands), help. M1 as built: only the inbox; help is one status line, truncated at narrow widths.
 - **Narrow terminals:** the tree collapses into a one-line agent switcher.
 
 **Keys (Normal)**
@@ -721,6 +780,8 @@ The TUI is built on ratatui and crossterm, with the kitty keyboard protocol enab
 | `g` | `gd` director, `gp` parent, `gi` inbox, `gw` jump labels |
 | `ctrl+g` | edit the input in `$EDITOR` |
 | `q` | quit the UI; agents keep running |
+
+M1 as built (no TOML keymap): `j`/`k` move between agents only with the tree focused; a bare `r` opens the inbox; a bare `g` jumps to the director (no `g` chords); the leader has only `a` (attach inline), `r` (inbox), `?` (help line) and a `d` stub; `space A/t/e/w/c/m/s/x/p` and the second `ctrl+c` (cancel queued) are not built; the footer shows "q quit" in focuses where `q` does nothing. The input starts in Insert, Enter submits, `/` inserts a slash (no Helix search), and `0`/`$` are vim-style aliases ([DIVERGENCES.md](../crates/demi-editor/DIVERGENCES.md)). Yank uses arboard only, which can lose the clipboard on Linux without a clipboard manager. The palette is hard-coded dark (Default O names a light theme).
 
 **Attach gestures.**
 - `space a` suspends the TUI (leaves the alt screen, disables raw mode and keyboard flags), runs `zmx attach …` in the foreground, then re-initializes and redraws.
@@ -742,7 +803,7 @@ Answering calls `requests.respond`.
 - a desktop notification via the `notify-rust` crate (one API for both OSes);
 - a kitty tab title badge `demi (2)`.
 
-They are debounced per agent, and suppressed for the agent focused in a visible TUI.
+They are debounced per agent, and suppressed for the agent focused in a visible TUI. M1 as built: none; an open question shows only as `?N` in the tree.
 
 **Rendering.**
 - `demi-render` accepts normalized `demi-protocol` transcript items only (ticket 09: `acp.rs` maps `TranscriptEntry`s to its items, and `TranscriptView::sync` re-renders only changed entries); no harness wire types, session/provider I/O, or terminal backend belong in the library. The TUI owns crossterm; the standalone spike demo uses it, but `demi-render` has neither crossterm nor tokio.
@@ -756,6 +817,7 @@ They are debounced per agent, and suppressed for the agent focused in a visible 
 **Performance.**
 - S5b measured first-use grammar compilation in the prototype (not end-to-end first paint); no measured `<50 ms` first-paint guarantee exists. Build, binary-size and engine figures are in [REFERENCE › Crates and libraries](REFERENCE.md#crates-and-libraries).
 - Only the focused transcript should render; cache settled item lines under the key above. Other agents update only their tree row, throttled to 4 Hz. M1 must set end-to-end budgets.
+- M1 as built: no budgets are set. The TUI polls full snapshots at 4 Hz and never subscribes (§5 Snapshot then subscribe), costing 43–70% of a core idle on 200–400-entry transcripts; streaming text re-renders the whole message on each poll.
 
 ## 13. Roadmap and risks
 
@@ -776,6 +838,7 @@ The milestones below are the implementation plan. M1 is under way ([M1.md](M1.md
 
 **M1: Pi core, human-driven.** In progress; tickets and status in [M1.md](M1.md). The owner reviewed the design through Round 4 and the Defaults (2026-10-24).
 - Components: shim, demid (registry, router, park/resume, restart reconcile), the Pi adapter (codec, driver, fixtures), jj create/diff/forget, the CLI (`dispatch`, `ls`, `send`, `stop`, `attach`), TUI v1 (tree, live transcript, Helix input, inbox for Pi dialogs, stats), the inline attach lease and the bridge's session-trace hook.
+- M1 as built: jj diff and forget, log retention, `agents.remove`, notifications, the shim version check and harness-crash classification are missing or unreachable; the full list is in STATUS.md "Still not done in M1".
 - *Exit:* the owner runs three Pi workers in three jj workspaces, closes the terminal, reopens it, answers a question, attaches to one worker, and merges one by hand. A guided real-Mac run remains required **last, before M1 exit**; Mac and CI are not yet verified or implemented.
 
 **M2: Directors.**
@@ -802,6 +865,8 @@ The milestones below are the implementation plan. M1 is under way ([M1.md](M1.md
 | jj churn with many writers | dogfooding | `shared` for read-only work; owner merges |
 | Shared Claude rate limits | `rate_limit_event` | agents stop as `rate_limited` (Q9); per-account `max_running`; owner/director choose a manual handoff |
 
+*Under review (M1 audit, 2026-10-25):* audit 5 proposes re-ranking these risks: fake-harness fidelity first (every test uses the fake Pi and a Python fake zmx), macOS now urgent (C dependencies break the Apple cross-check; CI has never run), and a new lease-operability risk. No risk is retired. See [docs/audit-m1/](audit-m1/5-spirit.md).
+
 ## 14. Gaps and required research
 
 Closed rows keep their number; the decision lives in the section named.
@@ -818,7 +883,7 @@ Closed rows keep their number; the decision lives in the section named.
 | 8 | Process survival across systemd unit teardown. S2c: stopping a `.scope` or exiting a terminal run as a `.service` kills setsid'd agents; launcher death alone does not. Sleep/wake and in-flight requests remain untested. | Agents can become `interrupted` on some Linux desktop setups. | **Decision closed (Q23):** owner accepts the risk; no Linux-only wrapper. Keep the limitation visible and test sleep/wake behavior during M1. | M1 |
 | 9 | ~~Config and paths~~ | — | **Decided: §5 Config; `etcetera` XDG strategy.** | — |
 | 10 | ~~Pi RPC behaviours unverified~~ | — | **Closed (S3): §6 Send, Interrupt, Stats, Questions.** | — |
-| 11 | Testing strategy | — | **Mostly in place (M1 tickets 01–07):** the JSONL-driven fake Pi, codec fixture snapshots, S2b's checks ported to Rust, disposable jj repos with isolated HOME/JJ_CONFIG. Still to come: daemon end-to-end tests (the shim and fake binaries are needed from another crate's tests, so ticket 06 adds a test-only `demi-it` crate), the PTY smoke test, and a first real run of the GitHub Actions Ubuntu + macOS lanes (no remote yet). | M1 |
+| 11 | Testing strategy | — | **Mostly in place (M1 tickets 01–07):** the JSONL-driven fake Pi, codec fixture snapshots, S2b's checks ported to Rust, disposable jj repos with isolated HOME/JJ_CONFIG. Daemon, CLI and attach end-to-end tests now live in `demi-it`, with a PTY smoke test (Python `pty`, not expectrl). Still to come: a first real run of the GitHub Actions Ubuntu + macOS lanes (no remote yet). | M1 |
 | 12 | ~~`wait` vs push delivery~~ | — | **Decided: §5 Result delivery.** | — |
 | 13 | **Bridge delivery while attached.** **Loading decided (owner):** Demi passes `--extension <installed bridge path>` on every Pi launch it makes, headless or attached; `~/.pi` config is never touched and plain `pi` never loads it. The bridge sends `hello{client:"bridge", agent_id, protocol_version}`, which catches version skew. Still to design in M2: how it claims queued results. | Results can be lost or duplicated, or the director is never woken. | `results.claim` over the bridge connection. | M1 (loading, for the trace hook), M2 |
 | 14 | ~~MCP flag for the owner's `mcp` extension~~ | — | **Decided (owner):** `--mcp <names>` enables exactly those servers for the process, ignoring saved enable state; unknown names warn and are skipped (§10). Small PR to `pi-extensions` at M2. | M2 |
@@ -832,9 +897,9 @@ Closed rows keep their number; the decision lives in the section named.
 | 22 | ~~Claude config inheritance~~ | — | **Accepted by owner (Q31):** plugins, user hooks and CLAUDE.md intentionally load in workers, including under strict MCP. | — |
 | 23 | **macOS on real hardware:** no Mac run yet. Unverified: launchd reparenting on Kitty.app quit, notify-rust's ObjC half and bundle id, zmx on macOS, kitty remote control, and whether `periodic` tmp cleaning touches live sockets. | macOS is first-class. | Guided real-Mac check **last, before M1 exit** (Q28); remind the owner. Linux-only evidence and planned CI do not establish macOS behavior. | M1 exit |
 | 24 | ~~C build dependencies~~ | — | **Accepted (owner):** builds need a C compiler for `helix-core`'s `tree-house` (Xcode CLT on macOS); highlighting stays pure-Rust `fancy`. M1 still pre-warms common grammars off the UI thread and lists the grammars two-face excludes. | M1 |
-| 25 | **zmx residuals:** kitty graphics after reattach; terminal closed while a client is attached; the `sh -c` exit-code wrapper. | Attach polish; exit codes. | Check during M1 attach work. | M1 |
+| 25 | **zmx residuals:** kitty graphics after reattach; terminal closed while a client is attached; the `sh -c` exit-code wrapper (implemented in M1; run on real zmx with dummy commands only, unverified with Pi). | Attach polish; exit codes. | Check during M1 attach work. | M1 |
 | 26 | ~~Vendored Codex upkeep~~ | — | **Moot:** no vendoring (owner). See S5b for pinned crates. | — |
 | 27 | **Pi orphan tool call:** closing stdin with a dialog pending leaves a `toolUse` with no result in the session. Pi reopens it; how the next turn treats it is untested. | Resume after a crash or kill mid-dialog. | Park cancels dialogs first, so only crashes hit it; add a resume fixture in M1. | M1 |
 | 28 | ~~Rate-limit detection (Q9)~~ | — | **Decided (owner):** a configurable pattern list on Pi's final retry error; Claude `rate_limit_event` rejected (§11). | M2 (Pi), M4 |
 | 29 | ~~MCP `inherit` for a Pi director~~ | — | **Decided (owner):** reuse the shared child-environment registry and the `mcp` extension's existing snapshot handoff; no change to the extension (§10). Verify the cross-repo hash in M2. | M2 |
-| 30 | ~~Base for nested dispatch~~ | — | **Decided (owner, Q38):** an agent spawned from inside a Demi workspace defaults to that workspace's `@` commit (snapshotted), grouped under the owning repo; every other dispatch defaults to `trunk()`; an explicit base always wins (§9). | M2 |
+| 30 | ~~Base for nested dispatch~~ | — | **Decided (owner, Q38):** an agent spawned from inside a Demi workspace defaults to that workspace's `@` commit (snapshotted), grouped under the owning repo; every other dispatch defaults to `trunk()`; an explicit base always wins (§9). *Under review (M1 audit, 2026-10-25):* a live `@` base keeps children stale (§9 M1 as built). | M2 |

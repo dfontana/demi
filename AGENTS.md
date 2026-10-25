@@ -35,6 +35,11 @@ Coverage expectations:
 
 Tests must not need credentials or the network, and must not touch the owner's real repos, Pi/Claude sessions or Demi state (use a temporary HOME). Live harness calls (S3, S4, fixture recording) need the owner's explicit authorization. Never commit databases, credentials, shim logs or `target/`.
 
+## Reviews
+
+- Every ticket gets an independent adversarial review, **and** a user-journey review: walk the owner's actual workflow (docs/DOGFOOD.md and DESIGN §2) end to end against the built CLI/TUI with the fake harness, as the owner would, and report what they'd hit.
+- Don't add machinery for niche, unconfirmed failure cases (crash windows, races) without an observed failure or a reproduced one that matters to the owner. Prefer documenting the limit.
+
 ## Delegation
 
 The owner prefers to keep working through the whole backlog and to delegate almost all implementation:

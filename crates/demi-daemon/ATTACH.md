@@ -134,14 +134,15 @@ No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 
-Validation (Linux, Rust 1.96.1, required shared CARGO_TARGET_DIR,
-CARGO_INCREMENTAL=0): fmt check, strict workspace/all-target Clippy, and all
-**211 workspace tests** pass. All **9 attach tests pass 10/10 repeated runs**,
-with no remaining fake-host processes. Bridge generated-type check, host API
-TypeScript check (installed TypeScript 5.9.3 / @types/node 24.12.4 / Pi 1.2.0
-**types only**) and **3 Node hook tests** pass. CI is updated but has not run.
-A shared-target disk-full failure was encountered before final validation; it
-was resolved without deleting any other worker's artifacts here.
+Validation at implementation time (Linux, Rust 1.96.1, then a shared
+CARGO_TARGET_DIR and CARGO_INCREMENTAL=0): fmt check, strict workspace/all-target
+Clippy, the then 211 workspace tests, 9 attach tests 10/10 repeated runs, the
+bridge generated-type check, the host API TypeScript check (installed TypeScript
+5.9.3 / @types/node 24.12.4 / Pi 1.2.0 **types only**) and 3 Node hook tests.
+The shared target was later dropped: Cargo reused another jj workspace's
+compiled crate (STATUS, 2026-10-25), so each workspace now builds into its own
+`target/`. Current figures are in STATUS: 270 workspace tests, of which 13 are
+attach tests in `crates/demi-it/tests/attach.rs`. CI has not run.
 
 Acceptance tests in `crates/demi-it/tests/attach.rs` run real demid, shim, and
 scripted fake Pi under temp HOME, plus a Python fake zmx/interactive host. They
@@ -156,6 +157,11 @@ Second-review fixes add `interrupt_ends_a_default_attach_wait` and tighten
 `get_state` before the prompt receipt.
 
 Limitations: no real Pi/zmx or Mac run (owner authorization/dogfood still needed).
+The M1 design audit (docs/audit-m1/2-adapters-attach.md) adds: a daemon restart
+during a default wait closes stdin on a busy agent and ends its turn as `parked`;
+`get_messages` hydration loses pre-compaction history; there is no in-product
+release for a stuck lease; and the writer fence and `sh` wrapper are under
+review.
 The attached transcript is frozen until exit/rehydration; live message-granularity
 session tailing is not implemented. Images/custom Pi message forms are outside
 M1 hydration. Drift fallback cannot discover an outside-D /resume without the

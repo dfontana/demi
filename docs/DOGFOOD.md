@@ -7,26 +7,38 @@ Two runs, in this order: the Linux dogfood run, then the real-Mac check (Q28), l
 - `pi` 1.2.0, `zmx` and `jj` on `PATH`. Demi runs `pi` and `zmx` by name; `DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND` (JSON argv arrays) override them.
 - Build: `RUSTUP_TOOLCHAIN=1.96.1 cargo install --locked --path crates/demi` (or run `target/debug/demi` from a build).
 - Demi's own files: state (registry `demi.db`, `demid.log`, per-agent shim logs) in `~/.local/state/demi/`; agent workspaces in `~/.local/share/demi/workspaces/`; sockets and zmx sessions in `/tmp/demi-<uid>/`. Demi does not change `~/.pi`; it loads its session-trace hook with `--extension` from its state dir.
-- Pick a scratch jj repo you don't mind agents editing (colocated with git is the main path; a plain jj repo also works). It needs a `trunk()` (e.g. a `main` bookmark), or pass `--base`.
+- Pick a scratch jj repo you don't mind agents editing (colocated with git is the main path; a plain jj repo also works). **Pass `--base main` (or your bookmark) on every `--isolated` dispatch.** In a repo with no remote, `trunk()` can resolve to the root commit even with a `main` bookmark, and Demi accepts that, giving an empty workspace (audit 5). After the first dispatch, check that the workspace (`cwd` in `demi ls --json`) contains your repo's files.
 
 ## Linux dogfood run (the M1 exit scenario)
 
 1. **Three workers.** From the repo:
    ```sh
-   demi dispatch --isolated --name a "<small task 1>"
-   demi dispatch --isolated --name b "<small task 2>"
-   demi dispatch --isolated --name c "Ask me which of two approaches to take with your ask_user_question tool, then do it"
+   demi dispatch --isolated --base main --name a "<small task 1>"
+   demi dispatch --isolated --base main --name b "<small task 2>"
+   demi dispatch --isolated --base main --name c "Ask me which of two approaches to take with your ask_user_question tool, then do it"
    ```
-   The first command starts the daemon. `demi ls` shows each agent's state and workspace.
-2. **Watch in the TUI.** Run `demi`. Tree on the left, transcript on the right, input at the bottom. Keys: `j`/`k` agents, `Tab` panes, `,`/`.` move between tools, `Enter` expands a tool, `t` toggles thinking, `i` focuses input (Enter sends, Alt+Enter queues a follow-up), `Ctrl+C` interrupts the selected agent, `r` opens the inbox, `Space` then `?` shows help, `q` quits from the tree. Send a steer to one busy agent.
+   The first command starts the daemon. `demi ls` shows each agent's state and workspace; a dispatch that fails later (bad base, not a repo) still prints success, so check `demi ls` for `failed` and `demi ls --json` for the reason. Without `--isolated`, an agent works in your own checkout. Names can't be reused, even after a failure.
+2. **Watch in the TUI.** Run `demi`. Tree on the left, transcript on the right, input at the bottom. Keys: `j`/`k` move between agents only with the tree focused, `Tab` cycles tree → transcript → input, `,`/`.` move between tools (transcript focused), `Enter` expands a tool, `t` toggles thinking, `i` focuses input (Enter sends, Alt+Enter queues a follow-up), `Ctrl+C` interrupts the selected agent, `r` opens the inbox, `Space` then `?` shows help as one status line (cut off in a narrow terminal), `q` quits from the tree. Send a steer to one busy agent.
 3. **Close the terminal** while at least one agent is working — close the window, not `q`. Agents keep running under their shims and the daemon.
 4. **Reopen** a terminal and run `demi`. Every agent should be there with its transcript intact, and busy ones still streaming.
-5. **Answer the question.** Agent `c`'s question shows in the inbox (`r` in the TUI, or `demi inbox` then `demi answer <id> <value>`). Inside the inbox, `j`/`k` choose, `Enter` answers, `Ctrl+X` cancels. The agent should continue.
-6. **Attach** to one worker: select it and press `Space a`, or `demi attach a`. Demi waits for the current turn to finish (`--force` interrupts instead), then hands you Pi's own TUI. Do something there (a prompt; try `/new` or `/resume` too if you like). Leave with Ctrl-\ to detach (the agent stays attached and Demi won't write to it), or exit Pi to give it back. After exit, Demi's transcript should include what you did in Pi.
-7. **Merge one by hand.** The agent's workspace path is in `demi ls --json` (`cwd`). Review with jj from your repo (`jj log`, `jj diff -r <change>`) and land it however you normally do. Demi has no merge or land command; merging is yours (Round 3).
-8. **Clean up.** `demi stop <agent>` parks one (ends its process); `demi stop --kill <agent>` ends it. `demi daemon stop` stops the daemon; agents keep running until stopped. Workspace removal isn't in the CLI yet: `jj workspace forget demi-<id>` and delete the directory under `~/.local/share/demi/workspaces/` yourself.
+5. **Answer the question.** Agent `c`'s question shows in the inbox (`r` in the TUI, or `demi inbox` then `demi answer <id> <value>`; the CLI needs the full request id and the exact option label, so the TUI is easier). Inside the inbox, `j`/`k` choose, `Enter` answers, `Ctrl+X` cancels. The agent should continue.
+6. **Attach** to one worker: select it and press `Space a`, or `demi attach a`. Demi waits for the current turn to finish (`--force` interrupts instead), then hands you Pi's own TUI. Do something there (a prompt; try `/new` or `/resume` too if you like). Leave with Ctrl-\ to detach (the agent stays attached and Demi won't write to it), or exit Pi to give it back. While attached, Demi's transcript of that agent is frozen. After exit, it should include what you did in Pi. Right after you quit Pi, the CLI may print "Attach client returned; lease retained…" because `attach.end` reports cached state (audit 2 §3.3); run `demi ls` a second later to see the real state.
+7. **Merge one by hand.** The agent's workspace path is in `demi ls --json` (`cwd`); its jj workspace is named `demi-<lowercase id>`. **First run `jj status` (any jj command) inside that workspace**, so jj snapshots the agent's edits; until then, `jj diff -r demi-<id>@` from your repo shows nothing (verified, audit 3). Then review from your repo (`jj log`, `jj diff -r demi-<id>@`), **confirm the change is non-empty**, and land it however you normally do. Demi has no merge or land command; merging is yours (Round 3).
+8. **Clean up.** `demi stop <agent>` parks one (ends its process); `demi stop --kill <agent>` ends it. `demi daemon stop` stops the daemon; agents keep running until stopped. Workspace removal isn't in the CLI yet (no `demi forget`). **Never delete a workspace directory until its change is merged or you've confirmed you don't want it.** Then `jj workspace forget demi-<id>` and delete the directory under `~/.local/share/demi/workspaces/` yourself. Demi's registry still lists the workspace as active afterwards.
 
 Also worth trying if you have time: `demi daemon restart` mid-turn; a slow `$EDITOR` from the input (in Normal mode); pasting multi-line text; laptop sleep and wake with an agent busy.
+
+## Known M1 limits you will notice
+
+- The TUI polls full transcripts four times a second; its CPU use grows with transcript length (around half a core on a few hundred entries).
+- Tree rows show "running" for idle agents and no context or cost; select the agent and read its header.
+- `Ctrl+C` drops any queued steers and follow-ups instead of returning them to the input box.
+- A crashed Pi shows as `exited` with no reason. Check `~/.local/state/demi/agents/<id>/stderr.*.log`.
+- No bell or notification when an agent asks a question; watch for `?N` in the tree.
+- Dark palette only; on a light terminal your own messages may be hard to read.
+- No live transcript while attached; it catches up after you exit Pi. After an attach, older history from before a Pi compaction may disappear from Demi's view.
+- Restarting the daemon while `demi attach` waits for a turn ends that turn and parks the agent.
+- The TUI can't stop, park or resume an agent or show a workspace diff; use the CLI and jj.
 
 ## Real-Mac check (Q28, last)
 
