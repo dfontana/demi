@@ -200,7 +200,6 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         awaiting_hydrate: false,
         checking_idle: false,
         removed: false,
-        replaces_history: false,
         want_diffstat: false,
         clearing: VecDeque::new(),
     };
@@ -247,8 +246,6 @@ struct Actor {
     awaiting_hydrate: bool,
     checking_idle: bool,
     removed: bool,
-    /// The live launch hydrated a snapshot that supersedes older launches.
-    replaces_history: bool,
     want_diffstat: bool,
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
@@ -548,7 +545,6 @@ impl Actor {
         self.conn = None;
         self.pending.clear();
         self.transcript = Transcript::default();
-        self.replaces_history = false;
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
             launch: n,
             seq: 0,
@@ -949,7 +945,8 @@ impl Actor {
     }
 
     /// Append what followed the lease's tail; a session that changed while
-    /// attached (or had nothing saved) is read whole and replaces the display.
+    /// attached (or had nothing saved) is read whole and appended after a
+    /// "new session" marker, keeping the earlier display.
     async fn hydrate(&mut self) -> Result<()> {
         let rec = self.record()?;
         let since = self
@@ -1069,7 +1066,6 @@ impl Actor {
                 let _ = reply.send(self.conn.as_ref().map(|_| Live {
                     launch: self.launch,
                     cursor: self.cursor,
-                    replaces_history: self.replaces_history,
                     page: crate::history::select(
                         self.transcript.entries(),
                         self.launch,
@@ -1347,11 +1343,7 @@ impl Actor {
                         Output::Probed => self.checking_idle = false,
                         Output::Hydrated(Ok(h)) => {
                             self.awaiting_hydrate = false;
-                            markers.push(AgentEvent::Hydrated { reset: h.reset });
-                            if h.reset {
-                                self.transcript = Transcript::default();
-                                self.replaces_history = true;
-                            }
+                            markers.push(AgentEvent::Hydrated);
                             for e in h.entries {
                                 self.transcript.apply(e.at, &e.update);
                             }
@@ -1556,7 +1548,6 @@ impl Actor {
     /// a subscriber behind the last event replays from the logs.
     fn release_history(&mut self) {
         self.transcript = Transcript::default();
-        self.replaces_history = false;
         *self.ring.lock().unwrap() = Ring::starting_after(self.cursor);
     }
 

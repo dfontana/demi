@@ -832,9 +832,9 @@ fn pushed_events_wait_for_the_page_then_apply_once_in_cursor_order() {
     assert_eq!(texts(&app), ["\"Hello\"", "\"next!\""]);
     assert_eq!(app.since(), BTreeMap::from([("agent-a".into(), cursor(5))]));
     assert!(app.model_changed);
-    // A snapshot replaced the transcript out of band: fetch it again.
+    // A snapshot changed the transcript out of band: fetch it again.
     let mut marker = say("agent-a", 6, "m2", "");
-    marker.event = AgentEvent::Hydrated { reset: true };
+    marker.event = AgentEvent::Hydrated;
     app.event(marker);
     assert!(app.hydrate_due && matches!(app.hydration, Hydration::Loading(_)));
     assert!(app.since().is_empty(), "nothing to resume until it is back");
@@ -897,6 +897,33 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
         page(vec![say("agent-a", 0, "m0", "x")], None, None),
     );
     assert_eq!(texts(&app).len(), 2);
+}
+
+/// After a "new session" marker the daemon's page can repeat a session's
+/// message keys (`/resume` back to a session already shown). The TUI shows
+/// the page as served; a live chunk merges into the last copy only.
+#[test]
+fn a_page_repeating_message_keys_is_shown_as_served() {
+    let mut app = app();
+    app.transcript_agent = Some("agent-a".into());
+    let shown = || page(vec![say("agent-a", 1, "pi:e1", "attached 1")], None, None);
+    let mut newest = shown();
+    newest.transcript.entries.extend(shown().transcript.entries);
+    newest.transcript.cursor = Some(cursor(2));
+    newest.before = Some(TranscriptPosition {
+        launch: 1,
+        index: 1,
+    });
+    let older = newest.before;
+    app.hydrated(None, newest);
+    assert_eq!(texts(&app), ["\"attached 1\"", "\"attached 1\""]);
+    app.hydrated(older, shown());
+    assert_eq!(texts(&app), ["\"attached 1\""; 3]);
+    app.event(say("agent-a", 3, "pi:e1", "+"));
+    assert_eq!(
+        texts(&app),
+        ["\"attached 1\"", "\"attached 1\"", "\"attached 1+\""]
+    );
 }
 
 #[test]

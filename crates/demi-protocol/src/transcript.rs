@@ -84,14 +84,33 @@ impl Transcript {
         }
     }
 
+    /// Installs entries already coalesced (a `transcript.get` page) as they
+    /// are. A key can repeat (a session shown again after a "new session"
+    /// marker); later updates merge into its last occurrence.
+    pub fn from_entries(entries: Vec<TranscriptEntry>) -> Transcript {
+        let mut t = Transcript {
+            entries,
+            index: HashMap::new(),
+        };
+        t.reindex();
+        t
+    }
+
     /// Puts an earlier page's entries before these. A page boundary never
-    /// splits a message or tool call, so re-applying keeps every entry.
+    /// splits a message or tool call, so the pages are joined as they are.
     pub fn prepend(&mut self, older: &[TranscriptEntry]) {
-        let mut t = Transcript::default();
-        for e in older.iter().chain(&self.entries) {
-            t.apply(e.at, &e.update);
+        let mut entries = older.to_vec();
+        entries.append(&mut self.entries);
+        *self = Transcript::from_entries(entries);
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            if let Some(k) = key(&e.update) {
+                self.index.insert(k, i);
+            }
         }
-        *self = t;
     }
 
     fn push(&mut self, key: Option<Key>, at: Timestamp, update: SessionUpdate) {
@@ -119,6 +138,17 @@ impl Transcript {
             _ => self.push(None, at, update.clone()),
         }
     }
+}
+
+fn key(u: &SessionUpdate) -> Option<Key> {
+    Some(match u {
+        SessionUpdate::UserMessageChunk(c) => Key::User(c.message_id.as_ref()?.to_string()),
+        SessionUpdate::AgentMessageChunk(c) => Key::Agent(c.message_id.as_ref()?.to_string()),
+        SessionUpdate::AgentThoughtChunk(c) => Key::Thought(c.message_id.as_ref()?.to_string()),
+        SessionUpdate::ToolCall(t) => Key::Tool(t.tool_call_id.to_string()),
+        SessionUpdate::CompactionUpdate(c) => Key::Compaction(c.compaction_id.to_string()),
+        _ => return None,
+    })
 }
 
 fn chunk_text(u: &SessionUpdate) -> Option<String> {
@@ -213,6 +243,31 @@ mod tests {
             panic!()
         };
         assert_eq!(c.status, CompactionStatus::Completed);
+    }
+
+    /// A page can repeat a key (a session shown again after a "new session"
+    /// marker): it installs as is, and later chunks merge into the last copy.
+    #[test]
+    fn pages_with_repeated_keys_install_and_prepend_unchanged() {
+        let page = |texts: &[(&str, &str)]| {
+            texts
+                .iter()
+                .map(|(id, text)| TranscriptEntry {
+                    at: Timestamp(1),
+                    update: chunk(id, text),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut t = Transcript::from_entries(page(&[("m1", "first"), ("m2", "x")]));
+        t.prepend(&page(&[("m1", "older"), ("m2", "reply")]));
+        t.apply(Timestamp(2), &chunk("m1", "+"));
+        t.apply(
+            Timestamp(3),
+            &SessionUpdate::ToolCall(ToolCall::new("t1", "bash ls")),
+        );
+        let texts: Vec<_> = t.entries().iter().take(4).map(text).collect();
+        assert_eq!(texts, ["older", "reply", "first+", "x"]);
+        assert_eq!(t.entries().len(), 5);
     }
 
     #[test]

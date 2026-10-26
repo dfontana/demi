@@ -28,7 +28,6 @@ pub(crate) type Selected = Vec<(TranscriptPosition, TranscriptEntry)>;
 pub(crate) struct Live {
     pub launch: u32,
     pub cursor: Option<Cursor>,
-    pub replaces_history: bool,
     pub page: Selected,
 }
 
@@ -52,9 +51,6 @@ pub(crate) fn select(
 struct Reduced {
     transcript: Transcript,
     cursor: Option<Cursor>,
-    /// A resetting Hydrated read replaces the entire earlier display
-    /// history, exactly as the actor does; an incremental one appends.
-    replaces_history: bool,
 }
 
 /// What a logged record decoded to, at its cursor.
@@ -159,15 +155,10 @@ fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced
     let mut reduced = Reduced {
         transcript: Transcript::default(),
         cursor: None,
-        replaces_history: false,
     };
     let found = walk(path, driver, n, true, |cursor, at, step| {
         match step {
             Step::Hydrated(h) => {
-                if h.reset {
-                    reduced.transcript = Transcript::default();
-                    reduced.replaces_history = true;
-                }
                 for e in h.entries {
                     reduced.transcript.apply(e.at, &e.update);
                 }
@@ -207,7 +198,7 @@ pub(crate) fn events_after(
                 return true;
             }
             let event = match step {
-                Step::Hydrated(h) => AgentEvent::Hydrated { reset: h.reset },
+                Step::Hydrated(_) => AgentEvent::Hydrated,
                 Step::Event(e) => e,
             };
             open = f(EventEnvelope {
@@ -245,7 +236,7 @@ pub(crate) fn page(
     if let Some(l) = live {
         cursor = l.cursor;
         selected = l.page;
-        done = selected.len() > limit || l.replaces_history;
+        done = selected.len() > limit;
         newest = l.launch;
     }
     let mut unavailable = Vec::new();
@@ -280,7 +271,7 @@ pub(crate) fn page(
         );
         older.append(&mut selected);
         selected = older;
-        done = selected.len() > limit || reduced.replaces_history;
+        done = selected.len() > limit;
     }
     let more = selected.len() > limit;
     if more {
@@ -341,9 +332,9 @@ mod tests {
     use serde_json::json;
 
     /// A queue receipt has no event of its own, but still anchors synthetic
-    /// closes; a resetting hydration retains its own cursor before those.
+    /// closes; a full hydration retains its own cursor before those.
     #[test]
-    fn resetting_hydration_and_queue_receipt_keep_synthetic_close_cursors() {
+    fn full_hydration_and_queue_receipt_keep_synthetic_close_cursors() {
         let dir = tempfile::tempdir().unwrap();
         let harness = PiHarness::from_env(dir.path(), dir.path()).unwrap();
         let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
@@ -380,7 +371,7 @@ mod tests {
         walk(&log, driver(), 1, true, |cursor, _, step| {
             match step {
                 Step::Hydrated(h) => {
-                    assert!(h.reset);
+                    assert_eq!(h.entries.len(), 1, "only the new-session marker");
                     marker = Some(cursor);
                 }
                 Step::Event(e) if cursor.seq == 5 => closes.push((cursor, e)),
@@ -413,7 +404,6 @@ mod tests {
             );
         }
         let reduced = replay(&log, driver(), 1).unwrap().unwrap();
-        assert!(reduced.replaces_history);
         assert_eq!(reduced.cursor, Some(closes.last().unwrap().0));
     }
 
@@ -444,7 +434,7 @@ mod tests {
         assert_eq!(events, [(at, true)]);
         let reduced = replay(&log, driver(), 1).unwrap().unwrap();
         assert_eq!(reduced.cursor, Some(at));
-        assert_eq!(reduced.transcript.entries().len(), 1);
-        assert!(reduced.replaces_history);
+        // The "new session" marker, then the session's entry.
+        assert_eq!(reduced.transcript.entries().len(), 2);
     }
 }

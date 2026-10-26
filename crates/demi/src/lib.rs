@@ -134,6 +134,12 @@ struct Dispatch {
     name: Option<String>,
     #[arg(long)]
     model: Option<String>,
+    /// Arrives in M2; refused in M1.
+    #[arg(long)]
+    profile: Option<String>,
+    /// MCP server names, comma-separated. Arrives in M2; refused in M1.
+    #[arg(long, value_delimiter = ',')]
+    mcp: Option<Vec<String>>,
     #[arg(required = true, trailing_var_arg = true)]
     task: Vec<String>,
 }
@@ -433,6 +439,12 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             }
             if let Some(m) = d.model {
                 spec["model"] = json!(m);
+            }
+            if let Some(p) = d.profile {
+                spec["profile"] = json!(p);
+            }
+            if let Some(names) = d.mcp {
+                spec["mcp"] = json!({"kind": "names", "names": names});
             }
             let r = c.call("agents.spawn", spec)?;
             println!(

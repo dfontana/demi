@@ -13,11 +13,10 @@ use demi_protocol::ids::{AgentId, Timestamp};
 
 use crate::command::AgentCommand;
 
-/// Display-only history read from the harness after an attach.
+/// Display-only history read from the harness after an attach. It is always
+/// appended: a session switch keeps the earlier display behind a marker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hydration {
-    /// Replace the display (a full read); otherwise append.
-    pub reset: bool,
     pub entries: Vec<TranscriptEntry>,
 }
 

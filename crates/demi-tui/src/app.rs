@@ -643,7 +643,7 @@ impl App {
                 self.model.apply(e.at, &u);
                 self.model_changed = true;
             }
-            AgentEvent::Hydrated { .. } => self.rehydrate(),
+            AgentEvent::Hydrated => self.rehydrate(),
             _ => {}
         }
     }
@@ -699,11 +699,7 @@ impl App {
         self.transcript.focused = None;
         self.transcript.scroll = 0;
         self.previous_transcript_max = 0;
-        let mut model = Transcript::default();
-        for entry in &page.transcript.entries {
-            model.apply(entry.at, &entry.update);
-        }
-        self.model = model;
+        self.model = Transcript::from_entries(page.transcript.entries);
         self.older = page.before;
         self.hydration = Hydration::Ready(page.transcript.cursor);
         self.model_changed = true;

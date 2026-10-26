@@ -34,7 +34,8 @@ CLI/TUI integration:
    The daemon watches zmx even if the client disconnects. On `completed`, reload
    the relevant `transcript.get` page: for the same saved session, hydration
    normally appends entries after the saved `since` entry; a session switch or
-   missing baseline resets/replaces the displayed transcript. A branch change
+   missing baseline appends the whole session after a "new session" notice,
+   keeping the earlier display. A branch change
    within the same session can append after a notice. This is a hydration
    snapshot, not a stream of message chunks. Show `notice` (session drift,
    missing trace, or recovery).
@@ -136,7 +137,7 @@ before the TUI starts, `Harness::entry_tail` reads the id of the session file's
 last complete entry into the persisted lease as `since`. On return, if the
 settled session is still the original, Demi sends `get_entries{since}` and
 appends the branch suffix; otherwise (or with nothing saved) it sends a full
-`get_entries` and replaces the display. `demi_adapters::pi::hydrate_entries`
+`get_entries` and appends it after a "new session" notice (ticket 23). `demi_adapters::pi::hydrate_entries`
 walks the raw parent chain from `leafId` (keeping pre-compaction messages and
 compaction markers) with stable `pi:<entry-id>` ids. If the walk does not reach
 `since`, the user navigated and typed in the TUI: the new branch is appended
@@ -144,8 +145,11 @@ after a "branch changed in Pi" notice. `Entry not found` fails the lease with
 that notice. Only a Resuming lease hydrates; park/send relaunches do not.
 
 This is display-only: nothing hydrated goes back into Pi context. The logged
-request alone says how to apply the answer (with `since` append, without it
-reset), so log replay rebuilds the same display without a new read.
+request alone says how to apply the answer (with `since` the suffix, without
+it the marker and whole session; both append), so log replay and
+`transcript.get` paging rebuild the same display without a new read. Without
+`since` the marker is shown even when the session did not change but nothing
+was saved before the attach.
 
 The Pi pieces (argv, bridge install, idle and receipt gating, hydration, drift
 settlement) live in `demi_adapters::pi::{PiHarness, PiDriver}` behind the

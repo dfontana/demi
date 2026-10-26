@@ -250,6 +250,18 @@ impl Daemon {
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub fn spawn(self: &Arc<Self>, spec: SpawnSpec) -> Result<SpawnResult> {
+        // Refused rather than silently ignored until they are built.
+        for (field, set) in [
+            ("profile", spec.profile.is_some()),
+            ("mcp", spec.mcp.is_some()),
+            ("limits", spec.limits.is_some()),
+        ] {
+            if set {
+                return Err(format!(
+                    "spawn field `{field}` is not supported in M1; it arrives in M2"
+                ));
+            }
+        }
         let harness = self.cfg.harness.id();
         if let Some(h) = spec.harness.as_ref().filter(|h| **h != harness) {
             return Err(format!("harness {h:?} is not supported in M1"));
@@ -595,6 +607,24 @@ mod history_tests {
             spec,
             created_at: now(),
         }
+    }
+
+    #[tokio::test]
+    async fn m2_spawn_fields_are_refused_by_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let cwd = temp.path().display().to_string();
+        for (field, value) in [
+            ("profile", json!("implementer")),
+            ("mcp", json!({"kind": "none"})),
+            ("limits", json!({"maxTurns": 3})),
+        ] {
+            let mut spec = json!({"role": "worker", "cwd": cwd, "task": "t"});
+            spec[field] = value;
+            let e = d.spawn(serde_json::from_value(spec).unwrap()).unwrap_err();
+            assert!(e.contains(&format!("`{field}`")) && e.contains("M2"), "{e}");
+        }
+        assert!(d.reg.agents().unwrap().is_empty(), "nothing was recorded");
     }
 
     #[tokio::test]

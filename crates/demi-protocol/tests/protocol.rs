@@ -208,11 +208,11 @@ fn push_notification_shapes() {
     round_trip::<Notification>(json!({"method": "lagged"}));
     let e = round_trip::<Notification>(json!({"method": "event", "params": {
         "agentId": "01JAGENT", "cursor": {"launch": 1, "seq": 9, "idx": 0}, "at": 5,
-        "event": {"type": "hydrated", "data": {"reset": true}}}}));
+        "event": {"type": "hydrated"}}}));
     assert!(matches!(
         e,
         Notification::Event(EventEnvelope {
-            event: AgentEvent::Hydrated { reset: true },
+            event: AgentEvent::Hydrated,
             ..
         })
     ));

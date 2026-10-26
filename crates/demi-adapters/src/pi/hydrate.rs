@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Walks back from `leafId`. Reaching `since` appends that suffix; with no
-/// `since`, the whole branch replaces the display. Otherwise the user moved
-/// the leaf in Pi and typed there: append the new branch after a notice.
+/// `since` (a session switch, or nothing saved before the attach), the whole
+/// branch follows a "new session" notice. Otherwise the user moved the leaf
+/// in Pi and typed there: append the new branch after a notice.
 pub fn hydrate_entries(
     id: AgentId,
     cwd: &Path,
@@ -46,21 +47,27 @@ pub fn hydrate_entries(
         next = e["parentId"].as_str();
     }
     branch.reverse();
-    let mut out = Vec::new();
-    if next != since {
-        out.push(TranscriptEntry {
-            at,
-            update: SessionUpdate::Notice(Notice::new(
-                NoticeSeverity::Info,
-                "branch changed in Pi",
+    let marker = if since.is_none() {
+        Some(
+            Notice::new(NoticeSeverity::Info, "new session").description(Some(
+                "Pi's session, read in full after the attach; entries above are from before it"
+                    .into(),
             )),
-        });
-    }
+        )
+    } else if next != since {
+        Some(Notice::new(NoticeSeverity::Info, "branch changed in Pi"))
+    } else {
+        None
+    };
+    let mut out: Vec<_> = marker
+        .map(|n| TranscriptEntry {
+            at,
+            update: SessionUpdate::Notice(n),
+        })
+        .into_iter()
+        .collect();
     out.extend(normalize(id, cwd, &branch, at));
-    Ok(Hydration {
-        reset: since.is_none(),
-        entries: out,
-    })
+    Ok(Hydration { entries: out })
 }
 
 /// The id of the last complete entry line, or None before any is saved.
@@ -205,7 +212,9 @@ mod tests {
             {"type":"custom_message","id":"x","parentId":"c","customType":"ext","content":"from extension","display":true},
             user("abandoned", json!("u"), "wrong branch")], "leafId":"x"});
         let h = read(data, None);
-        assert!(h.reset);
+        assert!(
+            matches!(&h.entries[0].update, SessionUpdate::Notice(n) if n.title == "new session")
+        );
         let s = text(&h);
         for expected in [
             "hello",
@@ -229,7 +238,6 @@ mod tests {
     fn since_appends_the_suffix_and_a_moved_leaf_adds_a_notice() {
         let delta = json!({"entries":[user("next", json!("leaf"), "new")],"leafId":"next"});
         let h = read(delta, Some("leaf"));
-        assert!(!h.reset);
         assert_eq!(h.entries.len(), 1);
         assert!(
             read(json!({"entries":[],"leafId":"leaf"}), Some("leaf"))
@@ -240,7 +248,6 @@ mod tests {
         // precedes `since`.
         let moved = json!({"entries":[user("typed", json!("older"), "typed")],"leafId":"typed"});
         let h = read(moved, Some("leaf"));
-        assert!(!h.reset);
         assert!(
             matches!(&h.entries[0].update, SessionUpdate::Notice(n) if n.title == "branch changed in Pi")
         );

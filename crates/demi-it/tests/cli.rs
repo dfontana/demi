@@ -159,6 +159,24 @@ fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
 }
 
 #[test]
+fn dispatch_refuses_m2_profile_and_mcp_by_name() {
+    let w = World::new();
+    for (args, field) in [
+        (
+            ["dispatch", "--profile", "implementer", "task"],
+            "`profile`",
+        ),
+        (["dispatch", "--mcp", "linear,github", "task"], "`mcp`"),
+    ] {
+        let out = w.demi(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains(field) && err.contains("M2"), "{err}");
+    }
+    assert!(w.rows().is_empty(), "no agent was created");
+}
+
+#[test]
 fn concurrent_first_commands_start_one_daemon() {
     let w = World::new();
     let kids: Vec<_> = (0..6)

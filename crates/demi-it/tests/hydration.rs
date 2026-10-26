@@ -1,5 +1,6 @@
 //! Display hydration journeys: real daemon/shim/CLI and fake Pi/zmx only.
 use demi_protocol::PROTOCOL_VERSION;
+use demi_protocol::{event::TranscriptEntry, transcript::Transcript};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -208,6 +209,24 @@ impl Client {
     fn entries(&mut self, id: &str) -> Value {
         self.call("transcript.get", json!({"id":id}))["entries"].clone()
     }
+    /// The whole transcript, read `limit` entries at a time from the newest.
+    fn paged(&mut self, id: &str, limit: usize) -> Value {
+        let mut all = Vec::new();
+        let mut before = Value::Null;
+        loop {
+            let page = self.call(
+                "transcript.get",
+                json!({"id":id, "limit":limit, "before":before}),
+            );
+            let mut entries = page["entries"].as_array().unwrap().clone();
+            entries.append(&mut all);
+            all = entries;
+            before = page["before"].clone();
+            if before.is_null() {
+                return Value::Array(all);
+            }
+        }
+    }
     fn send(&mut self, id: &str, text: &str) {
         self.call("agents.send", json!({"id":id,"text":text}));
         self.idle(id);
@@ -311,7 +330,7 @@ fn restart_while_attached_keeps_the_lease_tail() {
 }
 
 #[test]
-fn typed_branch_change_appends_with_a_notice_and_new_session_resets() {
+fn typed_branch_change_and_new_session_append_after_a_marker() {
     let mut w = World::new();
     let mut c = w.client();
     let id = c.spawn(&w);
@@ -340,7 +359,21 @@ fn typed_branch_change_appends_with_a_notice_and_new_session_resets() {
     );
     w.attach(&mut c, &id, "new");
     let changed = c.entries(&id);
-    assert_eq!(texts(&changed), ["attached 3", "reply 3"]);
+    let mut kept = texts(&branched);
+    kept.extend(["attached 3".into(), "reply 3".into()]);
+    assert_eq!(texts(&changed), kept, "earlier display history is kept");
+    let marker = changed
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|e| e["update"]["title"] == "new session")
+        .expect("new session marker");
+    assert_eq!(marker, branched.as_array().unwrap().len());
+    assert_eq!(
+        texts(&json!(changed.as_array().unwrap()[marker..])),
+        ["attached 3", "reply 3"]
+    );
+    assert_eq!(c.paged(&id, 2), changed, "older pages show the same");
     let requests = w.requests(&id);
     assert_eq!(requests.len(), 3);
     assert!(requests[1]["since"].is_string());
@@ -352,6 +385,56 @@ fn typed_branch_change_appends_with_a_notice_and_new_session_resets() {
     c = w.client();
     c.idle(&id);
     assert_eq!(c.entries(&id), changed);
+    assert_eq!(c.paged(&id, 3), changed);
+}
+
+/// `/resume` back to a session already shown: its entries appear again,
+/// whole and in order, after a second marker, in every read path.
+#[test]
+fn resume_back_shows_the_session_again_after_a_marker() {
+    let mut w = World::new();
+    let mut c = w.client();
+    let id = c.spawn(&w);
+    w.attach(&mut c, &id, "normal");
+    w.attach(&mut c, &id, "new");
+    w.attach(&mut c, &id, "back");
+    let all = c.entries(&id);
+    let markers: Vec<_> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["update"]["title"].as_str())
+        .collect();
+    assert_eq!(markers, ["new session", "new session"]);
+    assert_eq!(
+        texts(&all),
+        [
+            "seed",
+            "ok: seed",
+            "attached 1",
+            "reply 1",
+            "attached 2",
+            "reply 2",
+            "seed",
+            "ok: seed",
+            "attached 1",
+            "reply 1",
+            "attached 3",
+            "reply 3"
+        ]
+    );
+    // The TUI installs pages as served, never re-coalescing repeated keys.
+    let entries: Vec<TranscriptEntry> = serde_json::from_value(all.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(Transcript::from_entries(entries).entries()).unwrap(),
+        all
+    );
+    assert_eq!(c.paged(&id, 2), all);
+    w.restart();
+    c = w.client();
+    c.idle(&id);
+    assert_eq!(c.entries(&id), all);
+    assert_eq!(c.paged(&id, 3), all);
 }
 
 #[test]
@@ -397,6 +480,7 @@ home=pathlib.Path(os.environ['HOME']); session=pathlib.Path(args[args.index('--s
 mode=(home/'mode').read_text(); n=int((home/'count').read_text())+1 if (home/'count').exists() else 1
 (home/'count').write_text(str(n))
 if mode=='new': session=session.parent/'new.jsonl'
+if mode=='back': session=session.parent/(session.parent.name+'.jsonl')
 entries=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
 parent=entries[-1]['id'] if entries else None
 if mode=='branch': parent=next(e['id'] for e in entries if e.get('message',{}).get('role')=='user')
@@ -412,7 +496,7 @@ with open(session,'a') as f:
     for role,text in [('user','attached '+str(n)),('assistant','reply '+str(n))]:
         append({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}],'timestamp':int(time.time()*1000)}})
 trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
-with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(session),'reason':'new' if mode=='new' else 'startup'})+'\n')
+with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(session),'reason':{'new':'new','back':'resume'}.get(mode,'startup')})+'\n')
 (home/'attached').touch()
 while not (home/'finish').exists(): time.sleep(.025)
 "#;

@@ -409,7 +409,7 @@ mod tests {
         assert!(d.decode(reply.as_bytes(), Timestamp(2)).is_empty());
         d.decode_input(input.as_bytes(), Timestamp(1));
         let out = d.decode(reply.as_bytes(), Timestamp(2));
-        assert!(matches!(&out[..], [Output::Hydrated(Ok(h))] if !h.reset && h.entries.len() == 1));
+        assert!(matches!(&out[..], [Output::Hydrated(Ok(h))] if h.entries.len() == 1));
         assert!(d.decode(reply.as_bytes(), Timestamp(2)).is_empty());
     }
 

@@ -1268,28 +1268,16 @@
           ]
         },
         {
-          "description": "The display transcript was extended (or, with `reset`, replaced) from\na harness snapshot at this point, not by updates: fetch\n`transcript.get` again.",
+          "description": "The display transcript was extended from a harness snapshot at this\npoint, not by updates: fetch `transcript.get` again.",
           "type": "object",
           "properties": {
             "type": {
               "type": "string",
               "const": "hydrated"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "reset": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "reset"
-              ]
             }
           },
           "required": [
-            "type",
-            "data"
+            "type"
           ]
         },
         {
