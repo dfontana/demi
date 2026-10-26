@@ -11,7 +11,7 @@ Only decisions that are yours to make: preference, policy, authorization or scop
 - **Budgets:** measure first-paint and sustained-streaming once with the fake harness and record the numbers; no new machinery (ticket 24).
 - **CI: out of scope.** The GitHub Actions workflow is removed. The real-Mac check (Q28) is the only macOS evidence.
 - **Resume-after-crash-mid-dialog fixture (gap 27):** not needed; the dogfood check covers it.
-- **Session switch while attached:** keep the earlier history and insert a "new session" marker, then show the new session (ticket 23).
+- **Session switch while attached: out of scope** (revised the same day, replacing an earlier "new session marker" answer). Demi-managed sessions realistically aren't switched, and supporting it was the main source of complexity. Demi always continues the session it launched; work done after `/new`/`/resume`/`/fork`/`/clone` stays in Pi's files but is not shown, and the agent returns to its own session on exit. The session-trace hook, `--extension` loading, drift detection and session-ref updates are removed (ticket 25); the bridge returns in M2 for director tools.
 - **Transcript while attached:** paused is fine. Demi does not need to update its view while the owner is attached; it catches up on detach/exit. Live session-file tailing (§8) is dropped, not deferred.
 
 ## 0b. Round 6 answered in chat 2026-10-25 (M1 design audit; folded into M1.md tickets 14–20)
