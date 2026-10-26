@@ -179,8 +179,84 @@ cases do not establish a universal throughput guarantee.
   persistent entry index/checkpoint. A slow page can delay other RPCs on the
   single host worker (never input handling or a pending attach's own job).
 - Rendering of a changed streaming message is still whole-message; focused
-  history grows while updates arrive. No first-paint/streaming budget is set.
+  history grows while updates arrive. First-paint/streaming figures: see Measured budgets below.
 - No real harness/zmx, light-terminal visual check, or macOS evidence here.
 - Independent adversarial review/integration is the parent's next action;
   this recovery did not delegate or mutate shared jj history. Ticket 18's
   attach/lifecycle/queue-return work is unchanged.
+
+## Measured budgets (ticket 24)
+
+Measurement only; no product code changed. Linux x86_64 only, fake Pi only: no
+real harness, provider, zmx or macOS numbers. Host: Intel Core i5-3570K (4 cores,
+3.4 GHz, 2012-era), 15 GiB, Linux 6.19.14-200.fc43. The host was **shared and
+busy** (load average 5-16 on 4 cores from other builds and agents during the runs),
+so absolute numbers are pessimistic and the tails noisy. Release multicall binary
+(`cargo build --offline --release -p demi-it --locked`, rustc 1.96.1), 130x36 PTY,
+temporary HOME/XDG/runtime dir/`JJ_CONFIG`. The script is
+[`scripts/budgets.py`](scripts/budgets.py) (`budgets.py <demi-it> paint|stream [samples]`);
+it kills everything it starts.
+
+### First paint
+
+Clock starts just before the TUI process is forked and stops when the PTY output
+contains the last transcript line (`ENDMARK`, the final markdown reply), i.e. the
+first frame with the transcript shown. "Warm" = daemon already running. "Cold" =
+no daemon running; the TUI auto-starts it and the agent's transcript is read back
+from the retained logs (OS file cache stays warm). Small = 10 entries; large =
+1000 entries (998 tool calls with 12-line code results, plus a user message and a
+markdown reply with a list, link, inline code and a Rust code block). The TUI
+loads the newest page (200 entries) at first paint. 12 samples per cell.
+
+| Transcript | Start | Median ms | Min-max ms | First byte (median) |
+|---|---|---:|---:|---:|
+| 10 entries | warm | 126 | 124-134 | 4 ms |
+| 10 entries | cold | 126 | 124-1404 | 4 ms |
+| 1000 entries | warm | 126 | 124-127 | 5 ms |
+| 1000 entries | cold | 179 | 126-2242 | 5 ms |
+
+Outliers, flagged and not fixed: 1 of 12 small-cold samples took 1.4 s, and
+**4 of 12 large-cold samples took 0.6-2.2 s** (627, 894, 2178, 2242 ms); an earlier
+7-sample run had 2.1 s and 3.3 s large-cold samples. Warm never exceeded 153 ms in
+any run. The slow cases are cold-only and mostly the large transcript, which points
+at daemon startup plus replaying the retained launch log (the "reduces a launch from
+its start" boundary below), compounded by host load; this was not isolated further.
+
+### Sustained streaming
+
+The fake Pi streams a 5000-chunk reply (`chunks`: 5000, `delay_ms`: 5; each chunk
+is one 6-character token `wNNNN` plus space/newline, ~30 kB total) to a TUI focused
+on that agent. The achieved rate on this host was 149-167 deltas/s (median 156), not
+the nominal 200, because of the timer and host load; samples last ~32 s. CPU is user+system from
+`/proc/<pid>/stat` as a percentage of one core, from sending the prompt to the last
+delta event. Latency is **daemon-push to screen**: a second client subscribes and
+timestamps each delta event; the PTY reader timestamps the first output bytes that
+contain that token or a later one. It excludes the shim/fake-Pi hop, which the
+event timestamp cannot see. 5 samples (about 25k latency points).
+
+| Metric | Median of 5 samples | Range over samples |
+|---|---:|---:|
+| TUI CPU | 10.3% (PUSH idle: 0%) | 9.8-12.3% |
+| Daemon CPU | 4.4% | 4.0-4.5% |
+| PTY bytes written | 1.26 MB | 1.20-1.39 MB |
+| Latency p50 | 53 ms | 52-66 ms |
+| Latency p95 | 158 ms | 113-187 ms |
+| Latency max | 1284 ms | 208-1937 ms |
+
+Latency p50 per 1000 deltas rises from about 25 ms (first thousand) to 45-100 ms
+by the third thousand and then levels off, consistent with the whole changed
+message being re-rendered as it grows. **Outlier:** 4 of 5 samples had a stall of
+1.3-1.9 s (1-17 deltas over 500 ms) at a random point (delta 1773-4167); not
+reproduced as a periodic pattern and not attributed (host load vs the TUI render).
+An earlier, partly overlapping 4-sample run saw max 379/599/422/1536 ms.
+
+### Budgets as measured
+
+On this host, release build, fake harness: first paint about 130 ms with a running
+daemon for both 10 and 1000 entries, and a cold start of a small transcript is the
+same; cold with a 1000-entry transcript has a 180 ms median but multi-second
+outliers (no budget claimed for that case). Streaming at ~155 deltas/s costs about
+10% of a core in the TUI and about 4-5% in the daemon, with ~50 ms median and
+~160 ms p95 daemon-to-screen latency and occasional 1-2 s stalls. These are
+measured values, not guarantees. Untested: macOS, a faster or quieter host, real
+Pi output rates and a streaming message much longer than 30 kB.

@@ -104,8 +104,10 @@ S5b, for the measurement method and caveats.
 
 Ticket 16's bounded Linux release measurements and commands are in
 [`PUSH-EVIDENCE.md`](PUSH-EVIDENCE.md). Idle CPU is independent of the loaded
-transcript length in those samples; no first-paint or streaming latency budget,
-real-provider, real-zmx, or macOS result is claimed.
+transcript length in those samples; ticket 24's first-paint and sustained-streaming
+measurements (fake Pi, Linux only) are in its "Measured budgets" section,
+including cold-start and streaming-stall outliers. No real-provider, real-zmx,
+or macOS result is claimed.
 
 The M1 surface deliberately does not implement directors, a notifications
 engine, automatic parking, or broader M2 orchestration.
