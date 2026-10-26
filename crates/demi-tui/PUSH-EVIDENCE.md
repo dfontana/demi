@@ -258,5 +258,28 @@ same; cold with a 1000-entry transcript has a 180 ms median but multi-second
 outliers (no budget claimed for that case). Streaming at ~155 deltas/s costs about
 10% of a core in the TUI and about 4-5% in the daemon, with ~50 ms median and
 ~160 ms p95 daemon-to-screen latency and occasional 1-2 s stalls. These are
-measured values, not guarantees. Untested: macOS, a faster or quieter host, real
-Pi output rates and a streaming message much longer than 30 kB.
+measured values, not guarantees. Untested: macOS, real Pi output rates and a
+streaming message much longer than 30 kB.
+
+### Quiet-host re-run (after tickets 21–25)
+
+Same host, load 1–3 (no parallel builds), same script (its `hello` now sends
+protocol version 3), 12 paint samples per case and 5 stream samples.
+
+| Transcript | Start | Median | Range |
+|---|---|---:|---:|
+| 10 entries | warm | 125 ms | 124–133 ms |
+| 10 entries | cold | 126 ms | 125–128 ms |
+| 1000 entries | warm | 126.5 ms | 125–130 ms |
+| 1000 entries | cold | 126.5 ms | 125–140 ms |
+
+Streaming, 5000 deltas at ~163/s: TUI 18.3–22.1% of one core, daemon 6.2–7.0%;
+latency p50 47–55 ms, p95 125–133 ms, max 175–290 ms, none over 500 ms. Per
+thousand deltas the p50 climbs 25 → 39 → 48 → 58 → 68 ms (whole-message
+re-render as the message grows). No cold-start outlier or stall recurred, so the
+first run's outliers are attributed to host load. CPU is higher than the loaded
+run's ~10%, likely because the loaded run's sampling under contention was not
+comparable; treat ~20% at ~160 deltas/s as the figure.
+
+**M1 budget:** first paint ≤150 ms (cold or warm, up to 1000 entries); streaming
+p95 ≤150 ms with no stall over 500 ms at ~160 deltas/s.

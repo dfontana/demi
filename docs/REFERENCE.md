@@ -63,7 +63,7 @@ Installed Pi 1.2.0 `docs/rpc-commands.md` (`get_entries`),
 - `agent_settled{aborted}`: Pi won't continue on its own. In every S3 run it arrived in the same millisecond as `agent_end`; no retry or compaction case separated them [L].
 - `entry_appended`.
 - A session's first run emits a `message_end` with `role:"system"` (the system prompt sections) [L].
-- **Extension-side only** (seen by an extension, not on RPC stdout): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}` and `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}` on every session switch (Pi 1.2.0 `extensions/types.d.ts`). `session_start` has **no** `sessionFile` field: an extension reads the active file from `ctx.sessionManager.getSessionFile()`, as Demi's bridge does; `/clone` reports `fork` [L]. `resume` and the `/fork` command weren't exercised live.
+- **Extension-side only** (seen by an extension, not on RPC stdout): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}` and `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}` on every session switch (Pi 1.2.0 `extensions/types.d.ts`). `session_start` has **no** `sessionFile` field: an extension reads the active file from `ctx.sessionManager.getSessionFile()`, as Demi's M1 bridge did before ticket 25 removed it; `/clone` reports `fork` [L]. `resume` and the `/fork` command weren't exercised live.
 
 **Extension UI sub-protocol**
 - `extension_ui_request {id, method, …}`. The methods `select`, `confirm`, `input` and `editor` expect an `extension_ui_response {id, …}`. No request carried a `timeout` [L].

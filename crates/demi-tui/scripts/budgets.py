@@ -16,7 +16,7 @@ class RPC:
     def __init__(self, path):
         self.s = socket.socket(socket.AF_UNIX); self.s.settimeout(120); self.s.connect(str(path))
         self.r = self.s.makefile('rb'); self.n = 0
-        self.call('hello', {'client': 'cli', 'protocolVersion': 2})
+        self.call('hello', {'client': 'cli', 'protocolVersion': 3})
 
     def send(self, m, p):
         self.n += 1

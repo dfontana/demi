@@ -1,5 +1,24 @@
 # Demi: status
 
+## 2026-10-25 (night): Round 7 pre-run tickets 21–25 integrated
+
+**Owner, Round 7** ([OPEN-QUESTIONS §0c](docs/OPEN-QUESTIONS.md)): build the TUI lifecycle controls and the 8 MiB framing cap; measure budgets once; reject the M2 spawn fields; drop version warnings, CI (workflow deleted) and the gap-27 fixture. The transcript pausing while attached is intended. Session switching while attached is **out of scope**: it was the main source of complexity and Demi-managed sessions aren't switched in practice.
+
+Chain on `kvssrtzn`: `zmqvlslr` (decisions, CI removal) → `tovnotvz` (21) → `sryznqlz` (22) → `kkotvnqr` (23) → `szxvysvn` (24) → `tuolwnyn` (DOGFOOD merge) → `kysnsmyk` (25) → this entry.
+- **21 · TUI lifecycle.** `space s` park, `space x` then `y` kill (any other key, mouse, paste or status change cancels), `space R` resume, `space ctrl+r` Resume all; `demi resume --all`. Client-side, with no daemon change. Review fixed a P2 (ctrl+c left the kill armed) and five P3s.
+- **22 · Framing.** The shim caps Pi stdout records at 8 MiB and logs an oversized one as an `x` record (size plus 1 KiB head), so the live reader and every replay stay bounded. An oversized `agent_end` is skipped and the turn still ends. Other records become one warning. An oversized `get_entries` answer gives a clear "couldn't load Pi's session after attach" notice and leaves the agent idle (review P2, fixed). The 8 MiB cap stays: without session switches, post-attach reads are incremental.
+- **23 · Spawn fields.** `profile`/`mcp`/`limits` are refused by name ("arrives in M2") at the API, and `demi dispatch --profile/--mcp` exist only to show that. Protocol version 3 (`Hydrated` lost `reset`). The TUI installs pages as served (`Transcript::from_entries`), since repeated keys can occur after a branch change. Its session-switch marker was removed again by 25.
+- **24 · Budgets.** Measured with `crates/demi-tui/scripts/budgets.py` ([PUSH-EVIDENCE](crates/demi-tui/PUSH-EVIDENCE.md), DESIGN §12). The first run, on a loaded host (load 5–16), showed 0.6–3.3 s cold-start and 1.3–1.9 s streaming outliers. A quiet-host re-run after 21–25 gave first paint 125–140 ms in every case, and streaming at ~163 deltas/s at p95 125–133 ms, max ≤290 ms, with TUI ~20% and daemon ~7% of a core; the outliers did not recur. M1 budget: first paint ≤150 ms; streaming p95 ≤150 ms, no stall over 500 ms. The script's `hello` was fixed for protocol v3.
+- **25 · Session switching removed.** Removed the session-trace hook, `--extension` loading, the whole `bridge/` package (it returns in M2 for director tools), drift detection, the session-ref update, and the switch modes and tests: net **−693 lines** (Rust product about −240, tests −127). Demi always continues the session it launched; `/new` or `/resume` work while attached stays in Pi's files, unseen. Review: clean, no P1/P2.
+
+**Evidence (Linux x86_64, Rust 1.96.1).** fmt and strict clippy pass; `cargo test --workspace --locked` passes three consecutive full runs: **353 passed, 0 failed, 0 ignored** each, on a quiet host. Two tests that failed once each under heavy parallel load (`tui::pending_send_keeps_new_draft_and_never_duplicates`, `daemon::subscribe_replays_a_live_launch_after_the_ring_really_overflows`) did not recur. Every ticket had an independent Opus adversarial and journey review; agents used fake Pi/zmx and an isolated HOME only.
+
+**Housekeeping.** All `demi-f*` workspaces were forgotten and deleted after integration. The `~/code/demi-mvp-*` dirs (already-forgotten DMI-012–014 workspaces) were deleted after confirming each matched its still-visible commit file for file (`okryokkl`, `okwulyrm`, `wuwtlnzr`, `swtsksmt`). The `~/code/demi-reset` symlink was removed. An empty, unused `~/code/demi.lock` from Oct 22 remains.
+
+**Not done / limits.** No real Pi, zmx or Mac run. Raw lifecycle labels in TUI status text (`stopped:user`). A long park blocks the TUI worker for its grace period. The untracked `bridge/node_modules` from earlier test runs remains in the checkout (ignored; safe to delete by hand).
+
+**Next action.** The owner's Linux dogfood run ([DOGFOOD.md](docs/DOGFOOD.md)), then the real-Mac check last. Live harness use is owner-only.
+
 ## 2026-10-25 (recovery): push and attach candidates finished, reviewed and integrated
 
 **Recovered.** Read interrupted Claude session `53107344-1b55-47c2-8ac5-ad0f17ec3752` and its ticket 16/18 subagent records. Tickets 15/17/19 were already integrated; independently verified that baseline with fmt, strict Clippy, **313 Rust tests**, bridge 3/3 and typecheck. Preserved both unfinished workspaces' saved edits and continued them. The main workspace now contains `tqslqtos` (16) → `oruolksy` (18, integrated on 16) → `kvssrtzn` (recovery evidence/docs). No shared history was mutated concurrently by subagents.
@@ -24,7 +43,7 @@
 
 **Evidence.** See the next entry's validation, or rerun the three commands; the integration agent reports fmt, strict Clippy, all tests and the bridge tests passing, and every commit in the chain builds.
 
-**Owner-visible behaviour to note.** Starting a new session inside Pi while attached replaces Demi's view with the new session (the old history stays in Pi's files). A single fake turn with ~1100 tool calls took >15 s to settle versus ~3 s for 600; possibly non-linear in the reducer or the fake; to check in ticket 16.
+**Owner-visible behaviour to note.** (Superseded by ticket 25: session switching while attached is unsupported.) Starting a new session inside Pi while attached replaced Demi's view with the new session. A single fake turn with ~1100 tool calls took >15 s to settle versus ~3 s for 600; possibly non-linear in the reducer or the fake; to check in ticket 16.
 
 **Next action.** Ticket 18 (attach simplified to lease plus flock; crash classification; restart during attach wait; queue restore; `--release`), then ticket 16 (push). Then ticket 13 (dogfood, Mac last).
 
