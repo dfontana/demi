@@ -321,10 +321,6 @@ impl Registry {
         })
     }
 
-    pub fn set_session(&self, id: &AgentId, session: &SessionRef) -> Result<()> {
-        self.set(id, "session_ref", Some(to_json(session)))
-    }
-
     pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
         self.set(id, "usage", Some(to_json(u)))
     }

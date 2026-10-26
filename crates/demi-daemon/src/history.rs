@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn full_hydration_and_queue_receipt_keep_synthetic_close_cursors() {
         let dir = tempfile::tempdir().unwrap();
-        let harness = PiHarness::from_env(dir.path(), dir.path()).unwrap();
+        let harness = PiHarness::from_env(dir.path()).unwrap();
         let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
         let records = [
             (
@@ -371,7 +371,7 @@ mod tests {
         walk(&log, driver(), 1, true, |cursor, _, step| {
             match step {
                 Step::Hydrated(h) => {
-                    assert_eq!(h.entries.len(), 1, "only the new-session marker");
+                    assert!(h.entries.is_empty(), "an empty session");
                     marker = Some(cursor);
                 }
                 Step::Event(e) if cursor.seq == 5 => closes.push((cursor, e)),
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn a_logged_snapshot_is_a_hydrated_event_at_its_cursor() {
         let dir = tempfile::tempdir().unwrap();
-        let harness = PiHarness::from_env(dir.path(), dir.path()).unwrap();
+        let harness = PiHarness::from_env(dir.path()).unwrap();
         let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
         let request = json!({"id": "d1", "type": "get_entries"});
         let reply = json!({"type": "response", "command": "get_entries", "id": "d1",
@@ -434,7 +434,6 @@ mod tests {
         assert_eq!(events, [(at, true)]);
         let reduced = replay(&log, driver(), 1).unwrap().unwrap();
         assert_eq!(reduced.cursor, Some(at));
-        // The "new session" marker, then the session's entry.
-        assert_eq!(reduced.transcript.entries().len(), 2);
+        assert_eq!(reduced.transcript.entries().len(), 1);
     }
 }

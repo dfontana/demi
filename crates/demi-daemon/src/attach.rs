@@ -5,11 +5,8 @@ use crate::{
     registry::AgentRecord,
     util::{Result, ctx, now, ulid},
 };
-use demi_adapters::driver::{Drift, Launch};
-use demi_protocol::{
-    agent::SessionRef,
-    attach::{AttachResult, AttachStatus, LeaseState},
-};
+use demi_adapters::driver::Launch;
+use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -17,13 +14,10 @@ use tokio::process::Command;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Lease {
     pub status: AttachStatus,
-    pub original: SessionRef,
-    pub trace: PathBuf,
     pub exit: PathBuf,
-    pub session_dir: PathBuf,
     pub force: bool,
-    /// The original session's last saved entry before the TUI started;
-    /// hydration reads only what follows it.
+    /// The session's last saved entry before the TUI started; hydration
+    /// reads only what follows it.
     #[serde(default)]
     pub since: Option<String>,
 }
@@ -39,10 +33,7 @@ impl Lease {
                 started_at: now(),
                 notice: None,
             },
-            original: rec.session_ref.clone(),
-            trace: dir.join(format!("session-trace.{token}.jsonl")),
             exit: dir.join(format!("attach.{token}.exit")),
-            session_dir: cfg.harness.session_dir(&rec.id),
             force,
             since: None,
         }
@@ -84,7 +75,7 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
 /// Demi's identity env for EVERY harness launch, including hydration.
 pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<String, String> {
     let mut env = rec.spec.env.clone();
-    // Identity wins over user extras. Clear inherited headless/trace values in launchers.
+    // Identity wins over user extras. Clear inherited headless values in launchers.
     env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
     env.insert("DEMI_DEPTH".into(), rec.depth.to_string());
     env.insert(
@@ -96,11 +87,8 @@ pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<S
         cfg.paths.runtime.to_string_lossy().into_owned(),
     );
     env.remove("DEMI_HEADLESS");
-    env.remove("DEMI_SESSION_TRACE");
     env.remove("DEMI_PARENT_ID");
     // The shim inherits the daemon env. Empty values prevent parent markers leaking.
-    env.insert("DEMI_SESSION_TRACE".into(), String::new());
-    env.insert("DEMI_SESSION_TRACE_OWNER".into(), String::new());
     env.insert(
         "DEMI_PARENT_ID".into(),
         rec.parent_id
@@ -145,11 +133,7 @@ pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
 
 pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Result<()> {
     demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
-    let mut env = env(cfg, rec, false);
-    env.insert(
-        "DEMI_SESSION_TRACE".into(),
-        lease.trace.to_string_lossy().into_owned(),
-    );
+    let env = env(cfg, rec, false);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let mut helper = cfg.exec.clone();
     helper.extend([
@@ -184,14 +168,4 @@ pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Re
         ));
     }
     Ok(())
-}
-
-/// The session to continue on after the interactive harness exited.
-pub(crate) fn settle(cfg: &Config, lease: &Lease) -> (SessionRef, Option<String>) {
-    cfg.harness.settle(&Drift {
-        trace: &lease.trace,
-        original: &lease.original,
-        session_dir: &lease.session_dir,
-        since: lease.status.started_at,
-    })
 }

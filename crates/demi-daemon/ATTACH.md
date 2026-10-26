@@ -32,13 +32,11 @@ CLI/TUI integration:
    `{leaseId,state,zmxSession,startedAt,notice?}`. States are `releasing`,
    `attached`, `resuming`, `completed`, `failed`. `startedAt` is Unix milliseconds.
    The daemon watches zmx even if the client disconnects. On `completed`, reload
-   the relevant `transcript.get` page: for the same saved session, hydration
-   normally appends entries after the saved `since` entry; a session switch or
-   missing baseline appends the whole session after a "new session" notice,
-   keeping the earlier display. A branch change
-   within the same session can append after a notice. This is a hydration
-   snapshot, not a stream of message chunks. Show `notice` (session drift,
-   missing trace, or recovery).
+   the relevant `transcript.get` page: hydration appends the entries saved
+   after the lease's `since` entry, or the whole session if nothing was saved
+   before the attach. A branch change within the session appends after a
+   notice. This is a hydration snapshot, not a stream of message chunks. Show
+   `notice` (a missing exit receipt, or recovery).
 
 A second begin during release/return is refused; the first request owns the
 handoff. Disconnecting that request does not cancel the persisted intent.
@@ -100,7 +98,7 @@ security or sandbox guarantee.
 
 On restart:
 - a live attached zmx session retains the lease; send/resume cannot compete;
-- an exit receipt settles drift, starts **idle** RPC, and hydrates via
+- an exit receipt starts **idle** RPC on the same session, and hydrates via
   `get_entries` with the lease's `since`; there is no task replay or resume message;
 - a release interrupted by daemon death keeps waiting for idle (it never closes
   stdin on a busy agent), then creates the zmx session with no client;
@@ -114,30 +112,19 @@ On restart:
   original boundary, then all subsequent streaming deltas. Restart does **not**
   read again; only a Resuming lease hydrates.
 
-## Pi bridge, session truth, and installation
+## Session truth and hydration
 
-Every RPC and interactive Pi launch includes `--extension PATH`. Without an
-explicit `DEMI_BRIDGE_PATH` (absolute file), the binary installs its embedded
-`bridge/index.ts` under the private state directory, atomically and without
-`~/.pi` configuration changes. No source checkout or Node tooling is required at
-runtime beyond Pi's own runtime. Rust owns the schema; `bridge/generate.mjs`
-generates the bridge's selected TypeScript types from it.
+Pi launches load no extension: M1 ships no bridge code (ticket 25). Demi always
+continues the session it launched. Switching sessions while attached (`/new`,
+`/resume`, `/fork`, `/clone`) is unsupported: that work stays in Pi's files but
+is not shown, the agent's `SessionRef` never changes, and the next RPC launch
+reopens Demi's own `--session` file. Demi never edits the session tree.
 
-The bridge only records session start/shutdown events. An inherited
-`DEMI_SESSION_TRACE_OWNER` PID marker keeps Pi-spawned children from polluting the
-parent's trace; daemon launch plans reset that marker. It obtains the active
-file from `ctx.sessionManager.getSessionFile()` (not an assumed event field).
-Last usable saved session_start wins, even outside Demi's session directory;
-unsaved /new starts are skipped. Thus A → saved clone B → unsaved /new C returns
-to B, not A, and reports that the latest session was not saved. With no usable
-trace, fallback selects the newest saved message-bearing file modified since
-attach inside that agent's session dir and warns. Torn/malformed trace lines are
-ignored. Demi never edits the session tree. Once the RPC shim has exited and
-before the TUI starts, `Harness::entry_tail` reads the id of the session file's
-last complete entry into the persisted lease as `since`. On return, if the
-settled session is still the original, Demi sends `get_entries{since}` and
-appends the branch suffix; otherwise (or with nothing saved) it sends a full
-`get_entries` and appends it after a "new session" notice (ticket 23). `demi_adapters::pi::hydrate_entries`
+Once the RPC shim has exited and before the TUI starts,
+`Harness::entry_tail` reads the id of the session file's last complete entry
+into the persisted lease as `since`. On return Demi sends `get_entries{since}`
+and appends the branch suffix; with nothing saved before the attach it sends a
+full `get_entries` and appends the whole branch. `demi_adapters::pi::hydrate_entries`
 walks the raw parent chain from `leafId` (keeping pre-compaction messages and
 compaction markers) with stable `pi:<entry-id>` ids. If the walk does not reach
 `since`, the user navigated and typed in the TUI: the new branch is appended
@@ -145,20 +132,18 @@ after a "branch changed in Pi" notice. `Entry not found` fails the lease with
 that notice. Only a Resuming lease hydrates; park/send relaunches do not.
 
 This is display-only: nothing hydrated goes back into Pi context. The logged
-request alone says how to apply the answer (with `since` the suffix, without
-it the marker and whole session; both append), so log replay and
-`transcript.get` paging rebuild the same display without a new read. Without
-`since` the marker is shown even when the session did not change but nothing
-was saved before the attach.
+request alone says what to append (with `since` the suffix, without it the
+whole branch), so log replay and `transcript.get` paging rebuild the same
+display without a new read.
 
-The Pi pieces (argv, bridge install, idle and receipt gating, hydration, drift
-settlement) live in `demi_adapters::pi::{PiHarness, PiDriver}` behind the
-neutral `demi_adapters::driver::{Harness, Driver}`; demid keeps the lease, zmx,
-the lock-holding helper command and Demi's identity env.
+The Pi pieces (argv, idle and receipt gating, hydration) live in
+`demi_adapters::pi::{PiHarness, PiDriver}` behind the neutral
+`demi_adapters::driver::{Harness, Driver}`; demid keeps the lease, zmx, the
+lock-holding helper command and Demi's identity env.
 
 Overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` are JSON
-argv arrays; `DEMI_BRIDGE_PATH` selects an explicit hook. Empty command prefixes
-are refused by launchers. No real Pi was launched during implementation.
+argv arrays. Empty command prefixes are refused by launchers. No real Pi was
+launched during implementation.
 
 Static contract check for the receipt fix: installed Pi 1.2.0
 `docs/{rpc,rpc-commands,json}.md`, `dist/modes/rpc/rpc-mode.js` (prompt response
@@ -171,8 +156,8 @@ No installed Pi process was launched for this check.
 Final integrated tickets 16/18 validation (Linux, Rust 1.96.1):
 `cargo fmt --all -- --check`, strict workspace/all-target Clippy, and
 `cargo test --workspace --locked` pass: 341 tests, 0 failed, 0 ignored.
-Bridge generated types are current; `npm test` passes 3/3 and the host API
-TypeScript check passes (Pi 1.2.0 **types only**). No packages were fetched.
+At that time the bridge's generated types were current and its tests passed;
+ticket 25 removed the bridge. No packages were fetched.
 Tests/probes used disposable absolute cwd and temporary HOME/XDG/runtime/JJ_CONFIG;
 build/test scratch used a separate TMPDIR. No real Pi/zmx/provider or owner state
 was used. The final independent Sol xhigh adversarial review of
@@ -185,7 +170,7 @@ scripted fake Pi under temp HOME, plus a Python fake zmx/interactive host. They
 cover continuity/no replay, detach/re-attach, all competing writer commands,
 restart while attached and exit while down, restart during release, default wait
 and answerable dialogs, force cancellation, recoverable create/probe failure,
-trace drift outside D and unsaved /new, extension loading, private zmx env,
+a session switch that is not followed (ticket 25), private zmx env,
 persisted intent, and a late failed create locked out by an RPC writer.
 Ticket 18 adds `restart_during_release_keeps_waiting_under_the_persisted_lease`
 (replacing the test that asserted the park) and
@@ -222,8 +207,8 @@ shim. Queued messages cleared by `force` are dropped (only `agents.interrupt`
 returns them).
 The attached transcript is frozen until exit/rehydration; live message-granularity
 session tailing is not implemented. Images/custom Pi message forms are outside
-M1 hydration. Drift fallback cannot discover an outside-D /resume without the
-trace. A hung Pi shutdown retains the lease rather than killing a default-wait
-turn on a timer. `SpawnSpec.profile`, `.mcp` and `.limits` remain accepted but
-ignored; attach adds no director/dispatch tools, Claude handling, or trust
+M1 hydration. Work done in another session after a switch while attached is not
+shown (unsupported, ticket 25). A hung Pi shutdown retains the lease rather than killing a default-wait
+turn on a timer. `SpawnSpec.profile`, `.mcp` and `.limits` are rejected until M2
+(ticket 23); attach adds no director/dispatch tools, Claude handling, or trust
 configuration.

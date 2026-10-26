@@ -10,7 +10,7 @@
 
 - **Demi is a dispatcher, not a harness.** Never add an agent loop, provider client, tool implementation, prompt/context management or compaction. Those belong in Pi, Claude Code or a harness extension.
 - Linux and macOS are equally first-class; no Windows. You develop on Linux; macOS is verified by the owner's real-Mac check (there is no CI, owner Round 7). Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
-- Keep to the crate boundaries and dependency rules in DESIGN §3. Only `demi-adapters` knows harness wire formats, and rendering sees only `demi-protocol` types. The Pi bridge (`bridge/`, TypeScript) stays thin, and its types are generated from the Rust schema.
+- Keep to the crate boundaries and dependency rules in DESIGN §3. Only `demi-adapters` knows harness wire formats, and rendering sees only `demi-protocol` types. The Pi bridge (`bridge/`, TypeScript, returns in M2) stays thin, and its types are generated from the Rust schema.
 - Harness session files are the truth. One writer per session (the attach lease). Never replay or auto-resume work. Persist intent before external work, and reconcile on start.
 - Every jj command Demi runs sets `snapshot.auto-update-stale=false`. Never delete a directory Demi didn't create.
 - Make no sandbox or security claims: agents run with the owner's authority. Never describe planned or unverified behaviour as implemented, and keep REFERENCE.md's evidence markers honest.
@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Run them with `RUSTUP_TOOLCHAIN=1.96.1` (the owner's shell exports a newer `RUSTUP_TOOLCHAIN`, which overrides `rust-toolchain.toml`). Also run the `bridge/` typecheck and tests. Pin the toolchain in `rust-toolchain.toml` when the workspace is created, and commit `Cargo.lock`.
+Run them with `RUSTUP_TOOLCHAIN=1.96.1` (the owner's shell exports a newer `RUSTUP_TOOLCHAIN`, which overrides `rust-toolchain.toml`). Pin the toolchain in `rust-toolchain.toml` when the workspace is created, and commit `Cargo.lock`.
 
 Coverage expectations:
 - codecs against `fixtures/`;

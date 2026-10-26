@@ -1,6 +1,5 @@
 //! The harness-neutral seam demid drives (DESIGN §6). A [`Harness`] knows
-//! how to launch one harness and settle its session after an attach; a
-//! [`Driver`] is the codec state of one launch. demid writes what `encode`
+//! how to launch one harness; a [`Driver`] is the codec state of one launch. demid writes what `encode`
 //! returns to the shim and feeds every log record back through `decode`.
 
 use std::fmt::Debug;
@@ -13,8 +12,8 @@ use demi_protocol::ids::{AgentId, Timestamp};
 
 use crate::command::AgentCommand;
 
-/// Display-only history read from the harness after an attach. It is always
-/// appended: a session switch keeps the earlier display behind a marker.
+/// Display-only history read from the harness after an attach, appended to
+/// the display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hydration {
     pub entries: Vec<TranscriptEntry>,
@@ -24,16 +23,11 @@ pub trait Harness: Debug + Send + Sync {
     fn id(&self) -> HarnessId;
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
-    /// The agent's own session directory (bounds drift settlement).
-    fn session_dir(&self, agent: &AgentId) -> PathBuf;
     /// The harness argv for one launch. Prepares what the launch needs on
     /// disk, so it also checks an attach can start.
     fn argv(&self, launch: &Launch) -> Result<Vec<String>, String>;
     /// Codec state for one launch; `launch` keeps ids unique across relaunches.
     fn driver(&self, agent: AgentId, launch: u32, cwd: PathBuf) -> Box<dyn Driver>;
-    /// The session to continue on after an interactive run, with a notice
-    /// when it changed or is uncertain (DESIGN §8).
-    fn settle(&self, drift: &Drift) -> (SessionRef, Option<String>);
     /// The id of the session's last saved entry: where hydration resumes.
     fn entry_tail(&self, session: &SessionRef) -> Option<String>;
 }
@@ -45,16 +39,6 @@ pub struct Launch<'a> {
     pub thinking: Option<&'a str>,
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
-}
-
-/// What an attach left behind.
-pub struct Drift<'a> {
-    /// The session-trace file the bridge wrote while attached.
-    pub trace: &'a Path,
-    pub original: &'a SessionRef,
-    pub session_dir: &'a Path,
-    /// When the attach began; older session files are not candidates.
-    pub since: Timestamp,
 }
 
 /// Whether the harness is known to be idle, for releasing an attach.
@@ -103,9 +87,9 @@ pub trait Driver: Send {
 }
 
 /// The harness `id`, configured from the environment.
-pub fn from_env(id: &HarnessId, state: &Path, data: &Path) -> Result<Arc<dyn Harness>, String> {
+pub fn from_env(id: &HarnessId, data: &Path) -> Result<Arc<dyn Harness>, String> {
     match id {
-        HarnessId::Pi => Ok(Arc::new(crate::pi::PiHarness::from_env(state, data)?)),
+        HarnessId::Pi => Ok(Arc::new(crate::pi::PiHarness::from_env(data)?)),
         other => Err(format!("harness {other:?} is not supported yet")),
     }
 }

@@ -899,9 +899,8 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
     assert_eq!(texts(&app).len(), 2);
 }
 
-/// After a "new session" marker the daemon's page can repeat a session's
-/// message keys (`/resume` back to a session already shown). The TUI shows
-/// the page as served; a live chunk merges into the last copy only.
+/// The TUI shows a page as served, even one repeating message keys; a live
+/// chunk merges into the last copy only.
 #[test]
 fn a_page_repeating_message_keys_is_shown_as_served() {
     let mut app = app();

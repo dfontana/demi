@@ -874,18 +874,10 @@ impl Actor {
                     return;
                 }
                 l.status.state = LeaseState::Resuming;
-                let (session, note) =
-                    tokio::task::block_in_place(|| attach::settle(&self.d.cfg, &l));
-                let missing = (!l.exit.is_file())
+                // Demi continues the session it launched, even if the owner
+                // switched sessions in Pi (DESIGN §8).
+                l.status.notice = (!l.exit.is_file())
                     .then(|| "the interactive harness left no exit receipt".to_owned());
-                l.status.notice = match (note, missing) {
-                    (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-                    (a, b) => a.or(b),
-                };
-                if let Err(e) = self.d.reg.set_session(&self.id, &session) {
-                    self.attach_failed(e);
-                    return;
-                }
                 self.lease = Some(l);
                 if let Err(e) = self.save_attach() {
                     self.attach_failed(e);
@@ -944,17 +936,10 @@ impl Actor {
             .ok_or_else(|| "lease lost".into())
     }
 
-    /// Append what followed the lease's tail; a session that changed while
-    /// attached (or had nothing saved) is read whole and appended after a
-    /// "new session" marker, keeping the earlier display.
+    /// Append what followed the lease's tail; a session with nothing saved
+    /// before the attach is read whole.
     async fn hydrate(&mut self) -> Result<()> {
-        let rec = self.record()?;
-        let since = self
-            .d
-            .reg
-            .lease(&self.id)?
-            .filter(|l| l.original == rec.session_ref)
-            .and_then(|l| l.since);
+        let since = self.d.reg.lease(&self.id)?.and_then(|l| l.since);
         self.awaiting_hydrate = true;
         self.write_cmd(AgentCommand::Hydrate { since }).await
     }

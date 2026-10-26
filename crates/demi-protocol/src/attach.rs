@@ -54,21 +54,3 @@ pub struct AttachResult {
     pub unset_env: Vec<String>,
     pub zmx_session: String,
 }
-
-/// Written by the thin Pi bridge; sessionFile comes from Pi's session manager.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionTraceRecord {
-    pub event: TraceEvent,
-    pub at: Timestamp,
-    pub session_file: Option<PathBuf>,
-    pub previous_session_file: Option<PathBuf>,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TraceEvent {
-    SessionStart,
-    SessionShutdown,
-}

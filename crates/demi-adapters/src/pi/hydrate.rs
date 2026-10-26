@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Walks back from `leafId`. Reaching `since` appends that suffix; with no
-/// `since` (a session switch, or nothing saved before the attach), the whole
-/// branch follows a "new session" notice. Otherwise the user moved the leaf
-/// in Pi and typed there: append the new branch after a notice.
+/// `since` (nothing was saved before the attach) the whole branch is
+/// appended. Otherwise the user moved the leaf in Pi and typed there: append
+/// the new branch after a notice.
 pub fn hydrate_entries(
     id: AgentId,
     cwd: &Path,
@@ -47,25 +47,16 @@ pub fn hydrate_entries(
         next = e["parentId"].as_str();
     }
     branch.reverse();
-    let marker = if since.is_none() {
-        Some(
-            Notice::new(NoticeSeverity::Info, "new session").description(Some(
-                "Pi's session, read in full after the attach; entries above are from before it"
-                    .into(),
-            )),
-        )
-    } else if next != since {
-        Some(Notice::new(NoticeSeverity::Info, "branch changed in Pi"))
-    } else {
-        None
-    };
-    let mut out: Vec<_> = marker
-        .map(|n| TranscriptEntry {
+    let mut out = Vec::new();
+    if next != since {
+        out.push(TranscriptEntry {
             at,
-            update: SessionUpdate::Notice(n),
-        })
-        .into_iter()
-        .collect();
+            update: SessionUpdate::Notice(Notice::new(
+                NoticeSeverity::Info,
+                "branch changed in Pi",
+            )),
+        });
+    }
     out.extend(normalize(id, cwd, &branch, at));
     Ok(Hydration { entries: out })
 }
@@ -166,20 +157,6 @@ fn normalize(id: AgentId, cwd: &Path, branch: &[&Value], at: Timestamp) -> Vec<T
     transcript.entries().to_vec()
 }
 
-/// Fallback drift candidates must contain a non-empty saved Pi message, not
-/// merely a freshly created session header. No tree selection happens here.
-pub fn session_has_messages(bytes: &[u8]) -> bool {
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
-        .any(|r| {
-            r["type"] == "message"
-                && r["message"]["content"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,9 +189,7 @@ mod tests {
             {"type":"custom_message","id":"x","parentId":"c","customType":"ext","content":"from extension","display":true},
             user("abandoned", json!("u"), "wrong branch")], "leafId":"x"});
         let h = read(data, None);
-        assert!(
-            matches!(&h.entries[0].update, SessionUpdate::Notice(n) if n.title == "new session")
-        );
+        assert!(!matches!(&h.entries[0].update, SessionUpdate::Notice(_)));
         let s = text(&h);
         for expected in [
             "hello",

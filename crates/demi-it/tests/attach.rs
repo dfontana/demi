@@ -277,7 +277,7 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
     assert!(wait(|| c.messages(&id).contains("ok: after")));
     for l in w.launches() {
         let argv = l["argv"].as_array().unwrap();
-        assert!(argv.iter().any(|a| a == "--extension"));
+        assert!(!argv.iter().any(|a| a == "--extension"));
         assert!(argv.iter().any(|a| a == "--session-dir"));
     }
     let log =
@@ -381,48 +381,41 @@ fn creation_failure_is_recoverable_and_probe_failure_is_fail_closed() {
     c.completed(&id);
 }
 
+/// Switching sessions while attached is unsupported: Demi continues the
+/// session it launched, and work in the other session is not shown.
 #[test]
-fn trace_switch_outside_session_dir_and_unsaved_new() {
-    for unsaved in [false, true] {
-        let mut w = World::new();
-        w.start();
-        let mut c = w.client();
-        let path = w.path("outside session with 'quotes'.jsonl");
-        let id = c.spawn(
-            &w,
-            "seed",
-            json!({"DEMI_TEST_DRIFT":path,"DEMI_TEST_UNSAVED":if unsaved {"1"} else {"0"}}),
-        );
-        c.idle(&id);
-        c.begin(&id, false);
-        w.finish(&id);
-        c.completed(&id);
-        assert!(wait(|| w.launches().len() == 3));
-        let launches = w.launches();
-        let last = launches.last().unwrap()["argv"].as_array().unwrap();
-        let at = last.iter().position(|v| v == "--session").unwrap();
-        if unsaved {
-            assert!(
-                last[at + 1]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(&format!("{id}.jsonl"))
-            );
-        } else {
-            assert_eq!(last[at + 1], json!(path));
-            assert!(wait(|| c.messages(&id).contains("attached reply")));
-        }
+fn a_session_switch_while_attached_is_not_followed() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let other = w.path("elsewhere/other.jsonl");
+    let id = c.spawn(&w, "seed", json!({"DEMI_TEST_SWITCH":other}));
+    c.idle(&id);
+    c.begin(&id, false);
+    w.finish(&id);
+    c.completed(&id);
+    assert!(other.is_file());
+    let launches = w.launches();
+    assert_eq!(launches.len(), 3);
+    for l in &launches {
+        let argv = l["argv"].as_array().unwrap();
+        let at = argv.iter().position(|v| v == "--session").unwrap();
         assert!(
-            c.state(&id)["notice"]
+            argv[at + 1]
                 .as_str()
                 .unwrap()
-                .contains(if unsaved {
-                    "not saved"
-                } else {
-                    "session changed"
-                })
+                .ends_with(&format!("{id}.jsonl"))
         );
     }
+    assert!(c.state(&id)["notice"].is_null(), "{}", c.state(&id));
+    let t = c.messages(&id);
+    assert!(
+        t.contains("ok: seed") && !t.contains("attached reply"),
+        "{t}"
+    );
+    c.ok("agents.send", json!({"id":id,"text":"after"}));
+    c.idle(&id);
+    assert!(wait(|| c.messages(&id).contains("ok: after")));
 }
 
 #[test]
@@ -480,35 +473,6 @@ fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
     assert_eq!(
         log.matches("\"message\":\"async preflight work\"").count(),
         1
-    );
-}
-
-#[test]
-fn saved_outside_clone_survives_a_later_unsaved_new() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let saved = w.path("outside saved clone.jsonl");
-    let id = c.spawn(
-        &w,
-        "seed",
-        json!({"DEMI_TEST_DRIFT":saved,"DEMI_TEST_UNSAVED_AFTER_DRIFT":"1"}),
-    );
-    c.idle(&id);
-    c.begin(&id, false);
-    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
-    w.finish(&id);
-    c.completed(&id);
-    let launches = w.launches();
-    let argv = launches.last().unwrap()["argv"].as_array().unwrap();
-    let at = argv.iter().position(|v| v == "--session").unwrap();
-    assert_eq!(argv[at + 1], json!(saved));
-    assert!(c.messages(&id).contains("attached reply"));
-    assert!(
-        c.state(&id)["notice"]
-            .as_str()
-            .unwrap()
-            .contains("not saved")
     );
 }
 
@@ -760,7 +724,6 @@ fn interrupt_ends_a_default_attach_wait() {
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-assert '--extension' in args and pathlib.Path(args[args.index('--extension')+1]).is_file()
 with open(home/'launches','a') as f: f.write(json.dumps({'argv':args})+'\n')
 session=pathlib.Path(args[args.index('--session')+1])
 if '--mode' in args:
@@ -790,37 +753,24 @@ if '--mode' in args:
 else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
-    trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
     # demi attach-exec holds shim.lock for the whole interactive run, so no
     # RPC shim can start beside it (and none was still running before).
-    with open(trace.parent/'shim.lock','a') as f:
+    with open(home/'state/demi/agents'/ident/'shim.lock','a') as f:
         try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('shim.lock was not held')
         except BlockingIOError: pass
     import signal
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'SIGINT must not be ignored'
-    target=pathlib.Path(os.environ.get('DEMI_TEST_DRIFT',str(session)))
-    unsaved=os.environ.get('DEMI_TEST_UNSAVED')=='1'
-    def trace_start(path, previous, reason):
-        with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(path),'previousSessionFile':str(previous),'reason':reason})+'\n')
-    trace_start(session, session, 'startup')
-    trace_start(target, session, 'new' if unsaved else 'fork')
-    if not unsaved:
-        target.parent.mkdir(parents=True,exist_ok=True)
-        records=[json.loads(l) for l in target.read_text().splitlines()] if target.exists() else []
-        parent=next((r['id'] for r in reversed(records) if r.get('type')!='session'),None)
-        with open(target,'a') as f:
-            if not records: f.write(json.dumps({'type':'session','version':3,'id':'interactive','timestamp':'2026-01-01T00:00:00.000Z'})+'\n')
-            for role,text in [('user','attached user'),('assistant','attached reply')]:
-                ident_entry=str(time.time_ns())
-                f.write(json.dumps({'type':'message','id':ident_entry,'parentId':parent,'timestamp':'2026-01-01T00:00:00.000Z','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
-                parent=ident_entry
-    if os.environ.get('DEMI_TEST_UNSAVED_AFTER_DRIFT')=='1':
-        trace_start(home/'unsaved-new.jsonl', target, 'new')
-        # Ignore shutdowns, invalid/relative starts, and a torn final trace line.
-        with open(trace,'a') as f:
-            f.write(json.dumps({'event':'session_shutdown','at':0,'sessionFile':str(session),'reason':'shutdown'})+'\n')
-            f.write(json.dumps({'event':'session_start','at':0,'sessionFile':'relative.jsonl','reason':'new'})+'\n')
-            f.write('{"event":"session_start"\n')
+    # DEMI_TEST_SWITCH: the owner moved to another session file (/new, /resume).
+    target=pathlib.Path(os.environ.get('DEMI_TEST_SWITCH',str(session)))
+    target.parent.mkdir(parents=True,exist_ok=True)
+    records=[json.loads(l) for l in target.read_text().splitlines()] if target.exists() else []
+    parent=next((r['id'] for r in reversed(records) if r.get('type')!='session'),None)
+    with open(target,'a') as f:
+        if not records: f.write(json.dumps({'type':'session','version':3,'id':'interactive','timestamp':'2026-01-01T00:00:00.000Z'})+'\n')
+        for role,text in [('user','attached user'),('assistant','attached reply')]:
+            ident_entry=str(time.time_ns())
+            f.write(json.dumps({'type':'message','id':ident_entry,'parentId':parent,'timestamp':'2026-01-01T00:00:00.000Z','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
+            parent=ident_entry
     (home/('attached-'+ident)).touch()
     while not (home/('finish-'+ident)).exists(): time.sleep(.025)
     sys.exit(int(os.environ.get('DEMI_TEST_TUI_EXIT','0')))

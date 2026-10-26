@@ -19,9 +19,6 @@
     "attachStatus": {
       "$ref": "#/$defs/AttachStatus"
     },
-    "sessionTraceRecord": {
-      "$ref": "#/$defs/SessionTraceRecord"
-    },
     "daemonInfo": {
       "$ref": "#/$defs/DaemonInfo"
     },
@@ -107,7 +104,6 @@
     "attachEndParams",
     "attachResult",
     "attachStatus",
-    "sessionTraceRecord",
     "daemonInfo",
     "spawnSpec",
     "agentRow",
@@ -283,45 +279,6 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
-    },
-    "SessionTraceRecord": {
-      "description": "Written by the thin Pi bridge; sessionFile comes from Pi's session manager.",
-      "type": "object",
-      "properties": {
-        "event": {
-          "$ref": "#/$defs/TraceEvent"
-        },
-        "at": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "sessionFile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "previousSessionFile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reason": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "event",
-        "at",
-        "reason"
-      ]
-    },
-    "TraceEvent": {
-      "type": "string",
-      "enum": [
-        "session_start",
-        "session_shutdown"
-      ]
     },
     "DaemonInfo": {
       "type": "object",

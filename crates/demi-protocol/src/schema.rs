@@ -1,10 +1,8 @@
 //! JSON Schema export. `schema/demi-protocol.schema.json` is generated from
-//! here and is the input for the bridge's TypeScript types.
+//! here; the M2 bridge's TypeScript types will be generated from it.
 
 use crate::agent::{AgentRow, SpawnSpec};
-use crate::attach::{
-    AttachBeginParams, AttachEndParams, AttachResult, AttachStatus, SessionTraceRecord,
-};
+use crate::attach::{AttachBeginParams, AttachEndParams, AttachResult, AttachStatus};
 use crate::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
     RespondParams, RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
@@ -26,7 +24,6 @@ struct DemiProtocol {
     attach_end_params: AttachEndParams,
     attach_result: AttachResult,
     attach_status: AttachStatus,
-    session_trace_record: SessionTraceRecord,
     daemon_info: DaemonInfo,
     spawn_spec: SpawnSpec,
     agent_row: AgentRow,

@@ -64,7 +64,7 @@ impl Config {
             .to_string_lossy()
             .into_owned();
         let paths = Paths::from_env()?;
-        let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.state, &paths.data)?;
+        let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
@@ -524,7 +524,7 @@ mod crash_tests {
 #[cfg(test)]
 mod history_tests {
     use super::*;
-    use demi_adapters::driver::{Drift, Driver, Launch};
+    use demi_adapters::driver::{Driver, Launch};
     use demi_protocol::agent::SessionRef;
     use demi_protocol::ids::Timestamp;
     use serde_json::json;
@@ -542,17 +542,11 @@ mod history_tests {
                 session_file: "/unused".into(),
             }
         }
-        fn session_dir(&self, _: &AgentId) -> PathBuf {
-            "/unused".into()
-        }
         fn argv(&self, _: &Launch) -> Result<Vec<String>> {
             panic!("unexpected launch")
         }
         fn driver(&self, _: AgentId, _: u32, _: PathBuf) -> Box<dyn Driver> {
             panic!("finished history replayed")
-        }
-        fn settle(&self, _: &Drift) -> (SessionRef, Option<String>) {
-            panic!("unexpected settle")
         }
         fn entry_tail(&self, _: &SessionRef) -> Option<String> {
             panic!("unexpected entry tail")

@@ -1,75 +1,41 @@
-//! Launching and driving `pi --mode rpc` (REFERENCE › Pi RPC), and settling
-//! session drift from the bridge's trace after an attach (DESIGN §8).
+//! Launching and driving `pi --mode rpc` (REFERENCE › Pi RPC).
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{HarnessId, SessionRef};
-use demi_protocol::attach::{SessionTraceRecord, TraceEvent};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
 
-use super::{Decoded, PiCodec, entry_tail, hydrate_entries, session_has_messages};
+use super::{Decoded, PiCodec, entry_tail, hydrate_entries};
 use crate::command::AgentCommand;
-use crate::driver::{Drift, Driver, Harness, Idle, Launch, Output};
-
-const BRIDGE: &str = include_str!("../../../../bridge/index.ts");
+use crate::driver::{Driver, Harness, Idle, Launch, Output};
 
 #[derive(Debug, Clone)]
 pub struct PiHarness {
     /// The Pi command; Demi appends `--mode rpc --session …`.
     pub command: Vec<String>,
-    /// An explicit bridge file; otherwise the embedded one is installed.
-    pub bridge: Option<PathBuf>,
-    /// Where the embedded bridge is installed.
-    pub state: PathBuf,
     /// Holds `pi-sessions/<agent>/`.
     pub data: PathBuf,
 }
 
 impl PiHarness {
-    /// `DEMI_PI_COMMAND` (a JSON string array) overrides `pi`;
-    /// `DEMI_BRIDGE_PATH` names an explicit bridge file.
-    pub fn from_env(state: &Path, data: &Path) -> Result<Self, String> {
+    /// `DEMI_PI_COMMAND` (a JSON string array) overrides `pi`.
+    pub fn from_env(data: &Path) -> Result<Self, String> {
         let command = match std::env::var("DEMI_PI_COMMAND") {
             Ok(s) => serde_json::from_str(&s).map_err(|e| format!("DEMI_PI_COMMAND: {e}"))?,
             Err(_) => vec!["pi".into()],
         };
         Ok(PiHarness {
             command,
-            bridge: std::env::var_os("DEMI_BRIDGE_PATH").map(PathBuf::from),
-            state: state.to_owned(),
             data: data.to_owned(),
         })
     }
 
-    fn bridge(&self) -> Result<PathBuf, String> {
-        if let Some(p) = &self.bridge {
-            if !p.is_file() || !p.is_absolute() {
-                return Err("DEMI_BRIDGE_PATH must name an absolute extension file".into());
-            }
-            return Ok(p.clone());
-        }
-        // Bundle the tiny hook in the binary. No source-tree or ~/.pi dependency.
-        let dir = self.state.join("bridge-v1");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod: {e}"))?;
-        let path = dir.join("index.ts");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(BRIDGE) {
-            let tmp = dir.join(format!("{}.{}.tmp", std::process::id(), unique()));
-            std::fs::write(&tmp, BRIDGE).map_err(|e| format!("bundle bridge: {e}"))?;
-            std::fs::rename(tmp, &path).map_err(|e| format!("install bridge: {e}"))?;
-        }
-        Ok(path)
+    /// Pi's `--session-dir` for one agent; never deleted automatically.
+    pub fn session_dir(&self, agent: &AgentId) -> PathBuf {
+        self.data.join("pi-sessions").join(&agent.0)
     }
-}
-
-fn unique() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
 }
 
 impl Harness for PiHarness {
@@ -81,11 +47,6 @@ impl Harness for PiHarness {
         SessionRef::Pi {
             session_file: self.session_dir(agent).join(format!("{agent}.jsonl")),
         }
-    }
-
-    /// Pi's `--session-dir` for one agent; never deleted automatically.
-    fn session_dir(&self, agent: &AgentId) -> PathBuf {
-        self.data.join("pi-sessions").join(&agent.0)
     }
 
     /// The same flags for every Pi launch Demi makes, headless or attached.
@@ -104,8 +65,6 @@ impl Harness for PiHarness {
             session_file.to_string_lossy().into_owned(),
             "--session-dir".into(),
             self.session_dir(l.agent).to_string_lossy().into_owned(),
-            "--extension".into(),
-            self.bridge()?.to_string_lossy().into_owned(),
         ]);
         if let Some(m) = l.model {
             argv.extend(["--model".into(), m.into()]);
@@ -123,10 +82,6 @@ impl Harness for PiHarness {
             cwd,
             hydrating: None,
         })
-    }
-
-    fn settle(&self, d: &Drift) -> (SessionRef, Option<String>) {
-        settle(d)
     }
 
     fn entry_tail(&self, session: &SessionRef) -> Option<String> {
@@ -274,102 +229,22 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Trace includes switches outside Demi's session dir. Skip unsaved /new starts
-/// in favor of the last saved start, not necessarily the original reference.
-/// Malformed/torn tail is ignored.
-fn settle(d: &Drift) -> (SessionRef, Option<String>) {
-    let trace = std::fs::read_to_string(d.trace).unwrap_or_default();
-    let mut skipped_unsaved = false;
-    for r in trace
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str::<SessionTraceRecord>(l).ok())
-        .filter(|r| r.event == TraceEvent::SessionStart)
-    {
-        let Some(path) = r.session_file.filter(|p| p.is_absolute() && p.is_file()) else {
-            skipped_unsaved = true;
-            continue;
-        };
-        let s = SessionRef::Pi { session_file: path };
-        let mut note =
-            (s != *d.original).then(|| format!("session changed while attached: {}", r.reason));
-        if skipped_unsaved {
-            let warning = "latest attached session was not saved; keeping last saved session";
-            note = Some(match note {
-                Some(n) => format!("{n}; {warning}"),
-                None => warning.into(),
-            });
-        }
-        return (s, note);
-    }
-    if skipped_unsaved {
-        return (
-            d.original.clone(),
-            Some("attached session was not saved; keeping previous session".into()),
-        );
-    }
-    // Missing trace: bounded fallback inside the original agent's session dir.
-    let newest = std::fs::read_dir(d.session_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                return None;
-            }
-            let modified = e
-                .metadata()
-                .ok()?
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_millis();
-            if modified < u128::from(d.since.0) {
-                return None;
-            }
-            let bytes = std::fs::read(&p).ok()?;
-            session_has_messages(&bytes).then_some((modified, p))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if let Some((_, p)) = newest {
-        return (
-            SessionRef::Pi { session_file: p },
-            Some(
-                "no session trace; selected newest saved session (outside-dir drift unknown)"
-                    .into(),
-            ),
-        );
-    }
-    (
-        d.original.clone(),
-        Some("no session trace; keeping previous session (drift may be unknown)".into()),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::command::SendMode;
 
     fn harness(dir: &Path) -> PiHarness {
-        let bridge = dir.join("bridge.ts");
         PiHarness {
             command: vec!["pi".into()],
-            bridge: Some(bridge),
-            state: dir.join("state"),
             data: dir.join("data"),
         }
     }
 
     #[test]
     fn argv_keeps_the_session_inside_the_agents_dir() {
-        let dir = std::env::temp_dir().join(format!("demi-pi-argv-{}", unique()));
+        let dir = std::env::temp_dir().join(format!("demi-pi-argv-{}", std::process::id()));
         let h = harness(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(h.bridge.as_ref().unwrap(), "").unwrap();
         let agent = AgentId::from("a");
         let session = h.new_session(&agent);
         let launch = |headless| Launch {
@@ -384,6 +259,7 @@ mod tests {
         assert_eq!(argv[..3], ["pi", "--mode", "rpc"]);
         assert!(argv.contains(&sessions.join("a.jsonl").to_string_lossy().into_owned()));
         assert!(argv.ends_with(&["--model".into(), "m".into()]));
+        assert!(!argv.contains(&"--extension".into()));
         assert!(sessions.is_dir());
         assert!(!h.argv(&launch(false)).unwrap().contains(&"rpc".into()));
         std::fs::remove_dir_all(dir).unwrap();

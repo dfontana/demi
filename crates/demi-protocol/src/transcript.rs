@@ -85,8 +85,8 @@ impl Transcript {
     }
 
     /// Installs entries already coalesced (a `transcript.get` page) as they
-    /// are. A key can repeat (a session shown again after a "new session"
-    /// marker); later updates merge into its last occurrence.
+    /// are, never re-coalescing them. If a key repeats, later updates merge
+    /// into its last occurrence.
     pub fn from_entries(entries: Vec<TranscriptEntry>) -> Transcript {
         let mut t = Transcript {
             entries,
@@ -245,8 +245,8 @@ mod tests {
         assert_eq!(c.status, CompactionStatus::Completed);
     }
 
-    /// A page can repeat a key (a session shown again after a "new session"
-    /// marker): it installs as is, and later chunks merge into the last copy.
+    /// A page that repeats a key installs as is, and later chunks merge into
+    /// the last copy.
     #[test]
     fn pages_with_repeated_keys_install_and_prepend_unchanged() {
         let page = |texts: &[(&str, &str)]| {

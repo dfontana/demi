@@ -474,8 +474,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-assert '--extension' in args and pathlib.Path(args[args.index('--extension')+1]).is_file()
-session=pathlib.Path(args[args.index('--session')+1])
+assert '--extension' not in args
 if '--mode' in args:
     child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     lock=threading.Lock()
@@ -491,11 +490,9 @@ if '--mode' in args:
 else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
-    trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
-    with open(trace.parent/'shim.lock','a') as f:
+    with open(home/'state/demi/agents'/ident/'shim.lock','a') as f:
         try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('demi attach-exec must hold shim.lock')
         except BlockingIOError: pass
-    with open(trace,'a') as f: f.write(json.dumps({'event':'session_start','at':int(time.time()*1000),'sessionFile':str(session),'previousSessionFile':str(session),'reason':'new'})+'\n')
     while not (home/('finish-'+ident)).exists(): time.sleep(.025)
 "#;
 

@@ -126,7 +126,7 @@ All accepted as written except **D, F, J, R**, which the owner changed (marked).
 - **X. Paths:** `etcetera`'s XDG strategy on both OSes; one short socket per shim at `/tmp/demi-$UID/s/<id>.sock`; zmx sessions in Demi's own `ZMX_DIR` (`/tmp/demi-$UID/zmx`), so they don't show in your plain `zmx list`.
 - **Y. Rendering:** no vendoring. S5b's exact-pinned proposal is `tui-markdown 0.3.12` (default features off), `pulldown-cmark 0.13.5`, `syntect 5.3.0` + `two-face 0.5.2+bat-0.26.1`, `similar 3.2.0`, `merman 0.9.2`, `unicode-width 0.2.2` and `unicode-segmentation 1.13.3`; `ratatui 0.30.2` core. `demi-render` has no tokio/crossterm dependency. `tui-markdown` is experimental but accepted (Q33); see [S5b](../spikes/s5b-render-pinned/RESULT.md). Streaming re-renders the full document with a conservative stable prefix; there is no tail-only cache. Demi wraps tool output.
 - **Z. Highlighting:** decided by the owner (Q32): pure-Rust `fancy`; pre-warm common grammars off the UI thread and list the grammars two-face excludes.
-- **AA. Session-trace hook:** M1 ships the first piece of `demi-bridge`, a tiny Pi hook that records session switches while attached.
+- **AA. Session-trace hook:** M1 ships the first piece of `demi-bridge`, a tiny Pi hook that records session switches while attached. *Superseded by §0c (Round 7 revision): removed in ticket 25.*
 
 ## Angles you didn't ask about (sanity-check)
 
