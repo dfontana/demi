@@ -6,5 +6,7 @@ mod app;
 mod terminal;
 mod worker;
 
-pub use app::{ActionJob, ForegroundAction, Host, HostAction, Snapshot, Subscription, run};
+pub use app::{
+    ActionJob, ForegroundAction, Host, HostAction, Snapshot, Subscription, resume_all_order, run,
+};
 pub use terminal::with_terminal_suspended;

@@ -471,6 +471,21 @@ impl Host for FakeHost {
         self.events.send("interrupt").unwrap();
         Ok(Vec::new())
     }
+    fn stop(&mut self, _: &AgentId, mode: StopMode) -> Result<Lifecycle, String> {
+        self.events.send("stop").unwrap();
+        Ok(match mode {
+            StopMode::Park => Lifecycle::Parked,
+            StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
+        })
+    }
+    fn resume(&mut self, id: &AgentId) -> Result<(), String> {
+        self.events.send("resume").unwrap();
+        if id.0 == "agent-b" {
+            Err("the agent is running".into())
+        } else {
+            Ok(())
+        }
+    }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
         Ok(())
     }
@@ -1494,4 +1509,110 @@ fn full_screen_uses_the_terminal_background_and_palette() {
             cell.symbol()
         );
     }
+}
+
+#[test]
+fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
+    let (events, rx) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        snapshot_gate: None,
+        send_gate: None,
+        send_error: false,
+        notes: None,
+    })
+    .unwrap();
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('x'));
+    assert!(app.status.starts_with("Kill agent-a? "), "{}", app.status);
+    assert!(screen(&mut app, 120, 10).contains("y confirms"));
+    app.key(key('n'));
+    assert_eq!(app.status, "Kill agent-a cancelled");
+    assert!(!app.mutation_pending && app.pending.is_none());
+
+    // ctrl+c, a click and a paste each cancel; ctrl+c does not interrupt.
+    let arm = |app: &mut App| {
+        app.key(key(' '));
+        app.key(key('x'));
+        assert!(app.kill_armed());
+    };
+    arm(&mut app);
+    app.key(ctrl('c'));
+    assert_eq!(app.status, "Kill agent-a cancelled");
+    assert!(app.pending.is_none());
+    arm(&mut app);
+    app.mouse(MouseEventKind::ScrollDown, 0, 0);
+    assert_eq!(app.status, "Kill agent-a cancelled");
+    arm(&mut app);
+    app.paste("y");
+    assert_eq!(app.status, "Kill agent-a cancelled");
+    // Another message replaced the prompt: a later y is not a kill.
+    arm(&mut app);
+    app.status = "Connected".into();
+    app.key(key('y'));
+    assert!(app.confirm_kill.is_none() && app.pending.is_none());
+
+    app.key(key(' '));
+    app.key(key('x'));
+    app.key(key('y'));
+    pump_until(&mut app, &worker, |a| a.status == "Killed agent-a");
+    app.agents[0].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
+    app.key(key(' '));
+    app.key(key('x'));
+    app.key(key('y'));
+    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    assert!(
+        app.status
+            .starts_with("Kill agent-a changed nothing: it is stopped"),
+        "{}",
+        app.status
+    );
+    app.agents[0].lifecycle = Lifecycle::Running;
+    app.mutation_pending = true;
+    app.key(key(' '));
+    app.key(key('s'));
+    assert_eq!(app.status, "Another action is in progress; try again");
+    app.mutation_pending = false;
+    app.key(key(' '));
+    app.key(key('s'));
+    assert_eq!(app.status, "Parking agent-a…");
+    pump_until(&mut app, &worker, |a| a.status == "Parked agent-a");
+    assert_eq!(rx.try_iter().filter(|e| *e == "stop").count(), 3);
+    assert!(!rx.try_iter().any(|e| e == "interrupt"));
+
+    let interrupted = |id: &str, at: u64| {
+        let mut r = row(id);
+        r.lifecycle = Lifecycle::Interrupted { reason: None };
+        r.last_activity = serde_json::from_value(json!({"at": at, "summary": "x"})).unwrap();
+        r
+    };
+    let mut director = interrupted("agent-d", 0);
+    director.role = Role::Director;
+    app.agents = vec![
+        interrupted("agent-a", 1),
+        interrupted("agent-b", 5),
+        row("agent-c"),
+        director,
+    ];
+    let order: Vec<String> = resume_all_order(&app.agents)
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    assert_eq!(order, ["agent-d", "agent-b", "agent-a"]);
+    app.key(key(' '));
+    app.key(ctrl('r'));
+    assert_eq!(app.status, "Resuming 3 interrupted agent(s)…");
+    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    assert_eq!(
+        app.status,
+        "Resumed 2 of 3 interrupted agents; refused: agent-b: the agent is running"
+    );
+
+    app.agents = vec![row("agent-a")];
+    app.key(key(' '));
+    app.key(ctrl('r'));
+    assert_eq!(app.status, "No interrupted agents to resume");
+    assert!(app.pending.is_none());
 }

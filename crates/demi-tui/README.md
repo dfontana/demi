@@ -22,6 +22,19 @@ while an attach waits; the persisted lease intent stays `releasing`, and the
 TUI prints after exit what happens next and that `demi attach <agent>` reaches
 the same lease (see `crates/demi-daemon/ATTACH.md`).
 
+## Lifecycle keys (ticket 21)
+
+From the tree or transcript pane, `space s` parks the selected agent,
+`space x` kills it after a `y` confirmation (any other key cancels), `space R`
+resumes it, and `space ctrl+r` resumes every `interrupted` agent (directors
+first, then workers by most recent activity; `resume_all_order`, shared with
+`demi resume --all`). They call the host's `stop`/`resume`, i.e. the daemon's
+`agents.stop`/`agents.resume`, one at a time like other mutations, and are
+never retried or run automatically. The status line reports the outcome:
+`Parked w1`, `Killed w1`, `Resumed w1`, a daemon refusal (`Resume w1 refused:
+the agent is running`), a stop that changed nothing (`Park w1 changed nothing:
+it is attached`), or how many of a Resume all were refused and why.
+
 ## Current behavior and boundaries
 
 - Default `demi` and explicit `demi tui` open the UI. `q` quits only the UI.

@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
-use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::agent::Lifecycle;
+use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -31,6 +32,14 @@ pub(crate) enum Work {
         revision: u64,
     },
     Interrupt(AgentId),
+    /// `before`: the lifecycle the UI showed, to tell a no-op stop apart.
+    Stop {
+        id: AgentId,
+        mode: StopMode,
+        before: Option<Lifecycle>,
+    },
+    /// Resume each agent in order; a refusal does not stop the rest.
+    Resume(Vec<AgentId>),
     Respond {
         id: RequestId,
         response: InteractionResponse,
@@ -62,6 +71,14 @@ pub(crate) enum Completion {
         revision: u64,
         result: Result<(), String>,
     },
+    /// The agent's lifecycle after the stop.
+    Stopped {
+        id: AgentId,
+        mode: StopMode,
+        before: Option<Lifecycle>,
+        result: Result<Lifecycle, String>,
+    },
+    Resumed(Vec<(AgentId, Result<(), String>)>),
     Action(Result<Box<dyn ActionJob>, String>),
 }
 
@@ -108,6 +125,20 @@ impl Worker {
                             result: host.interrupt(&id),
                             id,
                         },
+                        Work::Stop { id, mode, before } => Completion::Stopped {
+                            result: host.stop(&id, mode),
+                            id,
+                            mode,
+                            before,
+                        },
+                        Work::Resume(ids) => Completion::Resumed(
+                            ids.into_iter()
+                                .map(|id| {
+                                    let result = host.resume(&id);
+                                    (id, result)
+                                })
+                                .collect(),
+                        ),
                         Work::Respond {
                             id,
                             response,

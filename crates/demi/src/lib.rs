@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
-use demi_protocol::daemon::{InterruptResult, Notification, SendMode};
+use demi_protocol::daemon::{AgentDetail, InterruptResult, Notification, SendMode, StopMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -65,7 +65,13 @@ enum Cmd {
     },
     /// Relaunch a stopped agent; one cut off mid-turn is told to re-check
     /// its state and continue.
-    Resume { agent: String },
+    #[command(group = clap::ArgGroup::new("which").required(true).args(["agent", "all"]))]
+    Resume {
+        agent: Option<String>,
+        /// Resume every interrupted agent (directors first).
+        #[arg(long)]
+        all: bool,
+    },
     /// Show an agent's whole transcript.
     Show { agent: String },
     /// Remove a stopped agent and its Demi logs, freeing its name.
@@ -269,6 +275,18 @@ impl demi_tui::Host for TuiHost {
             serde_json::from_value(self.rpc("agents.interrupt", json!({"id": id}))?)
                 .map_err(|e| format!("decode interrupt: {e}"))?;
         Ok(r.cleared)
+    }
+
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle> {
+        self.rpc("agents.stop", json!({"id": id, "mode": mode}))?;
+        let now: AgentDetail = serde_json::from_value(self.rpc("agents.get", json!({"id": id}))?)
+            .map_err(|e| format!("decode agent: {e}"))?;
+        Ok(now.row.lifecycle)
+    }
+
+    fn resume(&mut self, id: &AgentId) -> Result<()> {
+        self.rpc("agents.resume", json!({"id": id}))?;
+        Ok(())
     }
 
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
@@ -524,10 +542,33 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             let now = resolve(c, &a.id.0)?;
             println!("{}: {}", a.name, lifecycle(&now.lifecycle));
         }
-        Cmd::Resume { agent } => {
+        Cmd::Resume {
+            agent: Some(agent), ..
+        } => {
             let a = resolve(c, &agent)?;
             c.call("agents.resume", json!({"id": a.id}))?;
             println!("{}: resumed", a.name);
+        }
+        Cmd::Resume { agent: None, .. } => {
+            let rows = rows(c)?;
+            let ids = demi_tui::resume_all_order(&rows);
+            if ids.is_empty() {
+                println!("no interrupted agents");
+            }
+            let mut refused = 0;
+            for id in &ids {
+                let name = rows.iter().find(|r| &r.id == id).map_or("?", |r| &r.name);
+                match c.call("agents.resume", json!({"id": id})) {
+                    Ok(_) => println!("{name}: resumed"),
+                    Err(e) => {
+                        refused += 1;
+                        eprintln!("{name}: not resumed: {e}");
+                    }
+                }
+            }
+            if refused > 0 {
+                return Err(format!("{refused} of {} agents not resumed", ids.len()));
+            }
         }
         Cmd::Remove {
             agent,

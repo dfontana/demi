@@ -756,3 +756,139 @@ if b'\x1b[?1049l' not in buf:
         "base contents\n"
     );
 }
+
+#[test]
+fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
+    let world = World::new();
+    for _ in 0..4 {
+        world.ok(&["dispatch", "hi"]);
+    }
+    let end = Instant::now() + WAIT;
+    while !world
+        .rows()
+        .iter()
+        .all(|r| r["lifecycle"]["state"] == "running" && r["status"] == "idle")
+    {
+        assert!(
+            Instant::now() < end,
+            "agents never idle: {:?}",
+            world.rows()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A tiny screen model (cursor moves and text only): ratatui writes only
+    // changed cells, so the raw byte stream never holds whole status lines.
+    let driver = r#"
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+binary = os.environ['DEMI_BIN']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 140, 0, 0))
+grid, cur, pending = {}, [0, 0], ''
+token = re.compile(r'\x1b\[([0-9;?<>=]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.|[^\x1b]', re.S)
+def feed(text):
+    global pending
+    text = pending + text
+    pos = 0
+    for m in token.finditer(text):
+        if m.start() != pos: break
+        if m.group(0).startswith('\x1b') and m.end() == len(text) and not m.group(2): break
+        pos = m.end()
+        if m.group(2) == 'H':
+            parts = [int(p) if p.isdigit() else 1 for p in (m.group(1) or '1;1').split(';')] + [1]
+            cur[0], cur[1] = parts[0] - 1, parts[1] - 1
+        elif m.group(2) == 'J' and m.group(1) == '2':
+            grid.clear()
+        elif not m.group(0).startswith('\x1b') and m.group(0) not in '\r\n':
+            grid[(cur[0], cur[1])] = m.group(0)
+            cur[1] += 1
+    pending = text[pos:]
+decoder = __import__('codecs').getincrementaldecoder('utf-8')('replace')
+def screen():
+    return '\n'.join(''.join(grid.get((r, c), ' ') for c in range(140)) for r in range(28))
+def pump(t):
+    ready, _, _ = select.select([fd], [], [], t)
+    if ready:
+        data = os.read(fd, 65536)
+        if not data: raise SystemExit('TUI exited early')
+        feed(decoder.decode(data))
+def fail(why):
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print(why + '\n' + screen(), file=sys.stderr)
+    sys.exit(2)
+def wait_screen(text, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pump(.05)
+        if text in screen(): return
+    fail('never showed %r' % text)
+def rows():
+    out = subprocess.run([binary, 'ls', '--json'], capture_output=True, text=True).stdout
+    return {r['name']: r for r in json.loads(out)}
+def wait_state(name, state, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        r = rows()[name]
+        if r['lifecycle']['state'] == state and (state != 'running' or r['status'] == 'idle'): return
+        pump(.1)
+    fail('%s never %s: %r' % (name, state, rows()[name]))
+def crash(name):
+    id = rows()[name]['id']
+    out = subprocess.run(['pgrep', '-f', '^[^ ]+ fake-pi --mode rpc --session .*' + id], capture_output=True, text=True).stdout
+    os.kill(int(out.split()[0]), signal.SIGKILL)
+    wait_state(name, 'interrupted')
+wait_screen('w4')
+os.write(fd, b' s')
+wait_state('w1', 'parked')
+wait_screen('Parked w1')
+os.write(fd, b'j x')
+wait_screen('Kill w2? It ends the process now. y confirms')
+os.write(fd, b'n')
+wait_screen('Kill w2 cancelled')
+if rows()['w2']['lifecycle']['state'] != 'running': fail('cancelled kill stopped w2')
+os.write(fd, b' xy')
+wait_state('w2', 'stopped')
+wait_screen('Killed w2')
+os.write(fd, b'k xy')
+wait_state('w1', 'stopped')
+wait_screen('Killed w1')
+crash('w3')
+crash('w4')
+os.write(fd, b'jj R')
+wait_state('w3', 'running')
+wait_screen('Resumed w3')
+os.write(fd, b' R')
+wait_screen('Resume w3 refused: ')
+crash('w3')
+os.write(fd, b' \x12')
+wait_state('w3', 'running')
+wait_state('w4', 'running')
+wait_screen('Resumed all 2 interrupted agents')
+if rows()['w1']['lifecycle']['state'] != 'stopped': fail('resume all touched a stopped agent')
+os.write(fd, b'q')
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    got, status = os.waitpid(pid, os.WNOHANG)
+    if got == pid:
+        sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 4)
+    try: pump(.1)
+    except (OSError, SystemExit): time.sleep(.05)
+fail('TUI did not exit after q')
+"#;
+    let out = world
+        .cmd("python3")
+        .arg("-c")
+        .arg(driver)
+        .env("DEMI_BIN", BIN)
+        .output()
+        .expect("python3 with stdlib pty is required for this test");
+    assert!(
+        out.status.success(),
+        "PTY driver failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

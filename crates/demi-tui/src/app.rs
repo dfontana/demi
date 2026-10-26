@@ -11,7 +11,7 @@ use crossterm::event::{
 use demi_editor::widget::EditorView;
 use demi_editor::{Editor, Key, KeyCode, Outcome, SubmitKind};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle, Role, RunStatus};
-use demi_protocol::daemon::{Notification, SendMode};
+use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -78,6 +78,10 @@ pub trait Host {
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
     /// Returns the queued messages the interrupt cleared (Default V).
     fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    /// Park or kill; returns the agent's lifecycle afterwards, since stopping
+    /// an agent that isn't running may change nothing.
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
+    fn resume(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
@@ -189,6 +193,9 @@ struct App {
     interrupt_during_attach: bool,
     dirty: bool,
     leader: bool,
+    /// A kill waiting for `y`, and the prompt asking for it. Any other key,
+    /// a click, a paste, or another status message cancels it.
+    confirm_kill: Option<(AgentId, String)>,
     help: bool,
     /// Open requests already seen; `None` until the first snapshot, so
     /// questions that were open at startup do not ring.
@@ -246,6 +253,7 @@ impl Default for App {
             interrupt_during_attach: false,
             dirty: true,
             leader: false,
+            confirm_kill: None,
             help: false,
             known_requests: None,
             bell: false,
@@ -708,14 +716,23 @@ impl App {
         }
     }
 
-    fn queue(&mut self, work: Work) {
+    fn queue(&mut self, work: Work) -> bool {
         if self.mutation_pending {
             self.status = "Action pending; not sent again. Draft retained.".into();
-            return;
+            return false;
         }
         self.pending = Some(work);
         self.mutation_pending = true;
         self.status = "Action pending; draft retained until confirmed".into();
+        true
+    }
+
+    fn queue_lifecycle(&mut self, work: Work, status: String) {
+        if self.mutation_pending {
+            self.status = "Another action is in progress; try again".into();
+        } else if self.queue(work) {
+            self.status = status;
+        }
     }
 
     fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
@@ -899,6 +916,60 @@ impl App {
                     ))),
                 }
             }
+            Completion::Stopped {
+                id,
+                mode,
+                before,
+                result,
+            } => {
+                self.mutation_pending = false;
+                let name = self.agent_name(&id);
+                let verb = match mode {
+                    StopMode::Park => "Park",
+                    StopMode::Kill => "Kill",
+                };
+                self.status = match (mode, result) {
+                    (_, Err(error)) => format!("{verb} {name} refused: {error}"),
+                    (_, Ok(now)) if before.as_ref() == Some(&now) => format!(
+                        "{verb} {name} changed nothing: it is {}",
+                        lifecycle_name(&now)
+                    ),
+                    (StopMode::Park, Ok(Lifecycle::Parked)) => format!("Parked {name}"),
+                    (StopMode::Kill, Ok(Lifecycle::Stopped(_))) => format!("Killed {name}"),
+                    (_, Ok(now)) => format!(
+                        "{verb} {name} changed nothing: it is {}",
+                        lifecycle_name(&now)
+                    ),
+                };
+                self.dirty = true;
+            }
+            Completion::Resumed(results) => {
+                self.mutation_pending = false;
+                let failed: Vec<String> = results
+                    .iter()
+                    .filter_map(|(id, r)| {
+                        r.as_ref()
+                            .err()
+                            .map(|e| format!("{}: {e}", self.agent_name(id)))
+                    })
+                    .collect();
+                self.status = match results.as_slice() {
+                    [(id, Ok(()))] => format!("Resumed {}", self.agent_name(id)),
+                    [(id, Err(error))] => {
+                        format!("Resume {} refused: {error}", self.agent_name(id))
+                    }
+                    _ if failed.is_empty() => {
+                        format!("Resumed all {} interrupted agents", results.len())
+                    }
+                    _ => format!(
+                        "Resumed {} of {} interrupted agents; refused: {}",
+                        results.len() - failed.len(),
+                        results.len(),
+                        failed.join("; ")
+                    ),
+                };
+                self.dirty = true;
+            }
             Completion::Action(result) => match result.and_then(spawn_action) {
                 Ok(events) => {
                     if let Some(pending) = &mut self.action {
@@ -1000,6 +1071,17 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
         self.sync_editor_agent();
+        if self.kill_armed() {
+            if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
+                let (id, _) = self.confirm_kill.take().expect("armed");
+                let name = self.agent_name(&id);
+                let work = self.stop_work(id, StopMode::Kill);
+                self.queue_lifecycle(work, format!("Killing {name}…"));
+            } else {
+                self.cancel_kill();
+            }
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
         {
             let target = if self.focus == Focus::Inbox {
@@ -1058,7 +1140,9 @@ impl App {
             CrosstermKeyCode::BackTab => self.cycle_focus(true),
             CrosstermKeyCode::Char(' ') => {
                 self.leader = true;
-                self.status = "Leader: a attach · r inbox · ? help".into();
+                self.status =
+                    "Leader: a attach · r inbox · s park · x kill · R resume · ctrl+r resume all · ? help"
+                        .into();
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
@@ -1070,6 +1154,41 @@ impl App {
     }
 
     fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == CrosstermKeyCode::Char('r') {
+                self.resume_all();
+            } else {
+                self.status = "Unknown leader key".into();
+            }
+            return None;
+        }
+        let selected = self.selected.clone();
+        match (key.code, selected) {
+            (CrosstermKeyCode::Char('s' | 'x' | 'R'), None) => {
+                self.status = "No agent selected".into();
+                return None;
+            }
+            (CrosstermKeyCode::Char('s'), Some(id)) => {
+                let status = format!("Parking {}…", self.agent_name(&id));
+                let work = self.stop_work(id, StopMode::Park);
+                self.queue_lifecycle(work, status);
+                return None;
+            }
+            (CrosstermKeyCode::Char('x'), Some(id)) => {
+                self.status = format!(
+                    "Kill {}? It ends the process now. y confirms; any other key cancels",
+                    self.agent_name(&id)
+                );
+                self.confirm_kill = Some((id, self.status.clone()));
+                return None;
+            }
+            (CrosstermKeyCode::Char('R'), Some(id)) => {
+                let status = format!("Resuming {}…", self.agent_name(&id));
+                self.queue_lifecycle(Work::Resume(vec![id]), status);
+                return None;
+            }
+            _ => {}
+        }
         match key.code {
             CrosstermKeyCode::Char('a') => {
                 self.selected.clone().map(HostAction::Attach).or_else(|| {
@@ -1095,6 +1214,47 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Whether a kill still waits for `y`. Any other status message
+    /// replaced the prompt, so the owner no longer sees it: disarm.
+    fn kill_armed(&mut self) -> bool {
+        match &self.confirm_kill {
+            Some((_, prompt)) if *prompt == self.status => true,
+            Some(_) => {
+                self.confirm_kill = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn cancel_kill(&mut self) {
+        if self.kill_armed() {
+            let (id, _) = self.confirm_kill.take().expect("armed");
+            self.status = format!("Kill {} cancelled", self.agent_name(&id));
+            self.dirty = true;
+        }
+    }
+
+    fn stop_work(&self, id: AgentId, mode: StopMode) -> Work {
+        let before = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.lifecycle.clone());
+        Work::Stop { id, mode, before }
+    }
+
+    /// Resume every `interrupted` agent; only ever on the owner's request.
+    fn resume_all(&mut self) {
+        let ids = resume_all_order(&self.agents);
+        if ids.is_empty() {
+            self.status = "No interrupted agents to resume".into();
+            return;
+        }
+        let status = format!("Resuming {} interrupted agent(s)…", ids.len());
+        self.queue_lifecycle(Work::Resume(ids), status);
     }
 
     fn tree_key(&mut self, key: KeyEvent) -> Option<HostAction> {
@@ -1187,6 +1347,10 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.kill_armed() {
+            self.cancel_kill();
+            return;
+        }
         self.sync_editor_agent();
         if self.help {
             return;
@@ -1201,6 +1365,10 @@ impl App {
     }
 
     fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        if self.kill_armed() {
+            self.cancel_kill();
+            return;
+        }
         if self.help {
             return;
         }
@@ -2480,6 +2648,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("space a", "attach to own TUI"),
             ("space r", "inbox"),
             ("space d", "dispatch from terminal"),
+            ("space s", "park agent"),
+            ("space x", "kill agent (confirms)"),
+            ("space R", "resume agent"),
+            ("space ctrl+r", "resume all interrupted"),
             ("q", "quit (agents pane)"),
         ],
     ),
@@ -2555,6 +2727,22 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect) {
     for (area, lines) in columns.iter().zip(lines) {
         frame.render_widget(Paragraph::new(lines), *area);
     }
+}
+
+/// The `interrupted` agents in Resume-all order (DESIGN §4): directors
+/// first, then workers by most recent activity.
+pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
+    let mut rows: Vec<&AgentRow> = rows
+        .iter()
+        .filter(|r| matches!(r.lifecycle, Lifecycle::Interrupted { .. }))
+        .collect();
+    rows.sort_by_key(|r| {
+        (
+            r.role != Role::Director,
+            std::cmp::Reverse(r.last_activity.as_ref().map(|a| a.at)),
+        )
+    });
+    rows.into_iter().map(|r| r.id.clone()).collect()
 }
 
 fn status_style(status: RunStatus) -> Style {

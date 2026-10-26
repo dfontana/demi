@@ -308,3 +308,50 @@ fn interrupt_prints_the_cleared_queue_and_ls_shows_why_an_agent_crashed() {
     // Stopping an agent that is not running says what it is, not "parked".
     assert_eq!(w.ok(&["stop", "w1"]), "w1: interrupted\n");
 }
+
+fn kill_pi(w: &World, name: &str) {
+    let id = w.row(name)["id"].as_str().unwrap().to_owned();
+    let pgrep = Command::new("pgrep")
+        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8(pgrep.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    w.until(name, "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+}
+
+#[test]
+fn resume_all_relaunches_only_interrupted_agents() {
+    let w = World::new();
+    for _ in 0..3 {
+        w.ok(&["dispatch", "hi"]);
+    }
+    for name in ["w1", "w2", "w3"] {
+        w.idle(name);
+    }
+    w.ok(&["stop", "w2"]);
+    kill_pi(&w, "w1");
+    kill_pi(&w, "w3");
+
+    let bare = w.demi(&["resume"]);
+    assert!(!bare.status.success(), "an agent or --all");
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("--all"));
+    assert!(!w.demi(&["resume", "w1", "--all"]).status.success());
+    let mut out: Vec<String> = w
+        .ok(&["resume", "--all"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    assert_eq!(out, ["w1: resumed", "w3: resumed"]);
+    w.idle("w1");
+    w.idle("w3");
+    assert_eq!(w.row("w2")["lifecycle"]["state"], "parked");
+    assert_eq!(w.ok(&["resume", "--all"]), "no interrupted agents\n");
+}

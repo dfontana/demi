@@ -1220,7 +1220,8 @@ impl Actor {
 
     async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
         if self.conn.is_none() {
-            // Killing a parked agent ends it for good: it won't be resumed.
+            // Killing a parked agent marks it stopped. A later `send` or
+            // `resume` still relaunches it.
             if mode == StopMode::Kill
                 && self
                     .record()
