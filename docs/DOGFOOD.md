@@ -46,7 +46,7 @@ With a separate worker busy, put the machine to sleep and wake it; inspect `demi
 
 ## Real-Mac check (Q28, last)
 
-Same setup on the Mac. Nothing in Demi has run on macOS yet; the implemented CI macOS lane has not run, and cross-checks for crates using SQLite or the Helix grammar bindings can't be done from Linux. This real-Mac check is required last. Run, in order, stopping at the first failure:
+Same setup on the Mac. Nothing in Demi has run on macOS yet (there is no CI), and cross-checks for crates using SQLite or the Helix grammar bindings can't be done from Linux. This real-Mac check is required last. Run, in order, stopping at the first failure:
 
 1. `cargo test --workspace --locked` (needs Python 3 for the PTY tests). Report failures with output.
 2. The Linux run's steps 1, 2, 4 and 6, short tasks only. Watch especially: daemon start and the socket under `/tmp`; flock behaviour; zmx attach and the exit watch; terminal restore after attach and `$EDITOR`; kitty keyboard handling.

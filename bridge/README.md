@@ -14,8 +14,8 @@ npm test                      # Node >=22.18 (native TypeScript stripping)
 ```
 
 `BRIDGE_NODE_MODULES` can point to installed TypeScript 5.9.3 and @types/node
-24.12.4 instead of installing dev tools. CI installs the pinned Pi 1.2.0 package
-for its host declarations only. Tests use fake callbacks and temporary files;
+24.12.4 instead of installing dev tools. The typecheck needs the pinned Pi 1.2.0 package
+for its host declarations only (`PI_PACKAGE` points at an installed copy). Tests use fake callbacks and temporary files;
 no credentials/network/Pi process. Types in `generated.ts` are generated from
 `schema/demi-protocol.schema.json`, never hand-maintained.
 

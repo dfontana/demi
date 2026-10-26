@@ -2,6 +2,18 @@
 
 Only decisions that are yours to make: preference, policy, authorization or scope. Reply by number ("Q23: a") inline or in chat; answers get folded into DESIGN.md. Engineering choices we'll make ourselves are listed under **Defaults**; object to any by its letter. The Defaults were reviewed one by one on 2026-10-24. Evidence for Round 2 is in the spike results (`spikes/*/RESULT.md`) and [REFERENCE.md](REFERENCE.md).
 
+## 0c. Round 7 answered in chat 2026-10-25 (pre-run scope; folded into M1.md tickets 21–24)
+
+- **TUI lifecycle controls:** build park, kill and resume (and Resume all) in the TUI before the owner runs (ticket 21).
+- **Pi RPC framing:** build the 8 MiB record cap and oversized `agent_end` handling (ticket 22).
+- **Version warnings: dropped.** No untested-harness-version warning and no shim version check. This reverses Default P's warning; unknown records still decode as `raw`.
+- **Spawn profile/MCP/limits:** these fields are M2 scope. Until M2, a spawn that sets `profile`, `mcp` or `limits` is **rejected** with an error naming the field, rather than silently ignored (ticket 23).
+- **Budgets:** measure first-paint and sustained-streaming once with the fake harness and record the numbers; no new machinery (ticket 24).
+- **CI: out of scope.** The GitHub Actions workflow is removed. The real-Mac check (Q28) is the only macOS evidence.
+- **Resume-after-crash-mid-dialog fixture (gap 27):** not needed; the dogfood check covers it.
+- **Session switch while attached:** keep the earlier history and insert a "new session" marker, then show the new session (ticket 23).
+- **Transcript while attached:** paused is fine. Demi does not need to update its view while the owner is attached; it catches up on detach/exit. Live session-file tailing (§8) is dropped, not deferred.
+
 ## 0b. Round 6 answered in chat 2026-10-25 (M1 design audit; folded into M1.md tickets 14–20)
 
 The audit reports are in [audit-m1/](audit-m1/). The owner's calls:
@@ -103,7 +115,7 @@ All accepted as written except **D, F, J, R**, which the owner changed (marked).
 - **M. Claude's `WorktreeCreate` → jj hooks:** not in MVP.
 - **N. Keymap:** helix-flavoured everywhere (`space` leader, `g` goto, `,`/`.` tool rows), all in one TOML keymap.
 - **O. Theme:** Demi's own theme file, with an optional read-only import of a Pi theme JSON (rose-pine-dawn).
-- **P. Harness version drift:** warn on untested Pi/Claude versions and show unknown records as raw events; never refuse to run.
+- **P. Harness version drift:** ~~warn on untested Pi/Claude versions~~ (dropped, Round 7); show unknown records as raw events; never refuse to run.
 - **Q. Mermaid:** pinned `merman` with source fallback; this matches the owner's Q25 preference. Exact features and width policy are proposed in S5b.
 - **R. Internal vocabulary (changed):** ACP schema types from pinned `agent-client-protocol-schema =1.12.0` (types only); Demi-specific fields in `_meta`; Demi types only for daemon state.
 - **S. Claude history:** hydrated from Demi's own shim logs for sessions Demi ran; otherwise the transcript JSONL via the S4 leaf-walk recipe.

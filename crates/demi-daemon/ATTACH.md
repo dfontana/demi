@@ -171,7 +171,7 @@ Bridge generated types are current; `npm test` passes 3/3 and the host API
 TypeScript check passes (Pi 1.2.0 **types only**). No packages were fetched.
 Tests/probes used disposable absolute cwd and temporary HOME/XDG/runtime/JJ_CONFIG;
 build/test scratch used a separate TMPDIR. No real Pi/zmx/provider or owner state
-was used. CI has not run. The final independent Sol xhigh adversarial review of
+was used. The final independent Sol xhigh adversarial review of
 16/18 and fake-harness owner CLI/TUI journey found no remaining P1/P2 findings.
 The [recovery readiness audit](../../docs/audit-m1/6-recovery-readiness.md)
 records model selection, evidence, size-target limitations and remaining gates.
