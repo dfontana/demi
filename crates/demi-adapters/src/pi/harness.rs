@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{HarnessId, SessionRef};
 use demi_protocol::attach::{SessionTraceRecord, TraceEvent};
 use demi_protocol::event::AgentEvent;
@@ -186,6 +187,46 @@ impl Driver for PiDriver {
         out
     }
 
+    fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Output> {
+        // A whole session can outgrow the cap: fail the hydration with its
+        // real reason, once, instead of the generic warning.
+        if self.hydrating.is_some() && contains(head, br#""command":"get_entries""#) {
+            self.hydrating = None;
+            let mut out: Vec<Output> = self
+                .codec
+                .expire(at)
+                .into_iter()
+                .map(Output::Event)
+                .collect();
+            let reason = format!(
+                "response {:.1} MB exceeds the 8 MiB record cap",
+                bytes as f64 / 1e6
+            );
+            let notice = Notice::new(
+                NoticeSeverity::Warning,
+                "couldn't load Pi's session after attach",
+            )
+            .description(Some(format!(
+                "{reason}; the agent continues, see Pi's session file"
+            )));
+            out.push(Output::Event(AgentEvent::Update(SessionUpdate::Notice(
+                notice,
+            ))));
+            out.push(Output::Hydrated(Err(format!(
+                "couldn't load Pi's session after attach: {reason}"
+            ))));
+            return out;
+        }
+        self.codec
+            .decode_oversized(head, bytes, at)
+            .into_iter()
+            .filter_map(|d| match d {
+                Decoded::Event(e) => Some(Output::Event(e)),
+                Decoded::Response(_) => None,
+            })
+            .collect()
+    }
+
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
         if let Ok(r) = serde_json::from_slice::<serde_json::Value>(line)
             && r["type"] == "get_entries"
@@ -227,6 +268,10 @@ impl Driver for PiDriver {
             Idle::Unconfirmed
         }
     }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Trace includes switches outside Demi's session dir. Skip unsaved /new starts
@@ -366,6 +411,42 @@ mod tests {
         let out = d.decode(reply.as_bytes(), Timestamp(2));
         assert!(matches!(&out[..], [Output::Hydrated(Ok(h))] if !h.reset && h.entries.len() == 1));
         assert!(d.decode(reply.as_bytes(), Timestamp(2)).is_empty());
+    }
+
+    #[test]
+    fn an_oversized_get_entries_answer_fails_the_hydration() {
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        // Pi's own field order.
+        let head =
+            br#"{"id":"d1","type":"response","command":"get_entries","success":true,"data":{"#;
+        let is_notice = |o: &Output, title: &str| matches!(o, Output::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.title == title);
+        // Unrequested: just the generic warning.
+        let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
+        assert!(
+            matches!(&out[..], [o] if is_notice(o, "dropped an oversized Pi record")),
+            "{out:?}"
+        );
+        let input = d
+            .encode(&AgentCommand::Hydrate { since: None })
+            .unwrap()
+            .remove(0);
+        d.decode_input(input.as_bytes(), Timestamp(1));
+        let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
+        let [notice, Output::Hydrated(Err(e))] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert!(
+            is_notice(notice, "couldn't load Pi's session after attach"),
+            "{notice:?}"
+        );
+        assert_eq!(
+            e,
+            "couldn't load Pi's session after attach: response 9.4 MB exceeds the 8 MiB record cap"
+        );
+        // A huge agent_end is silent.
+        let end = br#"{"type":"agent_end","messages":[{"role":"user""#;
+        assert!(d.decode_oversized(end, 9 << 20, Timestamp(3)).is_empty());
     }
 
     #[test]

@@ -2,9 +2,10 @@
 //!
 //! The shim is protocol-ignorant: it owns the harness's stdin/stdout, appends
 //! every stdout line and every stdin line it writes to a per-launch log as
-//! `<seq>\t<o|i|t>\t<unix ms>\t<line>\n` (`t`: a time mark a
-//! client asked for), and serves one client at a time over
-//! a Unix socket. It detaches with `setsid` only.
+//! `<seq>\t<o|i|t|x>\t<unix ms>\t<line>\n` (`t`: a time mark a
+//! client asked for; `x`: a stdout line over the 8 MiB cap, logged as
+//! `<bytes>\t<first 1 KiB>` and never buffered whole), and serves one client
+//! at a time over a Unix socket. It detaches with `setsid` only.
 //!
 //! Usage: `demi shim --dir <agentDir> --id <agent-id> --launch <n> [--linger-secs S] -- <argv...>`.
 //! The foreground process prints `ready <shim-pid> <child-pid> <socket>` (exit 0)

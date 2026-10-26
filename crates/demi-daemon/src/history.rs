@@ -102,8 +102,12 @@ fn walk(
         let mut steps = Vec::new();
         let mut events = Vec::new();
         match r.dir {
-            Dir::Out => {
-                for output in driver.decode(&r.body, r.at) {
+            Dir::Out | Dir::Oversized { .. } => {
+                let outputs = match r.dir {
+                    Dir::Oversized { bytes } => driver.decode_oversized(&r.body, bytes, r.at),
+                    _ => driver.decode(&r.body, r.at),
+                };
+                for output in outputs {
                     match output {
                         Output::Event(e) => events.push(Step::Event(e)),
                         Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),

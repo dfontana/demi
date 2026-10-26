@@ -23,6 +23,11 @@ pub enum Dir {
     In,
     /// A time mark demid asked for; empty body.
     Tick,
+    /// A stdout line over the shim's 8 MiB cap, `bytes` long; the body is
+    /// only its head.
+    Oversized {
+        bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,28 +38,38 @@ pub struct Record {
     pub body: Vec<u8>,
 }
 
-/// Parses one log line (`<seq>\t<o|i>\t<ms>\t<line>`, without its LF).
+/// Parses one log line (`<seq>\t<o|i|t|x>\t<ms>\t<line>`, without its LF).
+/// An `x` line is `<bytes>\t<head>`.
 pub fn parse_record(line: &[u8]) -> Option<Record> {
     let mut f = line.splitn(4, |&b| b == b'\t');
     let num = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
     let seq = num(f.next()?)?;
-    let dir = match f.next()? {
+    let tag = f.next()?;
+    let at = Timestamp(num(f.next()?)?);
+    let mut body = f.next()?;
+    let dir = match tag {
         b"o" => Dir::Out,
         b"i" => Dir::In,
         b"t" => Dir::Tick,
+        b"x" => {
+            let mut x = body.splitn(2, |&b| b == b'\t');
+            let bytes = num(x.next()?)?;
+            body = x.next()?;
+            Dir::Oversized { bytes }
+        }
         _ => return None,
     };
-    let at = Timestamp(num(f.next()?)?);
     Some(Record {
         seq,
         dir,
         at,
-        body: f.next()?.to_vec(),
+        body: body.to_vec(),
     })
 }
 
-/// Every whole record in a launch's log file (a torn tail is skipped).
-pub fn read_log(path: &Path) -> Result<Vec<Record>> {
+/// Every whole record after `after` in a launch's log file (a torn tail is
+/// skipped).
+pub fn read_log(path: &Path, after: u64) -> Result<Vec<Record>> {
     let Ok(f) = File::open(path) else {
         return Ok(Vec::new());
     };
@@ -66,7 +81,9 @@ pub fn read_log(path: &Path) -> Result<Vec<Record>> {
         if n == 0 || buf.pop() != Some(b'\n') {
             return Ok(out);
         }
-        if let Some(rec) = parse_record(&buf) {
+        if let Some(rec) = parse_record(&buf)
+            && rec.seq > after
+        {
             out.push(rec);
         }
     }
@@ -228,7 +245,16 @@ mod tests {
             })
         );
         assert_eq!(parse_record(b"1\to\t5\t").unwrap().body, b"");
-        for bad in [&b"x\to\t1\ta"[..], b"1\tq\t1\ta", b"1\to\ta"] {
+        let x = parse_record(b"3\tx\t5\t9000000\t{\"type\"\t").unwrap();
+        assert_eq!(x.dir, Dir::Oversized { bytes: 9_000_000 });
+        assert_eq!(x.body, b"{\"type\"\t");
+        for bad in [
+            &b"x\to\t1\ta"[..],
+            b"1\tq\t1\ta",
+            b"1\to\ta",
+            b"1\tx\t1\tnan\ta",
+            b"1\tx\t1\t12",
+        ] {
             assert_eq!(parse_record(bad), None);
         }
     }
@@ -238,10 +264,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("events.1.log");
         std::fs::write(&p, "1\to\t1\ta\n2\ti\t2\tb\n3\to\t3\ttor").unwrap();
-        let recs = read_log(&p).unwrap();
+        let recs = read_log(&p, 0).unwrap();
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[1].dir, Dir::In);
-        assert!(read_log(&dir.path().join("missing")).unwrap().is_empty());
+        assert_eq!(read_log(&p, 1).unwrap(), recs[1..]);
+        assert!(read_log(&dir.path().join("missing"), 0).unwrap().is_empty());
         assert!(!alive(dir.path()), "no lock file: dead");
     }
 }

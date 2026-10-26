@@ -87,6 +87,9 @@ pub trait Driver: Send {
     fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, String>;
     /// One stdout record.
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output>;
+    /// A stdout record over the shim's 8 MiB cap: only its first `head`
+    /// bytes and its full length are known.
+    fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Output>;
     /// One logged stdin line.
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent>;
     /// Requests whose deadline passed by `now`.

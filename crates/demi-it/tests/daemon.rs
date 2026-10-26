@@ -1068,3 +1068,51 @@ fn interrupt_returns_the_cleared_queue() {
     w.start();
     assert_eq!(Client::replay(&sock, &id, since).1, live);
 }
+
+#[test]
+fn oversized_records_end_the_turn_and_replay_bounded() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let big = 9 << 20;
+    let id = c.spawn(
+        &w.path("work"),
+        &fake(json!({"reply": "done", "blob_bytes": big, "agent_end_bytes": big})),
+    );
+    c.idle(&id);
+    let warnings = |c: &mut Client| {
+        let entries = c.transcript(&id)["entries"].clone();
+        let all = entries.as_array().unwrap();
+        assert!(all.iter().all(|e| e.to_string().len() < 4096), "bounded");
+        all.iter()
+            .filter(|e| e.to_string().contains("dropped an oversized Pi record"))
+            .count()
+    };
+    assert!(
+        c.messages(&id)
+            .contains(&("agent_message_chunk".into(), "done".into()))
+    );
+    assert_eq!(warnings(&mut c), 1, "the blob warns; agent_end is silent");
+    let log = w.agent_dir(&id).join("events.1.log");
+    assert!(
+        fs::metadata(&log).unwrap().len() < 1 << 20,
+        "never logged whole"
+    );
+    let text = fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("\tx\t").count(), 2, "{}", &text[..2000]);
+
+    // A restarted daemon replays the same log to the same transcript.
+    let before = c.transcript(&id)["entries"].clone();
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    c.idle(&id);
+    assert_eq!(c.transcript(&id)["entries"], before);
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": "again"})),
+        "sent"
+    );
+    assert!(wait(|| c
+        .messages(&id)
+        .contains(&("agent_message_chunk".into(), "ok: again".into()))));
+}

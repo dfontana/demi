@@ -3,11 +3,17 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::{Res, err};
 
 /// Byte offset of every 256th record is kept in memory.
 const INDEX_EVERY: u64 = 256;
+
+/// The largest stdout line logged whole (DESIGN §6: 8 MiB record cap).
+pub(crate) const MAX_RECORD: usize = 8 << 20;
+/// How much of an oversized line is kept.
+pub(crate) const OVERSIZED_HEAD: usize = 1024;
 
 /// Which pipe a record came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +25,8 @@ pub(crate) enum Dir {
     /// A client-requested time mark with an empty line (`tick`), so time
     /// can pass in the log without harness output.
     Tick,
+    /// A stdout line over [`MAX_RECORD`]: `<bytes>\t<first 1 KiB>`.
+    Oversized,
 }
 
 impl Dir {
@@ -27,8 +35,46 @@ impl Dir {
             Dir::Out => 'o',
             Dir::In => 'i',
             Dir::Tick => 't',
+            Dir::Oversized => 'x',
         }
     }
+}
+
+/// Reads one LF-terminated line (or an unterminated final one) into `line`,
+/// holding at most `cap + 1` bytes. `Ok(Some(n))` is the line's full length;
+/// when `n > cap`, `line` keeps only its first [`OVERSIZED_HEAD`] bytes.
+/// `Ok(None)` is EOF.
+pub(crate) async fn read_capped<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<Option<usize>> {
+    line.clear();
+    let mut total = 0;
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok((total > 0).then(|| finish(line, total, cap)));
+        }
+        let (part, used, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], i + 1, true),
+            None => (buf, buf.len(), false),
+        };
+        let keep = part.len().min((cap + 1).saturating_sub(line.len()));
+        line.extend_from_slice(&part[..keep]);
+        total += part.len();
+        r.consume(used);
+        if done {
+            return Ok(Some(finish(line, total, cap)));
+        }
+    }
+}
+
+fn finish(line: &mut Vec<u8>, total: usize, cap: usize) -> usize {
+    if total > cap {
+        line.truncate(OVERSIZED_HEAD);
+    }
+    total
 }
 
 /// The per-launch record log, one record per line:
@@ -176,5 +222,30 @@ mod tests {
         log.stopped = true;
         assert_eq!(log.append(Dir::Out, 8, b"late").unwrap(), None);
         assert_eq!(log.seq, 601);
+    }
+
+    #[tokio::test]
+    async fn caps_lines_and_keeps_an_oversized_head() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"short\n\n");
+        input.extend(std::iter::repeat_n(b'a', 5000));
+        input.push(b'\n');
+        input.extend(std::iter::repeat_n(b'b', 4096));
+        input.extend_from_slice(b"\ntail");
+        // A tiny buffer so lines span many reads.
+        let mut r = tokio::io::BufReader::with_capacity(7, &input[..]);
+        let mut line = Vec::new();
+        let mut got = Vec::new();
+        while let Some(n) = read_capped(&mut r, &mut line, 4096).await.unwrap() {
+            assert!(line.capacity() <= 2 * 4097, "bounded");
+            got.push((n, line.clone()));
+        }
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0], (5, b"short".to_vec()));
+        assert_eq!(got[1], (0, Vec::new()));
+        assert_eq!(got[2].0, 5000, "full length of an oversized line");
+        assert_eq!(got[2].1, vec![b'a'; OVERSIZED_HEAD]);
+        assert_eq!(got[3], (4096, vec![b'b'; 4096]), "exactly the cap is whole");
+        assert_eq!(got[4], (4, b"tail".to_vec()));
     }
 }

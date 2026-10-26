@@ -754,6 +754,18 @@ impl Actor {
         self.attach_poll().await;
     }
 
+    /// A fresh RPC return with no prompt is idle, whether or not hydration
+    /// worked. Do not race a send already queued behind hydration.
+    fn idle_after_hydrate(&mut self) {
+        if self.status == RunStatus::Starting
+            && !self.awaiting_input
+            && !self.codec.as_ref().is_some_and(|c| c.is_busy())
+        {
+            self.status = RunStatus::Idle;
+            let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
+        }
+    }
+
     fn attach_failed(&mut self, message: String) {
         if let Some(l) = &mut self.lease {
             l.status.state = LeaseState::Failed;
@@ -1320,8 +1332,11 @@ impl Actor {
         };
         let live = r.seq > self.replay_until;
         let events: Vec<AgentEvent> = match r.dir {
-            Dir::Out => {
-                let decoded = codec.decode(&r.body, r.at);
+            Dir::Out | Dir::Oversized { .. } => {
+                let decoded = match r.dir {
+                    Dir::Oversized { bytes } => codec.decode_oversized(&r.body, bytes, r.at),
+                    _ => codec.decode(&r.body, r.at),
+                };
                 // Hydration markers come first in their record, as the
                 // snapshot is applied before the record's other events.
                 let mut markers = Vec::new();
@@ -1340,15 +1355,7 @@ impl Actor {
                             for e in h.entries {
                                 self.transcript.apply(e.at, &e.update);
                             }
-                            // A fresh RPC return with no prompt is idle. Do
-                            // not race a send already queued behind hydration.
-                            if self.status == RunStatus::Starting
-                                && !self.awaiting_input
-                                && !self.codec.as_ref().is_some_and(|c| c.is_busy())
-                            {
-                                self.status = RunStatus::Idle;
-                                let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
-                            }
+                            self.idle_after_hydrate();
                             if let Some(l) = &mut self.lease
                                 && l.status.state == LeaseState::Resuming
                             {
@@ -1359,7 +1366,9 @@ impl Actor {
                         }
                         Output::Hydrated(Err(e)) => {
                             self.awaiting_hydrate = false;
+                            self.idle_after_hydrate();
                             self.attach_failed(e);
+                            self.d.publish_row(&self.id);
                         }
                         Output::QueueCleared(texts) => {
                             if live && let Some(Some(r)) = self.clearing.pop_front() {
@@ -1630,11 +1639,8 @@ impl Actor {
         }
         // The shim is gone. Take in whatever it logged that we hadn't read.
         let log = agent_dir.join(format!("events.{}.log", self.launch));
-        let rest: Vec<Record> = tokio::task::block_in_place(|| shim::read_log(&log))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.seq > self.last_seq)
-            .collect();
+        let rest: Vec<Record> =
+            tokio::task::block_in_place(|| shim::read_log(&log, self.last_seq)).unwrap_or_default();
         for r in rest {
             self.on_record(r).await;
         }

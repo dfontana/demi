@@ -18,7 +18,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fsutil::private_dir;
-use crate::log::{Dir, Log};
+use crate::log::{Dir, Log, MAX_RECORD, read_capped};
 use crate::{Opts, Res, SUN_PATH_MAX, err};
 
 const CHUNK: usize = 64 * 1024;
@@ -193,20 +193,18 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
     let mut drain = tokio::spawn(async move {
         let mut r = BufReader::with_capacity(CHUNK, stdout);
         let mut line = Vec::new();
-        loop {
-            line.clear();
-            match r.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if line.last() == Some(&b'\n') {
-                        line.pop();
-                    }
-                    // An unterminated final line is flushed as a record too.
-                    let _ = s2.append(Dir::Out, &line);
-                    if line.capacity() > 1 << 20 {
-                        line = Vec::new(); // don't pin a multi-MiB buffer
-                    }
-                }
+        // An unterminated final line is flushed as a record too.
+        while let Ok(Some(n)) = read_capped(&mut r, &mut line, MAX_RECORD).await {
+            if n > MAX_RECORD {
+                // Never buffer past the cap: log the size and the head only.
+                let mut rec = format!("{n}\t").into_bytes();
+                rec.extend_from_slice(&line);
+                let _ = s2.append(Dir::Oversized, &rec);
+            } else {
+                let _ = s2.append(Dir::Out, &line);
+            }
+            if line.capacity() > 1 << 20 {
+                line = Vec::new(); // don't pin a multi-MiB buffer
             }
         }
     });

@@ -897,3 +897,37 @@ fn diff_paths_are_absolute_and_message_ids_carry_the_launch() {
     };
     assert_eq!(d.path, std::path::PathBuf::from("/repo/src/new.rs"));
 }
+
+#[test]
+fn oversized_records_skip_agent_end_and_warn_otherwise() {
+    let mut c = codec();
+    let at = Timestamp(7);
+    feed(
+        &mut c,
+        &[json!({"type":"agent_start"}), json!({"type":"turn_start"})],
+    );
+    // The run's huge agent_end is dropped silently; agent_settled still ends it.
+    let end = br#"{"type":"agent_end","messages":[{"role":"user","content":"#;
+    assert!(c.decode_oversized(end, 9 << 20, at).is_empty());
+    let settled = feed(&mut c, &[json!({"type":"agent_settled","aborted":false})]);
+    assert_eq!(statuses(&settled), [(RunStatus::Idle, None)]);
+    assert!(!c.is_busy());
+
+    // Anything else is a bounded warning.
+    let head = vec![b'x'; 1024];
+    let mut big = br#"{"type":"tool_execution_end","result":""#.to_vec();
+    big.extend(&head);
+    let out = c.decode_oversized(&big, 12_345_678, at);
+    let [Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n)))] = &out[..] else {
+        panic!("{out:?}");
+    };
+    assert_eq!(n.severity, NoticeSeverity::Warning);
+    let desc = n.description.as_deref().unwrap();
+    assert!(
+        desc.starts_with(
+            "12345678 bytes, over the 8 MiB cap; it began: {\"type\":\"tool_execution_end\""
+        ),
+        "{desc}"
+    );
+    assert!(desc.len() < 300, "bounded: {}", desc.len());
+}

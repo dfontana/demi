@@ -43,6 +43,10 @@ struct Turn {
     chunks: Option<usize>,
     /// …with this delay before each one.
     delay_ms: u64,
+    /// Pads the run's `agent_end` to at least this many bytes.
+    agent_end_bytes: usize,
+    /// Emits an unknown record of at least this many bytes before the reply.
+    blob_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -88,6 +92,7 @@ struct State {
     next_id: u64,
     input_tokens: u64,
     output_tokens: u64,
+    agent_end_bytes: usize,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -247,7 +252,19 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
             std::mem::take(&mut s.abort_replies),
         )
     };
-    out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
+    let pad = std::mem::take(&mut st.borrow_mut().agent_end_bytes);
+    if pad > 0 {
+        // Pi's own field order (`type` first), which the size cap relies on.
+        let text = "e".repeat(pad);
+        let line = format!(
+            r#"{{"type":"agent_end","messages":[{{"role":"user","content":"{text}"}}],"willRetry":false}}"#
+        );
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{line}");
+        let _ = o.flush();
+    } else {
+        out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
+    }
     out(json!({"type": "agent_settled", "aborted": aborted}));
     for id in replies {
         respond(&id, "abort", None);
@@ -280,8 +297,13 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
                 last = text;
             }
         }
-        next_turn(&mut s, &last)
+        let t = next_turn(&mut s, &last);
+        s.agent_end_bytes = s.agent_end_bytes.max(t.agent_end_bytes);
+        t
     };
+    if script.blob_bytes > 0 {
+        out(json!({"type": "fake_blob", "data": "z".repeat(script.blob_bytes)}));
+    }
 
     // Tool calls first, each in its own assistant message.
     for (i, tool) in script.tools.iter().enumerate() {

@@ -432,6 +432,28 @@ fn large_records_and_unicode_separators_are_byte_exact() {
 }
 
 #[test]
+fn oversized_records_keep_only_size_and_head() {
+    let env = Env::new();
+    // 8 MiB exactly (whole), 8 MiB + 1 (oversized), then a normal line.
+    let script = r"head -c 8388608 /dev/zero | tr '\0' a; echo; head -c 8388609 /dev/zero | tr '\0' b; echo; echo after; exec cat";
+    let shim = env.start("x", &[], script);
+    let mut c = Client::connect(&shim.sock);
+    c.req(json!({"op": "read", "from": 1}));
+    let recs = c.records(3);
+    assert_eq!((recs[0].dir, recs[0].body.len()), (b'o', 8 << 20));
+    assert_eq!(recs[1].dir, b'x');
+    let mut want = b"8388609\t".to_vec();
+    want.extend([b'b'; 1024]);
+    assert_eq!(recs[1].body, want);
+    assert_eq!(text(&recs[2..]), [(3, "after".to_owned())]);
+    let size = fs::metadata(shim.dir.join("events.1.log")).unwrap().len();
+    assert!(
+        size < (8 << 20) + 4096,
+        "the oversized line is not logged: {size}"
+    );
+}
+
+#[test]
 fn group_signal_reaches_grandchildren() {
     let env = Env::new();
     let shim = env.start("g", &[], "sleep 300 & echo $!; wait");

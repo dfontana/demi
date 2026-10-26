@@ -296,6 +296,26 @@ impl PiCodec {
         out
     }
 
+    /// Decodes a stdout record the shim dropped for exceeding its 8 MiB cap,
+    /// from its first bytes. An `agent_end` (Pi writes `type` first) is
+    /// skipped: it repeats the run's messages, which were already streamed,
+    /// and `agent_settled` ends the turn. Anything else becomes a warning.
+    pub fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Decoded> {
+        let mut out = Vec::new();
+        self.expire_into(at, &mut out);
+        if !head.starts_with(br#"{"type":"agent_end""#) {
+            let head = String::from_utf8_lossy(&head[..head.len().min(200)]);
+            let desc = format!("{bytes} bytes, over the 8 MiB cap; it began: {head}");
+            Self::notice(
+                &mut out,
+                NoticeSeverity::Warning,
+                "dropped an oversized Pi record",
+                Some(desc),
+            );
+        }
+        out
+    }
+
     /// Decodes one stdin line the shim wrote (an `i` record). Answers and
     /// cancels close their dialogs here, at the exact point in the log where
     /// Pi received them. Unparseable input is ignored: Demi wrote it.

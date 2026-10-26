@@ -354,6 +354,41 @@ fn typed_branch_change_appends_with_a_notice_and_new_session_resets() {
     assert_eq!(c.entries(&id), changed);
 }
 
+#[test]
+fn an_oversized_hydration_fails_with_one_notice_and_the_agent_goes_idle() {
+    let w = World::new();
+    let mut c = w.client();
+    let id = c.spawn(&w);
+    w.begin_attach(&id, "huge");
+    fs::write(w.path("home/finish"), "").unwrap();
+    wait(|| c.call("attach.status", json!({"id":id}))["state"] == "failed");
+    let status = c.call("attach.status", json!({"id":id}));
+    assert!(
+        status["notice"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds the 8 MiB record cap"),
+        "{status}"
+    );
+    let row = c.call("agents.get", json!({"id":id}))["row"].clone();
+    assert_eq!(
+        (&row["lifecycle"]["state"], &row["status"]),
+        (&json!("running"), &json!("idle")),
+        "{row}"
+    );
+    let shown = c.entries(&id).to_string();
+    assert_eq!(
+        shown
+            .matches("couldn't load Pi's session after attach")
+            .count(),
+        1
+    );
+    assert!(!shown.contains("dropped an oversized Pi record"), "{shown}");
+    assert!(shown.len() < 1 << 20, "bounded");
+    c.send(&id, "after");
+    wait(|| texts(&c.entries(&id)).contains(&"ok: after".to_owned()));
+}
+
 const PI: &str = r#"
 import sys,os,json,time,pathlib
 args=sys.argv[2:]
@@ -372,6 +407,8 @@ with open(session,'a') as f:
         e.update(id='attached-'+str(n)+'-'+str(time.time_ns()),parentId=parent,timestamp='2026-01-01T00:00:00.000Z')
         parent=e['id']; f.write(json.dumps(e)+'\n'); f.flush()
     if mode=='compact': append({'type':'compaction','summary':'summary only for context','tokensBefore':1000,'firstKeptEntryId':parent})
+    if mode=='huge':
+        for i in range(3): append({'type':'message','message':{'role':'toolResult','toolCallId':'t'+str(i),'toolName':'read','content':[{'type':'text','text':'x'*(3<<20)}],'isError':False,'timestamp':int(time.time()*1000)}})
     for role,text in [('user','attached '+str(n)),('assistant','reply '+str(n))]:
         append({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}],'timestamp':int(time.time()*1000)}})
 trace=pathlib.Path(os.environ['DEMI_SESSION_TRACE'])
