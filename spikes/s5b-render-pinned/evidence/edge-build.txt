@@ -1,5 +1,0 @@
-
-$ bash scripts/isolated.sh cargo run --locked --example edge > out/edge-cases.txt
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
-     Running `target/debug/examples/edge`
-default edge snapshot exit=0

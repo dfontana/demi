@@ -1,10 +1,10 @@
 # Reference: external facts Demi depends on
 
-These are recorded facts with evidence. Design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked on 2026-10-22/23; the S5b crate survey and prototype were recorded 2026-10-24. When a harness version changes, re-check the facts here and rerun codec fixtures. **[L]** marks an observation from the existing S3/S4 live spikes or the original session's recorded trust follow-up; this recovery made no new live calls or fixtures.
+Recorded facts with evidence; design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked 2026-10-22/23, the S5b crate survey 2026-10-24. When a harness version changes, re-check them and rerun the codec fixtures. **[L]** marks a live observation from S3/S4 or the recorded trust follow-up; no live calls have been made since.
 
 ## Pi RPC (Pi 1.2.0)
 
-Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-commands,rpc-extension-ui,json,session-format,sessions,mcp}.md` (npm latest was 1.4.0 at the time), and S3 ([RESULT](../spikes/s3-pi-live/RESULT.md), model `openai-codex/gpt-6-luna`, thinking minimal).
+Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-commands,rpc-extension-ui,json,session-format,sessions,mcp}.md` (npm latest was 1.4.0 at the time), and S3 (model `openai-codex/gpt-6-luna`, thinking minimal; see Spike findings).
 
 **Transport**
 - `pi --mode rpc [--session <path|id>] [--session-dir <dir>] [--model …] [--name …]` runs a long-lived child process.
@@ -25,8 +25,8 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 | Need | Command |
 |---|---|
 | Work | `prompt {message, images?, streamingBehavior?}` → `data.disposition` ∈ started / queued / handled. **Busy without `streamingBehavior`** → `success:false`, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp')…". `"followUp"` queues a follow-up; **any other non-empty value (even `"now"`) is steer**. Idle: ignored, disposition `started`. [L] |
-| Steer / queue | `steer {message}`, `follow_up {message}`. **Idle:** both return `queued` and **don't start a run**. The next `prompt` starts a run whose first model call receives the prompt *and* the queued steers together, so there is one reply, to the last steer (`pi-rpc-queue-abort`: prompt P1 plus steer S1 got only "S1"); each queued follow-up then gets its own turn and reply. (Corrected 2026-10-24 from the recording; this line had said every message got its own reply.) **Busy:** steers go after the current tool batch, one per turn (`steeringMode: one-at-a-time`), then follow-ups one per turn. [L] |
-| Interrupt | `abort`: the bash tool ends at once ("Command aborted", `isError`); the assistant message ends `stopReason:"error"`, `errorMessage:"This operation was aborted"`; then `agent_end`, `agent_settled{aborted:true}`, and only then the `abort` response (about 8 ms). **Queued follow-ups are not run**: they stay pending and go out with the next prompt. (Conflict: Pi 1.2.0's `docs/rpc-commands.md` says `abort` "continues queued messages when they remain in the session". Demi always sends `clear_queue` before `abort`, so the difference doesn't matter today; re-check against a live run.) `clear_queue` returns `{steering:[…], followUp:[…]}` (texts) and emits an empty `queue_update`. [L] |
+| Steer / queue | `steer {message}`, `follow_up {message}`. **Idle:** both return `queued` and **don't start a run**. The next `prompt` starts a run whose first model call receives the prompt *and* the queued steers together, so there is one reply, to the last steer (`pi-rpc-queue-abort`: prompt P1 plus steer S1 got only "S1"); each queued follow-up then gets its own turn and reply. **Busy:** steers go after the current tool batch, one per turn (`steeringMode: one-at-a-time`), then follow-ups one per turn. [L] |
+| Interrupt | `abort`: the bash tool ends at once ("Command aborted", `isError`); the assistant message ends `stopReason:"error"`, `errorMessage:"This operation was aborted"`; then `agent_end`, `agent_settled{aborted:true}`, and only then the `abort` response (about 8 ms). **Queued follow-ups are not run**: they stay pending and go out with the next prompt. (Pi 1.2.0's `docs/rpc-commands.md` says the opposite; Demi sends `clear_queue` first, so it doesn't matter; re-check live.) `clear_queue` returns `{steering:[…], followUp:[…]}` (texts) and emits an empty `queue_update`. [L] |
 | State | `get_state` → model, thinkingLevel, isStreaming, isCompacting, sessionFile, sessionId, sessionName, messageCount, pendingMessageCount (works mid-turn [L]) |
 | Stats | `get_session_stats` → tokens {input, output, cacheRead, cacheWrite, total}, cost, `contextUsage {tokens, contextWindow, percent}` (null right after compaction). Answers mid-turn in about 1 ms, with `contextUsage` present. [L] |
 | History | `get_messages`, `get_entries`, `get_tree`, `get_last_assistant_text` |
@@ -35,24 +35,12 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 | Commands | `get_commands` → extension commands, prompt templates and skills (15 with the owner's defaults, 7 with `--no-extensions` [L]). Run one with `prompt "/name"`. Built-in TUI commands are unavailable. |
 | Session | `new_session {parentSession?}`, `switch_session`, `fork`, `clone`, `set_session_name`, `export_html` |
 
-**Entry hydration (static check, ticket 17; not a new live observation).**
-Installed Pi 1.2.0 `docs/rpc-commands.md` (`get_entries`),
-`docs/{session-format,message-types,sessions,compaction}.md`,
-`dist/modes/rpc/{rpc-mode.js,rpc-types.d.ts}`, and
-`dist/core/session-manager.js` agree:
-- `get_entries{since?: string}` → `{entries: SessionEntry[], leafId: string|null}`.
-  Entries exclude the header and retain append order, including abandoned
-  branches and messages before compaction. `leafId` is independent of that order.
-- `since` is exclusive: the handler finds its id in `getEntries()` and returns
-  `slice(index + 1)`. Unknown id fails with `Entry not found: <id>`; it does not
-  silently fall back to all entries. There is no `limit`/reverse query.
-- `getBranch()` walks raw `parentId`s to the root; context projection is a
-  different API, honoring compaction and `context_edit`. A raw compaction entry
-  has `summary`, `firstKeptEntryId`, `tokensBefore`; it does not delete history.
+**Entry hydration** (static check of installed Pi 1.2.0 `docs/{rpc-commands,session-format,message-types,sessions,compaction}.md`, `dist/modes/rpc/{rpc-mode.js,rpc-types.d.ts}` and `dist/core/session-manager.js`; not live):
+- `get_entries{since?: string}` → `{entries: SessionEntry[], leafId: string|null}`. Entries exclude the header and keep append order, including abandoned branches and pre-compaction messages; `leafId` is independent of that order.
+- `since` is exclusive (`slice(index + 1)`); an unknown id fails with `Entry not found: <id>`, never falling back to all entries. There is no `limit` or reverse query.
+- `getBranch()` walks raw `parentId`s to the root; context projection is a different API honoring compaction and `context_edit`. A raw compaction entry (`summary`, `firstKeptEntryId`, `tokensBefore`) deletes no history.
 - Entry timestamps are ISO strings; nested message timestamps are Unix ms.
-- Every append moves the leaf to the new entry (`session-manager.js`), and
-  loading a session sets the leaf to the last entry. Navigation alone
-  (`branch`/`resetLeaf`, `/tree`) is not saved.
+- Every append moves the leaf to the new entry, and loading a session sets it to the last entry. Navigation alone (`branch`/`resetLeaf`, `/tree`) is not saved.
 
 **Events**
 - `message_update`, whose `assistantMessageEvent` carries `text_delta`, `thinking_delta`, `toolcall_delta`, and so on.
@@ -63,7 +51,7 @@ Installed Pi 1.2.0 `docs/rpc-commands.md` (`get_entries`),
 - `agent_settled{aborted}`: Pi won't continue on its own. In every S3 run it arrived in the same millisecond as `agent_end`; no retry or compaction case separated them [L].
 - `entry_appended`.
 - A session's first run emits a `message_end` with `role:"system"` (the system prompt sections) [L].
-- **Extension-side only** (seen by an extension, not on RPC stdout): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}` and `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}` on every session switch (Pi 1.2.0 `extensions/types.d.ts`). `session_start` has **no** `sessionFile` field: an extension reads the active file from `ctx.sessionManager.getSessionFile()`, as Demi's M1 bridge did before ticket 25 removed it; `/clone` reports `fork` [L]. `resume` and the `/fork` command weren't exercised live.
+- **Extension-side only** (seen by an extension, not on RPC stdout): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}` and `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}` on every session switch (Pi 1.2.0 `extensions/types.d.ts`). `session_start` has **no** `sessionFile` field: an extension reads the active file from `ctx.sessionManager.getSessionFile()`; `/clone` reports `fork` [L]. `resume` and the `/fork` command weren't exercised live.
 
 **Extension UI sub-protocol**
 - `extension_ui_request {id, method, …}`. The methods `select`, `confirm`, `input` and `editor` expect an `extension_ui_response {id, …}`. No request carried a `timeout` [L].
@@ -111,7 +99,7 @@ Installed Pi 1.2.0 `docs/rpc-commands.md` (`get_entries`),
 | **builtin-rows**, `shared/tool-row.ts` | Renderers don't run headless | The compact row style: `name <state> <params…> → <summary>`, expanded on demand. |
 | **todo** | The widget arrives as `setWidget` | A widget in the agent view. |
 | **notify** | Skips itself outside the TUI | Superseded by Demi notifications. |
-| **pane-control** | Breaks with no terminal. It reads inherited `KITTY_*` env; in S3 it printed "kitten @ ls did not respond" only in the TUI, and nothing headless [L]. | Exclude it from headless workers. |
+| **pane-control** | Breaks with no terminal. It reads inherited `KITTY_*` env; in S3 it printed "kitten @ ls did not respond" only in the TUI, and nothing headless [L]. | Left alone (Q12); harmless headless. |
 | **plannotator** | Probably opens a browser (unverified) | Surface "opened a browser" as a notice. |
 | **copy-response** | The clipboard is on the daemon host | Copy from the Demi TUI instead. |
 | **claude-marketplace** | Sync works; its panel doesn't | Skills reach both harnesses the same way. |
@@ -124,7 +112,7 @@ Evidence markers:
 - **[H]** `--help`;
 - **[B]** Zod schemas in the binary (`strings`);
 - **[P]** a local control-only probe (`--bare`, no model call, v2.1.309);
-- **[L]** S4, live ([RESULT](../spikes/s4-claude-live/RESULT.md)): `claude -p` with the stream flags below, `--model haiku --effort low`, subscription OAuth, the owner's normal `~/.claude` config, disposable git repos under `/tmp/demi-s4-*`;
+- **[L]** S4, live (see Spike findings; recordings in `fixtures/claude/`): `claude -p` with the stream flags below, `--model haiku --effort low`, subscription OAuth, the owner's normal `~/.claude` config, disposable git repos under `/tmp/demi-s4-*`;
 - **[D]** the official docs;
 - **[S]** the Python SDK source;
 - **[I]** inferred.
@@ -273,24 +261,24 @@ Cursor's ACP sessions are separate from its terminal chats, so attach varies by 
 
 | Use | Choice (version checked 2026-10-22/23 unless marked S5b; S5b survey dated 2026-10-24) | Notes |
 |---|---|---|
-| TUI | ratatui 0.30.2 + crossterm | TUI owns the terminal backend. The S5b standalone demo uses crossterm; the proposed `demi-render` library must depend on neither crossterm nor tokio. |
+| TUI | ratatui 0.30.2 + crossterm | TUI owns the terminal backend. `demi-render` depends on neither crossterm nor tokio. |
 | Async, process, IPC | tokio 1.54, nix 0.31, interprocess | The shim uses nix (process, signal, fs, user), tokio `current_thread` (rt, net, io-util, process, sync, time) and serde_json: 28 crates (S2b). |
 | Registry | rusqlite 0.40 (bundled) | |
 | Paths | etcetera 0.10, `base_strategy::Xdg` | `~/.config`, `~/.local/state` on both OSes. Not `dirs` (returns `~/Library` on macOS). |
 | Notifications | notify-rust 4.18 | zbus on Linux; `mac-notification-sys` on macOS compiles Objective-C in `build.rs` (needs Xcode CLT; can't be cross-checked from Linux) and borrows a bundle id from a detached CLI. |
 | Clipboard | arboard 3.7 | The TUI owns it; a Wayland clipboard from a headless demid is unreliable. |
 | MCP server | rmcp 3.7 (official) | |
-| ACP | `agent-client-protocol-schema =1.12.0` (types only; default features off, `schemars`) | Demi's vocabulary (owner, default R); used in `demi-protocol` since M1 ticket 02. The `agent-client-protocol` 3.5.0 connection runtime is not used. |
-| Schema export | schemars → JSON Schema → TS for `bridge/` | |
-| Markdown + wrapping | `tui-markdown =0.3.12` (default features off), `pulldown-cmark =0.13.5` (default features off), `ratatui =0.30.2`, `unicode-width =0.2.2`, `unicode-segmentation =1.13.3` | S5b exact-pin proposal. `tui-markdown` is a self-described experimental PoC; see S5b snapshots/quality limits. |
+| ACP | `agent-client-protocol-schema =1.12.0` (types only; default features off, `schemars`) | Demi's vocabulary (Default R), in `demi-protocol`. The `agent-client-protocol` 3.5.0 connection runtime is not used. |
+| Schema export | schemars → JSON Schema (`schema/`); TS types for `demi-bridge` are generated from it when the bridge returns (M2) | |
+| Markdown + wrapping | `tui-markdown =0.3.12` (default features off), `pulldown-cmark =0.13.5` (default features off), `ratatui =0.30.2`, `unicode-width =0.2.2`, `unicode-segmentation =1.13.3` | Exact pins from S5b. `tui-markdown` calls itself an experimental PoC; quality limits under S5b. |
 | Highlighting | `syntect =5.3.0` + `two-face =0.5.2+bat-0.26.1`, pure-Rust `fancy` backend (owner, Q32) | Both backends work. Onig is faster on measured first grammar use but requires a C compiler; fancy has documented grammar exclusions. S5b had recommended Onig; the owner chose fancy. |
 | Diff | `similar =3.2.0`, default features off (`std,text`) | No ratatui coupling; Demi owns the unified-diff gutter. |
-| Mermaid | `merman =0.9.2`, default features off, ASCII flowchart + sequence | Owner preference; use `OverflowPolicy::Error` and notice/source fallback on parse, unsupported-family or width errors. S5b details the API and limits. |
-| Images | Not in the M1 markdown/diff stack | Image previews remain later scope; no S5b crate recommendation. |
+| Mermaid | `merman =0.9.2`, default features off, ASCII flowchart + sequence | Owner preference; `OverflowPolicy::Error` with a notice and source fallback on any failure (`Fallback` produced a ~200-line key/value dump). |
+| Images | none | Later scope; no crate chosen. |
 | Editor | `helix-core` git dependency at tag `25.07.1` (MPL-2.0, file-level copyleft; crates.io `helix-*` 0.0.0 are placeholders; releases about twice a year, none in over a year). About 150 crates (192 with build deps), including `tree-house`, whose C runtime builds via `cc` (no grammars; no feature drops it), `url`/ICU, `nucleo`, `chrono`, `encoding_rs`, `imara-diff`, two regex engines, and `helix-loader` (build.rs runs `git rev-parse`). It pins `unicode-width =0.1.12`, so 0.1 and 0.2 both build. +40 s cold debug build (helix-core alone: 62 s debug, 129 s release), +2.9 MB stripped. | Free from helix-core: grapheme stepping and deletion, `w`/`b`/`e` word classes, `move_vertically`, `Selection`/`Transaction`/`History` (multi-cursor edits, grouped undo), `select_on_matches`, `textobject_word`. Owned: keymap and dispatch, `x`, `>`/`<`, `C`, `o`/`O`, `n`/`N`, `gw` labels, soft wrap, rendering, prompt (keymaps live in `helix-term`, which can't be embedded). No Helix-style ratatui widget exists (edtui, tui-textarea, hjkl-*, vimrealm are Vim/Emacs). |
+| Build caches | Cargo `target-dir` | A `target-dir` shared across jj workspaces of one repo was tried and dropped (2026-10-25): Cargo reused another workspace's compiled crate when the local source was older (reproduced: workspace B's binary printed A's output), so parallel workspaces got wrong test results. Each workspace builds into its own `target/`. |
 | PTY preview (only if needed) | tui-term 0.3.4 + vt100 0.18.1 / portable-pty 0.9 | |
 | Claude types | own serde | `claude-agent-sdk-rs` 0.6 and `cc-sdk` 0.8: low adoption, reference only |
-| systemd scopes | Not used | Owner accepts the S2c cgroup teardown risk; no Linux-only wrapper. |
 
 **Rejected or out of scope:**
 - termimad: not ratatui-native;
@@ -322,43 +310,44 @@ Cursor's ACP sessions are separate from its terminal chats, so attach varies by 
   - `zmx send <name> "$(printf 'text\r')"` types into the session; `zmx history <name>` dumps the rendered screen (byte-exact Unicode box drawing, S5).
   - **Exit:** the session disappears within about 1 s of its command exiting. `zmx wait <name>` blocks until then but exits **1** ("1 session(s) disappeared before completing"), losing the exit code; `history` is then gone, only `$ZMX_DIR/logs/<name>.log` remains. `zmx run <name> -d cmd` types into a login shell instead: `wait` returns the real code and `list` shows `ended=… exit_code=…`, but the shell outlives the command and needs `zmx kill`.
   - macOS: release tarballs `macos-aarch64` and `macos-x86_64`, and `brew install neurosnap/tap/zmx`; not run on a Mac.
+  - `zmx attach` returns at once even with captured stdio pipes, and `zmx list` exits 0 when there are no sessions (verified with 0.8.1 during the M1 design audit; Demi's session probe relies on both).
   - Untested: kitty graphics across reattach; closing the terminal while a client is attached.
 - **kitty**: `kitty @ launch --type=tab|window --cwd <dir> …` requires `allow_remote_control`.
 
 ## Spike findings
 
-Short outcomes; the facts are folded into the sections above and into DESIGN.
+Short outcomes of the M0 spikes; the facts are folded into the sections above and into DESIGN. The spike code and full results were removed from the tree: the last revision that contains them (`spikes/*/RESULT.md`) is jj change `rsxmxkny` (commit `6e03f31d`). Their recordings live on in `fixtures/pi/` (S3) and `fixtures/claude/` (S4).
 
-**S1: TS rendering with Pi components** ([RESULT](../spikes/s1-render/RESULT.md); pi-tui and pi-coding-agent 1.4.0, Node 26.11). Rejected as an architecture and kept as the visual reference.
+**S1: TS rendering with Pi components** (pi-tui and pi-coding-agent 1.4.0, Node 26.11). Rejected as an architecture and kept as the visual reference.
 - Pi's components rendered replayed Pi transcripts and a Claude transcript converted in about 90 lines, offscreen, with streaming, no `~/.pi` access and no writes.
 - Lessons that carry over: Claude Edit results carry no diff (synthesize a snippet-relative one or use `structuredPatch`); make absolute paths cwd-relative; strip the Read gutter; tables and fences render raw until they close while streaming; tool items must always close; a live edit preview that reads the file misleads once the edit has been applied.
 - Costs: importing the Pi root took 0.9–1.3 s and 128–131 MB RSS; pi-tui alone took 125 ms and 62 MB.
 
-**S2: Node shim** ([RESULT](../spikes/s2-shim/RESULT.md), Linux 6.19). All checks passed: the child survived a daemon `kill -9` and the log kept growing; replay resumed at seq + 1 with no gaps; 2 MiB and U+2028/2029 records arrived byte-identical; setsid survived SIGHUP/SIGKILL to the launcher's group; a 148-byte absolute socket path failed with EINVAL. Idle Node shim: 51 MB RSS (59 MB after a 2 MiB record). `kill -9` on the shim gives the child EOF and an orderly exit but leaves no `exit.json`. Its edge cases are folded into DESIGN §4.
+**S2: Node shim** (Linux 6.19). All checks passed: the child survived a daemon `kill -9` and the log kept growing; replay resumed at seq + 1 with no gaps; 2 MiB and U+2028/2029 records arrived byte-identical; setsid survived SIGHUP/SIGKILL to the launcher's group; a 148-byte absolute socket path failed with EINVAL. Idle Node shim: 51 MB RSS. `kill -9` on the shim gives the child EOF and an orderly exit but leaves no `exit.json`. Edge cases are folded into DESIGN §4.
 
-**S2b/S2c: native shim, unit survival, portability** ([RESULT](../spikes/s2b-shim/RESULT.md), Linux 6.19, rustc 1.99, systemd 258). The Rust shim (565 lines; nix 0.31, tokio, serde_json; 577 KB binary) passes S2's scenario plus the listed requirements, 43/43 checks over 6 runs, with zero `cfg` attributes; `cargo check`/clippy pass for `aarch64-` and `x86_64-apple-darwin`. Idle RSS 1.5 MB, 1.7 MB after a 2 MiB record (peak 5.5 MB); 3M records ingested in 4.7 s (peak 1.8 MB), replayed in 1.17 s. Not tested: rejecting a different-uid peer. **S2c:** `setsid` doesn't change cgroup membership: a `systemctl --user stop` of the launching scope, or any exit of a launching *service*, kills shim and child (no exit file → `interrupted`); killing only the scope's launcher doesn't. GNOME/KDE put apps in `app-*-<name>-*.scope` (low risk); some uwsm, app2unit and `systemd-run` setups run them as services (agents die with the terminal). Check with `cat /proc/$(pgrep -x kitty | head -1)/cgroup`. macOS launchd reparenting is plausible but unverified.
+**S2b/S2c: native shim, unit survival, portability** (Linux 6.19, rustc 1.99, systemd 258). The Rust shim (565 lines; 577 KB binary) passed S2's scenario plus the listed requirements, 43/43 checks over 6 runs, with zero `cfg` attributes; `cargo check`/clippy pass for `aarch64-` and `x86_64-apple-darwin`. Idle RSS 1.5 MB, 1.7 MB after a 2 MiB record (peak 5.5 MB); 3M records ingested in 4.7 s, replayed in 1.17 s. These checks are now the `demi-shim` Rust tests (M1 ticket 03). **S2c:** `setsid` doesn't change cgroup membership: a `systemctl --user stop` of the launching scope, or any exit of a launching *service*, kills shim and child (no exit file → `interrupted`); killing only the scope's launcher doesn't. GNOME/KDE put apps in `app-*-<name>-*.scope` (low risk); some uwsm, app2unit and `systemd-run` setups run them as services (agents die with the terminal). Check with `cat /proc/$(pgrep -x kitty | head -1)/cgroup`. macOS launchd reparenting is plausible but unverified.
 
-**S3: Pi live RPC, extension UI, zmx attach** ([RESULT](../spikes/s3-pi-live/RESULT.md), Pi 1.2.0, zmx 0.8.1). Facts in "Pi RPC" and "Terminal tools". Handoff RPC → zmx-attached TUI → RPC kept transcript continuity (`get_messages` returned seed + attached turn, and a new headless prompt recalled both). The five scrubbed fixtures (now in `fixtures/pi/`) were approved for commit by the owner on 2026-10-24 (Q26). Not exercised: `/resume`, `/fork`, `/tree`; kitty graphics; macOS.
+**S3: Pi live RPC, extension UI, zmx attach** (Pi 1.2.0, zmx 0.8.1). Facts in "Pi RPC" and "Terminal tools". Handoff RPC → zmx-attached TUI → RPC kept transcript continuity (`get_messages` returned seed + attached turn, and a new headless prompt recalled both). Not exercised: `/resume`, `/fork`, `/tree`; kitty graphics; macOS.
 
-**S4: Claude Code live** ([RESULT](../spikes/s4-claude-live/RESULT.md), 2.1.310, about $0.08 at haiku list price on the subscription). Facts in "Claude Code headless". The thirteen scrubbed fixtures (still in `spikes/s4-claude-live/fixtures/`, to move to `fixtures/claude/` in M4) were approved for commit by the owner on 2026-10-24 (Q26). Side effects on the owner's machine: a trust entry for `/tmp/demi-s4-handoff` in `~/.claude.json`, and disposable transcripts under `~/.claude/projects/-tmp-demi-s4-*`; bg sessions were removed with `claude stop`/`claude rm`. The owner chose to leave the remaining trust entry/transcripts in place (Q27); this reconciliation did not clean them up.
+**S4: Claude Code live** (2.1.310, about $0.08 at haiku list price on the subscription). Facts in "Claude Code headless". Side effects on the owner's machine: a trust entry for `/tmp/demi-s4-handoff` in `~/.claude.json`, and disposable transcripts under `~/.claude/projects/-tmp-demi-s4-*`; bg sessions were removed with `claude stop`/`claude rm`. The owner chose to leave the remaining trust entry and transcripts in place (Q27).
 
-**S5: Codex render extraction** ([RESULT](../spikes/s5-render/RESULT.md), rustc 1.99, 4 cores). Historical extraction and visual baseline only: the experiment showed Codex's markdown/wrap/highlight/diff code could be vendored, with a thin Demi layer. Its snapshots remain useful; the owner rejected vendoring, and this is not the product dependency recommendation. The original spike evidence is unchanged. S5's figures use a different toolchain/method from S5b and are not a controlled comparison.
+**S5: Codex render extraction** (rustc 1.99). Historical extraction and visual baseline only: Codex's markdown/wrap/highlight/diff code could be vendored behind a thin Demi layer (about 12.9k lines). The owner rejected vendoring. Its normalized-item fixtures live on in `demi-render`'s tests.
 
 ### S5b: pinned render crates
 
-([RESULT](../spikes/s5b-render-pinned/RESULT.md), [detailed survey](../spikes/s5b-render-pinned/SURVEY.md)). This is a standalone research prototype, not product code. Exact-pinned proposal: ratatui 0.30.2; tui-markdown 0.3.12 (default features off); pulldown-cmark 0.13.5; syntect 5.3.0 + two-face 0.5.2 (`0.5.2+bat-0.26.1` in the lockfile); similar 3.2.0 (`std,text`); merman 0.9.2 (default features off, `ascii`, `diagram-flowchart`, `diagram-sequence`); unicode-width 0.2.2 and unicode-segmentation 1.13.3. One syntect backend: the owner chose pure-Rust `fancy` (Q32). The standalone demo uses crossterm; the proposed `demi-render` library has no crossterm or tokio. S5b found no usable published OpenAI Codex TUI/markdown/Mermaid/diff crate among the names surveyed (not an exhaustive search of all crate names).
+A standalone research prototype (2026-10-24) that chose the crate stack in "Crates and libraries"; `demi-render` (M1 ticket 09) is its product successor. One syntect backend: the owner chose pure-Rust `fancy` (Q32). S5b found no usable published OpenAI Codex TUI/markdown/Mermaid/diff crate among the names surveyed (not an exhaustive search).
 
-- `tui-markdown` explicitly calls itself an experimental PoC. S5b compared rendered fixtures at widths 100 and 40: boxed tables differ from S5's lighter rules; narrow tables can grow tall; links show URLs rather than OSC 8; quote continuations and nested fences have styling gaps. Merman flowchart renders at width 100 but falls back to source at width 40; sequence renders at both. Use `OverflowPolicy::Error` and source fallback.
-- Collapsed read/search/execute/edit/fetch/MCP/delegate rows each occupy one physical line. Mouse and Enter toggle expansion; reflow/scroll hit maps track the rendered ratatui buffer. The proposed per-item cache key is `(id, revision, width, view, theme)`; rows are prewrapped (one `Line` per screen row), and hit-testing excludes separators. Contract details are in DESIGN §12 and the result.
-- Streaming re-renders the **full document** per update and reports only a conservative stable prefix before a top-level blank line; candidates containing `[` are held because later reference links can change earlier spans. There is no tail-only cache. Round-2 fixes serialize parser-resolved reference definitions without container markers (global first-definition precedence retained) and shrink continuation indentation to fit wide graphemes. Tested 1/9-byte streams retained frozen rows and matched one-shot text/styles; cross-fence footnote numbering remains limited. This is not a universal equality claim.
-- **Fresh measurements:** Linux x86_64, rustc 1.96.1, 4 logical CPUs; one empty-target release build per backend, warm registry/toolchain cache, default parallelism, no sccache; wall time includes linker; `strip=true`; full demo binary. Package counts deduplicate host `cargo tree`, exclude root, and include proc-macro paths.
+- `tui-markdown` calls itself an experimental PoC. At widths 100 and 40: boxed tables differ from S5's lighter rules; narrow tables can grow tall; links show URLs rather than OSC 8; quote continuations and nested fences have styling gaps. Merman flowchart renders at width 100 but falls back to source at width 40; sequence renders at both.
+- Streaming re-renders the **full document** per update and reports only a conservative stable prefix before a top-level blank line; candidates containing `[` are held because later reference links can change earlier spans. Tested 1/9-byte streams kept frozen rows and matched one-shot text/styles; cross-fence footnote numbering remains limited. This is not a universal equality claim.
+- **Measurements** (Linux x86_64, rustc 1.96.1, 4 logical CPUs; one empty-target release build per backend, warm registry cache; full demo binary, stripped; host packages from `cargo tree`, root excluded):
 
   | Engine + merman | Clean release | Stripped demo | Host packages (normal / incl. build) | First TypeScript grammar |
   |---|---:|---:|---:|---:|
   | onig | 104.951 s | 10,015,136 B | 163 / 171 | 23.49 ms |
   | fancy | 107.865 s | 11,471,168 B | 166 / 170 | 286.81 ms |
 
-  First-use timing is one process with a shared syntax-set load followed by grammar compilation, not an independent cold-process sample or first-paint guarantee. Other first grammars: Rust 7.70/31.75 ms, Python 4.31/42.88 ms, shell 3.11/44.17 ms (onig/fancy). Onig needs a C compiler; fancy is pure Rust but two-face excludes some grammars (including PowerShell, Sass, ARM Assembly and Babel JavaScript). Both passed tested examples. Onig is the spike recommendation, not owner-approved.
-- LOC: 949 nonblank/non-`//` library lines (1,043 physical), 575 nonblank demo/fixture lines (595 physical), and 451 nonblank test lines (484 physical), per `scripts/loc.py` and `evidence/loc.json` (standalone example/scripts excluded, as before). The recovered 533 dense library lines use a different formatting/counting method and are not directly comparable. M1 estimate is 1.2–1.8k owned non-test lines plus tests. Round-2 validation exited 0: 18/18 tests (17 integration + 1 unit) in each of four engine/merman configurations, fixture widths 0..100, Indic list/quote graphemes at 1..5, strict Clippy, default snapshots and both Linux release PTY mouse/Enter/resize/exit smokes. Before-fix regressions exited 101. Final report-only review is pending; no Mac, kitty or zmx visual validation. Historical S5's rustc 1.99 measurements are not a controlled comparison.
+  First-use timing is one process with a shared syntax-set load followed by grammar compilation, not a cold-process sample or a first-paint figure. Other first grammars: Rust 7.70/31.75 ms, Python 4.31/42.88 ms, shell 3.11/44.17 ms (onig/fancy). Onig needs a C compiler; fancy is pure Rust but two-face excludes some grammars (including PowerShell, Sass, ARM Assembly and Babel JavaScript).
+- Size: about 950 library lines; the M1 estimate was 1.2–1.8k owned non-test lines plus tests.
+- Not validated: Mac, kitty or zmx rendering; the spike's final report-only review was still pending when it closed.
 
-**S6: `demi-editor` on helix-core** ([RESULT](../spikes/s6-editor/RESULT.md)). `cargo test`: 58 pass (17 ported owner cases, 33 README behaviors, 8 Helix extras), with five conflicting Pi-spec cases ignored. This is not proof the implementation follows every real Helix behavior: the result preserves some Pi-mode quirks (notably Normal-mode motions move rather than select). Owner chose Helix as authority; M1 must record/rewrite the divergent expectations. The full case table and implementation boundaries remain in the original result.
+**S6: `demi-editor` on helix-core.** 58 cases passed (17 ported owner cases, 33 README behaviours, 8 Helix extras), with five conflicting Pi-spec cases ignored; some Pi-mode quirks were preserved (Normal-mode motions moved rather than selected). The owner chose Helix as the authority (Q24); M1 ticket 10 rewrote those cases to Helix behaviour and records the remaining differences in [`crates/demi-editor/DIVERGENCES.md`](../crates/demi-editor/DIVERGENCES.md).

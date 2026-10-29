@@ -10,6 +10,9 @@ CLI/TUI integration:
    the same ordered cancel-dialogs / clear-queue / abort sequence that
    `force:true` sends up front (and returns the cleared queue, `{cleared}`).
    Other writer commands are refused throughout release, attach, and RPC return.
+   Begin is refused for a `failed` agent, with its first reason line
+   (`<name> failed: <reason>; `demi send` or `demi resume` relaunches it if
+   its workspace allows, then attach`); its lifecycle and reason stay untouched.
 3. Result (camelCase exactly):
    ```json
    {"leaseId":"…", "argv":["zmx","attach","demi-ID-LEASE"],
@@ -39,15 +42,40 @@ CLI/TUI integration:
    `notice` (a missing exit receipt, or recovery).
 
 A second begin during release/return is refused; the first request owns the
-handoff. Disconnecting that request does not cancel the persisted intent.
-`attach.release {"id":"…"}` (`demi attach --release <agent>`) is the owner's
-escape hatch for a stuck lease. It is refused while `shim.lock` is held (an RPC
-shim, or the interactive helper) or while zmx lists the session; a zmx probe
-error alone does not block it. Otherwise the lease becomes `failed` with a
-notice and the agent `parked`; a later send relaunches it.
+handoff. While waiting the refusal names the cancel (`an attach to <name> is
+already waiting for its turn to settle; run `demi attach --release <name>` to
+cancel it`); while returning it says to retry (`<name> is returning from an
+attach; …`). Disconnecting the first request does not cancel the persisted
+intent.
+
+`attach.release {"id":"…"}` (`demi attach --release <agent>`) does two things:
+- **Cancel a pending wait.** While the lease is `releasing` and the RPC
+  harness's stdin is still open, release ends the lease `failed` with the notice
+  "attach cancelled by the owner before the turn settled"; the agent keeps
+  running, its turn untouched. Once stdin has closed it refuses: `too late to
+  cancel: the turn settled and the handoff is under way`.
+- **End a stuck lease.** It is refused while `shim.lock` is held (an RPC shim or
+  the interactive helper: "if Pi is attached, quit it from `demi attach <name>`,
+  otherwise the handoff is still finishing: retry in a moment") or while zmx
+  lists the session; a zmx probe error alone does not block it. Otherwise the
+  lease becomes `failed` with a notice and the agent `parked`; a later send
+  relaunches it.
+
+The CLI prints `<name>: lease released; <running|parked>`.
 
 The CLI (`crates/demi/src/attach.rs`) and the TUI share this flow and its
-outcome messages. The TUI runs `attach.begin` on its own connection and thread,
+outcome messages. When begin will actually wait, the CLI first prints to stderr
+`waiting for <name>'s turn to finish before attaching (Ctrl+C to cancel; --force
+interrupts instead)`, or, for an agent waiting on an open question, that it
+attaches once the question is answered (`demi inbox`, `demi answer` or the TUI)
+and the turn finishes. During the wait, Ctrl+C, a hangup or SIGTERM cancels the
+handoff through `attach.release` and the CLI exits 1 with `attach cancelled;
+<name> is <state> under Demi`. If it is too late to cancel, Ctrl+C prints `too
+late to cancel; attaching now` and attaches normally; a hangup or SIGTERM exits
+with `could not cancel the attach (…); run `demi attach <name>` to reach it`.
+Until the zmx client returns, SIGINT only sets a flag in the CLI (the client
+itself gets the default disposition), so `attach.end` always runs and a Ctrl+C
+never leaves a hidden attached Pi. The TUI runs `attach.begin` on its own connection and thread,
 so pushed updates, hydration, the inbox and Ctrl+C keep working while it waits; its
 status line reads `attach: waiting for <agent>'s turn to settle — ctrl+c
 interrupts it`. Quitting the TUI (`q`) during that wait drops the begin
@@ -57,7 +85,9 @@ carries on. Once the turn settles it creates the agent's zmx session (state
 same lease. Before then a new begin reports the handoff in progress. A demid
 restart does not change this: the restarted daemon replays the live launch and
 keeps waiting under the persisted lease, closing stdin only once the turn is
-confirmed idle. The TUI prints this on exit.
+confirmed idle. The TUI prints this on exit. In the TUI, Ctrl+C during a
+`space a` wait interrupts the *selected* agent (not necessarily the one being
+attached); cancel a TUI wait with `demi attach --release <agent>`.
 
 ## Process and durability boundary
 
@@ -114,7 +144,7 @@ On restart:
 
 ## Session truth and hydration
 
-Pi launches load no extension: M1 ships no bridge code (ticket 25). Demi always
+Pi launches load no extension: M1 ships no bridge code. Demi always
 continues the session it launched. Switching sessions while attached (`/new`,
 `/resume`, `/fork`, `/clone`) is unsupported: that work stays in Pi's files but
 is not shown, the agent's `SessionRef` never changes, and the next RPC launch
@@ -153,27 +183,15 @@ No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 
-Final integrated tickets 16/18 validation (Linux, Rust 1.96.1):
-`cargo fmt --all -- --check`, strict workspace/all-target Clippy, and
-`cargo test --workspace --locked` pass: 341 tests, 0 failed, 0 ignored.
-At that time the bridge's generated types were current and its tests passed;
-ticket 25 removed the bridge. No packages were fetched.
-Tests/probes used disposable absolute cwd and temporary HOME/XDG/runtime/JJ_CONFIG;
-build/test scratch used a separate TMPDIR. No real Pi/zmx/provider or owner state
-was used. The final independent Sol xhigh adversarial review of
-16/18 and fake-harness owner CLI/TUI journey found no remaining P1/P2 findings.
-The [recovery readiness audit](../../docs/audit-m1/6-recovery-readiness.md)
-records model selection, evidence, size-target limitations and remaining gates.
-
 Acceptance tests in `crates/demi-it/tests/attach.rs` run real demid, shim, and
 scripted fake Pi under temp HOME, plus a Python fake zmx/interactive host. They
 cover continuity/no replay, detach/re-attach, all competing writer commands,
 restart while attached and exit while down, restart during release, default wait
 and answerable dialogs, force cancellation, recoverable create/probe failure,
-a session switch that is not followed (ticket 25), private zmx env,
-persisted intent, and a late failed create locked out by an RPC writer.
-Ticket 18 adds `restart_during_release_keeps_waiting_under_the_persisted_lease`
-(replacing the test that asserted the park) and
+a session switch that is not followed, private zmx env, persisted intent, a
+late failed create locked out by an RPC writer,
+`restart_during_release_keeps_waiting_under_the_persisted_lease`,
+`interrupt_ends_a_default_attach_wait`, and
 `attach_end_reports_the_exit_and_release_ends_a_stuck_lease` (receipt code,
 fresh `attach.end`, release refused under the lock, release of a lease stuck on
 zmx probe errors). The fake interactive Pi asserts that `shim.lock` is held and
@@ -182,33 +200,26 @@ and non-zero receipts and refusal under an existing flock. The three CLI attach
 tests include a PTY launching `attach-exec` from ignored terminal signals: the
 child has terminal stdin/stdout/stderr, stays in the foreground process group,
 and terminal Ctrl+C kills the child while the helper survives to atomically
-write its SIGINT receipt. The 12 daemon integration tests include non-zero exit
+write its SIGINT receipt. The daemon integration tests cover non-zero exit
 while demid is down, explicit resume with context, clean idle exit, signal exit,
 send-with-resume context, and queue return. CLI tests verify printed queue/reason
-and that a no-op stop reports the actual lifecycle, not `parked`.
+and that a no-op stop reports the actual lifecycle, not `parked`. Ticket 26 adds
+`cli_attach.rs` tests for the waiting line, cancelling a wait by Ctrl+C or
+hangup, a too-late Ctrl+C that still attaches, `--release` cancelling a
+wait, and the refusal for failed agents.
 
-A separate built CLI/TUI journey dispatched three fake workers, answered a
-question, restored cleared queue text alongside an existing TUI draft, restarted
-demid during an attach wait, detached/re-attached, refused release of a live
-helper, quit the interactive host (fresh `attach.end`), killed a busy fake,
-inspected its reason/stderr in `ls`, explicitly resumed with context, then parked
-all workers and stopped demid. The waiting client loses its connection on daemon
-restart; after the turn settles, another attach reaches the same lease.
-
-Second-review fixes add `interrupt_ends_a_default_attach_wait` and tighten
-`async_prompt_preflight_must_finish_before_attach_releases_stdin` to require no
-`get_state` before the prompt receipt.
-
-Limitations: no real Pi/zmx or Mac run (owner authorization/dogfood still needed).
+Limitations: no real Pi/zmx or Mac run (owner dogfood, ticket 13).
 `demi attach-exec` has not run under real zmx yet. If the helper is killed
 while Pi keeps running (it ignores the terminal signals, so only an explicit
 kill does this), the lock is free while Pi still writes, as with a killed RPC
 shim. Queued messages cleared by `force` are dropped (only `agents.interrupt`
 returns them).
-The attached transcript is frozen until exit/rehydration; live message-granularity
-session tailing is not implemented. Images/custom Pi message forms are outside
-M1 hydration. Work done in another session after a switch while attached is not
-shown (unsupported, ticket 25). A hung Pi shutdown retains the lease rather than killing a default-wait
-turn on a timer. `SpawnSpec.profile`, `.mcp` and `.limits` are rejected until M2
+The attached transcript is paused until exit/rehydration (owner, Round 7: live
+tailing dropped). Images/custom Pi message forms are outside M1 hydration. Work
+done in another session after a switch while attached is not shown
+(unsupported). A hung Pi shutdown retains the lease rather than killing a default-wait
+turn on a timer. A demid restart after stdin closed can let a cancel succeed
+while the harness exits; the agent then ends `exited` or `interrupted` rather
+than attached. `SpawnSpec.profile`, `.mcp` and `.limits` are rejected until M2
 (ticket 23); attach adds no director/dispatch tools, Claude handling, or trust
 configuration.

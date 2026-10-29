@@ -29,7 +29,7 @@ Run them with `RUSTUP_TOOLCHAIN=1.96.1` (the owner's shell exports a newer `RUST
 
 Coverage expectations:
 - codecs against `fixtures/`;
-- shim and daemon against the fake harness (S2b's `test.mjs` is the shim oracle);
+- shim and daemon against the fake harness (the shim tests are S2b's checks ported to Rust);
 - workspaces against disposable jj repos;
 - a PTY smoke test of the TUI.
 

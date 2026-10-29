@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Spikes are throwaway evidence with their own lockfiles.
-exclude = ["spikes"]
 
 [workspace.package]
 version = "0.1.0"

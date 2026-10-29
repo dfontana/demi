@@ -1,4 +1,5 @@
-// Normalized-item fixtures ported from spikes/s5-render (S1 Pi/Claude sessions) plus one
+// Normalized-item fixtures ported from spike S5 (`spikes/s5-render`, in jj change rsxmxkny),
+// built from S1's Pi/Claude sessions, plus one
 // "dense" transcript covering every collapsed tool kind.
 use demi_render::model::*;
 
