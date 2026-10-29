@@ -10,7 +10,7 @@ Two independent audits on 2026-10-28 checked the build:
 
 ## Evidence
 
-Linux x86_64, Rust 1.96.1, isolated HOME, offline, before ticket 26: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass; `cargo test --workspace --locked` passes **353 tests, 0 failed, 0 ignored** (no `#[ignore]` anywhere). This includes 14 PTY tests of the TUI (12 against a fake socket, 2 against the real daemon/shim/fake Pi). Ticket 26's revision passes 360. `cargo check` for `aarch64-` and `x86_64-apple-darwin` passes for `demi-shim`, `demi-protocol`, `demi-adapters` and `demi-fake`; the full workspace can't be cross-checked from Linux (the `tree-house` C build). Measured budgets (fake Pi, quiet host): first paint 125–140 ms, streaming p95 125–133 ms at ~160 deltas/s, idle CPU <1% ([PUSH-EVIDENCE](crates/demi-tui/PUSH-EVIDENCE.md), DESIGN §12).
+Linux x86_64, Rust 1.96.1, isolated HOME, offline, integrated tree with ticket 26 (2026-10-29): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass; `cargo test --workspace --locked` passes **361 tests, 0 failed, 0 ignored** (no `#[ignore]` anywhere). This includes 14 PTY tests of the TUI (12 against a fake socket, 2 against the real daemon/shim/fake Pi). `cargo check` for `aarch64-` and `x86_64-apple-darwin` passes for `demi-shim`, `demi-protocol`, `demi-adapters` and `demi-fake`; the full workspace can't be cross-checked from Linux (the `tree-house` C build). Measured budgets (fake Pi, quiet host): first paint 125–140 ms, streaming p95 125–133 ms at ~160 deltas/s, idle CPU <1% ([PUSH-EVIDENCE](crates/demi-tui/PUSH-EVIDENCE.md), DESIGN §12).
 
 ## Known limits worth knowing
 
@@ -21,7 +21,7 @@ Linux x86_64, Rust 1.96.1, isolated HOME, offline, before ticket 26: `cargo fmt 
 - **Ticket 18** met its behaviour but not its size target.
 - **Zellij smoke test** (owner-requested, undated): the real CLI/TUI, daemon and shim with the fake Pi in an isolated HOME, driven through Zellij pane tools; reply, typed prompt, inbox answer, `space s` park, send-to-relaunch and `q` all worked. The one oddity, `relaunch after park` arriving as `eunch after park`, is explained: the text was typed in Helix Normal mode (`r e` replaces with `e`, `l` moves, `a` appends), not input loss (reproduced by the traceability audit's editor probe: `Editor::new("")`, Esc, then typing the text gives `eunch after park`).
 
-- **Ticket 26 limits (documented, not fixed):** the TUI draws a failed agent with the idle glyph and truncates its reason in the tree; `demi ls`' CWD column shows a workspace path that was never created; a failed workspace whose directory exists (demid crashed during `jj workspace add`) still gets the forget advice and `remove --forget-workspace` refuses; a demid restart after stdin closed can let an attach cancel succeed while the harness exits (the agent ends `exited` or `interrupted`); in the TUI, `q` during a `space a` wait leaves it pending and Ctrl+C interrupts the selected agent (cancel with `demi attach --release`).
+- **Ticket 26 limits (documented, not fixed):** the TUI draws a failed agent with the idle glyph and truncates its reason in the tree; `demi ls`' CWD column shows a workspace path that was never created; a failed workspace whose directory exists (demid crashed during `jj workspace add`) still gets the forget advice and `remove --forget-workspace` refuses; a demid restart after stdin closed can let an attach cancel succeed while the harness exits (the agent ends `exited` or `interrupted`); in the TUI, `q` during a `space a` wait leaves it pending and Ctrl+C interrupts the selected agent (cancel with `demi attach --release`); an attach cancel is keyed by agent, so it could in principle cancel another client's wait on the same agent; the waiting line can print a few ms before a racing second attach is refused; the "no lease yet, retry" cancel branch is untested.
 - **Journey-audit nits not in ticket 26:** the CLI detach message says "Detach with Ctrl-\" after you detached and names the ULID; `demi show` reports the current retention setting, not the one that pruned a log; a daemon config error hides the file path; a successful `demi answer` prints nothing; `demi send` doesn't say steer or queue; some errors name agents by ULID; multi-line user messages lose the hanging indent; inbox key wording varies (`x`, `ctrl+x`, cancel/decline).
 
 ## Known open risks
@@ -37,7 +37,7 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 
 ## Next action
 
-Ticket 26's re-review, then the owner runs [DOGFOOD.md](docs/DOGFOOD.md) on Linux, then the real-Mac check last. Live harness calls are owner-only.
+The owner runs [DOGFOOD.md](docs/DOGFOOD.md) on Linux, then the real-Mac check last. Live harness calls are owner-only.
 
 ## History
 

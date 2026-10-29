@@ -11,8 +11,10 @@ CLI/TUI integration:
    `force:true` sends up front (and returns the cleared queue, `{cleared}`).
    Other writer commands are refused throughout release, attach, and RPC return.
    Begin is refused for a `failed` agent, with its first reason line
-   (`<name> failed: <reason>; `demi send` or `demi resume` relaunches it if
-   its workspace allows, then attach`); its lifecycle and reason stay untouched.
+   (`<name> failed: <reason>; `demi send` or `demi resume` relaunches it, then
+   attach`, or, when its workspace failed or was forgotten, `…; its workspace is
+   <state>, so `demi remove <name>` and dispatch it again`); its lifecycle and
+   reason stay untouched.
 3. Result (camelCase exactly):
    ```json
    {"leaseId":"…", "argv":["zmx","attach","demi-ID-LEASE"],
@@ -72,7 +74,11 @@ and the turn finishes. During the wait, Ctrl+C, a hangup or SIGTERM cancels the
 handoff through `attach.release` and the CLI exits 1 with `attach cancelled;
 <name> is <state> under Demi`. If it is too late to cancel, Ctrl+C prints `too
 late to cancel; attaching now` and attaches normally; a hangup or SIGTERM exits
-with `could not cancel the attach (…); run `demi attach <name>` to reach it`.
+with a `demi attach <name>` hint instead. If the cancel can't reach demid at all,
+Ctrl+C says so and keeps waiting (press it again to retry); a hangup or SIGTERM
+exits with the error. The cancel is keyed by agent, not lease, so in principle
+it can cancel another client's wait on the same agent; the "no lease yet, retry"
+branch is untested.
 Until the zmx client returns, SIGINT only sets a flag in the CLI (the client
 itself gets the default disposition), so `attach.end` always runs and a Ctrl+C
 never leaves a hidden attached Pi. The TUI runs `attach.begin` on its own connection and thread,
