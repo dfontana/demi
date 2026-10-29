@@ -1,5 +1,11 @@
 # Demi: status
 
+## Zellij detached-session smoke test
+
+Owner-requested interactive probe using the Zellij pane tools: built `demi` with Rust 1.96.1 (`cargo build --offline --locked -p demi`), opened a split, and ran the real CLI/TUI, daemon and shim with `demi-fake-pi` under `/tmp/demi-zellij-CXDOhM` (isolated HOME/XDG/runtime and non-repo cwd). Screen reads and key injection worked: initial reply, typed prompt/reply, inbox select/answer (request cleared and reply rendered), `space s` park, send-to-relaunch, and `q` exit. CLI transcript inspection confirmed the exchanges. Agent and daemon stopped; probe pane closed. No real harness/provider/session or owner repo was used.
+
+**Limits / next action.** This proves pane control in the existing Zellij session, not independent detection of whether its UI client was detached. The ~27-column split clipped labels and inbox content. One injected `relaunch after park` arrived as `eunch after park`; its cause (pane injection versus application input) is not established. Reproduce that with paced versus bulk input in a wider pane before treating the tooling as a lossless input oracle. No product code changed or full regression suite run.
+
 ## 2026-10-25 (night): Round 7 pre-run tickets 21–25 integrated
 
 **Owner, Round 7** ([OPEN-QUESTIONS §0c](docs/OPEN-QUESTIONS.md)): build the TUI lifecycle controls and the 8 MiB framing cap; measure budgets once; reject the M2 spawn fields; drop version warnings, CI (workflow deleted) and the gap-27 fixture. The transcript pausing while attached is intended. Session switching while attached is **out of scope**: it was the main source of complexity and Demi-managed sessions aren't switched in practice.
