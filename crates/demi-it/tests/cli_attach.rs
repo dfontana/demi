@@ -471,6 +471,215 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
     assert_eq!(calls[3]["params"]["leaseId"], "lease-after-command-failure");
 }
 
+#[test]
+fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
+    let world = World::new();
+    let slow = format!(
+        "fake:{}",
+        json!({"reply": "a b c d e f g h", "chunks": 8, "delay_ms": 400})
+    );
+    world.ok(&["dispatch", &slow]);
+    let deadline = Instant::now() + WAIT;
+    while world.rows()[0]["status"] != "thinking" {
+        assert!(Instant::now() < deadline, "w1 never started thinking");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let mut waiting = world
+        .cmd(BIN)
+        .args(["attach", "w1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The CLI says at once why it is waiting and how to get out.
+    let mut stderr = BufReader::new(waiting.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("waiting for w1's turn to finish")
+            && line.contains("Ctrl+C to cancel")
+            && line.contains("--force"),
+        "{line}"
+    );
+    // Once its begin is in, a second attach names the CLI command that
+    // cancels the first.
+    wait_releasing(&world);
+    let again = world.demi(&["attach", "w1"]);
+    let again = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        again.contains("already waiting") && again.contains("`demi attach --release w1`"),
+        "{again}"
+    );
+    // That attach does not wait, so it does not say it does.
+    assert!(!again.contains("before attaching"), "{again}");
+
+    kill(Pid::from_raw(waiting.id() as i32), Signal::SIGINT).unwrap();
+    let status = waiting.wait().unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(!status.success());
+    assert!(
+        rest.contains("attach cancelled; w1 is running under Demi"),
+        "{rest}"
+    );
+
+    // The turn finishes under Demi; no zmx session or client ever starts.
+    world.idle("w1");
+    assert!(world.host_calls().is_empty());
+    assert_eq!(
+        fs::read_dir(world.path("rt/zmx"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0
+    );
+    world.ok(&["send", "w1", "fake:{\"reply\":\"still mine\"}"]);
+    world.idle("w1");
+    assert!(world.ok(&["show", "w1"]).contains("still mine"));
+}
+
+#[test]
+fn hangup_during_the_wait_cancels_the_pending_handoff() {
+    let world = World::new();
+    let slow = format!(
+        "fake:{}",
+        json!({"reply": "a b c d e f", "chunks": 6, "delay_ms": 300})
+    );
+    world.ok(&["dispatch", &slow]);
+    let deadline = Instant::now() + WAIT;
+    while world.rows()[0]["status"] != "thinking" {
+        assert!(Instant::now() < deadline, "w1 never started thinking");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let waiting = world
+        .cmd(BIN)
+        .args(["attach", "w1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The owner closes the window once the attach is pending.
+    wait_releasing(&world);
+    kill(Pid::from_raw(waiting.id() as i32), Signal::SIGHUP).unwrap();
+    let out = waiting.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("attach cancelled; w1 is running under Demi"),
+        "{stderr}"
+    );
+    world.idle("w1");
+    assert!(world.host_calls().is_empty());
+}
+
+/// Waits, without competing for the lease, until `w1`'s attach is pending.
+fn wait_releasing(world: &World) {
+    let id = world.rows()[0]["id"].clone();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let stream = std::os::unix::net::UnixStream::connect(world.path("rt/demid.sock")).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut reply = |id_: u64, method: &str, params: Value| {
+            writeln!(
+                writer,
+                "{}",
+                json!({"jsonrpc":"2.0","id":id_,"method":method,"params":params})
+            )
+            .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        reply(
+            1,
+            "hello",
+            json!({"client":"cli","protocolVersion":demi_protocol::PROTOCOL_VERSION}),
+        );
+        if reply(2, "attach.status", json!({"id": id}))["result"]["state"] == "releasing" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the attach never began");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
+    let world = World::new();
+    world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
+    world.idle("w1");
+    let id = world.rows()[0]["id"].as_str().unwrap().to_owned();
+    // The RPC harness lingers after stdin closes, widening the window
+    // between the turn settling and the zmx session existing.
+    fs::write(world.path("home/pi-slow-exit"), "").unwrap();
+    let attach = world
+        .cmd(BIN)
+        .args(["attach", "w1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&world.path(&format!("home/stdin-closed-{id}")));
+    kill(Pid::from_raw(attach.id() as i32), Signal::SIGINT).unwrap();
+    let out = attach.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("too late to cancel; attaching now"),
+        "{stderr}"
+    );
+    // The owner was attached: the client ran and attach.end reported.
+    assert_eq!(world.host_calls().len(), 1);
+    assert!(stdout.contains("lease retained"), "{stdout}");
+}
+
+#[test]
+fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
+    let world = World::new();
+    world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
+    world.idle("w1");
+    fs::write(world.path("home/zmx-slow-client"), "").unwrap();
+    let attach = {
+        use std::os::unix::process::CommandExt;
+        world
+            .cmd(BIN)
+            .args(["attach", "w1"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    wait_for_file(&world.path("home/client-started"));
+    // A terminal Ctrl+C reaches the whole foreground group.
+    nix::sys::signal::killpg(Pid::from_raw(attach.id() as i32), Signal::SIGINT).unwrap();
+    let out = attach.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // The client died, but the CLI survived to call attach.end and say how
+    // to reconnect.
+    assert!(!out.status.success());
+    assert!(
+        stdout.contains("lease retained") && stdout.contains("to reconnect"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
@@ -487,6 +696,8 @@ if '--mode' in args:
         r=json.loads(line)
         child.stdin.write(line); child.stdin.flush()
     child.stdin.close(); child.wait(); thread.join()
+    (home/('stdin-closed-'+ident)).touch()
+    if (home/'pi-slow-exit').exists(): time.sleep(2.5)
 else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
@@ -524,6 +735,8 @@ elif args[0]=='attach' and '--labels' in args:
         time.sleep(.01)
     else: sys.exit(5)
 elif args[0]=='attach':
+    if (home/'zmx-slow-client').exists():
+        (home/'client-started').touch(); time.sleep(3)
     with open(home/'host-calls.jsonl','a') as f:
         f.write(json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd(),'zmxDir':os.environ.get('ZMX_DIR'),
             'hadZmxSession':'ZMX_SESSION' in os.environ,'inherited':os.environ.get('DEMI_ATTACH_INHERITED')})+'\n')

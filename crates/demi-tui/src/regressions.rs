@@ -1642,3 +1642,24 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     assert_eq!(app.status, "No interrupted agents to resume");
     assert!(app.pending.is_none());
 }
+
+#[test]
+fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
+    // Rows from before the fix still carry the initial `starting` status.
+    let failed = agent(
+        "bad",
+        json!({"state":"failed","message":"workspace: bad base revision: nosuchrev\nmore"}),
+        "starting",
+        json!({}),
+    );
+    let mut app = App {
+        agents: vec![failed],
+        selected: Some("bad".into()),
+        connected: true,
+        ..App::default()
+    };
+    let text = screen(&mut app, 140, 28);
+    assert!(text.contains("failed: workspace: bad base"), "{text}");
+    assert!(text.contains("failed · ctx —"), "{text}");
+    assert!(!text.contains("starting"), "{text}");
+}

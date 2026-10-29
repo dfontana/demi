@@ -48,6 +48,8 @@ impl World {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.path("rt"))
             .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            // Never reach a real zmx, even if an attach went wrong.
+            .env("DEMI_ZMX_COMMAND", json!([self.path("no-zmx")]).to_string())
             .env("JJ_CONFIG", self.path("jj.toml"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -372,4 +374,114 @@ fn resume_all_relaunches_only_interrupted_agents() {
     w.idle("w3");
     assert_eq!(w.row("w2")["lifecycle"]["state"], "parked");
     assert_eq!(w.ok(&["resume", "--all"]), "no interrupted agents\n");
+}
+
+#[test]
+fn failed_agents_read_failed_refuse_attach_and_remove_without_workspace_advice() {
+    let w = World::new();
+    let repo = w.path("work/repo");
+    let jj = |dir: &Path, args: &[&str]| {
+        let out = w.cmd("jj").current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    jj(&w.path("work"), &["git", "init", "--colocate", "repo"]);
+    fs::write(repo.join("a.txt"), "one\n").unwrap();
+    jj(&repo, &["commit", "-m", "base"]);
+    for name in ["bad", "bad2"] {
+        w.ok(&[
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--base",
+            "nosuchrev",
+            "--name",
+            name,
+            "hi",
+        ]);
+        w.until(name, "failed", |r| r["lifecycle"]["state"] == "failed");
+    }
+    let reason = w.row("bad")["lifecycle"]["message"].clone();
+    assert!(reason.as_str().unwrap().contains("nosuchrev"), "{reason}");
+    // Not `starting`: no harness ever ran.
+    assert_eq!(w.row("bad")["status"], "idle");
+    let ls = w.ok(&["ls"]);
+    let line = ls.lines().find(|l| l.starts_with("bad ")).unwrap();
+    assert_eq!(
+        line.split_whitespace().take(3).collect::<Vec<_>>(),
+        ["bad", "failed", "failed"],
+        "{ls}"
+    );
+
+    // Refused like send/resume, and the failure is kept.
+    let attach = w.demi(&["attach", "bad"]);
+    assert!(!attach.status.success());
+    let err = String::from_utf8_lossy(&attach.stderr);
+    assert!(
+        err.contains("bad failed: ") && err.contains("nosuchrev"),
+        "{err}"
+    );
+    // send/resume are refused for a failed workspace; don't suggest them.
+    assert!(
+        err.contains("its workspace is failed, so `demi remove bad` and dispatch it again")
+            && !err.contains("demi send"),
+        "{err}"
+    );
+    let row = w.row("bad");
+    assert_eq!(row["lifecycle"]["state"], "failed");
+    assert_eq!(row["lifecycle"]["message"], reason);
+
+    // Without a workspace row, send/resume relaunch a failed agent.
+    fs::create_dir(w.path("work/plain")).unwrap();
+    w.ok(&[
+        "dispatch",
+        "--cwd",
+        w.path("work/plain").to_str().unwrap(),
+        "--isolated",
+        "--name",
+        "plain",
+        "hi",
+    ]);
+    w.until("plain", "failed", |r| r["lifecycle"]["state"] == "failed");
+    let err = String::from_utf8_lossy(&w.demi(&["attach", "plain"]).stderr).into_owned();
+    assert!(
+        err.contains("plain failed: ") && err.contains("`demi send` or `demi resume`"),
+        "{err}"
+    );
+    w.ok(&["remove", "plain"]);
+
+    // The workspace was never created: nothing to forget or clean up.
+    let removed = w.ok(&["remove", "bad"]);
+    assert_eq!(removed, "bad: removed\n");
+    assert_eq!(
+        w.ok(&["remove", "--forget-workspace", "bad2"]),
+        "bad2: removed\n"
+    );
+    assert!(w.rows().is_empty());
+}
+
+#[test]
+fn ls_into_a_closed_pipe_exits_quietly() {
+    let w = World::new();
+    w.ok(&["dispatch", "hi"]);
+    w.idle("w1");
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let out = w
+        .cmd(BIN)
+        .arg("ls")
+        .stdout(std::process::Stdio::from(write))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }

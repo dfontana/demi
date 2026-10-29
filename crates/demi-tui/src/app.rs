@@ -2037,7 +2037,7 @@ impl App {
             Span::styled(
                 format!(
                     "{} · {} · {} · {} · {}",
-                    status_name(agent.status),
+                    status_label(agent),
                     percent,
                     cost,
                     tokens,
@@ -2466,6 +2466,15 @@ fn status_glyph(row: &AgentRow) -> &'static str {
     }
 }
 
+/// The status shown for an agent: a failed agent never ran a turn, so it
+/// reads `failed` rather than its initial turn status.
+fn status_label(agent: &AgentRow) -> &'static str {
+    match agent.lifecycle {
+        Lifecycle::Failed { .. } => "failed",
+        _ => status_name(agent.status),
+    }
+}
+
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Starting => "starting",
@@ -2765,7 +2774,11 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
             .as_deref()
             .and_then(|r| r.lines().next())
             .map_or("interrupted".into(), |r| format!("interrupted: {r}")),
-        Lifecycle::Failed { .. } => "failed".into(),
+        Lifecycle::Failed { message } => message
+            .lines()
+            .next()
+            .filter(|m| !m.is_empty())
+            .map_or("failed".into(), |m| format!("failed: {m}")),
     }
 }
 

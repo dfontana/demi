@@ -1,6 +1,24 @@
 //! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon`,
 //! `demi shim`, and the default terminal UI. `demi mcp` arrives in M4.
 
+/// `println!` for command output: a closed pipe (`demi ls | head`) ends
+/// the process quietly instead of panicking.
+macro_rules! outln {
+    () => {
+        $crate::write_stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// `print!` with the same broken-pipe handling as `outln!`.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!($($arg)*))
+    };
+}
+
 mod attach;
 mod client;
 mod exec;
@@ -154,6 +172,18 @@ enum DaemonAction {
     Restart,
 }
 
+/// Writes command output; exits 0 once the reader has gone away.
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_fmt(args).and_then(|()| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
+}
+
 /// Runs `demi` with full process arguments; returns the exit code.
 pub fn main(args: Vec<String>) -> i32 {
     // The shim forks, so it runs before anything else touches the process.
@@ -192,10 +222,16 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             let agent = resolve(&mut client, &agent)?;
             if release {
                 client.call("attach.release", json!({"id": agent.id}))?;
-                println!("{}: lease released; parked", agent.name);
+                // A cancelled wait leaves the agent running; a stuck lease parks it.
+                let now = resolve(&mut client, &agent.id.0)?;
+                outln!(
+                    "{}: lease released; {}",
+                    agent.name,
+                    lifecycle(&now.lifecycle)
+                );
                 return Ok(());
             }
-            attach::run(&mut client, &agent.id, force)
+            attach::run(paths, client, &agent, force)
         }
         Some(cmd) => {
             let mut c = Client::connect(paths)?;
@@ -314,7 +350,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
         DaemonAction::Status => match Client::connect_existing(paths) {
             Ok(mut c) => {
                 let st = c.call("daemon.status", json!({}))?;
-                println!(
+                outln!(
                     "demid running: pid {}, {} agents ({} running), up {}s",
                     st["pid"],
                     st["agents"],
@@ -324,7 +360,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
                 Ok(())
             }
             Err(_) => {
-                println!("demid is not running");
+                outln!("demid is not running");
                 Ok(())
             }
         },
@@ -332,7 +368,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
         DaemonAction::Restart => {
             stop_daemon(paths)?;
             Client::connect(paths)?;
-            println!("demid restarted");
+            outln!("demid restarted");
             Ok(())
         }
     }
@@ -342,7 +378,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
 /// protocol versions.
 fn stop_daemon(paths: &Paths) -> Result<()> {
     let Ok(mut c) = Client::raw(paths) else {
-        println!("demid is not running");
+        outln!("demid is not running");
         return Ok(());
     };
     c.call("daemon.shutdown", json!({}))?;
@@ -447,7 +483,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 spec["mcp"] = json!({"kind": "names", "names": names});
             }
             let r = c.call("agents.spawn", spec)?;
-            println!(
+            outln!(
                 "{}  {}",
                 r["name"].as_str().unwrap_or("?"),
                 r["id"].as_str().unwrap_or("?")
@@ -456,12 +492,18 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
         Cmd::Ls { json } => {
             let rows = rows(c)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
                 return Ok(());
             }
-            println!(
+            outln!(
                 "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
-                "NAME", "STATE", "STATUS", "CTX", "COST", "?", "DIFF"
+                "NAME",
+                "STATE",
+                "STATUS",
+                "CTX",
+                "COST",
+                "?",
+                "DIFF"
             );
             let mut reasons = Vec::new();
             for r in rows {
@@ -474,7 +516,15 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     }
                     _ => {}
                 }
-                let status = serde_json::to_value(r.status).unwrap();
+                // A failed agent never ran a turn; its initial status would mislead.
+                let status = match r.lifecycle {
+                    Lifecycle::Failed { .. } => "failed".to_owned(),
+                    _ => serde_json::to_value(r.status)
+                        .unwrap()
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_owned(),
+                };
                 let ctx = r
                     .usage
                     .as_ref()
@@ -495,11 +545,11 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     .as_ref()
                     .filter(|d| d.files > 0)
                     .map_or(String::new(), |d| format!("+{} -{}", d.added, d.removed));
-                println!(
+                outln!(
                     "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  {}",
                     r.name,
                     lifecycle(&r.lifecycle),
-                    status.as_str().unwrap_or("?"),
+                    status,
                     ctx,
                     cost,
                     req,
@@ -509,9 +559,9 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             }
             for (name, state, reason) in reasons {
                 let mut lines = reason.lines();
-                println!("\n{name} {state}: {}", lines.next().unwrap_or(""));
+                outln!("\n{name} {state}: {}", lines.next().unwrap_or(""));
                 for line in lines {
-                    println!("  | {line}");
+                    outln!("  | {line}");
                 }
             }
         }
@@ -533,7 +583,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 "agents.send",
                 json!({"id": a.id, "text": text.join(" "), "mode": mode}),
             )?;
-            println!("{}: {}", a.name, r.as_str().unwrap_or("sent"));
+            outln!("{}: {}", a.name, r.as_str().unwrap_or("sent"));
         }
         Cmd::Interrupt { agent } => {
             let a = resolve(c, &agent)?;
@@ -542,7 +592,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     .map_err(|e| e.to_string())?;
             // Default V: queued messages come back to the owner, not lost.
             for text in r.cleared {
-                println!("{}: cleared from the queue: {text}", a.name);
+                outln!("{}: cleared from the queue: {text}", a.name);
             }
         }
         Cmd::Stop { agent, kill } => {
@@ -552,26 +602,26 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             // Report what the agent is now: stopping a failed or exited
             // agent changes nothing.
             let now = resolve(c, &a.id.0)?;
-            println!("{}: {}", a.name, lifecycle(&now.lifecycle));
+            outln!("{}: {}", a.name, lifecycle(&now.lifecycle));
         }
         Cmd::Resume {
             agent: Some(agent), ..
         } => {
             let a = resolve(c, &agent)?;
             c.call("agents.resume", json!({"id": a.id}))?;
-            println!("{}: resumed", a.name);
+            outln!("{}: resumed", a.name);
         }
         Cmd::Resume { agent: None, .. } => {
             let rows = rows(c)?;
             let ids = demi_tui::resume_all_order(&rows);
             if ids.is_empty() {
-                println!("no interrupted agents");
+                outln!("no interrupted agents");
             }
             let mut refused = 0;
             for id in &ids {
                 let name = rows.iter().find(|r| &r.id == id).map_or("?", |r| &r.name);
                 match c.call("agents.resume", json!({"id": id})) {
-                    Ok(_) => println!("{name}: resumed"),
+                    Ok(_) => outln!("{name}: resumed"),
                     Err(e) => {
                         refused += 1;
                         eprintln!("{name}: not resumed: {e}");
@@ -591,12 +641,12 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 "agents.remove",
                 json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
             )?;
-            println!("{}: removed", a.name);
+            outln!("{}: removed", a.name);
             if r["workspaceForgotten"] != true
                 && let Some(path) = r["workspacePath"].as_str()
             {
                 // The agent is gone, so `demi forget <agent>` can no longer find it.
-                println!(
+                outln!(
                     "Workspace kept at {path}; forget it from its repo with `jj workspace forget {}`. Next time, run `demi forget {}` before `demi remove`.",
                     r["jjWorkspace"].as_str().unwrap_or("demi-<id>"),
                     a.name
@@ -646,7 +696,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             }
             for e in &entries {
                 if let Some(line) = entry_line(&e["update"]) {
-                    println!("{line}");
+                    outln!("{line}");
                 }
             }
         }
@@ -654,8 +704,8 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             let a = resolve(c, &agent)?;
             let diff = c.call("workspaces.diff", json!({"id": a.id}))?;
             match diff.as_str().unwrap_or_default() {
-                "" => println!("(no changes)"),
-                diff => print!("{diff}"),
+                "" => outln!("(no changes)"),
+                diff => out!("{diff}"),
             }
         }
         Cmd::Forget { agent, delete_dir } => {
@@ -665,9 +715,9 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 json!({"id": a.id, "deleteDir": delete_dir}),
             )?;
             if delete_dir {
-                println!("{}: forgotten; directory deleted", a.name);
+                outln!("{}: forgotten; directory deleted", a.name);
             } else {
-                println!(
+                outln!(
                     "{}: forgotten; directory kept at {}",
                     a.name,
                     result["path"].as_str().unwrap_or("?")
@@ -688,7 +738,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                         format!("  [{}]", o.join(" | "))
                     })
                     .unwrap_or_default();
-                println!(
+                outln!(
                     "{}  {}  {}{choices}",
                     r["id"].as_str().unwrap_or("?"),
                     names.get(agent).map_or(agent, String::as_str),

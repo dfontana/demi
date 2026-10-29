@@ -366,6 +366,11 @@ impl Actor {
 
     fn fail(&mut self, e: String) {
         eprintln!("demid: {}: {e}", self.id);
+        // No harness runs, so no turn is starting (as after an exit).
+        self.status = RunStatus::Idle;
+        if let Err(e) = self.d.reg.set_status(&self.id, RunStatus::Idle) {
+            eprintln!("demid: {}: {e}", self.id);
+        }
         self.set_lifecycle(Lifecycle::Failed { message: e });
     }
 
@@ -707,9 +712,15 @@ impl Actor {
                 return;
             }
             if l.active() {
-                let _ = reply.send(Err(
-                    "attach handoff already in progress; inspect attach.status".into(),
-                ));
+                let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
+                let _ = reply.send(Err(if l.status.state == LeaseState::Releasing {
+                    format!(
+                        "an attach to {name} is already waiting for its turn to settle; \
+                         run `demi attach --release {name}` to cancel it"
+                    )
+                } else {
+                    format!("{name} is returning from an attach; run `demi attach {name}` again in a moment")
+                }));
                 return;
             }
         }
@@ -724,6 +735,28 @@ impl Actor {
                 return;
             }
         };
+        // Refuse every failed agent (send/resume refuse only a failed
+        // workspace and otherwise relaunch): a failed attach would turn it
+        // into a parked one and erase why it failed.
+        if let Lifecycle::Failed { message } = &rec.lifecycle {
+            let (name, reason) = (&rec.name, message.lines().next().unwrap_or(""));
+            let workspace = rec
+                .workspace_id
+                .as_ref()
+                .and_then(|w| self.d.reg.workspace(w).ok().flatten())
+                .map(|w| w.state)
+                .filter(|state| state != "active");
+            let _ = reply.send(Err(match workspace {
+                // send/resume refuse this too: there is nothing to relaunch.
+                Some(state) => format!(
+                    "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
+                ),
+                None => format!(
+                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach"
+                ),
+            }));
+            return;
+        }
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         if let Err(e) = crate::daemon::private_dirs(&dir)
             .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
@@ -915,10 +948,26 @@ impl Actor {
         let Some(l) = self.lease.clone().filter(Lease::active) else {
             return Err("no active attach lease".into());
         };
+        // A wait that has not closed stdin is only intent: cancelling it
+        // leaves the RPC harness running under Demi, its turn untouched.
+        if l.status.state == LeaseState::Releasing && self.conn.is_some() {
+            if self.attach_closed {
+                return Err(
+                    "too late to cancel: the turn settled and the handoff is under way".into(),
+                );
+            }
+            self.attach_failed("attach cancelled by the owner before the turn settled".into());
+            return self
+                .lease
+                .as_ref()
+                .map(|l| l.status.clone())
+                .ok_or_else(|| "lease lost".into());
+        }
         if self.conn.is_some() || shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
-            return Err(
-                "a harness still holds the agent's session lock; quit it (or `demi interrupt` a waiting handoff) first".into(),
-            );
+            let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
+            return Err(format!(
+                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {name}`, otherwise the handoff is still finishing: retry in a moment"
+            ));
         }
         // The lock is what guards the session; a zmx probe error alone
         // doesn't keep the lease.

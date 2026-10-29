@@ -144,7 +144,13 @@ impl Daemon {
             Some(ws_id) => self.reg.workspace(ws_id)?,
             None => None,
         };
-        if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() {
+        // Creation failed before the directory existed: nothing to forget,
+        // and nothing to tell the owner to clean up.
+        let never_created = ws
+            .as_ref()
+            .is_some_and(|w| w.state == "failed" && std::fs::symlink_metadata(&w.path).is_err());
+        let ws = ws.filter(|_| !never_created);
+        if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
             self.forget_workspace(ws, true, Some(id)).await?;
         }
@@ -343,6 +349,8 @@ impl Daemon {
                     {
                         self.reg.set_workspace_state(ws, "failed")?;
                     }
+                    // No harness ever ran, so no turn is starting.
+                    self.reg.set_status(&rec.id, RunStatus::Idle)?;
                     Lifecycle::Failed {
                         message: "demid stopped before the agent started".into(),
                     }
