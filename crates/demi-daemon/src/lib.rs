@@ -7,6 +7,7 @@ mod attach;
 pub mod config;
 mod daemon;
 mod history;
+mod mcp;
 pub mod paths;
 pub mod profiles;
 pub mod registry;

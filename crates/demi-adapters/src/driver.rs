@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{HarnessId, SessionRef};
+use demi_protocol::agent::{HarnessId, McpSel, SessionRef};
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::{AgentId, Timestamp};
 
@@ -39,6 +39,8 @@ pub struct Launch<'a> {
     pub thinking: Option<&'a str>,
     /// Optional configured tool selection (profile-resolved in M2-08).
     pub tools: Option<&'a str>,
+    /// MCP selection resolved at dispatch (M2-09).
+    pub mcp: Option<&'a McpSel>,
     /// The Pi agent directory, used only to mirror Pi's APPEND_SYSTEM discovery.
     pub agent_dir: &'a Path,
     /// The working directory for project-level Pi resources.

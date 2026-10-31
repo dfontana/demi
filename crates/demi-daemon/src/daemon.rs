@@ -779,7 +779,7 @@ mod history_tests {
         parent.spec.model = Some("provider/director-model".into());
         parent.spec.thinking = Some("medium".into());
         parent.spec.tools = Some("read,bash".into());
-        parent.spec.mcp = Some(McpSel::Inherit);
+        parent.spec.mcp = Some(McpSel::Names(vec!["parent".into()]));
         parent.spec.workspace = Some(WorkspaceReq::Shared);
 
         let profile = crate::profiles::parse_profile(
@@ -788,7 +788,8 @@ mod history_tests {
         )
         .unwrap();
         let mut explicit: SpawnSpec = serde_json::from_value(
-            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model"}),
+            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model",
+                "mcp":{"kind":"names", "names":["dispatch"]}}),
         )
         .unwrap();
         resolve_profile_fields(
@@ -808,23 +809,32 @@ mod history_tests {
                 workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
             })
         );
-        assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["linear".into()])));
+        assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["dispatch".into()])));
 
-        let mut inherited: SpawnSpec =
+        let mut profiled: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
         resolve_profile_fields(
-            &mut inherited,
-            None,
+            &mut profiled,
+            Some(&profile),
             Some(&parent),
             &crate::config::ProfileDefaults::default(),
         )
         .unwrap();
+        assert_eq!(profiled.mcp, Some(McpSel::Names(vec!["linear".into()])));
+
+        let mut inherited: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        let inherited_config = crate::config::ProfileDefaults {
+            mcp: Some(McpSel::None),
+            ..crate::config::ProfileDefaults::default()
+        };
+        resolve_profile_fields(&mut inherited, None, Some(&parent), &inherited_config).unwrap();
         assert_eq!(inherited.model.as_deref(), Some("provider/director-model"));
         assert_eq!(inherited.thinking.as_deref(), Some("medium"));
         assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
         assert_eq!(inherited.harness, Some(HarnessId::Pi));
         assert_eq!(inherited.workspace, Some(WorkspaceReq::Shared));
-        assert_eq!(inherited.mcp, Some(McpSel::Inherit));
+        assert_eq!(inherited.mcp, Some(McpSel::Names(vec!["parent".into()])));
 
         let defaults = crate::config::ProfileDefaults {
             model: Some("provider/config-model".into()),
@@ -846,6 +856,17 @@ mod history_tests {
             Some(WorkspaceReq::Isolated { base: None })
         );
         assert_eq!(configured.mcp, Some(McpSel::None));
+
+        let mut defaulted: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut defaulted,
+            None,
+            None,
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(defaulted.mcp, Some(McpSel::Inherit));
     }
 
     #[tokio::test]

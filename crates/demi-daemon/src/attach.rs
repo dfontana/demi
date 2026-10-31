@@ -6,6 +6,7 @@ use crate::{
     util::{Result, ctx, now, ulid},
 };
 use demi_adapters::driver::Launch;
+use demi_protocol::agent::McpSel;
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
@@ -78,6 +79,7 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
         model: rec.model.as_deref(),
         thinking: rec.spec.thinking.as_deref(),
         tools: rec.spec.tools.as_deref(),
+        mcp: rec.spec.mcp.as_ref(),
         agent_dir: &cfg.pi_agent_dir,
         cwd: &rec.cwd,
         system_prompt_addenda: &system_prompt_addenda,
@@ -88,6 +90,15 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
 /// Demi's identity env for EVERY harness launch, including hydration.
 pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<String, String> {
     let mut env = rec.spec.env.clone();
+    // A provider snapshot is captured by the bridge at dispatch and persisted
+    // in this agent's spec. Never inherit a stale value from demid's startup
+    // environment when dispatch had no Pi parent snapshot.
+    const MCP_SNAPSHOT_ENV: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
+    if !matches!(rec.spec.mcp.as_ref(), Some(McpSel::Inherit)) {
+        env.remove(MCP_SNAPSHOT_ENV);
+    }
+    let snapshot = env.get(MCP_SNAPSHOT_ENV).cloned().unwrap_or_default();
+    env.insert(MCP_SNAPSHOT_ENV.into(), snapshot);
     // Keep Pi's own resource directory consistent with the profile files Demi
     // resolved, even when the configured override was relative to the daemon.
     env.insert(

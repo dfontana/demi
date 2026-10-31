@@ -340,8 +340,8 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
     assert!(
-        !argv.iter().any(|arg| arg == "--mcp"),
-        "MCP remains deferred"
+        argv.windows(2).any(|pair| pair == ["--mcp", "linear"]),
+        "the profile MCP selection is applied to the launch"
     );
     let prompt_path = arg("--append-system-prompt").to_owned();
     let prompt = fs::read_to_string(&prompt_path).unwrap();
@@ -363,7 +363,44 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     assert_eq!(arg("--model"), "provider/dispatch-model");
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
+    assert_eq!(arg("--mcp"), "linear");
     assert_eq!(arg("--append-system-prompt"), prompt_path);
+}
+
+#[test]
+fn mcp_catalog_merges_global_and_project_configs_without_connecting() {
+    let mut world = World::new();
+    let global = world.path("home/.pi/agent/mcp.json");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(
+        &global,
+        r#"{"mcpServers":{"shared":{"command":"global"},"global-only":{"url":"https://global.invalid/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        world.path("work/.mcp.json"),
+        r#"{"mcpServers":{"shared":{"url":"https://project.invalid/mcp"},"broken":{},"not-object":null}}"#,
+    )
+    .unwrap();
+    world.start();
+    let mut client = world.client();
+
+    let entries = client.ok("mcp.catalog", json!({"cwd": world.path("work")}));
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    let named = |name: &str| entries.iter().find(|entry| entry["name"] == name).unwrap();
+    assert_eq!(named("global-only")["transport"], "http");
+    assert_eq!(
+        named("global-only")["source"],
+        global.to_string_lossy().as_ref()
+    );
+    assert_eq!(named("shared")["transport"], "http", "project wins by name");
+    assert_eq!(
+        named("shared")["source"],
+        world.path("work/.mcp.json").to_string_lossy().as_ref()
+    );
+    assert_eq!(named("broken")["transport"], "invalid");
+    assert_eq!(named("not-object")["transport"], "invalid");
 }
 
 #[test]
@@ -829,7 +866,7 @@ fn one_daemon_per_user_and_hello_comes_first() {
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
-    // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
+    // Protocol 4 defines these remaining M2 methods; later tickets serve them.
     for method in [
         "agents.wait",
         "agents.result",
@@ -838,7 +875,6 @@ fn one_daemon_per_user_and_hello_comes_first() {
         "agents.configure",
         "agents.models",
         "deliveries.ack",
-        "mcp.catalog",
     ] {
         assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32601);
     }

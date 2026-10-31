@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
-use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
+use demi_protocol::agent::{AgentRow, Lifecycle, McpSel, StopReason};
 use demi_protocol::daemon::{AgentDetail, InterruptResult, Notification, SendMode, StopMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -170,9 +170,9 @@ struct Dispatch {
     /// Name from Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent/agents/*.md`).
     #[arg(long)]
     profile: Option<String>,
-    /// MCP server names, comma-separated (parsed, but launch scoping arrives in M2-09).
-    #[arg(long, value_delimiter = ',')]
-    mcp: Option<Vec<String>>,
+    /// MCP selection: comma-separated names, `inherit`, or `none`.
+    #[arg(long)]
+    mcp: Option<String>,
     #[arg(required = true, trailing_var_arg = true)]
     task: Vec<String>,
 }
@@ -445,6 +445,21 @@ fn resolve_in(rows: &[AgentRow], who: &str) -> Result<AgentRow> {
     }
 }
 
+fn parse_mcp_selection(value: &str) -> McpSel {
+    match value.trim() {
+        "inherit" => McpSel::Inherit,
+        "none" => McpSel::None,
+        names => McpSel::Names(
+            names
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ),
+    }
+}
+
 fn lifecycle(l: &Lifecycle) -> String {
     match l {
         Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
@@ -485,8 +500,8 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             if let Some(p) = d.profile {
                 spec["profile"] = json!(p);
             }
-            if let Some(names) = d.mcp {
-                spec["mcp"] = json!({"kind": "names", "names": names});
+            if let Some(selection) = d.mcp {
+                spec["mcp"] = json!(parse_mcp_selection(&selection));
             }
             let r = c.call("agents.spawn", spec)?;
             outln!(

@@ -38,6 +38,9 @@ impl World {
         self.dir.path().join(p)
     }
     fn start(&mut self) {
+        self.start_with_mcp_snapshot(None);
+    }
+    fn start_with_mcp_snapshot(&mut self, snapshot: Option<&str>) {
         self.starts += 1;
         let home = self.path("home");
         let mut cmd = Command::new(BIN);
@@ -64,6 +67,9 @@ impl World {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(self.path(&format!("daemon-{}.log", self.starts))).unwrap());
+        if let Some(snapshot) = snapshot {
+            cmd.env("PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT", snapshot);
+        }
         self.daemon = Some(cmd.spawn().unwrap());
         assert!(
             wait(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok()),
@@ -224,6 +230,126 @@ impl Client {
     fn completed(&mut self, id: &str) {
         assert!(wait(|| self.state(id)["state"] == "completed"));
         self.idle(id);
+    }
+}
+
+#[test]
+fn mcp_modes_survive_launch_relaunch_and_attach() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let cases = [
+        (
+            "names",
+            json!({"kind":"names","names":["linear","github"]}),
+            Some("linear,github"),
+            "",
+            "stale-parent-snapshot",
+        ),
+        (
+            "none",
+            json!({"kind":"none"}),
+            Some(""),
+            "",
+            "stale-parent-snapshot",
+        ),
+        (
+            "inherit",
+            json!({"kind":"inherit"}),
+            None,
+            r#"{"version":1,"servers":[]}"#,
+            r#"{"version":1,"servers":[]}"#,
+        ),
+    ];
+
+    for (index, (name, selection, expected_flag, expected_snapshot, supplied_snapshot)) in
+        cases.into_iter().enumerate()
+    {
+        let id = c.ok(
+            "agents.spawn",
+            json!({
+                "task":"seed", "role":"worker", "cwd":w.path("work"), "name":name,
+                "mcp":selection,
+                "env":{"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":supplied_snapshot}
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        c.idle(&id);
+        let first = index * 4;
+        assert!(wait(|| w.launches().len() > first), "initial {name} launch");
+        c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+        c.ok("agents.resume", json!({"id":id}));
+        c.idle(&id);
+        assert!(
+            wait(|| w.launches().len() > first + 1),
+            "resumed {name} launch"
+        );
+
+        c.begin(&id, false);
+        assert!(
+            wait(|| w.launches().len() > first + 2),
+            "attached {name} launch"
+        );
+        w.finish(&id);
+        c.completed(&id);
+        assert!(
+            wait(|| w.launches().len() > first + 3),
+            "post-attach {name} launch"
+        );
+
+        for launch in &w.launches()[first..first + 4] {
+            let argv = launch["argv"].as_array().unwrap();
+            match expected_flag {
+                Some(value) => assert!(
+                    argv.windows(2).any(|pair| pair == ["--mcp", value]),
+                    "{name}: expected --mcp {value:?} in {argv:?}"
+                ),
+                None => assert!(!argv.iter().any(|arg| arg == "--mcp"), "{name}: {argv:?}"),
+            }
+            assert_eq!(
+                launch["mcpSnapshot"].as_str(),
+                Some(expected_snapshot),
+                "{name}: snapshot must be fixed at dispatch and masked for explicit selections"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_inherit_masks_a_stale_daemon_startup_snapshot_on_every_launch() {
+    let mut w = World::new();
+    w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));
+    let mut c = w.client();
+    let id = c.ok(
+        "agents.spawn",
+        json!({"task":"seed", "role":"worker", "cwd":w.path("work"), "name":"inherit"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&id);
+    assert!(wait(|| !w.launches().is_empty()), "initial launch");
+    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    assert!(wait(|| w.launches().len() > 1), "resumed launch");
+
+    c.begin(&id, false);
+    assert!(wait(|| w.launches().len() > 2), "attached launch");
+    w.finish(&id);
+    c.completed(&id);
+    assert!(wait(|| w.launches().len() > 3), "post-attach launch");
+
+    for launch in w.launches() {
+        let argv = launch["argv"].as_array().unwrap();
+        assert!(!argv.iter().any(|arg| arg == "--mcp"), "{argv:?}");
+        assert_eq!(
+            launch["mcpSnapshot"].as_str(),
+            Some(""),
+            "an absent dispatch snapshot must mask demid's startup environment on every launch",
+        );
     }
 }
 
@@ -729,7 +855,7 @@ fn interrupt_ends_a_default_attach_wait() {
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-with open(home/'launches','a') as f: f.write(json.dumps({'argv':args})+'\n')
+with open(home/'launches','a') as f: f.write(json.dumps({'argv':args,'mcpSnapshot':os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT')})+'\n')
 session=pathlib.Path(args[args.index('--session')+1])
 if '--mode' in args:
     child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)

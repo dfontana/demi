@@ -13,6 +13,7 @@ const INDEX: &str = include_str!("../../../../bridge/src/index.ts");
 const CLIENT: &str = include_str!("../../../../bridge/src/client.ts");
 const PROTOCOL: &str = include_str!("../../../../bridge/src/protocol.ts");
 const TOOLS: &str = include_str!("../../../../bridge/src/tools.ts");
+const ENVIRONMENT: &str = include_str!("../../../../bridge/src/environment.ts");
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Install the bridge and return its entry point. Existing content is verified
@@ -29,6 +30,7 @@ pub(super) fn install(data_dir: &Path) -> Result<PathBuf, String> {
     write_or_verify(&install_dir, "client.ts", CLIENT.as_bytes())?;
     write_or_verify(&install_dir, "protocol.ts", PROTOCOL.as_bytes())?;
     write_or_verify(&install_dir, "tools.ts", TOOLS.as_bytes())?;
+    write_or_verify(&install_dir, "environment.ts", ENVIRONMENT.as_bytes())?;
     verify_dir(&install_dir)?;
 
     Ok(install_dir.join("index.ts"))
@@ -42,6 +44,7 @@ fn content_hash() -> String {
         ("client.ts", CLIENT.as_bytes()),
         ("protocol.ts", PROTOCOL.as_bytes()),
         ("tools.ts", TOOLS.as_bytes()),
+        ("environment.ts", ENVIRONMENT.as_bytes()),
     ] {
         hash.update(name.as_bytes());
         hash.update([0]);
@@ -189,7 +192,13 @@ mod tests {
                 0o700
             );
         }
-        for file in ["index.ts", "client.ts", "protocol.ts", "tools.ts"] {
+        for file in [
+            "index.ts",
+            "client.ts",
+            "protocol.ts",
+            "tools.ts",
+            "environment.ts",
+        ] {
             assert_eq!(
                 fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -197,7 +206,7 @@ mod tests {
         }
         assert_eq!(
             fs::read_dir(dir).unwrap().count(),
-            4,
+            5,
             "successful atomic writes leave no temporary files"
         );
         let inode = fs::metadata(&index).unwrap().ino();

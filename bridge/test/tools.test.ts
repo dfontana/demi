@@ -141,6 +141,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
   const spawnedProfiles: (string | undefined)[] = [];
+  const spawnedMcp: unknown[] = [];
+  const spawnedEnvironments: Record<string, string>[] = [];
   const sendOrigins: string[] = [];
   let nextAgent = 0;
   const server = createServer((socket) => {
@@ -165,6 +167,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const depth = parent ? parent.depth + 1 : 1;
           spawnedParents.push(parent?.id);
           spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
+          spawnedMcp.push(params.mcp);
+          spawnedEnvironments.push((params.env ?? {}) as Record<string, string>);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
             continue;
@@ -221,16 +225,35 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   children.emit("session_start");
   grandchildren.emit("session_start");
 
+  const providerSymbol = Symbol.for("pi-extensions.subagent.environment-providers.v1");
+  const global = globalThis as Record<symbol, unknown>;
+  const priorProviders = global[providerSymbol];
+  let snapshot = 0;
+  global[providerSymbol] = new Map([
+    ["mcp", () => ({ PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: `dispatch-snapshot-${++snapshot}` })],
+  ]);
+
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
     const child = await invoke(directors, "dispatch", {
-      task: "child task", name: "child", profile: "implementer",
+      task: "child task", name: "child", profile: "implementer", mcp: "inherit",
     });
     assert.match(text(child), /child.*starting/);
-    const grandchild = await invoke(children, "dispatch", { task: "grandchild task", name: "grandchild" });
+    const grandchild = await invoke(children, "dispatch", {
+      task: "grandchild task", name: "grandchild", mcp: " linear, github ",
+    });
     assert.match(text(grandchild), /grandchild.*starting/);
     assert.deepEqual(spawnedParents, ["director", "worker-1"]);
     assert.deepEqual(spawnedProfiles, ["implementer", undefined]);
+    assert.deepEqual(spawnedMcp, [
+      { kind: "inherit" },
+      { kind: "names", names: ["linear", "github"] },
+    ]);
+    assert.deepEqual(spawnedEnvironments.map((env) => env.PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT), [
+      "dispatch-snapshot-1",
+      "dispatch-snapshot-2",
+    ]);
+    assert.equal(snapshot, 2, "provider values are collected when dispatch runs");
     assert.equal(agents.get("worker-1")?.depth, 1);
     assert.equal(agents.get("worker-2")?.depth, 2);
     assert.equal(agents.get("worker-2")?.parentId, "worker-1");
@@ -259,6 +282,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     assert.match(text(await invoke(children, "stop", { agent_id: "grandchild" })), /grandchild: parked/);
     assert.deepEqual(agents.get("worker-2")?.lifecycle, { state: "parked" });
   } finally {
+    if (priorProviders === undefined) delete global[providerSymbol];
+    else global[providerSymbol] = priorProviders;
     for (const client of extensionClients) client?.stop();
     await closeServer(server, sockets);
     await rm(directory, { recursive: true, force: true });
