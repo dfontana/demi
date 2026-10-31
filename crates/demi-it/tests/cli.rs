@@ -299,7 +299,10 @@ fn interrupt_prints_the_cleared_queue_and_ls_shows_why_an_agent_crashed() {
     w.until("w1", "thinking", |r| r["status"] == "thinking");
     w.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
     let out = w.ok(&["interrupt", "w1"]);
-    assert_eq!(out, "w1: cleared from the queue: do this next\n");
+    assert_eq!(
+        out,
+        "w1: cleared from the queue: do this next\nw1: interrupted\n"
+    );
     w.idle("w1");
 
     w.ok(&["send", "w1", &slow]);

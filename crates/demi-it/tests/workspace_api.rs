@@ -529,3 +529,69 @@ fn parked_agents_can_be_killed_and_forgotten_then_deleted() {
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("workspace is forgotten"));
 }
+
+#[test]
+fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
+    let world = World::new();
+    let repo = world.repo("several");
+    for name in ["x", "y"] {
+        world.ok(&[
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            "main",
+            "--name",
+            name,
+            "task",
+        ]);
+        world.idle(name);
+    }
+
+    assert_eq!(
+        world.ok(&["interrupt", "x", "y"]),
+        "x: interrupted\ny: interrupted\n"
+    );
+    let out = world.demi(&["stop", "x", "nope", "y", "x"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout, "x: parked\ny: parked\n");
+    assert!(
+        stderr.contains("nope: not stopped: no agent named nope"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("1 of 3 agents not stopped"), "{stderr}");
+    for name in ["x", "y"] {
+        world.until(name, "park", |row| row["lifecycle"]["state"] == "parked");
+    }
+
+    let resumed = world.ok(&["resume", "x", "y"]);
+    assert!(resumed.contains("x: resumed") && resumed.contains("y: resumed"));
+    let both = world.demi(&["resume", "x", "--all"]);
+    assert!(!both.status.success(), "an agent list and --all conflict");
+
+    world.ok(&["stop", "--kill", "x", "y"]);
+    for name in ["x", "y"] {
+        world.until(name, "kill", |row| row["lifecycle"]["state"] == "stopped");
+    }
+    let dirs: Vec<PathBuf> = ["x", "y"]
+        .map(|n| PathBuf::from(world.row(n)["cwd"].as_str().unwrap()))
+        .into();
+    let forgotten = world.ok(&["forget", "x", "y", "--delete-dir"]);
+    assert_eq!(forgotten.matches("forgotten; directory deleted").count(), 2);
+    assert!(dirs.iter().all(|d| !d.exists()));
+    // The same agent by name and by id runs once.
+    let y_id = world.row("y")["id"].as_str().unwrap().to_owned();
+    let removed = world.ok(&["remove", "x", "y", &y_id]);
+    assert_eq!(removed.matches("y: removed").count(), 1, "{removed}");
+    assert!(removed.contains("x: removed") && removed.contains("y: removed"));
+
+    // One agent keeps the old single-error output.
+    let single = world.demi(&["remove", "x"]);
+    assert_eq!(
+        String::from_utf8_lossy(&single.stderr),
+        "demi: no agent named x\n"
+    );
+}

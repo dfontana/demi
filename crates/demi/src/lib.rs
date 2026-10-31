@@ -23,7 +23,7 @@ mod attach;
 mod client;
 mod exec;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -74,37 +74,47 @@ enum Cmd {
         text: Vec<String>,
     },
     /// Interrupt the current turn, cancelling open questions and the queue.
-    Interrupt { agent: String },
-    /// Park an agent (end its process to free memory), or kill it.
+    Interrupt {
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
+    },
+    /// Park agents (end their processes to free memory), or kill them.
     Stop {
-        agent: String,
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
         #[arg(long)]
         kill: bool,
     },
-    /// Relaunch a stopped agent; one cut off mid-turn is told to re-check
+    /// Relaunch stopped agents; one cut off mid-turn is told to re-check
     /// its state and continue.
-    #[command(group = clap::ArgGroup::new("which").required(true).args(["agent", "all"]))]
+    #[command(
+        group = clap::ArgGroup::new("which").required(true).args(["agents", "all"]),
+        override_usage = "demi resume <AGENT>...\n       demi resume --all"
+    )]
     Resume {
-        agent: Option<String>,
+        #[arg(value_name = "AGENT")]
+        agents: Vec<String>,
         /// Resume every interrupted agent (directors first).
         #[arg(long)]
         all: bool,
     },
     /// Show an agent's whole transcript.
     Show { agent: String },
-    /// Remove a stopped agent and its Demi logs, freeing its name.
+    /// Remove stopped agents and their Demi logs, freeing their names.
     Remove {
-        agent: String,
-        /// Also forget its owned workspace and delete the directory, as
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Also forget each agent's owned workspace and delete the directory, as
         /// `demi forget --delete-dir`. Merge/check changes first.
         #[arg(long)]
         forget_workspace: bool,
     },
     /// Show the full jj diff for an agent's workspace.
     Diff { agent: String },
-    /// Forget an agent's jj workspace; keep its directory unless requested.
+    /// Forget agents' jj workspaces; keep the directories unless requested.
     Forget {
-        agent: String,
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
         /// Also delete the Demi-created workspace directory.
         #[arg(long)]
         delete_dir: bool,
@@ -429,7 +439,10 @@ fn rows(c: &mut Client) -> Result<Vec<AgentRow>> {
 
 /// An agent by name (`w3`) or id prefix.
 fn resolve(c: &mut Client, who: &str) -> Result<AgentRow> {
-    let rows = rows(c)?;
+    resolve_in(&rows(c)?, who)
+}
+
+fn resolve_in(rows: &[AgentRow], who: &str) -> Result<AgentRow> {
     if let Some(r) = rows.iter().find(|r| r.name == who) {
         return Ok(r.clone());
     }
@@ -585,8 +598,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             )?;
             outln!("{}: {}", a.name, r.as_str().unwrap_or("sent"));
         }
-        Cmd::Interrupt { agent } => {
-            let a = resolve(c, &agent)?;
+        Cmd::Interrupt { agents } => each_agent(c, agents, "interrupted", |c, a| {
             let r: InterruptResult =
                 serde_json::from_value(c.call("agents.interrupt", json!({"id": a.id}))?)
                     .map_err(|e| e.to_string())?;
@@ -594,24 +606,24 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             for text in r.cleared {
                 outln!("{}: cleared from the queue: {text}", a.name);
             }
-        }
-        Cmd::Stop { agent, kill } => {
-            let a = resolve(c, &agent)?;
+            outln!("{}: interrupted", a.name);
+            Ok(())
+        })?,
+        Cmd::Stop { agents, kill } => each_agent(c, agents, "stopped", |c, a| {
             let mode = if kill { "kill" } else { "park" };
             c.call("agents.stop", json!({"id": a.id, "mode": mode}))?;
             // Report what the agent is now: stopping a failed or exited
             // agent changes nothing.
             let now = resolve(c, &a.id.0)?;
             outln!("{}: {}", a.name, lifecycle(&now.lifecycle));
-        }
-        Cmd::Resume {
-            agent: Some(agent), ..
-        } => {
-            let a = resolve(c, &agent)?;
+            Ok(())
+        })?,
+        Cmd::Resume { agents, all: false } => each_agent(c, agents, "resumed", |c, a| {
             c.call("agents.resume", json!({"id": a.id}))?;
             outln!("{}: resumed", a.name);
-        }
-        Cmd::Resume { agent: None, .. } => {
+            Ok(())
+        })?,
+        Cmd::Resume { all: true, .. } => {
             let rows = rows(c)?;
             let ids = demi_tui::resume_all_order(&rows);
             if ids.is_empty() {
@@ -633,10 +645,9 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             }
         }
         Cmd::Remove {
-            agent,
+            agents,
             forget_workspace,
-        } => {
-            let a = resolve(c, &agent)?;
+        } => each_agent(c, agents, "removed", |c, a| {
             let r = c.call(
                 "agents.remove",
                 json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
@@ -652,7 +663,8 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     a.name
                 );
             }
-        }
+            Ok(())
+        })?,
         Cmd::Show { agent } => {
             let a = resolve(c, &agent)?;
             let mut entries = Vec::new();
@@ -708,8 +720,7 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                 diff => out!("{diff}"),
             }
         }
-        Cmd::Forget { agent, delete_dir } => {
-            let a = resolve(c, &agent)?;
+        Cmd::Forget { agents, delete_dir } => each_agent(c, agents, "forgotten", |c, a| {
             let result = c.call(
                 "workspaces.forget",
                 json!({"id": a.id, "deleteDir": delete_dir}),
@@ -723,7 +734,8 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
                     result["path"].as_str().unwrap_or("?")
                 );
             }
-        }
+            Ok(())
+        })?,
         Cmd::Inbox => {
             let names: std::collections::HashMap<String, String> =
                 rows(c)?.into_iter().map(|r| (r.id.0, r.name)).collect();
@@ -782,6 +794,50 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
         Cmd::Tui | Cmd::Attach { .. } | Cmd::Daemon { .. } => {
             unreachable!("handled before connecting")
         }
+    }
+    Ok(())
+}
+
+/// Runs `each` for every named agent in order, carrying on past failures.
+/// All names are resolved against one listing first, so an earlier removal
+/// can't make a later prefix match another agent; an agent named twice runs
+/// once. A single agent's error is returned as is; with several, each
+/// failure is printed and the command fails with a count.
+fn each_agent(
+    c: &mut Client,
+    agents: Vec<String>,
+    verb: &str,
+    mut each: impl FnMut(&mut Client, &AgentRow) -> Result<()>,
+) -> Result<()> {
+    let rows = rows(c)?;
+    let (mut ids, mut unknown) = (HashSet::new(), HashSet::new());
+    let targets: Vec<(String, Result<AgentRow>)> = agents
+        .into_iter()
+        .map(|who| {
+            let row = resolve_in(&rows, &who);
+            (who, row)
+        })
+        .filter(|(who, row)| match row {
+            Ok(r) => ids.insert(r.id.clone()),
+            Err(_) => unknown.insert(who.clone()),
+        })
+        .collect();
+    if let [(_, row)] = targets.as_slice() {
+        return each(c, row.as_ref().map_err(Clone::clone)?);
+    }
+    let mut failed = 0;
+    for (who, row) in &targets {
+        let done = match row {
+            Ok(a) => each(c, a),
+            Err(e) => Err(e.clone()),
+        };
+        if let Err(e) = done {
+            failed += 1;
+            eprintln!("{who}: not {verb}: {e}");
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} of {} agents not {verb}", targets.len()));
     }
     Ok(())
 }
