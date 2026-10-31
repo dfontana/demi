@@ -63,12 +63,24 @@ impl Lease {
 
 /// The harness argv for `rec`, headless or for the interactive TUI.
 pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
+    let system_prompt_addenda = rec
+        .spec
+        .profile
+        .as_deref()
+        .map(|name| cfg.profiles.get(name).map(|profile| profile.system_prompt))
+        .transpose()?
+        .into_iter()
+        .filter(|prompt| !prompt.is_empty())
+        .collect::<Vec<_>>();
     cfg.harness.argv(&Launch {
         agent: &rec.id,
         session: &rec.session_ref,
         model: rec.model.as_deref(),
         thinking: rec.spec.thinking.as_deref(),
         tools: rec.spec.tools.as_deref(),
+        agent_dir: &cfg.pi_agent_dir,
+        cwd: &rec.cwd,
+        system_prompt_addenda: &system_prompt_addenda,
         headless,
     })
 }
@@ -76,6 +88,12 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
 /// Demi's identity env for EVERY harness launch, including hydration.
 pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<String, String> {
     let mut env = rec.spec.env.clone();
+    // Keep Pi's own resource directory consistent with the profile files Demi
+    // resolved, even when the configured override was relative to the daemon.
+    env.insert(
+        "PI_CODING_AGENT_DIR".into(),
+        cfg.pi_agent_dir.to_string_lossy().into_owned(),
+    );
     // Identity wins over user extras. Clear inherited headless values in launchers.
     env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
     env.insert("DEMI_DEPTH".into(), rec.depth.to_string());

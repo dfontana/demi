@@ -277,6 +277,96 @@ fn ask(method: &str, extra: Value) -> String {
 }
 
 #[test]
+fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
+    let mut world = World::new();
+    let agent_dir = world.path("home/.pi/agent");
+    fs::create_dir_all(agent_dir.join("agents")).unwrap();
+    fs::write(
+        agent_dir.join("agents/implementer.md"),
+        "---\nname: implementer\ndescription: Writes code\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\nharness: pi\nworkspace: shared\nmcp: [linear]\n---\nProfile system addendum.",
+    )
+    .unwrap();
+    fs::write(agent_dir.join("agents/broken.md"), "not YAML frontmatter").unwrap();
+    fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner system addendum.").unwrap();
+    fs::create_dir_all(world.path("home/config/demi")).unwrap();
+    fs::write(
+        world.path("home/config/demi/config.toml"),
+        "[profiles.defaults]\nmodel = 'provider/config-model'\nthinking = 'low'\ntools = ['read', 'bash']\n",
+    )
+    .unwrap();
+    world.start();
+    let mut client = world.client();
+
+    let listed = client.ok("profiles.list", json!({}));
+    assert_eq!(listed["profiles"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["profiles"][0]["name"], "implementer");
+    assert_eq!(
+        listed["profiles"][0]["mcp"],
+        json!({"kind":"names", "names":["linear"]})
+    );
+    assert_eq!(listed["errors"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(
+        listed["errors"][0]["source"]
+            .as_str()
+            .unwrap()
+            .ends_with("broken.md")
+    );
+
+    let spawned = client.ok(
+        "agents.spawn",
+        json!({
+            "task": "hello", "role": "worker", "cwd": world.path("work"),
+            "profile": "implementer", "model": "provider/dispatch-model"
+        }),
+    );
+    let id = spawned["id"].as_str().unwrap();
+    let row = client.idle(id);
+    assert_eq!(
+        row["model"], "provider/dispatch-model",
+        "dispatch beats profile"
+    );
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.1.json")).unwrap())
+            .unwrap();
+    let argv = manifest["argv"].as_array().unwrap();
+    let arg = |flag: &str| {
+        argv.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str().unwrap())
+            .unwrap_or_else(|| panic!("missing {flag} in {argv:?}"))
+    };
+    assert_eq!(arg("--model"), "provider/dispatch-model");
+    assert_eq!(arg("--thinking"), "high");
+    assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
+    assert!(
+        !argv.iter().any(|arg| arg == "--mcp"),
+        "MCP remains deferred"
+    );
+    let prompt_path = arg("--append-system-prompt").to_owned();
+    let prompt = fs::read_to_string(&prompt_path).unwrap();
+    assert_eq!(prompt, "Owner system addendum.\n\nProfile system addendum.");
+
+    client.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    client.ok("agents.resume", json!({"id": id}));
+    client.idle(id);
+    let relaunched: Value =
+        serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.2.json")).unwrap())
+            .unwrap();
+    let argv = relaunched["argv"].as_array().unwrap();
+    let arg = |flag: &str| {
+        argv.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str().unwrap())
+            .unwrap_or_else(|| panic!("missing {flag} in {argv:?}"))
+    };
+    assert_eq!(arg("--model"), "provider/dispatch-model");
+    assert_eq!(arg("--thinking"), "high");
+    assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
+    assert_eq!(arg("--append-system-prompt"), prompt_path);
+}
+
+#[test]
 fn spawn_send_stats_and_subscribe_since_a_cursor() {
     let mut w = World::new();
     w.start();
@@ -748,7 +838,6 @@ fn one_daemon_per_user_and_hello_comes_first() {
         "agents.configure",
         "agents.models",
         "deliveries.ack",
-        "profiles.list",
         "mcp.catalog",
     ] {
         assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32601);
@@ -762,6 +851,7 @@ fn one_daemon_per_user_and_hello_comes_first() {
         1,
         "a successful hello fixes this connection's caller identity"
     );
+    assert_eq!(c.ok("profiles.list", json!({})), json!({"profiles": []}));
     let st = c.ok("daemon.status", json!({}));
     assert_eq!(st["agents"], 0);
     let mode = |p: &Path| {

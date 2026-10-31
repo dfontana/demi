@@ -140,6 +140,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   ]);
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
+  const spawnedProfiles: (string | undefined)[] = [];
   const sendOrigins: string[] = [];
   let nextAgent = 0;
   const server = createServer((socket) => {
@@ -163,6 +164,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
           spawnedParents.push(parent?.id);
+          spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
             continue;
@@ -221,11 +223,14 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
 
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
-    const child = await invoke(directors, "dispatch", { task: "child task", name: "child" });
+    const child = await invoke(directors, "dispatch", {
+      task: "child task", name: "child", profile: "implementer",
+    });
     assert.match(text(child), /child.*starting/);
     const grandchild = await invoke(children, "dispatch", { task: "grandchild task", name: "grandchild" });
     assert.match(text(grandchild), /grandchild.*starting/);
     assert.deepEqual(spawnedParents, ["director", "worker-1"]);
+    assert.deepEqual(spawnedProfiles, ["implementer", undefined]);
     assert.equal(agents.get("worker-1")?.depth, 1);
     assert.equal(agents.get("worker-2")?.depth, 2);
     assert.equal(agents.get("worker-2")?.parentId, "worker-1");

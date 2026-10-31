@@ -162,10 +162,15 @@ struct Dispatch {
     name: Option<String>,
     #[arg(long)]
     model: Option<String>,
-    /// Arrives in M2; refused in M1.
+    #[arg(long)]
+    thinking: Option<String>,
+    /// Pi tool allowlist or modifier-only list.
+    #[arg(long)]
+    tools: Option<String>,
+    /// Name from Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent/agents/*.md`).
     #[arg(long)]
     profile: Option<String>,
-    /// MCP server names, comma-separated. Arrives in M2; refused in M1.
+    /// MCP server names, comma-separated (parsed, but launch scoping arrives in M2-09).
     #[arg(long, value_delimiter = ',')]
     mcp: Option<Vec<String>>,
     #[arg(required = true, trailing_var_arg = true)]
@@ -470,6 +475,12 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             }
             if let Some(m) = d.model {
                 spec["model"] = json!(m);
+            }
+            if let Some(t) = d.thinking {
+                spec["thinking"] = json!(t);
+            }
+            if let Some(t) = d.tools {
+                spec["tools"] = json!(t);
             }
             if let Some(p) = d.profile {
                 spec["profile"] = json!(p);

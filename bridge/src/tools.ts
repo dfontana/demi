@@ -31,6 +31,7 @@ export function registerDemiTools(
       workspace: TypeBox.Optional(
         TypeBox.String({ description: "shared, isolated, or join:<workspace_id>" }),
       ),
+      profile: TypeBox.Optional(TypeBox.String({ description: "Pi agent profile name" })),
       model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
       thinking: TypeBox.Optional(TypeBox.String({ description: "Optional Pi thinking level" })),
       tools: TypeBox.Optional(
@@ -45,6 +46,7 @@ export function registerDemiTools(
         cwd: params.cwd ?? ctx.cwd,
         ...(params.name === undefined ? {} : { name: params.name }),
         ...(workspace === undefined ? {} : { workspace }),
+        ...(params.profile === undefined ? {} : { profile: params.profile }),
         ...(params.model === undefined ? {} : { model: params.model }),
         ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
         ...(params.tools === undefined ? {} : { tools: params.tools }),

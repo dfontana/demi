@@ -193,9 +193,9 @@ attach.release(id) -> status
 workspaces.diff(agentId) -> String        workspaces.forget(agentId, deleteDir: bool)
 ```
 
-Attach semantics are in §8, workspace semantics in §9, and spawn-field rejection (`profile`, `mcp`, `limits`) in §10; `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
+Attach semantics are in §8 and workspace semantics in §9. Profile and MCP selection are parsed in §10; spawn `limits` budgets remain rejected until M2-10, and MCP launch scoping waits for M2-09. `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
 
-**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; later M2 tickets serve the remaining methods below. Methods not yet served return JSON-RPC "method not found".
+**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; M2-08 serves `profiles.list`. M2-08 also accepts and persists profile/MCP spawn selections, but MCP launch behavior remains M2-09. Later M2 tickets serve the remaining methods below. Methods not yet served return JSON-RPC "method not found".
 ```
 hello(…, agentId?)                                      // bridge identity binding (M2-04)
 agents.send(…, origin?: human|director|agent|demi|harness) // demid derives caller origin; request value ignored (M2-04)
@@ -225,7 +225,7 @@ struct SpawnSpec {
     tools: Option<String>,                // optional Pi --tools selection, usually from a profile
     cwd: PathBuf,
     workspace: Option<WorkspaceReq>,      // Isolated{base} | Shared | Join{workspace_id}
-    mcp: Option<McpSel>,                  // Names(Vec) | Inherit | None; resolved to names by demid (§10)
+    mcp: Option<McpSel>,                  // Names(Vec) | Inherit | None; parsed/persisted, launch deferred to M2-09 (§10)
     env: BTreeMap<String, String>,        // non-secret extras
     limits: Option<Limits>,               // max_turns, budget_usd
 }   // no permission mode: Claude always runs `auto` (Q17)
@@ -253,9 +253,9 @@ attach_leases(lease_id PK, agent_id, payload JSON)  -- every attach interval
 requests(id PK, agent_id, launch_n, native_id, payload JSON, state /*open|answered|cancelled|expired*/, created_at)
 ```
 
-`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. **Planned:** `profile`, `thinking` and `mcp` columns (M2), `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, a usage history for cost, and `deliveries(id PK, worker_id, parent_id, turn, payload JSON, state /*pending|delivered|claimed*/, created_at)` (M2).
+`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. The agent's `spec` JSON persists the selected profile, resolved launch options and parsed MCP selection. **Planned:** `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, a usage history for cost, and `deliveries(id PK, worker_id, parent_id, turn, payload JSON, state /*pending|delivered|claimed*/, created_at)` (M2).
 
-**Config.** `$XDG_CONFIG_HOME/demi/config.toml`. Built: `[logs] retention_days` (default 30) and `[limits] max_depth` (default 2, integer 0–255); malformed TOML or invalid values refuse daemon startup; changes apply on daemon restart. **Planned keys:** `limits.{max_running, per_account, writers_per_repo}`, `park.idle_minutes`, `rate_limit.patterns` (§11), `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profiles stay in `~/.pi/agent/agents/*.md`.
+**Config.** `$XDG_CONFIG_HOME/demi/config.toml`. Built: `[logs] retention_days` (default 30), `[limits] max_depth` (default 2, integer 0–255), and `[profiles.defaults]` fields `model`, `thinking`, `tools`, `harness`, `workspace`, `mcp`; malformed TOML or invalid supported values refuse daemon startup; changes apply on daemon restart. Profile defaults resolve after the dispatch and profile, with the caller's resolved values inherited for nested dispatch. Spawn `limits` budgets remain refused until M2-10. **Planned keys:** `limits.{max_running, per_account, writers_per_repo}`, `park.idle_minutes`, `rate_limit.patterns` (§11), `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profile files are read from `$PI_CODING_AGENT_DIR/agents/*.md`, or the default `~/.pi/agent/agents/*.md`; Demi does not write profile files.
 
 **History and paging.** `transcript.get` returns the latest 200 reduced entries by default (`limit` 1–1000), oldest first. The result's `before` is an exclusive `{launch, index}` boundary for the preceding page (null when exhausted); `index` counts the launch's coalesced display entries. Pages merge whole messages and tool updates and never execute logged input. `cursor` is the latest replayed event boundary, independent of the page, for snapshot-then-subscribe. A live launch is served from its actor's in-memory transcript and its log is never decoded; finished launches are reduced from disk on blocking workers, one launch at a time, keeping only the selected page, with no cache or registry side effects. **Limit:** the working set still grows with one launch's size (no persistent index). Missing or pruned logs are listed in `unavailableLaunches`; there is no automatic session-file fallback yet. Hydration only appends to its launch (a full read appends the whole session), so positions stay valid and earlier launches stay pageable. `demi show` pages to the start and names expired launches.
 
@@ -455,11 +455,13 @@ Claude is started *in* Demi's workspace; Demi never uses `claude -w` and doesn't
 
 ## 10. Profiles and capabilities
 
-**Status: M2-04 built; profiles and MCP selection remain unbuilt.** M1 rejects `profile`, `mcp` and `limits` on spawn by field name; profile resolution is M2-08 and MCP scoping M2-09. A spawn otherwise uses the harness defaults and whatever MCP servers Pi enables itself.
+**Status: M2-08 built; independent adversarial and user-journey reviews pending.** Demi reads profiles from `$PI_CODING_AGENT_DIR/agents/*.md`, defaulting to `~/.pi/agent/agents/*.md`. `profiles.list` returns valid summaries and per-file errors without failing because one file is malformed. Spawn `profile` and `mcp` selections are accepted and persisted; MCP is not applied to a Pi launch until M2-09. Spawn `limits` budgets remain refused until M2-10. Only Pi is currently launchable; other harness ids parse as profile values but are refused at spawn.
 
 Demi doesn't implement capabilities; it **chooses a loadout** (model, tools, MCP servers, skills, permission posture) and passes it at launch, so contexts stay lean and caches warm.
 
-**Profiles** reuse the owner's `~/.pi/agent/agents/*.md` (the `subagent` extension ignores unknown keys). Each field resolves dispatch call → profile → director's defaults → global config. For Pi, `--tools` is either a plain allowlist or a modifier-only `+name`/`-name` list; never mix them. Add bridge tool names only to plain allowlists. Pi 1.4.0 also activates extension tools a resumed branch never added or removed unless registered `defaultActive: false`. Supplying `--append-system-prompt` suppresses discovery of `APPEND_SYSTEM.md`, so launch construction must explicitly preserve/combine the owner's addendum.
+**Profiles** reuse the owner's Pi agent files and parse frontmatter keys `name`, `description`, `model`, `thinking`, `tools`, plus Demi keys `harness`, `workspace`, `mcp`. Unknown keys are ignored; scalar fields accept strings, while `tools` and `mcp` also accept flow or indented block lists. Malformed files are returned with their source path and message. Each launch field resolves dispatch call → selected profile → caller's resolved defaults (the director's defaults, inherited by descendants) → `[profiles.defaults]` config. The profile body is an ordered system-prompt addendum. `demi dispatch --profile` and the bridge `dispatch` tool's `profile` select the same profile; explicit dispatch options win. Pi `--model`, `--thinking`, and `--tools` are passed on launch, relaunch and attach. Pi 1.4.0 also activates extension tools a resumed branch never added or removed unless registered `defaultActive: false`.
+
+Supplying `--append-system-prompt` suppresses Pi's own `APPEND_SYSTEM.md` discovery. Demi composes the owner addendum followed by the profile body in a content-addressed file under `$XDG_DATA_HOME/demi/pi-system-prompts/`, then passes that path on every Pi launch. It prefers the project's `.pi/APPEND_SYSTEM.md` only when Pi's saved trust store or `defaultProjectTrust = "always"` says the cwd is trusted; otherwise it uses the agent-directory `APPEND_SYSTEM.md`. **Limit:** a Pi `project_trust` extension hook is not introspected, so an extension-only trust decision may not be reflected in this composition. The generated content file is Demi-owned state and is not currently pruned.
 
 ```yaml
 name: implementer            # existing keys: name, description, model, thinking, tools (Pi allow-list)
@@ -473,9 +475,9 @@ skills: [quick-review]       # skill scoping is Later (Default K)
 # body: system-prompt addendum
 ```
 
-**Pi tool allowlists (M2-04, profile resolution M2-08).** `SpawnSpec.tools` carries an optional Pi `--tools` selection, persisted with the agent and passed on every headless, attached, and resumed launch. A plain-name allowlist appends `dispatch`, `send`, `agents`, and `stop` (deduplicated). Modifier-only lists pass unchanged; mixed lists also pass unchanged so Pi reports its own invalid-mode error instead of Demi silently combining formats.
+**Pi tool allowlists (M2-04, profile resolution M2-08).** `SpawnSpec.tools` carries an optional Pi `--tools` selection, persisted with the agent and passed on every headless, attached, and resumed launch. A plain-name allowlist appends `dispatch`, `send`, `agents`, and `stop` (deduplicated). Modifier-only lists pass unchanged. Demi rejects a mixed plain-name/modifier list before recording the agent, with a clear error, rather than waiting for Pi startup to reject it.
 
-**MCP scoping.** The catalog is `~/.pi/agent/mcp.json` plus `<cwd>/.mcp.json` (project wins; read only). A selection is a list of names, `inherit` (the parent's *currently enabled* set, snapshotted at dispatch) or `none`; **default `inherit`** (Default J), overridden by the profile's list, then by the dispatch's explicit selection.
+**MCP scoping (M2-09, not served by M2-08).** The catalog is `~/.pi/agent/mcp.json` plus `<cwd>/.mcp.json` (project wins; read only). A selection is a list of names, `inherit` (the parent's *currently enabled* set, snapshotted at dispatch) or `none`; **default `inherit`** (Default J), overridden by the profile's list, then by the dispatch's explicit selection. M2-08 parses/persists this selection but does not pass it to Pi or claim to have served any MCP servers.
 
 | Harness | Delivery |
 |---|---|
@@ -505,11 +507,11 @@ Nested in-harness subagents (Pi's `subagent`, Claude's `Task`) are **not** Demi 
 
 **Tools**, served by `demi-bridge` (a Pi extension with native tools and compact rows, preferred for Pi directors) and `demi mcp` (a stdio MCP server for Claude directors), named as in vibe mode:
 
-M2-04's current Pi surface is `dispatch(task,name?,cwd?,workspace?,model?,thinking?,tools?)` (worker role fixed), `send`, `agents`, and `stop`. `dispatch` returns one compact row and the agent id in tool details; `send` and `stop` resolve unique agent names or id prefixes. Profiles, `harness`, `mcp`, `wait`, `result`, `inbox`, `answer`, and the Claude MCP server remain future tickets.
+The current Pi surface is `dispatch(task,name?,profile?,cwd?,workspace?,harness?,model?,thinking?,tools?)` (worker role fixed), `send`, `agents`, and `stop`. `dispatch` returns one compact row and the agent id in tool details; `send` and `stop` resolve unique agent names or id prefixes. Profiles and `profiles.list` are M2-08. CLI `--mcp` and profile MCP fields are parsed/persisted, but the bridge does not expose MCP selection and no MCP launch scoping is served until M2-09; `wait`, `result`, `inbox`, `answer`, and the Claude MCP server also remain future tickets.
 
 | Tool | Args | Returns |
 |---|---|---|
-| `dispatch` | `task, profile?, cwd?, workspace? (isolated/shared/join:<ws>), harness?, model?, thinking?, mcp?, name?` | `{agent_id, workspace}` immediately |
+| `dispatch` | `task, profile?, cwd?, workspace? (isolated/shared/join:<ws>), harness?, model?, thinking?, tools?, name?` | `{agent_id, workspace}` immediately |
 | `send` | `agent_id, message, mode? (auto/steer/follow_up)` | disposition |
 | `wait` | `agent_ids?, timeout_ms? (≤120 s)` | settled results, or nothing yet |
 | `agents` | `filter?` | terse rows: status, usage, context %, workspace, diffstat, last activity, open requests |
@@ -580,7 +582,7 @@ Each milestone ends in something the owner can dogfood.
 
 **M1: Pi core, human-driven.** Built ([M1.md](M1.md)): shim, demid (registry, push, park/resume, restart reconcile, history, retention), the Pi adapter, jj create/diff/forget, the CLI, TUI v1 and the inline attach lease. No bridge and no Pi extension. Verified only against the fake harness and fake zmx on Linux; no CI (Round 7). *Exit:* the owner runs three Pi workers in three jj workspaces, closes and reopens the terminal, answers a question, attaches, and merges one by hand ([DOGFOOD.md](DOGFOOD.md)): passed on Linux 2026-10-30 (Pi 1.4.0). The real-Mac check (Q28) is deferred: the owner runs it whenever they have the Mac, independent of milestones (Q42).
 
-**M2: Directors** (tickets in [M2.md](M2.md); in progress, M2-01–04 built; M2-02 reviews passed, M2-01/03/04 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; later tickets add result push, profiles, MCP scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
+**M2: Directors** (tickets in [M2.md](M2.md); in progress, M2-01–04 and M2-08 built; M2-02 reviews passed, M2-01/03/04/08 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; M2-08 adds profile resolution/listing; later tickets add result push, MCP launch scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
 
 **M3: Review.** Conflict surfacing, stale handling, git-only repos, hunk integration, kitty shortcuts, terminal and editor in the workspace.
 
@@ -613,7 +615,7 @@ Open:
 | # | Gap | Why it matters | Plan | Blocks |
 |---|---|---|---|---|
 | 8 | Survival across systemd unit teardown (S2c); sleep/wake and in-flight requests untested | agents can become `interrupted` on some Linux setups | risk accepted, no Linux-only wrapper (Q23); sleep/wake skipped in the Linux dogfood (2026-10-30), left to the real-Mac check step 3 | the deferred real-Mac check / owner (Q42) |
-| 13 | **Bridge delivery while attached.** M2-03 installs the content-addressed extension and passes `--extension` on every headless and attached Pi launch; M2-04 registers dispatch tools and binds caller identity. Result pushes are not served | results lost or duplicated, or the director never woken | M2-05 uses the bridge notification listener for `deliveries.claim`, injects results into Pi and acknowledges them; `~/.pi` stays untouched and plain `pi` never loads the extension | M2-05 |
+| 13 | **Bridge delivery while attached.** M2-03 installs the content-addressed extension and passes `--extension` on every headless and attached Pi launch; M2-04 registers dispatch tools and binds caller identity. Result pushes are not served | results lost or duplicated, or the director never woken | M2-05 uses the bridge notification listener for `deliveries.claim`, injects results into Pi and acknowledges them; M2-08 reads profile/prompt files from `~/.pi` but writes nothing there, and plain `pi` never loads the extension | M2-05 |
 | 17 | **Claude headless residuals** (most verified in S4): `elicitation`, `request_user_dialog`, multi-select AskUserQuestion, auto-compaction, `rate_limit_event` warning/rejected states, `--fork-session`, `stop_task`, hooks via `initialize`, leaf choice on resume, whether `now` hard-aborts unbackgroundable tools, `get_usage` stability | capabilities and hydration edge cases | **pre-authorized** live fixture recording on S4 terms (Haiku, low effort, subscription, disposable `/tmp` repos, scrubbed, owner checks before commit, about $0.10); rate-limit states only if natural | M4 |
 | 20 | **Claude autonomous turns:** background completions start turns Demi didn't send | status, delivery and inbox can't assume a Demi send per turn | ordinary turns in codec and driver (§6); test with `stream-now-backgrounds-bash`; attach decided (§8) | M4 |
 | 23 | **macOS on real hardware:** launchd reparenting on terminal-app quit, notify-rust's ObjC half and bundle id, zmx, kitty remote control, `periodic` tmp cleaning of live sockets | macOS is first-class | the guided real-Mac check, last, before M1 exit (Q28); remind the owner | the deferred real-Mac check (Q42) |
