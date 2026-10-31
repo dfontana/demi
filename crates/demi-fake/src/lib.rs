@@ -137,6 +137,22 @@ fn respond(id: &Value, command: &str, data: Option<Value>) {
     out(v);
 }
 
+fn respond_commands(id: &Value) {
+    respond(
+        id,
+        "get_commands",
+        Some(json!({"commands": [
+            {"name": "review:1", "description": "First review command", "source": "extension"},
+            {"name": "review:2", "description": "Second review command", "source": "extension"},
+            {"name": "skill:review", "source": "skill"},
+            {"name": "fix-tests", "description": "Fix failing tests", "source": "prompt"},
+            {"name": "handled", "description": "Handled extension command", "source": "extension"},
+            {"name": "handled-run", "description": "Handled extension that starts independent work", "source": "extension"},
+            {"name": "panel", "description": "Uses ui.custom()", "source": "extension"}
+        ]})),
+    );
+}
+
 fn fail(id: &Value, command: &str, error: &str) {
     let mut v = json!({"type": "response", "command": command, "success": false, "error": error});
     if !id.is_null() {
@@ -724,19 +740,21 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
                 });
             }
         }
-        "get_commands" => respond(
-            &id,
-            kind,
-            Some(json!({"commands": [
-                {"name": "review:1", "description": "First review command", "source": "extension"},
-                {"name": "review:2", "description": "Second review command", "source": "extension"},
-                {"name": "skill:review", "source": "skill"},
-                {"name": "fix-tests", "description": "Fix failing tests", "source": "prompt"},
-                {"name": "handled", "description": "Handled extension command", "source": "extension"},
-                {"name": "handled-run", "description": "Handled extension that starts independent work", "source": "extension"},
-                {"name": "panel", "description": "Uses ui.custom()", "source": "extension"}
-            ]})),
-        ),
+        "get_commands" => {
+            // DEMI_FAKE_COMMANDS_DELAY_MS models slow command discovery.
+            let delay = std::env::var("DEMI_FAKE_COMMANDS_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            if delay > 0 {
+                tokio::task::spawn_local(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    respond_commands(&id);
+                });
+            } else {
+                respond_commands(&id);
+            }
+        }
         "get_available_models" => respond(
             &id,
             kind,

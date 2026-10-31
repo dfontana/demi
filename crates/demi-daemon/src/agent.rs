@@ -2690,6 +2690,17 @@ impl Actor {
                     session_name: _,
                 },
             ) => {
+                // Pi persists the switch in its session, but Demi's launch
+                // flags would override it on the next relaunch or attach, so
+                // they follow the accepted effective selection.
+                match self.d.reg.set_launch_selection(
+                    &self.id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                ) {
+                    Ok(()) => self.d.publish_row(&self.id),
+                    Err(error) => eprintln!("demid: {}: configure: {error}", self.id),
+                }
                 let _ = reply.send(Ok(ConfigureResult { model, thinking }));
             }
             (

@@ -210,6 +210,10 @@ struct App {
     drafts: HashMap<AgentId, AgentDraft>,
     commands: HashMap<AgentId, Vec<AgentCommand>>,
     commands_due: bool,
+    /// A slash input submitted before its agent's catalog arrived. It runs
+    /// against the catalog once loaded if the draft is still unchanged, so a
+    /// built-in never reaches the model as prompt text.
+    deferred_slash: Option<(AgentId, String, SendMode, u64)>,
     picker: Option<Picker>,
     focus: Focus,
     prior_focus: Focus,
@@ -281,6 +285,7 @@ impl Default for App {
             drafts: HashMap::new(),
             commands: HashMap::new(),
             commands_due: false,
+            deferred_slash: None,
             picker: None,
             focus: Focus::Tree,
             prior_focus: Focus::Tree,
@@ -1133,15 +1138,28 @@ impl App {
                 };
                 self.dirty = true;
             }
-            Completion::Commands { id, result } => match result {
-                Ok(commands) => {
-                    self.commands.insert(id, commands);
+            Completion::Commands { id, result } => {
+                let deferred = self
+                    .deferred_slash
+                    .take_if(|(deferred, ..)| deferred == &id);
+                match result {
+                    Ok(commands) => {
+                        self.commands.insert(id.clone(), commands);
+                        if let Some((_, text, mode, revision)) = deferred
+                            && self.selected.as_ref() == Some(&id)
+                            && self.editor_agent.as_ref() == Some(&id)
+                            && self.editor_revision == revision
+                        {
+                            self.submit_input(id, text, mode, revision);
+                        }
+                    }
+                    Err(error) if self.selected.as_ref() == Some(&id) => {
+                        self.status = format!("Slash commands unavailable: {error}");
+                    }
+                    Err(_) => {}
                 }
-                Err(error) if self.selected.as_ref() == Some(&id) => {
-                    self.status = format!("Slash commands unavailable: {error}");
-                }
-                Err(_) => {}
-            },
+                self.dirty = true;
+            }
             Completion::Compacted {
                 id,
                 revision,
@@ -1776,6 +1794,13 @@ impl App {
     fn submit_input(&mut self, id: AgentId, text: String, mode: SendMode, revision: u64) {
         if text.trim_start().starts_with('!') {
             self.status = "Pi shell commands are attach-only; use `space a`".into();
+            self.dirty = true;
+            return;
+        }
+        if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
+            self.deferred_slash = Some((id, text, mode, revision));
+            self.commands_due = true;
+            self.status = "Loading slash commands…; the command runs once they arrive".into();
             self.dirty = true;
             return;
         }

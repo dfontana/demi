@@ -1356,6 +1356,41 @@ fn dynamic_attach_only_command_is_refused_before_a_model_prompt() {
 }
 
 #[test]
+fn control_only_builtins_are_refused_as_prompts_with_or_without_a_catalog() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "hello");
+    c.idle(&id);
+
+    // The first send has no cached catalog (daemon preflight); the second
+    // runs against the catalog the first one fetched.
+    for _ in 0..2 {
+        for text in ["/session", "/name feature", "/export /tmp/x.html", "/copy"] {
+            let error = c
+                .call("agents.send", json!({"id": id, "text": text}))
+                .unwrap_err();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("is not a prompt"),
+                "{text}: {error}"
+            );
+        }
+    }
+    c.idle(&id);
+    let log = fs::read_to_string(w.agent_dir(&id).join("events.1.log")).unwrap();
+    assert!(log.contains("\"type\":\"get_commands\""), "{log}");
+    for text in ["/session", "/name feature", "/export", "/copy"] {
+        assert!(
+            !log.contains(&format!("\"message\":\"{text}")),
+            "{text} was sent to the model: {log}"
+        );
+    }
+}
+
+#[test]
 fn caller_identity_derives_tree_depth_and_message_origin() {
     let mut world = World::new();
     world.start();

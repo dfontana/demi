@@ -99,7 +99,8 @@ pub(crate) struct StopIntent {
     pub auto_park: Option<AutoPark>,
 }
 
-/// One agent as stored. `spec` keeps the original request.
+/// One agent as stored. `spec` keeps the original request, except that an
+/// accepted `agents.configure` updates its model/thinking (the launch selection).
 #[derive(Debug, Clone)]
 pub struct AgentRecord {
     pub id: AgentId,
@@ -488,6 +489,37 @@ impl Registry {
         self.with(|c| {
             let mut st = c.prepare("SELECT * FROM agents ORDER BY created_at, id")?;
             st.query_map([], AgentRecord::from_row)?.collect()
+        })
+    }
+
+    /// Records a model/thinking selection the harness accepted after launch
+    /// (`agents.configure`) as the agent's launch selection, so later
+    /// relaunches and attaches pass it instead of the original flags. `None`
+    /// leaves that field unchanged.
+    pub fn set_launch_selection(
+        &self,
+        id: &AgentId,
+        model: Option<&str>,
+        thinking: Option<&str>,
+    ) -> Result<()> {
+        self.with(|c| {
+            let spec: String =
+                c.query_row("SELECT spec FROM agents WHERE id = ?1", [&id.0], |r| {
+                    r.get(0)
+                })?;
+            let mut spec: SpawnSpec = from_json(&spec)?;
+            if let Some(model) = model {
+                spec.model = Some(model.to_owned());
+            }
+            if let Some(thinking) = thinking {
+                spec.thinking = Some(thinking.to_owned());
+            }
+            c.execute(
+                "UPDATE agents SET model = COALESCE(?1, model), spec = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![model, to_json(&spec), now().0 as i64, id.0],
+            )
+            .map(drop)
         })
     }
 
