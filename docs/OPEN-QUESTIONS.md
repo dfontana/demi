@@ -10,6 +10,15 @@ None. New questions go here as they come up.
 
 ## Decisions
 
+### Round 8 (2026-10-30: after the Linux dogfood; M2 planning)
+
+- Linux dogfood passed; the real-Mac check is **deferred**, run whenever the owner has the Mac, independent of milestones (Q42) → §13.
+- Q39 · The global director runs in a dedicated directory, `~/.local/share/demi/director/`, shared mode, no workspace; it dispatches with explicit `cwd` → §11.
+- Q40 · MCP: the owner uses their own `mcp` extension, not Pi's built-in MCP; keep the design, and M2-09 may open the `--mcp <names>` flag change in `~/code/pi-extensions` → §10.
+- Q41 · Bridge live check authorized: one-off probes of real `pi --mode rpc --extension <bridge>` in an isolated HOME (no `~/.pi`, no credentials), never sending a prompt; results recorded in REFERENCE; not a standing test.
+- Start planning M2 ([M2.md](M2.md)).
+- Multi-agent `stop`/`interrupt`/`resume`/`remove`/`forget` → §5. Agent names in jj workspace names: backlog, owner to mull over → §13.
+
 ### Round 7 (2026-10-25: pre-run scope, M1 tickets 21–25)
 
 - TUI lifecycle controls (park, kill, resume, Resume all) built before the owner runs → §4.

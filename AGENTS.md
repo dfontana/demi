@@ -2,7 +2,7 @@
 
 ## Pick up a session
 
-1. Read `STATUS.md`, `docs/M1.md` (current tickets), `docs/OPEN-QUESTIONS.md`, and the parts of `docs/DESIGN.md` you'll touch. §13 is the roadmap and §14 the gaps. Check external facts in `docs/REFERENCE.md`, not from memory.
+1. Read `STATUS.md`, `docs/M2.md` (current tickets; `docs/M1.md` for what M1 built), `docs/OPEN-QUESTIONS.md`, and the parts of `docs/DESIGN.md` you'll touch. §13 is the roadmap and §14 the gaps. Check external facts in `docs/REFERENCE.md`, not from memory.
 2. Use **jj**, not git. Inspect `jj diff -r @` first. Continue a revision only for the same task; otherwise create and describe a new one. Use jj workspaces for parallel work.
 3. Do a bounded piece of work and test it. Record evidence and limitations in `STATUS.md`, and leave an explicit next action. Update DESIGN.md whenever behaviour or a boundary changes.
 

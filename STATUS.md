@@ -1,8 +1,8 @@
 # Demi: status
 
-## Where M1 stands (2026-10-30)
+## Where things stand (2026-10-30)
 
-M1 (Pi core, human-driven) is built: tickets 01–12 and 14–26 are done ([docs/M1.md](docs/M1.md)). The owner's Linux dogfood run passed on 2026-10-30 against real Pi **1.4.0** and zmx 0.8.1 (log in [docs/DOGFOOD.md](docs/DOGFOOD.md)); sleep/wake was skipped and kitty graphics not tried. What remains for M1 exit is the real-Mac check, last (ticket 13). Nothing has run on macOS. There is no CI (owner, Round 7).
+M1 (Pi core, human-driven) is built: tickets 01–12 and 14–26 are done ([docs/M1.md](docs/M1.md)). The owner's Linux dogfood run passed on 2026-10-30 against real Pi **1.4.0** and zmx 0.8.1 (log in [docs/DOGFOOD.md](docs/DOGFOOD.md)); sleep/wake was skipped and kitty graphics not tried. The owner deferred the real-Mac check (Round 8; when is Q42) and started M2: tickets in [docs/M2.md](docs/M2.md), Round 8 decisions Q39–Q42 answered. Nothing has run on macOS. There is no CI (owner, Round 7).
 
 Two independent audits on 2026-10-28 checked the build:
 - **Requirements traceability:** every M1 ticket's acceptance criterion maps to code and a passing test; no P1. The design constraints in AGENTS.md hold (no `cfg(target_os)`, crate boundaries, Pi strings only in `demi-adapters`, every jj call with `snapshot.auto-update-stale=false`, deletion only of owned dirs). A probe confirmed agents survive closing the terminal and the reopened TUI shows them.
@@ -38,7 +38,7 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 
 ## Next action
 
-The owner runs the real-Mac check in [DOGFOOD.md](docs/DOGFOOD.md), last. Directors are M2. Live harness calls are owner-only.
+Start M2-01 (Pi 1.4.0 re-baseline, static, no live calls), then M2-02 and M2-03 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
 
 ## History
 
