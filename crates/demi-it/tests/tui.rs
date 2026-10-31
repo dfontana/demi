@@ -51,6 +51,7 @@ impl World {
                 "DEMI_PI_COMMAND",
                 serde_json::json!([BIN, "fake-pi"]).to_string(),
             )
+            .env("DEMI_FAKE_COMPACT_DELAY_MS", "500")
             .env("JJ_CONFIG", self.path("jj.toml"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -183,6 +184,7 @@ def connection(c):
                     open_request(text_request('R','w2'))
                     time.sleep(.5) # let the TUI drain pushes before this snapshot completes
             elif m == 'transcript.get': result = {'entries':list(entries), 'cursor':{'launch':1,'seq':seq,'idx':0} if seq else None, 'before':None, 'unavailableLaunches':[]}
+            elif m == 'agents.commands': result = []
             elif m == 'agents.send':
                 sent.append(req['params'])
                 if mode == 'pending': release.wait(10)
@@ -754,6 +756,111 @@ if b'\x1b[?1049l' not in buf:
     assert_eq!(
         fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "base contents\n"
+    );
+}
+
+#[test]
+fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
+    let world = World::new();
+    world.ok(&["dispatch", "hello"]);
+    let end = Instant::now() + WAIT;
+    loop {
+        let rows = world.rows();
+        if rows.iter().any(|row| row["status"] == "idle") {
+            break;
+        }
+        assert!(Instant::now() < end, "fake agent did not settle: {rows:?}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let agent_id = world.rows()[0]["id"].as_str().unwrap().to_owned();
+
+    let driver = r#"
+import os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
+binary = os.environ['DEMI_BIN']
+log = pathlib.Path(os.environ['XDG_STATE_HOME']) / 'demi/agents' / os.environ['DEMI_AGENT_ID'] / 'events.1.log'
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl = __import__('fcntl')
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 100, 0, 0))
+buf = bytearray()
+def collect(duration=.08):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], .02)
+        if ready:
+            try: data = os.read(fd, 65536)
+            except OSError: return
+            if not data: return
+            buf.extend(data)
+def wait_for(predicate, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate(): return
+        collect(.04)
+    raise AssertionError(('timeout', bytes(buf)[-4000:]))
+def log_has(needle):
+    try: return needle in log.read_text()
+    except FileNotFoundError: return False
+def cli(args):
+    return subprocess.run([binary] + args, capture_output=True, text=True, env=os.environ.copy())
+try:
+    wait_for(lambda: b'w1' in buf)
+    os.write(fd, b'i/com')
+    collect(.2)
+    os.write(fd, b'\t')
+    collect(.2)
+    os.write(fd, b'\t')
+    collect(.1)
+    os.write(fd, b'\r')
+    wait_for(lambda: log_has('"type":"compact"'))
+    wait_for(lambda: log_has('"type":"compaction_end"'))
+    collect(.3)
+
+    os.write(fd, b'/model\r')
+    wait_for(lambda: b'fake/fake-1' in buf and b'fake/fake-2' in buf)
+    os.write(fd, b'\x1b[B\r')
+    wait_for(lambda: log_has('"type":"set_model"') and log_has('"modelId":"fake-2"'))
+    result = cli(['model', 'w1'])
+    assert result.returncode == 0 and 'fake/fake-2' in result.stdout, (result.stdout, result.stderr)
+
+    compact = subprocess.Popen([binary, 'compact', 'w1'], env=os.environ.copy(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    wait_for(lambda: log_has('"type":"compaction_start"'))
+    os.write(fd, b'preserved draft\r')
+    wait_for(lambda: b'currently compacting' in buf)
+    stdout, stderr = compact.communicate(timeout=10)
+    assert compact.returncode == 0, (stdout, stderr)
+    # The first send was refused while Pi compacted. A second Enter succeeds
+    # only if the TUI kept the submitted text in its editor draft.
+    os.write(fd, b'\r')
+    def delivered():
+        result = cli(['show', 'w1'])
+        return result.returncode == 0 and '> preserved draft' in result.stdout and 'ok: preserved draft' in result.stdout
+    wait_for(delivered)
+    # Graceful quit and terminal restoration are covered by the other PTY
+    # smoke tests; this script's assertions focus on controls and drafts.
+    os.kill(pid, signal.SIGTERM)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
+except Exception:
+    try: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    os.waitpid(pid, 0)
+    raise
+"#;
+    let output = world
+        .cmd("python3")
+        .args(["-c", driver])
+        .env("DEMI_BIN", BIN)
+        .env("DEMI_AGENT_ID", agent_id)
+        .output()
+        .expect("Python standard-library PTY required");
+    assert!(
+        output.status.success(),
+        "PTY driver failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

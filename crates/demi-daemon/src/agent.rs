@@ -7,16 +7,20 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::attach::{self, Lease};
 use crate::history::Live;
 use demi_adapters::command::AgentCommand;
-use demi_adapters::driver::{Driver, Idle, Output};
+use demi_adapters::driver::{ControlResponse, Driver, Idle, Output, PromptDisposition};
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
+use demi_protocol::control::{
+    AgentCommand as CommandInfo, AgentControl, AgentControlResult, CommandAction, CommandSource,
+    CompactResult, ConfigureResult, ModelInfo, ModelsResult,
+};
 use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
@@ -87,6 +91,25 @@ pub enum Cmd {
     Remove {
         workspace: RemoveWorkspace,
         reply: oneshot::Sender<Result<RemoveResult>>,
+    },
+    Commands {
+        reply: oneshot::Sender<Result<Vec<CommandInfo>>>,
+    },
+    Compact {
+        instructions: Option<String>,
+        reply: oneshot::Sender<Result<CompactResult>>,
+    },
+    Configure {
+        model: Option<String>,
+        thinking: Option<String>,
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+    },
+    Models {
+        reply: oneshot::Sender<Result<ModelsResult>>,
+    },
+    Control {
+        action: AgentControl,
+        reply: oneshot::Sender<Result<AgentControlResult>>,
     },
 }
 
@@ -204,6 +227,8 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         removed: false,
         want_diffstat: false,
         clearing: VecDeque::new(),
+        pending_controls: HashMap::new(),
+        commands: None,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -264,6 +289,74 @@ struct Actor {
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
     clearing: VecDeque<Option<oneshot::Sender<Result<Vec<String>>>>>,
+    /// RPC ids awaiting one of the control/prompt replies. Kept out of the
+    /// persisted event stream; after a daemon restart no caller is waiting.
+    pending_controls: HashMap<String, PendingControl>,
+    /// Refreshed from Pi while a launch is live; used to refuse extension
+    /// commands which require Pi's own interactive screen.
+    commands: Option<Vec<CommandInfo>>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PendingControl {
+    Prompt {
+        reply: Option<oneshot::Sender<Result<Disposition>>>,
+        disposition: Disposition,
+    },
+    Commands(oneshot::Sender<Result<Vec<CommandInfo>>>),
+    SendPreflight {
+        text: String,
+        mode: SendMode,
+        origin: Origin,
+        disposition: Disposition,
+        reply: oneshot::Sender<Result<Disposition>>,
+    },
+    Compact(oneshot::Sender<Result<CompactResult>>),
+    Models {
+        reply: oneshot::Sender<Result<ModelsResult>>,
+        models: Option<Vec<ModelInfo>>,
+        thinking_levels: Option<Vec<String>>,
+        current_model: Option<String>,
+        thinking: Option<String>,
+    },
+    Configure {
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
+    Control {
+        reply: oneshot::Sender<Result<AgentControlResult>>,
+        action: AgentControl,
+        after_set_name: bool,
+    },
+}
+
+fn fail_control(pending: PendingControl, error: String) {
+    match pending {
+        PendingControl::Prompt { reply, .. } => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            }
+        }
+        PendingControl::Commands(reply) => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::SendPreflight { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Compact(reply) => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Models { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Configure { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Control { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+    }
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -533,6 +626,7 @@ impl Actor {
                 return Err(format!("agent workspace is {}", workspace.state));
             }
         }
+        self.fail_controls("Pi exited before replying");
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
         crate::daemon::private_dirs(&agent_dir)?;
@@ -563,6 +657,7 @@ impl Actor {
         self.launch = n;
         self.codec = None;
         self.conn = None;
+        self.commands = None;
         self.pending.clear();
         self.transcript = Transcript::default();
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
@@ -1045,6 +1140,9 @@ impl Actor {
                 Cmd::Send { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
+                Cmd::Commands { reply } => {
+                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
+                }
                 Cmd::Remove { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
@@ -1052,6 +1150,18 @@ impl Actor {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 Cmd::Respond { reply, .. } | Cmd::Stop { reply, .. } | Cmd::Resume { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Compact { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Configure { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Models { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Control { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 _ => unreachable!(),
@@ -1086,9 +1196,7 @@ impl Actor {
                 mode,
                 origin,
                 reply,
-            } => {
-                let _ = reply.send(self.send(text, mode, origin).await);
-            }
+            } => self.send(text, mode, origin, reply).await,
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply)).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
@@ -1140,6 +1248,31 @@ impl Actor {
                     ),
                 }));
             }
+            Cmd::Commands { reply } => {
+                if self.conn.is_none() {
+                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
+                } else if let Err(e) = self
+                    .write_control(AgentCommand::GetCommands, PendingControl::Commands(reply))
+                    .await
+                {
+                    eprintln!("demid: {}: command discovery: {e}", self.id);
+                }
+            }
+            Cmd::Compact {
+                instructions,
+                reply,
+            } => {
+                if let Err(e) = self.compact(instructions, reply).await {
+                    eprintln!("demid: {}: compact: {e}", self.id);
+                }
+            }
+            Cmd::Configure {
+                model,
+                thinking,
+                reply,
+            } => self.configure(model, thinking, reply).await,
+            Cmd::Models { reply } => self.models(reply).await,
+            Cmd::Control { action, reply } => self.control(action, reply).await,
             Cmd::Remove { workspace, reply } => {
                 let result = if self.conn.is_some() {
                     Err("the agent has a live shim; stop it before removal".into())
@@ -1186,11 +1319,11 @@ impl Actor {
         let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
             return Err("the agent is not running".into());
         };
-        let lines = codec.encode(&cmd)?;
+        let encoded = codec.encode(&cmd)?;
         if matches!(cmd, AgentCommand::Send { .. }) {
             self.awaiting_input = true;
         }
-        for line in lines {
+        for line in encoded.lines {
             if !self
                 .req(json!({"op": "write", "line": line}), tag.clone())
                 .await
@@ -1201,6 +1334,61 @@ impl Actor {
         Ok(())
     }
 
+    /// Write a correlated Pi command and keep its caller until the adapter
+    /// decodes the response from the shim log.
+    async fn write_control(&mut self, cmd: AgentCommand, pending: PendingControl) -> Result<()> {
+        let encoded = match self.codec.as_mut() {
+            Some(codec) if self.conn.is_some() => codec.encode(&cmd),
+            _ => Err("the agent is not running".into()),
+        };
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                fail_control(pending, error.clone());
+                return Err(error);
+            }
+        };
+        let Some(request_id) = encoded.response_ids.first().cloned() else {
+            let error = "Pi command has no correlated response id".to_owned();
+            fail_control(pending, error.clone());
+            return Err(error);
+        };
+        if matches!(cmd, AgentCommand::Send { .. }) {
+            self.awaiting_input = true;
+        }
+        self.pending_controls.insert(request_id.clone(), pending);
+        for line in encoded.lines {
+            if !self.req(json!({"op": "write", "line": line}), None).await {
+                let error = "the shim connection failed".to_owned();
+                if let Some(pending) = self.pending_controls.remove(&request_id) {
+                    fail_control(pending, error.clone());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_prompt_with_commands(&self, text: &str, commands: &[CommandInfo]) -> Result<()> {
+        let name = text
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|body| body.split_ascii_whitespace().next())
+            .unwrap_or_default();
+        if let Some(command) = commands.iter().find(|command| command.name == name)
+            && command.source != CommandSource::Builtin
+        {
+            return if command.action == CommandAction::AttachOnly {
+                Err(format!(
+                    "Pi command `/{name}` needs Pi's TUI; attach with `space a`"
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        self.d.cfg.harness.validate_prompt(text)
+    }
+
     /// A send to a stopped agent relaunches it; one interrupted mid-turn
     /// gets the resume message ahead of the text, as `resume` would send.
     async fn send(
@@ -1208,33 +1396,183 @@ impl Actor {
         mut text: String,
         mode: SendMode,
         origin: Origin,
-    ) -> Result<Disposition> {
-        if self.stopping.is_some() {
-            return Err("the agent is stopping".into());
-        }
-        let mut disposition = Disposition::Sent;
-        if self.conn.is_none() {
-            let rec = self.record()?;
-            match rec.lifecycle {
-                Lifecycle::Attached => return Err("the agent is attached".into()),
-                Lifecycle::Queued | Lifecycle::Starting => {
-                    return Err("the agent is still starting".into());
+        reply: oneshot::Sender<Result<Disposition>>,
+    ) {
+        let result = async {
+            if self.stopping.is_some() {
+                return Err("the agent is stopping".into());
+            }
+            let mut disposition = Disposition::Sent;
+            if self.conn.is_none() {
+                if let Some(commands) = &self.commands {
+                    self.validate_prompt_with_commands(&text, commands)?;
+                } else {
+                    self.d.cfg.harness.validate_prompt(&text)?;
                 }
-                _ => {}
+                let rec = self.record()?;
+                match rec.lifecycle {
+                    Lifecycle::Attached => return Err("the agent is attached".into()),
+                    Lifecycle::Queued | Lifecycle::Starting => {
+                        return Err("the agent is still starting".into());
+                    }
+                    _ => {}
+                }
+                let resume = self.resume_text(&rec);
+                self.launch().await?;
+                self.d
+                    .reg
+                    .set_last_status_before_interrupt(&self.id, None)?;
+                if let Some(r) = resume {
+                    text = format!("{r}\n\n{text}");
+                }
+                disposition = Disposition::Relaunched;
             }
-            let resume = self.resume_text(&rec);
-            self.launch().await?;
-            self.d
-                .reg
-                .set_last_status_before_interrupt(&self.id, None)?;
-            if let Some(r) = resume {
-                text = format!("{r}\n\n{text}");
+            if !text.trim_start().starts_with('/') {
+                self.d.cfg.harness.validate_prompt(&text)?;
             }
-            disposition = Disposition::Relaunched;
+            Ok::<_, String>((text, disposition))
         }
-        self.write_cmd(AgentCommand::Send { text, mode, origin })
-            .await?;
-        Ok(disposition)
+        .await;
+        match result {
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+            Ok((text, disposition)) => {
+                if text.trim_start().starts_with('/') && self.commands.is_none() {
+                    let pending = PendingControl::SendPreflight {
+                        text,
+                        mode,
+                        origin,
+                        disposition,
+                        reply,
+                    };
+                    let _ = self.write_control(AgentCommand::GetCommands, pending).await;
+                } else {
+                    let validation = if let Some(commands) = &self.commands {
+                        self.validate_prompt_with_commands(&text, commands)
+                    } else {
+                        self.d.cfg.harness.validate_prompt(&text)
+                    };
+                    if let Err(error) = validation {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                    let pending = PendingControl::Prompt {
+                        reply: Some(reply),
+                        disposition,
+                    };
+                    let _ = self
+                        .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn compact(
+        &mut self,
+        instructions: Option<String>,
+        reply: oneshot::Sender<Result<CompactResult>>,
+    ) -> Result<()> {
+        if self.control_busy() {
+            let error = "refusing to compact while the agent is busy; Pi manual compaction aborts the active turn";
+            let _ = reply.send(Err(error.into()));
+            return Err(error.into());
+        }
+        self.write_control(
+            AgentCommand::Compact { instructions },
+            PendingControl::Compact(reply),
+        )
+        .await
+    }
+
+    fn control_busy(&self) -> bool {
+        self.awaiting_input
+            || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
+            || matches!(
+                self.status,
+                RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::WaitingInput
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+                    | RunStatus::Error
+            )
+    }
+
+    async fn configure(
+        &mut self,
+        model: Option<String>,
+        thinking: Option<String>,
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+    ) {
+        if model.is_none() && thinking.is_none() {
+            let _ = reply.send(Err("model or thinking is required".into()));
+            return;
+        }
+        let first = if let Some(model_name) = model.as_deref() {
+            match model_name.split_once('/') {
+                Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+                    AgentCommand::SetModel {
+                        provider: provider.to_owned(),
+                        model: model.to_owned(),
+                    }
+                }
+                _ => {
+                    let _ = reply.send(Err("model must be provider/model".into()));
+                    return;
+                }
+            }
+        } else {
+            AgentCommand::SetThinking(thinking.clone().unwrap_or_default())
+        };
+        let pending = PendingControl::Configure {
+            reply,
+            model,
+            thinking,
+        };
+        if let Err(error) = self.write_control(first, pending).await {
+            eprintln!("demid: {}: configure: {error}", self.id);
+        }
+    }
+
+    async fn models(&mut self, reply: oneshot::Sender<Result<ModelsResult>>) {
+        let pending = PendingControl::Models {
+            reply,
+            models: None,
+            thinking_levels: None,
+            current_model: None,
+            thinking: None,
+        };
+        if let Err(error) = self.write_control(AgentCommand::GetModels, pending).await {
+            eprintln!("demid: {}: model discovery: {error}", self.id);
+        }
+    }
+
+    async fn control(
+        &mut self,
+        action: AgentControl,
+        reply: oneshot::Sender<Result<AgentControlResult>>,
+    ) {
+        let command = match &action {
+            AgentControl::SessionStats => AgentCommand::GetStats,
+            AgentControl::GetSessionName => AgentCommand::GetState,
+            AgentControl::SetSessionName { name } => {
+                AgentCommand::SetSessionName { name: name.clone() }
+            }
+            AgentControl::ExportHtml { output_path } => AgentCommand::ExportHtml {
+                output_path: output_path.clone(),
+            },
+            AgentControl::CopyAssistantText => AgentCommand::LastAssistantText,
+        };
+        let pending = PendingControl::Control {
+            reply,
+            action,
+            after_set_name: false,
+        };
+        if let Err(error) = self.write_control(command, pending).await {
+            eprintln!("demid: {}: control: {error}", self.id);
+        }
     }
 
     /// The resume message for an agent interrupted mid-turn (DESIGN §4).
@@ -1457,6 +1795,9 @@ impl Actor {
                                 let _ = r.send(Ok(texts));
                             }
                         }
+                        Output::Control { request_id, result } => {
+                            self.control_response(request_id, result).await;
+                        }
                     }
                 }
                 markers.extend(events);
@@ -1498,6 +1839,232 @@ impl Actor {
         }
         if live {
             self.after_record().await;
+        }
+    }
+
+    async fn control_response(
+        &mut self,
+        request_id: String,
+        result: std::result::Result<ControlResponse, String>,
+    ) {
+        let Some(pending) = self.pending_controls.remove(&request_id) else {
+            return;
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                fail_control(pending, error);
+                return;
+            }
+        };
+        match (pending, response) {
+            (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt(prompt)) => {
+                // `handled` says only that this prompt did not start a run.
+                // Extension-triggered work is tracked by normal lifecycle events.
+                let _handled = matches!(prompt, PromptDisposition::Handled);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(disposition));
+                }
+            }
+            (PendingControl::Commands(reply), ControlResponse::Commands(commands)) => {
+                self.commands = Some(commands.clone());
+                let _ = reply.send(Ok(commands));
+            }
+            (
+                PendingControl::SendPreflight {
+                    text,
+                    mode,
+                    origin,
+                    disposition,
+                    reply,
+                },
+                ControlResponse::Commands(commands),
+            ) => {
+                self.commands = Some(commands.clone());
+                if let Err(error) = self.validate_prompt_with_commands(&text, &commands) {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+                let pending = PendingControl::Prompt {
+                    reply: Some(reply),
+                    disposition,
+                };
+                let _ = self
+                    .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                    .await;
+            }
+            (PendingControl::Compact(reply), ControlResponse::Compact(result)) => {
+                let _ = reply.send(Ok(result));
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models: _,
+                    thinking_levels,
+                    current_model,
+                    thinking,
+                },
+                ControlResponse::Models(models),
+            ) => {
+                let pending = PendingControl::Models {
+                    reply,
+                    models: Some(models),
+                    thinking_levels,
+                    current_model,
+                    thinking,
+                };
+                let _ = self
+                    .write_control(AgentCommand::GetThinkingLevels, pending)
+                    .await;
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels: _,
+                    current_model,
+                    thinking,
+                },
+                ControlResponse::ThinkingLevels(levels),
+            ) => {
+                let pending = PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels: Some(levels),
+                    current_model,
+                    thinking,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels,
+                    current_model: _,
+                    thinking: _,
+                },
+                ControlResponse::SessionState {
+                    model,
+                    thinking,
+                    session_name: _,
+                },
+            ) => {
+                let _ = reply.send(Ok(ModelsResult {
+                    models: models.unwrap_or_default(),
+                    thinking_levels: thinking_levels.unwrap_or_default(),
+                    current_model: model,
+                    thinking,
+                }));
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking: Some(level),
+                },
+                ControlResponse::ModelChanged(_),
+            ) => {
+                let pending = PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking: Some(level.clone()),
+                };
+                let _ = self
+                    .write_control(AgentCommand::SetThinking(level), pending)
+                    .await;
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking,
+                },
+                ControlResponse::ModelChanged(_) | ControlResponse::ThinkingChanged,
+            ) => {
+                let pending = PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model: _,
+                    thinking: _,
+                },
+                ControlResponse::SessionState {
+                    model,
+                    thinking,
+                    session_name: _,
+                },
+            ) => {
+                let _ = reply.send(Ok(ConfigureResult { model, thinking }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::SessionStats,
+                    ..
+                },
+                ControlResponse::SessionStats(stats),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::SessionStats(Box::new(stats))));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::GetSessionName,
+                    ..
+                },
+                ControlResponse::SessionState { session_name, .. },
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::SessionName { name: session_name }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::SetSessionName { .. },
+                    after_set_name: false,
+                },
+                ControlResponse::SessionNamed,
+            ) => {
+                let pending = PendingControl::Control {
+                    reply,
+                    action: AgentControl::GetSessionName,
+                    after_set_name: true,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::ExportHtml { .. },
+                    ..
+                },
+                ControlResponse::Exported(path),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::Exported { path }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::CopyAssistantText,
+                    ..
+                },
+                ControlResponse::AssistantText(text),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::AssistantText { text }));
+            }
+            (pending, _) => fail_control(pending, "unexpected Pi control response".into()),
+        }
+    }
+
+    fn fail_controls(&mut self, error: &str) {
+        for (_, pending) in self.pending_controls.drain() {
+            fail_control(pending, error.to_owned());
         }
     }
 
@@ -1683,6 +2250,7 @@ impl Actor {
         self.req(json!({"op": "ack_exit"}), None).await;
         self.conn = None;
         self.pending.clear();
+        self.fail_controls("Pi exited before replying");
         self.persist_stop(None);
         self.status = RunStatus::Idle;
         let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
@@ -1773,6 +2341,7 @@ impl Actor {
             _ => self.ended(exit.as_ref(), before),
         };
         self.set_lifecycle(lifecycle);
+        self.fail_controls("Pi exited before replying");
         for r in stopping.into_iter().flat_map(|s| s.replies) {
             let _ = r.send(Ok(()));
         }

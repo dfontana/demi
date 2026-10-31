@@ -136,6 +136,27 @@
     "agentCommand": {
       "$ref": "#/$defs/AgentCommand"
     },
+    "commandAction": {
+      "$ref": "#/$defs/CommandAction"
+    },
+    "agentControl": {
+      "$ref": "#/$defs/AgentControl"
+    },
+    "agentControlParams": {
+      "$ref": "#/$defs/AgentControlParams"
+    },
+    "agentControlResult": {
+      "$ref": "#/$defs/AgentControlResult"
+    },
+    "sessionStats": {
+      "$ref": "#/$defs/SessionStats"
+    },
+    "sessionTokens": {
+      "$ref": "#/$defs/SessionTokens"
+    },
+    "sessionContext": {
+      "$ref": "#/$defs/SessionContext"
+    },
     "compactParams": {
       "$ref": "#/$defs/CompactParams"
     },
@@ -197,6 +218,13 @@
     "mcpCatalogParams",
     "mcpCatalogEntry",
     "agentCommand",
+    "commandAction",
+    "agentControl",
+    "agentControlParams",
+    "agentControlResult",
+    "sessionStats",
+    "sessionTokens",
+    "sessionContext",
     "compactParams",
     "compactResult",
     "configureParams",
@@ -5750,7 +5778,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "Without the leading `/`.",
+          "description": "Pi's invocation name, without the leading `/`; duplicate names retain\nthe exact `name:1`, `name:2` spelling returned by `get_commands`.",
           "type": "string"
         },
         "description": {
@@ -5761,11 +5789,15 @@
         },
         "source": {
           "$ref": "#/$defs/CommandSource"
+        },
+        "action": {
+          "$ref": "#/$defs/CommandAction"
         }
       },
       "required": [
         "name",
-        "source"
+        "source",
+        "action"
       ]
     },
     "CommandSource": {
@@ -5792,6 +5824,388 @@
           "const": "builtin"
         }
       ]
+    },
+    "CommandAction": {
+      "description": "What the Demi input should do when a command is submitted.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "compact",
+            "model",
+            "thinking",
+            "name",
+            "session",
+            "export",
+            "copy"
+          ]
+        },
+        {
+          "description": "Send the original slash prompt to the harness (extension, skill, template).",
+          "type": "string",
+          "const": "prompt"
+        },
+        {
+          "description": "Requires the harness's own interactive screen.",
+          "type": "string",
+          "const": "attach_only"
+        }
+      ]
+    },
+    "AgentControl": {
+      "description": "`agents.control` actions which are safe to drive through Pi RPC.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_stats"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "get_session_name"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "set_session_name"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "export_html"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "output_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "copy_assistant_text"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "AgentControlParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "action": {
+          "$ref": "#/$defs/AgentControl"
+        }
+      },
+      "required": [
+        "id",
+        "action"
+      ]
+    },
+    "AgentControlResult": {
+      "description": "A typed result from one of the RPC-backed Pi input commands.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_stats"
+            },
+            "data": {
+              "$ref": "#/$defs/SessionStats"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_name"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "exported"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "assistant_text"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ]
+        }
+      ]
+    },
+    "SessionStats": {
+      "type": "object",
+      "properties": {
+        "sessionFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "userMessages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "assistantMessages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "totalMessages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "toolCalls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "toolResults": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTokens"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cost": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "contextUsage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SessionTokens": {
+      "description": "Normalized session token totals from Pi's `get_session_stats` response.",
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheRead": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionContext": {
+      "type": "object",
+      "properties": {
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "contextWindow": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
     },
     "CompactParams": {
       "description": "`agents.compact`: ask the harness to compact the session now.",
@@ -5892,6 +6306,19 @@
           "items": {
             "type": "string"
           }
+        },
+        "currentModel": {
+          "description": "Current model, if Pi has one selected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

@@ -31,6 +31,10 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
+use demi_protocol::control::{
+    AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelInfo,
+    ModelsResult,
+};
 use demi_protocol::daemon::{AgentDetail, InterruptResult, Notification, SendMode, StopMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -72,6 +76,22 @@ enum Cmd {
         steer: bool,
         #[arg(required = true, trailing_var_arg = true)]
         text: Vec<String>,
+    },
+    /// Ask Pi to compact the session; instructions are optional.
+    Compact {
+        agent: String,
+        #[arg(value_name = "INSTRUCTIONS", trailing_var_arg = true, num_args = 0..)]
+        instructions: Vec<String>,
+    },
+    /// List configured models or switch to provider/model.
+    Model {
+        agent: String,
+        model: Option<String>,
+    },
+    /// List the current model's thinking levels or select one.
+    Thinking {
+        agent: String,
+        level: Option<String>,
     },
     /// Interrupt the current turn, cancelling open questions and the queue.
     Interrupt {
@@ -349,6 +369,42 @@ impl demi_tui::Host for TuiHost {
         Ok(())
     }
 
+    fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {
+        serde_json::from_value(self.rpc("agents.commands", json!({"id": id}))?)
+            .map_err(|e| format!("decode slash commands: {e}"))
+    }
+
+    fn compact(&mut self, id: &AgentId, instructions: Option<String>) -> Result<CompactResult> {
+        serde_json::from_value(self.rpc(
+            "agents.compact",
+            json!({"id": id, "instructions": instructions}),
+        )?)
+        .map_err(|e| format!("decode compact result: {e}"))
+    }
+
+    fn configure(
+        &mut self,
+        id: &AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<ConfigureResult> {
+        serde_json::from_value(self.rpc(
+            "agents.configure",
+            json!({"id": id, "model": model, "thinking": thinking}),
+        )?)
+        .map_err(|e| format!("decode configure result: {e}"))
+    }
+
+    fn models(&mut self, id: &AgentId) -> Result<ModelsResult> {
+        serde_json::from_value(self.rpc("agents.models", json!({"id": id}))?)
+            .map_err(|e| format!("decode models: {e}"))
+    }
+
+    fn control(&mut self, id: &AgentId, action: AgentControl) -> Result<AgentControlResult> {
+        serde_json::from_value(self.rpc("agents.control", json!({"id": id, "action": action}))?)
+            .map_err(|e| format!("decode session control: {e}"))
+    }
+
     fn action(&mut self, action: demi_tui::HostAction) -> Result<Box<dyn demi_tui::ActionJob>> {
         let demi_tui::HostAction::Attach(id) = action;
         Ok(Box::new(attach::TuiAttach::new(self.paths.clone(), id)))
@@ -438,6 +494,11 @@ fn resolve_in(rows: &[AgentRow], who: &str) -> Result<AgentRow> {
         [] => Err(format!("no agent named {who}")),
         _ => Err(format!("{who} matches {} agents", hits.len())),
     }
+}
+
+fn model_label(model: &ModelInfo) -> String {
+    let label = model.name.as_deref().unwrap_or(&model.id);
+    format!("{}/{} · {}", model.provider, model.id, label)
 }
 
 fn lifecycle(l: &Lifecycle) -> String {
@@ -579,6 +640,84 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 json!({"id": a.id, "text": text.join(" "), "mode": mode}),
             )?;
             outln!("{}: {}", a.name, r.as_str().unwrap_or("sent"));
+        }
+        Cmd::Compact {
+            agent,
+            instructions,
+        } => {
+            let a = resolve(c, &agent)?;
+            let instructions = (!instructions.is_empty()).then(|| instructions.join(" "));
+            let result: CompactResult = serde_json::from_value(c.call(
+                "agents.compact",
+                json!({"id": a.id, "instructions": instructions}),
+            )?)
+            .map_err(|e| format!("decode compact result: {e}"))?;
+            let before = result
+                .tokens_before
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            let after = result
+                .estimated_tokens_after
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            outln!(
+                "{}: compacted ({before} tokens before; ~{after} after)",
+                a.name
+            );
+        }
+        Cmd::Model { agent, model } => {
+            let a = resolve(c, &agent)?;
+            if let Some(model) = model {
+                let result: ConfigureResult = serde_json::from_value(
+                    c.call("agents.configure", json!({"id": a.id, "model": model}))?,
+                )
+                .map_err(|e| format!("decode model result: {e}"))?;
+                outln!(
+                    "{}: model {}{}",
+                    a.name,
+                    result.model.as_deref().unwrap_or("unchanged"),
+                    result
+                        .thinking
+                        .as_deref()
+                        .map_or(String::new(), |level| format!(" · thinking {level}"))
+                );
+            } else {
+                let result: ModelsResult =
+                    serde_json::from_value(c.call("agents.models", json!({"id": a.id}))?)
+                        .map_err(|e| format!("decode model list: {e}"))?;
+                if let Some(current) = result.current_model {
+                    outln!("{}: current model {current}", a.name);
+                }
+                for model in result.models {
+                    outln!("  {}", model_label(&model));
+                }
+            }
+        }
+        Cmd::Thinking { agent, level } => {
+            let a = resolve(c, &agent)?;
+            if let Some(level) = level {
+                let result: ConfigureResult = serde_json::from_value(
+                    c.call("agents.configure", json!({"id": a.id, "thinking": level}))?,
+                )
+                .map_err(|e| format!("decode thinking result: {e}"))?;
+                outln!(
+                    "{}: thinking {}{}",
+                    a.name,
+                    result.thinking.as_deref().unwrap_or("unchanged"),
+                    result
+                        .model
+                        .as_deref()
+                        .map_or(String::new(), |model| format!(" · model {model}"))
+                );
+            } else {
+                let result: ModelsResult =
+                    serde_json::from_value(c.call("agents.models", json!({"id": a.id}))?)
+                        .map_err(|e| format!("decode thinking levels: {e}"))?;
+                outln!(
+                    "{}: thinking {}",
+                    a.name,
+                    result.thinking.as_deref().unwrap_or("unknown")
+                );
+                outln!("  {}", result.thinking_levels.join(" · "));
+            }
         }
         Cmd::Interrupt { agents } => each_agent(c, agents, "interrupted", |c, a| {
             let r: InterruptResult =

@@ -184,6 +184,9 @@ agents.send(id, text, mode: auto|steer|follow_up) -> {disposition}   // auto: st
 agents.interrupt(id) -> {cleared: [text]}               // the cleared queue (§6 Interrupt)
 agents.stop(id, mode: park|kill)   agents.resume(id)
 agents.remove(id, workspace: keep|forget = keep) -> {workspaceId, workspaceForgotten}
+agents.commands(id) -> [AgentCommand]  agents.compact(id, instructions?) -> CompactResult
+agents.configure(id, model?, thinking?) -> ConfigureResult  agents.models(id) -> ModelsResult
+agents.control(id, action) -> AgentControlResult
 transcript.get(id, before?: {launch, index}, limit?) -> {entries, cursor?, before, unavailableLaunches}
 events.subscribe(ids?, since: {id: cursor}) -> {}        // notifications: event, row, row_removed, resync, lagged
 requests.list(agentId?)   requests.respond(requestId, response)
@@ -195,7 +198,7 @@ workspaces.diff(agentId) -> String        workspaces.forget(agentId, deleteDir: 
 
 Attach semantics are in §8, workspace semantics in §9, and spawn-field rejection (`profile`, `mcp`, `limits`) in §10; `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
 
-**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; later M2 tickets serve the remaining methods below. Methods not yet served return JSON-RPC "method not found".
+**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; M2-15 also serves the slash-command and session-control methods below. Other unserved methods return JSON-RPC "method not found".
 ```
 hello(…, agentId?)                                      // bridge identity binding (M2-04)
 agents.send(…, origin?: human|director|agent|demi|harness) // demid derives caller origin; request value ignored (M2-04)
@@ -205,10 +208,11 @@ deliveries.claim{deliveries}  (push to a bridge)   deliveries.ack(ids)        //
 requests.list(agentId?, subtree?)                        // subtree: the agent's descendants too (M2-07)
 profiles.list() -> {profiles, errors?}                   // M2-08
 mcp.catalog(cwd) -> [{name, transport: stdio|http|invalid, source}]          // M2-09
-agents.commands(id) -> [{name, description?, source: extension|prompt|skill|builtin}]   // M2-15
-agents.compact(id, instructions?) -> {tokensBefore?, estimatedTokensAfter?}             // M2-15
+agents.commands(id) -> [{name, description?, source, action}]                            // M2-15; dynamic names preserved verbatim
+agents.compact(id, instructions?) -> {tokensBefore?, estimatedTokensAfter?}             // M2-15; refuses if busy
 agents.configure(id, model?, thinking?) -> {model?, thinking?}                          // M2-15
-agents.models(id) -> {models: [{provider, id, name?, reasoning, contextWindow?}], thinkingLevels}   // M2-15
+agents.models(id) -> {models: [{provider, id, name?, reasoning, contextWindow?}], thinkingLevels, currentModel?, thinking?} // M2-15
+agents.control(id, action) -> {kind, data?}                                             // M2-15: stats, name, export, copy
 ```
 A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}`; `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) and director rows (M2-06) were already in the types; nothing produces them yet.
 
@@ -283,12 +287,13 @@ enum SessionRef { Pi { session_file: PathBuf }, Claude { session_id: String, cwd
 
 // Built for Pi (demi-adapters::command, pi::PiCodec):
 enum AgentCommand { Send{text, mode: Auto|Steer|FollowUp}, Interrupt, Compact{instructions}, SetModel{provider, model},
-                    SetThinking(String), Respond{native_id, response: InteractionResponse},
-                    GetState, GetStats, GetCommands, Hydrate }
+                    SetThinking(String), SetSessionName{name}, ExportHtml{output_path}, LastAssistantText,
+                    Respond{native_id, response: InteractionResponse}, GetState, GetStats, GetCommands,
+                    GetModels, GetThinkingLevels, Hydrate }
 impl PiCodec {
     fn new(agent_id, launch: u32, session_id, cwd) -> Self;
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded /*Event(AgentEvent) | Response(PiResponse)*/>;
-    fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError>;  // lines only; allocates ids, changes no state
+    fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError>;  // Pi wire lines; PiDriver adds the correlated response ids
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent>;  // the logged stdin side: answers, cancels, ids
     fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent>;   // Pi dialog timeouts, driven by log times
     fn next_deadline(&self) -> Option<Timestamp>;
@@ -303,8 +308,8 @@ trait Harness {
     fn entry_tail(&self, &SessionRef) -> Option<String>;  // where hydration resumes (Hydration below)
 }
 trait Driver {   // one launch's codec state
-    fn encode(&mut self, &AgentCommand) -> Result<Vec<String>>;
-    fn decode(&mut self, line, at) -> Vec<Output /*Event | Probed | Hydrated(Result<Hydration>) | QueueCleared(Vec<String>)*/>;
+    fn encode(&mut self, &AgentCommand) -> Result<EncodedCommand>;
+    fn decode(&mut self, line, at) -> Vec<Output /*Event | Probed | Hydrated(Result<Hydration>) | QueueCleared(Vec<String>) | Control{request_id, result}*/>;
     fn decode_oversized(&mut self, head, bytes, at) -> Vec<Output>;   // an `x` log record
     fn decode_input / expire / next_deadline / finish;  // as PiCodec
     fn is_busy(&self) -> bool; fn has_open_requests(&self) -> bool;
@@ -326,11 +331,11 @@ Harness behaviour behind each row is in [REFERENCE](REFERENCE.md) (Pi RPC; Claud
 |---|---|---|
 | Launch | `pi --mode rpc --session <D>/<id>.jsonl --session-dir <D> --extension <XDG-data>/demi/bridge/<sha256>/index.ts` + profile flags, `D = ~/.local/share/demi/pi-sessions/<id>`. The adapter installs/verifies all three embedded sources when constructing argv; every headless and attached Pi launch gets the extension (M2-03). Pi uses exactly the session path even before it exists; `--session-dir` keeps `/new` and `/clone` inside D. The extension is only loaded in processes Demi launches; `~/.pi` and plain `pi` are untouched. | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio --session-id <uuid>` (later `--resume <uuid>`), `--mcp-config <file> --strict-mcp-config` (§10), and always an explicit `--permission-mode auto` (Q17; the owner's settings default to `auto`). Env: strip every inherited `CLAUDE*` variable, then set `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` (status depends on `session_state_changed`). Never `--bare` (it ignores subscription OAuth); don't send `initialize.supportedDialogKinds` until Demi renders one (absent = fails closed). |
 | Send | Always `prompt{message, streamingBehavior}`: `"steer"` for steer/auto, `"followUp"` for follow-up (ignored when idle). Never the `steer`/`follow_up` commands on an idle agent: they queue without starting a run. | User message with Demi's `uuid`, `priority:"next"` (steer) or `"later"` (follow-up); never `"now"`. `cancel_async_message` withdraws one. |
-| Receipts | `prompt` disposition; `queue_update` carries the full queue | `command_lifecycle` per message, keyed by Demi's uuid |
+| Receipts | Correlated `prompt` dispositions (`started`, `queued`, `handled`); `handled` is not an idle signal because extensions can start independent work. `queue_update` carries the full queue. | `command_lifecycle` per message, keyed by Demi's uuid |
 | Interrupt | Cancel every open dialog (`cancelled:true`), then `clear_queue`, then `abort` (`abort` alone cancels neither). The cleared texts return to the originating agent's draft: `Output::QueueCleared` → `agents.interrupt` `{cleared}` → that agent's TUI draft (never another's); `demi interrupt` prints them. Interrupts no client waits on (a park, `attach --force`) drop them (Default V). | `interrupt{cancel_queued?}`: one `ctrl+c` keeps the queue (it runs next), two cancel it. |
 | Stats | `get_session_stats` (context %, cache, cost), cheap mid-turn | `result.usage` per turn; `get_context_usage` at turn ends and on demand, never on a timer; `rate_limit_event`; `get_usage` tolerantly |
 | Status | `agent_settled{aborted}` is the edge; `get_state.isStreaming` | `session_state_changed` drives status, not Demi's sends: background completions start **autonomous turns** (gap 20) |
-| Compact | `compact{customInstructions}` (manual Pi compaction first aborts an active run) | `/compact` prompt; `compact_boundary` |
+| Compact | `compact{customInstructions}` (manual Pi compaction first aborts an active run); Demi refuses a busy compact before sending the RPC. | `/compact` prompt; `compact_boundary` |
 | Questions | `extension_ui_request` select/confirm/input/editor; an optional `timeout` auto-resolves with no event (`_meta.demi.timeoutMs`, §5) | `can_use_tool` (permissions and AskUserQuestion); `control_cancel_request` withdraws one |
 | MCP | the owner's `mcp` extension (§10) | strict config file (§10) |
 | Attach | `pi --session <file> --session-dir <D>` (§8) | `claude --resume <id>` from the recorded cwd (§8) |
@@ -338,6 +343,8 @@ Harness behaviour behind each row is in [REFERENCE](REFERENCE.md) (Pi RPC; Claud
 | Session lock | none; the lease enforces it | none; a second writer forks the session, so check `claude agents --json` before resume or attach and refuse with a notice (Default W) |
 
 ACP (later) maps `session/prompt`, `session/cancel`, `session/update`, `session/request_permission` and `elicitation/create` almost one-to-one onto §7; it has no steer or follow-up, MCP goes through `session/new.mcpServers`, and `attach` depends on the agent.
+
+**M2-15 slash commands and session controls.** `agents.commands` combines Pi's live `get_commands` entries (extension, skill and template invocation names are preserved exactly, including duplicate suffixes) with Demi-run built-ins. Each command has a normalized action: forward the original prompt, compact, configure model/thinking, operate on session name/stats/export/copy, or refuse as attach-only. Pi-screen-dependent commands and shell syntax are never sent as model prompts; dynamic `custom()` entries are checked against the discovered command catalog before direct `agents.send`. If a slash send has no live catalog, demid first asks Pi for commands, then validates and only then sends the prompt. The TUI completes slash prefixes with Tab, dispatches built-ins locally and forwards extension/skill/template prompts; the model/thinking picker and CLI `compact`/`model`/`thinking` ask Pi via correlated RPC. Refused prompt controls retain the editor draft. Busy `/compact` is rejected because Pi aborts the active turn; queued follow-ups remain Pi-owned. No agent loop, provider client, compaction implementation or harness UI is added.
 
 **Codecs** are reducers holding just enough state to reassemble streams (open message id, tool-argument buffers, block indexes).
 - **Pi:** `message_update` deltas → message/thought chunks; tool execution events → tool calls; `agent_settled` → idle; `compaction_*` → compaction markers; `extension_ui_request` → an interaction, notice, widget or status line (a `setStatus` with no text clears its key); the `role:"system"` `message_end` opening a session's first run is hidden; an assistant error and exhausted retry are held until `agent_settled`: aborted settles are interruptions, matching non-aborted errors become normalized `RateLimited` status, and other errors produce one failure notice. The configured rate-limit patterns and wire parsing live only in the adapter.
@@ -537,8 +544,8 @@ M2-04's current Pi surface is `dispatch(task,name?,cwd?,workspace?,model?,thinki
 **Layout**
 - **Left:** the agent tree, children nested and collapsible. Rows show live status or activity (the selected agent's running tool), context % and cost when reported and space permits, and `?N` open questions; non-live rows show their lifecycle, so idle is never "running" (a failed agent shows `failed: <first reason line>`). Names sort naturally (`w2` before `w10`). Narrow terminals get a one-line agent switcher.
 - **Right:** the focused transcript. Header: harness · model (from the spawn spec) · thinking ("—" for now) · workspace · diffstat · context, cache and cost.
-- **Bottom:** the input, `demi-editor` on `helix-core`. **Helix is the spec** (Q24); known differences are in [DIVERGENCES.md](../crates/demi-editor/DIVERGENCES.md). It starts in Insert; Esc enters Normal, where keys are Helix commands (inbox text answers use the same widget). Enter submits; `/` inserts a slash; `0`/`$` are unbound, and `f`/`t`/`A`/`I`/`p` aren't added (Round 6 G). `handle_key` returns an `Outcome`: `Ignored` falls through to the TUI (editor bindings win), `Submit(Default|FollowUp)`, `Escape` to the host, `ExternalEditor` via the attach suspend path, `Yank(s)` copied by the host (arboard only, which can lose the clipboard on Linux without a manager; OSC 52 planned). The mode indicator and border colour show the mode.
-- **Overlays:** the inbox and a modal help overlay that blocks clicks, scrolling and paste to the panes behind it; in an inbox text form `?` goes to the editor first. Planned: workspace diff summary, spawn form; `/` completion of the agent's commands and Demi-run Pi built-ins (M2-15). Busy `/compact` is refused by default: Pi's manual compact aborts the active turn without continuing it, so Demi does not queue or confirm the destructive interruption.
+- **Bottom:** the input, `demi-editor` on `helix-core`. **Helix is the spec** (Q24); known differences are in [DIVERGENCES.md](../crates/demi-editor/DIVERGENCES.md). It starts in Insert; Esc enters Normal, where keys are Helix commands (inbox text answers use the same widget). Enter submits; Tab completes a matching slash-command prefix (e.g. `/com` → `/compact`); `/` inserts a slash when it is not a completion. `0`/`$` are unbound, and `f`/`t`/`A`/`I`/`p` aren't added (Round 6 G). `handle_key` returns an `Outcome`: `Ignored` falls through to the TUI (editor bindings win), `Submit(Default|FollowUp)`, `Escape` to the host, `ExternalEditor` via the attach suspend path, `Yank(s)` copied by the host (arboard only, which can lose the clipboard on Linux without a manager; OSC 52 planned). The mode indicator and border colour show the mode.
+- **Overlays:** the inbox and a modal help overlay that blocks clicks, scrolling and paste to the panes behind it; in an inbox text form `?` goes to the editor first. The TUI fetches each focused agent's live command catalog, routes Pi prompt commands, runs Demi controls and presents a model/thinking picker. Pi-screen-only actions say to attach. Busy `/compact` is refused by default: Pi's manual compact aborts the active turn without continuing it, so Demi does not queue or confirm the destructive interruption. Failed sends and controls keep the editor draft.
 
 **Keys (outside the input)**
 

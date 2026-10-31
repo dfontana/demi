@@ -7,12 +7,17 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use demi_protocol::agent::Lifecycle;
+use demi_protocol::control::{
+    AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
+};
 use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
-use crate::app::{ActionJob, ForegroundAction, Host, HostAction, Snapshot, Subscription};
+use crate::app::{
+    ActionJob, ForegroundAction, Host, HostAction, PickerKind, Snapshot, Subscription,
+};
 
 /// Notifications buffered between the stream reader and the UI. A UI this
 /// far behind stops reading; demid then reports it lagged.
@@ -43,6 +48,28 @@ pub(crate) enum Work {
     Respond {
         id: RequestId,
         response: InteractionResponse,
+        revision: u64,
+    },
+    Commands(AgentId),
+    Compact {
+        id: AgentId,
+        instructions: Option<String>,
+        revision: u64,
+    },
+    Configure {
+        id: AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+        revision: u64,
+    },
+    Models {
+        id: AgentId,
+        kind: PickerKind,
+        revision: u64,
+    },
+    Control {
+        id: AgentId,
+        action: AgentControl,
         revision: u64,
     },
     Action(HostAction),
@@ -79,6 +106,32 @@ pub(crate) enum Completion {
         result: Result<Lifecycle, String>,
     },
     Resumed(Vec<(AgentId, Result<(), String>)>),
+    Commands {
+        id: AgentId,
+        result: Result<Vec<AgentCommand>, String>,
+    },
+    Compacted {
+        id: AgentId,
+        revision: u64,
+        result: Result<CompactResult, String>,
+    },
+    Configured {
+        id: AgentId,
+        revision: u64,
+        result: Result<ConfigureResult, String>,
+    },
+    Models {
+        id: AgentId,
+        kind: PickerKind,
+        revision: u64,
+        result: Result<ModelsResult, String>,
+    },
+    Controlled {
+        id: AgentId,
+        action: AgentControl,
+        revision: u64,
+        result: Result<AgentControlResult, String>,
+    },
     Action(Result<Box<dyn ActionJob>, String>),
 }
 
@@ -151,6 +204,45 @@ impl Worker {
                                 result,
                             }
                         }
+                        Work::Commands(id) => Completion::Commands {
+                            result: host.commands(&id),
+                            id,
+                        },
+                        Work::Compact {
+                            id,
+                            instructions,
+                            revision,
+                        } => Completion::Compacted {
+                            result: host.compact(&id, instructions),
+                            id,
+                            revision,
+                        },
+                        Work::Configure {
+                            id,
+                            model,
+                            thinking,
+                            revision,
+                        } => Completion::Configured {
+                            result: host.configure(&id, model, thinking),
+                            id,
+                            revision,
+                        },
+                        Work::Models { id, kind, revision } => Completion::Models {
+                            result: host.models(&id),
+                            id,
+                            kind,
+                            revision,
+                        },
+                        Work::Control {
+                            id,
+                            action,
+                            revision,
+                        } => Completion::Controlled {
+                            result: host.control(&id, action.clone()),
+                            id,
+                            action,
+                            revision,
+                        },
                         Work::Action(action) => Completion::Action(host.action(action)),
                     };
                     if tx.send(reply).is_err() {

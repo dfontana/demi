@@ -946,6 +946,15 @@ impl PiCodec {
     /// counter changes; what the lines do (closing dialogs) takes effect when
     /// they are decoded back from the log with `decode_input`.
     pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
+        self.encode_with_responses(cmd).map(|encoded| encoded.lines)
+    }
+
+    /// Like `encode`, but also returns ids for RPC lines with correlated
+    /// responses. The ids are parsed here so the daemon stays Pi-agnostic.
+    pub fn encode_with_responses(
+        &mut self,
+        cmd: &AgentCommand,
+    ) -> Result<crate::driver::EncodedCommand, EncodeError> {
         let line = |v: Value| v.to_string();
         let lines = match cmd {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
@@ -985,6 +994,23 @@ impl PiCodec {
                 }
                 vec![line(v)]
             }
+            AgentCommand::SetSessionName { name } => {
+                let id = self.next_id();
+                vec![line(
+                    json!({"id": id, "type": "set_session_name", "name": name}),
+                )]
+            }
+            AgentCommand::ExportHtml { output_path } => {
+                let id = self.next_id();
+                let mut v = json!({"id": id, "type": "export_html"});
+                if let Some(path) = output_path {
+                    v["outputPath"] = json!(path);
+                }
+                vec![line(v)]
+            }
+            AgentCommand::LastAssistantText => self.simple("get_last_assistant_text"),
+            AgentCommand::GetModels => self.simple("get_available_models"),
+            AgentCommand::GetThinkingLevels => self.simple("get_available_thinking_levels"),
             AgentCommand::SetModel { provider, model } => {
                 let id = self.next_id();
                 vec![line(
@@ -1012,7 +1038,16 @@ impl PiCodec {
                 vec![line(v)]
             }
         };
-        Ok(lines)
+        let response_ids = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["type"] != "extension_ui_response")
+            .filter_map(|line| line["id"].as_str().map(str::to_owned))
+            .collect();
+        Ok(crate::driver::EncodedCommand {
+            lines,
+            response_ids,
+        })
     }
 
     fn simple(&mut self, kind: &str) -> Vec<String> {

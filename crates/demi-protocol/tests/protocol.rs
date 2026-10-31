@@ -376,16 +376,18 @@ fn profile_and_mcp_catalog_shapes() {
 #[test]
 fn slash_command_control_shapes() {
     use demi_protocol::control::{
-        AgentCommand, CommandSource, CompactParams, CompactResult, ConfigureParams,
-        ConfigureResult, ModelsResult,
+        AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CommandAction,
+        CommandSource, CompactParams, CompactResult, ConfigureParams, ConfigureResult,
+        ModelsResult,
     };
     let cmds: Vec<AgentCommand> = round_trip(json!([
-        {"name": "compact", "description": "Compact the session", "source": "builtin"},
-        {"name": "skill:review", "source": "skill"},
-        {"name": "mcp", "source": "extension"},
-        {"name": "fix", "source": "prompt"}
+        {"name": "compact", "description": "Compact the session", "source": "builtin", "action": "compact"},
+        {"name": "skill:review", "source": "skill", "action": "prompt"},
+        {"name": "mcp", "source": "extension", "action": "attach_only"},
+        {"name": "fix", "source": "prompt", "action": "prompt"}
     ]));
     assert_eq!(cmds[1].source, CommandSource::Skill);
+    assert_eq!(cmds[0].action, CommandAction::Compact);
     round_trip::<CompactParams>(json!({"id": "01JW1"}));
     round_trip::<CompactParams>(json!({"id": "01JW1", "instructions": "keep the plan"}));
     round_trip::<CompactResult>(json!({"tokensBefore": 120000, "estimatedTokensAfter": 9000}));
@@ -400,6 +402,13 @@ fn slash_command_control_shapes() {
              "reasoning": true, "contextWindow": 200000},
             {"provider": "local", "id": "tiny", "reasoning": false}
         ],
-        "thinkingLevels": ["off", "low", "high"]
+        "thinkingLevels": ["off", "low", "high"],
+        "currentModel": "anthropic/claude-sonnet-4-6",
+        "thinking": "medium"
     }));
+    round_trip::<AgentControlParams>(json!({"id":"01JW1", "action":{"kind":"session_stats"}}));
+    round_trip::<AgentControl>(
+        json!({"kind":"export_html", "data":{"output_path":"/tmp/session.html"}}),
+    );
+    round_trip::<AgentControlResult>(json!({"kind":"session_name", "data":{"name":"feature"}}));
 }

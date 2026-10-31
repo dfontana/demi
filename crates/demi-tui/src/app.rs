@@ -11,6 +11,10 @@ use crossterm::event::{
 use demi_editor::widget::EditorView;
 use demi_editor::{Editor, Key, KeyCode, Outcome, SubmitKind};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle, Role, RunStatus};
+use demi_protocol::control::{
+    AgentCommand, AgentControl, AgentControlResult, CommandAction, CompactResult, ConfigureResult,
+    ModelsResult, SessionStats,
+};
 use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
@@ -83,6 +87,34 @@ pub trait Host {
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
     fn resume(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
+    fn commands(&mut self, _id: &AgentId) -> Result<Vec<AgentCommand>, String> {
+        Err("command discovery is unavailable".into())
+    }
+    fn compact(
+        &mut self,
+        _id: &AgentId,
+        _instructions: Option<String>,
+    ) -> Result<CompactResult, String> {
+        Err("compaction is unavailable".into())
+    }
+    fn configure(
+        &mut self,
+        _id: &AgentId,
+        _model: Option<String>,
+        _thinking: Option<String>,
+    ) -> Result<ConfigureResult, String> {
+        Err("model configuration is unavailable".into())
+    }
+    fn models(&mut self, _id: &AgentId) -> Result<ModelsResult, String> {
+        Err("model discovery is unavailable".into())
+    }
+    fn control(
+        &mut self,
+        _id: &AgentId,
+        _action: AgentControl,
+    ) -> Result<AgentControlResult, String> {
+        Err("session control is unavailable".into())
+    }
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
@@ -148,12 +180,29 @@ enum Focus {
     Inbox,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickerKind {
+    Model,
+    Thinking,
+}
+
+struct Picker {
+    agent: AgentId,
+    kind: PickerKind,
+    models: ModelsResult,
+    index: usize,
+    revision: u64,
+}
+
 struct App {
     agents: Vec<AgentRow>,
     requests: Vec<InteractionRequest>,
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
+    commands: HashMap<AgentId, Vec<AgentCommand>>,
+    commands_due: bool,
+    picker: Option<Picker>,
     focus: Focus,
     prior_focus: Focus,
     editor: Editor,
@@ -218,6 +267,9 @@ impl Default for App {
             selected: None,
             editor_agent: None,
             drafts: HashMap::new(),
+            commands: HashMap::new(),
+            commands_due: false,
+            picker: None,
             focus: Focus::Tree,
             prior_focus: Focus::Tree,
             editor: Editor::default(),
@@ -473,6 +525,8 @@ impl App {
             self.selected = self.agents.first().map(|r| r.id.clone());
         }
         self.sync_editor_agent();
+        self.commands
+            .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
         self.clamp_tree_scroll();
     }
 
@@ -763,6 +817,11 @@ impl App {
             None
         } else if std::mem::take(&mut self.lists_due) {
             Some(Work::Snapshot)
+        } else if self.commands_due
+            && let Some(id) = self.selected.clone()
+        {
+            self.commands_due = false;
+            Some(Work::Commands(id))
         } else if self.hydrate_due && self.selected.is_some() {
             self.hydrate_due = false;
             self.selected
@@ -790,6 +849,9 @@ impl App {
                     let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
                     if matches!(work, Work::Action(_)) {
                         self.action = None;
+                    }
+                    if matches!(work, Work::Commands(_)) {
+                        self.commands_due = true;
                     }
                     self.report(Err("Host worker unavailable".into()));
                 }
@@ -967,6 +1029,145 @@ impl App {
                 };
                 self.dirty = true;
             }
+            Completion::Commands { id, result } => match result {
+                Ok(commands) => {
+                    self.commands.insert(id, commands);
+                }
+                Err(error) if self.selected.as_ref() == Some(&id) => {
+                    self.status = format!("Slash commands unavailable: {error}");
+                }
+                Err(_) => {}
+            },
+            Completion::Compacted {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
+                }
+                let name = self.agent_name(&id);
+                self.report(result.map(|r| {
+                    let before = r
+                        .tokens_before
+                        .map_or_else(|| "?".into(), |n| n.to_string());
+                    let after = r
+                        .estimated_tokens_after
+                        .map_or_else(|| "?".into(), |n| n.to_string());
+                    format!("Compacted {name} ({before} tokens before; ~{after} after)")
+                }));
+            }
+            Completion::Configured {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
+                }
+                let name = self.agent_name(&id);
+                self.report(result.map(|r| {
+                    let model = r
+                        .model
+                        .map_or_else(|| "model unchanged".into(), |m| format!("model {m}"));
+                    let thinking = r
+                        .thinking
+                        .map_or_else(String::new, |t| format!(" · thinking {t}"));
+                    format!("Configured {name}: {model}{thinking}")
+                }));
+            }
+            Completion::Models {
+                id,
+                kind,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                match result {
+                    Ok(models) if self.selected.as_ref() == Some(&id) => {
+                        let count = match kind {
+                            PickerKind::Model => models.models.len(),
+                            PickerKind::Thinking => models.thinking_levels.len(),
+                        };
+                        if count == 0 {
+                            self.status = match kind {
+                                PickerKind::Model => "No models are configured in Pi".into(),
+                                PickerKind::Thinking => "No thinking levels are available".into(),
+                            };
+                        } else {
+                            let index = match kind {
+                                PickerKind::Model => models
+                                    .current_model
+                                    .as_deref()
+                                    .and_then(|current| {
+                                        models.models.iter().position(|model| {
+                                            format!("{}/{}", model.provider, model.id) == current
+                                        })
+                                    })
+                                    .unwrap_or(0),
+                                PickerKind::Thinking => models
+                                    .thinking
+                                    .as_deref()
+                                    .and_then(|current| {
+                                        models
+                                            .thinking_levels
+                                            .iter()
+                                            .position(|level| level == current)
+                                    })
+                                    .unwrap_or(0),
+                            };
+                            self.picker = Some(Picker {
+                                agent: id,
+                                kind,
+                                models,
+                                index,
+                                revision,
+                            });
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.report(Err(error)),
+                }
+            }
+            Completion::Controlled {
+                id,
+                action,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                let name = self.agent_name(&id);
+                let result = result.and_then(|value| match value {
+                    AgentControlResult::SessionStats(stats) => {
+                        Ok(format!("{name}: {}", session_summary(&stats)))
+                    }
+                    AgentControlResult::SessionName { name: current } => match action {
+                        AgentControl::SetSessionName { name: session_name } => {
+                            Ok(format!("Updated {name}'s session name to {session_name}"))
+                        }
+                        _ => Ok(current.map_or_else(
+                            || format!("{name}: session has no display name"),
+                            |current| format!("{name}: session {current}"),
+                        )),
+                    },
+                    AgentControlResult::Exported { path } => {
+                        Ok(format!("{name}: exported to {path}"))
+                    }
+                    AgentControlResult::AssistantText { text: Some(text) } => Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.set_text(text))
+                        .map(|()| format!("Copied {}'s last assistant response", name))
+                        .map_err(|error| format!("clipboard unavailable: {error}")),
+                    AgentControlResult::AssistantText { text: None } => {
+                        Ok(format!("{name}: no assistant response to copy"))
+                    }
+                });
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
+                }
+                self.report(result);
+            }
             Completion::Action(result) => match result.and_then(spawn_action) {
                 Ok(events) => {
                     if let Some(pending) = &mut self.action {
@@ -987,6 +1188,8 @@ impl App {
         if self.editor_agent == self.selected {
             return;
         }
+        self.commands_due = self.selected.is_some();
+        self.picker = None;
 
         let was_unbound = self.editor_agent.is_none();
         if let Some(previous) = self.editor_agent.take() {
@@ -1079,6 +1282,10 @@ impl App {
             }
             return None;
         }
+        if self.picker.is_some() {
+            self.picker_key(key);
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
         {
             let target = if self.focus == Focus::Inbox {
@@ -1129,6 +1336,68 @@ impl App {
             Focus::Input => self.input_key(key),
             Focus::Inbox => unreachable!(),
         }
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let count = match picker.kind {
+            PickerKind::Model => picker.models.models.len(),
+            PickerKind::Thinking => picker.models.thinking_levels.len(),
+        };
+        match key.code {
+            CrosstermKeyCode::Esc => {
+                self.picker = None;
+                self.status = "Picker closed; draft retained".into();
+            }
+            CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
+                picker.index = picker.index.saturating_sub(1);
+            }
+            CrosstermKeyCode::Down | CrosstermKeyCode::Char('j') => {
+                picker.index = picker.index.saturating_add(1).min(count.saturating_sub(1));
+            }
+            CrosstermKeyCode::Enter => {
+                let picker = self.picker.take().expect("picker open");
+                let (model, thinking, label) = match picker.kind {
+                    PickerKind::Model => {
+                        let selected = &picker.models.models[picker.index];
+                        (
+                            Some(format!("{}/{}", selected.provider, selected.id)),
+                            None,
+                            selected.name.as_deref().unwrap_or(&selected.id).to_owned(),
+                        )
+                    }
+                    PickerKind::Thinking => {
+                        let level = picker.models.thinking_levels[picker.index].clone();
+                        (None, Some(level.clone()), level)
+                    }
+                };
+                let status = match picker.kind {
+                    PickerKind::Model => {
+                        format!(
+                            "Switching model for {} to {label}…",
+                            self.agent_name(&picker.agent)
+                        )
+                    }
+                    PickerKind::Thinking => format!(
+                        "Setting {} thinking to {label}…",
+                        self.agent_name(&picker.agent)
+                    ),
+                };
+                self.queue_lifecycle(
+                    Work::Configure {
+                        id: picker.agent,
+                        model,
+                        thinking,
+                        revision: picker.revision,
+                    },
+                    status,
+                );
+            }
+            _ => {}
+        }
+        self.dirty = true;
     }
 
     fn shared_key(&mut self, key: KeyEvent) -> bool {
@@ -1293,6 +1562,12 @@ impl App {
     }
 
     fn input_key(&mut self, event: KeyEvent) -> Option<HostAction> {
+        if event.code == CrosstermKeyCode::Tab
+            && event.modifiers.is_empty()
+            && self.complete_slash_command()
+        {
+            return None;
+        }
         let before = self.editor.text();
         let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
         if self.editor.text() != before {
@@ -1312,12 +1587,7 @@ impl App {
                 if text.trim().is_empty() {
                     self.status = "Message is empty".into();
                 } else {
-                    self.queue(Work::Send {
-                        id,
-                        text,
-                        mode,
-                        revision: self.editor_revision,
-                    });
+                    self.submit_input(id, text, mode, self.editor_revision);
                 }
             }
             Outcome::Escape => self.focus = Focus::Tree,
@@ -1341,6 +1611,193 @@ impl App {
             }
         }
         None
+    }
+
+    fn complete_slash_command(&mut self) -> bool {
+        let text = self.editor.text();
+        let Some(body) = text.strip_prefix('/') else {
+            return false;
+        };
+        if body.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let Some(id) = self.selected.clone() else {
+            self.status = "No focused agent".into();
+            return true;
+        };
+        let Some(commands) = self.commands.get(&id) else {
+            self.commands_due = true;
+            self.status = "Loading slash commands…".into();
+            self.dirty = true;
+            return true;
+        };
+        let matches: Vec<&AgentCommand> = commands
+            .iter()
+            .filter(|command| command.name.starts_with(body))
+            .collect();
+        match matches.as_slice() {
+            [command] => {
+                let completed = format!("/{}", command.name);
+                self.editor.set_text(&completed);
+                self.editor_revision += 1;
+                self.status = format!("Completed /{}", command.name);
+            }
+            [] => self.status = format!("No slash command starts with /{body}"),
+            commands => {
+                let names = commands
+                    .iter()
+                    .take(8)
+                    .map(|command| format!("/{}", command.name))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                self.status = format!("Commands: {names}");
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn submit_input(&mut self, id: AgentId, text: String, mode: SendMode, revision: u64) {
+        if text.trim_start().starts_with('!') {
+            self.status = "Pi shell commands are attach-only; use `space a`".into();
+            self.dirty = true;
+            return;
+        }
+        if let Some((name, arguments)) = slash_parts(&text)
+            && let Some(command) = self
+                .commands
+                .get(&id)
+                .and_then(|commands| commands.iter().find(|command| command.name == name))
+                .cloned()
+        {
+            let arguments = arguments.to_owned();
+            self.run_slash_command(id, text, mode, revision, command, &arguments);
+            return;
+        }
+        self.queue(Work::Send {
+            id,
+            text,
+            mode,
+            revision,
+        });
+    }
+
+    fn run_slash_command(
+        &mut self,
+        id: AgentId,
+        text: String,
+        mode: SendMode,
+        revision: u64,
+        command: AgentCommand,
+        arguments: &str,
+    ) {
+        let name = self.agent_name(&id);
+        match command.action {
+            CommandAction::Prompt => {
+                self.queue(Work::Send {
+                    id,
+                    text,
+                    mode,
+                    revision,
+                });
+            }
+            CommandAction::AttachOnly => {
+                self.status = format!(
+                    "Pi command `/{}` needs Pi's TUI; attach with `space a`",
+                    command.name
+                );
+                self.dirty = true;
+            }
+            CommandAction::Compact => {
+                let instructions = (!arguments.is_empty()).then(|| arguments.to_owned());
+                self.queue_lifecycle(
+                    Work::Compact {
+                        id,
+                        instructions,
+                        revision,
+                    },
+                    format!("Compacting {name}…"),
+                );
+            }
+            CommandAction::Model if arguments.is_empty() => {
+                self.queue_lifecycle(
+                    Work::Models {
+                        id,
+                        kind: PickerKind::Model,
+                        revision,
+                    },
+                    format!("Loading models for {name}…"),
+                );
+            }
+            CommandAction::Model => self.queue_lifecycle(
+                Work::Configure {
+                    id,
+                    model: Some(arguments.to_owned()),
+                    thinking: None,
+                    revision,
+                },
+                format!("Switching {name}'s model…"),
+            ),
+            CommandAction::Thinking if arguments.is_empty() => {
+                self.queue_lifecycle(
+                    Work::Models {
+                        id,
+                        kind: PickerKind::Thinking,
+                        revision,
+                    },
+                    format!("Loading thinking levels for {name}…"),
+                );
+            }
+            CommandAction::Thinking => self.queue_lifecycle(
+                Work::Configure {
+                    id,
+                    model: None,
+                    thinking: Some(arguments.to_owned()),
+                    revision,
+                },
+                format!("Changing {name}'s thinking level…"),
+            ),
+            CommandAction::Name => {
+                let action = if arguments.is_empty() {
+                    AgentControl::GetSessionName
+                } else {
+                    AgentControl::SetSessionName {
+                        name: arguments.to_owned(),
+                    }
+                };
+                self.queue_lifecycle(
+                    Work::Control {
+                        id,
+                        action,
+                        revision,
+                    },
+                    format!("Updating {name}'s session name…"),
+                );
+            }
+            CommandAction::Session | CommandAction::Export | CommandAction::Copy => {
+                let action = match command.action {
+                    CommandAction::Session if arguments.is_empty() => AgentControl::SessionStats,
+                    CommandAction::Export => AgentControl::ExportHtml {
+                        output_path: (!arguments.is_empty())
+                            .then(|| unquote_path(arguments).to_owned()),
+                    },
+                    CommandAction::Copy if arguments.is_empty() => AgentControl::CopyAssistantText,
+                    _ => {
+                        self.status = format!("`/{}` takes no arguments", command.name);
+                        self.dirty = true;
+                        return;
+                    }
+                };
+                self.queue_lifecycle(
+                    Work::Control {
+                        id,
+                        action,
+                        revision,
+                    },
+                    format!("Running /{} for {name}…", command.name),
+                );
+            }
+        }
     }
 
     fn paste(&mut self, text: &str) {
@@ -1830,6 +2287,9 @@ impl App {
         if self.help {
             draw_help(frame, area);
         }
+        if self.picker.is_some() {
+            self.draw_picker(frame, area);
+        }
     }
 
     fn focus_label(&self) -> &'static str {
@@ -2075,6 +2535,61 @@ impl App {
         self.previous_transcript_max = max_scroll;
         let visible = self.transcript.visible(height).to_vec();
         frame.render_widget(Paragraph::new(Text::from(visible)).block(block), area);
+    }
+
+    fn draw_picker(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        let modal = centered_rect(76, 70, area);
+        frame.render_widget(Clear, modal);
+        let (title, count) = match picker.kind {
+            PickerKind::Model => (
+                " Choose model · ↑/↓ move · enter select · esc cancel ",
+                picker.models.models.len(),
+            ),
+            PickerKind::Thinking => (
+                " Choose thinking level · ↑/↓ move · enter select · esc cancel ",
+                picker.models.thinking_levels.len(),
+            ),
+        };
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Color::Cyan);
+        let inner = block.inner(modal);
+        frame.render_widget(block, modal);
+        if count == 0 || inner.height == 0 {
+            return;
+        }
+        let visible = inner.height as usize;
+        let start = picker
+            .index
+            .saturating_sub(visible / 2)
+            .min(count.saturating_sub(visible));
+        let lines = (start..count.min(start.saturating_add(visible)))
+            .map(|index| {
+                let (label, detail) = match picker.kind {
+                    PickerKind::Model => {
+                        let model = &picker.models.models[index];
+                        let label = format!("{}/{}", model.provider, model.id);
+                        let detail = model.name.clone().unwrap_or_default();
+                        (label, detail)
+                    }
+                    PickerKind::Thinking => {
+                        (picker.models.thinking_levels[index].clone(), String::new())
+                    }
+                };
+                let marker = if index == picker.index { "› " } else { "  " };
+                let style = if index == picker.index {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::from(format!("{marker}{label}  {detail}")).style(style)
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
 
     fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -2764,6 +3279,23 @@ pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
     rows.into_iter().map(|r| r.id.clone()).collect()
 }
 
+fn slash_parts(text: &str) -> Option<(&str, &str)> {
+    let body = text.strip_prefix('/')?;
+    let end = body.find(char::is_whitespace).unwrap_or(body.len());
+    Some((&body[..end], body[end..].trim_start()))
+}
+
+fn unquote_path(path: &str) -> &str {
+    if path.len() >= 2
+        && matches!(path.as_bytes()[0], b'\'' | b'"')
+        && path.as_bytes()[path.len() - 1] == path.as_bytes()[0]
+    {
+        &path[1..path.len() - 1]
+    } else {
+        path
+    }
+}
+
 fn status_style(status: RunStatus) -> Style {
     match status {
         RunStatus::Idle => Style::default().dim(),
@@ -2794,6 +3326,27 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
             .filter(|m| !m.is_empty())
             .map_or("failed".into(), |m| format!("failed: {m}")),
     }
+}
+
+fn session_summary(stats: &SessionStats) -> String {
+    let messages = stats.total_messages.unwrap_or(0);
+    let tokens = stats
+        .tokens
+        .as_ref()
+        .and_then(|tokens| tokens.total)
+        .map_or_else(|| "?".into(), compact);
+    let cost = stats
+        .cost
+        .map_or_else(|| "?".into(), |cost| format!("${cost:.4}"));
+    let context = stats.context_usage.as_ref().map_or_else(
+        || "?".into(),
+        |context| {
+            context
+                .percent
+                .map_or_else(|| "?".into(), |percent| format!("{percent:.0}%"))
+        },
+    );
+    format!("{messages} messages · {tokens} tokens · {context} context · {cost}")
 }
 
 fn lifecycle_style(lifecycle: &Lifecycle) -> Style {

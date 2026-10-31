@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use demi_protocol::agent::{HarnessId, SessionRef};
+use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::{AgentId, Timestamp};
 
@@ -17,6 +18,42 @@ use crate::command::AgentCommand;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hydration {
     pub entries: Vec<TranscriptEntry>,
+}
+
+/// A set of stdin lines and their Pi-style response ids, returned to the
+/// daemon without exposing the harness wire format.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodedCommand {
+    pub lines: Vec<String>,
+    pub response_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptDisposition {
+    Started,
+    Queued,
+    Handled,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlResponse {
+    Prompt(PromptDisposition),
+    Commands(Vec<CommandInfo>),
+    Models(Vec<ModelInfo>),
+    ThinkingLevels(Vec<String>),
+    Compact(CompactResult),
+    ModelChanged(ModelInfo),
+    ThinkingChanged,
+    SessionState {
+        model: Option<String>,
+        thinking: Option<String>,
+        session_name: Option<String>,
+    },
+    SessionStats(SessionStats),
+    SessionNamed,
+    Exported(String),
+    AssistantText(Option<String>),
 }
 
 pub trait Harness: Debug + Send + Sync {
@@ -30,6 +67,16 @@ pub trait Harness: Debug + Send + Sync {
     fn driver(&self, agent: AgentId, launch: u32, cwd: PathBuf) -> Box<dyn Driver>;
     /// The id of the session's last saved entry: where hydration resumes.
     fn entry_tail(&self, session: &SessionRef) -> Option<String>;
+    /// Pi's own TUI commands which can be listed even when the process is
+    /// parked. Dynamic commands are discovered only from a live session.
+    fn builtin_commands(&self) -> Vec<CommandInfo> {
+        Vec::new()
+    }
+    /// Reject input that is not a prompt in this harness (for example Pi's
+    /// interactive shell-command syntax).
+    fn validate_prompt(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct Launch<'a> {
@@ -64,12 +111,17 @@ pub enum Output {
     Hydrated(Result<Hydration, String>),
     /// The texts an interrupt took out of the harness's queue, in order.
     QueueCleared(Vec<String>),
+    /// A correlated, normalized reply to a control operation or `prompt`.
+    Control {
+        request_id: String,
+        result: Result<ControlResponse, String>,
+    },
 }
 
 pub trait Driver: Send {
     /// Stdin lines (no LF). Changes no state but id allocation: lines take
     /// effect when they come back from the log through `decode_input`.
-    fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, String>;
+    fn encode(&mut self, cmd: &AgentCommand) -> Result<EncodedCommand, String>;
     /// One stdout record.
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output>;
     /// A stdout record over the shim's 8 MiB cap: only its first `head`

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
+use demi_protocol::control::{AgentControlParams, CompactParams, ConfigureParams};
 use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
     RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
@@ -398,6 +399,47 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 text,
                 mode,
                 origin,
+                reply,
+            })
+            .await?)
+        }
+        "agents.commands" => {
+            let p: IdParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::Commands { reply }).await?)
+        }
+        "agents.compact" => {
+            let p: CompactParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::Compact {
+                instructions: p.instructions,
+                reply,
+            })
+            .await?)
+        }
+        "agents.configure" => {
+            let p: ConfigureParams = params(p)?;
+            if p.model.as_deref().is_some_and(str::is_empty)
+                || p.thinking.as_deref().is_some_and(str::is_empty)
+            {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "model and thinking values must not be empty",
+                ));
+            }
+            ok(ask(d, &p.id, |reply| Cmd::Configure {
+                model: p.model,
+                thinking: p.thinking,
+                reply,
+            })
+            .await?)
+        }
+        "agents.models" => {
+            let p: IdParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::Models { reply }).await?)
+        }
+        "agents.control" => {
+            let p: AgentControlParams = params(p)?;
+            ok(ask(d, &p.id, |reply| Cmd::Control {
+                action: p.action,
                 reply,
             })
             .await?)

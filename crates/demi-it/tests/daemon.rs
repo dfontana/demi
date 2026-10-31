@@ -63,7 +63,8 @@ impl World {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.runtime())
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string());
+            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            .env("DEMI_FAKE_COMPACT_DELAY_MS", "300");
     }
 
     fn start(&mut self) {
@@ -339,6 +340,134 @@ fn spawn_send_stats_and_subscribe_since_a_cursor() {
         .expect("the prompt is in the log");
     let seq: u64 = prompt.split('\t').next().unwrap().parse().unwrap();
     assert!(seq < first_seq, "{prompt}");
+}
+
+#[test]
+fn slash_commands_models_and_session_controls_use_fake_pi_rpcs() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "hello");
+    c.idle(&id);
+
+    let commands = c.ok("agents.commands", json!({"id": id}));
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "review:1" && command["source"] == "extension" })
+    );
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "skill:review" && command["source"] == "skill" })
+    );
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "panel" && command["action"] == "attach_only" })
+    );
+    c.ok("agents.send", json!({"id": id, "text":"/handled"}));
+    c.idle(&id);
+    c.ok("agents.send", json!({"id": id, "text":"/handled-run"}));
+    assert!(wait(|| {
+        c.messages(&id).contains(&(
+            "agent_message_chunk".into(),
+            "ok: independent extension work".into(),
+        ))
+    }));
+    c.idle(&id);
+
+    let models = c.ok("agents.models", json!({"id": id}));
+    assert_eq!(models["models"].as_array().unwrap().len(), 2);
+    assert_eq!(models["currentModel"], "fake/fake-1");
+    assert_eq!(models["thinking"], "minimal");
+    let configured = c.ok(
+        "agents.configure",
+        json!({"id": id, "model": "fake/fake-2", "thinking": "high"}),
+    );
+    assert_eq!(
+        configured,
+        json!({"model":"fake/fake-2", "thinking":"high"})
+    );
+
+    let stats = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"session_stats"}}),
+    );
+    assert_eq!(stats["kind"], "session_stats");
+    assert!(stats["data"]["tokens"]["total"].as_u64().unwrap() > 0);
+    let name = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"set_session_name", "data":{"name":"feature"}}}),
+    );
+    assert_eq!(name["kind"], "session_name");
+    assert_eq!(name["data"]["name"], "feature");
+    let exported = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"export_html", "data":{"output_path":"/tmp/session.html"}}}),
+    );
+    assert_eq!(
+        exported,
+        json!({"kind":"exported", "data":{"path":"/tmp/session.html"}})
+    );
+    let copied = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"copy_assistant_text"}}),
+    );
+    assert_eq!(copied["data"]["text"], "ok: independent extension work");
+    let compacted = c.ok(
+        "agents.compact",
+        json!({"id": id, "instructions":"preserve the active plan"}),
+    );
+    assert_eq!(compacted["tokensBefore"], 10);
+    assert_eq!(compacted["estimatedTokensAfter"], 2);
+
+    let slow = c.spawn(
+        &w.path("work"),
+        &format!("fake:{}", json!({"reply":"slow","chunks":40,"delay_ms":20})),
+    );
+    c.until(&slow, "active run", |row| row["status"] == "thinking");
+    assert!(c.call("agents.compact", json!({"id": slow})).is_err());
+    let log = fs::read_to_string(w.agent_dir(&slow).join("events.1.log")).unwrap();
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("\t\"type\":\"compact\"")),
+        "unsafe busy compaction was not sent to Pi: {log}"
+    );
+    c.idle(&slow);
+}
+
+#[test]
+fn dynamic_attach_only_command_is_refused_before_a_model_prompt() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "hello");
+    c.idle(&id);
+
+    let error = c
+        .call("agents.send", json!({"id": id, "text":"/panel"}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs Pi's TUI")
+    );
+    c.idle(&id);
+    let log = fs::read_to_string(w.agent_dir(&id).join("events.1.log")).unwrap();
+    assert!(log.contains("\"type\":\"get_commands\""), "{log}");
+    assert!(
+        !log.contains("\"message\":\"/panel\""),
+        "attach-only command was sent to the model: {log}"
+    );
+    assert!(!c.messages(&id).iter().any(|(_, text)| text == "/panel"));
 }
 
 #[test]
@@ -898,14 +1027,10 @@ fn one_daemon_per_user_and_hello_comes_first() {
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
-    // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
+    // Protocol 4 methods outside the M2-15 slash-command slice remain unavailable.
     for method in [
         "agents.wait",
         "agents.result",
-        "agents.commands",
-        "agents.compact",
-        "agents.configure",
-        "agents.models",
         "deliveries.ack",
         "profiles.list",
         "mcp.catalog",

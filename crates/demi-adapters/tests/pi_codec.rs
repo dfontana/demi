@@ -256,6 +256,67 @@ fn send_always_prompts_with_streaming_behavior() {
     );
 }
 
+#[test]
+fn rpc_control_commands_have_exact_shapes_and_response_ids() {
+    let mut c = codec();
+    let cases = [
+        (
+            AgentCommand::GetCommands,
+            json!({"id":"d1","type":"get_commands"}),
+        ),
+        (
+            AgentCommand::Compact {
+                instructions: Some("preserve the plan".into()),
+            },
+            json!({"id":"d2","type":"compact","customInstructions":"preserve the plan"}),
+        ),
+        (
+            AgentCommand::SetModel {
+                provider: "fake".into(),
+                model: "m2".into(),
+            },
+            json!({"id":"d3","type":"set_model","provider":"fake","modelId":"m2"}),
+        ),
+        (
+            AgentCommand::SetThinking("high".into()),
+            json!({"id":"d4","type":"set_thinking_level","level":"high"}),
+        ),
+        (
+            AgentCommand::GetModels,
+            json!({"id":"d5","type":"get_available_models"}),
+        ),
+        (
+            AgentCommand::GetThinkingLevels,
+            json!({"id":"d6","type":"get_available_thinking_levels"}),
+        ),
+        (
+            AgentCommand::SetSessionName {
+                name: "feature".into(),
+            },
+            json!({"id":"d7","type":"set_session_name","name":"feature"}),
+        ),
+        (
+            AgentCommand::ExportHtml {
+                output_path: Some("/tmp/session.html".into()),
+            },
+            json!({"id":"d8","type":"export_html","outputPath":"/tmp/session.html"}),
+        ),
+        (
+            AgentCommand::LastAssistantText,
+            json!({"id":"d9","type":"get_last_assistant_text"}),
+        ),
+    ];
+    for (command, expected) in cases {
+        let encoded = c.encode_with_responses(&command).unwrap();
+        assert_eq!(encoded.lines.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&encoded.lines[0]).unwrap(),
+            expected
+        );
+        assert_eq!(encoded.response_ids, [expected["id"].as_str().unwrap()]);
+    }
+}
+
 fn state_request(c: &mut PiCodec) -> Value {
     let (lines, _) = run(c, AgentCommand::GetState).unwrap();
     let input: Value = serde_json::from_str(&lines[0]).unwrap();
