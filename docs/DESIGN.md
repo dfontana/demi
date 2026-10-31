@@ -555,6 +555,8 @@ Each milestone ends in something the owner can dogfood.
 
 **M3: Review.** Conflict surfacing, stale handling, git-only repos, hunk integration, kitty shortcuts, terminal and editor in the workspace.
 
+**Backlog (unscheduled; owner to decide):** name jj workspaces after the agent as well as its id, since `demi-<ulid>@` in `jj log` doesn't say which agent it is (Linux dogfood, 2026-10-30).
+
 **M4: Claude Code.** The Claude adapter (codec, driver, fixtures in `fixtures/claude/`), the permission and questionnaire inbox, `demi mcp` for Claude directors, the rate-limit meter, mixed-harness dispatch.
 
 **M5: Remote hosts** (Q18, right after M4). Each machine keeps its own daemon and state; the local TUI and CLI reach a remote `demid` over SSH; `AgentRow` gains `host`. Design to be written before M5.

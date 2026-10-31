@@ -15,7 +15,7 @@ Linux x86_64, Rust 1.96.1, isolated HOME, offline, integrated tree with ticket 2
 ## Known limits worth knowing
 
 - **Live evidence is one Linux run.** The dogfood run covered real Pi 1.4.0 RPC and interactive TUI, `demi attach-exec` and its exit receipt under real zmx, window close (detached and attached), the BEL, a crash mid-dialog plus resume, daemon restart mid-turn, `$EDITOR`, paste and light-terminal contrast. Still unverified: sleep/wake, kitty graphics after reattach, peer-uid rejection, and all of macOS. Pi 1.4.0 was not compared field by field with the 1.2.0 facts in REFERENCE.
-- **Dogfood findings (2026-10-30, not fixed):** text from `$EDITOR` (`Ctrl+G`) keeps the editor's trailing newline; jj workspace/commit names `demi-<ulid>@` don't show the agent's name, which made landing harder to follow.
+- **Dogfood findings (2026-10-30):** text from `$EDITOR` (`Ctrl+G`) kept the editor's trailing newline (fixed: a newline the editor added is dropped unless the draft already ended in one; unit-tested, not re-run live). Backlog, owner to mull over: jj workspace/commit names `demi-<ulid>@` don't show the agent's name, which made landing harder to follow.
 - **Untested paths:** Pi's streamed `thinking_delta` mapping, peer-uid rejection, the TUI's interrupted-reason row; closing the terminal is verified by a probe, not a regression test.
 - **jj landing:** stale-workspace handling is M3. Moving a bookmark onto, or squashing out of, a live agent's working-copy commit can rewrite `main` or hide the agent's later edits (DOGFOOD step 7 warns).
 - **Lifecycle:** a long park blocks the TUI worker for its grace period; TUI status text uses raw lifecycle labels (`stopped:user`); `demi daemon stop` with a TUI open is restarted by the TUI.
@@ -38,7 +38,7 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 
 ## Next action
 
-The owner decides whether to fix the two small dogfood findings (editor newline, agent name in workspace names) before the Mac check, then runs the real-Mac check in [DOGFOOD.md](docs/DOGFOOD.md), last. Directors are M2. Live harness calls are owner-only.
+The owner runs the real-Mac check in [DOGFOOD.md](docs/DOGFOOD.md), last. Directors are M2. Live harness calls are owner-only.
 
 ## History
 

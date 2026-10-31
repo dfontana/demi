@@ -2412,7 +2412,20 @@ fn external_edit(text: &str) -> Result<String, String> {
     if !result.success() {
         return Err(format!("$EDITOR exited with {result}"));
     }
-    std::fs::read_to_string(file.path()).map_err(|e| format!("read editor result: {e}"))
+    let edited =
+        std::fs::read_to_string(file.path()).map_err(|e| format!("read editor result: {e}"))?;
+    Ok(drop_added_newline(text, edited))
+}
+
+/// Editors end a saved file with a newline; drop it unless the draft already had one.
+fn drop_added_newline(original: &str, mut edited: String) -> String {
+    if !original.ends_with('\n') && edited.ends_with('\n') {
+        edited.pop();
+        if edited.ends_with('\r') {
+            edited.pop();
+        }
+    }
+    edited
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -2816,6 +2829,15 @@ mod tests {
             "nativeId":"native-1", "body": body
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn external_edit_drops_only_the_newline_the_editor_added() {
+        assert_eq!(drop_added_newline("", "one\ntwo\n".into()), "one\ntwo");
+        assert_eq!(drop_added_newline("x", "x\r\n".into()), "x");
+        assert_eq!(drop_added_newline("x", "x\n\n".into()), "x\n");
+        assert_eq!(drop_added_newline("x\n", "x\n".into()), "x\n");
+        assert_eq!(drop_added_newline("x", "x".into()), "x");
     }
 
     #[test]
