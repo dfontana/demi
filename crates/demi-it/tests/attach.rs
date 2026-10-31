@@ -371,6 +371,68 @@ fn mcp_modes_survive_launch_relaunch_and_attach() {
 }
 
 #[test]
+fn configured_model_and_thinking_survive_park_resume_and_attach() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.ok(
+        "agents.spawn",
+        json!({
+            "task":"seed", "role":"worker", "cwd":w.path("work"),
+            "model":"fake/fake-1", "thinking":"low"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&id);
+    assert!(wait(|| !w.launches().is_empty()), "initial launch");
+    let option = |launch: &Value, flag: &str| -> String {
+        let argv = launch["argv"].as_array().unwrap();
+        argv.windows(2)
+            .find(|pair| pair[0] == flag)
+            .and_then(|pair| pair[1].as_str())
+            .unwrap_or_else(|| panic!("missing {flag} in {argv:?}"))
+            .to_owned()
+    };
+    assert_eq!(option(&w.launches()[0], "--model"), "fake/fake-1");
+    assert_eq!(option(&w.launches()[0], "--thinking"), "low");
+
+    let configured = c.ok(
+        "agents.configure",
+        json!({"id": id, "model": "fake/fake-2", "thinking": "high"}),
+    );
+    assert_eq!(configured, json!({"model":"fake/fake-2","thinking":"high"}));
+    assert_eq!(c.row(&id)["model"], "fake/fake-2", "row follows configure");
+    let listed = c.ok("agents.list", json!({}));
+    let listed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        listed["model"], "fake/fake-2",
+        "agents.list follows configure"
+    );
+
+    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    assert!(wait(|| w.launches().len() > 1), "resumed launch");
+    assert_eq!(option(&w.launches()[1], "--model"), "fake/fake-2");
+    assert_eq!(option(&w.launches()[1], "--thinking"), "high");
+
+    c.begin(&id, false);
+    assert!(wait(|| w.launches().len() > 2), "attached launch");
+    assert_eq!(option(&w.launches()[2], "--model"), "fake/fake-2");
+    assert_eq!(option(&w.launches()[2], "--thinking"), "high");
+    w.finish(&id);
+    c.completed(&id);
+}
+
+#[test]
 fn default_inherit_masks_a_stale_daemon_startup_snapshot_on_every_launch() {
     let mut w = World::new();
     w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));

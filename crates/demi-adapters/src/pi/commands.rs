@@ -181,7 +181,17 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
         Some(CommandAction::Thinking) => {
             Err("use `demi thinking <agent> [level]` or `/thinking` in Demi".into())
         }
-        _ => Ok(()),
+        // Pi runs these only in its interactive screen; as a prompt they would
+        // become model text. Demi's input runs them over RPC.
+        Some(
+            CommandAction::Name
+            | CommandAction::Session
+            | CommandAction::Export
+            | CommandAction::Copy,
+        ) => Err(format!(
+            "Pi command `/{name}` is not a prompt; run it from Demi's input once its commands have loaded"
+        )),
+        Some(CommandAction::Prompt) | None => Ok(()),
     }
 }
 
@@ -220,7 +230,17 @@ mod tests {
 
     #[test]
     fn shell_and_interactive_only_commands_are_refused() {
-        for text in ["!pwd", "/settings", "/new", "/llama", "/resume"] {
+        for text in [
+            "!pwd",
+            "/settings",
+            "/new",
+            "/llama",
+            "/resume",
+            "/name feature",
+            "/session",
+            "/export /tmp/x.html",
+            "/copy",
+        ] {
             assert!(validate_prompt(text).is_err(), "{text}");
         }
         for text in [

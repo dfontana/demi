@@ -1057,6 +1057,81 @@ except Exception:
 }
 
 #[test]
+fn tui_defers_a_slash_command_until_the_slow_catalog_arrives() {
+    let world = World::new();
+    let driver = r#"
+import json, os, pathlib, pty, select, signal, struct, subprocess, termios, time
+binary = os.environ['DEMI_BIN']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+__import__('fcntl').ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 120, 0, 0))
+buf = bytearray()
+def collect(duration=.08):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], .02)
+        if ready:
+            try: data = os.read(fd, 65536)
+            except OSError: return
+            if not data: return
+            buf.extend(data)
+def wait_for(predicate, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate(): return
+        collect(.04)
+    raise AssertionError(('timeout', bytes(buf)[-4000:]))
+def cli(args):
+    return subprocess.run([binary] + args, capture_output=True, text=True, env=os.environ.copy())
+def director():
+    rows = json.loads(cli(['ls', '--json']).stdout or '[]')
+    return next((r for r in rows if r['role'] == 'director'), None)
+try:
+    wait_for(lambda: b'D director' in buf and (director() or {}).get('status') == 'idle')
+    log = pathlib.Path(os.environ['XDG_STATE_HOME']) / 'demi/agents' / director()['id'] / 'events.1.log'
+    def lines():
+        try: return log.read_text().splitlines()
+        except FileNotFoundError: return []
+    # Submit while the TUI's catalog request is still outstanding at the fake.
+    wait_for(lambda: any('"type":"get_commands"' in line for line in lines()))
+    assert not any('"command":"get_commands"' in line for line in lines()), 'catalog answered too early'
+    os.write(fd, b'i/session\r')
+    # ratatui redraws only changed cells, so match a word unique to the hint.
+    wait_for(lambda: b'arrive' in buf)
+    wait_for(lambda: any('"type":"get_session_stats"' in line for line in lines()))
+    order = lines()
+    answered = next(i for i, line in enumerate(order) if '"command":"get_commands"' in line)
+    stats = next(i for i, line in enumerate(order) if '"type":"get_session_stats"' in line)
+    assert answered < stats, 'the command ran before its catalog arrived'
+    collect(.5)
+    assert not any('"message":"/session' in line for line in lines()), 'the built-in reached the model'
+    shown = cli(['show', 'director']).stdout
+    assert '> /session' not in shown and 'ok: /session' not in shown, shown
+    os.kill(pid, signal.SIGTERM)
+    os.waitpid(pid, 0)
+except Exception:
+    try: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    os.waitpid(pid, 0)
+    raise
+"#;
+    let output = world
+        .cmd("python3")
+        .args(["-c", driver])
+        .env("DEMI_BIN", BIN)
+        .env("DEMI_FAKE_COMMANDS_DELAY_MS", "3000")
+        .output()
+        .expect("Python standard-library PTY required");
+    assert!(
+        output.status.success(),
+        "PTY driver failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     let world = World::new();
     for _ in 0..4 {
