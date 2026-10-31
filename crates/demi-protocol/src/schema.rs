@@ -1,16 +1,23 @@
 //! JSON Schema export. `schema/demi-protocol.schema.json` is generated from
-//! here; the M2 bridge's TypeScript types will be generated from it.
+//! here, and the bridge's TypeScript types from that ([`crate::ts`]).
 
 use crate::agent::{AgentRow, SpawnSpec};
 use crate::attach::{AttachBeginParams, AttachEndParams, AttachResult, AttachStatus};
+use crate::control::{
+    AgentCommand, CompactParams, CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
+};
 use crate::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
-    RespondParams, RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
-    TranscriptResult,
+    RequestsListParams, RespondParams, RpcRequest, RpcResponse, SendParams, SpawnResult,
+    StopParams, SubscribeParams, TranscriptResult,
+};
+use crate::delivery::{
+    AgentResult, DeliveriesClaim, Delivery, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
 };
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::profile::{McpCatalogEntry, McpCatalogParams, ProfilesList};
 use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
 
@@ -50,6 +57,24 @@ struct DemiProtocol {
     daemon_status: DaemonStatus,
     workspace_params: WorkspaceParams,
     forget_workspace_params: ForgetWorkspaceParams,
+    requests_list_params: RequestsListParams,
+    // M2 (protocol 4): defined, not yet served.
+    wait_params: WaitParams,
+    wait_result: WaitResult,
+    result_params: ResultParams,
+    agent_result: AgentResult,
+    delivery: Delivery,
+    deliveries_claim: DeliveriesClaim,
+    delivery_ack_params: DeliveryAckParams,
+    profiles_list: ProfilesList,
+    mcp_catalog_params: McpCatalogParams,
+    mcp_catalog_entry: McpCatalogEntry,
+    agent_command: AgentCommand,
+    compact_params: CompactParams,
+    compact_result: CompactResult,
+    configure_params: ConfigureParams,
+    configure_result: ConfigureResult,
+    models_result: ModelsResult,
 }
 
 /// The schema as pretty JSON with a trailing newline.

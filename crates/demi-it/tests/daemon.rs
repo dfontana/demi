@@ -511,12 +511,41 @@ fn one_daemon_per_user_and_hello_comes_first() {
             .unwrap_err()["code"],
         2
     );
+    // An M1 (protocol 3) client gets the version-mismatch error, whose
+    // message the client prints with its "different version" hint.
+    let m1 = c
+        .call("hello", json!({"client": "cli", "protocolVersion": 3}))
+        .unwrap_err();
+    assert_eq!(m1["code"], 2);
+    assert_eq!(
+        m1["message"],
+        format!("protocol 3 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
+    );
     c.ok(
         "hello",
         json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
+    // Protocol 4 defines these M2 methods' types; none is served yet.
+    for method in [
+        "agents.wait",
+        "agents.result",
+        "agents.commands",
+        "agents.compact",
+        "agents.configure",
+        "agents.models",
+        "deliveries.ack",
+        "profiles.list",
+        "mcp.catalog",
+    ] {
+        assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32601);
+    }
+    let info = c.ok(
+        "hello",
+        json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION, "agentId": "01JX"}),
+    );
+    assert_eq!(info["capabilities"], json!(["attach.pi.zmx"]));
     let st = c.ok("daemon.status", json!({}));
     assert_eq!(st["agents"], 0);
     let mode = |p: &Path| {

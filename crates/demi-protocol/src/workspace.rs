@@ -4,10 +4,6 @@ use crate::ids::AgentId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 /// Identifies the agent whose isolated workspace is being inspected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +16,6 @@ pub struct WorkspaceParams {
 #[serde(rename_all = "camelCase")]
 pub struct ForgetWorkspaceParams {
     pub id: AgentId,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub delete_dir: bool,
 }

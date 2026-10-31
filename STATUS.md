@@ -12,6 +12,8 @@ Two independent audits on 2026-10-28 checked the build:
 
 Linux x86_64, Rust 1.96.1, isolated HOME, offline, integrated tree with ticket 26 (2026-10-29): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed; `cargo test --workspace --locked` passed **361 tests, 0 failed, 0 ignored** (no `#[ignore]` anywhere). On 2026-10-30 after the M2-01 corrections, reran `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` with `RUSTUP_TOOLCHAIN=1.96.1`, offline Cargo, temporary HOME, `CARGO_TARGET_DIR=/tmp/demi-recovery-53107344/target-m201r` (on-disk via the recovery symlink), and `TMPDIR=/home/koss/.cache/demi-recovery-53107344/tmp`. All passed; workspace tests: **365 passed, 0 failed, 0 ignored**. The earlier tmpfs attempt stopped on EDQUOT; this on-disk rerun completed successfully. This includes 14 PTY tests of the TUI (12 against a fake socket, 2 against the real daemon/shim/fake Pi). `cargo check` for `aarch64-` and `x86_64-apple-darwin` passes for `demi-shim`, `demi-protocol`, `demi-adapters` and `demi-fake`; the full workspace can't be cross-checked from Linux (the `tree-house` C build). Measured budgets (fake Pi, quiet host): first paint 125–140 ms, streaming p95 125–133 ms at ~160 deltas/s, idle CPU <1% ([PUSH-EVIDENCE](crates/demi-tui/PUSH-EVIDENCE.md), DESIGN §12).
 
+M2-02: protocol v4 defines the later M2 methods (not served yet), with schema-generated TypeScript and staleness tests. Original full validation: 372 tests passed. Independent adversarial and user-journey review: no P1/P2, 64 targeted tests and strict TypeScript checks passed; v3→v4 daemon restart preserved an active fake turn without duplication. P3 wire-example naming is corrected with M2-03.
+
 ## Known limits worth knowing
 
 - **Live evidence is one Linux run.** The dogfood run covered real Pi 1.4.0 RPC and interactive TUI, `demi attach-exec` and its exit receipt under real zmx, window close (detached and attached), the BEL, a crash mid-dialog plus resume, daemon restart mid-turn, `$EDITOR`, paste and light-terminal contrast. Still unverified: sleep/wake, kitty graphics after reattach, peer-uid rejection, and all of macOS.
@@ -39,7 +41,7 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 
 ## Next action
 
-M2-01 is done after static re-baseline and independent review corrections; next M2-02 and M2-03 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
+M2-01 and M2-02 are complete after independent review; next M2-03 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
 
 ## History
 

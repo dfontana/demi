@@ -8,16 +8,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentRow;
+use crate::delivery::DeliveriesClaim;
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::ids::{AgentId, Cursor, RequestId};
 use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::meta::Origin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     Tui,
     Cli,
+    /// `demi-bridge` inside a Pi process Demi launched (M2-03).
     Bridge,
+    /// `demi mcp` serving a Claude director (M4).
     Mcp,
 }
 
@@ -27,6 +31,11 @@ pub enum ClientKind {
 pub struct Hello {
     pub client: ClientKind,
     pub protocol_version: u32,
+    /// The calling agent (`DEMI_AGENT_ID`), sent by the bridge and `demi mcp`
+    /// so demid can attribute dispatches and push that agent's deliveries.
+    /// Absent for the human's TUI and CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -84,7 +93,8 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
-/// Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe).
+/// Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe),
+/// and result pushes to a bridge (DESIGN §5 Result delivery).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Notification {
@@ -99,6 +109,11 @@ pub enum Notification {
     /// The subscriber fell too far behind and this subscription ended:
     /// subscribe again `since` the last cursor seen.
     Lagged,
+    /// Results for the bridge's own agent (M2-05), pushed only on a
+    /// connection whose `hello` was `bridge` with that `agentId`. The bridge
+    /// injects them into its Pi session, then calls `deliveries.ack`.
+    #[serde(rename = "deliveries.claim")]
+    DeliveriesClaim(DeliveriesClaim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -133,6 +148,10 @@ pub struct SendParams {
     pub text: String,
     #[serde(default)]
     pub mode: SendMode,
+    /// Who is sending; absent means the human. Agents sending through the
+    /// bridge say `director`. Becomes the message's `_meta.demi.origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -140,6 +159,19 @@ pub struct SendParams {
 pub struct StopParams {
     pub id: AgentId,
     pub mode: StopMode,
+}
+
+/// `requests.list`: open requests, all of them by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestsListParams {
+    /// Only this agent's requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// With `agentId`, also its descendants' requests (a director's or
+    /// parent's `inbox`, M2-07).
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub subtree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

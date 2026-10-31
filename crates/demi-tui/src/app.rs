@@ -596,7 +596,8 @@ impl App {
                     self.rehydrate();
                 }
             }
-            Notification::Lagged => {}
+            // Bridge-only pushes; the TUI never subscribes to them.
+            Notification::Lagged | Notification::DeliveriesClaim(_) => {}
         }
     }
 

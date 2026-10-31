@@ -101,7 +101,7 @@ M1 is the human-driven subset: the owner dispatches with `demi dispatch`, answer
 | `demi-editor` | Helix-behaviour input widget on `helix-core` (git tag `25.07.1`; not on crates.io) for buffer, selection, transactions, undo and motions; own keymap, modes, labels, soft wrap and widget. Helix types never leave its API | — |
 | `demi-tui` | app: tree, transcript, inbox, overlays, attach gestures | protocol, render, editor |
 | `demi` | multicall binary: TUI, CLI, `daemon`, `shim`, `attach-exec`; `mcp` (rmcp) arrives with directors | daemon, protocol, shim, tui |
-| `bridge/` (TS, M2) | Pi package `demi-bridge`; not in the tree, and M1 loads no Pi extension | Pi extension API |
+| `bridge/` (TS, M2) | Pi package `demi-bridge`. So far only `src/protocol.ts`, generated from the schema (M2-02); the extension arrives in M2-03, and nothing loads a Pi extension yet | Pi extension API |
 | `fixtures/` | recorded sessions `fixtures/<harness>/<scenario>.jsonl` (Pi from S3; Claude from S4, for M4) | — |
 
 **Rules** (each is stated here once; sections reference it)
@@ -169,9 +169,9 @@ Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Defau
 
 ## 5. Daemon API
 
-**Transport.** JSON-RPC 2.0 over `<runtime>/demid.sock`, LF-delimited JSON. The first call is `hello{client, protocol_version}` → `{daemon_version, protocol_version, capabilities}`. Types live in `demi-protocol` (`daemon.rs`, `agent.rs`); schemars exports `schema/demi-protocol.schema.json` (a test fails when it is stale), from which the M2 bridge's TS types will be generated. Trust is same user, same host: socket mode plus a peer-uid check, no authentication.
+**Transport.** JSON-RPC 2.0 over `<runtime>/demid.sock`, LF-delimited JSON. The first call is `hello{client, protocol_version}` → `{daemon_version, protocol_version, capabilities}`. Types live in `demi-protocol` (`daemon.rs`, `agent.rs`); schemars exports `schema/demi-protocol.schema.json`, and `demi_protocol::ts` generates the bridge's `bridge/src/protocol.ts` from it (a test fails when either is stale; `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol` regenerates both). Trust is same user, same host: socket mode plus a peer-uid check, no authentication.
 
-Served (protocol version 3):
+Served (protocol version 4):
 ```
 hello(client, protocol_version) -> DaemonInfo
 daemon.status() -> {agents, running, pid, uptimeMs}
@@ -193,7 +193,24 @@ workspaces.diff(agent_id) -> String        workspaces.forget(agent_id, delete_di
 
 Attach semantics are in §8, workspace semantics in §9, and spawn-field rejection (`profile`, `mcp`, `limits`) in §10; `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
 
-**Target API not yet served** (unscheduled unless a milestone is named): `agents.list(filter?)`; `agents.get(id) -> AgentDetail` (row + profile + launch + workspace + open requests); `agents.send(…, images?, origin: human|director)`; `agents.interrupt(id, cancel_queued?)` (Claude, M4); `agents.compact(id, instructions?)`, `agents.commands(id) -> [Command]`, `agents.configure(id, model?, thinking?, mcp?: [name])` (M2-15, without `mcp`); `events.subscribe(…, kinds?)` and `events.unsubscribe(subscription_id)`; `attach.begin(id, if_busy: wait|interrupt)`, the target form of today's `force`; `workspaces.list(repo?)`; `profiles.list()` and `mcp.catalog(cwd) -> [{name, transport, source}]` (M2, with profiles and MCP scoping); `daemon.shutdown(park)` and `shims`/`rss?` in `daemon.status`; a `queued` lifecycle once limits exist (M2).
+**Defined in protocol 4, served by later M2 tickets** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). demid answers each method below with JSON-RPC "method not found", and decodes but ignores the new fields of served calls:
+```
+hello(…, agent_id?)                                      // the bridge's agent (M2-03)
+agents.send(…, origin?: human|director|demi|harness)     // absent = human (M2-04)
+agents.wait(ids?, timeout_ms? <= 120000) -> {deliveries} // empty on timeout (M2-05)
+agents.result(id, full?) -> AgentResult | null           // {id, name, turn, status, text, truncated, usage?, session?, settledAt}; text capped at 16 KiB unless full (M2-05)
+deliveries.claim{deliveries}  (push to a bridge)   deliveries.ack(ids)        // M2-05
+requests.list(agent_id?, subtree?)                       // subtree: the agent's descendants too (M2-07)
+profiles.list() -> {profiles, errors?}                   // M2-08
+mcp.catalog(cwd) -> [{name, transport: stdio|http|invalid, source}]          // M2-09
+agents.commands(id) -> [{name, description?, source: extension|prompt|skill|builtin}]   // M2-15
+agents.compact(id, instructions?) -> {tokensBefore?, estimatedTokensAfter?}             // M2-15
+agents.configure(id, model?, thinking?) -> {model?, thinking?}                          // M2-15
+agents.models(id) -> {models: [{provider, id, name?, reasoning, contextWindow?}], thinkingLevels}   // M2-15
+```
+A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}`; `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) and director rows (M2-06) were already in the types; nothing produces them yet.
+
+**Target API not yet served** (unscheduled unless a milestone is named): `agents.list(filter?)`; `agents.get(id) -> AgentDetail` (row + profile + launch + workspace + open requests); `agents.send(…, images?)`; `agents.interrupt(id, cancel_queued?)` (Claude, M4); `agents.configure(…, mcp?: [name])`; `events.subscribe(…, kinds?)` and `events.unsubscribe(subscription_id)`; `attach.begin(id, if_busy: wait|interrupt)`, the target form of today's `force`; `workspaces.list(repo?)`; `daemon.shutdown(park)` and `shims`/`rss?` in `daemon.status`.
 
 The Rust types are authoritative; this sketch mirrors them:
 ```rust
@@ -232,7 +249,7 @@ attach_leases(lease_id PK, agent_id, payload JSON)  -- every attach interval
 requests(id PK, agent_id, launch_n, native_id, payload JSON, state /*open|answered|cancelled|expired*/, created_at)
 ```
 
-`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. **Planned:** `profile`, `thinking` and `mcp` columns (M2), `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, a usage history for cost, and `deliveries(id PK, worker_id, director_id, turn, payload JSON, state /*pending|delivered|claimed*/, created_at)` (M2).
+`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. **Planned:** `profile`, `thinking` and `mcp` columns (M2), `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, a usage history for cost, and `deliveries(id PK, worker_id, parent_id, turn, payload JSON, state /*pending|delivered|claimed*/, created_at)` (M2).
 
 **Config.** `$XDG_CONFIG_HOME/demi/config.toml`. Built: `[logs] retention_days` (default 30); malformed TOML or a negative or non-integer value refuses daemon startup; changes apply on daemon restart. **Planned keys:** `limits.{max_running, per_account, writers_per_repo, max_depth}`, `park.idle_minutes`, `rate_limit.patterns` (§11), `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profiles stay in `~/.pi/agent/agents/*.md`.
 
@@ -250,7 +267,7 @@ The TUI subscribes before loading its snapshot and page, buffering and deduping 
 
 **Start race and version skew.** A client connects to `<runtime>/demid.sock`; on failure it takes `flock(<runtime>/start.lock)`, re-checks, spawns `demi daemon` (which `setsid`s itself, logging to `<state>/demid.log`) and waits for the socket. The daemon holds a separate `demid.lock` for life, so a second daemon fails at once; the start lock only serializes clients. Only the daemon holding `demid.lock` unlinks a stale socket. `daemon.shutdown` is accepted before `hello`, so `demi daemon restart` works across versions. On a `protocol_version` mismatch the client exits, offering `demi daemon restart`, which parks nothing: shims survive and the new daemon reconnects. There is no shim version check (Round 7): an old shim is left to finish and its agent gets the new shim at its next relaunch; unparsable log lines are skipped.
 
-**Result delivery** (M2; `deliveries` table, at-least-once). A settled worker turn, including an autonomous Claude turn (§6), inserts one `pending` row. A pending `wait` covering the worker returns it and marks it `claimed`. Otherwise demid delivers pending rows to an idle director as **one batched message** (`<agent-result>` blocks in turn order), or as one `follow_up` when it is busy, marking them `delivered` once the harness accepts. A crash between accept and mark can deliver twice; each block carries `id` and `turn`, and the director prompt says to ignore repeats. While the director is attached, a live bridge (`hello{client:"bridge", agent_id}`) receives `deliveries.claim` pushes; without one, rows wait for the lease to return (gap 13).
+**Result delivery** (M2; `deliveries` table, at-least-once). A settled worker turn, including an autonomous Claude turn (§6), inserts one `pending` row. A pending `wait` covering the worker returns it and marks it `claimed`. Otherwise demid delivers pending rows to an idle director as **one batched message** (`<agent-result>` blocks in turn order), or as one `follow_up` when it is busy, marking them `delivered` once the harness accepts. A crash between accept and mark can deliver twice; each block carries `id` and `turn`, and the director prompt says to ignore repeats. While the director is attached, a live bridge (`hello{client:"bridge", agent_id}`) receives `deliveries.claim` pushes and acknowledges them with `deliveries.ack`; without one, rows wait for the lease to return (gap 13).
 
 ## 6. Adapters
 

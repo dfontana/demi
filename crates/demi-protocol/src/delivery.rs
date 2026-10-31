@@ -1,0 +1,121 @@
+//! Worker results (DESIGN §5 Result delivery, §11): `agents.wait`,
+//! `agents.result`, and the `deliveries.claim` push to a bridge. Served from
+//! M2-05; protocol 4 only defines the shapes.
+
+use crate::agent::{SessionRef, UsageSnapshot};
+use crate::ids::{AgentId, DeliveryId, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// A result's text is capped at this many bytes (on a UTF-8 boundary) unless
+/// `agents.result` asks for `full`.
+pub const RESULT_TEXT_CAP: usize = 16 * 1024;
+
+/// The longest `agents.wait` (120 s).
+pub const MAX_WAIT_MS: u64 = 120_000;
+
+/// How a worker's turn settled; the `status` of an `<agent-result>` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    /// The turn ended normally.
+    Done,
+    /// The turn ended with a harness or provider error.
+    Error,
+    /// The turn was interrupted on request (`agents.interrupt`, park, kill).
+    Aborted,
+    /// The agent stopped rate-limited (M2-13).
+    RateLimited,
+    /// The harness process died mid-turn (lifecycle `interrupted`).
+    Interrupted,
+}
+
+/// `agents.wait`: block until a covered worker has a pending result, or the
+/// timeout passes. A result returned here is claimed and not pushed again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitParams {
+    /// Workers to wait for; absent means every agent whose results go to the
+    /// caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<AgentId>>,
+    /// At most [`MAX_WAIT_MS`] (120000), which is also the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `agents.wait` result; empty when the timeout passed with nothing settled.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitResult {
+    pub deliveries: Vec<Delivery>,
+}
+
+/// `agents.result`: the agent's last settled turn. Returns `AgentResult`, or
+/// null when no turn has settled yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultParams {
+    pub id: AgentId,
+    /// The whole final text instead of the first [`RESULT_TEXT_CAP`] bytes.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub full: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResult {
+    pub id: AgentId,
+    pub name: String,
+    /// The agent's settled turns, counted from 1.
+    pub turn: u32,
+    pub status: TurnStatus,
+    /// The turn's final assistant text.
+    pub text: String,
+    /// `text` was cut at [`RESULT_TEXT_CAP`] bytes.
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSnapshot>,
+    /// The harness session holding the full transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionRef>,
+    pub settled_at: Timestamp,
+}
+
+/// One settled worker turn on its way to the worker's parent (a `deliveries`
+/// row). Rendered to the parent as
+/// `<agent-result id="<workerName>" status turn="t<turn>">text</agent-result>`.
+/// Delivery is at least once: a parent can see the same `id` and `turn` twice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub id: DeliveryId,
+    pub worker_id: AgentId,
+    pub worker_name: String,
+    /// The agent the result goes to (the worker's parent).
+    pub parent_id: AgentId,
+    pub turn: u32,
+    pub status: TurnStatus,
+    /// Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has
+    /// the rest.
+    pub text: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSnapshot>,
+    pub settled_at: Timestamp,
+}
+
+/// Params of the `deliveries.claim` push, in turn order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveriesClaim {
+    pub deliveries: Vec<Delivery>,
+}
+
+/// `deliveries.ack`: the bridge handed these deliveries to Pi; demid marks
+/// them delivered (M2-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryAckParams {
+    pub ids: Vec<DeliveryId>,
+}

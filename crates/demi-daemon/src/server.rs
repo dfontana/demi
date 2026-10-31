@@ -266,7 +266,9 @@ async fn forward(
             }
             Notification::Row(r) => wanted(&r.id),
             Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
-            Notification::Lagged => false,
+            // Deliveries go only to their agent's bridge (M2-05), never to
+            // event subscribers.
+            Notification::Lagged | Notification::DeliveriesClaim(_) => false,
         };
         if forward && !send(&n) {
             return;

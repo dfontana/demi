@@ -32,6 +32,22 @@ fn schema_snapshot_is_current() {
     );
 }
 
+/// `bridge/src/protocol.ts` is generated from the schema (`demi_protocol::ts`).
+#[test]
+fn typescript_snapshot_is_current() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/src/protocol.ts");
+    let fresh = demi_protocol::ts::typescript();
+    if std::env::var_os("DEMI_UPDATE_SCHEMA").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &fresh).unwrap();
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        committed == fresh,
+        "bridge/src/protocol.ts is stale; rerun with DEMI_UPDATE_SCHEMA=1"
+    );
+}
+
 #[test]
 fn workspace_rpc_parameter_shapes() {
     round_trip::<WorkspaceParams>(json!({"id": "01JAGENT"}));
@@ -216,4 +232,160 @@ fn push_notification_shapes() {
             ..
         })
     ));
+}
+
+#[test]
+fn m2_lifecycle_role_and_hello_shapes() {
+    use demi_protocol::agent::{AgentRow, Role};
+    use demi_protocol::daemon::{ClientKind, Hello};
+    round_trip::<Lifecycle>(json!({"state": "queued"}));
+    let row: AgentRow = round_trip(json!({
+        "id": "01JDIRECTOR", "name": "director", "role": "director", "depth": 0,
+        "harness": "pi", "cwd": "/home/o/.local/share/demi/director",
+        "lifecycle": {"state": "queued"}, "status": "idle",
+        "openRequests": 0, "subagentsRunning": 2
+    }));
+    assert_eq!(
+        (row.role, row.lifecycle),
+        (Role::Director, Lifecycle::Queued)
+    );
+
+    let bridge: Hello =
+        round_trip(json!({"client": "bridge", "protocolVersion": 4, "agentId": "01JDIRECTOR"}));
+    assert_eq!(bridge.client, ClientKind::Bridge);
+    assert_eq!(bridge.agent_id, Some("01JDIRECTOR".into()));
+    // An M1 client's hello still decodes, so the daemon can answer it with
+    // the version-mismatch error rather than a parse error.
+    let m1: Hello = round_trip(json!({"client": "cli", "protocolVersion": 3}));
+    assert_eq!((m1.protocol_version, m1.agent_id), (3, None));
+    assert_eq!(demi_protocol::PROTOCOL_VERSION, 4);
+}
+
+#[test]
+fn send_origin_and_requests_subtree_shapes() {
+    use demi_protocol::daemon::{RequestsListParams, SendMode, SendParams};
+    let send: SendParams = round_trip(json!({
+        "id": "01JWORKER", "text": "status?", "mode": "follow_up", "origin": "director"
+    }));
+    assert_eq!(
+        (send.mode, send.origin),
+        (SendMode::FollowUp, Some(Origin::Director))
+    );
+    // M1's shape: no origin means the human.
+    let m1: SendParams = serde_json::from_value(json!({"id": "01JWORKER", "text": "hi"})).unwrap();
+    assert_eq!((m1.mode, m1.origin), (SendMode::Auto, None));
+
+    assert_eq!(
+        round_trip::<RequestsListParams>(json!({})),
+        RequestsListParams::default()
+    );
+    round_trip::<RequestsListParams>(json!({"agentId": "01JWORKER"}));
+    let sub: RequestsListParams = round_trip(json!({"agentId": "01JDIRECTOR", "subtree": true}));
+    assert!(sub.subtree);
+}
+
+#[test]
+fn wait_result_and_delivery_shapes() {
+    use demi_protocol::agent::SessionRef;
+    use demi_protocol::daemon::Notification;
+    use demi_protocol::delivery::{
+        AgentResult, DeliveryAckParams, MAX_WAIT_MS, RESULT_TEXT_CAP, ResultParams, TurnStatus,
+        WaitParams, WaitResult,
+    };
+    assert_eq!((MAX_WAIT_MS, RESULT_TEXT_CAP), (120_000, 16_384));
+    assert_eq!(round_trip::<WaitParams>(json!({})), WaitParams::default());
+    let w: WaitParams = round_trip(json!({"ids": ["01JW1", "01JW2"], "timeoutMs": 30000}));
+    assert_eq!(w.timeout_ms, Some(30_000));
+    round_trip::<WaitResult>(json!({"deliveries": []}));
+
+    assert!(!round_trip::<ResultParams>(json!({"id": "01JW1"})).full);
+    assert!(round_trip::<ResultParams>(json!({"id": "01JW1", "full": true})).full);
+
+    let usage = json!({"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "at": 7});
+    let r: AgentResult = round_trip(json!({
+        "id": "01JW1", "name": "w1", "turn": 2, "status": "done",
+        "text": "All tests pass.", "truncated": false, "usage": usage,
+        "session": {"harness": "pi", "session_file": "/s/01JW1.jsonl"},
+        "settledAt": 9
+    }));
+    assert_eq!((r.turn, r.status), (2, TurnStatus::Done));
+    assert!(matches!(r.session, Some(SessionRef::Pi { .. })));
+    for status in ["error", "aborted", "rate_limited", "interrupted"] {
+        round_trip::<TurnStatus>(json!(status));
+    }
+
+    let delivery = json!({
+        "id": "01JD1", "workerId": "01JW1", "workerName": "w1", "parentId": "01JDIRECTOR",
+        "turn": 2, "status": "error", "text": "x", "truncated": true, "settledAt": 9
+    });
+    let n: Notification =
+        round_trip(json!({"method": "deliveries.claim", "params": {"deliveries": [delivery]}}));
+    let Notification::DeliveriesClaim(claim) = n else {
+        panic!("expected a deliveries.claim push");
+    };
+    assert_eq!(claim.deliveries[0].parent_id, "01JDIRECTOR".into());
+    assert!(claim.deliveries[0].truncated);
+    round_trip::<DeliveryAckParams>(json!({"ids": ["01JD1"]}));
+}
+
+#[test]
+fn profile_and_mcp_catalog_shapes() {
+    use demi_protocol::agent::{HarnessId, McpSel};
+    use demi_protocol::profile::{
+        McpCatalogEntry, McpCatalogParams, McpTransport, ProfileWorkspace, ProfilesList,
+    };
+    let list: ProfilesList = round_trip(json!({
+        "profiles": [{
+            "name": "implementer", "description": "Writes code",
+            "source": "/home/o/.pi/agent/agents/implementer.md",
+            "model": "anthropic/claude-sonnet-4-6", "thinking": "medium",
+            "tools": ["read", "edit", "bash"], "harness": "pi", "workspace": "isolated",
+            "mcp": {"kind": "names", "names": ["linear"]}
+        }, {"name": "bare", "source": "/home/o/.pi/agent/agents/bare.md"}],
+        "errors": [{"source": "/home/o/.pi/agent/agents/bad.md", "message": "bad frontmatter"}]
+    }));
+    let p = &list.profiles[0];
+    assert_eq!(p.harness, Some(HarnessId::Pi));
+    assert_eq!(p.workspace, Some(ProfileWorkspace::Isolated));
+    assert_eq!(p.mcp, Some(McpSel::Names(vec!["linear".into()])));
+    round_trip::<ProfilesList>(json!({"profiles": []}));
+    round_trip::<ProfileWorkspace>(json!("inherit"));
+
+    round_trip::<McpCatalogParams>(json!({"cwd": "/repo"}));
+    let e: McpCatalogEntry =
+        round_trip(json!({"name": "linear", "transport": "http", "source": "/repo/.mcp.json"}));
+    assert_eq!(e.transport, McpTransport::Http);
+    round_trip::<McpTransport>(json!("stdio"));
+    round_trip::<McpTransport>(json!("invalid"));
+}
+
+#[test]
+fn slash_command_control_shapes() {
+    use demi_protocol::control::{
+        AgentCommand, CommandSource, CompactParams, CompactResult, ConfigureParams,
+        ConfigureResult, ModelsResult,
+    };
+    let cmds: Vec<AgentCommand> = round_trip(json!([
+        {"name": "compact", "description": "Compact the session", "source": "builtin"},
+        {"name": "skill:review", "source": "skill"},
+        {"name": "mcp", "source": "extension"},
+        {"name": "fix", "source": "prompt"}
+    ]));
+    assert_eq!(cmds[1].source, CommandSource::Skill);
+    round_trip::<CompactParams>(json!({"id": "01JW1"}));
+    round_trip::<CompactParams>(json!({"id": "01JW1", "instructions": "keep the plan"}));
+    round_trip::<CompactResult>(json!({"tokensBefore": 120000, "estimatedTokensAfter": 9000}));
+    round_trip::<ConfigureParams>(
+        json!({"id": "01JW1", "model": "anthropic/claude-sonnet-4-6", "thinking": "high"}),
+    );
+    round_trip::<ConfigureParams>(json!({"id": "01JW1", "thinking": "off"}));
+    round_trip::<ConfigureResult>(json!({"model": "openai/gpt-6", "thinking": "medium"}));
+    round_trip::<ModelsResult>(json!({
+        "models": [
+            {"provider": "anthropic", "id": "claude-sonnet-4-6", "name": "Sonnet 4.6",
+             "reasoning": true, "contextWindow": 200000},
+            {"provider": "local", "id": "tiny", "reasoning": false}
+        ],
+        "thinkingLevels": ["off", "low", "high"]
+    }));
 }

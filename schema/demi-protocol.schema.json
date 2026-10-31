@@ -96,6 +96,57 @@
     },
     "forgetWorkspaceParams": {
       "$ref": "#/$defs/ForgetWorkspaceParams"
+    },
+    "requestsListParams": {
+      "$ref": "#/$defs/RequestsListParams"
+    },
+    "waitParams": {
+      "$ref": "#/$defs/WaitParams"
+    },
+    "waitResult": {
+      "$ref": "#/$defs/WaitResult"
+    },
+    "resultParams": {
+      "$ref": "#/$defs/ResultParams"
+    },
+    "agentResult": {
+      "$ref": "#/$defs/AgentResult"
+    },
+    "delivery": {
+      "$ref": "#/$defs/Delivery"
+    },
+    "deliveriesClaim": {
+      "$ref": "#/$defs/DeliveriesClaim"
+    },
+    "deliveryAckParams": {
+      "$ref": "#/$defs/DeliveryAckParams"
+    },
+    "profilesList": {
+      "$ref": "#/$defs/ProfilesList"
+    },
+    "mcpCatalogParams": {
+      "$ref": "#/$defs/McpCatalogParams"
+    },
+    "mcpCatalogEntry": {
+      "$ref": "#/$defs/McpCatalogEntry"
+    },
+    "agentCommand": {
+      "$ref": "#/$defs/AgentCommand"
+    },
+    "compactParams": {
+      "$ref": "#/$defs/CompactParams"
+    },
+    "compactResult": {
+      "$ref": "#/$defs/CompactResult"
+    },
+    "configureParams": {
+      "$ref": "#/$defs/ConfigureParams"
+    },
+    "configureResult": {
+      "$ref": "#/$defs/ConfigureResult"
+    },
+    "modelsResult": {
+      "$ref": "#/$defs/ModelsResult"
     }
   },
   "required": [
@@ -129,7 +180,24 @@
     "agentDetail",
     "daemonStatus",
     "workspaceParams",
-    "forgetWorkspaceParams"
+    "forgetWorkspaceParams",
+    "requestsListParams",
+    "waitParams",
+    "waitResult",
+    "resultParams",
+    "agentResult",
+    "delivery",
+    "deliveriesClaim",
+    "deliveryAckParams",
+    "profilesList",
+    "mcpCatalogParams",
+    "mcpCatalogEntry",
+    "agentCommand",
+    "compactParams",
+    "compactResult",
+    "configureParams",
+    "configureResult",
+    "modelsResult"
   ],
   "$defs": {
     "Hello": {
@@ -143,6 +211,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "agentId": {
+          "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge and `demi mcp`\nso demid can attribute dispatches and push that agent's deliveries.\nAbsent for the human's TUI and CLI.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -151,13 +230,29 @@
       ]
     },
     "ClientKind": {
-      "type": "string",
-      "enum": [
-        "tui",
-        "cli",
-        "bridge",
-        "mcp"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "tui",
+            "cli"
+          ]
+        },
+        {
+          "description": "`demi-bridge` inside a Pi process Demi launched (M2-03).",
+          "type": "string",
+          "const": "bridge"
+        },
+        {
+          "description": "`demi mcp` serving a Claude director (M4).",
+          "type": "string",
+          "const": "mcp"
+        }
       ]
+    },
+    "AgentId": {
+      "description": "A ULID assigned by demid; stable for the agent's whole life.",
+      "type": "string"
     },
     "AttachBeginParams": {
       "type": "object",
@@ -174,10 +269,6 @@
       "required": [
         "id"
       ]
-    },
-    "AgentId": {
-      "description": "A ULID assigned by demid; stable for the agent's whole life.",
-      "type": "string"
     },
     "AttachEndParams": {
       "type": "object",
@@ -4570,7 +4661,7 @@
       ]
     },
     "Notification": {
-      "description": "Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe).",
+      "description": "Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe),\nand result pushes to a bridge (DESIGN §5 Result delivery).",
       "oneOf": [
         {
           "type": "object",
@@ -4651,6 +4742,23 @@
           "required": [
             "method"
           ]
+        },
+        {
+          "description": "Results for the bridge's own agent (M2-05), pushed only on a\nconnection whose `hello` was `bridge` with that `agentId`. The bridge\ninjects them into its Pi session, then calls `deliveries.ack`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "deliveries.claim"
+            },
+            "params": {
+              "$ref": "#/$defs/DeliveriesClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
         }
       ]
     },
@@ -4665,6 +4773,113 @@
         "id"
       ]
     },
+    "DeliveriesClaim": {
+      "description": "Params of the `deliveries.claim` push, in turn order.",
+      "type": "object",
+      "properties": {
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Delivery"
+          }
+        }
+      },
+      "required": [
+        "deliveries"
+      ]
+    },
+    "Delivery": {
+      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerName>\" status turn=\"t<turn>\">text</agent-result>`.\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/DeliveryId"
+        },
+        "workerId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workerName": {
+          "type": "string"
+        },
+        "parentId": {
+          "description": "The agent the result goes to (the worker's parent).",
+          "$ref": "#/$defs/AgentId"
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has\nthe rest.",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "workerId",
+        "workerName",
+        "parentId",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "DeliveryId": {
+      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
+      "type": "string"
+    },
+    "TurnStatus": {
+      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
+      "oneOf": [
+        {
+          "description": "The turn ended normally.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "The turn ended with a harness or provider error.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
+          "type": "string",
+          "const": "aborted"
+        },
+        {
+          "description": "The agent stopped rate-limited (M2-13).",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
+          "type": "string",
+          "const": "interrupted"
+        }
+      ]
+    },
     "SendParams": {
       "type": "object",
       "properties": {
@@ -4677,6 +4892,17 @@
         "mode": {
           "$ref": "#/$defs/SendMode",
           "default": "auto"
+        },
+        "origin": {
+          "description": "Who is sending; absent means the human. Agents sending through the\nbridge say `director`. Becomes the message's `_meta.demi.origin`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -4697,6 +4923,28 @@
           "description": "Steer when busy, start a turn when idle.",
           "type": "string",
           "const": "auto"
+        }
+      ]
+    },
+    "Origin": {
+      "description": "Who sent a user message.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "human",
+            "director"
+          ]
+        },
+        {
+          "description": "Demi itself, e.g. the resume message.",
+          "type": "string",
+          "const": "demi"
+        },
+        {
+          "description": "A turn the harness started on its own (Claude background-task completion).",
+          "type": "string",
+          "const": "harness"
         }
       ]
     },
@@ -5058,6 +5306,589 @@
       },
       "required": [
         "id"
+      ]
+    },
+    "RequestsListParams": {
+      "description": "`requests.list`: open requests, all of them by default.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "description": "Only this agent's requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subtree": {
+          "description": "With `agentId`, also its descendants' requests (a director's or\nparent's `inbox`, M2-07).",
+          "type": "boolean"
+        }
+      }
+    },
+    "WaitParams": {
+      "description": "`agents.wait`: block until a covered worker has a pending result, or the\ntimeout passes. A result returned here is claimed and not pushed again.",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "description": "Workers to wait for; absent means every agent whose results go to the\ncaller.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          }
+        },
+        "timeoutMs": {
+          "description": "At most [`MAX_WAIT_MS`] (120000), which is also the default.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "WaitResult": {
+      "description": "`agents.wait` result; empty when the timeout passed with nothing settled.",
+      "type": "object",
+      "properties": {
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Delivery"
+          }
+        }
+      },
+      "required": [
+        "deliveries"
+      ]
+    },
+    "ResultParams": {
+      "description": "`agents.result`: the agent's last settled turn. Returns `AgentResult`, or\nnull when no turn has settled yet.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "full": {
+          "description": "The whole final text instead of the first [`RESULT_TEXT_CAP`] bytes.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "AgentResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "turn": {
+          "description": "The agent's settled turns, counted from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "The turn's final assistant text.",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
+          "type": "boolean"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "description": "The harness session holding the full transcript.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "SessionRef": {
+      "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "session_file": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "pi"
+            }
+          },
+          "required": [
+            "harness",
+            "session_file"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "claude"
+            }
+          },
+          "required": [
+            "harness",
+            "session_id",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "acp"
+            }
+          },
+          "required": [
+            "harness",
+            "agent",
+            "session_id",
+            "cwd"
+          ]
+        }
+      ]
+    },
+    "DeliveryAckParams": {
+      "description": "`deliveries.ack`: the bridge handed these deliveries to Pi; demid marks\nthem delivered (M2-05).",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveryId"
+          }
+        }
+      },
+      "required": [
+        "ids"
+      ]
+    },
+    "ProfilesList": {
+      "description": "`profiles.list` result.",
+      "type": "object",
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProfileSummary"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProfileError"
+          }
+        }
+      },
+      "required": [
+        "profiles"
+      ]
+    },
+    "ProfileSummary": {
+      "description": "One profile from `~/.pi/agent/agents/*.md`, as read. Absent keys are\nabsent here; resolution against dispatch, director and config defaults\nhappens at dispatch.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "The file it came from.",
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "Pi's `--tools` allowlist.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProfileWorkspace"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpSel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ]
+    },
+    "ProfileWorkspace": {
+      "description": "A profile's `workspace` key.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "isolated",
+            "shared"
+          ]
+        },
+        {
+          "description": "The dispatching agent's workspace.",
+          "type": "string",
+          "const": "inherit"
+        }
+      ]
+    },
+    "ProfileError": {
+      "description": "A profile file that could not be read; reported, not fatal.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "message"
+      ]
+    },
+    "McpCatalogParams": {
+      "description": "`mcp.catalog`: the servers a launch in `cwd` could select. Returns\n`[McpCatalogEntry]`.",
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cwd"
+      ]
+    },
+    "McpCatalogEntry": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "transport": {
+          "$ref": "#/$defs/McpTransport"
+        },
+        "source": {
+          "description": "The config file that defines it (`~/.pi/agent/mcp.json` or\n`<cwd>/.mcp.json`; the project file wins).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "transport",
+        "source"
+      ]
+    },
+    "McpTransport": {
+      "description": "How a server is reached, as the owner's `mcp` extension classifies it.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "stdio",
+            "http"
+          ]
+        },
+        {
+          "description": "The definition has neither a command nor a URL.",
+          "type": "string",
+          "const": "invalid"
+        }
+      ]
+    },
+    "AgentCommand": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Without the leading `/`.",
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/CommandSource"
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ]
+    },
+    "CommandSource": {
+      "description": "Where a `/` command comes from.",
+      "oneOf": [
+        {
+          "description": "Registered by a harness extension (Pi `registerCommand`).",
+          "type": "string",
+          "const": "extension"
+        },
+        {
+          "description": "A prompt template.",
+          "type": "string",
+          "const": "prompt"
+        },
+        {
+          "description": "A skill (`skill:<name>`).",
+          "type": "string",
+          "const": "skill"
+        },
+        {
+          "description": "A harness built-in that Demi runs itself (`/compact`, `/model`, ...).",
+          "type": "string",
+          "const": "builtin"
+        }
+      ]
+    },
+    "CompactParams": {
+      "description": "`agents.compact`: ask the harness to compact the session now.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "instructions": {
+          "description": "Extra instructions for the summary.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "CompactResult": {
+      "type": "object",
+      "properties": {
+        "tokensBefore": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "estimatedTokensAfter": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "ConfigureParams": {
+      "description": "`agents.configure`: switch the running session's model and/or thinking\nlevel. Absent fields are left alone.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "model": {
+          "description": "`provider/id`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "ConfigureResult": {
+      "description": "The session's model and thinking level after `agents.configure` (the\nharness may clamp the level to the model).",
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ModelsResult": {
+      "description": "`agents.models` result: what `agents.configure` can pick from.",
+      "type": "object",
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelInfo"
+          }
+        },
+        "thinkingLevels": {
+          "description": "Thinking levels the current model accepts.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "models",
+        "thinkingLevels"
+      ]
+    },
+    "ModelInfo": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "description": "Supports thinking levels.",
+          "type": "boolean"
+        },
+        "contextWindow": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "provider",
+        "id",
+        "reasoning"
       ]
     }
   }

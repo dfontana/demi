@@ -36,6 +36,10 @@ string_id!(
     /// An inbox request id assigned by demid (not the harness's native id).
     RequestId
 );
+string_id!(
+    /// A result-delivery row id assigned by demid (DESIGN §5 Result delivery).
+    DeliveryId
+);
 
 /// Milliseconds since the Unix epoch.
 #[derive(

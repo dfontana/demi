@@ -10,15 +10,24 @@ pub use agent_client_protocol_schema::v1 as acp;
 
 pub mod agent;
 pub mod attach;
+pub mod control;
 pub mod daemon;
+pub mod delivery;
 pub mod event;
 pub mod history;
 pub mod ids;
 pub mod interaction;
 pub mod meta;
+pub mod profile;
 pub mod schema;
 pub mod transcript;
+pub mod ts;
 pub mod workspace;
 
 /// Bumped on any incompatible change to the daemon API or these types.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// For `skip_serializing_if` on `bool` flags that default to false.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !value
+}
