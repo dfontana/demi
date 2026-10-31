@@ -22,18 +22,89 @@ pub struct ProfileStore {
     directory: PathBuf,
 }
 
+/// Pi's agent directory, resolved like Pi 1.4's `getAgentDir()`.
 pub fn agent_dir_from_env() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("PI_CODING_AGENT_DIR") {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            return Ok(path);
-        }
-        return std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .map_err(|error| format!("Pi agent directory: {error}"));
+    let home = || {
+        Xdg::new()
+            .map(|xdg| xdg.home_dir().to_owned())
+            .map_err(|error| format!("Pi agent directory: {error}"))
+    };
+    let cwd = || std::env::current_dir().map_err(|error| format!("Pi agent directory: {error}"));
+    resolve_agent_dir(std::env::var_os("PI_CODING_AGENT_DIR"), home, cwd)
+}
+
+/// Pi 1.4 (`config.js` `getAgentDir` → `utils/paths.js` `normalizePath`):
+/// an unset or empty `PI_CODING_AGENT_DIR` means `~/.pi/agent`; exactly `~`
+/// is HOME and a leading `~/` is joined to HOME (`~user` is not expanded);
+/// a `file://` URL becomes its path; anything else is used as given. Pi
+/// resolves a remaining relative path against its own process cwd. Demi
+/// anchors it once to the daemon's cwd and passes the absolute result to
+/// every launch, so profiles, the MCP catalog and the child Pi share a root.
+fn resolve_agent_dir(
+    value: Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Result<PathBuf, String>,
+    cwd: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(home()?.join(".pi/agent"));
+    };
+    let bytes = value.as_bytes();
+    let path = if bytes == b"~" {
+        home()?
+    } else if let Some(rest) = bytes.strip_prefix(b"~/") {
+        home()?.join(std::ffi::OsStr::from_bytes(rest))
+    } else if let Some(url) = bytes.strip_prefix(b"file://") {
+        PathBuf::from(std::ffi::OsString::from_vec(
+            file_url_path(url).ok_or_else(|| {
+                format!(
+                    "Pi agent directory: unsupported file URL in PI_CODING_AGENT_DIR: {}",
+                    value.to_string_lossy()
+                )
+            })?,
+        ))
+    } else {
+        PathBuf::from(value)
+    };
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(cwd()?.join(path))
     }
-    let xdg = Xdg::new().map_err(|error| format!("Pi agent directory: {error}"))?;
-    Ok(xdg.home_dir().join(".pi/agent"))
+}
+
+/// The path of a local `file://` URL (after the scheme), percent-decoded as
+/// Node's `fileURLToPath` does on POSIX: the host must be empty or
+/// `localhost`, and an encoded `/` is refused.
+fn file_url_path(rest: &[u8]) -> Option<Vec<u8>> {
+    let path = rest
+        .strip_prefix(b"localhost")
+        .filter(|path| path.starts_with(b"/"))
+        .unwrap_or(rest);
+    if !path.starts_with(b"/") {
+        return None;
+    }
+    let path = path
+        .split(|byte| *byte == b'?' || *byte == b'#')
+        .next()
+        .unwrap_or_default();
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut index = 0;
+    while index < path.len() {
+        if path[index] == b'%' {
+            let hex = std::str::from_utf8(path.get(index + 1..index + 3)?).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if byte == b'/' {
+                return None;
+            }
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(path[index]);
+            index += 1;
+        }
+    }
+    Some(decoded)
 }
 
 impl ProfileStore {
@@ -322,7 +393,57 @@ fn parse_scalar(value: &str) -> Result<String, String> {
         return serde_json::from_str::<String>(value)
             .map_err(|error| format!("invalid quoted string: {error}"));
     }
+    if let Some(kind) = yaml_core_non_string(value) {
+        return Err(format!(
+            "expected a string, found YAML {kind} `{value}` (quote it to use it as a string)"
+        ));
+    }
     Ok(value.to_owned())
+}
+
+/// Plain scalars that a YAML 1.2 core-schema parser (Pi's `yaml` package,
+/// used by `parseFrontmatter`) resolves to a boolean or number rather than a
+/// string. Quoted forms remain strings.
+fn yaml_core_non_string(value: &str) -> Option<&'static str> {
+    if matches!(
+        value,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) {
+        return Some("boolean");
+    }
+    let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+    if let Some(octal) = value.strip_prefix("0o")
+        && digits(octal, 8)
+    {
+        return Some("number");
+    }
+    if let Some(hex) = value.strip_prefix("0x")
+        && digits(hex, 16)
+    {
+        return Some("number");
+    }
+    if matches!(value, ".nan" | ".NaN" | ".NAN") {
+        return Some("number");
+    }
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
+        return Some("number");
+    }
+    // [0-9]+ | [0-9]+.[0-9]* | .[0-9]+, optionally followed by [eE][-+]?[0-9]+
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(index) => (&unsigned[..index], Some(&unsigned[index + 1..])),
+        None => (unsigned, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        None => digits(mantissa, 10),
+        Some((whole, fraction)) => {
+            (digits(whole, 10) && (fraction.is_empty() || digits(fraction, 10)))
+                || (whole.is_empty() && digits(fraction, 10))
+        }
+    };
+    let exponent_ok = exponent
+        .is_none_or(|exponent| digits(exponent.strip_prefix(['-', '+']).unwrap_or(exponent), 10));
+    (mantissa_ok && exponent_ok).then_some("number")
 }
 
 fn split_flow(value: &str) -> Result<Vec<String>, String> {
@@ -541,6 +662,110 @@ mod tests {
                 .contains("cannot mix")
         );
         assert!(validate_tool_selection("+codemode,-write").is_ok());
+    }
+
+    /// Pi's `yaml` core schema types these plain scalars as booleans or
+    /// numbers; the owner's subagent loader rejects them for string fields.
+    #[test]
+    fn unquoted_yaml_booleans_and_numbers_are_not_strings() {
+        for (frontmatter, found) in [
+            ("name: true", "boolean `true`"),
+            ("name: bad\ndescription: 42", "number `42`"),
+            ("name: bad\nmodel: false", "boolean `false`"),
+            ("name: bad\nmodel: FALSE", "boolean `FALSE`"),
+            ("name: bad\ntools: [read, 42]", "number `42`"),
+            ("name: bad\ntools:\n  - read\n  - True", "boolean `True`"),
+            ("name: bad\nmcp: [linear, 0x1F]", "number `0x1F`"),
+            ("name: bad\ndescription: -1.5e3", "number `-1.5e3`"),
+            ("name: bad\ndescription: .5", "number `.5`"),
+            ("name: bad\ndescription: 1.", "number `1.`"),
+            ("name: bad\ndescription: 0o17", "number `0o17`"),
+            ("name: bad\ndescription: -.inf", "number `-.inf`"),
+            ("name: bad\ndescription: .NaN", "number `.NaN`"),
+        ] {
+            let error = parse_profile(Path::new("bad.md"), &format!("---\n{frontmatter}\n---\n"))
+                .unwrap_err();
+            assert!(
+                error.contains("expected a string") && error.contains(found),
+                "{frontmatter}: {error}"
+            );
+        }
+        // Quoted forms and plain scalars Pi's YAML reads as strings stay valid.
+        let profile = parse_profile(
+            Path::new("ok.md"),
+            "---\nname: '42'\ndescription: \"true\"\nmodel: claude-3.5\ntools: ['1', \"false\", yes, 4o, 1_000, 12:30, tRue, 0b1]\n---\n",
+        )
+        .unwrap();
+        assert_eq!(profile.summary.name, "42");
+        assert_eq!(profile.summary.description.as_deref(), Some("true"));
+        assert_eq!(profile.summary.model.as_deref(), Some("claude-3.5"));
+        assert_eq!(
+            profile.summary.tools.unwrap(),
+            ["1", "false", "yes", "4o", "1_000", "12:30", "tRue", "0b1"]
+        );
+        // A comma-separated string is one YAML string, as in the owner's loader.
+        let profile =
+            parse_profile(Path::new("ok.md"), "---\nname: ok\ntools: read, 42\n---\n").unwrap();
+        assert_eq!(profile.summary.tools.unwrap(), ["read", "42"]);
+        // The rejection is per file, not fatal to the list.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good.md"), "---\nname: good\n---\n").unwrap();
+        std::fs::write(dir.path().join("typed.md"), "---\nname: true\n---\n").unwrap();
+        let listed = ProfileStore::new(dir.path().to_owned()).list();
+        assert_eq!(listed.profiles.len(), 1);
+        assert_eq!(listed.errors.len(), 1);
+        assert!(listed.errors[0].source.ends_with("typed.md"));
+    }
+
+    #[test]
+    fn agent_dir_follows_pi_get_agent_dir() {
+        let home = PathBuf::from("/tmp/demi-test-home");
+        let cwd = PathBuf::from("/tmp/demi-test-cwd");
+        let resolve = |value: Option<&str>| {
+            resolve_agent_dir(
+                value.map(std::ffi::OsString::from),
+                || Ok(home.clone()),
+                || Ok(cwd.clone()),
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve(None), home.join(".pi/agent"));
+        assert_eq!(resolve(Some("")), home.join(".pi/agent"), "empty is unset");
+        assert_eq!(resolve(Some("~")), home);
+        assert_eq!(resolve(Some("~/custom")), home.join("custom"));
+        assert_eq!(resolve(Some("/abs/agent")), PathBuf::from("/abs/agent"));
+        assert_eq!(resolve(Some("rel/agent")), cwd.join("rel/agent"));
+        assert_eq!(
+            resolve(Some("~other/agent")),
+            cwd.join("~other/agent"),
+            "Pi does not expand ~user"
+        );
+        assert_eq!(
+            resolve(Some("file:///abs/my%20agent")),
+            PathBuf::from("/abs/my agent")
+        );
+        assert_eq!(
+            resolve(Some("file://localhost/abs/agent")),
+            PathBuf::from("/abs/agent")
+        );
+        assert!(
+            resolve_agent_dir(
+                Some("file://host/abs".into()),
+                || Ok(home.clone()),
+                || Ok(cwd.clone())
+            )
+            .is_err()
+        );
+        // Neither HOME nor cwd is consulted when the value does not need it.
+        assert_eq!(
+            resolve_agent_dir(
+                Some("/abs".into()),
+                || Err("no home".into()),
+                || Err("no cwd".into())
+            )
+            .unwrap(),
+            PathBuf::from("/abs")
+        );
     }
 
     #[test]

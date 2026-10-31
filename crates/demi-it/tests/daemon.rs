@@ -478,6 +478,8 @@ struct World {
     tmp: TempDir,
     daemon: Option<Child>,
     starts: u32,
+    /// Extra environment for every daemon and client command.
+    extra_env: Vec<(String, String)>,
 }
 
 impl World {
@@ -495,6 +497,7 @@ impl World {
             tmp,
             daemon: None,
             starts: 0,
+            extra_env: Vec::new(),
         }
     }
 
@@ -520,6 +523,7 @@ impl World {
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
             .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
             .env("DEMI_FAKE_COMPACT_DELAY_MS", "300");
+        c.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
     }
 
     fn limits(&self, running: u32, writers: u32) {
@@ -921,6 +925,79 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     );
     assert_eq!(arg("--mcp"), "linear");
     assert_eq!(arg("--append-system-prompt"), prompt_path);
+}
+
+/// `PI_CODING_AGENT_DIR` follows Pi's `getAgentDir()`: a leading `~/` is
+/// HOME-relative and an empty value means the default. The one resolved root
+/// feeds profiles, the MCP catalog, the owner addendum and the launch env.
+#[test]
+fn pi_agent_dir_tilde_and_empty_follow_pi_for_profiles_catalog_and_launch_env() {
+    for (value, root) in [("~/custom", "home/custom"), ("", "home/.pi/agent")] {
+        let mut world = World::new();
+        world
+            .extra_env
+            .push(("PI_CODING_AGENT_DIR".into(), value.into()));
+        let agent_dir = world.path(root);
+        fs::create_dir_all(agent_dir.join("agents")).unwrap();
+        fs::write(
+            agent_dir.join("agents/scout.md"),
+            "---\nname: scout\n---\nScout addendum.",
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"mcpServers":{"global":{"command":"global-server"}}}"#,
+        )
+        .unwrap();
+        fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner addendum.").unwrap();
+        // Record the agent directory each Pi launch receives, then run the fake.
+        let script = r#"printf '%s\n' "$PI_CODING_AGENT_DIR" >> "$HOME/pi-agent-dirs"; exec "$0" fake-pi "$@""#;
+        world.start_with_pi(json!(["sh", "-c", script, BIN]));
+        let mut client = world.client();
+
+        let listed = client.ok("profiles.list", json!({}));
+        assert_eq!(
+            listed["profiles"].as_array().unwrap().len(),
+            1,
+            "{value:?}: {listed}"
+        );
+        assert_eq!(
+            listed["profiles"][0]["source"],
+            agent_dir.join("agents/scout.md").to_string_lossy().as_ref()
+        );
+        let catalog = client.ok("mcp.catalog", json!({"cwd": world.path("work")}));
+        assert_eq!(catalog[0]["name"], "global", "{value:?}: {catalog}");
+        assert_eq!(
+            catalog[0]["source"],
+            agent_dir.join("mcp.json").to_string_lossy().as_ref()
+        );
+
+        let spawned = client.ok(
+            "agents.spawn",
+            json!({"task": "hello", "role": "worker", "cwd": world.path("work"), "profile": "scout"}),
+        );
+        let id = spawned["id"].as_str().unwrap();
+        client.idle(id);
+        let launched = fs::read_to_string(world.path("home/pi-agent-dirs")).unwrap();
+        assert_eq!(
+            launched.lines().collect::<Vec<_>>(),
+            [agent_dir.to_string_lossy().as_ref()],
+            "{value:?}"
+        );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.1.json")).unwrap())
+                .unwrap();
+        let argv = manifest["argv"].as_array().unwrap();
+        let prompt = argv
+            .windows(2)
+            .find(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str().unwrap().to_owned())
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(prompt).unwrap(),
+            "Owner addendum.\n\nScout addendum."
+        );
+    }
 }
 
 #[test]
