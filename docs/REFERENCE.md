@@ -115,6 +115,7 @@ What M2's bridge, profiles and slash commands rely on; from `docs/{extensions,cl
 - `registerFlag(name, {type: "boolean"|"string", default?, description?})` and `getFlag(name)`: long options only.
 - `registerCommand(name, {description?, getArgumentCompletions?, handler(args, ctx)})` lists the command in `get_commands` with `source:"extension"`.
 - Events (`pi.on`): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}`; `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}`, also on stdin EOF (`dispose()`), SIGTERM and SIGHUP; `agent_end{messages}`; `agent_settled{aborted}`; `before_agent_start`, `turn_end`, `tool_call`, `input` and more.
+- `before_agent_start` exposes mutable `systemPromptOptions` with structured `sections`; in-place section changes are seen by later handlers. Returning `systemPrompt` or setting `forceSystemPrompt` replaces the whole prompt, so Demi's director extension adds a section instead. Static check only (Pi 1.4.0 `docs/extensions.md`, `dist/core/extensions/types.d.ts`); no live run.
 - `ctx`: `mode` (`tui|rpc|json|print`), `hasUI`, `cwd`, `sessionManager.getSessionFile()`, `isIdle()`, `getContextUsage()`, `compact()`, `shutdown()`.
 
 **CLI flags**

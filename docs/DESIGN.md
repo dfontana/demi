@@ -148,13 +148,14 @@ M1 is the human-driven subset: the owner dispatches with `demi dispatch`, answer
     launch.<n>.json                                     argv, env keys (no secret values), cwd
     attach.<lease>.exit                                 per attach lease (§8)
     mcp.json                                            generated Claude MCP config (M4)
+~/.local/share/demi/director/                           global director cwd; shared, no workspace (Q39)
 ~/.local/share/demi/pi-sessions/<agent-id>/             Pi --session-dir; never deleted (Default T)
-~/.local/share/demi/bridge/<sha256>/                    embedded Pi extension sources (M2-03)
-  index.ts  client.ts  protocol.ts                      files 0600; install dir 0700
+~/.local/share/demi/bridge/<sha256>/                    embedded Pi extension sources (M2-03/06)
+  index.ts  client.ts  protocol.ts  tools.ts  director-prompt.ts  files 0600; install dir 0700
 ~/.local/share/demi/workspaces/<repo-slug>/<ws-id>/     isolated workspaces
 ```
 
-Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Default X). Demi records a `SessionRef` per agent and passes it on every launch; for Pi it picks `pi-sessions/<id>/<id>.jsonl` before spawn. Claude session files stay where Claude keeps them. The Pi adapter embeds `index.ts`, `client.ts` and generated `protocol.ts`, hashes their names and contents with SHA-256, and installs them atomically under `data/bridge/<sha256>/` with 0700 directories and 0600 files. It verifies every source before constructing argv; a write or verification error fails the launch with its path and reason. Old content-addressed directories are left in place. This is internal app data, not a Pi resource install: `~/.pi` and plain `pi` are untouched.
+Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Default X). The global director's cwd is `data/director/` (`~/.local/share/demi/director/` by default), created as a private Demi-owned directory and used in shared mode without a workspace. Demi records a `SessionRef` per agent and passes it on every launch; for Pi it picks `pi-sessions/<id>/<id>.jsonl` before spawn. Claude session files stay where Claude keeps them. The Pi adapter embeds `index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts` and `director-prompt.ts`, hashes their names and contents with SHA-256, and installs them atomically under `data/bridge/<sha256>/` with 0700 directories and 0600 files. The role-aware director extension adds a structured system-prompt section without replacing Pi's discovered `APPEND_SYSTEM.md`. It verifies every source before constructing argv; a write or verification error fails the launch with its path and reason. Old content-addressed directories are left in place. This is internal app data, not a Pi resource install: `~/.pi` and plain `pi` are untouched.
 
 **Lifecycles**
 - **Spawn:** (1) insert the agent row (`starting`) with its precomputed `SessionRef` and the launch row; (2) prepare the workspace; (3) write `launch.<n>.json`; (4) start the shim with `Harness::argv` (which also creates the Pi session dir) plus Demi's identity env (§5) and wait for `ready`; (5) send the task; (6) `running`. The planned handshake step (Pi `get_state`; Claude `initialize`, with capabilities from the first `system/init`) is not built: M1 sends the task straight after `ready`. Spawn is asynchronous: a workspace or launch failure leaves the agent `failed` (run status `idle`) after `demi dispatch` already printed success. `demi ls` shows STATUS `failed` with the reason under the table, `ls --json` has it in the row, the TUI tree shows `failed: <first line>` and its header `failed`, and `demid.log` has it. `send`/`resume` relaunch a failed agent if its workspace allows; attach refuses it (§8). The client that starts the daemon passes its environment and cwd to every later shim, as tmux does. A Pi session file appears only when the first prompt's user message completes, so park, hydrate and attach treat a missing file as an empty transcript.
@@ -166,7 +167,7 @@ Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Defau
   3. If it was idle, only relaunch; it stays `idle`.
 
   `send` to an `interrupted` mid-turn agent relaunches it with the resume message ahead of the text in the same prompt, so `send` and `resume` never differ. A Pi `Stopped{RateLimited}` outcome is also a manual continuation: `resume` or `send` relaunches it with the same re-check-before-repeating message, preserving the mid-turn intent even though Pi already settled the failed turn. Rate limits never resume or queue automatically. `send` also relaunches user-stopped and failed agents. `stop` on an agent that isn't running changes nothing, except `stop --kill` on a parked agent, which marks it `Stopped{User}`. The CLI prints the actual state.
-- **Park** (`demi stop`, TUI `space s`): settle or interrupt; cancel open requests (Pi: `extension_ui_response{id, cancelled:true}` per dialog, its only cancel; Claude: `interrupt`); close stdin; the shim reaps the child; the agent is `parked` and keeps its `SessionRef`. The next `send` relaunches it. Parking is for memory only; Pi doesn't warm caches while idle by default (S3). **M2:** idle workers park after 20 minutes, directors never (Q29). **Kill** (`stop --kill`, TUI `space x` + `y`) ends the process as `Stopped{User}`.
+- **Park** (`demi stop`, TUI `space s`): settle or interrupt; cancel open requests (Pi: `extension_ui_response{id, cancelled:true}` per dialog, its only cancel; Claude: `interrupt`); close stdin; the shim reaps the child; the worker is `parked` and keeps its `SessionRef`. The next `send` relaunches it. Directors cannot be parked: manual park is refused, and releasing an attached director stops it rather than marking it parked. Parking is for memory only; Pi doesn't warm caches while idle by default (S3). **M2:** idle workers park after 20 minutes, directors never (Q29). **Kill** (`stop --kill`, TUI `space x` + `y`) ends the process as `Stopped{User}`.
 - **Failure semantics:** a crash mid-turn is lost work, not corrupt state. There is no effect ledger or exactly-once machinery; tool side effects are the harness's business.
 
 ## 5. Daemon API
@@ -179,7 +180,9 @@ hello(client, protocolVersion) -> DaemonInfo
 daemon.status() -> {agents, running, pid, uptimeMs}
 daemon.shutdown()                                        // the daemon exits; shims keep running
 agents.list() -> [AgentRow]   agents.get(id) -> {row, requests}
-agents.spawn(SpawnSpec) -> {id, name}                    // returns at once; lifecycle starting
+director.ensure() -> {id, name}                         // one global idle director, idempotent
+ director.new() -> {id, name}                            // replace an idle director, retaining history/children
+agents.spawn(SpawnSpec) -> {id, name}                    // returns at once; lifecycle starting; clients cannot create Role::Director
 agents.send(id, text, mode: auto|steer|follow_up) -> {disposition}   // auto: steer if busy, else a new turn
 agents.interrupt(id) -> {cleared: [text]}               // the cleared queue (§6 Interrupt)
 agents.stop(id, mode: park|kill)   agents.resume(id)
@@ -210,7 +213,7 @@ agents.compact(id, instructions?) -> {tokensBefore?, estimatedTokensAfter?}     
 agents.configure(id, model?, thinking?) -> {model?, thinking?}                          // M2-15
 agents.models(id) -> {models: [{provider, id, name?, reasoning, contextWindow?}], thinkingLevels}   // M2-15
 ```
-A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}`; `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) and director rows (M2-06) were already in the types; nothing produces them yet.
+A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}`; `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) is already in the types; `director.ensure` and `director.new` produce the single global director row (M2-06).
 
 **Target API not yet served** (unscheduled unless a milestone is named): `agents.list(filter?)`; `agents.get(id) -> AgentDetail` (row + profile + launch + workspace + open requests); `agents.send(…, images?)`; `agents.interrupt(id, cancel_queued?)` (Claude, M4); `agents.configure(…, mcp?: [name])`; `events.subscribe(…, kinds?)` and `events.unsubscribe(subscription_id)`; `attach.begin(id, if_busy: wait|interrupt)`, the target form of today's `force`; `workspaces.list(repo?)`; `daemon.shutdown(park)` and `shims`/`rss?` in `daemon.status`.
 
@@ -239,7 +242,7 @@ struct AgentRow {
 }
 ```
 
-**Agent environment** (headless and attached launches): `DEMI_AGENT_ID`, `DEMI_PARENT_ID`, `DEMI_DEPTH`, `DEMI_SOCKET`, `DEMI_RUNTIME_DIR`, and `DEMI_HEADLESS=1` on headless launches only (read only by `demi-bridge`; other extensions get no Demi code, Q12). `DEMI_PARENT_ID` and `DEMI_HEADLESS` are set to empty strings when they don't apply, so inherited values can't leak; the attached launch removes `DEMI_HEADLESS`. The bridge and inherited `demi` CLI use `DEMI_AGENT_ID` only when connecting to the exact Demi socket, then demid derives child parent/depth from the connection identity; no registration is needed. The generated Claude `mcp.json` sets these explicitly in the `demi` server's `env`. Claude launches (M4) first strip every inherited `CLAUDE*` variable, or the child stops saving its transcript (Default U, REFERENCE).
+**Agent environment** (headless and attached launches): `DEMI_AGENT_ID`, `DEMI_ROLE=director|worker`, `DEMI_PARENT_ID`, `DEMI_DEPTH`, `DEMI_SOCKET`, `DEMI_RUNTIME_DIR`, and `DEMI_HEADLESS=1` on headless launches only (read only by `demi-bridge`; other extensions get no Demi code, Q12). `DEMI_PARENT_ID` and `DEMI_HEADLESS` are set to empty strings when they don't apply, so inherited values can't leak; the attached launch removes `DEMI_HEADLESS`. The bridge and inherited `demi` CLI use `DEMI_AGENT_ID` only when connecting to the exact Demi socket, then demid derives child parent/depth from the connection identity; no registration is needed. The generated Claude `mcp.json` sets these explicitly in the `demi` server's `env`. Claude launches (M4) first strip every inherited `CLAUDE*` variable, or the child stops saving its transcript (Default U, REFERENCE).
 
 **Registry** (SQLite, WAL; `meta.schema_version` 1; an unknown version means a fresh database: no migrations, the old file renamed aside, never deleted). Built (`demi-daemon/src/registry.rs`):
 
@@ -497,7 +500,7 @@ MCP OAuth is per harness, and a first use opens a browser on the daemon host; De
 
 | Role | Description |
 |---|---|
-| Director | **One global director** (Default D): the agent you always talk to; `demi` opens it. It runs in `~/.local/share/demi/director/`, shared mode with no workspace, and dispatches workers with an explicit `cwd` (Q39). An ordinary agent (Pi by default) with the dispatch tools and a short director prompt. When its context fills, start a fresh director session; the role and all agents carry over. |
+| Director | **One global director** (Default D): the agent you always talk to; the TUI ensures it exists and selects it on startup. It runs in `~/.local/share/demi/director/`, shared mode with no workspace, and dispatches workers with an explicit absolute `cwd` (Q39). An ordinary agent (Pi by default) with the dispatch tools and an embedded Pi system-prompt section; the owner's `APPEND_SYSTEM.md` remains in effect. When its context fills, `demi director new` replaces the session only after confirming it is idle and unattached; the old row/session remain, and children are reparented atomically to the new director. If the registry contains multiple directors, ensure/replace refuses instead of selecting or creating another. Directors cannot be parked; explicit kill is supported. |
 | Worker | Any agent started by a director, another agent or the human. Every agent has the dispatch tools and may spawn subagents up to `max_depth` 2 below the director (Default E); their results and requests go to that parent. |
 | Human | Can do everything a director can, from the TUI or CLI. |
 
@@ -528,7 +531,7 @@ M2-04's current Pi surface is `dispatch(task,name?,cwd?,workspace?,model?,thinki
 
 **Limits** (Default C, Q29): `max_depth` (built, default 2), `max_running`, global and per provider account (a Claude subscription window is shared); `max_per_repo` writers. At the latter limits `dispatch` queues the agent (`queued`) unless `no_queue`. Planned defaults: 8 global, 4 per Claude account, 3 writers per repo (machines have ≥24 GB RAM).
 
-**Director context hygiene.** Results are capped and rows terse; a director gets a worker transcript only via `result full`. The director prompt says: parallelize independent work, prefer shared read-only scouts, answer what it can and escalate the rest concisely, never merge into trunk.
+**Director context hygiene.** Results are capped and rows terse; a director gets a worker transcript only via `result full`. The Pi director prompt says: parallelize independent work, prefer shared read-only scouts, use explicit absolute cwd values, answer what it can and escalate the rest concisely, ignore duplicate `(worker id, turn)` results, and never merge into trunk.
 
 ## 12. TUI
 
@@ -580,7 +583,7 @@ Each milestone ends in something the owner can dogfood.
 
 **M1: Pi core, human-driven.** Built ([M1.md](M1.md)): shim, demid (registry, push, park/resume, restart reconcile, history, retention), the Pi adapter, jj create/diff/forget, the CLI, TUI v1 and the inline attach lease. No bridge and no Pi extension. Verified only against the fake harness and fake zmx on Linux; no CI (Round 7). *Exit:* the owner runs three Pi workers in three jj workspaces, closes and reopens the terminal, answers a question, attaches, and merges one by hand ([DOGFOOD.md](DOGFOOD.md)): passed on Linux 2026-10-30 (Pi 1.4.0). The real-Mac check (Q28) is deferred: the owner runs it whenever they have the Mac, independent of milestones (Q42).
 
-**M2: Directors** (tickets in [M2.md](M2.md); in progress; M2-01–04 and M2-13 built; M2-02 reviews passed; M2-03 independent adversarial and user-journey review passed with no P1/P2 after its P3 fix; M2-04 and M2-13 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; M2-13 adds Pi rate-limit stop and manual continuation. Later tickets add result push, profiles, MCP scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
+**M2: Directors** (tickets in [M2.md](M2.md); in progress; M2-01–04, M2-06 and M2-13 implemented; M2-02 reviews passed; M2-03 independent adversarial and user-journey review passed with no P1/P2 after its P3 fix; M2-04, M2-06 and M2-13 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; M2-06 creates the global idle director, preserves history when replacing idle sessions, and selects/marks it in the TUI; M2-13 adds Pi rate-limit stop and manual continuation. Later tickets add result push, profiles, MCP scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
 
 **M3: Review.** Conflict surfacing, stale handling, git-only repos, hunk integration, kitty shortcuts, terminal and editor in the workspace.
 

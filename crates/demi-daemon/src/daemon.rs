@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
-use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec};
+use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
@@ -18,7 +18,7 @@ use demi_protocol::ids::AgentId;
 use demi_protocol::meta::Origin;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
@@ -89,6 +89,8 @@ pub struct Daemon {
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
     agents: Mutex<HashMap<AgentId, Handle>>,
+    /// Serializes global director ensure/replace operations in one daemon.
+    director_lock: AsyncMutex<()>,
     pub started: Instant,
 }
 
@@ -138,6 +140,9 @@ impl Daemon {
             .reg
             .agent(id)?
             .ok_or_else(|| format!("unknown agent {id}"))?;
+        if rec.role == Role::Director {
+            return Err("the global director cannot be removed; use `demi director new` to preserve its history".into());
+        }
         if crate::history::protected(self, id)?
             || matches!(
                 rec.lifecycle,
@@ -259,12 +264,104 @@ impl Daemon {
         }
     }
 
+    /// Ensure the single global director exists. Concurrent TUI startups
+    /// serialize here and all receive the same agent.
+    pub async fn ensure_director(self: &Arc<Self>) -> Result<SpawnResult> {
+        let _guard = self.director_lock.lock().await;
+        let directors: Vec<_> = self
+            .reg
+            .agents()?
+            .into_iter()
+            .filter(|agent| agent.role == Role::Director)
+            .collect();
+        match directors.as_slice() {
+            [director] => Ok(SpawnResult {
+                id: director.id.clone(),
+                name: director.name.clone(),
+            }),
+            [] => self.spawn_director(None),
+            _ => Err("multiple global directors exist; refusing to create another".into()),
+        }
+    }
+
+    /// Start a fresh director session. Children are reassigned by the registry
+    /// transaction while the retired director's row and harness session remain.
+    pub async fn new_director(self: &Arc<Self>) -> Result<SpawnResult> {
+        let _guard = self.director_lock.lock().await;
+        let directors: Vec<_> = self
+            .reg
+            .agents()?
+            .into_iter()
+            .filter(|agent| agent.role == Role::Director)
+            .collect();
+        match directors.as_slice() {
+            [] => self.spawn_director(None),
+            [director] => {
+                self.retire_director(&director.id).await?;
+                let spawned = self.spawn_director(Some(&director.id))?;
+                for agent in self.reg.agents()? {
+                    if agent.id == director.id || agent.parent_id.as_ref() == Some(&spawned.id) {
+                        self.publish_row(&agent.id);
+                    }
+                }
+                Ok(spawned)
+            }
+            _ => Err(
+                "multiple global directors exist; refusing to replace an ambiguous director".into(),
+            ),
+        }
+    }
+
+    async fn retire_director(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        let handle = self.handle(id)?;
+        let (reply, result) = oneshot::channel();
+        handle
+            .tx
+            .send(agent::Cmd::RetireDirector { reply })
+            .map_err(|_| "director task ended".to_owned())?;
+        result.await.map_err(|_| "director task ended".to_owned())?
+    }
+
+    fn spawn_director(self: &Arc<Self>, replacing: Option<&AgentId>) -> Result<SpawnResult> {
+        let cwd = self.cfg.paths.data.join("director");
+        private_dirs(&cwd)?;
+        let spec = SpawnSpec {
+            task: None,
+            name: Some("director".into()),
+            role: Role::Director,
+            parent_id: None,
+            origin: None,
+            profile: None,
+            harness: None,
+            model: None,
+            thinking: None,
+            tools: None,
+            cwd,
+            workspace: Some(WorkspaceReq::Shared),
+            mcp: None,
+            env: Default::default(),
+            limits: None,
+        };
+        self.spawn_internal(spec, None, true, Some(AgentId(ulid())), replacing.cloned())
+    }
+
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub fn spawn(
         self: &Arc<Self>,
+        spec: SpawnSpec,
+        caller_id: Option<&AgentId>,
+    ) -> Result<SpawnResult> {
+        self.spawn_internal(spec, caller_id, false, None, None)
+    }
+
+    fn spawn_internal(
+        self: &Arc<Self>,
         mut spec: SpawnSpec,
         caller_id: Option<&AgentId>,
+        allow_director: bool,
+        id: Option<AgentId>,
+        replacing: Option<AgentId>,
     ) -> Result<SpawnResult> {
         // Refused rather than silently ignored until they are built.
         for (field, set) in [
@@ -295,6 +392,12 @@ impl Daemon {
             }
             None => (None, Origin::Human),
         };
+        if spec.role == Role::Director && !allow_director {
+            return Err("the global director is managed by `demi` and `demi director new`".into());
+        }
+        if allow_director && spec.role != Role::Director {
+            return Err("internal director spawn requires Role::Director".into());
+        }
         if caller_id.is_some() && spec.role == Role::Director {
             return Err("an agent cannot dispatch another director".into());
         }
@@ -329,7 +432,7 @@ impl Daemon {
                 self.cfg.max_depth
             ));
         }
-        let id = AgentId(ulid());
+        let id = id.unwrap_or_else(|| AgentId(ulid()));
         let name = match &spec.name {
             Some(n) => n.clone(),
             None => self.reg.next_name()?,
@@ -354,7 +457,11 @@ impl Daemon {
             spec: spec.clone(),
             created_at: now(),
         };
-        self.reg.insert_agent(&rec)?;
+        if let Some(previous) = replacing {
+            self.reg.replace_director(&previous, &rec)?;
+        } else {
+            self.reg.insert_agent(&rec)?;
+        }
         let handle = agent::start(self.clone(), id.clone(), Boot::New { task: spec.task });
         self.agents.lock().unwrap().insert(id.clone(), handle);
         self.publish_row(&id);
@@ -508,6 +615,7 @@ pub fn run(cfg: Config) -> Result<()> {
             reg,
             bus: broadcast::channel(4096).0,
             agents: Mutex::new(HashMap::new()),
+            director_lock: AsyncMutex::new(()),
             started: Instant::now(),
         });
         d.reconcile()?;
@@ -623,6 +731,7 @@ mod history_tests {
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
+            director_lock: AsyncMutex::new(()),
             started: Instant::now(),
         })
     }

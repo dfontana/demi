@@ -2,6 +2,15 @@
 
 Two runs, in this order: the Linux dogfood run, then the real-Mac check (Q28), last, before M1 exit. Both use your real Pi and credentials, so only you may choose to run them. This checklist is not authorization for extra live calls or fixture recording; do not capture or commit fixtures as part of these checks. Note anything surprising in the log at the bottom (or tell Claude) as you go; a confusing moment is a finding even if nothing broke.
 
+## M2 global director smoke (owner-only; not run by implementation)
+
+This is separate from the M2-14 `/vibe` retirement checklist below. Use a disposable repository and the owner's normal Pi setup; the director has no initial task and lives at `$XDG_DATA_HOME/demi/director/` in shared mode. It must dispatch with an explicit `cwd` because its own cwd is not the project. Do not replace the director while attached, busy, or holding an open question; `demi director new` must refuse without creating a second one. Once idle and returned to Demi, `demi director new` starts a fresh session, keeps the old transcript/session, and moves its children to the fresh director. Directors cannot be parked; `demi stop --kill director` is the explicit stop action.
+
+1. Open `demi` twice in separate terminals. Both should show the same single `D director` row; the director is selected on startup, and `g` selects it from another row. Send a small prompt and verify the real Pi response appears in Demi.
+2. Ask it to dispatch one read-only scout and one isolated writer in parallel, each with an explicit absolute `cwd`; verify child attribution. After M2-05 is integrated, verify worker results reach the director. After M2-07 is integrated, exercise a worker question, answer confidently from the director when appropriate, and otherwise escalate enough context for the owner.
+3. With the director attached or with a turn/question open, run `demi director new` and verify the refusal leaves the existing director and session untouched. Return to Demi and let it settle; run `demi director new` again. Verify there is one active `director`, its child rows point to the new id, and `demi show <old-id>` still reads the retired transcript.
+4. Confirm the prompt composes with (and does not replace) the owner's `APPEND_SYSTEM.md`. Do not use this manual check to authorize profile, MCP, result-push, or other work not yet implemented.
+
 ## Setup (both machines)
 
 - `pi` 1.2.0, `zmx` and `jj` on `PATH`. Demi runs `pi` and `zmx` by name; `DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND` (JSON argv arrays) override them.

@@ -470,7 +470,12 @@ impl App {
             .as_ref()
             .is_none_or(|id| !self.agents.iter().any(|r| &r.id == id))
         {
-            self.selected = self.agents.first().map(|r| r.id.clone());
+            self.selected = self
+                .agents
+                .iter()
+                .find(|row| row.role == Role::Director)
+                .or_else(|| self.agents.first())
+                .map(|row| row.id.clone());
         }
         self.sync_editor_agent();
         self.clamp_tree_scroll();
@@ -2544,12 +2549,21 @@ fn tree_row(
     // Identity wins over optional metadata; keep the glyph and question badge
     // alongside it, reducing indentation first when the row is tight.
     let name_width = Line::from(agent.name.as_str()).width();
-    let fixed_width = 4 + requests.as_ref().map_or(0, Span::width);
+    let fixed_width = 6 + requests.as_ref().map_or(0, Span::width);
     let min_name_width = name_width.min(width.saturating_sub(fixed_width)).max(1);
     let indent_width = (agent.depth as usize)
         .saturating_mul(2)
         .min(width.saturating_sub(min_name_width.saturating_add(fixed_width)));
-    let prefix = format!("{}{} ", " ".repeat(indent_width), disclosure);
+    let director_mark = if agent.role == Role::Director {
+        "D"
+    } else {
+        " "
+    };
+    let prefix = format!(
+        "{}{} {director_mark} ",
+        " ".repeat(indent_width),
+        disclosure
+    );
     let full_name = format!("{prefix}{}", agent.name);
     let name_floor = Span::raw(prefix.clone()).width() + min_name_width;
     let meta_budget = width.saturating_sub(name_floor.saturating_add(1));

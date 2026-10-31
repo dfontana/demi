@@ -252,6 +252,95 @@ impl Registry {
         })
     }
 
+    /// Atomically retire the current director, reparent its direct children,
+    /// and insert the next global director without deleting either session.
+    pub fn replace_director(&self, old_id: &AgentId, new: &AgentRecord) -> Result<Vec<AgentId>> {
+        if new.role != Role::Director || new.parent_id.is_some() || new.depth != 0 {
+            return Err("replacement must be a parentless depth-zero director".into());
+        }
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM agents WHERE role = ?1",
+                [to_json(&Role::Director)],
+                |row| row.get(0),
+            )?;
+            if count != 1 {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "expected exactly one director to replace".into(),
+                ));
+            }
+            let mut old = tx.query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [&old_id.0],
+                AgentRecord::from_row,
+            )?;
+            if old.role != Role::Director {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "agent is no longer the global director".into(),
+                ));
+            }
+
+            old.name = format!("director-retired-{}", old.id.0.to_ascii_lowercase());
+            old.role = Role::Worker;
+            old.parent_id = None;
+            old.depth = 1;
+            old.spec.role = Role::Worker;
+            old.spec.parent_id = None;
+            tx.execute(
+                "UPDATE agents SET name = ?1, role = ?2, parent_id = NULL, depth = 1,
+                   spec = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    old.name,
+                    to_json(&old.role),
+                    to_json(&old.spec),
+                    now().0 as i64,
+                    old_id.0,
+                ],
+            )?;
+
+            let children = {
+                let mut statement = tx.prepare("SELECT * FROM agents WHERE parent_id = ?1")?;
+                statement
+                    .query_map([&old_id.0], AgentRecord::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let child_ids = children.iter().map(|child| child.id.clone()).collect();
+            for mut child in children {
+                child.parent_id = Some(new.id.clone());
+                child.depth = 1;
+                child.spec.parent_id = Some(new.id.clone());
+                tx.execute(
+                    "UPDATE agents SET parent_id = ?1, depth = 1, spec = ?2,
+                       updated_at = ?3 WHERE id = ?4",
+                    params![new.id.0, to_json(&child.spec), now().0 as i64, child.id.0],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT INTO agents(id, name, role, parent_id, depth, harness, model, cwd,
+                   workspace_id, session_ref, lifecycle, run_status, last_status_before_interrupt,
+                   usage, spec, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, NULL, 0, ?4, ?5, ?6, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?11, ?11)",
+                params![
+                    new.id.0,
+                    new.name,
+                    to_json(&new.role),
+                    to_json(&new.harness),
+                    new.model,
+                    new.cwd.to_string_lossy(),
+                    to_json(&new.session_ref),
+                    to_json(&new.lifecycle),
+                    to_json(&new.run_status),
+                    to_json(&new.spec),
+                    new.created_at.0 as i64,
+                ],
+            )?;
+            tx.commit()?;
+            Ok(child_ids)
+        })
+    }
+
     pub fn agent(&self, id: &AgentId) -> Result<Option<AgentRecord>> {
         self.with(|c| {
             c.query_row(

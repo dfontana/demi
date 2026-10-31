@@ -2,7 +2,7 @@
 
 A thin Pi extension embedded by `demi-adapters` and installed under the XDG data directory as `demi/bridge/<sha256>/`. Pi loads it only when Demi passes `--extension`; it is not installed in or discovered from `~/.pi`. M2-04 adds four native Pi tools (`dispatch`, `send`, `agents`, `stop`) on top of the lifecycle-scoped daemon RPC client. The extension registers no agent loop or provider client; demid remains the dispatcher.
 
-The extension has no npm dependencies. Pi's host-provided extension API and TypeBox are imported without bundling; runtime code uses only `node:net` and the relative TypeScript sources. `index.ts`, `client.ts`, generated `protocol.ts` and `tools.ts` are embedded and installed together so relative imports resolve. Pi 1.4.0 documents `typebox` as host-provided and its extension loader maps the `typebox` specifier to Pi's own copy.
+The extension has no npm dependencies. Pi's host-provided extension API and TypeBox are imported without bundling; runtime code uses only `node:net` and the relative TypeScript sources. `index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts`, and `director-prompt.ts` are embedded and installed together so relative imports resolve. For `DEMI_ROLE=director`, the extension adds its guidance as a `before_agent_start` system-prompt section; this composes with the owner's `APPEND_SYSTEM.md` instead of replacing it. Pi 1.4.0 documents `typebox` as host-provided and its extension loader maps the `typebox` specifier to Pi's own copy.
 
 `src/protocol.ts` is **generated**; don't edit it. It is produced from `schema/demi-protocol.schema.json` by `crates/demi-protocol/src/ts.rs`, and a test fails when it is stale, as the schema snapshot test does. After changing a type in `demi-protocol`, regenerate both:
 

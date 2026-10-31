@@ -78,6 +78,14 @@ pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<S
     let mut env = rec.spec.env.clone();
     // Identity wins over user extras. Clear inherited headless values in launchers.
     env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
+    env.insert(
+        "DEMI_ROLE".into(),
+        match rec.role {
+            demi_protocol::agent::Role::Director => "director",
+            demi_protocol::agent::Role::Worker => "worker",
+        }
+        .into(),
+    );
     env.insert("DEMI_DEPTH".into(), rec.depth.to_string());
     env.insert(
         "DEMI_SOCKET".into(),

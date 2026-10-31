@@ -364,6 +364,13 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             })
         }
         "daemon.shutdown" => ok(json!({})),
+        "director.ensure" => ok(d.ensure_director().await.map_err(refused)?),
+        "director.new" => {
+            if caller_id.is_some() {
+                return Err(refused("only the owner can replace the global director"));
+            }
+            ok(d.new_director().await.map_err(refused)?)
+        }
         "agents.list" => {
             let rows: crate::util::Result<Vec<_>> = d
                 .reg

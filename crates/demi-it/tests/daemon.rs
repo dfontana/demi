@@ -5,9 +5,11 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use demi_protocol::PROTOCOL_VERSION;
@@ -288,6 +290,133 @@ fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) 
 }
 
 #[test]
+fn concurrent_director_ensure_creates_one_idle_shared_session() {
+    let mut world = World::new();
+    world.start();
+    let socket = world.runtime().join("demid.sock");
+    let gate = Arc::new(Barrier::new(6));
+    let ids = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let gate = gate.clone();
+                let socket = socket.clone();
+                scope.spawn(move || {
+                    let mut client = Client::connect(&socket);
+                    client.ok(
+                        "hello",
+                        json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
+                    );
+                    gate.wait();
+                    client.ok("director.ensure", json!({}))["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+
+    let mut client = world.client();
+    let id = &ids[0];
+    let row = client.idle(id);
+    assert_eq!(row["role"], "director");
+    assert_eq!(row["depth"], 0);
+    assert_eq!(row["parentId"], Value::Null);
+    assert_eq!(row["workspaceId"], Value::Null);
+    let director_dir = world.path("home/data/demi/director");
+    assert_eq!(row["cwd"], director_dir.to_string_lossy().as_ref());
+    assert_eq!(
+        fs::metadata(&director_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(client.ok("director.ensure", json!({}))["id"], json!(id));
+    assert_eq!(
+        client
+            .ok("agents.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let park = client
+        .call("agents.stop", json!({"id":id, "mode":"park"}))
+        .unwrap_err();
+    assert!(
+        park["message"]
+            .as_str()
+            .unwrap()
+            .contains("directors cannot be parked"),
+        "manual parking must be refused: {park}"
+    );
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.1.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "DEMI_ROLE")
+    );
+    assert!(
+        !world
+            .path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"))
+            .exists()
+    );
+
+    let refused = client.call(
+        "agents.spawn",
+        json!({"role":"director", "cwd":world.path("work")}),
+    );
+    assert!(
+        refused.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("global director is managed"),
+        "clients cannot create another root director"
+    );
+}
+
+#[test]
+fn a_busy_director_is_not_replaced_or_duplicated() {
+    let mut world = World::new();
+    world.start();
+    let mut client = world.client();
+    let director = client.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.idle(&director);
+    client.ok(
+        "agents.send",
+        json!({"id":director, "text":ask("select", json!({}))}),
+    );
+    let waiting = client.until(&director, "director question", |row| {
+        row["openRequests"] == 1
+    });
+    assert_eq!(waiting["status"], "waiting_input");
+
+    let refused = client.call("director.new", json!({})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("busy or has an open question"),
+        "replacement must explain how to proceed: {refused}"
+    );
+    let rows = client.ok("agents.list", json!({}));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], director);
+    assert_eq!(rows[0]["role"], "director");
+}
+
+#[test]
 fn spawn_send_stats_and_subscribe_since_a_cursor() {
     let mut w = World::new();
     w.start();
@@ -346,16 +475,11 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     let mut world = World::new();
     world.start();
     let mut human = world.client();
-    let director = human.ok(
-        "agents.spawn",
-        json!({
-            "role": "director", "cwd": world.path("work"),
-            "parentId": "forged-parent", "origin": "agent"
-        }),
-    )["id"]
+    let director = human.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    human.idle(&director);
     let director_row = human.row(&director);
     assert_eq!(director_row["parentId"], Value::Null);
     assert_eq!(director_row["depth"], 0, "a root director is depth zero");

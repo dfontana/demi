@@ -15,7 +15,7 @@ use crate::attach::{self, Lease};
 use crate::history::Live;
 use demi_adapters::command::AgentCommand;
 use demi_adapters::driver::{Driver, Idle, Output};
-use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
@@ -74,6 +74,10 @@ pub enum Cmd {
     },
     Stop {
         mode: StopMode,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Retire an idle director before replacing its session.
+    RetireDirector {
         reply: oneshot::Sender<Result<()>>,
     },
     Resume {
@@ -417,6 +421,10 @@ impl Actor {
                 origin: rec.spec.origin.unwrap_or(Origin::Human),
             })
             .await?;
+        } else {
+            self.status = RunStatus::Idle;
+            self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+            self.d.publish_row(&self.id);
         }
         Ok(())
     }
@@ -823,6 +831,10 @@ impl Actor {
     }
 
     fn attach_failed(&mut self, message: String) {
+        let no_writer_lifecycle = match self.record() {
+            Ok(record) if record.role == Role::Worker => Lifecycle::Parked,
+            Ok(_) | Err(_) => Lifecycle::Stopped(StopReason::User),
+        };
         if let Some(l) = &mut self.lease {
             l.status.state = LeaseState::Failed;
             l.status.notice = Some(message.clone());
@@ -833,7 +845,7 @@ impl Actor {
         self.set_lifecycle(if self.conn.is_some() {
             Lifecycle::Running
         } else {
-            Lifecycle::Parked
+            no_writer_lifecycle
         });
         for r in self.attach_replies.drain(..) {
             let _ = r.send(Err(message.clone()));
@@ -969,8 +981,8 @@ impl Actor {
         }
     }
 
-    /// Ends an active lease and parks the agent, unless a harness holds the
-    /// session lock or the zmx session is still live.
+    /// Ends an active lease and parks workers (stopping directors), unless a
+    /// harness holds the session lock or the zmx session is still live.
     async fn attach_release(&mut self) -> Result<AttachStatus> {
         let Some(l) = self.lease.clone().filter(Lease::active) else {
             return Err("no active attach lease".into());
@@ -1005,7 +1017,11 @@ impl Actor {
             ));
         }
         self.awaiting_hydrate = false;
-        self.attach_failed("released by the owner; parked".into());
+        let notice = match self.record() {
+            Ok(record) if record.role == Role::Worker => "released by the owner; parked",
+            Ok(_) | Err(_) => "released by the owner; director stopped",
+        };
+        self.attach_failed(notice.into());
         self.lease
             .as_ref()
             .map(|l| l.status.clone())
@@ -1050,6 +1066,12 @@ impl Actor {
                 }
                 Cmd::Interrupt { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::RetireDirector { reply } => {
+                    let _ = reply.send(Err(
+                        "director has an active attach lease; return it to Demi before replacing its session"
+                            .into(),
+                    ));
                 }
                 Cmd::Respond { reply, .. } | Cmd::Stop { reply, .. } | Cmd::Resume { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
@@ -1121,6 +1143,7 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::Stop { mode, reply } => self.stop(mode, reply).await,
+            Cmd::RetireDirector { reply } => self.retire_director(reply).await,
             Cmd::Resume { reply } => {
                 let _ = reply.send(self.resume().await);
             }
@@ -1315,7 +1338,83 @@ impl Actor {
         Ok(())
     }
 
+    async fn retire_director(&mut self, reply: oneshot::Sender<Result<()>>) {
+        let rec = match self.record() {
+            Ok(rec) => rec,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if rec.role != Role::Director {
+            let _ = reply.send(Err("agent is not the global director".into()));
+            return;
+        }
+        let lease_active = match self.d.reg.lease(&self.id) {
+            Ok(lease) => lease.is_some_and(|lease| lease.active()),
+            Err(error) => {
+                let _ = reply.send(Err(format!("cannot verify director attach state: {error}")));
+                return;
+            }
+        };
+        if lease_active || rec.lifecycle == Lifecycle::Attached {
+            let _ = reply.send(Err(
+                "director has an active attach lease; return it to Demi before replacing its session".into(),
+            ));
+            return;
+        }
+        if self.stopping.is_some() {
+            let _ = reply.send(Err("director is already stopping".into()));
+            return;
+        }
+        if self.conn.is_some() {
+            let busy = matches!(
+                self.status,
+                RunStatus::Starting
+                    | RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::WaitingInput
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+            ) || self.awaiting_input
+                || self
+                    .codec
+                    .as_ref()
+                    .is_some_and(|codec| codec.is_busy() || codec.has_open_requests());
+            if busy {
+                let _ = reply.send(Err(
+                    "director is busy or has an open question; interrupt or let it settle before `demi director new`".into(),
+                ));
+                return;
+            }
+            self.stop(StopMode::Kill, reply).await;
+            return;
+        }
+        if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+            let _ = reply.send(Err(
+                "director has a live shim whose state is unavailable; refusing replacement".into(),
+            ));
+            return;
+        }
+        let _ = reply.send(Ok(()));
+    }
+
     async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
+        if mode == StopMode::Park {
+            match self.record() {
+                Ok(record) if record.role == Role::Director => {
+                    let _ = reply.send(Err(
+                        "directors cannot be parked; use `demi stop --kill` only when you intend to stop one".into(),
+                    ));
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            }
+        }
         if self.conn.is_none() {
             // Killing a parked agent marks it stopped. A later `send` or
             // `resume` still relaunches it.

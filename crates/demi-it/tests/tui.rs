@@ -680,7 +680,7 @@ def until_cli(args, predicate):
     sys.exit(2)
 os.write(fd, b'r\r')
 until_cli(['inbox'], lambda out: out.strip() == '')
-os.write(fd, esc + b'\t\tmessage from pty\r')
+os.write(fd, esc + b'j\t\tmessage from pty\r')
 # The send must land before q, which would drop a still-queued request.
 until_cli(['show', 'w1'], lambda out: '> message from pty' in out)
 os.write(fd, esc + esc + b'q')
@@ -754,6 +754,195 @@ if b'\x1b[?1049l' not in buf:
     assert_eq!(
         fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "base contents\n"
+    );
+}
+
+#[test]
+fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_history() {
+    let world = World::new();
+    let driver = r#"
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+binary = os.environ['DEMI_BIN']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 140, 0, 0))
+output = bytearray()
+ansi = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
+def plain(): return ansi.sub(b'', bytes(output))
+def pump(timeout=.05):
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if ready:
+        try: data = os.read(fd, 65536)
+        except OSError: return
+        if not data: return
+        output.extend(data)
+def fail(why):
+    try: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    try: os.waitpid(pid, 0)
+    except ChildProcessError: pass
+    raise AssertionError(why + '\n' + plain().decode('utf-8', 'replace'))
+def wait_director(timeout=12):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pump()
+        rows = subprocess.run([binary, 'ls', '--json'], capture_output=True, text=True)
+        try: idle = any(r['role'] == 'director' and r['status'] == 'idle' for r in json.loads(rows.stdout))
+        except Exception: idle = False
+        if b'D director' in plain() and idle: return
+    fail('TUI did not show an idle director with its mark/name')
+def wait_reply(timeout=12):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pump(.1)
+        show = subprocess.run([binary, 'show', 'director'], capture_output=True, text=True)
+        if any(line.strip() == 'director reply' for line in show.stdout.splitlines()): return
+    fail('the director did not send a reply')
+wait_director()
+# Startup selection is proved by sending without navigating: the selected row
+# must be the global director, not a worker or an empty TUI.
+os.write(fd, b'i' + b'fake:{"reply":"director reply"}' + b'\r')
+wait_reply()
+# Leave the editor and return to the tree before quitting.
+os.write(fd, b'\x1b[27u\x1b[27u\tq')
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    got, status = os.waitpid(pid, os.WNOHANG)
+    if got == pid:
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0: sys.exit(0)
+        fail('TUI exited unsuccessfully')
+    pump(.1)
+got, status = os.waitpid(pid, os.WNOHANG)
+if got == pid:
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0: sys.exit(0)
+    fail('TUI exited after q with status %r' % status)
+try: os.kill(pid, signal.SIGKILL)
+except ProcessLookupError: pass
+try: os.waitpid(pid, 0)
+except ChildProcessError: pass
+fail('TUI did not exit after q')
+"#;
+    let out = world
+        .cmd("python3")
+        .arg("-c")
+        .arg(driver)
+        .env("DEMI_BIN", BIN)
+        .output()
+        .expect("python3 with stdlib pty is required for this test");
+    assert!(
+        out.status.success(),
+        "PTY director workflow failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let old = world
+        .rows()
+        .into_iter()
+        .find(|row| row["role"] == "director")
+        .expect("the TUI creates one director");
+    let old_id = old["id"].as_str().unwrap().to_owned();
+    let session = world.path(&format!(
+        "home/data/demi/pi-sessions/{old_id}/{old_id}.jsonl"
+    ));
+    let old_history = fs::read(&session).expect("fake Pi persisted director history");
+    let socket = world.path("rt/demid.sock");
+    let task = r#"fake:{"reply":"child ready"}"#;
+    let child = world
+        .cmd(BIN)
+        .args(["dispatch", "--cwd"])
+        .arg(world.path("work"))
+        .args(["--name", "director-child", task])
+        .env("DEMI_AGENT_ID", &old_id)
+        .env("DEMI_SOCKET", socket)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "director child dispatch: {}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let mut children = world.rows();
+    let until = Instant::now() + WAIT;
+    while !children.iter().any(|row| row["name"] == "director-child") {
+        assert!(
+            Instant::now() < until,
+            "child was not created: {children:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        children = world.rows();
+    }
+    let child_id = children
+        .iter()
+        .find(|row| row["name"] == "director-child")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        children.iter().find(|row| row["id"] == old_id).unwrap()["id"],
+        old_id
+    );
+    assert!(
+        world
+            .ok(&["director", "new"])
+            .contains("fresh director session")
+    );
+
+    let end = Instant::now() + WAIT;
+    let mut rows = world.rows();
+    while !rows
+        .iter()
+        .any(|row| row["role"] == "director" && row["status"] == "idle")
+    {
+        assert!(
+            Instant::now() < end,
+            "fresh director did not become idle: {rows:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        rows = world.rows();
+    }
+    let directors: Vec<_> = rows
+        .iter()
+        .filter(|row| row["role"] == "director")
+        .collect();
+    assert_eq!(
+        directors.len(),
+        1,
+        "replacement never duplicates the director"
+    );
+    let new = directors[0];
+    assert_ne!(new["id"], old_id);
+    assert_eq!(new["name"], "director");
+    assert_eq!(new["depth"], 0);
+    assert_eq!(new["parentId"], Value::Null);
+    assert_eq!(new["workspaceId"], Value::Null);
+    assert_eq!(
+        new["cwd"],
+        world
+            .path("home/data/demi/director")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(new["status"], "idle");
+
+    let retired = rows.iter().find(|row| row["id"] == old_id).unwrap();
+    assert_eq!(retired["role"], "worker");
+    assert_eq!(retired["parentId"], Value::Null);
+    assert_eq!(retired["depth"], 1);
+    assert_eq!(retired["lifecycle"]["state"], "stopped");
+    let child = rows.iter().find(|row| row["id"] == child_id).unwrap();
+    assert_eq!(child["parentId"], new["id"]);
+    assert_eq!(child["depth"], 1);
+    assert_eq!(fs::read(&session).unwrap(), old_history);
+    assert!(
+        world
+            .ok(&["show", &old_id])
+            .lines()
+            .any(|line| line.trim() == "director reply"),
+        "retired director transcript remains readable"
     );
 }
 
@@ -841,7 +1030,7 @@ def crash(name):
     os.kill(int(out.split()[0]), signal.SIGKILL)
     wait_state(name, 'interrupted')
 wait_screen('w4')
-os.write(fd, b' s')
+os.write(fd, b'j s')
 wait_state('w1', 'parked')
 wait_screen('Parked w1')
 os.write(fd, b'j x')

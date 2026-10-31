@@ -54,6 +54,11 @@ struct Cli {
 enum Cmd {
     /// Open the interactive terminal UI.
     Tui,
+    /// Start or replace the global director.
+    Director {
+        #[command(subcommand)]
+        action: DirectorAction,
+    },
     /// Start an agent on a task.
     Dispatch(Dispatch),
     /// List agents.
@@ -170,6 +175,12 @@ struct Dispatch {
     mcp: Option<Vec<String>>,
     #[arg(required = true, trailing_var_arg = true)]
     task: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum DirectorAction {
+    /// Retire the current idle director and start a fresh session.
+    New,
 }
 
 #[derive(Subcommand)]
@@ -301,6 +312,7 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn snapshot(&mut self) -> Result<demi_tui::Snapshot> {
+        self.rpc("director.ensure", json!({}))?;
         let agents = serde_json::from_value(self.rpc("agents.list", json!({}))?)
             .map_err(|e| format!("decode agent rows: {e}"))?;
         let requests = serde_json::from_value(self.rpc("requests.list", json!({}))?)
@@ -454,6 +466,16 @@ fn lifecycle(l: &Lifecycle) -> String {
 
 fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Director {
+            action: DirectorAction::New,
+        } => {
+            let result = c.call("director.new", json!({}))?;
+            outln!(
+                "{}  {} (fresh director session)",
+                result["name"].as_str().unwrap_or("director"),
+                result["id"].as_str().unwrap_or("?")
+            );
+        }
         Cmd::Dispatch(d) => {
             let cwd = match d.cwd {
                 Some(p) => {
