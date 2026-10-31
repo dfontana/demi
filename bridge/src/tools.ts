@@ -33,6 +33,7 @@ export function registerDemiTools(
       ),
       model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
       thinking: TypeBox.Optional(TypeBox.String({ description: "Optional Pi thinking level" })),
+      no_queue: TypeBox.Optional(TypeBox.Boolean({ description: "Refuse instead of queueing at capacity" })),
       tools: TypeBox.Optional(
         TypeBox.String({ description: "Optional Pi tool allowlist or modifier list" }),
       ),
@@ -48,6 +49,7 @@ export function registerDemiTools(
         ...(params.model === undefined ? {} : { model: params.model }),
         ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
         ...(params.tools === undefined ? {} : { tools: params.tools }),
+        ...(params.no_queue === undefined ? {} : { noQueue: params.no_queue }),
       };
       const spawned = await client.call<SpawnResult>("agents.spawn", spec);
       const detail = await client.call<AgentDetail>("agents.get", { id: spawned.id });

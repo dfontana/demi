@@ -80,7 +80,9 @@ it is attached`), or how many of a Resume all were refused and why.
   forms and multi-select questions are not implemented in this M1 surface.
 - Shell/workspace operations, dispatch forms, command palette, keymap
   configuration, desktop notifications and kitty title badges,
-  queue-cancel-via-second-Ctrl+C, and M2 directors/limits remain deferred.
+  queue-cancel-via-second-Ctrl+C, and automatic director creation remain deferred.
+  M2-10 capacity admission is in the daemon: the tree shows `queued`, and Resume
+  all queues excess requests without bypassing global or per-repo limits.
   `?` opens the in-product help overlay outside the input; the footer shows
   `q quit` only while the agents pane is focused.
 - `$EDITOR` is parsed as an argv command and run as a child while the terminal

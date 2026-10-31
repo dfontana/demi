@@ -228,6 +228,59 @@ impl Client {
 }
 
 #[test]
+fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
+    let mut w = World::new();
+    fs::create_dir_all(w.path("home/config/demi")).unwrap();
+    fs::write(
+        w.path("home/config/demi/config.toml"),
+        "[limits]\nmax_running = 1\n",
+    )
+    .unwrap();
+    w.start();
+    let mut c = w.client();
+    let parked = c.spawn(&w, "parked", json!({}));
+    c.idle(&parked);
+    c.ok("agents.stop", json!({"id":parked,"mode":"park"}));
+    let active = c.spawn(&w, "active", json!({}));
+    c.idle(&active);
+    let error = c.call("attach.begin", json!({"id":parked})).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("capacity limit")
+    );
+    assert_eq!(c.row(&parked)["lifecycle"]["state"], "parked");
+    let queued = c.spawn(&w, "pending", json!({}));
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    c.begin(&active, false); // transfers the existing slot, never a new one
+    assert_eq!(c.row(&active)["lifecycle"]["state"], "attached");
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    w.finish(&active);
+    c.completed(&active);
+    assert_eq!(
+        c.row(&queued)["lifecycle"]["state"],
+        "queued",
+        "headless return retains capacity too"
+    );
+    c.ok("agents.stop", json!({"id":active,"mode":"park"}));
+    c.idle(&queued);
+    let cancelled = c.spawn(&w, "not yet launched", json!({}));
+    c.ok("agents.stop", json!({"id":cancelled,"mode":"park"}));
+    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    let error = c.call("attach.begin", json!({"id":cancelled})).unwrap_err();
+    assert!(
+        error["message"].as_str().unwrap().contains("resume"),
+        "a never-launched dispatch must prepare its workspace/task before attach: {error}"
+    );
+    c.ok("agents.resume", json!({"id":cancelled}));
+    c.idle(&cancelled);
+    assert!(wait(|| c
+        .messages(&cancelled)
+        .contains("ok: not yet launched")));
+}
+
+#[test]
 fn handoff_detach_exit_hydrate_and_no_task_replay() {
     let mut w = World::new();
     w.start();

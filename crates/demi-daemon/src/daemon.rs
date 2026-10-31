@@ -20,6 +20,7 @@ use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
+use crate::admission::{LaunchIntent, Prompt};
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
 use crate::registry::{AgentRecord, Registry, WorkspaceRecord};
@@ -48,6 +49,8 @@ pub struct Config {
     pub resume_message: String,
     pub logs: crate::config::Logs,
     pub max_depth: u8,
+    pub max_running: u32,
+    pub writers_per_repo: u32,
 }
 
 impl Config {
@@ -78,6 +81,8 @@ impl Config {
             resume_message: RESUME_MESSAGE.into(),
             logs: settings.logs,
             max_depth: settings.limits.max_depth,
+            max_running: settings.limits.max_running.get(),
+            writers_per_repo: settings.limits.writers_per_repo.get(),
         })
     }
 }
@@ -87,6 +92,7 @@ pub struct Daemon {
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
     agents: Mutex<HashMap<AgentId, Handle>>,
+    pub(crate) admission: Mutex<()>,
     pub started: Instant,
 }
 
@@ -231,6 +237,7 @@ impl Daemon {
                 continue;
             }
             let uses = a.workspace_id.as_ref() == Some(&ws.id)
+                || matches!(&a.spec.workspace, Some(demi_protocol::agent::WorkspaceReq::Join { workspace_id }) if workspace_id == &ws.id)
                 || a.cwd.starts_with(&ws.path)
                 || path.as_ref().is_some_and(|p| {
                     std::fs::canonicalize(&a.cwd).is_ok_and(|cwd| cwd.starts_with(p))
@@ -259,7 +266,7 @@ impl Daemon {
 
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
-    pub fn spawn(
+    pub async fn spawn(
         self: &Arc<Self>,
         mut spec: SpawnSpec,
         caller_id: Option<&AgentId>,
@@ -333,7 +340,7 @@ impl Daemon {
             None => self.reg.next_name()?,
         };
         let session_ref = self.cfg.harness.new_session(&id);
-        let rec = AgentRecord {
+        let mut rec = AgentRecord {
             id: id.clone(),
             name: name.clone(),
             role: spec.role,
@@ -344,7 +351,7 @@ impl Daemon {
             cwd: spec.cwd.clone(),
             workspace_id: None,
             session_ref,
-            lifecycle: Lifecycle::Starting,
+            lifecycle: Lifecycle::Queued,
             run_status: RunStatus::Starting,
             last_status_before_interrupt: None,
             usage: None,
@@ -352,9 +359,29 @@ impl Daemon {
             spec: spec.clone(),
             created_at: now(),
         };
-        self.reg.insert_agent(&rec)?;
-        let handle = agent::start(self.clone(), id.clone(), Boot::New { task: spec.task });
-        self.agents.lock().unwrap().insert(id.clone(), handle);
+        let repo = self.writer_repo(&rec).await?;
+        let intent = LaunchIntent {
+            prepare: true,
+            prompt: spec.task.map(|text| Prompt {
+                text,
+                mode: demi_protocol::daemon::SendMode::Auto,
+                origin,
+            }),
+        };
+        let _gate = self.admission.lock().unwrap();
+        let admitted = self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?;
+        if !admitted && spec.no_queue {
+            return Err("capacity limit reached; dispatch refused by no_queue".into());
+        }
+        if admitted {
+            rec.lifecycle = Lifecycle::Starting;
+        }
+        self.reg
+            .insert_scheduled_agent(&rec, repo.as_deref(), (!admitted).then_some(&intent))?;
+        if admitted {
+            let handle = agent::start(self.clone(), id.clone(), Boot::Launch(intent));
+            self.agents.lock().unwrap().insert(id.clone(), handle);
+        }
         self.publish_row(&id);
         Ok(SpawnResult { id, name })
     }
@@ -362,8 +389,18 @@ impl Daemon {
     /// Startup: live shims are reattached and replayed; dead ones leave
     /// their agent `exited` (an exit file exists) or `interrupted`. Nothing
     /// is resumed.
-    fn reconcile(self: &Arc<Self>) -> Result<()> {
+    async fn reconcile(self: &Arc<Self>) -> Result<()> {
         for rec in self.reg.agents()? {
+            // Seed writer keys for rows from pre-queue versions, without
+            // enqueueing or resuming interrupted work.
+            if matches!(
+                rec.lifecycle,
+                Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
+            ) && self.reg.admission_repo(&rec.id)?.is_none()
+                && let Some(repo) = self.writer_repo(&rec).await?
+            {
+                self.reg.remember_repo(&rec.id, &repo)?;
+            }
             let dir = self.cfg.paths.agent_dir(&rec.id);
             // Any agent whose shim still runs is reattached, whatever the
             // registry says: a live harness is never left unread.
@@ -506,9 +543,12 @@ pub fn run(cfg: Config) -> Result<()> {
             reg,
             bus: broadcast::channel(4096).0,
             agents: Mutex::new(HashMap::new()),
+            admission: Mutex::new(()),
             started: Instant::now(),
         });
-        d.reconcile()?;
+        d.reconcile().await?;
+        // Queued intents are explicit pending requests, not interrupted turns.
+        d.drain_queue();
         // Retention is metadata-driven and never reads finished logs. Sweep
         // once on startup, then hourly; protect every live shim/active lease.
         let maintenance = d.clone();
@@ -617,9 +657,12 @@ mod history_tests {
                 resume_message: RESUME_MESSAGE.into(),
                 logs: crate::config::Logs::default(),
                 max_depth: crate::config::Limits::default().max_depth,
+                max_running: 8,
+                writers_per_repo: 3,
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
+            admission: Mutex::new(()),
             started: Instant::now(),
         })
     }
@@ -664,6 +707,7 @@ mod history_tests {
             spec[field] = value;
             let e = d
                 .spawn(serde_json::from_value(spec).unwrap(), None)
+                .await
                 .unwrap_err();
             assert!(e.contains(&format!("`{field}`")) && e.contains("M2"), "{e}");
         }
@@ -684,7 +728,7 @@ mod history_tests {
         }
         // Old code would attempt to read this directory as a log and fail.
         std::fs::create_dir_all(d.cfg.paths.agent_dir(&rec.id).join("events.1.log")).unwrap();
-        d.reconcile().unwrap();
+        d.reconcile().await.unwrap();
         assert!(
             d.agents.lock().unwrap().is_empty(),
             "no dormant actors/rings/transcripts"

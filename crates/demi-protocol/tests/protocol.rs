@@ -260,6 +260,11 @@ fn m2_lifecycle_role_and_hello_shapes() {
     }));
     assert_eq!(spawn.origin, Some(Origin::Director));
     assert_eq!(spawn.tools.as_deref(), Some("read,edit"));
+    assert!(!spawn.no_queue);
+    let no_queue: demi_protocol::agent::SpawnSpec = round_trip(json!({
+        "role": "worker", "cwd": "/repo", "noQueue": true
+    }));
+    assert!(no_queue.no_queue);
     // An M1 client's hello still decodes, so the daemon can answer it with
     // the version-mismatch error rather than a parse error.
     let m1: Hello = round_trip(json!({"client": "cli", "protocolVersion": 3}));
@@ -287,6 +292,10 @@ fn send_origin_and_requests_subtree_shapes() {
     assert_eq!(
         round_trip::<Disposition>(json!("relaunched")),
         Disposition::Relaunched
+    );
+    assert_eq!(
+        round_trip::<Disposition>(json!("queued")),
+        Disposition::Queued
     );
 
     assert_eq!(

@@ -147,6 +147,26 @@ impl Jj {
         Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
     }
 
+    /// Canonical owning root, shared by all workspaces of a repository.
+    /// jj root names the current workspace; .jj/repo is either the owning
+    /// repository directory or a pointer relative to .jj (jj 0.46).
+    pub fn canonical_repo_root(&self, dir: &Path) -> Result<PathBuf> {
+        let root = self.repo_root(dir)?;
+        let store = root.join(".jj/repo");
+        let store = if store.is_file() {
+            root.join(".jj")
+                .join(std::fs::read_to_string(store)?.trim())
+        } else {
+            store
+        };
+        let store = std::fs::canonicalize(store)?;
+        store
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| Error::NotJj(dir.to_owned()))
+    }
+
     /// Resolves a revset to exactly one commit id.
     pub fn resolve(&self, repo: &Path, revset: &str) -> Result<String> {
         let out = self.query(

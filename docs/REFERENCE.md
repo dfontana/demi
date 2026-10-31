@@ -316,6 +316,10 @@ Sources: [harnessnotes.com/acp](https://harnessnotes.com/acp) and the [schema](h
 
 Cursor's ACP sessions are separate from its terminal chats, so attach varies by agent.
 
+## jj repository identity (M2-10)
+
+Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/network): `jj root` / `jj workspace root` names the current workspace, not its owning checkout. The owner's checkout has a `.jj/repo` directory; `jj workspace add` creates a `.jj/repo` text pointer in the new workspace (observed `../../repo/.jj/repo`, relative to that workspace's `.jj`). M2-10 canonicalizes the directory or resolved pointer and takes its owning root for writer accounting, so symlinks, subdirectories, ordinary jj workspaces and Demi-created workspaces share one repo allowance. The fake-daemon writer-limit test covers a symlink to a separately added jj workspace. This is verified against this installed jj layout, not a stable-layout guarantee for future jj versions; macOS remains unverified.
+
 ## Crates and libraries
 
 | Use | Choice (version checked 2026-10-22/23 unless marked S5b; S5b survey dated 2026-10-24) | Notes |

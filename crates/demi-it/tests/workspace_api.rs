@@ -440,6 +440,12 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         "must fail",
     ]);
     assert!(root_out.contains("root-base"));
+    // Three live writers own the default per-repo capacity. Even an invalid
+    // base is not prepared until admission; retire the completed explicit job.
+    world.until("root-base", "queue behind the three writers", |row| {
+        row["lifecycle"]["state"] == "queued"
+    });
+    world.ok(&["stop", "explicit"]);
     let failed = world.until("root-base", "reject the root base", |row| {
         row["lifecycle"]["state"] == "failed"
     });

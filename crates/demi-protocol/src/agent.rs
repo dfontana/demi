@@ -202,6 +202,9 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// Refuse dispatch instead of queueing when capacity is unavailable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_queue: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

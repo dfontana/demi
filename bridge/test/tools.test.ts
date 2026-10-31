@@ -50,6 +50,7 @@ function fakeTypebox(): SchemaBuilder {
   return {
     Object: (properties: unknown) => ({ type: "object", properties }),
     String: (options?: unknown) => ({ type: "string", ...(options as object ?? {}) }),
+    Boolean: (options?: unknown) => ({ type: "boolean", ...(options as object ?? {}) }),
     Optional: (schema: unknown) => schema,
     Union: (schemas: unknown[]) => ({ anyOf: schemas }),
     Literal: (constValue: string) => ({ const: constValue }),
@@ -141,6 +142,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
   const sendOrigins: string[] = [];
+  const noQueueValues: unknown[] = [];
   let nextAgent = 0;
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -163,6 +165,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
           spawnedParents.push(parent?.id);
+          noQueueValues.push(params.noQueue);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
             continue;
@@ -221,7 +224,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
 
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
-    const child = await invoke(directors, "dispatch", { task: "child task", name: "child" });
+    const child = await invoke(directors, "dispatch", { task: "child task", name: "child", no_queue: true });
+    assert.equal(noQueueValues[0], true, "bridge forwards no_queue as protocol noQueue");
     assert.match(text(child), /child.*starting/);
     const grandchild = await invoke(children, "dispatch", { task: "grandchild task", name: "grandchild" });
     assert.match(text(grandchild), /grandchild.*starting/);

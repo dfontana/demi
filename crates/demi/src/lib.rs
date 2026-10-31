@@ -155,6 +155,9 @@ struct Dispatch {
     /// Work in a new jj workspace of the repo containing `--cwd`.
     #[arg(long)]
     isolated: bool,
+    /// Refuse instead of queueing when a capacity limit is reached.
+    #[arg(long)]
+    no_queue: bool,
     /// Base revision for the workspace (implies --isolated; otherwise `trunk()`, or frozen parent for nested dispatch).
     #[arg(long)]
     base: Option<String>,
@@ -461,7 +464,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 }
                 None => std::env::current_dir().map_err(|e| e.to_string())?,
             };
-            let mut spec = json!({"task": d.task.join(" "), "role": "worker", "cwd": cwd});
+            let mut spec = json!({"task": d.task.join(" "), "role": "worker", "cwd": cwd, "noQueue": d.no_queue});
             if d.isolated || d.base.is_some() {
                 spec["workspace"] = json!({"kind": "isolated", "base": d.base});
             }
@@ -602,7 +605,16 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         })?,
         Cmd::Resume { agents, all: false } => each_agent(c, agents, "resumed", |c, a| {
             c.call("agents.resume", json!({"id": a.id}))?;
-            outln!("{}: resumed", a.name);
+            let now = resolve(c, &a.id.0)?;
+            outln!(
+                "{}: {}",
+                a.name,
+                if now.lifecycle == Lifecycle::Queued {
+                    "queued"
+                } else {
+                    "resumed"
+                }
+            );
             Ok(())
         })?,
         Cmd::Resume { all: true, .. } => {
@@ -615,7 +627,17 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             for id in &ids {
                 let name = rows.iter().find(|r| &r.id == id).map_or("?", |r| &r.name);
                 match c.call("agents.resume", json!({"id": id})) {
-                    Ok(_) => outln!("{name}: resumed"),
+                    Ok(_) => {
+                        let now = resolve(c, &id.0)?;
+                        outln!(
+                            "{name}: {}",
+                            if now.lifecycle == Lifecycle::Queued {
+                                "queued"
+                            } else {
+                                "resumed"
+                            }
+                        );
+                    }
                     Err(e) => {
                         refused += 1;
                         eprintln!("{name}: not resumed: {e}");

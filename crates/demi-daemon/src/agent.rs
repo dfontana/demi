@@ -11,6 +11,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::admission::{LaunchIntent, Prompt};
 use crate::attach::{self, Lease};
 use crate::history::Live;
 use demi_adapters::command::AgentCommand;
@@ -45,6 +46,7 @@ const RESTORED_STOP: Duration = Duration::from_secs(1);
 const RECONNECT: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
+    Admitted(LaunchIntent),
     AttachBegin {
         force: bool,
         reply: oneshot::Sender<Result<AttachResult>>,
@@ -92,8 +94,8 @@ pub enum Cmd {
 
 /// How the actor begins.
 pub enum Boot {
-    /// A freshly spawned agent: prepare the workspace, launch, send the task.
-    New { task: Option<String> },
+    /// A reserved launch; queued actors receive the same intent by command.
+    Launch(LaunchIntent),
     /// After a daemon restart. `live`: the last launch's shim still runs.
     Restore { live: bool },
 }
@@ -275,8 +277,8 @@ fn instant_of(t: Timestamp) -> Instant {
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, boot: Boot) {
         match boot {
-            Boot::New { task } => {
-                if let Err(e) = self.start_new(task).await {
+            Boot::Launch(intent) => {
+                if let Err(e) = self.execute_launch(intent).await {
                     self.fail(e);
                 }
             }
@@ -364,6 +366,12 @@ impl Actor {
             eprintln!("demid: {}: {e}", self.id);
         }
         self.d.publish_row(&self.id);
+        if !matches!(
+            l,
+            Lifecycle::Queued | Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
+        ) {
+            self.d.drain_queue();
+        }
     }
 
     fn fail(&mut self, e: String) {
@@ -378,7 +386,7 @@ impl Actor {
 
     // ---- launching ------------------------------------------------------
 
-    async fn start_new(&mut self, task: Option<String>) -> Result<()> {
+    async fn prepare_workspace(&mut self) -> Result<()> {
         let rec = self.record()?;
         match &rec.spec.workspace {
             Some(WorkspaceReq::Isolated { base }) => {
@@ -397,16 +405,45 @@ impl Actor {
             }
             Some(WorkspaceReq::Shared) | None => {}
         }
+        Ok(())
+    }
+
+    async fn execute_launch(&mut self, intent: LaunchIntent) -> Result<()> {
+        // A queued stop can cancel a reservation before this command arrives.
+        if self.record()?.lifecycle != Lifecycle::Starting {
+            return Ok(());
+        }
+        if intent.prepare {
+            self.prepare_workspace().await?;
+        }
         self.launch().await?;
-        if let Some(text) = task {
-            self.write_cmd(AgentCommand::Send {
-                text,
-                mode: SendMode::Auto,
-                origin: rec.spec.origin.unwrap_or(Origin::Human),
-            })
-            .await?;
+        self.d
+            .reg
+            .set_last_status_before_interrupt(&self.id, None)?;
+        if let Some(Prompt { text, mode, origin }) = intent.prompt {
+            self.write_cmd(AgentCommand::Send { text, mode, origin })
+                .await?;
+        } else {
+            self.status = RunStatus::Idle;
+            self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+            self.d.publish_row(&self.id);
         }
         Ok(())
+    }
+
+    async fn relaunch(&mut self, prompt: Option<Prompt>) -> Result<bool> {
+        let rec = self.record()?;
+        let repo = self.d.writer_repo(&rec).await?;
+        let intent = LaunchIntent {
+            prepare: self.d.reg.latest_launch(&self.id)?.is_none() && rec.workspace_id.is_none(),
+            prompt,
+        };
+        let admitted = self.d.submit(&self.id, repo.as_deref(), &intent)?;
+        if admitted && let Err(e) = self.execute_launch(intent).await {
+            self.fail(e.clone());
+            return Err(e);
+        }
+        Ok(admitted)
     }
 
     /// Intent first: the workspace row and the agent's new cwd are written
@@ -760,10 +797,42 @@ impl Actor {
             }));
             return;
         }
+        let reserved = self.conn.is_none();
+        if reserved && matches!(rec.lifecycle, Lifecycle::Parked | Lifecycle::Stopped(_)) {
+            match self.d.reg.latest_launch(&self.id) {
+                Ok(None) => {
+                    // A cancelled queued dispatch has never prepared its
+                    // workspace. Attaching now would run in the source cwd.
+                    let _ = reply.send(Err(format!(
+                        "{} has never launched; run `demi resume {}` before attaching",
+                        rec.name, rec.name
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        if reserved {
+            let admission = match self.d.writer_repo(&rec).await {
+                Ok(repo) => self.d.reserve_attach(&self.id, repo.as_deref()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = admission {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        }
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         if let Err(e) = crate::daemon::private_dirs(&dir)
             .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
         {
+            if reserved {
+                self.set_lifecycle(rec.lifecycle.clone());
+            }
             let _ = reply.send(Err(e));
             return;
         }
@@ -771,6 +840,9 @@ impl Actor {
         self.lease = Some(Lease::new(&self.d.cfg, &rec, force));
         if let Err(e) = self.save_attach() {
             self.lease = None;
+            if reserved {
+                self.set_lifecycle(rec.lifecycle);
+            }
             let _ = reply.send(Err(e));
             return;
         }
@@ -999,6 +1071,12 @@ impl Actor {
     // ---- commands -------------------------------------------------------
 
     async fn command(&mut self, c: Cmd) {
+        if let Cmd::Admitted(intent) = c {
+            if let Err(e) = self.execute_launch(intent).await {
+                self.fail(e);
+            }
+            return;
+        }
         // While a default attach waits, dialogs stay answerable and an
         // interrupt ends the wait early, like `force`.
         let during_wait = matches!(&c, Cmd::Respond { .. } | Cmd::Interrupt { .. })
@@ -1035,6 +1113,7 @@ impl Actor {
             return;
         }
         match c {
+            Cmd::Admitted(_) => unreachable!(),
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now
@@ -1185,29 +1264,34 @@ impl Actor {
         mode: SendMode,
         origin: Origin,
     ) -> Result<Disposition> {
-        let mut disposition = Disposition::Sent;
         if self.conn.is_none() {
             let rec = self.record()?;
             match rec.lifecycle {
                 Lifecycle::Attached => return Err("the agent is attached".into()),
-                Lifecycle::Queued | Lifecycle::Starting => {
-                    return Err("the agent is still starting".into());
+                Lifecycle::Queued => {
+                    return Err("the agent is queued; wait for admission or stop it".into());
                 }
+                Lifecycle::Starting => return Err("the agent is still starting".into()),
                 _ => {}
             }
             let resume = self.resume_text(&rec);
-            self.launch().await?;
-            self.d
-                .reg
-                .set_last_status_before_interrupt(&self.id, None)?;
             if let Some(r) = resume {
                 text = format!("{r}\n\n{text}");
             }
-            disposition = Disposition::Relaunched;
+            return self
+                .relaunch(Some(Prompt { text, mode, origin }))
+                .await
+                .map(|admitted| {
+                    if admitted {
+                        Disposition::Relaunched
+                    } else {
+                        Disposition::Queued
+                    }
+                });
         }
         self.write_cmd(AgentCommand::Send { text, mode, origin })
             .await?;
-        Ok(disposition)
+        Ok(Disposition::Sent)
     }
 
     /// The resume message for an agent interrupted mid-turn (DESIGN §4).
@@ -1254,29 +1338,43 @@ impl Actor {
         ) {
             return Err("the agent is not stopped".into());
         }
-        let resume = self.resume_text(&rec);
-        self.launch().await?;
-        self.d
-            .reg
-            .set_last_status_before_interrupt(&self.id, None)?;
-        if let Some(text) = resume {
-            self.write_cmd(AgentCommand::Send {
-                text,
-                mode: SendMode::Auto,
-                origin: Origin::Demi,
-            })
-            .await?;
-        } else {
-            // Nothing to continue: a fresh launch with no prompt is idle.
-            self.status = RunStatus::Idle;
-            self.d.reg.set_status(&self.id, RunStatus::Idle)?;
-            self.d.publish_row(&self.id);
-        }
+        let resume = self.resume_text(&rec).or_else(|| {
+            // A cancelled, never-launched dispatch still has its original task.
+            (self.launch == 0).then(|| rec.spec.task.clone()).flatten()
+        });
+        self.relaunch(resume.map(|text| Prompt {
+            text,
+            mode: SendMode::Auto,
+            origin: Origin::Demi,
+        }))
+        .await?;
         Ok(())
     }
 
     async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
+        if mode == StopMode::Park
+            && self
+                .record()
+                .is_ok_and(|r| r.role == demi_protocol::agent::Role::Director)
+        {
+            let _ = reply.send(Err(
+                "directors never park; use stop --kill to stop the director".into(),
+            ));
+            return;
+        }
         if self.conn.is_none() {
+            match self.d.cancel_queued(&self.id, mode) {
+                Ok(true) => {
+                    self.d.drain_queue();
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                Ok(false) => {}
+            }
             // Killing a parked agent marks it stopped. A later `send` or
             // `resume` still relaunches it.
             if mode == StopMode::Kill

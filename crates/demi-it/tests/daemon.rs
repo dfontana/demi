@@ -19,6 +19,372 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
+#[test]
+fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
+    let mut w = World::new();
+    w.limits(2, 3);
+    w.start();
+    let mut c = w.client();
+    let a = c.spawn(&w.path("work"), "first");
+    let b = c.spawn(&w.path("work"), "second");
+    c.idle(&a);
+    c.idle(&b);
+    let third = c.spawn(&w.path("work"), "third");
+    let fourth = c.spawn(&w.path("work"), "fourth");
+    for id in [&third, &fourth] {
+        assert_eq!(c.row(id)["lifecycle"]["state"], "queued");
+        assert!(
+            !w.agent_dir(id).exists(),
+            "no shim, manifest or launch before admission"
+        );
+    }
+    let send = c
+        .call("agents.send", json!({"id":third,"text":"jump queue"}))
+        .unwrap_err();
+    assert!(send["message"].as_str().unwrap().contains("queued"));
+    assert!(c.call("agents.resume", json!({"id":third})).is_err());
+    assert!(c.call("attach.begin", json!({"id":third})).is_err());
+    let mut cli = Command::new(BIN);
+    w.env(&mut cli);
+    let out = cli.arg("ls").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("queued"));
+
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(c.row(&third)["lifecycle"]["state"], "queued");
+    c.ok("agents.stop", json!({"id":a,"mode":"park"}));
+    c.idle(&third);
+    assert_eq!(
+        c.row(&fourth)["lifecycle"]["state"],
+        "queued",
+        "strict FIFO"
+    );
+    assert!(
+        c.messages(&third)
+            .iter()
+            .any(|(_, text)| text == "ok: third")
+    );
+    c.ok("agents.stop", json!({"id":b,"mode":"kill"}));
+    c.idle(&fourth);
+    assert!(
+        c.messages(&fourth)
+            .iter()
+            .any(|(_, text)| text == "ok: fourth")
+    );
+}
+
+#[test]
+fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let a = c.spawn(&w.path("work"), "first");
+    c.idle(&a);
+    let err = c
+        .call(
+            "agents.spawn",
+            json!({"role":"worker","cwd":w.path("work"),"noQueue":true}),
+        )
+        .unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("no_queue"));
+    let mut cli = Command::new(BIN);
+    w.env(&mut cli);
+    let out = cli
+        .args(["dispatch", "--no-queue", "not admitted"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("capacity limit"));
+    assert_eq!(c.ok("agents.list", json!({})).as_array().unwrap().len(), 1);
+    let stopped = c.spawn(&w.path("work"), "never run");
+    let killed = c.spawn(&w.path("work"), "never run either");
+    c.ok("agents.stop", json!({"id":killed,"mode":"kill"}));
+    assert_eq!(c.row(&killed)["lifecycle"]["state"], "stopped");
+    assert!(!w.agent_dir(&killed).exists());
+    let next = c.spawn(&w.path("work"), "next");
+    c.ok("agents.stop", json!({"id":stopped,"mode":"park"}));
+    assert_eq!(c.row(&stopped)["lifecycle"]["state"], "parked");
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    c.ok("agents.stop", json!({"id":a,"mode":"kill"}));
+    c.idle(&next);
+    assert!(!w.agent_dir(&stopped).exists());
+    assert_eq!(c.row(&stopped)["lifecycle"]["state"], "parked");
+    c.ok("agents.remove", json!({"id":stopped}));
+}
+
+#[test]
+fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let a = c.spawn(&w.path("work"), "first");
+    c.idle(&a);
+    c.ok("agents.stop", json!({"id":a,"mode":"park"}));
+    let b = c.spawn(&w.path("work"), "second");
+    c.idle(&b);
+    assert_eq!(
+        c.ok("agents.send", json!({"id":a,"text":"saved prompt"})),
+        "queued"
+    );
+    assert_eq!(c.row(&a)["lifecycle"]["state"], "queued");
+    assert!(!w.agent_dir(&a).join("launch.2.json").exists());
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    kill(Pid::from_raw(harness_pid(&b)), Signal::SIGKILL).unwrap();
+    c.until(&b, "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    c.idle(&a);
+    assert!(
+        c.messages(&a)
+            .iter()
+            .any(|(_, text)| text == "ok: saved prompt")
+    );
+    assert_eq!(
+        c.row(&b)["lifecycle"]["state"],
+        "interrupted",
+        "never auto-resume a crash"
+    );
+}
+
+#[test]
+fn limits_restart_admits_queued_intent_but_not_an_interrupted_turn() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let crashed = c.spawn(&w.path("work"), "crashes while daemon is gone");
+    c.idle(&crashed);
+    let queued = c.spawn(&w.path("work"), "pending explicit dispatch");
+    w.kill_daemon();
+    kill(Pid::from_raw(harness_pid(&crashed)), Signal::SIGKILL).unwrap();
+    assert!(wait(|| w.agent_dir(&crashed).join("exit.1.json").is_file()));
+    w.start();
+    let mut c = w.client();
+    c.idle(&queued);
+    assert_eq!(c.row(&crashed)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&crashed).join("launch.2.json").exists());
+}
+
+#[test]
+fn limits_a_failed_admission_releases_its_slot_for_the_next_intent() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let a = c.spawn(&w.path("work"), "first");
+    c.idle(&a);
+    let bad = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"), "workspace":{"kind":"isolated"}}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let next = c.spawn(&w.path("work"), "after failed workspace");
+    assert!(!w.agent_dir(&bad).exists());
+    c.ok("agents.stop", json!({"id":a,"mode":"park"}));
+    c.until(&bad, "failed workspace", |r| {
+        r["lifecycle"]["state"] == "failed"
+    });
+    c.idle(&next);
+}
+
+#[test]
+fn limits_resume_all_queues_excess_and_never_auto_resumes_interrupted() {
+    let mut w = World::new();
+    w.limits(4, 3);
+    w.start();
+    let mut c = w.client();
+    let ids: Vec<_> = (0..4).map(|_| c.spawn(&w.path("work"), "hello")).collect();
+    for id in &ids {
+        c.idle(id);
+        kill(Pid::from_raw(harness_pid(id)), Signal::SIGKILL).unwrap();
+        c.until(id, "interrupted", |r| {
+            r["lifecycle"]["state"] == "interrupted"
+        });
+    }
+    w.kill_daemon();
+    w.limits(2, 3);
+    w.start();
+    let mut c = w.client();
+    for id in &ids {
+        assert_eq!(c.row(id)["lifecycle"]["state"], "interrupted");
+    }
+    let mut cli = Command::new(BIN);
+    w.env(&mut cli);
+    let out = cli.args(["resume", "--all"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches(": queued").count(), 2, "{text}");
+    let rows = c.ok("agents.list", json!({}));
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["lifecycle"]["state"] == "running")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["lifecycle"]["state"] == "queued")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
+    let mut w = World::new();
+    w.limits(8, 1);
+    let repo = w.repo("repo");
+    let other_repo = w.repo("other-repo");
+    let external = w.path("work/external");
+    w.jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "external",
+            external.to_str().unwrap(),
+        ],
+    );
+    let alias = w.path("work/alias");
+    std::os::unix::fs::symlink(&external, &alias).unwrap();
+    w.start();
+    let mut c = w.client();
+    let spawn_writer = |c: &mut Client, cwd: &Path| {
+        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":"write", "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
+    };
+    let a = spawn_writer(&mut c, &repo);
+    let first = c.idle(&a);
+    let reader = c.spawn(&repo, "read only");
+    c.idle(&reader);
+    let other_writer = spawn_writer(&mut c, &other_repo);
+    c.idle(&other_writer); // a different repo has its own writer allowance
+    let b = spawn_writer(&mut c, &alias);
+    let join = c.ok("agents.spawn", json!({"role":"worker","cwd":repo,"task":"joined", "workspace":{"kind":"join","workspace_id":first["workspaceId"]}}))["id"].as_str().unwrap().to_owned();
+    for id in [&b, &join] {
+        let row = c.row(id);
+        assert_eq!(row["lifecycle"]["state"], "queued");
+        assert!(row.get("workspaceId").is_none());
+        assert!(!w.agent_dir(id).exists());
+    }
+    c.ok("agents.stop", json!({"id":a,"mode":"park"}));
+    c.idle(&b);
+    assert_eq!(c.row(&join)["lifecycle"]["state"], "queued");
+    let refused = c
+        .call("workspaces.forget", json!({"id":a,"deleteDir":true}))
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("still used by agent"),
+        "queued join protects its workspace: {refused}"
+    );
+    c.ok("agents.stop", json!({"id":b,"mode":"park"}));
+    c.idle(&join);
+    assert_eq!(c.row(&join)["workspaceId"], first["workspaceId"]);
+}
+
+#[test]
+fn limits_concurrent_dispatch_and_resume_share_one_admission_gate() {
+    let mut w = World::new();
+    w.limits(2, 3);
+    w.start();
+    let mut c = w.client();
+    let parked = c.spawn(&w.path("work"), "park then resume");
+    c.idle(&parked);
+    c.ok("agents.stop", json!({"id":parked,"mode":"park"}));
+    let sock = w.runtime().join("demid.sock");
+    let cwd = w.path("work");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+    std::thread::scope(|scope| {
+        for n in 0..9 {
+            let (sock, cwd, barrier, parked) =
+                (sock.clone(), cwd.clone(), barrier.clone(), parked.clone());
+            scope.spawn(move || {
+                let mut c = Client::connect(&sock);
+                c.ok(
+                    "hello",
+                    json!({"client":"cli","protocolVersion":PROTOCOL_VERSION}),
+                );
+                barrier.wait();
+                if n == 0 {
+                    c.ok("agents.resume", json!({"id":parked}));
+                } else {
+                    c.spawn(&cwd, "concurrent");
+                }
+            });
+        }
+    });
+    let rows = c.ok("agents.list", json!({}));
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(
+                r["lifecycle"]["state"].as_str(),
+                Some("starting" | "running")
+            ))
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["lifecycle"]["state"] == "queued")
+            .count(),
+        7
+    );
+}
+
+#[test]
+fn limits_directors_count_capacity_but_never_park() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let d = c.ok(
+        "agents.spawn",
+        json!({"role":"director","cwd":w.path("work")}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&d);
+    let worker = c.spawn(&w.path("work"), "queued behind director");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "queued");
+    let err = c
+        .call("agents.stop", json!({"id":d,"mode":"park"}))
+        .unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("directors never park")
+    );
+    c.ok("agents.stop", json!({"id":d,"mode":"kill"}));
+    c.idle(&worker);
+}
+
 struct World {
     tmp: TempDir,
     daemon: Option<Child>,
@@ -64,6 +430,50 @@ impl World {
             .env("DEMI_RUNTIME_DIR", self.runtime())
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
             .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string());
+    }
+
+    fn limits(&self, running: u32, writers: u32) {
+        let dir = self.path("home/config/demi");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            format!("[limits]\nmax_running = {running}\nwriters_per_repo = {writers}\n"),
+        )
+        .unwrap();
+    }
+
+    fn jj(&self, dir: &Path, args: &[&str]) {
+        let mut c = Command::new("jj");
+        self.env(&mut c);
+        let out = c
+            .current_dir(dir)
+            .args(args)
+            .args([
+                "--config",
+                "snapshot.auto-update-stale=false",
+                "--config",
+                "user.name=Demi test",
+                "--config",
+                "user.email=demi@example.invalid",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo(&self, name: &str) -> PathBuf {
+        let repo = self.path(&format!("work/{name}"));
+        self.jj(
+            &self.path("work"),
+            &["git", "init", "--colocate", repo.to_str().unwrap()],
+        );
+        fs::write(repo.join("seed"), "base\n").unwrap();
+        self.jj(&repo, &["commit", "-m", "base"]);
+        repo
     }
 
     fn start(&mut self) {

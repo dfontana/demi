@@ -96,6 +96,8 @@ export interface SpawnSpec {
   /** Non-secret extra environment. */
   env?: { [key: string]: string };
   limits?: Limits | null;
+  /** Refuse dispatch instead of queueing when capacity is unavailable. */
+  noQueue?: boolean;
 }
 
 export type Role =
@@ -2095,7 +2097,9 @@ export type Disposition =
    * The harness was relaunched first (it was parked, stopped or
    * interrupted).
    */
-  | "relaunched";
+  | "relaunched"
+  /** A relaunch and its prompt are durably waiting for capacity. */
+  | "queued";
 
 export interface StopParams {
   id: AgentId;
