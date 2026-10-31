@@ -8,6 +8,8 @@
 //!   `agent_settled{aborted:true}`) but does not cancel an open dialog: the
 //!   blocked tool waits for `extension_ui_response{cancelled:true}`; queued
 //!   follow-ups stay queued;
+//! - `compact` aborts an active run, waits for settlement, and then emits manual
+//!   compaction events; queued follow-ups remain pending;
 //! - `clear_queue` returns the cleared texts;
 //! - the session file (`--session`) is written once the first user message
 //!   completes;
@@ -79,6 +81,8 @@ struct State {
     aborted: bool,
     /// `abort` replies wait until the run settles (Pi `rpc-commands.md`).
     abort_replies: Vec<Value>,
+    /// Manual compaction first aborts an active run, then replies after compaction.
+    compact_replies: Vec<Value>,
     steering: VecDeque<String>,
     follow_up: VecDeque<String>,
     dialogs: HashMap<String, oneshot::Sender<Value>>,
@@ -244,12 +248,13 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
             queue_update(&s);
         }
     }
-    let (aborted, replies) = {
+    let (aborted, replies, compactions) = {
         let mut s = st.borrow_mut();
         s.streaming = false;
         (
             std::mem::take(&mut s.aborted),
             std::mem::take(&mut s.abort_replies),
+            std::mem::take(&mut s.compact_replies),
         )
     };
     let pad = std::mem::take(&mut st.borrow_mut().agent_end_bytes);
@@ -266,9 +271,32 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
         out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
     }
     out(json!({"type": "agent_settled", "aborted": aborted}));
+    for id in compactions {
+        finish_compaction(&st, &id);
+    }
     for id in replies {
         respond(&id, "abort", None);
     }
+}
+
+fn finish_compaction(st: &Shared, id: &Value) {
+    let first_kept = {
+        let mut s = st.borrow_mut();
+        let first_kept = s.leaf.clone();
+        append_entry(
+            &mut s,
+            json!({"type":"compaction", "summary":"fake summary", "firstKeptEntryId":first_kept, "tokensBefore":10}),
+        );
+        first_kept
+    };
+    let result = json!({"summary": "fake summary", "firstKeptEntryId": first_kept, "tokensBefore": 10,
+        "estimatedTokensAfter": 2, "details": {}});
+    out(json!({"type": "compaction_start", "reason": "manual"}));
+    out(
+        json!({"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
+        "result": result}),
+    );
+    respond(id, "compact", Some(result));
 }
 
 fn user_message(s: &mut State, text: &str) {
@@ -576,19 +604,16 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
         }
         "compact" => {
             let mut s = st.borrow_mut();
-            let first_kept = s.leaf.clone();
-            append_entry(
-                &mut s,
-                json!({"type":"compaction", "summary":"fake summary", "firstKeptEntryId":first_kept, "tokensBefore":10}),
-            );
-            let result = json!({"summary": "fake summary", "firstKeptEntryId": first_kept, "tokensBefore": 10,
-                "estimatedTokensAfter": 2, "details": {}});
-            out(json!({"type": "compaction_start", "reason": "manual"}));
-            out(
-                json!({"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
-                "result": result}),
-            );
-            respond(&id, kind, Some(result));
+            if s.streaming {
+                // Pi's compact() awaits abort() before starting manual compaction.
+                s.aborted = true;
+                s.compact_replies.push(id);
+                drop(s);
+                wake.notify_waiters();
+            } else {
+                drop(s);
+                finish_compaction(st, &id);
+            }
         }
         "set_model" | "set_thinking_level" | "get_commands" => {
             let data = (kind == "get_commands").then(|| json!({"commands": []}));

@@ -1,10 +1,12 @@
 # Reference: external facts Demi depends on
 
-Recorded facts with evidence; design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked 2026-10-22/23, the S5b crate survey 2026-10-24. When a harness version changes, re-check them and rerun the codec fixtures. **[L]** marks a live observation from S3/S4, the recorded trust follow-up, or the owner's Linux dogfood run (2026-10-30, Pi 1.4.0, zmx 0.8.1), which ran Demi's M1 Pi path end to end on 1.4.0; the Pi facts below were not re-checked field by field against 1.4.0.
+Recorded facts with evidence; design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked 2026-10-22/23, the S5b crate survey 2026-10-24, and the Pi facts re-checked statically against Pi 1.4.0 on 2026-10-30 (M2-01). When a harness version changes, re-check them and rerun the codec fixtures. **[L]** marks a live observation from S3/S4, the recorded trust follow-up, or the owner's Linux dogfood run (2026-10-30, Pi 1.4.0, zmx 0.8.1). The dogfood only shows that Demi's M1 Pi path (dispatch, steer, `ask_user_question` dialogs, attach and hydration, interrupt, crash and resume) works end to end on 1.4.0; it checked no field shapes.
 
-## Pi RPC (Pi 1.2.0)
+## Pi RPC (Pi 1.4.0)
 
-Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-commands,rpc-extension-ui,json,session-format,sessions,mcp}.md` (npm latest was 1.4.0 at the time), and S3 (model `openai-codex/gpt-6-luna`, thinking minimal; see Spike findings).
+Baseline: the installed Pi 1.4.0 package (`@earendil-works/pi-coding-agent`; paths below are relative to it), read statically: `docs/{rpc,rpc-commands,rpc-extension-ui,json,message-types,session-format,extensions,cli,slash-commands,settings,mcp}.md`, `dist/modes/rpc/{rpc-mode.js,rpc-types.d.ts}`, `dist/core/agent-session.{js,d.ts}`, `dist/core/extensions/types.d.ts`, `dist/main.js`, and `CHANGELOG.md` 1.2.0 → 1.4.0 (no RPC protocol entries). **[L]** without a note is S3 on Pi 1.2.0 (model `openai-codex/gpt-6-luna`, thinking minimal; see Spike findings); the `fixtures/pi/` recordings are 1.2.0 too.
+
+**1.4.0 re-check (static; not a package-to-package diff because no installed 1.2.0 package was available).** The installed 1.4.0 package's docs, declarations, distribution JS and CHANGELOG were checked against the facts previously recorded from 1.2.0 and its fixtures; the listed wire shapes remain consistent with that baseline: framing, stdout/stderr split and `id` echo; the launch and attach flags Demi passes (`--mode rpc --session <file> --session-dir <dir>`, `--model`, `--thinking`); the `--session` path rule (an argument containing `/` or ending `.jsonl` is opened as exactly that path, `dist/main.js` `resolveSessionPath`); every command Demi sends (`prompt{message, streamingBehavior}`, `abort`, `clear_queue`, `get_state`, `get_session_stats`, `get_entries{since}`, `compact{customInstructions}`, `set_model{provider, modelId}`, `set_thinking_level{level}`, `get_commands`, `extension_ui_response{value|confirmed|cancelled}`) and its response; every record Demi decodes (`agent_start`, `agent_settled{aborted}`, `message_start/update/end`, `text_delta`/`thinking_delta`/`toolcall_start{id, toolName}`/`toolcall_end{toolCall}`, `tool_execution_start/update/end`, `compaction_start{reason}`/`compaction_end{result, aborted, willRetry, errorMessage?}`, `auto_retry_start{errorMessage}`/`auto_retry_end{success, finalError?}`, `extension_error`, `session_info_changed{name}`, `extension_ui_request` and its select/confirm/input/editor/notify/setStatus/setWidget fields, `response`); session format v3 and entry shapes; built-in tool arguments (`edit{path, edits[{oldText, newText}]}`, `write{path, content}`, `read{path, offset?, limit?}`, `bash{command}`); `session_start`/`session_shutdown`; cache-warming default. No adapter behavior/schema change was needed. Changes and new facts are marked **1.4.0** in place below.
 
 **Transport**
 - `pi --mode rpc [--session <path|id>] [--session-dir <dir>] [--model …] [--name …]` runs a long-lived child process.
@@ -15,7 +17,7 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 - Commands take an optional `id`, and the response echoes it. Events carry no id, except `bash_execution_update`.
 
 **Session path** [L]
-- `--session /x/new/agent.jsonl` uses **exactly that path**, even when neither the file nor its directory exists; `get_state.sessionFile` echoes it at once.
+- `--session /x/new/agent.jsonl` uses **exactly that path**, even when neither the file nor its directory exists; `get_state.sessionFile` echoes it at once. When the file exists, Pi takes its `cwd` from the session header (1.4.0 `dist/core/session-manager.js` `open`).
 - The file is written **lazily**: nothing exists after `get_state`, or after closing without a prompt. It appears (header, `model_change`, `thinking_level_change`, system and user messages, with the parent dir created) when the first prompt's user `message_end` arrives. After that, entries are appended as each completes.
 - Before the first prompt, `sessionId` is random per launch; reopening the path after a turn keeps the header id.
 - `--session-dir D --session-id <id>` names the file `D/<ISO-ts>_<id>.jsonl`, so the path isn't predictable before `get_state`. `--session-id` can't be combined with `--session`.
@@ -24,18 +26,18 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 
 | Need | Command |
 |---|---|
-| Work | `prompt {message, images?, streamingBehavior?}` → `data.disposition` ∈ started / queued / handled. **Busy without `streamingBehavior`** → `success:false`, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp')…". `"followUp"` queues a follow-up; **any other non-empty value (even `"now"`) is steer**. Idle: ignored, disposition `started`. [L] |
+| Work | `prompt {message, images?, streamingBehavior?}` → `data.disposition` ∈ started / queued / handled. **Busy without `streamingBehavior`** → `success:false`, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp')…". `"followUp"` queues a follow-up; **any other non-empty value (even `"now"`) is steer**. Idle: ignored, disposition `started`. A manual `compact` first aborts an active run; it does not continue the interrupted turn. The aborted run settles before manual compaction starts, and queued follow-ups remain pending. [L] / 1.4.0 static (`agent-session.js` `compact()`) |
 | Steer / queue | `steer {message}`, `follow_up {message}`. **Idle:** both return `queued` and **don't start a run**. The next `prompt` starts a run whose first model call receives the prompt *and* the queued steers together, so there is one reply, to the last steer (`pi-rpc-queue-abort`: prompt P1 plus steer S1 got only "S1"); each queued follow-up then gets its own turn and reply. **Busy:** steers go after the current tool batch, one per turn (`steeringMode: one-at-a-time`), then follow-ups one per turn. [L] |
-| Interrupt | `abort`: the bash tool ends at once ("Command aborted", `isError`); the assistant message ends `stopReason:"error"`, `errorMessage:"This operation was aborted"`; then `agent_end`, `agent_settled{aborted:true}`, and only then the `abort` response (about 8 ms). **Queued follow-ups are not run**: they stay pending and go out with the next prompt. (Pi 1.2.0's `docs/rpc-commands.md` says the opposite; Demi sends `clear_queue` first, so it doesn't matter; re-check live.) `clear_queue` returns `{steering:[…], followUp:[…]}` (texts) and emits an empty `queue_update`. [L] |
+| Interrupt | `abort`: the bash tool ends at once ("Command aborted", `isError`); the assistant message ends `stopReason:"error"`, `errorMessage:"This operation was aborted"`; then `agent_end`, `agent_settled{aborted:true}`, and only then the `abort` response (about 8 ms). **Queued follow-ups are not run**: they stay pending and go out with the next prompt. (Pi's `docs/rpc-commands.md`, 1.2.0 and 1.4.0, says the opposite; 1.4.0 `AgentSession.abort()` sets an abort flag that ends the run loop before queued work, which matches S3. Demi sends `clear_queue` first, so it doesn't matter.) **1.4.0:** an aborted model request ends `stopReason:"aborted"` (`node_modules/@earendil-works/pi-agent-core/dist/agent.js`, `pi-ai/dist/api/*`), so an interrupt may show `"aborted"` instead of S3's `"error"`; the codec keys on `agent_settled{aborted}` and handles both, but which one 1.4.0 emits for Demi's interrupt is unverified. `clear_queue` returns `{steering:[…], followUp:[…]}` (texts) and emits an empty `queue_update`. [L] |
 | State | `get_state` → model, thinkingLevel, isStreaming, isCompacting, sessionFile, sessionId, sessionName, messageCount, pendingMessageCount (works mid-turn [L]) |
-| Stats | `get_session_stats` → tokens {input, output, cacheRead, cacheWrite, total}, cost, `contextUsage {tokens, contextWindow, percent}` (null right after compaction). Answers mid-turn in about 1 ms, with `contextUsage` present. [L] |
+| Stats | `get_session_stats` → tokens {input, output, cacheRead, cacheWrite, total}, cost, `contextUsage {tokens, contextWindow, percent}`. Answers mid-turn in about 1 ms, with `contextUsage` present. [L] **1.4.0** (static, corrects "null after compaction"): `contextUsage` is omitted with no model or window; right after compaction only `tokens` and `percent` are null (`dist/core/extensions/types.d.ts` `ContextUsage`). The codec tolerates both. |
 | History | `get_messages`, `get_entries`, `get_tree`, `get_last_assistant_text` |
-| Context | `compact {customInstructions?}`, `set_auto_compaction`, `set_auto_retry` |
+| Context | `compact {customInstructions?}` (manual compaction aborts an active turn and does not continue it), `set_auto_compaction`, `set_auto_retry` |
 | Model | `set_model`, `get_available_models`, `set_thinking_level` |
 | Commands | `get_commands` → extension commands, prompt templates and skills (15 with the owner's defaults, 7 with `--no-extensions` [L]). Run one with `prompt "/name"`. Built-in TUI commands are unavailable. |
 | Session | `new_session {parentSession?}`, `switch_session`, `fork`, `clone`, `set_session_name`, `export_html` |
 
-**Entry hydration** (static check of installed Pi 1.2.0 `docs/{rpc-commands,session-format,message-types,sessions,compaction}.md`, `dist/modes/rpc/{rpc-mode.js,rpc-types.d.ts}` and `dist/core/session-manager.js`; not live):
+**Entry hydration** (static re-check of the previously recorded Pi 1.2.0 behavior against installed Pi 1.4.0 docs/source; consistent with the 1.2.0 record and fixtures, not a package-to-package diff. The dogfood attach used it on 1.4.0 [L]):
 - `get_entries{since?: string}` → `{entries: SessionEntry[], leafId: string|null}`. Entries exclude the header and keep append order, including abandoned branches and pre-compaction messages; `leafId` is independent of that order.
 - `since` is exclusive (`slice(index + 1)`); an unknown id fails with `Entry not found: <id>`, never falling back to all entries. There is no `limit` or reverse query.
 - `getBranch()` walks raw `parentId`s to the root; context projection is a different API honoring compaction and `context_edit`. A raw compaction entry (`summary`, `firstKeptEntryId`, `tokensBefore`) deletes no history.
@@ -48,9 +50,11 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 - `queue_update{steering[], followUp[]}` on every queue change, with the full queue text [L].
 - `compaction_start` and `compaction_end`. Retry events.
 - `agent_end{messages, willRetry}` carries the run's messages, system message included (12 KB for a 6-message run) [L].
-- `agent_settled{aborted}`: Pi won't continue on its own. In every S3 run it arrived in the same millisecond as `agent_end`; no retry or compaction case separated them [L].
+- `agent_settled{aborted}`: Pi won't continue on its own. In every S3 run it arrived in the same millisecond as `agent_end`; no retry or compaction case separated them [L]. Statically, retries and compaction recovery start further low-level runs (more `agent_end`s) before the one `agent_settled` (`dist/core/agent-session.js` `_startRun`).
+- **Retry** (1.4.0 static; M2-13 relies on it; `dist/core/agent-session.js` `_handlePostAgentRun`/`_prepareRetry`, `node_modules/@earendil-works/pi-ai/dist/utils/retry.js`): each scheduled retry emits `auto_retry_start{attempt, maxAttempts, delayMs, errorMessage}`; a successful response emits `auto_retry_end{success:true, attempt}`. A final failure **after at least one retry** runs assistant `message_end{stopReason:"error", errorMessage}` → `agent_end{willRetry:false}` → `auto_retry_end{success:false, attempt, finalError}` (= that `errorMessage`) → `agent_settled{aborted:false}`. Retry classification is string-pattern based, with non-retryable patterns checked first. The retryable patterns include `rate.?limit`, `too many requests`, standalone status codes `429`, `500`, `502`, `503`, `504`, `520`, `524` (not every 5xx), `overloaded`, `ResourceExhausted`, network and timeout wording. A message containing one of these patterns can be retried even if it describes a usage limit, unless it also matches a non-retryable pattern. **Not retried, so no `auto_retry_*`:** context overflow (handled by compaction), retry disabled, errors matching no retryable pattern, and explicit non-retryable strings including `insufficient_quota`, `quota exceeded`, `out of budget`, `billing`, `Monthly usage limit reached`, `available balance`, OpenCode `GoUsageLimitError`/`FreeUsageLimitError`, ChatGPT `subscription_sharing_usage_limit_exceeded` and (new in 1.4.0) `subscription_sharing_workplace_individual_usage_limit_exceeded`. These arrive as the assistant error plus `agent_settled{aborted:false}`. Thus only matching those explicit strings or otherwise matching no retryable pattern guarantees no retry; do not generalize this to all usage/quota messages. OpenAI Codex rewrites every 429 response (including `rate_limit_exceeded`) to wording such as `You have hit your ChatGPT usage limit (<plan> plan). Try again in ~N min.`; that text matches neither retry regex, and `retry.provider.maxRetries` defaults to 0. An abort during **backoff sleep** emits `auto_retry_end{success:false, finalError:"Retry cancelled"}`. Aborting while a retry request is streaming can instead emit assistant `stopReason:"aborted"` and `auto_retry_end{success:true}`; `agent_settled{aborted:true}` is the authority for the interrupted outcome. Today the codec reports an exhausted retry twice (the `auto_retry_end` notice and the held error at settle).
+- **Nested tool calls** (static; since 0.99, unrecorded until now): tools that call `ctx.executeTool()` (built-in `codemode`, off by default) emit `tool_execution_*` with `parentToolCallId` and `toolCallId` `<parent>/<n>`, with no assistant `toolCall` and no transcript entry. Demi shows them as top-level tool rows. `tool_execution_end` also carries `durationMs` (ignored).
 - `entry_appended`.
-- A session's first run emits a `message_end` with `role:"system"` (the system prompt sections) [L].
+- A session's first run emits a `message_end` with `role:"system"` (the system prompt sections) [L]. Statically, later prompt or tool changes are also persisted as `role:"system"` messages that patch `sections`/`toolsAdded`/`toolsRemoved` (`docs/session-format.md`); the codec and hydration hide every system message.
 - **Extension-side only** (seen by an extension, not on RPC stdout): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}` and `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}` on every session switch (Pi 1.2.0 `extensions/types.d.ts`). `session_start` has **no** `sessionFile` field: an extension reads the active file from `ctx.sessionManager.getSessionFile()`; `/clone` reports `fork` [L]. `resume` and the `/fork` command weren't exercised live.
 
 **Extension UI sub-protocol**
@@ -74,7 +78,7 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 - Per process, an extension can veto with `{action:"stop"}` from `cache_warming_decision`. There is no CLI flag; `PI_CACHE_RETENTION` only selects `long`.
 - Measured [L]: one turn, then 330 s idle → 0 stdout records, 0 `usage` entries, stats unchanged.
 
-**Memory and startup** [L] (pi process tree after 15 s idle)
+**Memory and startup** [L] (S3, Pi 1.2.0; pi process tree after 15 s idle)
 
 | Launch | Ready (`get_state`) | Idle RSS |
 |---|---|---|
@@ -82,11 +86,62 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 | `--no-extensions` | 1.64 s | 105.8 MiB |
 | `--no-extensions -e rpiv-ask-user-question` | 1.98 s | 113.6 MiB |
 
-**Not available**
+**Not available** (still true in 1.4.0; 1.2.0 removed the unreleased experimental server/client stack)
 - Attaching a TUI to a running RPC process.
 - Any transport other than stdio.
-- Per-session MCP selection by flag. Pi's native MCP uses `pi mcp add`; per-process scoping is unknown.
-- A flag to disable a single extension. `--no-extensions` plus an explicit `--extension` list is the only option.
+- A flag to disable a single extension. `--no-extensions` (which also drops the built-ins `builtin:mcp`, `builtin:llama.cpp`, `builtin:codemode` and `builtin:tool-search`) plus an explicit `--extension` list is the only option; the `extensions` setting can exclude one (`"-builtin:mcp"`).
+
+**Built-in MCP** (record only; Demi uses the owner's `mcp` extension, Q40; `docs/{mcp,cli}.md`). Pi 1.4.0 ships MCP as `builtin:mcp`: servers in `~/.pi/agent/mcp.json` and, for trusted projects, `.pi/mcp.json`; `pi mcp add|remove|list|login|logout`. Per process: `--no-mcp`; `--tools …,'mcp__<server>__*'` (once an entry starts with `mcp__`, `--tools` also filters MCP tools; whether unselected servers still connect wasn't checked); `--exclude-tools 'mcp__*'`; `pi.registerMcpServer()`. An extension that registers `/mcp` replaces built-in MCP (Pi then reads no `mcp.json`); the owner's `mcp` extension registers `/mcp`.
+
+### Pi extension API (1.4.0, static)
+
+What M2's bridge, profiles and slash commands rely on; from `docs/{extensions,cli,rpc-commands,slash-commands}.md`, `dist/core/extensions/{types.d.ts,loader.js,virtual-modules.js}`, `dist/core/agent-session.js`, `dist/main.js`. Nothing here was run.
+
+**Loading**
+- `-e`/`--extension <path>` (repeatable) loads a `.ts`/`.js` file or directory through jiti (`moduleCache:false`): no build step. Plain `pi` loads only discovered and configured extensions.
+- Runtime is Node ≥ 22.19 (`package.json` `engines`; `dist/bundle/cli.js` is `#!/usr/bin/env node`; a Bun-compiled binary exists, but the owner's mise install is Node), so `node:net` unix sockets are available.
+- Imports the host provides (no npm dependencies needed): `typebox` (alias `@sinclair/typebox`), `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, `@earendil-works/pi-agent-core`.
+- The factory may be async. Docs: open no sockets or timers in it (some invocations load extensions without a session); start them in `session_start` and close them in an idempotent `session_shutdown`.
+- **Noninteractive startup errors exit 1** (including RPC; `dist/main.js`; `dist/core/resource-loader.js` `addExtensionConflictDiagnostics`; `dist/core/agent-session-services.js` `applyExtensionFlagValues`). Causes include a missing or throwing `--extension` path; a tool or flag name registered by two extensions; an unregistered long `--flag` or unknown short option; mixed plain and `+name`/`-name` entries in `--tools`; an unresolved or still-ambiguous fuzzy `--model`; an RPC session whose stored header cwd no longer exists; or no model available/selected. A duplicate extension **command** name is not a startup error; `get_commands` returns disambiguated names such as `name:1`, `name:2`.
+
+**API** (`ExtensionAPI`)
+- `registerTool({name, label, description, parameters /*TypeBox*/, execute(toolCallId, params, signal, onUpdate, ctx), promptSnippet?, promptGuidelines?, exposure?, defaultActive?, executionMode?, outputSchema?, renderCall?, renderResult?})`. `execute` returns `{content, details, structuredContent?, isError?}`; throwing gives a failed result. The renderers run only in the TUI and HTML export.
+- `sendMessage({customType, content, display, details?}, {triggerTurn?, deliverAs?: "steer"|"followUp"|"nextTurn"})`, stored as a `custom_message` entry (role `custom`):
+  - busy: queued as a steer (default) or follow-up, or with `triggerTurn:false` appended after the current turn;
+  - idle with `triggerTurn`: starts a run (`before_agent_start` gets `messageType:"custom"`); idle without it: appended, no turn;
+  - `nextTurn`: held for the next run.
+  Demi shows `display:true` entries when hydrating but ignores a live `role:"custom"` `message_end`.
+- `sendUserMessage(content, {deliverAs?: "steer"|"followUp", expandPromptTemplates?})` always triggers a turn; `deliverAs` is required while busy, including while a run starts.
+- `registerFlag(name, {type: "boolean"|"string", default?, description?})` and `getFlag(name)`: long options only.
+- `registerCommand(name, {description?, getArgumentCompletions?, handler(args, ctx)})` lists the command in `get_commands` with `source:"extension"`.
+- Events (`pi.on`): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}`; `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}`, also on stdin EOF (`dispose()`), SIGTERM and SIGHUP; `agent_end{messages}`; `agent_settled{aborted}`; `before_agent_start`, `turn_end`, `tool_call`, `input` and more.
+- `ctx`: `mode` (`tui|rpc|json|print`), `hasUI`, `cwd`, `sessionManager.getSessionFile()`, `isIdle()`, `getContextUsage()`, `compact()`, `shutdown()`.
+
+**CLI flags**
+- `--append-system-prompt <text|path>` (repeatable; an existing file's contents are used) and `--system-prompt <text|path>` (replaces the prompt). In 1.4.0, supplying `--append-system-prompt` overrides discovery of the user's/project `APPEND_SYSTEM.md`; it does not automatically include that discovered file, so callers adding an addendum must preserve/combine it explicitly.
+- `--model <pattern>`: `provider/id` or a fuzzy match, optional `:<thinking>`. Since 1.3.0, when several providers match, Pi takes the one with credentials and otherwise reports the ambiguity, so profiles should say `provider/id`.
+- `--thinking off|minimal|low|medium|high|xhigh|max`, clamped to the model.
+- `--tools <list>`: a plain-name list is an allowlist of built-in, **extension** and custom tools (`*` patterns) and filters out extension tools it does not name. A modifier-only list of `+name`/`-name` entries instead modifies the default selection; the two forms cannot be mixed (mixing is a startup error). Pass modifier-only lists unchanged; append bridge tool names only to plain allowlists. Since 1.3.0 a resumed session restores recorded active tools unless an explicit tool selection overrides them; Pi 1.4.0 additionally activates extension tools a branch never added or removed, unless they registered `defaultActive:false` (changelog #11062). Profile selections still need to be passed on each launch/relaunch. Also `--exclude-tools`, `--no-tools`, `--no-builtin-tools`, `--no-extensions`.
+
+**RPC for M2-15** (`docs/rpc-commands.md`, `dist/modes/rpc/rpc-types.d.ts`)
+
+| Command | Response `data` |
+|---|---|
+| `get_commands` | `{commands:[{name, description?, source: extension\|prompt\|skill, sourceInfo:{path, source, scope: user\|project\|temporary, origin: top-level\|package, baseDir?}}]}`; skills are `skill:<name>`. Duplicate extension commands are disambiguated as invocation names like `name:1`, `name:2` (no startup failure). Built-in-extension commands are listed too (`/llama`, `/mcp` of `builtin:mcp`; `sourceInfo.path` `builtin:<name>`); under RPC `/llama` only notifies "available in interactive mode". Interactive built-ins are not listed. |
+| `get_available_models` | `{models: Model[]}`, Model = `{id, name, api, provider, baseUrl, reasoning, input, contextWindow, maxTokens, cost}` |
+| `set_model{provider, modelId}` | the Model; unknown → `Model not found: <provider>/<id>` |
+| `cycle_model` / `cycle_thinking_level` | `{model, thinkingLevel, isScoped}` / `{level}`, or `null` |
+| `set_thinking_level{level}`, `set_session_name{name}` | none (level clamped; an empty name fails) |
+| `get_available_thinking_levels` | `{levels}` |
+| `compact{customInstructions?}` | after it finishes: `{summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter, usage?, details}`, with `compaction_start{reason:"manual"}`/`compaction_end` events. While a manual compaction runs, `prompt` fails ("Cannot submit a prompt while compaction is in progress…"); automatic compaction doesn't block it. |
+| `get_session_stats` | as in Commands, plus `sessionFile, sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages` |
+| `export_html{outputPath?}` | `{path}` (HTML only; the TUI's `/export` can also write JSONL) |
+| `get_last_assistant_text` | `{text}` or `{text:null}` |
+| `bash{command, excludeFromContext?}` | `{output, exitCode, cancelled, truncated, fullOutputPath?}`; streams `bash_execution_update{id, delta}`; the output reaches the model with the next prompt |
+
+- **`prompt` disposition:** `started` (a run was accepted), `queued` (busy, queued as steer or follow-up), `handled` (an extension command or an `input` handler consumed this submitted prompt; no run was started for this prompt). A command may start its own run with `pi.sendMessage(..., {triggerTurn:true})` or `sendUserMessage`; those runs emit the ordinary `agent_start`/`agent_settled` events and must still be tracked. For a command, the response comes after its handler returns; a throwing handler emits `extension_error{extensionPath:"command:<name>", event:"command"}` and still answers `handled`. Extension commands run even while streaming.
+- `prompt` dispatches only extension commands, `/skill:` and templates: a built-in name such as `/compact` reaches the model as text.
+- Interactive-only built-ins (`docs/slash-commands.md`): `/settings`, `/scoped-models`, `/login`, `/logout`, `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/import`, `/share`, `/bug`, `/trust`, `/reload`, `/hotkeys`, `/changelog`, `/quit`, and `/llama` (a built-in extension). RPC equivalents exist for `/model`, `/thinking`, `/name`, `/session`, `/compact`, `/export` (HTML) and `/copy`. M2-15's refusal list lacks `/bug` and `/llama`.
 
 ## Owner's Pi extensions (`~/code/pi-extensions`, about 20k lines of TS, against Pi 1.2.0)
 

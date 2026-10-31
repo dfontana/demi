@@ -401,6 +401,34 @@ fn an_abort_is_not_reported_as_an_error_but_a_real_failure_is() {
 }
 
 #[test]
+fn pi_1_4_aborted_stop_reason_fixture_is_an_interrupt_not_a_failure() {
+    let mut c = codec();
+    let mut events = Vec::new();
+    for line in include_str!("fixtures/pi-1.4.0-aborted-stop-reason.jsonl").lines() {
+        let decoded = c.decode(line.as_bytes(), Timestamp(7));
+        for record in decoded {
+            match record {
+                Decoded::Event(AgentEvent::Raw(raw)) => {
+                    panic!("synthetic Pi 1.4 fixture contains an unknown record: {raw}")
+                }
+                Decoded::Event(event) => events.push(event),
+                Decoded::Response(response) => panic!("unexpected RPC response: {response:?}"),
+            }
+        }
+    }
+
+    assert_eq!(
+        statuses(&events).last().unwrap(),
+        &(RunStatus::Idle, Some("interrupted".into()))
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Update(SessionUpdate::Notice(notice))
+            if notice.severity == NoticeSeverity::Error
+    )));
+}
+
+#[test]
 fn edit_tools_carry_diffs_and_status_changes_are_deduplicated() {
     let mut c = codec();
     let args = json!({"path": "/repo/src/a.rs", "edits": [{"oldText": "a", "newText": "b"}, {"oldText": "c", "newText": "d"}]});

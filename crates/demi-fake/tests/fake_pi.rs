@@ -308,6 +308,52 @@ fn abort_ends_the_run_and_leaves_follow_ups_queued() {
 }
 
 #[test]
+fn manual_compaction_aborts_running_turn_before_compacting() {
+    let mut f = Fake::start(None, None);
+    f.send(prompt(
+        "p",
+        r#"fake:{"reply": "a long answer", "chunks": 40, "delay_ms": 100}"#,
+    ));
+    f.response("p");
+    f.until("first delta", |v| {
+        v["type"] == "message_update" && v["assistantMessageEvent"]["type"] == "text_delta"
+    });
+    f.send(json!({"id": "fu", "type": "follow_up", "message": "later"}));
+    assert_eq!(f.response("fu")["data"]["disposition"], "queued");
+
+    f.send(json!({"id": "c", "type": "compact"}));
+    f.until("manual compaction", |v| v["type"] == "compaction_end");
+    let settled = f
+        .seen
+        .iter()
+        .position(|v| v["type"] == "agent_settled")
+        .expect("aborted turn settled");
+    let compact_start = f
+        .seen
+        .iter()
+        .position(|v| v["type"] == "compaction_start")
+        .expect("manual compaction started");
+    assert_eq!(f.seen[settled]["aborted"], true);
+    assert!(
+        settled < compact_start,
+        "turn settles before compaction starts"
+    );
+    assert!(
+        f.seen
+            .iter()
+            .any(|v| v["type"] == "message_end" && v["message"]["stopReason"] == "error")
+    );
+    assert_eq!(f.response("c")["success"], true);
+    assert_eq!(f.user_texts().len(), 1, "queued follow-up remains pending");
+
+    f.send(json!({"id": "state", "type": "get_state"}));
+    assert_eq!(f.response("state")["data"]["pendingMessageCount"], 1);
+    f.send(json!({"id": "clear", "type": "clear_queue"}));
+    assert_eq!(f.response("clear")["data"]["followUp"], json!(["later"]));
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
 fn dialogs_answer_and_abort_does_not_cancel_them() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.jsonl");
