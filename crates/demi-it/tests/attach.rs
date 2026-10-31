@@ -277,7 +277,12 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
     assert!(wait(|| c.messages(&id).contains("ok: after")));
     for l in w.launches() {
         let argv = l["argv"].as_array().unwrap();
-        assert!(!argv.iter().any(|a| a == "--extension"));
+        let extension = argv.iter().position(|a| a == "--extension").unwrap();
+        let path = argv[extension + 1].as_str().unwrap();
+        assert!(
+            Path::new(path).is_file(),
+            "missing installed extension: {path}"
+        );
         assert!(argv.iter().any(|a| a == "--session-dir"));
     }
     let log =

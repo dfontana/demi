@@ -66,7 +66,7 @@ struct Fake {
 impl Fake {
     fn start(session: Option<&Path>, script: Option<&Path>) -> Fake {
         let mut cmd = Command::new(BIN);
-        cmd.args(["--mode", "rpc"])
+        cmd.args(["--mode", "rpc", "--extension", "/fake/bridge/index.ts"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

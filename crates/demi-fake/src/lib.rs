@@ -639,6 +639,13 @@ pub fn main(args: Vec<String>) {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // The fake accepts the explicit extension path used by Demi, but does not
+    // load Pi extension code. Tests can inject Pi's startup diagnostic here.
+    let _extension = arg("--extension");
+    if let Ok(message) = std::env::var("DEMI_FAKE_STARTUP_ERROR") {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
     let mut state = State {
         session_file: arg("--session").map(PathBuf::from),
         ..State::default()

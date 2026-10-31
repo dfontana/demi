@@ -55,6 +55,7 @@ impl Harness for PiHarness {
             return Err("not a Pi session".into());
         };
         let dir = session_file.parent().ok_or("bad session path")?;
+        let extension = super::bridge::install(&self.data)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("pi session dir: {e}"))?;
         let mut argv = self.command.clone();
         if l.headless {
@@ -65,6 +66,8 @@ impl Harness for PiHarness {
             session_file.to_string_lossy().into_owned(),
             "--session-dir".into(),
             self.session_dir(l.agent).to_string_lossy().into_owned(),
+            "--extension".into(),
+            extension.to_string_lossy().into_owned(),
         ]);
         if let Some(m) = l.model {
             argv.extend(["--model".into(), m.into()]);
@@ -259,9 +262,23 @@ mod tests {
         assert_eq!(argv[..3], ["pi", "--mode", "rpc"]);
         assert!(argv.contains(&sessions.join("a.jsonl").to_string_lossy().into_owned()));
         assert!(argv.ends_with(&["--model".into(), "m".into()]));
-        assert!(!argv.contains(&"--extension".into()));
+        let extension = argv
+            .windows(2)
+            .find(|pair| pair[0] == "--extension")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .expect("headless Pi launch has bridge extension");
+        assert!(extension.ends_with("index.ts"));
+        assert!(extension.is_file());
         assert!(sessions.is_dir());
-        assert!(!h.argv(&launch(false)).unwrap().contains(&"rpc".into()));
+
+        let attached = h.argv(&launch(false)).unwrap();
+        assert!(!attached.contains(&"rpc".into()));
+        let attached_extension = attached
+            .windows(2)
+            .find(|pair| pair[0] == "--extension")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .expect("attached Pi launch has bridge extension");
+        assert_eq!(attached_extension, extension);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -133,6 +133,44 @@ fn fake(turn: Value) -> String {
 }
 
 #[test]
+fn bridge_install_failure_fails_the_agent_with_a_useful_reason() {
+    let w = World::new();
+    fs::write(w.path("home/data"), "not a directory").unwrap();
+    w.ok(&["dispatch", "bridge install must fail"]);
+    w.until("w1", "failed", |r| r["lifecycle"]["state"] == "failed");
+    let listing = w.ok(&["ls"]);
+    assert!(
+        listing.contains("demi bridge: create directory"),
+        "{listing}"
+    );
+    assert!(listing.contains("Not a directory"), "{listing}");
+}
+
+#[test]
+fn a_pi_extension_startup_exit_keeps_the_diagnostic_in_interrupted_reason() {
+    let w = World::new();
+    let diagnostic = "Error loading extension /private/bridge/index.ts: simulated startup failure";
+    let mut command = w.cmd(BIN);
+    let output = command
+        .env("DEMI_FAKE_STARTUP_ERROR", diagnostic)
+        .args(["dispatch", "bridge startup diagnostic"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "dispatch: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    w.until("w1", "interrupted", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    let listing = w.ok(&["ls"]);
+    assert!(listing.contains("w1 interrupted: exit code 1"), "{listing}");
+    assert!(listing.contains(diagnostic), "{listing}");
+}
+
+#[test]
 fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
     let w = World::new();
     assert!(w.ok(&["daemon", "status"]).contains("not running"));

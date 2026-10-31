@@ -1,5 +1,6 @@
 //! Pi RPC adapter (`pi --mode rpc`). Facts: REFERENCE › Pi RPC; S3.
 
+mod bridge;
 mod codec;
 mod harness;
 mod hydrate;

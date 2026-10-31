@@ -683,7 +683,7 @@ fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-assert '--extension' not in args
+extension=args[args.index('--extension')+1]; assert pathlib.Path(extension).is_file()
 if '--mode' in args:
     child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     lock=threading.Lock()

@@ -14,6 +14,8 @@ Linux x86_64, Rust 1.96.1, isolated HOME, offline, integrated tree with ticket 2
 
 M2-02: protocol v4 defines the later M2 methods (not served yet), with schema-generated TypeScript and staleness tests. Original full validation: 372 tests passed. Independent adversarial and user-journey review: no P1/P2, 64 targeted tests and strict TypeScript checks passed; v3→v4 daemon restart preserved an active fake turn without duplication. P3 wire-example naming is corrected with M2-03.
 
+M2-03: bridge transport embedded and installed content-addressed in Demi's data directory, loaded on headless and attached Pi launches; plain Pi is untouched. Mock socket/lifecycle, reconnect, installation and launch-failure tests pass. Original full validation: fmt/clippy and 377 workspace tests, 3 Node tests and strict TypeScript. Q41's isolated no-prompt load probe is recorded in REFERENCE; actual dispatch tools arrive with M2-04. Independent M2-03 review pending.
+
 ## Known limits worth knowing
 
 - **Live evidence is one Linux run.** The dogfood run covered real Pi 1.4.0 RPC and interactive TUI, `demi attach-exec` and its exit receipt under real zmx, window close (detached and attached), the BEL, a crash mid-dialog plus resume, daemon restart mid-turn, `$EDITOR`, paste and light-terminal contrast. Still unverified: sleep/wake, kitty graphics after reattach, peer-uid rejection, and all of macOS.
@@ -41,7 +43,7 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 
 ## Next action
 
-M2-01 and M2-02 are complete after independent review; next M2-03 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
+M2-01 and M2-02 are complete after independent review; review M2-03, then implement M2-04–06 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
 
 ## History
 
