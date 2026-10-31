@@ -43,6 +43,7 @@ pub enum Decoded {
     Event(AgentEvent),
     /// A command response, for the driver (correlated by `id`).
     Response(PiResponse),
+    Settled(crate::driver::Settlement),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +125,8 @@ pub struct PiCodec {
     idle_confirmed: bool,
     /// Errors held until `agent_settled` distinguishes failure from abort.
     pending_errors: Vec<String>,
+    final_text: String,
+    turn_usage: Option<UsageSnapshot>,
     /// Lowercase substring patterns supplied by config.
     rate_limit_patterns: Vec<String>,
     model: Option<String>,
@@ -183,6 +186,8 @@ impl PiCodec {
             idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_errors: Vec::new(),
+            final_text: String::new(),
+            turn_usage: None,
             rate_limit_patterns: DEFAULT_RATE_LIMIT_PATTERNS
                 .iter()
                 .map(|p| p.to_string())
@@ -455,6 +460,10 @@ impl PiCodec {
             "agent_start" => {
                 self.idle_confirmed = false;
                 self.idle_checks.clear();
+                if !self.running {
+                    self.final_text.clear();
+                    self.turn_usage = None;
+                }
                 self.running = true;
                 self.set_status(out, RunStatus::Thinking, None);
             }
@@ -471,6 +480,23 @@ impl PiCodec {
                 let aborted = r["aborted"].as_bool().unwrap_or(false);
                 let errors = std::mem::take(&mut self.pending_errors);
                 self.close_tools(out);
+                let status = if aborted {
+                    demi_protocol::delivery::TurnStatus::Aborted
+                } else if self.rate_limit_match(&errors).is_some() {
+                    demi_protocol::delivery::TurnStatus::RateLimited
+                } else if !errors.is_empty() {
+                    demi_protocol::delivery::TurnStatus::Error
+                } else {
+                    demi_protocol::delivery::TurnStatus::Done
+                };
+                out.push(Decoded::Settled(crate::driver::Settlement {
+                    text: std::mem::take(&mut self.final_text),
+                    status,
+                    usage: self.turn_usage.take().map(|mut u| {
+                        u.at = at;
+                        u
+                    }),
+                }));
                 if aborted {
                     self.set_status(out, RunStatus::Idle, Some("interrupted".into()));
                 } else if let Some(error) = self.rate_limit_match(&errors) {
@@ -649,6 +675,27 @@ impl PiCodec {
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
             }
             Some("assistant") => {
+                self.final_text = text_of(&m["content"]);
+                if m["usage"].is_object() {
+                    let u = &m["usage"];
+                    let total = self.turn_usage.get_or_insert(UsageSnapshot {
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        cost_usd: None,
+                        context: None,
+                        model: self.model.clone(),
+                        at: Timestamp(0),
+                    });
+                    total.input += u["input"].as_u64().unwrap_or(0);
+                    total.output += u["output"].as_u64().unwrap_or(0);
+                    total.cache_read += u["cacheRead"].as_u64().unwrap_or(0);
+                    total.cache_write += u["cacheWrite"].as_u64().unwrap_or(0);
+                    if let Some(cost) = u["cost"]["total"].as_f64() {
+                        total.cost_usd = Some(total.cost_usd.unwrap_or(0.0) + cost);
+                    }
+                }
                 if m["stopReason"] == "error" {
                     let error = m["errorMessage"]
                         .as_str()
@@ -1024,6 +1071,15 @@ impl PiCodec {
     /// counter changes; what the lines do (closing dialogs) takes effect when
     /// they are decoded back from the log with `decode_input`.
     pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
+        self.encode_with_responses(cmd).map(|encoded| encoded.lines)
+    }
+
+    /// Like `encode`, but also returns ids for RPC lines with correlated
+    /// responses. The ids are parsed here so the daemon stays Pi-agnostic.
+    pub fn encode_with_responses(
+        &mut self,
+        cmd: &AgentCommand,
+    ) -> Result<crate::driver::EncodedCommand, EncodeError> {
         let line = |v: Value| v.to_string();
         let lines = match cmd {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
@@ -1065,6 +1121,23 @@ impl PiCodec {
                 }
                 vec![line(v)]
             }
+            AgentCommand::SetSessionName { name } => {
+                let id = self.next_id();
+                vec![line(
+                    json!({"id": id, "type": "set_session_name", "name": name}),
+                )]
+            }
+            AgentCommand::ExportHtml { output_path } => {
+                let id = self.next_id();
+                let mut v = json!({"id": id, "type": "export_html"});
+                if let Some(path) = output_path {
+                    v["outputPath"] = json!(path);
+                }
+                vec![line(v)]
+            }
+            AgentCommand::LastAssistantText => self.simple("get_last_assistant_text"),
+            AgentCommand::GetModels => self.simple("get_available_models"),
+            AgentCommand::GetThinkingLevels => self.simple("get_available_thinking_levels"),
             AgentCommand::SetModel { provider, model } => {
                 let id = self.next_id();
                 vec![line(
@@ -1092,7 +1165,16 @@ impl PiCodec {
                 vec![line(v)]
             }
         };
-        Ok(lines)
+        let response_ids = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["type"] != "extension_ui_response")
+            .filter_map(|line| line["id"].as_str().map(str::to_owned))
+            .collect();
+        Ok(crate::driver::EncodedCommand {
+            lines,
+            response_ids,
+        })
     }
 
     fn simple(&mut self, kind: &str) -> Vec<String> {
@@ -1145,7 +1227,7 @@ fn events_only(out: Vec<Decoded>) -> Vec<AgentEvent> {
     out.into_iter()
         .filter_map(|d| match d {
             Decoded::Event(e) => Some(e),
-            Decoded::Response(_) => None,
+            Decoded::Response(_) | Decoded::Settled(_) => None,
         })
         .collect()
 }

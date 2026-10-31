@@ -7,6 +7,7 @@ mod agent;
 mod attach;
 pub mod config;
 mod daemon;
+mod delivery;
 mod history;
 pub mod paths;
 pub mod profiles;

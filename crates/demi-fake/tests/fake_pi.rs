@@ -426,6 +426,83 @@ fn dialog_timeout_compaction_and_unknown_commands() {
 }
 
 #[test]
+fn control_rpc_shapes_and_prompt_dispositions_match_pi() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let mut f = Fake::start(Some(&session), None);
+
+    f.send(json!({"id":"commands","type":"get_commands"}));
+    let commands = f.response("commands")["data"]["commands"].clone();
+    assert_eq!(commands[0]["name"], "review:1");
+    assert_eq!(commands[1]["name"], "review:2");
+    assert_eq!(commands[2]["source"], "skill");
+    assert_eq!(commands[3]["source"], "prompt");
+    assert_eq!(commands[6]["description"], "Uses ui.custom()");
+
+    f.send(json!({"id":"models","type":"get_available_models"}));
+    assert_eq!(
+        f.response("models")["data"]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    f.send(json!({"id":"levels","type":"get_available_thinking_levels"}));
+    assert_eq!(f.response("levels")["data"]["levels"][0], "off");
+    f.send(json!({"id":"set-model","type":"set_model","provider":"fake","modelId":"fake-2"}));
+    assert_eq!(f.response("set-model")["data"]["id"], "fake-2");
+    f.send(json!({"id":"set-thinking","type":"set_thinking_level","level":"high"}));
+    assert_eq!(f.response("set-thinking")["success"], true);
+    f.send(json!({"id":"state","type":"get_state"}));
+    let state = f.response("state")["data"].clone();
+    assert_eq!(state["model"]["id"], "fake-2");
+    assert_eq!(state["thinkingLevel"], "high");
+
+    f.send(json!({"id":"name","type":"set_session_name","name":"named"}));
+    f.response("name");
+    f.send(json!({"id":"state-name","type":"get_state"}));
+    assert_eq!(f.response("state-name")["data"]["sessionName"], "named");
+    f.send(json!({"id":"export","type":"export_html","outputPath":"/tmp/out.html"}));
+    assert_eq!(f.response("export")["data"]["path"], "/tmp/out.html");
+
+    f.send(prompt("handled", "/handled"));
+    assert_eq!(f.response("handled")["data"]["disposition"], "handled");
+    f.quiet(100, |v| v["type"] == "agent_start");
+    f.send(prompt("independent", "/handled-run"));
+    assert_eq!(f.response("independent")["data"]["disposition"], "handled");
+    f.until("independent run", |v| v["type"] == "agent_start");
+    f.settled();
+
+    f.send(prompt("ordinary", "hello"));
+    assert_eq!(f.response("ordinary")["data"]["disposition"], "started");
+    f.settled();
+    f.send(json!({"id":"last","type":"get_last_assistant_text"}));
+    assert_eq!(f.response("last")["data"]["text"], "ok: hello");
+    f.send(json!({"id":"stats","type":"get_session_stats"}));
+    let stats = f.response("stats")["data"].clone();
+    assert!(stats["tokens"]["total"].as_u64().unwrap() > 0);
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn prompt_refused_during_manual_compaction() {
+    let mut f = Fake::start(None, None);
+    f.send(json!({"id":"compact","type":"compact"}));
+    f.until("compaction begins", |v| v["type"] == "compaction_start");
+    f.send(prompt("during", "must stay in the Demi draft"));
+    let refused = f.response("during");
+    assert_eq!(refused["success"], false);
+    assert!(refused["error"].as_str().unwrap().contains("compacting"));
+    f.until("compaction ends", |v| v["type"] == "compaction_end");
+    assert_eq!(f.response("compact")["success"], true);
+    assert!(
+        f.user_texts().is_empty(),
+        "refused prompt never starts a run"
+    );
+    f.close();
+}
+
+#[test]
 fn stdin_close_with_a_pending_dialog_exits_cleanly() {
     let mut f = Fake::start(None, None);
     let turn = json!({"tools": [{"name": "ask", "ask": {"method": "input", "title": "?"}}]});

@@ -171,6 +171,8 @@ if not collect(b'w1', 12):
     os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
     print('TUI did not render the agent tree', file=sys.stderr); sys.exit(2)
 time.sleep(0.12)
+os.write(fd, b'j')
+time.sleep(0.12)
 os.write(fd, b' ')
 time.sleep(0.12)
 os.write(fd, b'a')
@@ -345,6 +347,29 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         "{}",
         String::from_utf8_lossy(&none.stderr)
     );
+}
+
+#[test]
+fn replacing_an_attached_director_is_refused_without_creating_a_second() {
+    let world = World::new();
+    world.ok(&["director", "new"]);
+    world.idle("director");
+    let attached = world.ok(&["attach", "director"]);
+    assert!(attached.contains("lease retained"), "{attached}");
+    assert_eq!(world.rows()[0]["lifecycle"]["state"], "attached");
+
+    let refused = world.demi(&["director", "new"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("active attach lease"),
+        "{}\n{}",
+        String::from_utf8_lossy(&refused.stderr),
+        fs::read_to_string(world.path("home/state/demi/demid.log")).unwrap_or_default()
+    );
+    let rows = world.rows();
+    assert_eq!(rows.len(), 1, "refusal leaves no duplicate director");
+    assert_eq!(rows[0]["role"], "director");
+    assert_eq!(rows[0]["lifecycle"]["state"], "attached");
 }
 
 #[test]

@@ -11,15 +11,19 @@ use sha2::{Digest, Sha256};
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{HarnessId, SessionRef};
+use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
 
-use super::{Decoded, PiCodec, entry_tail, hydrate_entries};
+use super::{Decoded, PiCodec, commands, entry_tail, hydrate_entries};
 use crate::command::AgentCommand;
-use crate::driver::{Driver, Harness, Idle, Launch, Output};
+use crate::driver::{
+    ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output, PromptDisposition,
+};
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 4] = ["dispatch", "send", "agents", "stop"];
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 6] =
+    ["dispatch", "send", "agents", "stop", "wait", "result"];
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
@@ -311,6 +315,14 @@ impl Harness for PiHarness {
         })
     }
 
+    fn builtin_commands(&self) -> Vec<CommandInfo> {
+        commands::builtin_commands()
+    }
+
+    fn validate_prompt(&self, text: &str) -> Result<(), String> {
+        commands::validate_prompt(text)
+    }
+
     fn entry_tail(&self, session: &SessionRef) -> Option<String> {
         let SessionRef::Pi { session_file } = session else {
             return None;
@@ -328,8 +340,17 @@ pub struct PiDriver {
 }
 
 impl Driver for PiDriver {
-    fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, String> {
-        self.codec.encode(cmd).map_err(|e| e.to_string())
+    fn send_id(&self, line: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        (v["type"] == "prompt")
+            .then(|| v["id"].as_str().map(str::to_owned))
+            .flatten()
+    }
+
+    fn encode(&mut self, cmd: &AgentCommand) -> Result<EncodedCommand, String> {
+        self.codec
+            .encode_with_responses(cmd)
+            .map_err(|e| e.to_string())
     }
 
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output> {
@@ -337,7 +358,28 @@ impl Driver for PiDriver {
         for d in self.codec.decode(line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
-                Decoded::Response(r) if r.command == "get_state" => out.push(Output::Probed),
+                Decoded::Settled(s) => out.push(Output::Settled(s)),
+                Decoded::Response(r) if r.command == "prompt" => {
+                    if let Some(response) = control_response(&r) {
+                        out.push(response);
+                    }
+                    if let Some(id) = r.id {
+                        out.push(Output::Accepted {
+                            id,
+                            result: if r.success {
+                                Ok(())
+                            } else {
+                                Err(r.error.unwrap_or_else(|| "prompt refused".into()))
+                            },
+                        });
+                    }
+                }
+                Decoded::Response(r) if r.command == "get_state" => {
+                    out.push(Output::Probed);
+                    if let Some(response) = control_response(&r) {
+                        out.push(response);
+                    }
+                }
                 Decoded::Response(r) if r.command == "get_entries" => {
                     let Some(since) = self.hydrating.take() else {
                         continue;
@@ -363,7 +405,11 @@ impl Driver for PiDriver {
                         .collect();
                     out.push(Output::QueueCleared(texts));
                 }
-                Decoded::Response(_) => {}
+                Decoded::Response(r) => {
+                    if let Some(response) = control_response(&r) {
+                        out.push(response);
+                    }
+                }
             }
         }
         out
@@ -404,7 +450,7 @@ impl Driver for PiDriver {
             .into_iter()
             .filter_map(|d| match d {
                 Decoded::Event(e) => Some(Output::Event(e)),
-                Decoded::Response(_) => None,
+                Decoded::Response(_) | Decoded::Settled(_) => None,
             })
             .collect()
     }
@@ -456,6 +502,93 @@ impl Driver for PiDriver {
     }
 }
 
+fn control_response(response: &super::PiResponse) -> Option<Output> {
+    let request_id = response.id.clone()?;
+    let result = if !response.success {
+        Err(response
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("Pi refused {}", response.command)))
+    } else {
+        match response.command.as_str() {
+            "prompt" => {
+                let disposition = match response.data["disposition"].as_str() {
+                    Some("started") => PromptDisposition::Started,
+                    Some("queued") => PromptDisposition::Queued,
+                    Some("handled") => PromptDisposition::Handled,
+                    Some(other) => PromptDisposition::Unknown(other.to_owned()),
+                    None => PromptDisposition::Unknown("missing".into()),
+                };
+                Ok(ControlResponse::Prompt(disposition))
+            }
+            "get_commands" => Ok(ControlResponse::Commands(commands::discover_commands(
+                &response.data,
+            ))),
+            "get_available_models" => parse_models(&response.data).map(ControlResponse::Models),
+            "get_available_thinking_levels" => response.data["levels"]
+                .as_array()
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .map(ControlResponse::ThinkingLevels)
+                .ok_or_else(|| "Pi omitted available thinking levels".to_owned()),
+            "compact" => serde_json::from_value::<CompactResult>(response.data.clone())
+                .map(ControlResponse::Compact)
+                .map_err(|e| format!("decode Pi compact response: {e}")),
+            "set_model" => model_info(&response.data)
+                .map(ControlResponse::ModelChanged)
+                .ok_or_else(|| "Pi omitted the selected model".to_owned()),
+            "set_thinking_level" => Ok(ControlResponse::ThinkingChanged),
+            "get_state" => Ok(ControlResponse::SessionState {
+                model: response.data["model"]
+                    .as_object()
+                    .and_then(|_| model_info(&response.data["model"]))
+                    .map(|model| format!("{}/{}", model.provider, model.id)),
+                thinking: response.data["thinkingLevel"].as_str().map(str::to_owned),
+                session_name: response.data["sessionName"].as_str().map(str::to_owned),
+            }),
+            "get_session_stats" => serde_json::from_value::<SessionStats>(response.data.clone())
+                .map(ControlResponse::SessionStats)
+                .map_err(|e| format!("decode Pi session stats: {e}")),
+            "set_session_name" => Ok(ControlResponse::SessionNamed),
+            "export_html" => response.data["path"]
+                .as_str()
+                .map(|path| ControlResponse::Exported(path.to_owned()))
+                .ok_or_else(|| "Pi omitted the exported path".to_owned()),
+            "get_last_assistant_text" => Ok(ControlResponse::AssistantText(
+                response.data["text"].as_str().map(str::to_owned),
+            )),
+            _ => return None,
+        }
+    };
+    Some(Output::Control { request_id, result })
+}
+
+fn parse_models(data: &Value) -> Result<Vec<ModelInfo>, String> {
+    data["models"]
+        .as_array()
+        .ok_or_else(|| "Pi omitted available models".to_owned())?
+        .iter()
+        .map(|model| {
+            model_info(model).ok_or_else(|| "Pi returned a model without provider/id".to_owned())
+        })
+        .collect()
+}
+
+fn model_info(model: &Value) -> Option<ModelInfo> {
+    Some(ModelInfo {
+        provider: model["provider"].as_str()?.to_owned(),
+        id: model["id"].as_str()?.to_owned(),
+        name: model["name"].as_str().map(str::to_owned),
+        reasoning: model["reasoning"].as_bool().unwrap_or(false),
+        context_window: model["contextWindow"].as_u64(),
+    })
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -464,6 +597,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::command::SendMode;
+    use demi_protocol::control::{CommandAction, CommandSource};
 
     fn harness(dir: &Path) -> PiHarness {
         PiHarness {
@@ -504,10 +638,9 @@ mod tests {
                 .any(|pair| pair == ["--model", "provider/model"])
         );
         assert!(argv.windows(2).any(|pair| pair == ["--thinking", "high"]));
-        assert!(
-            argv.windows(2)
-                .any(|pair| { pair == ["--tools", "read,edit,dispatch,send,agents,stop"] })
-        );
+        assert!(argv.windows(2).any(|pair| {
+            pair == ["--tools", "read,edit,dispatch,send,agents,stop,wait,result"]
+        }));
         let prompt_path = argv
             .windows(2)
             .find(|pair| pair[0] == "--append-system-prompt")
@@ -538,7 +671,7 @@ mod tests {
         assert!(
             attached_allowlist
                 .windows(2)
-                .any(|pair| { pair == ["--tools", "read,dispatch,send,agents,stop"] })
+                .any(|pair| { pair == ["--tools", "read,dispatch,send,agents,stop,wait,result"] })
         );
         let attached_extension = attached
             .windows(2)
@@ -590,7 +723,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop"
+            "read,edit,dispatch,send,agents,stop,wait,result"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");
@@ -605,6 +738,7 @@ mod tests {
                 since: Some("leaf".into()),
             })
             .unwrap()
+            .lines
             .remove(0);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&input).unwrap(),
@@ -637,6 +771,7 @@ mod tests {
         let input = d
             .encode(&AgentCommand::Hydrate { since: None })
             .unwrap()
+            .lines
             .remove(0);
         d.decode_input(input.as_bytes(), Timestamp(1));
         let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
@@ -657,6 +792,52 @@ mod tests {
     }
 
     #[test]
+    fn command_catalog_and_handled_prompt_are_normalized() {
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        let encoded = d.encode(&AgentCommand::GetCommands).unwrap();
+        assert_eq!(encoded.response_ids, ["d1".to_owned()]);
+        let reply = r#"{"type":"response","id":"d1","command":"get_commands","success":true,"data":{"commands":[
+            {"name":"review:1","source":"extension"},
+            {"name":"skill:review","source":"skill"},
+            {"name":"panel","source":"extension","description":"Uses ui.custom()"}
+        ]}}"#;
+        let [
+            Output::Control {
+                result: Ok(ControlResponse::Commands(commands)),
+                ..
+            },
+        ] = &d.decode(reply.as_bytes(), Timestamp(2))[..]
+        else {
+            panic!("unexpected output");
+        };
+        assert_eq!(commands[0].name, "review:1");
+        assert_eq!(commands[1].source, CommandSource::Skill);
+        assert_eq!(commands[2].action, CommandAction::AttachOnly);
+        assert!(commands.iter().any(|command| {
+            command.name == "compact" && command.action == CommandAction::Compact
+        }));
+
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        let encoded = d
+            .encode(&AgentCommand::Send {
+                text: "/handled".into(),
+                mode: SendMode::Auto,
+                origin: demi_protocol::meta::Origin::Human,
+            })
+            .unwrap();
+        assert_eq!(encoded.response_ids, ["d1".to_owned()]);
+        let reply = r#"{"type":"response","id":"d1","command":"prompt","success":true,"data":{"disposition":"handled"}}"#;
+        assert!(matches!(
+            &d.decode(reply.as_bytes(), Timestamp(2))[..],
+            [Output::Control {
+                result: Ok(ControlResponse::Prompt(PromptDisposition::Handled)),
+                ..
+            }, Output::Accepted { id, result: Ok(()) }] if id == "d1"
+        ));
+    }
+
+    #[test]
     fn responses_become_probe_and_hydration_outputs() {
         let h = harness(Path::new("/nonexistent"));
         let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
@@ -666,17 +847,25 @@ mod tests {
             mode: SendMode::Auto,
             origin: demi_protocol::meta::Origin::Human,
         };
-        for line in d.encode(&send).unwrap() {
+        for line in d.encode(&send).unwrap().lines {
             d.decode_input(line.as_bytes(), Timestamp(1));
         }
         assert_eq!(d.idle(), Idle::AwaitingReceipts);
         assert!(d.is_busy());
 
         let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
-        let probe = d.encode(&AgentCommand::GetState).unwrap().remove(0);
+        let probe = d.encode(&AgentCommand::GetState).unwrap().lines.remove(0);
         d.decode_input(probe.as_bytes(), Timestamp(1));
         let reply = r#"{"type":"response","id":"d1","command":"get_state","success":true,"data":{"isStreaming":false}}"#;
-        assert_eq!(d.decode(reply.as_bytes(), Timestamp(2)), [Output::Probed]);
+        let out = d.decode(reply.as_bytes(), Timestamp(2));
+        assert!(matches!(out.first(), Some(Output::Probed)));
+        assert!(matches!(
+            out.get(1),
+            Some(Output::Control {
+                result: Ok(ControlResponse::SessionState { .. }),
+                ..
+            })
+        ));
         assert_eq!(d.idle(), Idle::Confirmed);
 
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
@@ -690,7 +879,7 @@ mod tests {
         );
 
         let request = d.encode(&AgentCommand::Hydrate { since: None }).unwrap();
-        d.decode_input(request[0].as_bytes(), Timestamp(2));
+        d.decode_input(request.lines[0].as_bytes(), Timestamp(2));
         let refused = r#"{"type":"response","id":"d2","command":"get_entries","success":false,"error":"Entry not found: x"}"#;
         assert_eq!(
             d.decode(refused.as_bytes(), Timestamp(3)).last(),

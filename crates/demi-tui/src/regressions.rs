@@ -590,6 +590,22 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
 }
 
 #[test]
+fn a_refused_session_control_keeps_its_input_draft() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/session");
+    app.editor_revision = 3;
+    app.complete(Completion::Controlled {
+        id: "agent-a".into(),
+        action: AgentControl::SessionStats,
+        revision: 3,
+        result: Err("Pi refused control".into()),
+    });
+    assert_eq!(app.editor.text(), "/session");
+    assert!(app.status.contains("draft retained"), "{}", app.status);
+}
+
+#[test]
 fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     let mut app = app();
     app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];

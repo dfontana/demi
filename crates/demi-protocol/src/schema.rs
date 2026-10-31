@@ -4,7 +4,9 @@
 use crate::agent::{AgentRow, SpawnSpec};
 use crate::attach::{AttachBeginParams, AttachEndParams, AttachResult, AttachStatus};
 use crate::control::{
-    AgentCommand, CompactParams, CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CommandAction,
+    CompactParams, CompactResult, ConfigureParams, ConfigureResult, ModelsResult, SessionContext,
+    SessionStats, SessionTokens,
 };
 use crate::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Disposition, Hello, IdParams, InterruptResult,
@@ -71,6 +73,13 @@ struct DemiProtocol {
     mcp_catalog_params: McpCatalogParams,
     mcp_catalog_entry: McpCatalogEntry,
     agent_command: AgentCommand,
+    command_action: CommandAction,
+    agent_control: AgentControl,
+    agent_control_params: AgentControlParams,
+    agent_control_result: AgentControlResult,
+    session_stats: SessionStats,
+    session_tokens: SessionTokens,
+    session_context: SessionContext,
     compact_params: CompactParams,
     compact_result: CompactResult,
     configure_params: ConfigureParams,

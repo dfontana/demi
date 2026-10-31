@@ -1,6 +1,6 @@
 //! Worker results (DESIGN §5 Result delivery, §11): `agents.wait`,
 //! `agents.result`, and the `deliveries.claim` push to a bridge. Served from
-//! M2-05; protocol 4 only defines the shapes.
+//! M2-05 (protocol 4).
 
 use crate::agent::{SessionRef, UsageSnapshot};
 use crate::ids::{AgentId, DeliveryId, Timestamp};
@@ -35,8 +35,8 @@ pub enum TurnStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitParams {
-    /// Workers to wait for; absent means every agent whose results go to the
-    /// caller.
+    /// Workers to wait for; absent means the caller's descendants (or the
+    /// whole tree for a human caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<AgentId>>,
     /// At most [`MAX_WAIT_MS`] (120000), which is also the default.
@@ -92,8 +92,8 @@ pub struct Delivery {
     pub id: DeliveryId,
     pub worker_id: AgentId,
     pub worker_name: String,
-    /// The agent the result goes to (the worker's parent).
-    pub parent_id: AgentId,
+    /// The worker's parent; null for a human-dispatched worker.
+    pub parent_id: Option<AgentId>,
     pub turn: u32,
     pub status: TurnStatus,
     /// Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has

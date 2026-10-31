@@ -6,8 +6,11 @@ import type {
   SendMode,
   SpawnResult,
   WorkspaceReq,
+  AgentResult,
+  WaitResult,
 } from "./protocol.ts";
 import type { BridgeClient } from "./client.ts";
+import { formatResults } from "./delivery.ts";
 
 export type SchemaBuilder = typeof import("typebox").Type;
 type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
@@ -115,6 +118,39 @@ export function registerDemiTools(
         content: [{ type: "text", text: selected.length ? selected.map(formatAgentRow).join("\n") : "No agents." }],
         details: { rows: selected },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "wait",
+    label: "Wait",
+    description: "Wait for settled worker results, claiming them instead of pushing them. Defaults to your descendants. At most 120 seconds.",
+    parameters: TypeBox.Object({
+      agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
+      timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: 120000 })),
+    }),
+    async execute(_toolCallId, params) {
+      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id));
+      const result = await client.call<WaitResult>("agents.wait", {
+        ...(ids === undefined ? {} : { ids }),
+        ...(params.timeout_ms === undefined ? {} : { timeoutMs: params.timeout_ms }),
+      });
+      return { content: [{ type: "text", text: result.deliveries.length ? formatResults(result.deliveries) : "Nothing settled yet." }], details: result };
+    },
+  });
+
+  pi.registerTool({
+    name: "result",
+    label: "Result",
+    description: "Read an agent's last settled text, status and usage. Set full for text beyond the 16 KiB display cap.",
+    parameters: TypeBox.Object({
+      agent_id: TypeBox.String(),
+      full: TypeBox.Optional(TypeBox.Boolean()),
+    }),
+    async execute(_toolCallId, params) {
+      const agent = await resolveAgent(client, params.agent_id);
+      const result = await client.call<AgentResult | null>("agents.result", { id: agent.id, full: params.full ?? false });
+      return { content: [{ type: "text", text: result ? `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}\n${result.text}` : "No settled result yet." }], details: result };
     },
   });
 

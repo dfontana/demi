@@ -111,11 +111,13 @@ What M2's bridge, profiles and slash commands rely on; from `docs/{extensions,cl
   - busy: queued as a steer (default) or follow-up, or with `triggerTurn:false` appended after the current turn;
   - idle with `triggerTurn`: starts a run (`before_agent_start` gets `messageType:"custom"`); idle without it: appended, no turn;
   - `nextTurn`: held for the next run.
+  - **M2-05 static acceptance check (1.4.0):** `ExtensionAPI.sendMessage` returns `void`; `agent-session.js` `runner.bindCore` calls async `sendCustomMessage(...).catch(emitError)`, so returning is not an acceptance receipt. With `triggerTurn:true, deliverAs:"followUp"`, idle starts a run and busy queues a follow-up; `triggerTurn:false` while busy only defers an append. The matching custom `message_end` is observable once the message is processed. `_handleAgentEvent` awaits extension hooks **before** appending that custom message to the session: this is acceptance, not durable persistence. Demi's bridge acknowledges at that event, not the void API return. Checked by installed declarations/source plus mocked API tests; not a live Pi delivery probe.
   Demi shows `display:true` entries when hydrating but ignores a live `role:"custom"` `message_end`.
 - `sendUserMessage(content, {deliverAs?: "steer"|"followUp", expandPromptTemplates?})` always triggers a turn; `deliverAs` is required while busy, including while a run starts.
 - `registerFlag(name, {type: "boolean"|"string", default?, description?})` and `getFlag(name)`: long options only.
 - `registerCommand(name, {description?, getArgumentCompletions?, handler(args, ctx)})` lists the command in `get_commands` with `source:"extension"`.
 - Events (`pi.on`): `session_start{reason: startup|reload|new|resume|fork, previousSessionFile?}`; `session_shutdown{reason: quit|reload|new|resume|fork, targetSessionFile?}`, also on stdin EOF (`dispose()`), SIGTERM and SIGHUP; `agent_end{messages}`; `agent_settled{aborted}`; `before_agent_start`, `turn_end`, `tool_call`, `input` and more.
+- `before_agent_start` exposes mutable `systemPromptOptions` with structured `sections`; in-place section changes are seen by later handlers. Returning `systemPrompt` or setting `forceSystemPrompt` replaces the whole prompt, so Demi's director extension adds a section instead. Static check only (Pi 1.4.0 `docs/extensions.md`, `dist/core/extensions/types.d.ts`); no live run.
 - `ctx`: `mode` (`tui|rpc|json|print`), `hasUI`, `cwd`, `sessionManager.getSessionFile()`, `isIdle()`, `getContextUsage()`, `compact()`, `shutdown()`.
 
 **CLI flags**

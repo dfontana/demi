@@ -1,9 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createBridgeClient, type BridgeClient } from "./client.ts";
+import { registerDirectorPrompt } from "./director-prompt.ts";
 import { registerDemiTools, type SchemaBuilder } from "./tools.ts";
+import { registerDeliveryPush } from "./delivery.ts";
 
 export interface BridgeEnvironment {
   DEMI_AGENT_ID?: string;
+  DEMI_ROLE?: string;
   DEMI_SOCKET?: string;
 }
 
@@ -65,10 +68,12 @@ export async function registerDemiExtension(
 ): Promise<BridgeClient | undefined> {
   const client = registerDemiBridge(pi, environment, log);
   if (!client) return undefined;
+  registerDirectorPrompt(pi, environment.DEMI_ROLE);
   // Pi 1.4 maps this host-provided dependency into extension modules. Let a
   // registration failure reject extension loading instead of hiding missing tools.
   const builder = typebox ?? (await import("typebox")).Type;
   registerDemiTools(pi, client, builder);
+  registerDeliveryPush(pi, client);
   return client;
 }
 

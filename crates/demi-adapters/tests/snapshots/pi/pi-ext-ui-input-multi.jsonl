@@ -16,6 +16,7 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_9a61dbfe69324ec382997d4958963f5f|fc_0c99834d20fa92a0016adbff4afe9081a39aa36cd20d65ed91","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User has answered your questions: \"Which color?\"=\"green\". You can now continue with the user's answers in mind."}}],"rawOutput":{"content":[{"type":"text","text":"User has answered your questions: \"Which color?\"=\"green\". You can now continue with the user's answers in mind."}],"details":{"answers":[{"questionIndex":0,"question":"Which color?","kind":"custom","answer":"green"}],"cancelled":false}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"green"},"messageId":"L1m3"}}}
+{"settled":{"text":"green","status":"done","usage":{"input":3367,"output":58,"cacheRead":3072,"cacheWrite":0,"costUsd":0.00039642,"model":"openai-codex/gpt-6-luna","at":3088}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r2","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
@@ -33,4 +34,5 @@
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"apple"},"messageId":"L1m6"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":","},"messageId":"L1m6"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" plum"},"messageId":"L1m6"}}}
+{"settled":{"text":"apple, plum","status":"done","usage":{"input":458,"output":77,"cacheRead":6272,"cacheWrite":0,"costUsd":0.00014702,"model":"openai-codex/gpt-6-luna","at":4911}}}
 {"event":{"type":"status","data":{"status":"idle"}}}

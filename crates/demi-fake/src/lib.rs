@@ -95,6 +95,13 @@ struct State {
     abort_replies: Vec<Value>,
     /// Manual compaction first aborts an active run, then replies after compaction.
     compact_replies: Vec<Value>,
+    compacting: bool,
+    compact_delay_ms: u64,
+    model_provider: String,
+    model_id: String,
+    thinking_level: String,
+    session_name: Option<String>,
+    last_assistant_text: Option<String>,
     steering: VecDeque<String>,
     follow_up: VecDeque<String>,
     dialogs: HashMap<String, oneshot::Sender<Value>>,
@@ -284,16 +291,23 @@ async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
     }
     out(json!({"type": "agent_settled", "aborted": aborted}));
     for id in compactions {
-        finish_compaction(&st, &id);
+        finish_compaction(&st, &id).await;
     }
     for id in replies {
         respond(&id, "abort", None);
     }
 }
 
-fn finish_compaction(st: &Shared, id: &Value) {
+async fn finish_compaction(st: &Shared, id: &Value) {
+    st.borrow_mut().compacting = true;
+    out(json!({"type": "compaction_start", "reason": "manual"}));
+    let delay = st.borrow().compact_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let first_kept = {
         let mut s = st.borrow_mut();
+        s.compacting = false;
         let first_kept = s.leaf.clone();
         append_entry(
             &mut s,
@@ -303,7 +317,6 @@ fn finish_compaction(st: &Shared, id: &Value) {
     };
     let result = json!({"summary": "fake summary", "firstKeptEntryId": first_kept, "tokensBefore": 10,
         "estimatedTokensAfter": 2, "details": {}});
-    out(json!({"type": "compaction_start", "reason": "manual"}));
     out(
         json!({"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
         "result": result}),
@@ -422,8 +435,9 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     }
     let mut s = st.borrow_mut();
     s.output_tokens += reply.len() as u64;
-    let mut assistant = json!({"role": "assistant", "content": [{"type": "text", "text": reply}], "provider": "fake",
-        "model": "fake-1", "stopReason": "stop", "usage": usage(prompt.len() as u64, reply.len() as u64)});
+    s.last_assistant_text = Some(reply.clone());
+    let mut assistant = json!({"role": "assistant", "content": [{"type": "text", "text": reply}], "provider": s.model_provider,
+        "model": s.model_id, "stopReason": "stop", "usage": usage(prompt.len() as u64, reply.len() as u64)});
     if let Some(e) = &script.error {
         assistant["stopReason"] = json!("error");
         assistant["errorMessage"] = json!(e);
@@ -550,6 +564,11 @@ async fn dialog(st: &Shared, ask: &Ask) -> String {
     }
 }
 
+fn model_object(provider: &str, id: &str) -> Value {
+    json!({"provider": provider, "id": id, "name": format!("Fake Model {id}"),
+        "reasoning": true, "contextWindow": 100_000, "maxTokens": 8192})
+}
+
 fn stats(st: &State) -> Value {
     let total = st.input_tokens + st.output_tokens;
     json!({
@@ -558,6 +577,7 @@ fn stats(st: &State) -> Value {
         "assistantMessages": st.messages.iter().filter(|m| m["role"] == "assistant").count(),
         "totalMessages": st.messages.len(),
         "tokens": {"input": st.input_tokens, "output": st.output_tokens, "cacheRead": 0, "cacheWrite": 0, "total": total},
+        "toolCalls": 0, "toolResults": 0,
         "cost": 0.0,
         "contextUsage": {"tokens": total, "contextWindow": 100_000, "percent": total as f64 / 1000.0},
     })
@@ -575,6 +595,22 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
     match kind {
         "prompt" => {
             let mut s = st.borrow_mut();
+            if s.compacting {
+                drop(s);
+                return fail(&id, kind, "Agent is currently compacting.");
+            }
+            if text == "/handled" || text == "/handled-run" {
+                drop(s);
+                respond(&id, kind, Some(json!({"disposition": "handled"})));
+                if text == "/handled-run" {
+                    tokio::task::spawn_local(run(
+                        st.clone(),
+                        wake.clone(),
+                        "independent extension work".into(),
+                    ));
+                }
+                return;
+            }
             if !s.streaming {
                 s.streaming = true;
                 drop(s);
@@ -633,9 +669,12 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
         }
         "get_state" => {
             let s = st.borrow();
-            let data = json!({"model": {"id": "fake-1", "provider": "fake"}, "thinkingLevel": "minimal",
-                "isStreaming": s.streaming, "sessionFile": s.session_file, "sessionId": "fake-session",
-                "messageCount": s.messages.len(), "pendingMessageCount": s.steering.len() + s.follow_up.len()});
+            let mut data = json!({"model": {"id": s.model_id, "provider": s.model_provider}, "thinkingLevel": s.thinking_level,
+                "isStreaming": s.streaming, "isCompacting": s.compacting, "sessionFile": s.session_file, "sessionId": "fake-session",
+                "sessionName": s.session_name, "messageCount": s.messages.len(), "pendingMessageCount": s.steering.len() + s.follow_up.len()});
+            if s.session_name.is_none() {
+                data.as_object_mut().unwrap().remove("sessionName");
+            }
             drop(s);
             respond(&id, kind, Some(data));
         }
@@ -677,13 +716,77 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
                 drop(s);
                 wake.notify_waiters();
             } else {
+                s.compacting = true;
                 drop(s);
-                finish_compaction(st, &id);
+                let shared = st.clone();
+                tokio::task::spawn_local(async move {
+                    finish_compaction(&shared, &id).await;
+                });
             }
         }
-        "set_model" | "set_thinking_level" | "get_commands" => {
-            let data = (kind == "get_commands").then(|| json!({"commands": []}));
-            respond(&id, kind, data);
+        "get_commands" => respond(
+            &id,
+            kind,
+            Some(json!({"commands": [
+                {"name": "review:1", "description": "First review command", "source": "extension"},
+                {"name": "review:2", "description": "Second review command", "source": "extension"},
+                {"name": "skill:review", "source": "skill"},
+                {"name": "fix-tests", "description": "Fix failing tests", "source": "prompt"},
+                {"name": "handled", "description": "Handled extension command", "source": "extension"},
+                {"name": "handled-run", "description": "Handled extension that starts independent work", "source": "extension"},
+                {"name": "panel", "description": "Uses ui.custom()", "source": "extension"}
+            ]})),
+        ),
+        "get_available_models" => respond(
+            &id,
+            kind,
+            Some(json!({"models": [
+                {"provider": "fake", "id": "fake-1", "name": "Fake Model One", "reasoning": true, "contextWindow": 100000},
+                {"provider": "fake", "id": "fake-2", "name": "Fake Model Two", "reasoning": true, "contextWindow": 200000}
+            ]})),
+        ),
+        "get_available_thinking_levels" => respond(
+            &id,
+            kind,
+            Some(json!({"levels": ["off", "minimal", "low", "medium", "high"]})),
+        ),
+        "set_model" => {
+            let (provider, model_id) = (
+                cmd["provider"].as_str().unwrap_or("fake").to_owned(),
+                cmd["modelId"].as_str().unwrap_or("fake-1").to_owned(),
+            );
+            let model = model_object(&provider, &model_id);
+            {
+                let mut s = st.borrow_mut();
+                s.model_provider = provider;
+                s.model_id = model_id;
+            }
+            respond(&id, kind, Some(model));
+        }
+        "set_thinking_level" => {
+            st.borrow_mut().thinking_level = cmd["level"].as_str().unwrap_or("off").to_owned();
+            respond(&id, kind, None);
+        }
+        "set_session_name" => {
+            st.borrow_mut().session_name = cmd["name"].as_str().map(str::to_owned);
+            respond(&id, kind, None);
+        }
+        "export_html" => {
+            let path = cmd["outputPath"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    st.borrow()
+                        .session_file
+                        .as_ref()
+                        .map(|file| file.with_extension("html").to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "fake-session.html".into());
+            respond(&id, kind, Some(json!({"path": path})));
+        }
+        "get_last_assistant_text" => {
+            let text = st.borrow().last_assistant_text.clone();
+            respond(&id, kind, Some(json!({"text": text})));
         }
         // Replies to unknown ids are silently ignored, like Pi.
         "extension_ui_response" => {
@@ -714,6 +817,13 @@ pub fn main(args: Vec<String>) {
     }
     let mut state = State {
         session_file: arg("--session").map(PathBuf::from),
+        compact_delay_ms: std::env::var("DEMI_FAKE_COMPACT_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(150),
+        model_provider: "fake".into(),
+        model_id: "fake-1".into(),
+        thinking_level: "minimal".into(),
         ..State::default()
     };
     load_session(&mut state);

@@ -1,19 +1,21 @@
 # demi-bridge
 
-A thin Pi extension embedded by `demi-adapters` and installed under the XDG data directory as `demi/bridge/<sha256>/`. Pi loads it only when Demi passes `--extension`; it is not installed in or discovered from `~/.pi`. M2-04 adds four native Pi tools (`dispatch`, `send`, `agents`, `stop`) on top of the lifecycle-scoped daemon RPC client. The extension registers no agent loop or provider client; demid remains the dispatcher. Dispatch normally queues at Demi's capacity limits; `no_queue: true` requests an immediate refusal instead (M2-10). Compact rows show `queued`; sending to an already queued worker refuses rather than bypassing admission.
+A thin Pi extension embedded by `demi-adapters` under the XDG data directory as `demi/bridge/<sha256>/`. Only Demi launches pass `--extension`; nothing is installed in `~/.pi`, and plain Pi is untouched. Six native tools (`dispatch`, `send`, `agents`, `stop`, `wait`, `result`) use the lifecycle-scoped daemon RPC client. No agent loop or provider client is added. Dispatch queues at capacity; `no_queue: true` requests refusal. Sending to an already queued worker refuses rather than bypassing admission. Compact rows use explicit parent ids.
 
-The extension has no npm dependencies. Pi's host-provided extension API and TypeBox are imported without bundling; runtime code uses only `node:net` and the relative TypeScript sources. `index.ts`, `client.ts`, generated `protocol.ts` and `tools.ts` are embedded and installed together so relative imports resolve. Pi 1.4.0 documents `typebox` as host-provided and its extension loader maps the `typebox` specifier to Pi's own copy.
+There are no npm dependencies. Pi supplies its extension API and TypeBox; runtime code uses `node:net` and relative sources. All six sources (`index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts`, `delivery.ts`, `director-prompt.ts`) are hashed, installed and verified together. For `DEMI_ROLE=director`, a `before_agent_start` system-prompt section adds director guidance without replacing the owner's addendum or profile composition.
 
-`src/protocol.ts` is **generated**; don't edit it. It is produced from `schema/demi-protocol.schema.json` by `crates/demi-protocol/src/ts.rs`, and a test fails when it is stale, as the schema snapshot test does. After changing a type in `demi-protocol`, regenerate both:
+Attached result pushes call `pi.sendMessage` with `triggerTurn:true, deliverAs:"followUp"`: idle starts a turn, busy queues one. The void API return is not acceptance; only the matching custom `message_end` acknowledges the batch. That hook precedes Pi's session append, so it is not an fsync guarantee. Unacknowledged results stay pending for reconnect/lease return; repeats retain worker id and turn.
+
+`src/protocol.ts` is **generated** from `schema/demi-protocol.schema.json` by `crates/demi-protocol/src/ts.rs`; staleness tests cover both. Regenerate with:
 
 ```sh
 DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --locked
 ```
 
-Bridge tests use Node's built-in runner, with no package install:
+Tests use Node's built-in runner without package installation:
 
 ```sh
 node --test --experimental-strip-types bridge/test/*.test.ts
 ```
 
-Cargo runs these tests through `demi-it`; Node 22.19+ is required. TypeScript source can be checked with a strict `tsc` invocation, using Pi's declarations for the type-only host API import.
+Cargo also runs these through `demi-it` (Node 22.19+). Strict TypeScript checks use the installed Pi declarations and host TypeBox read-only.

@@ -22,5 +22,6 @@
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" one"},"messageId":"L1m2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" word"},"messageId":"L1m2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."},"messageId":"L1m2"}}}
+{"settled":{"text":"PINEAPPLE — you asked me to reply with the codeword in one word.","status":"done","usage":{"input":120,"output":21,"cacheRead":5120,"cacheWrite":0,"costUsd":0.0000737,"model":"openai-codex/gpt-6-luna","at":5201}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"event":{"type":"status_line","data":{"key":"mcp"}}}

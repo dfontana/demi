@@ -7,7 +7,7 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,9 +15,13 @@ use crate::admission::{LaunchIntent, Prompt};
 use crate::attach::{self, Lease};
 use crate::history::Live;
 use demi_adapters::command::AgentCommand;
-use demi_adapters::driver::{Driver, Idle, Output};
-use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
+use demi_adapters::driver::{ControlResponse, Driver, Idle, Output, PromptDisposition};
+use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
+use demi_protocol::control::{
+    AgentCommand as CommandInfo, AgentControl, AgentControlResult, CommandAction, CommandSource,
+    CompactResult, ConfigureResult, ModelInfo, ModelsResult,
+};
 use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
@@ -47,6 +51,11 @@ const RECONNECT: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
     Admitted(LaunchIntent),
+    /// Result push: completes only at a correlated harness receipt.
+    Deliver {
+        text: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     AttachBegin {
         force: bool,
         reply: oneshot::Sender<Result<AttachResult>>,
@@ -78,6 +87,10 @@ pub enum Cmd {
         mode: StopMode,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Retire an idle director before replacing its session.
+    RetireDirector {
+        reply: oneshot::Sender<Result<()>>,
+    },
     Resume {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -89,6 +102,25 @@ pub enum Cmd {
     Remove {
         workspace: RemoveWorkspace,
         reply: oneshot::Sender<Result<RemoveResult>>,
+    },
+    Commands {
+        reply: oneshot::Sender<Result<Vec<CommandInfo>>>,
+    },
+    Compact {
+        instructions: Option<String>,
+        reply: oneshot::Sender<Result<CompactResult>>,
+    },
+    Configure {
+        model: Option<String>,
+        thinking: Option<String>,
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+    },
+    Models {
+        reply: oneshot::Sender<Result<ModelsResult>>,
+    },
+    Control {
+        action: AgentControl,
+        reply: oneshot::Sender<Result<AgentControlResult>>,
     },
 }
 
@@ -206,6 +238,9 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         removed: false,
         want_diffstat: false,
         clearing: VecDeque::new(),
+        delivery_receipts: HashMap::new(),
+        pending_controls: HashMap::new(),
+        commands: None,
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -232,6 +267,7 @@ impl Stopping {
 }
 
 struct Actor {
+    delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
     d: Arc<Daemon>,
     id: AgentId,
     /// The current (or last) launch number; 0 before the first.
@@ -266,6 +302,74 @@ struct Actor {
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
     clearing: VecDeque<Option<oneshot::Sender<Result<Vec<String>>>>>,
+    /// RPC ids awaiting one of the control/prompt replies. Kept out of the
+    /// persisted event stream; after a daemon restart no caller is waiting.
+    pending_controls: HashMap<String, PendingControl>,
+    /// Refreshed from Pi while a launch is live; used to refuse extension
+    /// commands which require Pi's own interactive screen.
+    commands: Option<Vec<CommandInfo>>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PendingControl {
+    Prompt {
+        reply: Option<oneshot::Sender<Result<Disposition>>>,
+        disposition: Disposition,
+    },
+    Commands(oneshot::Sender<Result<Vec<CommandInfo>>>),
+    SendPreflight {
+        text: String,
+        mode: SendMode,
+        origin: Origin,
+        disposition: Disposition,
+        reply: oneshot::Sender<Result<Disposition>>,
+    },
+    Compact(oneshot::Sender<Result<CompactResult>>),
+    Models {
+        reply: oneshot::Sender<Result<ModelsResult>>,
+        models: Option<Vec<ModelInfo>>,
+        thinking_levels: Option<Vec<String>>,
+        current_model: Option<String>,
+        thinking: Option<String>,
+    },
+    Configure {
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
+    Control {
+        reply: oneshot::Sender<Result<AgentControlResult>>,
+        action: AgentControl,
+        after_set_name: bool,
+    },
+}
+
+fn fail_control(pending: PendingControl, error: String) {
+    match pending {
+        PendingControl::Prompt { reply, .. } => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            }
+        }
+        PendingControl::Commands(reply) => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::SendPreflight { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Compact(reply) => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Models { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Configure { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PendingControl::Control { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+    }
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -433,8 +537,18 @@ impl Actor {
             .reg
             .set_last_status_before_interrupt(&self.id, None)?;
         if let Some(Prompt { text, mode, origin }) = intent.prompt {
-            self.write_cmd(AgentCommand::Send { text, mode, origin })
-                .await?;
+            // Delayed admission must do the same dynamic slash preflight as
+            // an immediate send; attach-only commands never become model text.
+            // No prompt has been submitted yet on this fresh launch. A refused
+            // preflight must not strand its row in Starting forever.
+            if text.trim_start().starts_with('/') {
+                self.status = RunStatus::Idle;
+                self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+                self.d.publish_row(&self.id);
+            }
+            let (reply, _) = oneshot::channel();
+            self.send_running(text, mode, origin, Disposition::Sent, reply)
+                .await;
         } else {
             self.status = RunStatus::Idle;
             self.d.reg.set_status(&self.id, RunStatus::Idle)?;
@@ -570,6 +684,7 @@ impl Actor {
                 return Err(format!("agent workspace is {}", workspace.state));
             }
         }
+        self.fail_controls("Pi exited before replying");
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
         crate::daemon::private_dirs(&agent_dir)?;
@@ -600,6 +715,7 @@ impl Actor {
         self.launch = n;
         self.codec = None;
         self.conn = None;
+        self.commands = None;
         self.pending.clear();
         self.transcript = Transcript::default();
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
@@ -895,6 +1011,10 @@ impl Actor {
     }
 
     fn attach_failed(&mut self, message: String) {
+        let no_writer_lifecycle = match self.record() {
+            Ok(record) if record.role == Role::Worker => Lifecycle::Parked,
+            Ok(_) | Err(_) => Lifecycle::Stopped(StopReason::User),
+        };
         if let Some(l) = &mut self.lease {
             l.status.state = LeaseState::Failed;
             l.status.notice = Some(message.clone());
@@ -905,7 +1025,7 @@ impl Actor {
         self.set_lifecycle(if self.conn.is_some() {
             Lifecycle::Running
         } else {
-            Lifecycle::Parked
+            no_writer_lifecycle
         });
         for r in self.attach_replies.drain(..) {
             let _ = r.send(Err(message.clone()));
@@ -1041,8 +1161,8 @@ impl Actor {
         }
     }
 
-    /// Ends an active lease and parks the agent, unless a harness holds the
-    /// session lock or the zmx session is still live.
+    /// Ends an active lease and parks workers (stopping directors), unless a
+    /// harness holds the session lock or the zmx session is still live.
     async fn attach_release(&mut self) -> Result<AttachStatus> {
         let Some(l) = self.lease.clone().filter(Lease::active) else {
             return Err("no active attach lease".into());
@@ -1077,7 +1197,11 @@ impl Actor {
             ));
         }
         self.awaiting_hydrate = false;
-        self.attach_failed("released by the owner; parked".into());
+        let notice = match self.record() {
+            Ok(record) if record.role == Role::Worker => "released by the owner; parked",
+            Ok(_) | Err(_) => "released by the owner; director stopped",
+        };
+        self.attach_failed(notice.into());
         self.lease
             .as_ref()
             .map(|l| l.status.clone())
@@ -1123,13 +1247,37 @@ impl Actor {
                 Cmd::Send { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
+                Cmd::Commands { reply } => {
+                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
+                }
                 Cmd::Remove { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 Cmd::Interrupt { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
-                Cmd::Respond { reply, .. } | Cmd::Stop { reply, .. } | Cmd::Resume { reply } => {
+                Cmd::RetireDirector { reply } => {
+                    let _ = reply.send(Err(
+                        "director has an active attach lease; return it to Demi before replacing its session"
+                            .into(),
+                    ));
+                }
+                Cmd::Deliver { reply, .. }
+                | Cmd::Respond { reply, .. }
+                | Cmd::Stop { reply, .. }
+                | Cmd::Resume { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Compact { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Configure { reply, .. } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Models { reply } => {
+                    let _ = reply.send(Err("attach lease owns the session".into()));
+                }
+                Cmd::Control { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 _ => unreachable!(),
@@ -1138,6 +1286,7 @@ impl Actor {
         }
         match c {
             Cmd::Admitted(_) => unreachable!(),
+            Cmd::Deliver { text, reply } => self.deliver(text, reply).await,
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now
@@ -1165,9 +1314,7 @@ impl Actor {
                 mode,
                 origin,
                 reply,
-            } => {
-                let _ = reply.send(self.send(text, mode, origin).await);
-            }
+            } => self.send(text, mode, origin, reply).await,
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply)).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
@@ -1200,6 +1347,7 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::Stop { mode, reply } => self.stop(mode, reply).await,
+            Cmd::RetireDirector { reply } => self.retire_director(reply).await,
             Cmd::Resume { reply } => {
                 let _ = reply.send(self.resume().await);
             }
@@ -1219,6 +1367,31 @@ impl Actor {
                     ),
                 }));
             }
+            Cmd::Commands { reply } => {
+                if self.conn.is_none() {
+                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
+                } else if let Err(e) = self
+                    .write_control(AgentCommand::GetCommands, PendingControl::Commands(reply))
+                    .await
+                {
+                    eprintln!("demid: {}: command discovery: {e}", self.id);
+                }
+            }
+            Cmd::Compact {
+                instructions,
+                reply,
+            } => {
+                if let Err(e) = self.compact(instructions, reply).await {
+                    eprintln!("demid: {}: compact: {e}", self.id);
+                }
+            }
+            Cmd::Configure {
+                model,
+                thinking,
+                reply,
+            } => self.configure(model, thinking, reply).await,
+            Cmd::Models { reply } => self.models(reply).await,
+            Cmd::Control { action, reply } => self.control(action, reply).await,
             Cmd::Remove { workspace, reply } => {
                 let result = if self.conn.is_some() {
                     Err("the agent has a live shim; stop it before removal".into())
@@ -1257,6 +1430,54 @@ impl Actor {
         }
     }
 
+    async fn deliver(&mut self, text: String, reply: oneshot::Sender<Result<()>>) {
+        let ready = async {
+            if self.stopping.is_some() {
+                return Err("the agent is stopping".into());
+            }
+            if self.conn.is_none() {
+                if self.record()?.lifecycle != Lifecycle::Parked {
+                    return Err("parent is not running or parked".into());
+                }
+                // The delivery row remains pending while its parent's idle
+                // relaunch queues; do not store/replay a second prompt intent.
+                if !self.relaunch(None).await? {
+                    return Err("parent relaunch queued for capacity".into());
+                }
+            }
+            let codec = self.codec.as_mut().ok_or("the agent is not running")?;
+            let encoded = codec.encode(&AgentCommand::Send {
+                text,
+                mode: SendMode::FollowUp,
+                origin: Origin::Demi,
+            })?;
+            if encoded.lines.len() != 1 {
+                return Err("delivery requires one correlated send".into());
+            }
+            let line = encoded.lines.into_iter().next().unwrap();
+            let id = codec
+                .send_id(&line)
+                .ok_or("harness cannot acknowledge deliveries")?;
+            Ok((id, line))
+        }
+        .await;
+        match ready {
+            Ok((id, line)) => {
+                self.delivery_receipts.insert(id.clone(), reply);
+                self.awaiting_input = true;
+                if !self
+                    .req(json!({"op":"write", "line":line}), Some(id.clone()))
+                    .await
+                {
+                    self.delivery_receipts.remove(&id);
+                }
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
     async fn write_cmd(&mut self, cmd: AgentCommand) -> Result<()> {
         self.write_tagged(cmd, None).await
     }
@@ -1265,11 +1486,11 @@ impl Actor {
         let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
             return Err("the agent is not running".into());
         };
-        let lines = codec.encode(&cmd)?;
+        let encoded = codec.encode(&cmd)?;
         if matches!(cmd, AgentCommand::Send { .. }) {
             self.awaiting_input = true;
         }
-        for line in lines {
+        for line in encoded.lines {
             if !self
                 .req(json!({"op": "write", "line": line}), tag.clone())
                 .await
@@ -1280,6 +1501,61 @@ impl Actor {
         Ok(())
     }
 
+    /// Write a correlated Pi command and keep its caller until the adapter
+    /// decodes the response from the shim log.
+    async fn write_control(&mut self, cmd: AgentCommand, pending: PendingControl) -> Result<()> {
+        let encoded = match self.codec.as_mut() {
+            Some(codec) if self.conn.is_some() => codec.encode(&cmd),
+            _ => Err("the agent is not running".into()),
+        };
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                fail_control(pending, error.clone());
+                return Err(error);
+            }
+        };
+        let Some(request_id) = encoded.response_ids.first().cloned() else {
+            let error = "Pi command has no correlated response id".to_owned();
+            fail_control(pending, error.clone());
+            return Err(error);
+        };
+        if matches!(cmd, AgentCommand::Send { .. }) {
+            self.awaiting_input = true;
+        }
+        self.pending_controls.insert(request_id.clone(), pending);
+        for line in encoded.lines {
+            if !self.req(json!({"op": "write", "line": line}), None).await {
+                let error = "the shim connection failed".to_owned();
+                if let Some(pending) = self.pending_controls.remove(&request_id) {
+                    fail_control(pending, error.clone());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_prompt_with_commands(&self, text: &str, commands: &[CommandInfo]) -> Result<()> {
+        let name = text
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|body| body.split_ascii_whitespace().next())
+            .unwrap_or_default();
+        if let Some(command) = commands.iter().find(|command| command.name == name)
+            && command.source != CommandSource::Builtin
+        {
+            return if command.action == CommandAction::AttachOnly {
+                Err(format!(
+                    "Pi command `/{name}` needs Pi's TUI; attach with `space a`"
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        self.d.cfg.harness.validate_prompt(text)
+    }
+
     /// A send to a stopped agent relaunches it; one interrupted mid-turn
     /// gets the resume message ahead of the text, as `resume` would send.
     async fn send(
@@ -1287,38 +1563,210 @@ impl Actor {
         mut text: String,
         mode: SendMode,
         origin: Origin,
-    ) -> Result<Disposition> {
-        if self.stopping.is_some() {
-            return Err("the agent is stopping".into());
-        }
-        if self.conn.is_none() {
-            let rec = self.record()?;
-            match rec.lifecycle {
-                Lifecycle::Attached => return Err("the agent is attached".into()),
-                Lifecycle::Queued => {
-                    return Err("the agent is queued; wait for admission or stop it".into());
+        reply: oneshot::Sender<Result<Disposition>>,
+    ) {
+        let result = async {
+            if self.stopping.is_some() {
+                return Err("the agent is stopping".into());
+            }
+            let mut disposition = Disposition::Sent;
+            if self.conn.is_none() {
+                if let Some(commands) = &self.commands {
+                    self.validate_prompt_with_commands(&text, commands)?;
+                } else {
+                    self.d.cfg.harness.validate_prompt(&text)?;
                 }
-                Lifecycle::Starting => return Err("the agent is still starting".into()),
-                _ => {}
-            }
-            let resume = self.resume_text(&rec);
-            if let Some(r) = resume {
-                text = format!("{r}\n\n{text}");
-            }
-            return self
-                .relaunch(Some(Prompt { text, mode, origin }))
-                .await
-                .map(|admitted| {
-                    if admitted {
-                        Disposition::Relaunched
-                    } else {
-                        Disposition::Queued
+                let rec = self.record()?;
+                match rec.lifecycle {
+                    Lifecycle::Attached => return Err("the agent is attached".into()),
+                    Lifecycle::Queued => {
+                        return Err("the agent is queued; wait for admission or stop it".into());
                     }
-                });
+                    Lifecycle::Starting => return Err("the agent is still starting".into()),
+                    _ => {}
+                }
+                if let Some(resume) = self.resume_text(&rec) {
+                    text = format!("{resume}\n\n{text}");
+                }
+                let repo = self.d.writer_repo(&rec).await?;
+                let mut intent = LaunchIntent {
+                    prepare: self.launch == 0 && rec.workspace_id.is_none(),
+                    prompt: Some(Prompt {
+                        text: text.clone(),
+                        mode,
+                        origin,
+                    }),
+                };
+                if !self.d.submit(&self.id, repo.as_deref(), &intent)? {
+                    return Ok(Disposition::Queued);
+                }
+                // Immediate sends retain their caller until Pi's receipt. A
+                // queued send is durable and runs through execute_launch later.
+                intent.prompt = None;
+                if let Err(error) = self.execute_launch(intent).await {
+                    self.fail(error.clone());
+                    return Err(error);
+                }
+                disposition = Disposition::Relaunched;
+            }
+            Ok::<_, String>(disposition)
         }
-        self.write_cmd(AgentCommand::Send { text, mode, origin })
-            .await?;
-        Ok(Disposition::Sent)
+        .await;
+        match result {
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+            Ok(Disposition::Queued) => {
+                let _ = reply.send(Ok(Disposition::Queued));
+            }
+            Ok(disposition) => {
+                self.send_running(text, mode, origin, disposition, reply)
+                    .await
+            }
+        }
+    }
+
+    async fn send_running(
+        &mut self,
+        text: String,
+        mode: SendMode,
+        origin: Origin,
+        disposition: Disposition,
+        reply: oneshot::Sender<Result<Disposition>>,
+    ) {
+        if text.trim_start().starts_with('/') && self.commands.is_none() {
+            let pending = PendingControl::SendPreflight {
+                text,
+                mode,
+                origin,
+                disposition,
+                reply,
+            };
+            let _ = self.write_control(AgentCommand::GetCommands, pending).await;
+        } else {
+            let validation = if let Some(commands) = &self.commands {
+                self.validate_prompt_with_commands(&text, commands)
+            } else {
+                self.d.cfg.harness.validate_prompt(&text)
+            };
+            if let Err(error) = validation {
+                let _ = reply.send(Err(error));
+                return;
+            }
+            let pending = PendingControl::Prompt {
+                reply: Some(reply),
+                disposition,
+            };
+            let _ = self
+                .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                .await;
+        }
+    }
+
+    async fn compact(
+        &mut self,
+        instructions: Option<String>,
+        reply: oneshot::Sender<Result<CompactResult>>,
+    ) -> Result<()> {
+        if self.control_busy() {
+            let error = "refusing to compact while the agent is busy; Pi manual compaction aborts the active turn";
+            let _ = reply.send(Err(error.into()));
+            return Err(error.into());
+        }
+        self.write_control(
+            AgentCommand::Compact { instructions },
+            PendingControl::Compact(reply),
+        )
+        .await
+    }
+
+    fn control_busy(&self) -> bool {
+        self.awaiting_input
+            || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
+            || matches!(
+                self.status,
+                RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::WaitingInput
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+                    | RunStatus::Error
+            )
+    }
+
+    async fn configure(
+        &mut self,
+        model: Option<String>,
+        thinking: Option<String>,
+        reply: oneshot::Sender<Result<ConfigureResult>>,
+    ) {
+        if model.is_none() && thinking.is_none() {
+            let _ = reply.send(Err("model or thinking is required".into()));
+            return;
+        }
+        let first = if let Some(model_name) = model.as_deref() {
+            match model_name.split_once('/') {
+                Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+                    AgentCommand::SetModel {
+                        provider: provider.to_owned(),
+                        model: model.to_owned(),
+                    }
+                }
+                _ => {
+                    let _ = reply.send(Err("model must be provider/model".into()));
+                    return;
+                }
+            }
+        } else {
+            AgentCommand::SetThinking(thinking.clone().unwrap_or_default())
+        };
+        let pending = PendingControl::Configure {
+            reply,
+            model,
+            thinking,
+        };
+        if let Err(error) = self.write_control(first, pending).await {
+            eprintln!("demid: {}: configure: {error}", self.id);
+        }
+    }
+
+    async fn models(&mut self, reply: oneshot::Sender<Result<ModelsResult>>) {
+        let pending = PendingControl::Models {
+            reply,
+            models: None,
+            thinking_levels: None,
+            current_model: None,
+            thinking: None,
+        };
+        if let Err(error) = self.write_control(AgentCommand::GetModels, pending).await {
+            eprintln!("demid: {}: model discovery: {error}", self.id);
+        }
+    }
+
+    async fn control(
+        &mut self,
+        action: AgentControl,
+        reply: oneshot::Sender<Result<AgentControlResult>>,
+    ) {
+        let command = match &action {
+            AgentControl::SessionStats => AgentCommand::GetStats,
+            AgentControl::GetSessionName => AgentCommand::GetState,
+            AgentControl::SetSessionName { name } => {
+                AgentCommand::SetSessionName { name: name.clone() }
+            }
+            AgentControl::ExportHtml { output_path } => AgentCommand::ExportHtml {
+                output_path: output_path.clone(),
+            },
+            AgentControl::CopyAssistantText => AgentCommand::LastAssistantText,
+        };
+        let pending = PendingControl::Control {
+            reply,
+            action,
+            after_set_name: false,
+        };
+        if let Err(error) = self.write_control(command, pending).await {
+            eprintln!("demid: {}: control: {error}", self.id);
+        }
     }
 
     /// The resume message for an agent interrupted mid-turn (DESIGN §4).
@@ -1391,16 +1839,87 @@ impl Actor {
         Ok(())
     }
 
-    async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
-        if mode == StopMode::Park
-            && self
-                .record()
-                .is_ok_and(|r| r.role == demi_protocol::agent::Role::Director)
-        {
+    async fn retire_director(&mut self, reply: oneshot::Sender<Result<()>>) {
+        let rec = match self.record() {
+            Ok(rec) => rec,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if rec.role != Role::Director {
+            let _ = reply.send(Err("agent is not the global director".into()));
+            return;
+        }
+        let lease_active = match self.d.reg.lease(&self.id) {
+            Ok(lease) => lease.is_some_and(|lease| lease.active()),
+            Err(error) => {
+                let _ = reply.send(Err(format!("cannot verify director attach state: {error}")));
+                return;
+            }
+        };
+        if lease_active || rec.lifecycle == Lifecycle::Attached {
             let _ = reply.send(Err(
-                "directors never park; use stop --kill to stop the director".into(),
+                "director has an active attach lease; return it to Demi before replacing its session".into(),
             ));
             return;
+        }
+        if self.stopping.is_some() {
+            let _ = reply.send(Err("director is already stopping".into()));
+            return;
+        }
+        if self.conn.is_some() {
+            let busy = matches!(
+                self.status,
+                RunStatus::Starting
+                    | RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::WaitingInput
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+            ) || self.awaiting_input
+                || self
+                    .codec
+                    .as_ref()
+                    .is_some_and(|codec| codec.is_busy() || codec.has_open_requests());
+            if busy {
+                let _ = reply.send(Err(
+                    "director is busy or has an open question; interrupt or let it settle before `demi director new`".into(),
+                ));
+                return;
+            }
+            self.stop(StopMode::Kill, reply).await;
+            return;
+        }
+        if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+            let _ = reply.send(Err(
+                "director has a live shim whose state is unavailable; refusing replacement".into(),
+            ));
+            return;
+        }
+        // Cancel a not-yet-admitted director before replacing it, too.
+        if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
+            self.stop(StopMode::Kill, reply).await;
+            return;
+        }
+        let _ = reply.send(Ok(()));
+    }
+
+    async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
+        if mode == StopMode::Park {
+            match self.record() {
+                Ok(record) if record.role == Role::Director => {
+                    let _ = reply.send(Err(
+                        "directors never park; use `demi stop --kill` only when you intend to stop one".into(),
+                    ));
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            }
         }
         if self.conn.is_none() {
             match self.d.cancel_queued(&self.id, mode) {
@@ -1502,6 +2021,9 @@ impl Actor {
                     // The answer never reached the harness.
                     if let Some(native) = tag {
                         self.answered.remove(&native);
+                        if let Some(reply) = self.delivery_receipts.remove(&native) {
+                            let _ = reply.send(Err("shim refused delivery write".into()));
+                        }
                     }
                 }
             }
@@ -1529,6 +2051,26 @@ impl Actor {
                     match d {
                         Output::Event(e) => events.push(e),
                         Output::Probed => self.checking_idle = false,
+                        Output::Accepted { id, result } => {
+                            if let Some(reply) = self.delivery_receipts.remove(&id) {
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Output::Settled(settlement) => {
+                            if live {
+                                // Persist before advancing the launch cursor. A repeated
+                                // record is idempotent by (worker, launch, settle seq).
+                                let result = self.record().and_then(|a| {
+                                    self.d.reg.settle(&a, self.launch, r.seq, r.at, settlement)
+                                });
+                                if let Err(e) = result {
+                                    // Do not checkpoint past an unpersisted settlement.
+                                    eprintln!("demid: {}: {e}", self.id);
+                                    self.conn = None;
+                                    return;
+                                }
+                            }
+                        }
                         Output::Hydrated(Ok(h)) => {
                             self.awaiting_hydrate = false;
                             markers.push(AgentEvent::Hydrated);
@@ -1554,6 +2096,9 @@ impl Actor {
                             if live && let Some(Some(r)) = self.clearing.pop_front() {
                                 let _ = r.send(Ok(texts));
                             }
+                        }
+                        Output::Control { request_id, result } => {
+                            self.control_response(request_id, result).await;
                         }
                     }
                 }
@@ -1596,6 +2141,232 @@ impl Actor {
         }
         if live {
             self.after_record().await;
+        }
+    }
+
+    async fn control_response(
+        &mut self,
+        request_id: String,
+        result: std::result::Result<ControlResponse, String>,
+    ) {
+        let Some(pending) = self.pending_controls.remove(&request_id) else {
+            return;
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                fail_control(pending, error);
+                return;
+            }
+        };
+        match (pending, response) {
+            (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt(prompt)) => {
+                // `handled` says only that this prompt did not start a run.
+                // Extension-triggered work is tracked by normal lifecycle events.
+                let _handled = matches!(prompt, PromptDisposition::Handled);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(disposition));
+                }
+            }
+            (PendingControl::Commands(reply), ControlResponse::Commands(commands)) => {
+                self.commands = Some(commands.clone());
+                let _ = reply.send(Ok(commands));
+            }
+            (
+                PendingControl::SendPreflight {
+                    text,
+                    mode,
+                    origin,
+                    disposition,
+                    reply,
+                },
+                ControlResponse::Commands(commands),
+            ) => {
+                self.commands = Some(commands.clone());
+                if let Err(error) = self.validate_prompt_with_commands(&text, &commands) {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+                let pending = PendingControl::Prompt {
+                    reply: Some(reply),
+                    disposition,
+                };
+                let _ = self
+                    .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                    .await;
+            }
+            (PendingControl::Compact(reply), ControlResponse::Compact(result)) => {
+                let _ = reply.send(Ok(result));
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models: _,
+                    thinking_levels,
+                    current_model,
+                    thinking,
+                },
+                ControlResponse::Models(models),
+            ) => {
+                let pending = PendingControl::Models {
+                    reply,
+                    models: Some(models),
+                    thinking_levels,
+                    current_model,
+                    thinking,
+                };
+                let _ = self
+                    .write_control(AgentCommand::GetThinkingLevels, pending)
+                    .await;
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels: _,
+                    current_model,
+                    thinking,
+                },
+                ControlResponse::ThinkingLevels(levels),
+            ) => {
+                let pending = PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels: Some(levels),
+                    current_model,
+                    thinking,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Models {
+                    reply,
+                    models,
+                    thinking_levels,
+                    current_model: _,
+                    thinking: _,
+                },
+                ControlResponse::SessionState {
+                    model,
+                    thinking,
+                    session_name: _,
+                },
+            ) => {
+                let _ = reply.send(Ok(ModelsResult {
+                    models: models.unwrap_or_default(),
+                    thinking_levels: thinking_levels.unwrap_or_default(),
+                    current_model: model,
+                    thinking,
+                }));
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking: Some(level),
+                },
+                ControlResponse::ModelChanged(_),
+            ) => {
+                let pending = PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking: Some(level.clone()),
+                };
+                let _ = self
+                    .write_control(AgentCommand::SetThinking(level), pending)
+                    .await;
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking,
+                },
+                ControlResponse::ModelChanged(_) | ControlResponse::ThinkingChanged,
+            ) => {
+                let pending = PendingControl::Configure {
+                    reply,
+                    model,
+                    thinking,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Configure {
+                    reply,
+                    model: _,
+                    thinking: _,
+                },
+                ControlResponse::SessionState {
+                    model,
+                    thinking,
+                    session_name: _,
+                },
+            ) => {
+                let _ = reply.send(Ok(ConfigureResult { model, thinking }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::SessionStats,
+                    ..
+                },
+                ControlResponse::SessionStats(stats),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::SessionStats(Box::new(stats))));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::GetSessionName,
+                    ..
+                },
+                ControlResponse::SessionState { session_name, .. },
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::SessionName { name: session_name }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::SetSessionName { .. },
+                    after_set_name: false,
+                },
+                ControlResponse::SessionNamed,
+            ) => {
+                let pending = PendingControl::Control {
+                    reply,
+                    action: AgentControl::GetSessionName,
+                    after_set_name: true,
+                };
+                let _ = self.write_control(AgentCommand::GetState, pending).await;
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::ExportHtml { .. },
+                    ..
+                },
+                ControlResponse::Exported(path),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::Exported { path }));
+            }
+            (
+                PendingControl::Control {
+                    reply,
+                    action: AgentControl::CopyAssistantText,
+                    ..
+                },
+                ControlResponse::AssistantText(text),
+            ) => {
+                let _ = reply.send(Ok(AgentControlResult::AssistantText { text }));
+            }
+            (pending, _) => fail_control(pending, "unexpected Pi control response".into()),
+        }
+    }
+
+    fn fail_controls(&mut self, error: &str) {
+        for (_, pending) in self.pending_controls.drain() {
+            fail_control(pending, error.to_owned());
         }
     }
 
@@ -1753,6 +2524,7 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        self.delivery_receipts.clear();
         for r in self.clearing.drain(..).flatten() {
             let _ = r.send(Ok(Vec::new()));
         }
@@ -1781,6 +2553,7 @@ impl Actor {
         self.req(json!({"op": "ack_exit"}), None).await;
         self.conn = None;
         self.pending.clear();
+        self.fail_controls("Pi exited before replying");
         self.persist_stop(None);
         self.status = RunStatus::Idle;
         let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
@@ -1871,6 +2644,7 @@ impl Actor {
             _ => self.ended(exit.as_ref(), before),
         };
         self.set_lifecycle(lifecycle);
+        self.fail_controls("Pi exited before replying");
         for r in stopping.into_iter().flat_map(|s| s.replies) {
             let _ = r.send(Ok(()));
         }

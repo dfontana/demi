@@ -21,14 +21,33 @@ pub enum CommandSource {
     Builtin,
 }
 
+/// What the Demi input should do when a command is submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandAction {
+    /// Send the original slash prompt to the harness (extension, skill, template).
+    Prompt,
+    Compact,
+    Model,
+    Thinking,
+    Name,
+    Session,
+    Export,
+    Copy,
+    /// Requires the harness's own interactive screen.
+    AttachOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCommand {
-    /// Without the leading `/`.
+    /// Pi's invocation name, without the leading `/`; duplicate names retain
+    /// the exact `name:1`, `name:2` spelling returned by `get_commands`.
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub source: CommandSource,
+    pub action: CommandAction,
 }
 
 /// `agents.compact`: ask the harness to compact the session now.
@@ -94,4 +113,89 @@ pub struct ModelsResult {
     pub models: Vec<ModelInfo>,
     /// Thinking levels the current model accepts.
     pub thinking_levels: Vec<String>,
+    /// Current model, if Pi has one selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// `agents.control` actions which are safe to drive through Pi RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum AgentControl {
+    SessionStats,
+    GetSessionName,
+    SetSessionName { name: String },
+    ExportHtml { output_path: Option<String> },
+    CopyAssistantText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentControlParams {
+    pub id: AgentId,
+    pub action: AgentControl,
+}
+
+/// Normalized session token totals from Pi's `get_session_stats` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_messages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_messages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_messages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_results: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<SessionTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<SessionContext>,
+}
+
+/// A typed result from one of the RPC-backed Pi input commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum AgentControlResult {
+    SessionStats(Box<SessionStats>),
+    SessionName { name: Option<String> },
+    Exported { path: String },
+    AssistantText { text: Option<String> },
 }

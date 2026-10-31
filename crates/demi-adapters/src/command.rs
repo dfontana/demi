@@ -17,6 +17,15 @@ pub enum AgentCommand {
     Compact {
         instructions: Option<String>,
     },
+    SetSessionName {
+        name: String,
+    },
+    ExportHtml {
+        output_path: Option<String>,
+    },
+    LastAssistantText,
+    GetModels,
+    GetThinkingLevels,
     SetModel {
         provider: String,
         model: String,

@@ -331,6 +331,35 @@ fn isolated_dispatch_works_in_a_colocated_jj_workspace() {
 }
 
 #[test]
+fn cli_compact_model_and_thinking_use_running_pi_session_controls() {
+    let w = World::new();
+    w.ok(&["dispatch", "hello"]);
+    w.idle("w1");
+
+    let compacted = w.ok(&["compact", "w1", "preserve", "the", "plan"]);
+    assert!(compacted.contains("w1: compacted (10 tokens before; ~2 after)"));
+    let models = w.ok(&["model", "w1"]);
+    assert!(models.contains("w1: current model fake/fake-1"), "{models}");
+    assert!(models.contains("fake/fake-2"), "{models}");
+    let changed_model = w.ok(&["model", "w1", "fake/fake-2"]);
+    assert!(
+        changed_model.contains("w1: model fake/fake-2"),
+        "{changed_model}"
+    );
+    let levels = w.ok(&["thinking", "w1"]);
+    assert!(levels.contains("w1: thinking minimal"), "{levels}");
+    assert!(
+        levels.contains("off · minimal · low · medium · high"),
+        "{levels}"
+    );
+    let changed_thinking = w.ok(&["thinking", "w1", "high"]);
+    assert!(
+        changed_thinking.contains("w1: thinking high"),
+        "{changed_thinking}"
+    );
+}
+
+#[test]
 fn daemon_restart_and_stop_leave_agents_running() {
     let w = World::new();
     let slow = fake(json!({"reply": "a b c d", "chunks": 4, "delay_ms": 300}));

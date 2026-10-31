@@ -2042,8 +2042,8 @@ export interface Delivery {
   id: DeliveryId;
   workerId: AgentId;
   workerName: string;
-  /** The agent the result goes to (the worker's parent). */
-  parentId: AgentId;
+  /** The worker's parent; null for a human-dispatched worker. */
+  parentId?: AgentId | null;
   turn: number;
   status: TurnStatus;
   /**
@@ -2234,8 +2234,8 @@ export interface RequestsListParams {
  */
 export interface WaitParams {
   /**
-   * Workers to wait for; absent means every agent whose results go to the
-   * caller.
+   * Workers to wait for; absent means the caller's descendants (or the
+   * whole tree for a human caller).
    */
   ids?: AgentId[] | null;
   /** At most [`MAX_WAIT_MS`] (120000), which is also the default. */
@@ -2359,10 +2359,14 @@ export type McpTransport =
   | "invalid";
 
 export interface AgentCommand {
-  /** Without the leading `/`. */
+  /**
+   * Pi's invocation name, without the leading `/`; duplicate names retain
+   * the exact `name:1`, `name:2` spelling returned by `get_commands`.
+   */
   name: string;
   description?: string | null;
   source: CommandSource;
+  action: CommandAction;
 }
 
 /** Where a `/` command comes from. */
@@ -2375,6 +2379,68 @@ export type CommandSource =
   | "skill"
   /** A harness built-in that Demi runs itself (`/compact`, `/model`, ...). */
   | "builtin";
+
+/** What the Demi input should do when a command is submitted. */
+export type CommandAction =
+  | "compact"
+  | "model"
+  | "thinking"
+  | "name"
+  | "session"
+  | "export"
+  | "copy"
+  /** Send the original slash prompt to the harness (extension, skill, template). */
+  | "prompt"
+  /** Requires the harness's own interactive screen. */
+  | "attach_only";
+
+/** `agents.control` actions which are safe to drive through Pi RPC. */
+export type AgentControl =
+  | { kind: "session_stats" }
+  | { kind: "get_session_name" }
+  | { kind: "set_session_name"; data: { name: string } }
+  | { kind: "export_html"; data: { output_path?: string | null } }
+  | { kind: "copy_assistant_text" };
+
+export interface AgentControlParams {
+  id: AgentId;
+  action: AgentControl;
+}
+
+/** A typed result from one of the RPC-backed Pi input commands. */
+export type AgentControlResult =
+  | { kind: "session_stats"; data: SessionStats }
+  | { kind: "session_name"; data: { name?: string | null } }
+  | { kind: "exported"; data: { path: string } }
+  | { kind: "assistant_text"; data: { text?: string | null } };
+
+export interface SessionStats {
+  sessionFile?: string | null;
+  sessionId?: string | null;
+  userMessages?: number | null;
+  assistantMessages?: number | null;
+  totalMessages?: number | null;
+  toolCalls?: number | null;
+  toolResults?: number | null;
+  tokens?: SessionTokens | null;
+  cost?: number | null;
+  contextUsage?: SessionContext | null;
+}
+
+/** Normalized session token totals from Pi's `get_session_stats` response. */
+export interface SessionTokens {
+  input?: number | null;
+  output?: number | null;
+  cacheRead?: number | null;
+  cacheWrite?: number | null;
+  total?: number | null;
+}
+
+export interface SessionContext {
+  tokens?: number | null;
+  contextWindow?: number | null;
+  percent?: number | null;
+}
 
 /** `agents.compact`: ask the harness to compact the session now. */
 export interface CompactParams {
@@ -2413,6 +2479,9 @@ export interface ModelsResult {
   models: ModelInfo[];
   /** Thinking levels the current model accepts. */
   thinkingLevels: string[];
+  /** Current model, if Pi has one selected. */
+  currentModel?: string | null;
+  thinking?: string | null;
 }
 
 export interface ModelInfo {

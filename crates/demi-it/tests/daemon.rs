@@ -5,9 +5,11 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use demi_protocol::PROTOCOL_VERSION;
@@ -362,10 +364,7 @@ fn limits_directors_count_capacity_but_never_park() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let d = c.ok(
-        "agents.spawn",
-        json!({"role":"director","cwd":w.path("work")}),
-    )["id"]
+    let d = c.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -384,6 +383,11 @@ fn limits_directors_count_capacity_but_never_park() {
     c.ok("agents.stop", json!({"id":d,"mode":"kill"}));
     c.idle(&worker);
 }
+
+#[path = "delivery/mod.rs"]
+mod delivery_cases;
+#[path = "integration/mod.rs"]
+mod integration_cases;
 
 struct World {
     tmp: TempDir,
@@ -429,7 +433,8 @@ impl World {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.runtime())
             .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string());
+            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            .env("DEMI_FAKE_COMPACT_DELAY_MS", "300");
     }
 
     fn limits(&self, running: u32, writers: u32) {
@@ -759,7 +764,10 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     };
     assert_eq!(arg("--model"), "provider/dispatch-model");
     assert_eq!(arg("--thinking"), "high");
-    assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
+    assert_eq!(
+        arg("--tools"),
+        "read,edit,dispatch,send,agents,stop,wait,result"
+    );
     assert!(
         !argv.iter().any(|arg| arg == "--mcp"),
         "MCP remains deferred"
@@ -783,7 +791,10 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     };
     assert_eq!(arg("--model"), "provider/dispatch-model");
     assert_eq!(arg("--thinking"), "high");
-    assert_eq!(arg("--tools"), "read,edit,dispatch,send,agents,stop");
+    assert_eq!(
+        arg("--tools"),
+        "read,edit,dispatch,send,agents,stop,wait,result"
+    );
     assert_eq!(arg("--append-system-prompt"), prompt_path);
 }
 
@@ -893,7 +904,7 @@ fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
             for (flag, expected) in [
                 ("--model", "provider/profile-model"),
                 ("--thinking", "high"),
-                ("--tools", "read,edit,dispatch,send,agents,stop"),
+                ("--tools", "read,edit,dispatch,send,agents,stop,wait,result"),
             ] {
                 assert!(
                     argv.windows(2).any(|p| p[0] == flag && p[1] == expected),
@@ -909,6 +920,129 @@ fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
             assert_eq!(fs::read_to_string(prompt).unwrap(), "Writer addendum.");
         }
     }
+}
+
+#[test]
+fn concurrent_director_ensure_creates_one_idle_shared_session() {
+    let mut world = World::new();
+    world.start();
+    let socket = world.runtime().join("demid.sock");
+    let gate = Arc::new(Barrier::new(6));
+    let ids = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let gate = gate.clone();
+                let socket = socket.clone();
+                scope.spawn(move || {
+                    let mut client = Client::connect(&socket);
+                    client.ok(
+                        "hello",
+                        json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
+                    );
+                    gate.wait();
+                    client.ok("director.ensure", json!({}))["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+    let mut client = world.client();
+    let id = &ids[0];
+    let row = client.idle(id);
+    assert_eq!(row["role"], "director");
+    assert_eq!(row["depth"], 0);
+    assert_eq!(row["parentId"], Value::Null);
+    assert_eq!(row["workspaceId"], Value::Null);
+    let director_dir = world.path("home/data/demi/director");
+    assert_eq!(row["cwd"], director_dir.to_string_lossy().as_ref());
+    assert_eq!(
+        fs::metadata(&director_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(client.ok("director.ensure", json!({}))["id"], json!(id));
+    assert_eq!(
+        client
+            .ok("agents.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let park = client
+        .call("agents.stop", json!({"id":id, "mode":"park"}))
+        .unwrap_err();
+    assert!(
+        park["message"]
+            .as_str()
+            .unwrap()
+            .contains("directors never park"),
+        "manual parking must be refused: {park}"
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.1.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "DEMI_ROLE")
+    );
+    assert!(
+        !world
+            .path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"))
+            .exists()
+    );
+    let refused = client.call(
+        "agents.spawn",
+        json!({"role":"director", "cwd":world.path("work")}),
+    );
+    assert!(
+        refused.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("global director is managed"),
+        "clients cannot create another root director"
+    );
+}
+
+#[test]
+fn a_busy_director_is_not_replaced_or_duplicated() {
+    let mut world = World::new();
+    world.start();
+    let mut client = world.client();
+    let director = client.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.idle(&director);
+    client.ok(
+        "agents.send",
+        json!({"id":director, "text":ask("select", json!({}))}),
+    );
+    let waiting = client.until(&director, "director question", |row| {
+        row["openRequests"] == 1
+    });
+    assert_eq!(waiting["status"], "waiting_input");
+    let refused = client.call("director.new", json!({})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("busy or has an open question"),
+        "replacement must explain how to proceed: {refused}"
+    );
+    let rows = client.ok("agents.list", json!({}));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], director);
+    assert_eq!(rows[0]["role"], "director");
 }
 
 #[test]
@@ -966,20 +1100,143 @@ fn spawn_send_stats_and_subscribe_since_a_cursor() {
 }
 
 #[test]
+fn slash_commands_models_and_session_controls_use_fake_pi_rpcs() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "hello");
+    c.idle(&id);
+
+    let commands = c.ok("agents.commands", json!({"id": id}));
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "review:1" && command["source"] == "extension" })
+    );
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "skill:review" && command["source"] == "skill" })
+    );
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| { command["name"] == "panel" && command["action"] == "attach_only" })
+    );
+    c.ok("agents.send", json!({"id": id, "text":"/handled"}));
+    c.idle(&id);
+    c.ok("agents.send", json!({"id": id, "text":"/handled-run"}));
+    assert!(wait(|| {
+        c.messages(&id).contains(&(
+            "agent_message_chunk".into(),
+            "ok: independent extension work".into(),
+        ))
+    }));
+    c.idle(&id);
+
+    let models = c.ok("agents.models", json!({"id": id}));
+    assert_eq!(models["models"].as_array().unwrap().len(), 2);
+    assert_eq!(models["currentModel"], "fake/fake-1");
+    assert_eq!(models["thinking"], "minimal");
+    let configured = c.ok(
+        "agents.configure",
+        json!({"id": id, "model": "fake/fake-2", "thinking": "high"}),
+    );
+    assert_eq!(
+        configured,
+        json!({"model":"fake/fake-2", "thinking":"high"})
+    );
+
+    let stats = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"session_stats"}}),
+    );
+    assert_eq!(stats["kind"], "session_stats");
+    assert!(stats["data"]["tokens"]["total"].as_u64().unwrap() > 0);
+    let name = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"set_session_name", "data":{"name":"feature"}}}),
+    );
+    assert_eq!(name["kind"], "session_name");
+    assert_eq!(name["data"]["name"], "feature");
+    let exported = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"export_html", "data":{"output_path":"/tmp/session.html"}}}),
+    );
+    assert_eq!(
+        exported,
+        json!({"kind":"exported", "data":{"path":"/tmp/session.html"}})
+    );
+    let copied = c.ok(
+        "agents.control",
+        json!({"id": id, "action": {"kind":"copy_assistant_text"}}),
+    );
+    assert_eq!(copied["data"]["text"], "ok: independent extension work");
+    let compacted = c.ok(
+        "agents.compact",
+        json!({"id": id, "instructions":"preserve the active plan"}),
+    );
+    assert_eq!(compacted["tokensBefore"], 10);
+    assert_eq!(compacted["estimatedTokensAfter"], 2);
+
+    let slow = c.spawn(
+        &w.path("work"),
+        &format!("fake:{}", json!({"reply":"slow","chunks":40,"delay_ms":20})),
+    );
+    c.until(&slow, "active run", |row| row["status"] == "thinking");
+    assert!(c.call("agents.compact", json!({"id": slow})).is_err());
+    let log = fs::read_to_string(w.agent_dir(&slow).join("events.1.log")).unwrap();
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("\t\"type\":\"compact\"")),
+        "unsafe busy compaction was not sent to Pi: {log}"
+    );
+    c.idle(&slow);
+}
+
+#[test]
+fn dynamic_attach_only_command_is_refused_before_a_model_prompt() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "hello");
+    c.idle(&id);
+
+    let error = c
+        .call("agents.send", json!({"id": id, "text":"/panel"}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs Pi's TUI")
+    );
+    c.idle(&id);
+    let log = fs::read_to_string(w.agent_dir(&id).join("events.1.log")).unwrap();
+    assert!(log.contains("\"type\":\"get_commands\""), "{log}");
+    assert!(
+        !log.contains("\"message\":\"/panel\""),
+        "attach-only command was sent to the model: {log}"
+    );
+    assert!(!c.messages(&id).iter().any(|(_, text)| text == "/panel"));
+}
+
+#[test]
 fn caller_identity_derives_tree_depth_and_message_origin() {
     let mut world = World::new();
     world.start();
     let mut human = world.client();
-    let director = human.ok(
-        "agents.spawn",
-        json!({
-            "role": "director", "cwd": world.path("work"),
-            "parentId": "forged-parent", "origin": "agent"
-        }),
-    )["id"]
+    let director = human.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    human.idle(&director);
     let director_row = human.row(&director);
     assert_eq!(director_row["parentId"], Value::Null);
     assert_eq!(director_row["depth"], 0, "a root director is depth zero");
@@ -1152,10 +1409,7 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = c.ok(
-        "agents.spawn",
-        json!({"role":"director","cwd":w.path("work")}),
-    )["id"]
+    let director = c.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1618,19 +1872,32 @@ fn one_daemon_per_user_and_hello_comes_first() {
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
-    // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
+    assert_eq!(
+        c.ok("agents.wait", json!({"timeoutMs":0})),
+        json!({"deliveries":[]})
+    );
+    assert_eq!(
+        c.call("agents.result", json!({})).unwrap_err()["code"],
+        -32602
+    );
+    assert_eq!(
+        c.call("deliveries.ack", json!({"ids":[]})).unwrap_err()["code"],
+        1
+    );
     for method in [
-        "agents.wait",
-        "agents.result",
         "agents.commands",
         "agents.compact",
         "agents.configure",
         "agents.models",
-        "deliveries.ack",
-        "mcp.catalog",
+        "agents.control",
     ] {
-        assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32601);
+        assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32602);
     }
+    // MCP launch scoping remains the separately owned M2-09 slice.
+    assert_eq!(
+        c.call("mcp.catalog", json!({})).unwrap_err()["code"],
+        -32601
+    );
     assert_eq!(
         c.call(
             "hello",
@@ -2016,16 +2283,20 @@ fn a_harness_killed_mid_turn_is_interrupted_with_its_reason_and_send_resumes_it(
         c.ok("agents.send", json!({"id": id, "text": "carry on"})),
         "relaunched"
     );
-    c.idle(&id);
-    let msgs = c.messages(&id);
-    let resumed = msgs.iter().any(|(k, t)| {
-        k == "agent_message_chunk"
-            && t.starts_with(
-                "ok: Demi: your previous turn was interrupted (its process ended: killed by SIGKILL",
-            )
-            && t.ends_with("carry on")
+    // Prompt acceptance can precede agent_start and the streamed reply; a
+    // freshly relaunched process can still report its initial idle status.
+    // Observe this send's reply before checking that its turn has settled.
+    let prefix = concat!(
+        "ok: Demi: your previous turn was interrupted (",
+        "its process ended: killed by SIGKILL",
+    );
+    let resumed = wait(|| {
+        c.messages(&id).iter().any(|(kind, text)| {
+            kind == "agent_message_chunk" && text.starts_with(prefix) && text.ends_with("carry on")
+        })
     });
-    assert!(resumed, "{msgs:?}");
+    assert!(resumed, "{:?}", c.messages(&id));
+    c.idle(&id);
 
     // A crash at idle is interrupted too, but nothing was cut off: resume
     // sends no resume message.
