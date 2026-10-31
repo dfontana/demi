@@ -190,7 +190,12 @@ class JsonRpcBridgeClient implements BridgeClient {
     if (record.id === this.helloId) {
       this.helloId = undefined;
       if (isRecord(record.error)) {
-        this.log(`hello refused: ${String(record.error.message ?? "unknown error")}`);
+        const error = new BridgeRpcError(
+          String(record.error.message ?? "daemon RPC failed"),
+          typeof record.error.code === "number" ? record.error.code : 0,
+        );
+        this.log(`hello refused: ${error.message}`);
+        for (const call of this.waiting.splice(0)) call.reject(error);
         socket.destroy();
         return;
       }

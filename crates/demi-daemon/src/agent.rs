@@ -215,6 +215,18 @@ struct Stopping {
     deadline: Instant,
     /// stdin closed (park) or SIGTERM sent (kill).
     escalated: bool,
+    /// Rate-limit stops keep their normalized terminal reason across exit
+    /// and daemon restart; ordinary parks/kills use the mode's default.
+    terminal_lifecycle: Option<Lifecycle>,
+}
+
+impl Stopping {
+    fn terminal_lifecycle(&self) -> Lifecycle {
+        self.terminal_lifecycle.clone().unwrap_or(match self.mode {
+            StopMode::Park => Lifecycle::Parked,
+            StopMode::Kill => Lifecycle::Stopped(StopReason::User),
+        })
+    }
 }
 
 struct Actor {
@@ -621,7 +633,9 @@ impl Actor {
                 return Err(e);
             }
         };
-        self.codec = Some(cfg.harness.driver(self.id.clone(), n, rec.cwd));
+        let mut driver = cfg.harness.driver(self.id.clone(), n, rec.cwd);
+        driver.set_rate_limit_patterns(&cfg.rate_limit.patterns);
+        self.codec = Some(driver);
         self.conn = Some(conn);
         self.pending.push_back(None);
         self.last_seq = 0;
@@ -652,7 +666,9 @@ impl Actor {
         if !live {
             return Ok(());
         }
-        self.codec = Some(self.d.cfg.harness.driver(self.id.clone(), l.n, rec.cwd));
+        let mut driver = self.d.cfg.harness.driver(self.id.clone(), l.n, rec.cwd);
+        driver.set_rate_limit_patterns(&self.d.cfg.rate_limit.patterns);
+        self.codec = Some(driver);
         let sock = l.shim_sock.unwrap_or_else(|| {
             self.d
                 .cfg
@@ -672,12 +688,20 @@ impl Actor {
             seq: l.last_seq,
             idx: u32::MAX,
         }));
-        if let Some(mode) = rec.stop_intent {
+        let terminal_lifecycle = match &rec.lifecycle {
+            Lifecycle::Stopped(StopReason::RateLimited { .. }) => Some(rec.lifecycle.clone()),
+            _ => None,
+        };
+        if let Some(mode) = rec
+            .stop_intent
+            .or_else(|| terminal_lifecycle.as_ref().map(|_| StopMode::Park))
+        {
             self.stopping = Some(Stopping {
                 mode,
                 replies: Vec::new(),
                 deadline: Instant::now() + RESTORED_STOP,
                 escalated: mode == StopMode::Kill,
+                terminal_lifecycle,
             });
         }
         // Replay the logged hydration at its original boundary; never fetch
@@ -1185,6 +1209,9 @@ impl Actor {
         mode: SendMode,
         origin: Origin,
     ) -> Result<Disposition> {
+        if self.stopping.is_some() {
+            return Err("the agent is stopping".into());
+        }
         let mut disposition = Disposition::Sent;
         if self.conn.is_none() {
             let rec = self.record()?;
@@ -1212,8 +1239,21 @@ impl Actor {
 
     /// The resume message for an agent interrupted mid-turn (DESIGN §4).
     fn resume_text(&self, rec: &AgentRecord) -> Option<String> {
+        let rate_limited = matches!(
+            rec.lifecycle,
+            Lifecycle::Stopped(StopReason::RateLimited { .. })
+        );
         let Lifecycle::Interrupted { reason } = &rec.lifecycle else {
-            return None;
+            return rate_limited.then(|| {
+                self.d
+                    .cfg
+                    .resume_message
+                    .replace("{reason}", "the previous turn stopped on a rate limit")
+                    .replace(
+                        "{time}",
+                        &crate::util::iso8601(self.last_at.unwrap_or(rec.created_at)),
+                    )
+            });
         };
         let mid_turn = matches!(
             rec.last_status_before_interrupt,
@@ -1307,6 +1347,7 @@ impl Actor {
             replies: vec![reply],
             deadline: Instant::now() + PARK_GRACE,
             escalated: false,
+            terminal_lifecycle: None,
         };
         match mode {
             StopMode::Park => {
@@ -1430,6 +1471,15 @@ impl Actor {
         if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
             self.awaiting_input = false;
         }
+        let rate_limited = events.iter().any(|event| {
+            matches!(
+                event,
+                AgentEvent::Status {
+                    status: RunStatus::RateLimited,
+                    ..
+                }
+            )
+        });
         for (i, e) in events.into_iter().enumerate() {
             let cursor = Cursor {
                 launch: self.launch,
@@ -1437,6 +1487,9 @@ impl Actor {
                 idx: i as u32,
             };
             self.emit(cursor, r.at, e, live, live);
+        }
+        if live && rate_limited {
+            self.begin_rate_limit_stop();
         }
         self.last_seq = r.seq;
         self.last_at = Some(r.at);
@@ -1446,6 +1499,24 @@ impl Actor {
         if live {
             self.after_record().await;
         }
+    }
+
+    /// A normalized adapter outcome, not a Pi wire record. Persist the
+    /// terminal reason and stop intent before the settled process is parked.
+    fn begin_rate_limit_stop(&mut self) {
+        if self.stopping.is_some() {
+            return;
+        }
+        let terminal_lifecycle = Lifecycle::Stopped(StopReason::RateLimited { resets_at: None });
+        self.set_lifecycle(terminal_lifecycle.clone());
+        self.persist_stop(Some(StopMode::Park));
+        self.stopping = Some(Stopping {
+            mode: StopMode::Park,
+            replies: Vec::new(),
+            deadline: Instant::now() + PARK_GRACE,
+            escalated: false,
+            terminal_lifecycle: Some(terminal_lifecycle),
+        });
     }
 
     /// Snapshot the settled working copy and persist the tree's diffstat.
@@ -1482,7 +1553,7 @@ impl Actor {
         if std::mem::take(&mut self.want_stats) {
             let _ = self.write_cmd(AgentCommand::GetStats).await;
         }
-        let settled = self.status == RunStatus::Idle
+        let settled = matches!(self.status, RunStatus::Idle | RunStatus::RateLimited)
             && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
         if settled && std::mem::take(&mut self.want_diffstat) {
             self.snapshot_diffstat().await;
@@ -1532,7 +1603,10 @@ impl Actor {
                 Ok(())
             }
             AgentEvent::Status { status, .. } => {
-                if live && *status == RunStatus::Idle && self.status != RunStatus::Idle {
+                if live
+                    && matches!(*status, RunStatus::Idle | RunStatus::RateLimited)
+                    && self.status != *status
+                {
                     self.want_stats = true;
                     self.want_diffstat = true;
                 }
@@ -1614,13 +1688,11 @@ impl Actor {
         let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
         let lifecycle = match self.stopping.take() {
             Some(s) => {
+                let terminal_lifecycle = s.terminal_lifecycle();
                 for r in s.replies {
                     let _ = r.send(Ok(()));
                 }
-                match s.mode {
-                    StopMode::Park => Lifecycle::Parked,
-                    StopMode::Kill => Lifecycle::Stopped(StopReason::User),
-                }
+                terminal_lifecycle
             }
             None => self.ended(Some(&info), before),
         };
@@ -1695,13 +1767,13 @@ impl Actor {
         let before = self.status;
         self.persist_stop(None);
         self.finish_launch();
-        let lifecycle = match (had_exit, self.stopping.as_ref().map(|s| s.mode)) {
-            (true, Some(StopMode::Park)) => Lifecycle::Parked,
-            (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
+        let stopping = self.stopping.take();
+        let lifecycle = match (had_exit, stopping.as_ref()) {
+            (true, Some(s)) => s.terminal_lifecycle(),
             _ => self.ended(exit.as_ref(), before),
         };
         self.set_lifecycle(lifecycle);
-        for r in self.stopping.take().map(|s| s.replies).unwrap_or_default() {
+        for r in stopping.into_iter().flat_map(|s| s.replies) {
             let _ = r.send(Ok(()));
         }
         self.release_history();

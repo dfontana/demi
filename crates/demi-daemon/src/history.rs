@@ -188,10 +188,11 @@ pub(crate) fn events_after(
     let mut open = true;
     for launch in launches.into_iter().filter(|l| l.n >= since.launch) {
         let finished = launch.exit.is_some() || launch.n < latest || !shim::alive(&dir);
-        let driver = d
+        let mut driver = d
             .cfg
             .harness
             .driver(rec.id.clone(), launch.n, rec.cwd.clone());
+        driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
         let path = dir.join(format!("events.{}.log", launch.n));
         let found = walk(&path, driver, launch.n, finished, |cursor, at, step| {
             if cursor <= since {
@@ -252,10 +253,11 @@ pub(crate) fn page(
             .paths
             .agent_dir(&rec.id)
             .join(format!("events.{}.log", launch.n));
-        let driver = d
+        let mut driver = d
             .cfg
             .harness
             .driver(rec.id.clone(), launch.n, rec.cwd.clone());
+        driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
         let Some(reduced) = replay(&path, driver, launch.n)? else {
             unavailable.push(launch.n);
             continue;

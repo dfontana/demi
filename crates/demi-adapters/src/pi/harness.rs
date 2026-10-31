@@ -238,6 +238,10 @@ impl Driver for PiDriver {
         self.codec.finish()
     }
 
+    fn set_rate_limit_patterns(&mut self, patterns: &[String]) {
+        self.codec.set_rate_limit_patterns(patterns);
+    }
+
     fn is_busy(&self) -> bool {
         self.codec.is_busy()
     }

@@ -6,5 +6,5 @@ mod harness;
 mod hydrate;
 pub use hydrate::{entry_tail, hydrate_entries};
 
-pub use codec::{ANSWER, Decoded, EncodeError, PiCodec, PiResponse};
+pub use codec::{ANSWER, DEFAULT_RATE_LIMIT_PATTERNS, Decoded, EncodeError, PiCodec, PiResponse};
 pub use harness::{PiDriver, PiHarness};

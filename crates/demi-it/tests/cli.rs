@@ -388,6 +388,65 @@ fn kill_pi(w: &World, name: &str) {
 }
 
 #[test]
+fn rate_limited_agent_is_listed_and_resume_continues_the_interrupted_turn() {
+    let w = World::new();
+    let script = w.path("rate-limit-turns.jsonl");
+    fs::write(
+        &script,
+        format!(
+            "{}\n{}\n",
+            json!({"error":"You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min."}),
+            json!({"reply":"continued after checking state"}),
+        ),
+    )
+    .unwrap();
+    let dispatch = w
+        .cmd(BIN)
+        .env("DEMI_FAKE_SCRIPT", &script)
+        .args(["dispatch", "--name", "limited", "codex request"])
+        .output()
+        .unwrap();
+    assert!(
+        dispatch.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&dispatch.stdout),
+        String::from_utf8_lossy(&dispatch.stderr)
+    );
+    w.until("limited", "rate-limited", |row| {
+        row["lifecycle"]["state"] == "stopped" && row["lifecycle"]["reason"] == "rate_limited"
+    });
+    let ls = w.ok(&["ls"]);
+    assert!(
+        ls.lines().any(|line| {
+            line.split_whitespace().take(2).collect::<Vec<_>>() == ["limited", "rate-limited"]
+        }),
+        "{ls}"
+    );
+
+    assert_eq!(w.ok(&["resume", "limited"]), "limited: resumed\n");
+    w.idle("limited");
+    let show = w.ok(&["show", "limited"]);
+    assert!(show.contains("previous turn was interrupted"), "{show}");
+    assert!(show.contains("stopped on a rate limit"), "{show}");
+    assert!(show.contains("continued after checking state"), "{show}");
+
+    // Sending to a stopped rate-limited agent also prepends the continuation
+    // intent rather than merely relaunching an idle harness.
+    w.ok(&["dispatch", "--name", "limited-send", "codex request"]);
+    w.until("limited-send", "rate-limited", |row| {
+        row["lifecycle"]["state"] == "stopped" && row["lifecycle"]["reason"] == "rate_limited"
+    });
+    assert_eq!(
+        w.ok(&["send", "limited-send", "carry", "on"]),
+        "limited-send: relaunched\n"
+    );
+    w.idle("limited-send");
+    let show = w.ok(&["show", "limited-send"]);
+    assert!(show.contains("stopped on a rate limit"), "{show}");
+    assert!(show.contains("carry on"), "{show}");
+}
+
+#[test]
 fn resume_all_relaunches_only_interrupted_agents() {
     let w = World::new();
     for _ in 0..3 {

@@ -612,15 +612,147 @@ fn a_successful_retry_is_not_reported_as_a_failure() {
         "{ev:?}"
     );
 
-    // Exhausted retries do report the failure.
+    // Exhausted retries are reported once, at settlement (not on both the
+    // retry event and the held assistant error).
     let ev = feed(
         &mut c,
         &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "gave up"}}),
             json!({"type": "auto_retry_end", "success": false, "attempt": 3, "finalError": "gave up"}),
+            json!({"type": "agent_settled", "aborted": false}),
         ],
     );
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::Update(SessionUpdate::Notice(n)) if n.description.as_deref() == Some("gave up"))));
-    assert_eq!(statuses(&ev), [(RunStatus::Error, Some("gave up".into()))]);
+    let notices: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Update(SessionUpdate::Notice(n)) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "one final error notice: {ev:?}");
+    assert_eq!(notices[0].description.as_deref(), Some("gave up"));
+    assert_eq!(statuses(&ev).last(), Some(&(RunStatus::Idle, None)));
+}
+
+#[test]
+fn pi_rate_limit_patterns_match_usage_errors_and_exhausted_retries() {
+    let mut c = codec();
+    let codex = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min."}}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    assert_eq!(
+        statuses(&codex).last(),
+        Some(&(
+            RunStatus::RateLimited,
+            Some("You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min.".into())
+        ))
+    );
+    assert!(codex.iter().any(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(n)) if n.title == "rate limited")));
+
+    let mut c = codec();
+    let exhausted = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "HTTP 429"}}),
+            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1, "errorMessage": "HTTP 429"}),
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 TOO MANY REQUESTS"}}),
+            json!({"type": "auto_retry_end", "success": false, "attempt": 2, "finalError": "429 TOO MANY REQUESTS"}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    let notices = exhausted
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(_))))
+        .count();
+    assert_eq!(
+        notices, 1,
+        "the retry and assistant errors are deduplicated: {exhausted:?}"
+    );
+    assert_eq!(
+        statuses(&exhausted).last().map(|(status, _)| *status),
+        Some(RunStatus::RateLimited)
+    );
+}
+
+#[test]
+fn rate_limit_patterns_are_configurable_and_normal_errors_stay_errors() {
+    let mut c = codec();
+    c.set_rate_limit_patterns(&["custom window".to_owned()]);
+    let matched = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "CUSTOM WINDOW exceeded"}}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    assert_eq!(
+        statuses(&matched).last().map(|(status, _)| *status),
+        Some(RunStatus::RateLimited)
+    );
+
+    let mut c = codec();
+    let normal = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "provider exploded"}}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    );
+    assert_eq!(statuses(&normal).last(), Some(&(RunStatus::Idle, None)));
+    assert!(normal.iter().any(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(n)) if n.title == "turn failed")));
+}
+
+#[test]
+fn rate_limit_errors_during_retry_abort_are_not_classified() {
+    let mut c = codec();
+    let backoff = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 rate limit"}}),
+            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1000, "errorMessage": "429 rate limit"}),
+            json!({"type": "auto_retry_end", "success": false, "finalError": "Retry cancelled"}),
+            json!({"type": "agent_settled", "aborted": true}),
+        ],
+    );
+    assert!(!backoff.iter().any(|event| matches!(
+        event,
+        AgentEvent::Status {
+            status: RunStatus::RateLimited,
+            ..
+        } | AgentEvent::Update(SessionUpdate::Notice(_))
+    )));
+
+    let mut c = codec();
+    let streaming = feed(
+        &mut c,
+        &[
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 rate limit"}}),
+            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1, "errorMessage": "429 rate limit"}),
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted", "errorMessage": "429 rate limit"}}),
+            json!({"type": "auto_retry_end", "success": true}),
+            json!({"type": "agent_settled", "aborted": true}),
+        ],
+    );
+    assert!(!streaming.iter().any(|event| matches!(
+        event,
+        AgentEvent::Status {
+            status: RunStatus::RateLimited,
+            ..
+        } | AgentEvent::Update(SessionUpdate::Notice(_))
+    )));
 }
 
 #[test]

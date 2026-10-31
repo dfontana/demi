@@ -32,6 +32,9 @@ use crate::tools::describe_pi;
 /// The form property that carries a dialog's answer.
 pub const ANSWER: &str = "answer";
 
+/// Default case-insensitive substring patterns for Pi rate-limit errors.
+pub const DEFAULT_RATE_LIMIT_PATTERNS: &[&str] = &["429", "rate limit", "usage limit", "quota"];
+
 /// One decoded stdout record.
 // Events are large ACP values but short-lived; boxing them buys nothing.
 #[allow(clippy::large_enum_variant)]
@@ -109,8 +112,10 @@ pub struct PiCodec {
     /// State requests written after all prompt receipts and the last run edge.
     idle_checks: HashSet<String>,
     idle_confirmed: bool,
-    /// An assistant error held until `agent_settled` says whether it was an abort.
-    pending_error: Option<String>,
+    /// Errors held until `agent_settled` distinguishes failure from abort.
+    pending_errors: Vec<String>,
+    /// Lowercase substring patterns supplied by config.
+    rate_limit_patterns: Vec<String>,
     model: Option<String>,
     compactions: u64,
     commands: u64,
@@ -166,11 +171,34 @@ impl PiCodec {
             pending_prompts: HashSet::new(),
             idle_checks: HashSet::new(),
             idle_confirmed: false,
-            pending_error: None,
+            pending_errors: Vec::new(),
+            rate_limit_patterns: DEFAULT_RATE_LIMIT_PATTERNS
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
             model: None,
             compactions: 0,
             commands: 0,
         }
+    }
+
+    /// Replaces the default patterns with configured, case-insensitive
+    /// substring matches. Empty patterns are ignored.
+    pub fn set_rate_limit_patterns(&mut self, patterns: &[String]) {
+        self.rate_limit_patterns = patterns
+            .iter()
+            .map(|pattern| pattern.to_lowercase())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+    }
+
+    fn rate_limit_match<'a>(&self, errors: &'a [String]) -> Option<&'a String> {
+        errors.iter().find(|error| {
+            let error = error.to_lowercase();
+            self.rate_limit_patterns
+                .iter()
+                .any(|pattern| error.contains(pattern))
+        })
     }
 
     /// Includes work written to stdin whose agent_start has not arrived yet.
@@ -264,7 +292,7 @@ impl PiCodec {
         self.pending_prompts.clear();
         self.idle_checks.clear();
         self.idle_confirmed = false;
-        self.pending_error = None;
+        self.pending_errors.clear();
         events_only(out)
     }
 
@@ -418,14 +446,30 @@ impl PiCodec {
                 // Settlements have no prompt id: another prompt can still be
                 // awaiting input/auth preflight, outside this settled run.
                 let aborted = r["aborted"].as_bool().unwrap_or(false);
-                if let Some(e) = self.pending_error.take()
-                    && !aborted
-                {
-                    Self::notice(out, NoticeSeverity::Error, "turn failed", Some(e));
-                }
+                let errors = std::mem::take(&mut self.pending_errors);
                 self.close_tools(out);
-                let detail = aborted.then(|| "interrupted".to_owned());
-                self.set_status(out, RunStatus::Idle, detail);
+                if aborted {
+                    self.set_status(out, RunStatus::Idle, Some("interrupted".into()));
+                } else if let Some(error) = self.rate_limit_match(&errors) {
+                    let error = error.clone();
+                    Self::notice(
+                        out,
+                        NoticeSeverity::Error,
+                        "rate limited",
+                        Some(error.clone()),
+                    );
+                    self.set_status(out, RunStatus::RateLimited, Some(error));
+                } else {
+                    if let Some(error) = errors.first() {
+                        Self::notice(
+                            out,
+                            NoticeSeverity::Error,
+                            "turn failed",
+                            Some(error.clone()),
+                        );
+                    }
+                    self.set_status(out, RunStatus::Idle, None);
+                }
             }
             "message_start" => self.message_start(&r["message"]),
             "message_end" => self.message_end(&r["message"], out),
@@ -448,7 +492,7 @@ impl PiCodec {
             "compaction_end" => self.compaction_end(r, out),
             "auto_retry_start" => {
                 // The failed attempt is being retried, so it isn't the outcome.
-                self.pending_error = None;
+                self.pending_errors.clear();
                 let detail = s("errorMessage").map(str::to_owned);
                 self.set_status(out, RunStatus::Retrying, detail);
             }
@@ -456,9 +500,14 @@ impl PiCodec {
                 if r["success"].as_bool() == Some(true) {
                     self.set_status(out, RunStatus::Thinking, None);
                 } else {
-                    let e = s("finalError").unwrap_or("retries exhausted").to_owned();
-                    Self::notice(out, NoticeSeverity::Error, "turn failed", Some(e.clone()));
-                    self.set_status(out, RunStatus::Error, Some(e));
+                    let error = s("finalError").unwrap_or("retries exhausted").to_owned();
+                    if !self.pending_errors.contains(&error) {
+                        self.pending_errors.push(error.clone());
+                    }
+                    // Hold the notice until agent_settled: this may be an
+                    // abort during retry backoff, and the assistant error
+                    // may carry the same finalError.
+                    self.set_status(out, RunStatus::Error, Some(error));
                 }
             }
             "extension_error" => {
@@ -540,11 +589,13 @@ impl PiCodec {
             }
             Some("assistant") => {
                 if m["stopReason"] == "error" {
-                    let e = m["errorMessage"]
+                    let error = m["errorMessage"]
                         .as_str()
                         .unwrap_or("provider error")
                         .to_owned();
-                    self.pending_error = Some(e);
+                    if !self.pending_errors.contains(&error) {
+                        self.pending_errors.push(error);
+                    }
                 }
                 self.message = None;
             }
@@ -710,7 +761,7 @@ impl PiCodec {
     fn compaction_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
         if r["willRetry"].as_bool() == Some(true) {
             // Overflow recovery: the failed prompt is retried after compaction.
-            self.pending_error = None;
+            self.pending_errors.clear();
         }
         let id = format!("c{}", self.compactions.max(1));
         let update = if r["aborted"].as_bool() == Some(true) {

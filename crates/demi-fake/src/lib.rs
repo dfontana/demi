@@ -49,6 +49,18 @@ struct Turn {
     agent_end_bytes: usize,
     /// Emits an unknown record of at least this many bytes before the reply.
     blob_bytes: usize,
+    /// Simulates Pi's auto-retry lifecycle, including aborts in backoff or a
+    /// streamed retry. Used only by scripted tests.
+    retry: Option<Retry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Retry {
+    initial_error: String,
+    final_error: String,
+    backoff_ms: u64,
+    stream_delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -332,6 +344,9 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     if script.blob_bytes > 0 {
         out(json!({"type": "fake_blob", "data": "z".repeat(script.blob_bytes)}));
     }
+    if let Some(retry) = &script.retry {
+        return retry_turn(st, wake, prompt, retry).await;
+    }
 
     // Tool calls first, each in its own assistant message.
     for (i, tool) in script.tools.iter().enumerate() {
@@ -423,6 +438,57 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
     append_session(&mut s, &assistant);
     script.error.is_none()
+}
+
+/// Models Pi 1.4's retry events sufficiently for codec and daemon tests.
+async fn retry_turn(st: &Shared, wake: &Notify, prompt: &str, retry: &Retry) -> bool {
+    let initial = assistant_error(&retry.initial_error, "error");
+    out(
+        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
+    );
+    out(json!({"type": "message_end", "message": initial}));
+    append_session(&mut st.borrow_mut(), &initial);
+    out(json!({"type": "agent_end", "messages": [], "willRetry": true}));
+    out(
+        json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": retry.backoff_ms, "errorMessage": retry.initial_error}),
+    );
+
+    if retry.backoff_ms > 0 && !pause(st, wake, retry.backoff_ms).await {
+        out(
+            json!({"type": "auto_retry_end", "success": false, "attempt": 2, "finalError": "Retry cancelled"}),
+        );
+        return false;
+    }
+
+    out(json!({"type": "agent_start"}));
+    out(
+        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
+    );
+    out(
+        json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "retrying"}}),
+    );
+    if retry.stream_delay_ms > 0 && !pause(st, wake, retry.stream_delay_ms).await {
+        let aborted = assistant_error(&retry.final_error, "aborted");
+        out(json!({"type": "message_end", "message": aborted}));
+        append_session(&mut st.borrow_mut(), &aborted);
+        out(json!({"type": "auto_retry_end", "success": true, "attempt": 2}));
+        return false;
+    }
+
+    let failed = assistant_error(&retry.final_error, "error");
+    out(json!({"type": "message_end", "message": failed}));
+    append_session(&mut st.borrow_mut(), &failed);
+    out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
+    out(
+        json!({"type": "auto_retry_end", "success": false, "attempt": 2, "finalError": retry.final_error}),
+    );
+    let _ = prompt;
+    false
+}
+
+fn assistant_error(error: &str, stop_reason: &str) -> Value {
+    json!({"role": "assistant", "content": [], "provider": "fake", "model": "fake-1",
+        "stopReason": stop_reason, "errorMessage": error, "usage": usage(0, 0)})
 }
 
 /// Ends an aborted turn. `partial` is the text already streamed in an open
@@ -654,10 +720,16 @@ pub fn main(args: Vec<String>) {
     if let Ok(path) = std::env::var("DEMI_FAKE_SCRIPT") {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("DEMI_FAKE_SCRIPT {path}: {e}"));
+        let consumed_turns = state
+            .messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count();
         state.script = text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad script line {l}: {e}")))
+            .skip(consumed_turns)
             .collect();
     }
     let rt = tokio::runtime::Builder::new_current_thread()

@@ -48,6 +48,7 @@ pub struct Config {
     pub resume_message: String,
     pub logs: crate::config::Logs,
     pub max_depth: u8,
+    pub rate_limit: crate::config::RateLimit,
 }
 
 impl Config {
@@ -78,6 +79,7 @@ impl Config {
             resume_message: RESUME_MESSAGE.into(),
             logs: settings.logs,
             max_depth: settings.limits.max_depth,
+            rate_limit: settings.rate_limit,
         })
     }
 }
@@ -617,6 +619,7 @@ mod history_tests {
                 resume_message: RESUME_MESSAGE.into(),
                 logs: crate::config::Logs::default(),
                 max_depth: crate::config::Limits::default().max_depth,
+                rate_limit: crate::config::RateLimit::default(),
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),

@@ -276,6 +276,17 @@ fn ask(method: &str, extra: Value) -> String {
     )
 }
 
+fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) -> String {
+    let script = w.path(&format!("{name}.jsonl"));
+    fs::write(&script, format!("{turn}\n")).unwrap();
+    let result = c.ok(
+        "agents.spawn",
+        json!({"role":"worker", "name":name, "cwd":w.path("work"), "task":task,
+            "env":{"DEMI_FAKE_SCRIPT":script}}),
+    );
+    result["id"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn spawn_send_stats_and_subscribe_since_a_cursor() {
     let mut w = World::new();
@@ -648,6 +659,154 @@ fn park_then_send_relaunches_on_the_same_session() {
         .join(&id)
         .join(format!("{id}.jsonl"));
     assert!(session.exists(), "Pi was given its session file");
+}
+
+#[test]
+fn daemon_passes_configured_rate_limit_patterns_to_pi() {
+    let mut w = World::new();
+    let config = w.path("home/config/demi/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[rate_limit]\npatterns = ['custom window']\n").unwrap();
+    w.start();
+    let mut c = w.client();
+
+    let custom = spawn_script(
+        &mut c,
+        &w,
+        "configured-limit",
+        "custom limit error",
+        json!({"error":"CUSTOM WINDOW reached"}),
+    );
+    c.until(&custom, "custom rate limit", |row| {
+        row["lifecycle"]["state"] == "stopped" && row["lifecycle"]["reason"] == "rate_limited"
+    });
+
+    let outside_config = spawn_script(
+        &mut c,
+        &w,
+        "outside-configured-limit",
+        "default pattern is overridden",
+        json!({"error":"429 rate limit"}),
+    );
+    let row = c.until(&outside_config, "ordinary error", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+    });
+    assert_eq!(row["lifecycle"]["state"], "running");
+}
+
+#[test]
+fn scripted_pi_rate_limits_stop_but_aborted_retries_do_not() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+
+    // Codex's rewritten usage-limit text has no auto_retry events in Pi 1.4.
+    let codex = spawn_script(
+        &mut c,
+        &w,
+        "codex-limit",
+        "codex request",
+        json!({"error":"You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min."}),
+    );
+    let row = c.until(&codex, "rate limited", |row| {
+        row["lifecycle"]["state"] == "stopped" && row["lifecycle"]["reason"] == "rate_limited"
+    });
+    assert!(row["lifecycle"]["resetsAt"].is_null());
+    assert!(wait(|| !w
+        .runtime()
+        .join(format!("s/{codex}.sock"))
+        .exists()));
+
+    // An exhausted retry exposes the same failure through auto_retry_end and
+    // the assistant message, but Demi records one notice and parks the child.
+    let exhausted = spawn_script(
+        &mut c,
+        &w,
+        "exhausted-limit",
+        "retry request",
+        json!({"retry":{"initial_error":"429 rate limit", "final_error":"429 TOO MANY REQUESTS"}}),
+    );
+    c.until(&exhausted, "rate limited", |row| {
+        row["lifecycle"]["state"] == "stopped" && row["lifecycle"]["reason"] == "rate_limited"
+    });
+    assert!(wait(|| !w
+        .runtime()
+        .join(format!("s/{exhausted}.sock"))
+        .exists()));
+    let notices = c.transcript(&exhausted)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["update"]["sessionUpdate"] == "notice")
+        .count();
+    assert_eq!(notices, 1, "an exhausted retry has one notice");
+
+    let normal = spawn_script(
+        &mut c,
+        &w,
+        "ordinary-error",
+        "ordinary failure",
+        json!({"error":"provider exploded"}),
+    );
+    let row = c.until(&normal, "settled", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+    });
+    assert_eq!(row["lifecycle"]["state"], "running");
+    let notices = c.transcript(&normal)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["update"]["sessionUpdate"] == "notice")
+        .count();
+    assert_eq!(notices, 1, "a normal failure remains a single error notice");
+
+    let backoff = spawn_script(
+        &mut c,
+        &w,
+        "backoff-abort",
+        "abort while waiting to retry",
+        json!({"retry":{"initial_error":"429 rate limit", "final_error":"429 rate limit", "backoff_ms":5000}}),
+    );
+    c.until(&backoff, "retrying", |row| row["status"] == "retrying");
+    c.ok("agents.interrupt", json!({"id":backoff}));
+    let row = c.until(&backoff, "interrupted retry settled", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+    });
+    assert_eq!(row["lifecycle"]["state"], "running");
+
+    let streaming = spawn_script(
+        &mut c,
+        &w,
+        "stream-abort",
+        "abort streamed retry",
+        json!({"retry":{"initial_error":"429 rate limit", "final_error":"429 rate limit", "stream_delay_ms":5000}}),
+    );
+    assert!(
+        wait(|| {
+            c.messages(&streaming)
+                .iter()
+                .any(|(_, text)| text == "retrying")
+        }),
+        "the retry entered its streamed response"
+    );
+    c.ok("agents.interrupt", json!({"id":streaming}));
+    let row = c.until(&streaming, "streaming retry abort settled", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+    });
+    assert_eq!(row["lifecycle"]["state"], "running");
+    for id in [backoff, streaming] {
+        let transcript = c.transcript(&id);
+        let errors = transcript["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["update"]["sessionUpdate"] == "notice")
+            .count();
+        assert_eq!(
+            errors, 0,
+            "an aborted retry isn't an error or rate limit: {id}"
+        );
+    }
 }
 
 #[test]

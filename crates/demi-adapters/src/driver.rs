@@ -82,6 +82,9 @@ pub trait Driver: Send {
     fn next_deadline(&self) -> Option<Timestamp>;
     /// The harness is gone: close what it left open.
     fn finish(&mut self) -> Vec<AgentEvent>;
+    /// Optional normalized policy inputs for adapters. Harness wire formats
+    /// and their interpretation remain inside `demi-adapters`.
+    fn set_rate_limit_patterns(&mut self, _patterns: &[String]) {}
     /// Running, or input sent that the harness has not started on yet.
     fn is_busy(&self) -> bool;
     fn has_open_requests(&self) -> bool;

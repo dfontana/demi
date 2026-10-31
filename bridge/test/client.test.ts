@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerDemiBridge } from "../src/index.ts";
-import type { BridgeNotification } from "../src/client.ts";
+import { BridgeRpcError, type BridgeNotification } from "../src/client.ts";
 
 interface RpcRecord {
   jsonrpc?: string;
@@ -173,6 +173,82 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
     assert.deepEqual(hellos[1].params, hellos[0].params);
     assert.deepEqual(logs, [], "successful connections should not emit diagnostics");
     assert.doesNotThrow(() => pi.emit("session_shutdown"));
+  } finally {
+    client.stop();
+    await closeServer(server, sockets);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("hello refusals reject waiting calls and disconnected in-flight calls are never replayed", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-refusal-test-"));
+  const socketPath = join(directory, "demid.sock");
+  const sockets = new Set<Socket>();
+  const methods: string[] = [];
+  let hellos = 0;
+  const refusalMessage = "protocol 4 != daemon 3; run `demi daemon restart`";
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    let input = "";
+    socket.on("data", (chunk: string) => {
+      input += chunk;
+      let newline: number;
+      while ((newline = input.indexOf("\n")) !== -1) {
+        const line = input.slice(0, newline);
+        input = input.slice(newline + 1);
+        const request = JSON.parse(line) as RpcRecord;
+        if (request.method === "hello") {
+          hellos += 1;
+          if (hellos === 1) {
+            send(socket, {
+              jsonrpc: "2.0",
+              id: request.id,
+              error: { code: -32001, message: refusalMessage },
+            });
+          } else {
+            send(socket, {
+              jsonrpc: "2.0",
+              id: request.id,
+              result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] },
+            });
+          }
+        } else if (request.method) {
+          methods.push(request.method);
+          // Simulate a request that reached the daemon but whose reply was lost.
+          socket.destroy();
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+
+  const pi = mockPi();
+  const client = registerDemiBridge(
+    pi.api,
+    { DEMI_AGENT_ID: "agent-refused", DEMI_SOCKET: socketPath },
+    () => {},
+  );
+  assert.ok(client);
+  try {
+    pi.emit("session_start");
+    const refusedCall = client.call("agents.list");
+    await assert.rejects(refusedCall, (error: unknown) => {
+      assert.ok(error instanceof BridgeRpcError);
+      assert.equal(error.code, -32001);
+      assert.equal(error.message, refusalMessage);
+      return true;
+    });
+
+    await waitFor(() => hellos >= 2, "bridge did not reconnect after a refused hello");
+    const interruptedCall = client.call("test.noReplay");
+    await assert.rejects(interruptedCall, /connection closed before the reply arrived/);
+    await waitFor(() => hellos >= 3, "bridge did not reconnect after an in-flight disconnect");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(methods, ["test.noReplay"], "an in-flight request must never be replayed");
   } finally {
     client.stop();
     await closeServer(server, sockets);
