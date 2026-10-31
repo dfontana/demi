@@ -16,7 +16,7 @@ use crate::attach::{self, Lease};
 use crate::history::Live;
 use demi_adapters::command::AgentCommand;
 use demi_adapters::driver::{Driver, Idle, Output};
-use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
+use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
@@ -44,6 +44,9 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 const RESTORED_STOP: Duration = Duration::from_secs(1);
 /// How long a lost connection to a live shim is retried.
 const RECONNECT: Duration = Duration::from_secs(5);
+/// Idle state and delivery blockers are rechecked at a low rate while a
+/// worker is otherwise idle; the timer itself remains a monotonic deadline.
+const AUTO_PARK_RECHECK: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
     Admitted(LaunchIntent),
@@ -139,6 +142,129 @@ impl Ring {
 }
 
 #[cfg(test)]
+mod idle_park_tests {
+    use super::*;
+
+    #[test]
+    fn one_minute_idle_timer_uses_injected_monotonic_time() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        let mut since = None;
+        assert!(!idle_timeout_elapsed(&mut since, true, start, minute));
+        assert!(!idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + Duration::from_secs(59),
+            minute,
+        ));
+        assert!(idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + minute,
+            minute,
+        ));
+        assert!(!idle_timeout_elapsed(
+            &mut since,
+            false,
+            start + minute,
+            minute,
+        ));
+        assert!(!idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + minute + Duration::from_secs(59),
+            minute,
+        ));
+    }
+
+    #[test]
+    fn a_short_harness_turn_resets_continuous_idle_time() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        let mut since = None;
+        assert!(!idle_timeout_elapsed(&mut since, true, start, minute));
+        assert!(resets_idle_baseline(&AgentEvent::Status {
+            status: RunStatus::Thinking,
+            detail: None,
+        }));
+
+        // Even if this turn begins and settles between 5-second park checks,
+        // its activity clears the old baseline before idle sampling resumes.
+        since = None;
+        assert!(!idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + Duration::from_secs(10),
+            minute,
+        ));
+        assert!(!idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + Duration::from_secs(69),
+            minute,
+        ));
+        assert!(idle_timeout_elapsed(
+            &mut since,
+            true,
+            start + Duration::from_secs(70),
+            minute,
+        ));
+    }
+
+    #[test]
+    fn only_confirmed_idle_unblocked_workers_are_auto_park_eligible() {
+        let ready = || AutoParkState {
+            role: Role::Worker,
+            lifecycle: Lifecycle::Running,
+            status: RunStatus::Idle,
+            connected: true,
+            stopping: false,
+            harness_busy: false,
+            open_request: false,
+            pending_receipt: false,
+            attach_lease: false,
+            pending_delivery: false,
+            idle_confirmed: true,
+        };
+        assert!(auto_park_eligible(ready()));
+
+        let mut blocked = ready();
+        blocked.role = Role::Director;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.lifecycle = Lifecycle::Parked { auto: None };
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.status = RunStatus::Thinking;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.connected = false;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.stopping = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.harness_busy = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.open_request = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.pending_receipt = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.attach_lease = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.pending_delivery = true;
+        assert!(!auto_park_eligible(blocked));
+        let mut blocked = ready();
+        blocked.idle_confirmed = false;
+        assert!(!auto_park_eligible(blocked)); // queued follow-up is unconfirmed.
+    }
+}
+
+#[cfg(test)]
 mod ring_tests {
     use super::*;
 
@@ -203,6 +329,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         awaiting_input: false,
         awaiting_hydrate: false,
         checking_idle: false,
+        idle_since: None,
         removed: false,
         want_diffstat: false,
         clearing: VecDeque::new(),
@@ -225,7 +352,7 @@ struct Stopping {
 impl Stopping {
     fn terminal_lifecycle(&self) -> Lifecycle {
         self.terminal_lifecycle.clone().unwrap_or(match self.mode {
-            StopMode::Park => Lifecycle::Parked,
+            StopMode::Park => Lifecycle::Parked { auto: None },
             StopMode::Kill => Lifecycle::Stopped(StopReason::User),
         })
     }
@@ -261,6 +388,9 @@ struct Actor {
     awaiting_input: bool,
     awaiting_hydrate: bool,
     checking_idle: bool,
+    /// Starts only after a fresh harness idle confirmation; never restored
+    /// across daemon restarts.
+    idle_since: Option<Instant>,
     removed: bool,
     want_diffstat: bool,
     /// One entry per interrupt written, awaiting its cleared queue; `None`
@@ -286,6 +416,61 @@ fn instant_of(t: Timestamp) -> Instant {
     Instant::now() + Duration::from_millis(t.0.saturating_sub(now().0))
 }
 
+/// Records continuous eligibility with an injected monotonic timestamp. A
+/// blocker resets the baseline; no elapsed interval is restored after restart.
+fn idle_timeout_elapsed(
+    since: &mut Option<Instant>,
+    eligible: bool,
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    if !eligible {
+        *since = None;
+        return false;
+    }
+    let started = *since.get_or_insert(now);
+    now.saturating_duration_since(started) >= timeout
+}
+
+struct AutoParkState {
+    role: Role,
+    lifecycle: Lifecycle,
+    status: RunStatus,
+    connected: bool,
+    stopping: bool,
+    harness_busy: bool,
+    open_request: bool,
+    pending_receipt: bool,
+    attach_lease: bool,
+    pending_delivery: bool,
+    idle_confirmed: bool,
+}
+
+fn auto_park_eligible(state: AutoParkState) -> bool {
+    state.role == Role::Worker
+        && state.lifecycle == Lifecycle::Running
+        && state.status == RunStatus::Idle
+        && state.connected
+        && !state.stopping
+        && !state.harness_busy
+        && !state.open_request
+        && !state.pending_receipt
+        && !state.attach_lease
+        && !state.pending_delivery
+        && state.idle_confirmed
+}
+
+/// Events other than idle/usage samples mean the harness has done work since
+/// the last park check. Resetting here preserves a continuous-idle interval
+/// even when a short turn starts and settles between periodic checks.
+fn resets_idle_baseline(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::Status { status, .. } => *status != RunStatus::Idle,
+        AgentEvent::Usage(_) => false,
+        _ => true,
+    }
+}
+
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, boot: Boot) {
         match boot {
@@ -306,6 +491,10 @@ impl Actor {
         }
         let mut attach_tick = tokio::time::interval(Duration::from_millis(250));
         attach_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let auto_park_recheck = self.d.cfg.idle_park_after.min(AUTO_PARK_RECHECK);
+        let auto_park_recheck = auto_park_recheck.max(Duration::from_millis(10));
+        let mut auto_park_tick = tokio::time::interval(auto_park_recheck);
+        auto_park_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Until the replay of a live launch has caught up, the codec's
             // state is partial: commands wait, and so do dialog timers.
@@ -330,6 +519,7 @@ impl Actor {
                 }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
                 _ = attach_tick.tick(), if caught_up && self.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
+                _ = auto_park_tick.tick(), if caught_up => self.auto_park_check(&rx).await,
             }
             if self.removed {
                 break;
@@ -339,6 +529,118 @@ impl Actor {
 
     fn caught_up(&self) -> bool {
         self.conn.is_none() || self.last_seq >= self.replay_until
+    }
+
+    /// Start the idle baseline only after the actor, codec, shim receipts,
+    /// persisted requests and (when integrated) pending delivery store agree
+    /// that this worker is idle. Pi's get_state probe also rules out queued
+    /// follow-ups (`pendingMessageCount`); a row labelled idle is insufficient.
+    async fn auto_park_check(&mut self, commands: &mpsc::UnboundedReceiver<Cmd>) {
+        let rec = match self.record() {
+            Ok(rec) => rec,
+            Err(_) => {
+                self.idle_since = None;
+                return;
+            }
+        };
+        let Some(codec) = self.codec.as_ref() else {
+            self.idle_since = None;
+            return;
+        };
+        let lease_active = match self.d.reg.lease(&self.id) {
+            Ok(lease) => {
+                self.lease.as_ref().is_some_and(Lease::active)
+                    || lease.is_some_and(|lease| lease.active())
+            }
+            Err(error) => {
+                eprintln!("demid: {}: idle park lease check: {error}", self.id);
+                self.idle_since = None;
+                return;
+            }
+        };
+        let open_request = codec.has_open_requests()
+            || match self.d.reg.open_requests(Some(&self.id)) {
+                Ok(requests) => !requests.is_empty(),
+                Err(error) => {
+                    eprintln!("demid: {}: idle park request check: {error}", self.id);
+                    self.idle_since = None;
+                    return;
+                }
+            };
+        let potentially_idle = rec.role == Role::Worker
+            && rec.lifecycle == Lifecycle::Running
+            && self.status == RunStatus::Idle
+            && self.conn.is_some()
+            && self.stopping.is_none()
+            && !codec.is_busy()
+            && !self.awaiting_input
+            && !open_request
+            && !lease_active
+            && self.pending.is_empty();
+        if !potentially_idle {
+            self.idle_since = None;
+            return;
+        }
+        let pending_delivery = match self
+            .d
+            .cfg
+            .pending_delivery_guard
+            .has_pending(&self.d.reg, &self.id)
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("demid: {}: idle park delivery check: {error}", self.id);
+                self.idle_since = None;
+                return;
+            }
+        };
+        if pending_delivery {
+            self.idle_since = None;
+            return;
+        }
+        let idle = codec.idle();
+        if idle != Idle::Confirmed {
+            self.idle_since = None;
+            if idle == Idle::Unconfirmed && !self.checking_idle {
+                self.checking_idle = true;
+                if let Err(error) = self.write_cmd(AgentCommand::GetState).await {
+                    self.checking_idle = false;
+                    eprintln!("demid: {}: idle park probe: {error}", self.id);
+                }
+            }
+            return;
+        }
+        let eligible = auto_park_eligible(AutoParkState {
+            role: rec.role,
+            lifecycle: rec.lifecycle.clone(),
+            status: self.status,
+            connected: self.conn.is_some(),
+            stopping: self.stopping.is_some(),
+            harness_busy: codec.is_busy(),
+            open_request,
+            pending_receipt: !self.pending.is_empty() || self.awaiting_input,
+            attach_lease: lease_active,
+            pending_delivery,
+            idle_confirmed: idle == Idle::Confirmed,
+        });
+        if !eligible {
+            self.idle_since = None;
+            return;
+        }
+        let due = idle_timeout_elapsed(
+            &mut self.idle_since,
+            commands.is_empty(),
+            Instant::now(),
+            self.d.cfg.idle_park_after,
+        );
+        if due {
+            let info = AutoPark {
+                idle_minutes: self.d.cfg.idle_park_minutes,
+                at: now(),
+            };
+            let (reply, _reply_rx) = oneshot::channel();
+            self.stop(StopMode::Park, Some(info), reply).await;
+        }
     }
 
     /// Sends a shim request; `tag` marks an answer's write.
@@ -364,6 +666,10 @@ impl Actor {
         if let Err(e) = self.d.reg.set_stop_intent(&self.id, mode) {
             eprintln!("demid: {}: {e}", self.id);
         }
+    }
+
+    fn persist_auto_park(&self, info: &AutoPark) -> Result<()> {
+        self.d.reg.set_auto_park_intent(&self.id, info)
     }
 
     fn record(&self) -> Result<AgentRecord> {
@@ -598,6 +904,7 @@ impl Actor {
         // consume their launch number.
         self.d.reg.insert_launch(&self.id, n)?;
         self.launch = n;
+        self.idle_since = None;
         self.codec = None;
         self.conn = None;
         self.pending.clear();
@@ -727,10 +1034,15 @@ impl Actor {
         }));
         let terminal_lifecycle = match &rec.lifecycle {
             Lifecycle::Stopped(StopReason::RateLimited { .. }) => Some(rec.lifecycle.clone()),
-            _ => None,
+            _ => rec
+                .stop_intent
+                .as_ref()
+                .and_then(|intent| intent.auto_park.clone())
+                .map(|auto| Lifecycle::Parked { auto: Some(auto) }),
         };
         if let Some(mode) = rec
             .stop_intent
+            .map(|intent| intent.mode)
             .or_else(|| terminal_lifecycle.as_ref().map(|_| StopMode::Park))
         {
             self.stopping = Some(Stopping {
@@ -822,7 +1134,12 @@ impl Actor {
             return;
         }
         let reserved = self.conn.is_none();
-        if reserved && matches!(rec.lifecycle, Lifecycle::Parked | Lifecycle::Stopped(_)) {
+        if reserved
+            && matches!(
+                rec.lifecycle,
+                Lifecycle::Parked { .. } | Lifecycle::Stopped(_)
+            )
+        {
             match self.d.reg.latest_launch(&self.id) {
                 Ok(None) => {
                     // A cancelled queued dispatch has never prepared its
@@ -905,7 +1222,7 @@ impl Actor {
         self.set_lifecycle(if self.conn.is_some() {
             Lifecycle::Running
         } else {
-            Lifecycle::Parked
+            Lifecycle::Parked { auto: None }
         });
         for r in self.attach_replies.drain(..) {
             let _ = r.send(Err(message.clone()));
@@ -1101,6 +1418,11 @@ impl Actor {
             }
             return;
         }
+        // Control work (including future result-delivery commands) breaks
+        // continuous idleness. A passive transcript page does not.
+        if !matches!(&c, Cmd::Transcript { .. }) {
+            self.idle_since = None;
+        }
         // While a default attach waits, dialogs stay answerable and an
         // interrupt ends the wait early, like `force`.
         let during_wait = matches!(&c, Cmd::Respond { .. } | Cmd::Interrupt { .. })
@@ -1199,7 +1521,7 @@ impl Actor {
                 }
                 let _ = reply.send(r);
             }
-            Cmd::Stop { mode, reply } => self.stop(mode, reply).await,
+            Cmd::Stop { mode, reply } => self.stop(mode, None, reply).await,
             Cmd::Resume { reply } => {
                 let _ = reply.send(self.resume().await);
             }
@@ -1391,7 +1713,12 @@ impl Actor {
         Ok(())
     }
 
-    async fn stop(&mut self, mode: StopMode, reply: oneshot::Sender<Result<()>>) {
+    async fn stop(
+        &mut self,
+        mode: StopMode,
+        auto_park: Option<AutoPark>,
+        reply: oneshot::Sender<Result<()>>,
+    ) {
         if mode == StopMode::Park
             && self
                 .record()
@@ -1420,7 +1747,7 @@ impl Actor {
             if mode == StopMode::Kill
                 && self
                     .record()
-                    .is_ok_and(|r| r.lifecycle == Lifecycle::Parked)
+                    .is_ok_and(|r| matches!(r.lifecycle, Lifecycle::Parked { .. }))
             {
                 self.set_lifecycle(Lifecycle::Stopped(StopReason::User));
             }
@@ -1432,6 +1759,7 @@ impl Actor {
             // A kill overrides a park in progress.
             if mode == StopMode::Kill && s.mode == StopMode::Park {
                 s.mode = StopMode::Kill;
+                s.terminal_lifecycle = None;
                 s.escalated = true;
                 s.deadline = Instant::now() + KILL_GRACE;
                 self.persist_stop(Some(StopMode::Kill));
@@ -1439,13 +1767,24 @@ impl Actor {
             }
             return;
         }
-        self.persist_stop(Some(mode));
+        if let Some(info) = &auto_park {
+            if let Err(error) = self.persist_auto_park(info) {
+                eprintln!(
+                    "demid: {}: cannot persist auto-park intent: {error}",
+                    self.id
+                );
+                let _ = reply.send(Err(error));
+                return;
+            }
+        } else {
+            self.persist_stop(Some(mode));
+        }
         let mut s = Stopping {
             mode,
             replies: vec![reply],
             deadline: Instant::now() + PARK_GRACE,
             escalated: false,
-            terminal_lifecycle: None,
+            terminal_lifecycle: auto_park.map(|auto| Lifecycle::Parked { auto: Some(auto) }),
         };
         match mode {
             StopMode::Park => {
@@ -1568,6 +1907,9 @@ impl Actor {
         };
         if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
             self.awaiting_input = false;
+        }
+        if events.iter().any(resets_idle_baseline) {
+            self.idle_since = None;
         }
         let rate_limited = events.iter().any(|event| {
             matches!(
@@ -1818,6 +2160,7 @@ impl Actor {
     /// holds its lock evicted us for another client: reconnect. A dead shim
     /// means the agent was interrupted.
     async fn lost(&mut self) {
+        self.idle_since = None;
         self.conn = None;
         self.pending.clear();
         let agent_dir = self.d.cfg.paths.agent_dir(&self.id);

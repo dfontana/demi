@@ -866,9 +866,19 @@
           ]
         },
         {
-          "description": "The harness process exited to free memory; the next send relaunches it.",
+          "description": "The harness process exited to free memory; the next send relaunches it.\n`auto` records why an idle worker was parked; absent for manual parks.",
           "type": "object",
           "properties": {
+            "auto": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutoPark"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state": {
               "type": "string",
               "const": "parked"
@@ -951,6 +961,24 @@
             "message"
           ]
         }
+      ]
+    },
+    "AutoPark": {
+      "description": "Persisted reason and timestamp for an automatic idle park.",
+      "type": "object",
+      "properties": {
+        "idleMinutes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "idleMinutes",
+        "at"
       ]
     },
     "StopReason": {

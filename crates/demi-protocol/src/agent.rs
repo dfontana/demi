@@ -62,7 +62,11 @@ pub enum Lifecycle {
     Starting,
     Running,
     /// The harness process exited to free memory; the next send relaunches it.
-    Parked,
+    /// `auto` records why an idle worker was parked; absent for manual parks.
+    Parked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto: Option<AutoPark>,
+    },
     Stopped(StopReason),
     /// The owner holds the attach lease; demid does not hold the session.
     Attached,
@@ -205,6 +209,14 @@ pub struct SpawnSpec {
     /// Refuse dispatch instead of queueing when capacity is unavailable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_queue: bool,
+}
+
+/// Persisted reason and timestamp for an automatic idle park.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPark {
+    pub idle_minutes: u32,
+    pub at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

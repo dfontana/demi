@@ -7,14 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use demi_protocol::agent::{
-    AgentRow, Diffstat, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
+    AgentRow, AutoPark, Diffstat, HarnessId, LastActivity, Lifecycle, Role, RunStatus, SessionRef,
+    SpawnSpec, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::util::{Result, ctx, now};
 
@@ -64,6 +65,31 @@ fn opt_json<T: DeserializeOwned>(s: Option<String>) -> rusqlite::Result<Option<T
     s.map(|s| from_json(&s)).transpose()
 }
 
+fn parse_stop_intent(raw: Option<String>) -> rusqlite::Result<Option<StopIntent>> {
+    raw.map(|raw| {
+        let value: serde_json::Value = from_json(&raw)?;
+        if value.is_string() {
+            Ok(StopIntent {
+                mode: from_json(&raw)?,
+                auto_park: None,
+            })
+        } else {
+            from_json(&raw)
+        }
+    })
+    .transpose()
+}
+
+/// A persisted stop in progress. Legacy rows store only a serialized
+/// `StopMode`; auto-parks add their activity without a schema migration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StopIntent {
+    pub mode: StopMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_park: Option<AutoPark>,
+}
+
 /// One agent as stored. `spec` keeps the original request.
 #[derive(Debug, Clone)]
 pub struct AgentRecord {
@@ -82,7 +108,7 @@ pub struct AgentRecord {
     pub last_status_before_interrupt: Option<RunStatus>,
     pub usage: Option<UsageSnapshot>,
     /// A park or kill under way (persisted so a restarted daemon finishes it).
-    pub stop_intent: Option<StopMode>,
+    pub(crate) stop_intent: Option<StopIntent>,
     pub spec: SpawnSpec,
     pub created_at: Timestamp,
 }
@@ -104,7 +130,7 @@ impl AgentRecord {
             run_status: from_json(&r.get::<_, String>("run_status")?)?,
             last_status_before_interrupt: opt_json(r.get("last_status_before_interrupt")?)?,
             usage: opt_json(r.get("usage")?)?,
-            stop_intent: opt_json(r.get("stop_intent")?)?,
+            stop_intent: parse_stop_intent(r.get("stop_intent")?)?,
             spec: from_json(&r.get::<_, String>("spec")?)?,
             created_at: Timestamp(r.get::<_, i64>("created_at")? as u64),
         })
@@ -408,6 +434,17 @@ impl Registry {
 
     pub fn set_stop_intent(&self, id: &AgentId, mode: Option<StopMode>) -> Result<()> {
         self.set(id, "stop_intent", mode.as_ref().map(to_json))
+    }
+
+    pub(crate) fn set_auto_park_intent(&self, id: &AgentId, info: &AutoPark) -> Result<()> {
+        self.set(
+            id,
+            "stop_intent",
+            Some(to_json(&StopIntent {
+                mode: StopMode::Park,
+                auto_park: Some(info.clone()),
+            })),
+        )
     }
 
     pub(crate) fn lease(&self, id: &AgentId) -> Result<Option<crate::attach::Lease>> {
@@ -763,7 +800,13 @@ impl Registry {
             usage: a.usage.clone(),
             open_requests: open,
             subagents_running: 0,
-            last_activity: None,
+            last_activity: match &a.lifecycle {
+                Lifecycle::Parked { auto: Some(info) } => Some(LastActivity {
+                    at: info.at,
+                    summary: format!("Auto-parked after {}m idle", info.idle_minutes),
+                }),
+                _ => None,
+            },
             diffstat,
         })
     }
@@ -822,14 +865,14 @@ mod tests {
         assert_eq!(reg.next_name().unwrap(), "w1");
         assert_eq!(reg.next_name().unwrap(), "w2");
         reg.insert_agent(&record("A", "w1")).unwrap();
-        reg.set_lifecycle(&AgentId::from("A"), &Lifecycle::Parked)
+        reg.set_lifecycle(&AgentId::from("A"), &Lifecycle::Parked { auto: None })
             .unwrap();
         reg.set_status(&AgentId::from("A"), RunStatus::Idle)
             .unwrap();
         let a = reg.agent(&AgentId::from("A")).unwrap().unwrap();
         assert_eq!(
             (a.lifecycle, a.run_status),
-            (Lifecycle::Parked, RunStatus::Idle)
+            (Lifecycle::Parked { auto: None }, RunStatus::Idle)
         );
         assert!(
             reg.insert_agent(&record("B", "w1")).is_err(),
@@ -843,6 +886,47 @@ mod tests {
             reg.launches(&a.id).unwrap()[0].last_seq,
             9,
             "never goes back"
+        );
+    }
+
+    #[test]
+    fn auto_park_reason_activity_and_inflight_intent_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let agent = record("A", "w1");
+        reg.insert_agent(&agent).unwrap();
+
+        // Legacy in-progress manual stops remain readable.
+        reg.set_stop_intent(&agent.id, Some(StopMode::Park))
+            .unwrap();
+        let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+        assert_eq!(intent.mode, StopMode::Park);
+        assert!(intent.auto_park.is_none());
+
+        let info = AutoPark {
+            idle_minutes: 1,
+            at: Timestamp(42_000),
+        };
+        reg.set_auto_park_intent(&agent.id, &info).unwrap();
+        let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+        assert_eq!(intent.mode, StopMode::Park);
+        assert_eq!(intent.auto_park, Some(info.clone()));
+
+        reg.set_lifecycle(
+            &agent.id,
+            &Lifecycle::Parked {
+                auto: Some(info.clone()),
+            },
+        )
+        .unwrap();
+        reg.set_stop_intent(&agent.id, None).unwrap();
+        let row = reg.row(&reg.agent(&agent.id).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            row.last_activity.unwrap(),
+            LastActivity {
+                at: info.at,
+                summary: "Auto-parked after 1m idle".into(),
+            }
         );
     }
 

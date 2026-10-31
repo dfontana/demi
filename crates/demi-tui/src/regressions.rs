@@ -486,7 +486,7 @@ impl Host for FakeHost {
     fn stop(&mut self, _: &AgentId, mode: StopMode) -> Result<Lifecycle, String> {
         self.events.send("stop").unwrap();
         Ok(match mode {
-            StopMode::Park => Lifecycle::Parked,
+            StopMode::Park => Lifecycle::Parked { auto: None },
             StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
         })
     }

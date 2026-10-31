@@ -236,9 +236,23 @@ fn push_notification_shapes() {
 
 #[test]
 fn m2_lifecycle_role_and_hello_shapes() {
-    use demi_protocol::agent::{AgentRow, Role};
+    use demi_protocol::agent::{AgentRow, AutoPark, Role};
     use demi_protocol::daemon::{ClientKind, Hello};
     round_trip::<Lifecycle>(json!({"state": "queued"}));
+    assert_eq!(
+        round_trip::<Lifecycle>(json!({"state": "parked"})),
+        Lifecycle::Parked { auto: None }
+    );
+    let auto = AutoPark {
+        idle_minutes: 1,
+        at: Timestamp(42_000),
+    };
+    assert_eq!(
+        round_trip::<Lifecycle>(json!({
+            "state": "parked", "auto": {"idleMinutes": 1, "at": 42_000}
+        })),
+        Lifecycle::Parked { auto: Some(auto) }
+    );
     let row: AgentRow = round_trip(json!({
         "id": "01JDIRECTOR", "name": "director", "role": "director", "depth": 0,
         "harness": "pi", "cwd": "/home/o/.local/share/demi/director",

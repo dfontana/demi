@@ -931,7 +931,7 @@ impl App {
                         "{verb} {name} changed nothing: it is {}",
                         lifecycle_name(&now)
                     ),
-                    (StopMode::Park, Ok(Lifecycle::Parked)) => format!("Parked {name}"),
+                    (StopMode::Park, Ok(Lifecycle::Parked { .. })) => format!("Parked {name}"),
                     (StopMode::Kill, Ok(Lifecycle::Stopped(_))) => format!("Killed {name}"),
                     (_, Ok(now)) => format!(
                         "{verb} {name} changed nothing: it is {}",
@@ -2780,7 +2780,10 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
         Lifecycle::Queued => "queued".into(),
         Lifecycle::Starting => "starting".into(),
         Lifecycle::Running => "running".into(),
-        Lifecycle::Parked => "parked".into(),
+        Lifecycle::Parked { auto: Some(info) } => {
+            format!("auto-parked: idle {}m", info.idle_minutes)
+        }
+        Lifecycle::Parked { auto: None } => "parked".into(),
         Lifecycle::Stopped(reason) => format!("stopped:{reason:?}").to_lowercase(),
         Lifecycle::Attached => "attached".into(),
         Lifecycle::Exited => "exited".into(),
@@ -2801,7 +2804,7 @@ fn lifecycle_style(lifecycle: &Lifecycle) -> Style {
         Lifecycle::Failed { .. } => Style::default().fg(Color::Red),
         Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
         Lifecycle::Running => Style::default().fg(Color::Green),
-        Lifecycle::Parked | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
+        Lifecycle::Parked { .. } | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
         _ => Style::default().fg(Color::Blue),
     }
 }

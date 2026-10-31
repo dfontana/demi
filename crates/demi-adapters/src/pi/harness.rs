@@ -679,6 +679,20 @@ mod tests {
         assert_eq!(d.decode(reply.as_bytes(), Timestamp(2)), [Output::Probed]);
         assert_eq!(d.idle(), Idle::Confirmed);
 
+        let mut queued = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        let probe = queued.encode(&AgentCommand::GetState).unwrap().remove(0);
+        queued.decode_input(probe.as_bytes(), Timestamp(1));
+        let reply = r#"{"type":"response","id":"d1","command":"get_state","success":true,"data":{"isStreaming":false,"pendingMessageCount":1}}"#;
+        assert_eq!(
+            queued.decode(reply.as_bytes(), Timestamp(2)),
+            [Output::Probed]
+        );
+        assert_eq!(
+            queued.idle(),
+            Idle::Unconfirmed,
+            "a queued follow-up must block auto-park"
+        );
+
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)),

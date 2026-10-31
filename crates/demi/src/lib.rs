@@ -452,6 +452,9 @@ fn lifecycle(l: &Lifecycle) -> String {
     match l {
         Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
         Lifecycle::Stopped(StopReason::User) => "stopped".into(),
+        Lifecycle::Parked { auto: Some(info) } => {
+            format!("auto-parked-{}m", info.idle_minutes)
+        }
         Lifecycle::Failed { .. } => "failed".into(),
         other => serde_json::to_value(other).unwrap()["state"]
             .as_str()

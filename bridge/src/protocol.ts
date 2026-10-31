@@ -171,8 +171,11 @@ export type Lifecycle =
   | { state: "queued" }
   | { state: "starting" }
   | { state: "running" }
-  /** The harness process exited to free memory; the next send relaunches it. */
-  | { state: "parked" }
+  /**
+   * The harness process exited to free memory; the next send relaunches it.
+   * `auto` records why an idle worker was parked; absent for manual parks.
+   */
+  | { auto?: AutoPark | null; state: "parked" }
   | { state: "stopped" } & StopReason
   /** The owner holds the attach lease; demid does not hold the session. */
   | { state: "attached" }
@@ -184,6 +187,12 @@ export type Lifecycle =
    */
   | { reason?: string | null; state: "interrupted" }
   | { message: string; state: "failed" };
+
+/** Persisted reason and timestamp for an automatic idle park. */
+export interface AutoPark {
+  idleMinutes: number;
+  at: Timestamp;
+}
 
 /** Why an agent was stopped (not parked for memory, not crashed). */
 export type StopReason =

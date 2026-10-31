@@ -61,6 +61,22 @@ impl Default for RateLimit {
     }
 }
 
+/// Idle worker parking configuration (`[park]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Parking {
+    /// Workers are parked after this many continuously idle minutes.
+    pub idle_minutes: std::num::NonZeroU32,
+}
+
+impl Default for Parking {
+    fn default() -> Self {
+        Self {
+            idle_minutes: std::num::NonZeroU32::new(20).unwrap(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProfileDefaults {
     pub model: Option<String>,
@@ -76,6 +92,7 @@ pub struct Settings {
     pub logs: Logs,
     pub limits: Limits,
     pub rate_limit: RateLimit,
+    pub parking: Parking,
     pub profile_defaults: ProfileDefaults,
 }
 
@@ -112,6 +129,8 @@ struct FileConfig {
     limits: Limits,
     rate_limit: RateLimit,
     #[serde(default)]
+    park: Parking,
+    #[serde(default)]
     profiles: RawProfiles,
 }
 
@@ -147,6 +166,7 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         logs: parsed.logs,
         limits: parsed.limits,
         rate_limit: parsed.rate_limit,
+        parking: parsed.park,
         profile_defaults,
     })
 }
@@ -220,6 +240,7 @@ mod tests {
         assert!(defaults.profile_defaults.model.is_none());
         assert_eq!(defaults.limits.max_running.get(), 8);
         assert_eq!(defaults.limits.writers_per_repo.get(), 3);
+        assert_eq!(defaults.parking.idle_minutes.get(), 20);
         for (text, days, depth) in [
             ("", 30, 2),
             ("[logs]\nretention_days = 0", 0, 2),
@@ -267,6 +288,8 @@ mod tests {
         let settings = read_settings(&path).unwrap();
         assert_eq!(settings.limits.max_running.get(), 2);
         assert_eq!(settings.limits.writers_per_repo.get(), 1);
+        std::fs::write(&path, "[park]\nidle_minutes = 1").unwrap();
+        assert_eq!(read_settings(&path).unwrap().parking.idle_minutes.get(), 1);
         for text in [
             "[logs]\nretention_days = -1",
             "[logs]\nretention_days = 'no'",
@@ -281,6 +304,10 @@ mod tests {
             "[limits]\nwriters_per_repo = 0",
             "[limits]\nwriters_per_repo = 'three'",
             "[limits]\nunknown = 8",
+            "[park]\nidle_minutes = 0",
+            "[park]\nidle_minutes = -1",
+            "[park]\nidle_minutes = 'one'",
+            "[park]\nunknown = 8",
             "not toml",
         ] {
             std::fs::write(&path, text).unwrap();

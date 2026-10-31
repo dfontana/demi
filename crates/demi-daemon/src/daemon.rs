@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
@@ -33,6 +33,24 @@ pub const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({rea
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
 
+/// M2-05 integration seam: report whether the existing delivery store has
+/// any `pending` result whose `parent_id` is `recipient`. Do not add a second
+/// delivery table for auto-parking; errors reset the idle baseline (fail closed).
+pub trait PendingDeliveryGuard: std::fmt::Debug + Send + Sync {
+    fn has_pending(&self, registry: &Registry, recipient: &AgentId) -> Result<bool>;
+}
+
+/// Used only while this M2-11 branch has no result-delivery store. When M2-05
+/// is integrated, Config must receive a guard backed by its existing rows.
+#[derive(Debug, Default)]
+pub struct NoPendingDeliveries;
+
+impl PendingDeliveryGuard for NoPendingDeliveries {
+    fn has_pending(&self, _registry: &Registry, _recipient: &AgentId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
@@ -55,6 +73,9 @@ pub struct Config {
     pub profile_defaults: crate::config::ProfileDefaults,
     pub max_running: u32,
     pub writers_per_repo: u32,
+    pub idle_park_minutes: u32,
+    pub idle_park_after: Duration,
+    pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
 }
 
 impl Config {
@@ -75,6 +96,9 @@ impl Config {
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         let settings = crate::config::settings_from_env()?;
+        let idle_park_minutes = settings.parking.idle_minutes.get();
+        let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
+        let idle_park_after = configured_idle_park_after;
         let pi_agent_dir = crate::profiles::agent_dir_from_env()?;
         let profiles = crate::profiles::ProfileStore::new(pi_agent_dir.join("agents"));
         Ok(Config {
@@ -93,6 +117,10 @@ impl Config {
             profile_defaults: settings.profile_defaults,
             max_running: settings.limits.max_running.get(),
             writers_per_repo: settings.limits.writers_per_repo.get(),
+            idle_park_minutes,
+            idle_park_after,
+            // M2-05 integration must replace this with a guard over its existing delivery rows.
+            pending_delivery_guard: Arc::new(NoPendingDeliveries),
         })
     }
 }
@@ -254,7 +282,7 @@ impl Daemon {
                 });
             let ended = matches!(
                 a.lifecycle,
-                Lifecycle::Parked
+                Lifecycle::Parked { .. }
                     | Lifecycle::Exited
                     | Lifecycle::Failed { .. }
                     | Lifecycle::Stopped(_)
@@ -464,9 +492,15 @@ impl Daemon {
                     if let Some(info) = &info {
                         self.reg.set_launch_exit(&rec.id, n, info)?;
                     }
-                    match (exited, rec.stop_intent) {
-                        (true, Some(StopMode::Park)) => Lifecycle::Parked,
-                        (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
+                    match (exited, rec.stop_intent.as_ref()) {
+                        (true, Some(intent)) if intent.mode == StopMode::Park => {
+                            Lifecycle::Parked {
+                                auto: intent.auto_park.clone(),
+                            }
+                        }
+                        (true, Some(intent)) if intent.mode == StopMode::Kill => {
+                            Lifecycle::Stopped(StopReason::User)
+                        }
                         _ => match crash_reason(&dir, n, info.as_ref()) {
                             None => Lifecycle::Exited,
                             reason => {
@@ -764,6 +798,10 @@ mod history_tests {
                 profile_defaults: crate::config::ProfileDefaults::default(),
                 max_running: 8,
                 writers_per_repo: 3,
+                idle_park_minutes: 20,
+                idle_park_after: Duration::from_secs(20 * 60),
+                // Unit fixtures have no result-delivery store.
+                pending_delivery_guard: Arc::new(NoPendingDeliveries),
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
@@ -788,7 +826,7 @@ mod history_tests {
             session_ref: SessionRef::Pi {
                 session_file: "/unused".into(),
             },
-            lifecycle: Lifecycle::Parked,
+            lifecycle: Lifecycle::Parked { auto: None },
             run_status: RunStatus::Idle,
             last_status_before_interrupt: None,
             usage: None,
@@ -923,7 +961,7 @@ mod history_tests {
                 .agents()
                 .unwrap()
                 .iter()
-                .all(|a| a.lifecycle == Lifecycle::Parked)
+                .all(|a| matches!(a.lifecycle, Lifecycle::Parked { .. }))
         );
     }
 

@@ -20,6 +20,92 @@ const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
 #[test]
+fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
+    let mut w = World::new();
+    w.limits(2, 2);
+    w.one_minute_auto_park();
+    w.start();
+    let mut c = w.client();
+    let worker = c.spawn(&w.path("work"), "worker finishes and idles");
+    c.idle(&worker);
+    let director = c.ok(
+        "agents.spawn",
+        json!({"role":"director","name":"director","cwd":w.path("work")}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&director);
+    let queued = c.spawn(&w.path("work"), "queued behind idle worker");
+    c.until(&queued, "queued admission", |row| {
+        row["lifecycle"]["state"] == "queued"
+    });
+
+    // The elapsed baseline is intentionally not persisted. After a restart,
+    // this worker must get a fresh full minute before it is parked.
+    std::thread::sleep(Duration::from_secs(15));
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    std::thread::sleep(Duration::from_secs(50));
+    assert_eq!(
+        c.row(&worker)["lifecycle"]["state"],
+        "running",
+        "restart must reset the idle timer rather than reuse the old baseline"
+    );
+
+    let parked = c.until_for(
+        &worker,
+        "automatic idle park after one configured minute",
+        Duration::from_secs(25),
+        |row| row["lifecycle"]["state"] == "parked",
+    );
+    assert_eq!(parked["lifecycle"]["auto"]["idleMinutes"], 1);
+    assert_eq!(
+        parked["lastActivity"]["summary"],
+        "Auto-parked after 1m idle"
+    );
+    c.idle(&queued);
+    assert!(w.agent_dir(&queued).join("launch.1.json").is_file());
+    assert!(
+        c.messages(&queued)
+            .iter()
+            .any(|(_, text)| { text == "ok: queued behind idle worker" })
+    );
+    assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
+    assert_eq!(c.row(&director)["status"], "idle");
+
+    // A send to a parked worker still goes through the shared admission gate.
+    assert_eq!(
+        c.ok(
+            "agents.send",
+            json!({"id":worker,"text":"wake after auto park"})
+        ),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    c.idle(&worker);
+    assert!(w.agent_dir(&worker).join("launch.2.json").is_file());
+    let worker_messages = c.messages(&worker);
+    assert!(
+        worker_messages
+            .iter()
+            .any(|(_, text)| { text == "ok: wake after auto park" })
+    );
+    assert_eq!(
+        worker_messages
+            .iter()
+            .filter(|(_, text)| text == "worker finishes and idles")
+            .count(),
+        1,
+        "send relaunch must not replay the original task"
+    );
+    assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
+}
+
+#[test]
 fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     let mut w = World::new();
     w.limits(2, 3);
@@ -442,6 +528,17 @@ impl World {
         .unwrap();
     }
 
+    fn one_minute_auto_park(&self) {
+        let path = self.path("home/config/demi/config.toml");
+        let mut config = fs::read_to_string(&path).unwrap_or_default();
+        if !config.is_empty() {
+            config.push('\n');
+        }
+        config.push_str("[park]\nidle_minutes = 1\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, config).unwrap();
+    }
+
     fn jj(&self, dir: &Path, args: &[&str]) {
         let mut c = Command::new("jj");
         self.env(&mut c);
@@ -550,8 +647,12 @@ impl Drop for World {
     }
 }
 
-fn wait(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + WAIT;
+fn wait(f: impl FnMut() -> bool) -> bool {
+    wait_for(WAIT, f)
+}
+
+fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
     while Instant::now() < end {
         if f() {
             return true;
@@ -623,8 +724,18 @@ impl Client {
     }
 
     fn until(&mut self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        self.until_for(id, what, WAIT, f)
+    }
+
+    fn until_for(
+        &mut self,
+        id: &str,
+        what: &str,
+        timeout: Duration,
+        f: impl Fn(&Value) -> bool,
+    ) -> Value {
         let mut last = Value::Null;
-        let hit = wait(|| {
+        let hit = wait_for(timeout, || {
             last = self.row(id);
             f(&last)
         });

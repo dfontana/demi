@@ -16,4 +16,4 @@ mod shim;
 pub mod util;
 pub mod workspace;
 
-pub use daemon::{Config, RESUME_MESSAGE, run};
+pub use daemon::{Config, NoPendingDeliveries, PendingDeliveryGuard, RESUME_MESSAGE, run};
