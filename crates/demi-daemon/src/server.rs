@@ -605,9 +605,16 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .agent(&p.id)
                 .map_err(refused)?
                 .ok_or_else(|| refused(format!("unknown agent {}", p.id)))?;
+            // Like `requests.list`, an identity-bound caller sees request
+            // bodies only for its descendants; the row (and its count) stays.
+            // Consistency for the native tools, not an access control.
+            let requests = match &caller_id {
+                Some(caller) if !is_in_subtree(d, caller, &p.id, false)? => Vec::new(),
+                _ => d.reg.open_requests(Some(&p.id)).map_err(refused)?,
+            };
             ok(AgentDetail {
                 row: d.reg.row(&rec).map_err(refused)?,
-                requests: d.reg.open_requests(Some(&p.id)).map_err(refused)?,
+                requests,
             })
         }
         "agents.spawn" => {

@@ -1979,6 +1979,25 @@ fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
             .unwrap()
             .contains("outside the caller's subtree")
     );
+    // The detail endpoint follows the same scope for request bodies; the
+    // row (with its open-request count) remains visible.
+    let detail = a.ok("agents.get", json!({"id":unrelated}));
+    assert_eq!(detail["requests"], json!([]));
+    assert_eq!(detail["row"]["openRequests"], 1);
+    assert_eq!(
+        a.ok("agents.get", json!({"id":grandchild}))["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        owner.ok("agents.get", json!({"id":unrelated}))["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(
         b.ok("requests.list", json!({})).as_array().unwrap().len(),
         1

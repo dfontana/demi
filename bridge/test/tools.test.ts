@@ -349,3 +349,89 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("native wait honours abort: rejects promptly and closes its own wait connection", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-wait-abort-"));
+  const socketPath = join(directory, "demid.sock");
+  const sockets = new Set<Socket>();
+  const hellos: { kind: unknown; agentId: unknown }[] = [];
+  const waits: { socket: Socket; params: Record<string, unknown>; closed: boolean }[] = [];
+  let bridgeSocket: Socket | undefined;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    let input = "";
+    socket.on("data", (chunk: string) => {
+      input += chunk;
+      let newline: number;
+      while ((newline = input.indexOf("\n")) !== -1) {
+        const request = JSON.parse(input.slice(0, newline)) as RpcRecord;
+        input = input.slice(newline + 1);
+        const params = request.params ?? {};
+        if (request.method === "hello") {
+          hellos.push({ kind: params.client, agentId: params.agentId });
+          if (params.client === "bridge") bridgeSocket = socket;
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+        } else if (request.method === "agents.wait") {
+          // Never reply: only the abort can end this call.
+          const entry = { socket, params, closed: false };
+          waits.push(entry);
+          socket.on("close", () => { entry.closed = true; });
+        } else if (request.method === "agents.list") {
+          send(socket, { id: request.id, result: [] });
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  const pi = mockPi();
+  const client = await registerDemiExtension(pi.api, {
+    DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
+  }, () => {}, fakeTypebox());
+  assert.ok(client);
+  pi.emit("session_start");
+  const wait = pi.tools.get("wait")!;
+  try {
+    await waitFor(() => bridgeSocket !== undefined, "bridge did not connect");
+
+    const before = hellos.length;
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      wait.execute("call", { timeout_ms: 120000 }, aborted.signal, undefined, { cwd: "/repo" }),
+      /abort/i,
+    );
+    assert.equal(hellos.length, before, "an already-aborted wait opens no connection");
+
+    const controller = new AbortController();
+    const pending = wait.execute("call", { timeout_ms: 120000 }, controller.signal, undefined, { cwd: "/repo" });
+    let outcome: string | undefined;
+    pending.then(() => { outcome = "resolved"; }, () => { outcome = "rejected"; });
+    await waitFor(() => waits.length === 1, "wait never reached the daemon");
+    assert.notEqual(waits[0]!.socket, bridgeSocket, "wait uses its own connection");
+    assert.deepEqual(hellos.at(-1), { kind: "cli", agentId: "director" },
+      "the wait connection is identity-bound but is not a second bridge");
+    assert.deepEqual(waits[0]!.params, { timeoutMs: 120000 });
+    const started = Date.now();
+    controller.abort();
+    await assert.rejects(pending, /abort/i);
+    assert.equal(outcome, "rejected");
+    assert.ok(Date.now() - started < 500, "abort rejects promptly");
+    await waitFor(() => waits[0]!.closed, "aborting must close the daemon wait connection");
+    assert.equal(bridgeSocket!.destroyed, false, "the shared bridge connection stays open");
+
+    // Stopping the client (Pi session_shutdown) also closes an in-flight wait.
+    const orphan = wait.execute("call", {}, undefined, undefined, { cwd: "/repo" });
+    await waitFor(() => waits.length === 2, "second wait never reached the daemon");
+    client.stop();
+    await assert.rejects(orphan, /stopped/);
+    await waitFor(() => waits[1]!.closed, "shutdown must close the wait connection");
+  } finally {
+    client.stop();
+    await closeServer(server, sockets);
+    await rm(directory, { recursive: true, force: true });
+  }
+});

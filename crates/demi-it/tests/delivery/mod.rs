@@ -171,6 +171,90 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     );
 }
 
+/// Runs the actual bridge `wait` tool under Node against this daemon, aborts
+/// it, and keeps that bridge process (and its shared connection) alive while
+/// a covered worker settles afterwards.
+#[test]
+fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = director(&mut c, &w);
+    c.idle(&parent);
+    let bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/src");
+    let script = w.path("abort-wait.mts");
+    fs::write(
+        &script,
+        format!(
+            r#"import {{ createBridgeClient }} from {client};
+import {{ registerDemiTools }} from {tools};
+const [socketPath, agentId] = process.argv.slice(2);
+const tools = new Map();
+const builder = new Proxy({{}}, {{ get: () => () => ({{}}) }});
+const client = createBridgeClient({{ socketPath, agentId }});
+registerDemiTools({{ registerTool: (tool) => tools.set(tool.name, tool) }}, client, builder);
+// Keep the shared bridge connection live for the whole run.
+await client.call("agents.list");
+const controller = new AbortController();
+const pending = tools.get("wait").execute("call", {{ timeout_ms: 60000 }}, controller.signal, undefined, {{ cwd: "/" }});
+await new Promise((resolve) => setTimeout(resolve, 300));
+const started = Date.now();
+controller.abort();
+let outcome = "pending";
+await Promise.race([
+  pending.then(() => {{ outcome = "resolved"; }}, () => {{ outcome = "rejected"; }}),
+  new Promise((resolve) => setTimeout(resolve, 2000)),
+]);
+console.log(JSON.stringify({{ outcome, ms: Date.now() - started }}));
+process.stdin.resume();
+process.stdin.on("end", () => {{ client.stop(); process.exit(0); }});
+"#,
+            client = json!(bridge.join("client.ts").to_str().unwrap()),
+            tools = json!(bridge.join("tools.ts").to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    let mut node = Command::new("node");
+    node.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", w.path("home"))
+        .args(["--experimental-strip-types", "--no-warnings"])
+        .arg(&script)
+        .arg(w.runtime().join("demid.sock"))
+        .arg(&parent)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut node = node.spawn().expect("Node 22.19+ runs the bridge");
+    let mut line = String::new();
+    BufReader::new(node.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let outcome: Value = serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("bridge script output {line:?}: {e}"));
+    assert_eq!(outcome["outcome"], "rejected", "abort must reject the wait");
+    assert!(
+        outcome["ms"].as_u64().unwrap() < 1000,
+        "abort must reject promptly: {outcome}"
+    );
+    // The aborted wait's process is still alive. A descendant that settles
+    // now must not be claimed by it: normal push delivers it.
+    let mut owner = w.agent_client(&parent);
+    let worker = owner.spawn(&w.path("work"), "after the aborted wait");
+    c.idle(&worker);
+    assert!(
+        wait(|| pushes(&mut c, &parent).iter().any(|t| t.contains(&worker))),
+        "the result settled after abort must be pushed, not claimed"
+    );
+    assert!(wait(|| sql(
+        &w,
+        &format!("SELECT state FROM deliveries WHERE worker_id='{worker}'")
+    )[0][0]
+        == "delivered"));
+    assert_eq!(result(&mut c, &worker)["status"], "done");
+    drop(node.stdin.take());
+    assert!(node.wait().unwrap().success());
+}
+
 #[test]
 fn result_push_idle_new_turn_busy_follow_up_and_batch() {
     let mut w = World::new();

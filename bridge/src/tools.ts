@@ -141,12 +141,16 @@ export function registerDemiTools(
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: 120000 })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
+      signal?.throwIfAborted();
       const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id));
-      const result = await client.call<WaitResult>("agents.wait", {
+      // The wait runs on its own connection: aborting the tool closes it, so
+      // demid drops the wait's coverage and any unwritten claim, and a result
+      // that settles later goes to push or another wait.
+      const result = await client.callIsolated<WaitResult>("agents.wait", {
         ...(ids === undefined ? {} : { ids }),
         ...(params.timeout_ms === undefined ? {} : { timeoutMs: params.timeout_ms }),
-      });
+      }, signal);
       return { content: [{ type: "text", text: result.deliveries.length ? formatResults(result.deliveries) : "Nothing settled yet." }], details: result };
     },
   });

@@ -15,6 +15,17 @@ export interface BridgeClient {
   stop(): void;
   /** Call a daemon method after the hello handshake. */
   call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  /**
+   * Run one call on its own identity-bound connection, closed when the reply
+   * arrives. Aborting `signal` rejects at once and closes that connection, so
+   * demid drops whatever the call held (a pending wait's coverage and any
+   * unwritten claim). Never retried.
+   */
+  callIsolated<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T>;
   /** Listen for daemon notifications; the returned function unsubscribes. */
   onNotification(handler: NotificationHandler): () => void;
 }
@@ -61,6 +72,7 @@ class JsonRpcBridgeClient implements BridgeClient {
   private readonly waiting: PendingCall[] = [];
   private readonly inFlight = new Map<number, PendingCall>();
   private readonly listeners = new Set<NotificationHandler>();
+  private readonly isolated = new Set<() => void>();
   private readonly options: BridgeClientOptions;
 
   constructor(options: BridgeClientOptions) {
@@ -92,6 +104,7 @@ class JsonRpcBridgeClient implements BridgeClient {
     const socket = this.socket;
     this.socket = undefined;
     socket?.destroy();
+    for (const close of [...this.isolated]) close();
   }
 
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -106,6 +119,84 @@ class JsonRpcBridgeClient implements BridgeClient {
       };
       this.waiting.push(call);
       this.flush();
+    });
+  }
+
+  callIsolated<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError(signal));
+        return;
+      }
+      let socket: Socket;
+      try {
+        socket = createConnection({ path: this.options.socketPath });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      let settled = false;
+      let input = "";
+      const finish = (error: Error | undefined, value?: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        this.isolated.delete(close);
+        // Closing the connection is the cancellation: demid releases the
+        // call's reservations on disconnect.
+        socket.destroy();
+        if (error) reject(error);
+        else resolve(value as T);
+      };
+      const close = () => finish(new Error("Demi bridge connection stopped"));
+      const onAbort = () => finish(abortError(signal!));
+      this.isolated.add(close);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      socket.setEncoding("utf8");
+      socket.on("connect", () => {
+        // A separate CLI-kind hello: it binds the caller identity without
+        // registering a second bridge (push target) for this agent.
+        const hello: Hello = {
+          client: "cli",
+          protocolVersion: PROTOCOL_VERSION,
+          agentId: this.options.agentId,
+        };
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: hello })}\n`);
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method, params })}\n`);
+      });
+      socket.on("data", (chunk: string) => {
+        input += chunk;
+        let newline: number;
+        while ((newline = input.indexOf("\n")) !== -1) {
+          const line = input.slice(0, newline).trim();
+          input = input.slice(newline + 1);
+          if (!line) continue;
+          let record: unknown;
+          try {
+            record = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!isRecord(record) || (record.id !== 1 && record.id !== 2)) continue;
+          if (isRecord(record.error)) {
+            finish(new BridgeRpcError(
+              String(record.error.message ?? "daemon RPC failed"),
+              typeof record.error.code === "number" ? record.error.code : 0,
+            ));
+            return;
+          }
+          if (record.id === 2) {
+            finish(undefined, record.result);
+            return;
+          }
+        }
+      });
+      socket.on("error", (error) => this.log(`socket error: ${error.message}`));
+      socket.on("close", () => finish(new Error("Demi daemon connection closed before the reply arrived")));
     });
   }
 
@@ -294,6 +385,14 @@ class JsonRpcBridgeClient implements BridgeClient {
 
 export function createBridgeClient(options: BridgeClientOptions): BridgeClient {
   return new JsonRpcBridgeClient(options);
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error(reason === undefined ? "aborted" : `aborted: ${String(reason)}`);
+  error.name = "AbortError";
+  return error;
 }
 
 function isRecord(value: unknown): value is RpcRecord {
