@@ -90,6 +90,7 @@ pub struct Daemon {
     pub bus: broadcast::Sender<Notification>,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub started: Instant,
+    pub deliveries: crate::delivery::Router,
 }
 
 /// Creates `dir` and its parents; the Demi-owned levels are 0700.
@@ -509,8 +510,10 @@ pub fn run(cfg: Config) -> Result<()> {
             bus: broadcast::channel(4096).0,
             agents: Mutex::new(HashMap::new()),
             started: Instant::now(),
+            deliveries: crate::delivery::Router::default(),
         });
         d.reconcile()?;
+        crate::delivery::start(d.clone());
         // Retention is metadata-driven and never reads finished logs. Sweep
         // once on startup, then hourly; protect every live shim/active lease.
         let maintenance = d.clone();
@@ -624,6 +627,7 @@ mod history_tests {
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
             started: Instant::now(),
+            deliveries: crate::delivery::Router::default(),
         })
     }
 

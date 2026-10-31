@@ -19,6 +19,9 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
+#[path = "delivery/mod.rs"]
+mod delivery_cases;
+
 struct World {
     tmp: TempDir,
     daemon: Option<Child>,
@@ -898,15 +901,24 @@ fn one_daemon_per_user_and_hello_comes_first() {
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
-    // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
+    assert_eq!(
+        c.ok("agents.wait", json!({"timeoutMs":0})),
+        json!({"deliveries":[]})
+    );
+    assert_eq!(
+        c.call("agents.result", json!({})).unwrap_err()["code"],
+        -32602
+    );
+    assert_eq!(
+        c.call("deliveries.ack", json!({"ids":[]})).unwrap_err()["code"],
+        1
+    );
+    // Remaining protocol 4 methods are served by later M2 tickets.
     for method in [
-        "agents.wait",
-        "agents.result",
         "agents.commands",
         "agents.compact",
         "agents.configure",
         "agents.models",
-        "deliveries.ack",
         "profiles.list",
         "mcp.catalog",
     ] {

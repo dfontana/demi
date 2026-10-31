@@ -10,6 +10,8 @@ use demi_protocol::agent::{
     AgentRow, Diffstat, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
+use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
+use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -45,6 +47,11 @@ CREATE TABLE IF NOT EXISTS requests(
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, launch_n INTEGER NOT NULL,
   native_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS deliveries(
+  id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, parent_id TEXT,
+  turn INTEGER NOT NULL, launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
+  payload TEXT NOT NULL, full_text TEXT NOT NULL, state TEXT NOT NULL,
+  UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq));
 ";
 
 fn to_json<T: Serialize>(v: &T) -> String {
@@ -202,6 +209,68 @@ impl Registry {
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap();
         f(&conn).map_err(|e| format!("registry: {e}"))
+    }
+
+    /// Idempotent even if demid dies before advancing last_seq. Old replay
+    /// records never call this, so upgrading does not replay historical results.
+    pub fn settle(
+        &self,
+        a: &AgentRecord,
+        launch: u32,
+        seq: u64,
+        at: Timestamp,
+        s: demi_adapters::driver::Settlement,
+    ) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let turn: u32 = tx.query_row("SELECT COALESCE(MAX(turn), 0) + 1 FROM deliveries WHERE worker_id = ?1", [&a.id.0], |r| r.get(0))?;
+            let mut text = s.text.clone();
+            let truncated = text.len() > RESULT_TEXT_CAP;
+            if truncated {
+                let mut end = RESULT_TEXT_CAP;
+                while !text.is_char_boundary(end) { end -= 1; }
+                text.truncate(end);
+            }
+            let result = AgentResult {
+                id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
+                text, truncated, usage: s.usage, session: Some(a.session_ref.clone()), settled_at: at,
+            };
+            tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
+                params![format!("{}/{launch}/{seq}", a.id), a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text])?;
+            tx.commit()
+        })
+    }
+
+    pub fn result(&self, id: &AgentId, full: bool) -> Result<Option<AgentResult>> {
+        self.with(|c| c.query_row("SELECT payload, full_text FROM deliveries WHERE worker_id = ?1 ORDER BY turn DESC LIMIT 1", [&id.0], |r| {
+            let mut result: AgentResult = from_json(&r.get::<_, String>(0)?)?;
+            if full { result.text = r.get(1)?; result.truncated = false; }
+            Ok(result)
+        }).optional())
+    }
+
+    pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id, parent_id, payload FROM deliveries WHERE state = 'pending' ORDER BY rowid")?;
+            st.query_map([], |r| {
+                let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
+                Ok(Delivery { id: DeliveryId(r.get(0)?), parent_id: r.get::<_, Option<String>>(1)?.map(AgentId), worker_id: a.id, worker_name: a.name,
+                    turn: a.turn, status: a.status, text: a.text, truncated: a.truncated, usage: a.usage, settled_at: a.settled_at })
+            })?.collect()
+        })
+    }
+
+    pub fn delivery_state(&self, ids: &[DeliveryId], state: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE deliveries SET state = ?1 WHERE id = ?2 AND state = 'pending'",
+                    params![state, id.0],
+                )?;
+            }
+            tx.commit()
+        })
     }
 
     /// The next `w<n>` name; names are never reused.
@@ -446,6 +515,7 @@ impl Registry {
             for table in ["requests", "attach_leases", "launches"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
+            tx.execute("DELETE FROM deliveries WHERE worker_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
             tx.commit()
         })

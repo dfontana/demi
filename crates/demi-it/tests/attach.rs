@@ -726,6 +726,112 @@ fn interrupt_ends_a_default_attach_wait() {
     assert!(said.len() < reply.len(), "{said}");
 }
 
+fn delivery_bridge(w: &World, id: &str) -> Client {
+    let socket = UnixStream::connect(w.path("rt/demid.sock")).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let mut c = Client {
+        r: BufReader::new(socket.try_clone().unwrap()),
+        w: socket,
+        n: 0,
+    };
+    c.ok(
+        "hello",
+        json!({"client":"bridge","protocolVersion":PROTOCOL_VERSION,"agentId":id}),
+    );
+    c
+}
+fn delivery_claim(c: &mut Client) -> Value {
+    loop {
+        let mut line = String::new();
+        assert!(c.r.read_line(&mut line).unwrap() > 0);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["method"] == "deliveries.claim" {
+            return value["params"]["deliveries"].clone();
+        }
+    }
+}
+
+#[test]
+fn attached_result_without_bridge_waits_until_lease_returns() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = c.spawn(&w, "parent", json!({}));
+    c.idle(&parent);
+    let mut bridge = delivery_bridge(&w, &parent);
+    let child = bridge.spawn(
+        &w,
+        "fake:{\"reply\":\"pending result\",\"chunks\":20,\"delay_ms\":50}",
+        json!({}),
+    );
+    drop(bridge);
+    c.begin(&parent, false);
+    c.idle(&child);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!c.messages(&parent).contains("<agent-result"));
+    w.finish(&parent);
+    c.completed(&parent);
+    assert!(wait(|| c.messages(&parent).contains("<agent-result")
+        && c.messages(&parent).contains("pending result")));
+}
+
+#[test]
+fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = c.spawn(&w, "parent", json!({}));
+    c.idle(&parent);
+    let mut bridge = delivery_bridge(&w, &parent);
+    let child = bridge.spawn(
+        &w,
+        "fake:{\"reply\":\"attached result\",\"chunks\":20,\"delay_ms\":50}",
+        json!({}),
+    );
+    c.begin(&parent, false);
+    let batch = delivery_claim(&mut bridge);
+    assert_eq!(batch[0]["workerId"], child);
+    assert!(
+        !c.messages(&parent).contains("<agent-result"),
+        "daemon must not write an attached session"
+    );
+    assert!(
+        c.call("deliveries.ack", json!({"ids":[batch[0]["id"]]}))
+            .is_err(),
+        "human cannot ack a bridge batch"
+    );
+    drop(bridge);
+    let mut bridge = delivery_bridge(&w, &parent);
+    assert_eq!(
+        delivery_claim(&mut bridge),
+        batch,
+        "disconnect before ack must reoffer"
+    );
+    w.kill();
+    w.start();
+    c = w.client();
+    let mut bridge = delivery_bridge(&w, &parent);
+    assert_eq!(
+        delivery_claim(&mut bridge),
+        batch,
+        "daemon restart must not lose in-flight push"
+    );
+    bridge.ok("deliveries.ack", json!({"ids":[batch[0]["id"]]}));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        c.ok("agents.wait", json!({"ids":[child],"timeoutMs":0}))["deliveries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    w.finish(&parent);
+    c.completed(&parent);
+    assert!(
+        !c.messages(&parent).contains("<agent-result"),
+        "acked bridge batch must not be pushed headlessly again"
+    );
+}
+
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']

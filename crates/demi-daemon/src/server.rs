@@ -12,6 +12,9 @@ use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
     RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
 };
+use demi_protocol::delivery::{
+    DeliveriesClaim, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
+};
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 use demi_protocol::meta::Origin;
@@ -74,14 +77,29 @@ fn response(id: Value, result: RpcResult) -> String {
     serde_json::to_string(&r).expect("responses serialize")
 }
 
+struct Out {
+    text: String,
+    claim: Option<crate::delivery::Claim>,
+}
+impl From<String> for Out {
+    fn from(text: String) -> Self {
+        Self { text, claim: None }
+    }
+}
+
 async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let (r, mut w) = s.into_split();
-    let (out, mut rx) = mpsc::channel::<String>(OUTBOX);
+    let (out, mut rx) = mpsc::channel::<Out>(OUTBOX);
     let writer = tokio::spawn(async move {
-        while let Some(mut line) = rx.recv().await {
-            line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() {
+        while let Some(Out { mut text, claim }) = rx.recv().await {
+            text.push('\n');
+            if w.write_all(text.as_bytes()).await.is_err() {
                 break;
+            }
+            if let Some(claim) = claim
+                && let Err(e) = claim.commit("claimed")
+            {
+                eprintln!("demid: wait claim: {e}");
             }
         }
     });
@@ -90,17 +108,27 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut greeted = false;
     let mut caller_id: Option<AgentId> = None;
     let mut tasks = Vec::new();
+    let mut registration = None;
+    let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<crate::delivery::BridgeBatch>();
+    let mut bridge_acks = Vec::<crate::delivery::BridgeBatch>::new();
     loop {
-        buf.clear();
-        match r.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        // read_until is cancellation-safe but preserves partial bytes in buf.
+        tokio::select! {
+            read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
+            Some(batch) = bridge_rx.recv() => {
+                let push = json!({"jsonrpc":"2.0", "method":"deliveries.claim", "params": DeliveriesClaim { deliveries: batch.deliveries.clone() }});
+                if out.send(push.to_string().into()).await.is_err() { break }
+                bridge_acks.push(batch);
+                continue;
+            }
         }
-        let req: RpcRequest = match serde_json::from_slice(&buf) {
+        let parsed = serde_json::from_slice(&buf);
+        buf.clear();
+        let req: RpcRequest = match parsed {
             Ok(r) => r,
             Err(e) => {
                 let err = Err(RpcError::new(RpcError::PARSE, e.to_string()));
-                let _ = out.send(response(Value::Null, err)).await;
+                let _ = out.send(response(Value::Null, err).into()).await;
                 continue;
             }
         };
@@ -110,7 +138,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         if !greeted && req.method != "hello" && req.method != "daemon.shutdown" {
             if let Some(id) = id {
                 let err = Err(RpcError::new(RpcError::VERSION, "call hello first"));
-                let _ = out.send(response(id, err)).await;
+                let _ = out.send(response(id, err).into()).await;
             }
             continue;
         }
@@ -119,22 +147,36 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 let r = if greeted {
                     Err(refused("hello already completed on this connection"))
                 } else {
+                    let is_bridge = req.params["client"] == "bridge";
                     match hello(&d, req.params) {
                         Ok((result, identity)) => {
                             greeted = true;
                             caller_id = identity;
+                            if is_bridge && let Some(agent) = &caller_id {
+                                let (guard, mut rx) =
+                                    crate::delivery::bridge(d.clone(), agent.clone());
+                                registration = Some(guard);
+                                let tx = bridge_tx.clone();
+                                tasks.push(tokio::spawn(async move {
+                                    while let Some(batch) = rx.recv().await {
+                                        if tx.send(batch).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }));
+                            }
                             Ok(result)
                         }
                         Err(error) => Err(error),
                     }
                 };
                 if let Some(id) = id {
-                    let _ = out.send(response(id, r)).await;
+                    let _ = out.send(response(id, r).into()).await;
                 }
             }
             "daemon.shutdown" => {
                 if let Some(id) = id {
-                    let _ = out.send(response(id, Ok(json!({})))).await;
+                    let _ = out.send(response(id, Ok(json!({}))).into()).await;
                 }
                 // Let the reply go out; shims and agents keep running.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -148,10 +190,52 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 let rx = d.bus.subscribe();
                 let ok = p.as_ref().map(|_| json!({})).map_err(Clone::clone);
                 if let Some(id) = id {
-                    let _ = out.send(response(id, ok)).await;
+                    let _ = out.send(response(id, ok).into()).await;
                 }
                 if let Ok(p) = p {
                     tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
+                }
+            }
+            "deliveries.ack" => {
+                let result = params::<DeliveryAckParams>(req.params).and_then(|p| {
+                    if registration.is_none() {
+                        return Err(refused("only a live bridge may acknowledge deliveries"));
+                    }
+                    let Some(i) = bridge_acks.iter().position(|b| {
+                        b.deliveries.len() == p.ids.len()
+                            && b.deliveries.iter().all(|v| p.ids.contains(&v.id))
+                    }) else {
+                        return Err(refused("unknown delivery batch"));
+                    };
+                    let _ = bridge_acks.swap_remove(i).accepted.send(());
+                    Ok(json!({}))
+                });
+                if let Some(id) = id {
+                    let _ = out.send(response(id, result).into()).await;
+                }
+            }
+            "agents.wait" => {
+                if let Some(id) = id {
+                    let (d, out, caller) = (d.clone(), out.clone(), caller_id.clone());
+                    tasks.push(tokio::spawn(async move {
+                        let result = match params::<WaitParams>(req.params) {
+                            Ok(p) => crate::delivery::wait(d, caller, p).await.map_err(refused),
+                            Err(e) => Err(e),
+                        };
+                        let message = match result {
+                            Ok(claim) => Out {
+                                text: response(
+                                    id,
+                                    ok(WaitResult {
+                                        deliveries: claim.deliveries.clone(),
+                                    }),
+                                ),
+                                claim: Some(claim),
+                            },
+                            Err(e) => response(id, Err(e)).into(),
+                        };
+                        let _ = out.send(message).await;
+                    }));
                 }
             }
             // Everything else runs concurrently: a slow park doesn't hold up
@@ -161,7 +245,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 tasks.push(tokio::spawn(async move {
                     let r = call(&d, &req.method, req.params, caller_id).await;
                     if let Some(id) = id {
-                        let _ = out.send(response(id, r)).await;
+                        let _ = out.send(response(id, r).into()).await;
                     }
                 }));
             }
@@ -171,7 +255,10 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     for t in tasks {
         t.abort();
     }
-    drop(out);
+    drop(registration);
+    drop(bridge_acks);
+    // Cancellation drops queued claims; disconnected waits never consume them.
+    writer.abort();
     let _ = writer.await;
 }
 
@@ -188,15 +275,15 @@ async fn forward(
     d: Arc<Daemon>,
     p: SubscribeParams,
     mut rx: broadcast::Receiver<Notification>,
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Out>,
 ) {
     let wanted = |id: &AgentId| p.ids.as_ref().is_none_or(|ids| ids.contains(id));
     // false: stop forwarding (the client is gone or too far behind).
-    let send = |n: &Notification| match out.try_send(line(n)) {
+    let send = |n: &Notification| match out.try_send(line(n).into()) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(_)) => {
             let out = out.clone();
-            tokio::spawn(async move { out.send(line(&Notification::Lagged)).await });
+            tokio::spawn(async move { out.send(line(&Notification::Lagged).into()).await });
             false
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -229,7 +316,8 @@ async fn forward(
             let mut last = None;
             let r = crate::history::events_after(&d2, &rec, since, |e| {
                 last = Some(e.cursor);
-                out2.blocking_send(line(&Notification::Event(e))).is_ok()
+                out2.blocking_send(line(&Notification::Event(e)).into())
+                    .is_ok()
             });
             (r, last)
         })
@@ -260,7 +348,7 @@ async fn forward(
             Ok(n) => n,
             // Too slow: the client must resubscribe from its last cursor.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                let _ = out.send(line(&Notification::Lagged)).await;
+                let _ = out.send(line(&Notification::Lagged).into()).await;
                 return;
             }
             Err(broadcast::error::RecvError::Closed) => return,
@@ -401,6 +489,13 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 reply,
             })
             .await?)
+        }
+        "agents.result" => {
+            let p: ResultParams = params(p)?;
+            if d.reg.agent(&p.id).map_err(refused)?.is_none() {
+                return Err(refused(format!("unknown agent {}", p.id)));
+            }
+            ok(d.reg.result(&p.id, p.full).map_err(refused)?)
         }
         "agents.interrupt" => {
             let p: IdParams = params(p)?;

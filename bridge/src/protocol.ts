@@ -2040,8 +2040,8 @@ export interface Delivery {
   id: DeliveryId;
   workerId: AgentId;
   workerName: string;
-  /** The agent the result goes to (the worker's parent). */
-  parentId: AgentId;
+  /** The worker's parent; null for a human-dispatched worker. */
+  parentId?: AgentId | null;
   turn: number;
   status: TurnStatus;
   /**
@@ -2230,8 +2230,8 @@ export interface RequestsListParams {
  */
 export interface WaitParams {
   /**
-   * Workers to wait for; absent means every agent whose results go to the
-   * caller.
+   * Workers to wait for; absent means the caller's descendants (or the
+   * whole tree for a human caller).
    */
   ids?: AgentId[] | null;
   /** At most [`MAX_WAIT_MS`] (120000), which is also the default. */

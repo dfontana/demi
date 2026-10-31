@@ -101,7 +101,7 @@ M1 is the human-driven subset: the owner dispatches with `demi dispatch`, answer
 | `demi-editor` | Helix-behaviour input widget on `helix-core` (git tag `25.07.1`; not on crates.io) for buffer, selection, transactions, undo and motions; own keymap, modes, labels, soft wrap and widget. Helix types never leave its API | — |
 | `demi-tui` | app: tree, transcript, inbox, overlays, attach gestures | protocol, render, editor |
 | `demi` | multicall binary: TUI, CLI, `daemon`, `shim`, `attach-exec`; `mcp` (rmcp) arrives with directors | daemon, protocol, shim, tui |
-| `bridge/` (TS, M2) | Thin Pi extension: a lifecycle-scoped JSON-RPC client (`node:net`), generated protocol types (M2-03), and native dispatch/send/agents/stop tools with compact rows (M2-04). Its sources are embedded and installed by `demi-adapters`; it adds no agent loop or provider client | Pi extension API |
+| `bridge/` (TS, M2) | Thin Pi extension: a lifecycle-scoped JSON-RPC client (`node:net`), generated protocol types (M2-03), and native dispatch/send/agents/stop/wait/result tools with compact rows (M2-04/05). Its sources are embedded and installed by `demi-adapters`; it adds no agent loop or provider client | Pi extension API |
 | `fixtures/` | recorded sessions `fixtures/<harness>/<scenario>.jsonl` (Pi from S3; Claude from S4, for M4) | — |
 
 **Rules** (each is stated here once; sections reference it)
@@ -150,11 +150,11 @@ M1 is the human-driven subset: the owner dispatches with `demi dispatch`, answer
     mcp.json                                            generated Claude MCP config (M4)
 ~/.local/share/demi/pi-sessions/<agent-id>/             Pi --session-dir; never deleted (Default T)
 ~/.local/share/demi/bridge/<sha256>/                    embedded Pi extension sources (M2-03)
-  index.ts  client.ts  protocol.ts                      files 0600; install dir 0700
+  index.ts  client.ts  protocol.ts  tools.ts  delivery.ts  files 0600; install dir 0700
 ~/.local/share/demi/workspaces/<repo-slug>/<ws-id>/     isolated workspaces
 ```
 
-Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Default X). Demi records a `SessionRef` per agent and passes it on every launch; for Pi it picks `pi-sessions/<id>/<id>.jsonl` before spawn. Claude session files stay where Claude keeps them. The Pi adapter embeds `index.ts`, `client.ts` and generated `protocol.ts`, hashes their names and contents with SHA-256, and installs them atomically under `data/bridge/<sha256>/` with 0700 directories and 0600 files. It verifies every source before constructing argv; a write or verification error fails the launch with its path and reason. Old content-addressed directories are left in place. This is internal app data, not a Pi resource install: `~/.pi` and plain `pi` are untouched.
+Paths come from `etcetera`'s XDG strategy on both OSes, never `~/Library` (Default X). Demi records a `SessionRef` per agent and passes it on every launch; for Pi it picks `pi-sessions/<id>/<id>.jsonl` before spawn. Claude session files stay where Claude keeps them. The Pi adapter embeds `index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts` and `delivery.ts`, hashes their names and contents with SHA-256, and installs them atomically under `data/bridge/<sha256>/` with 0700 directories and 0600 files. It verifies every source before constructing argv; a write or verification error fails the launch with its path and reason. Old content-addressed directories are left in place. This is internal app data, not a Pi resource install: `~/.pi` and plain `pi` are untouched.
 
 **Lifecycles**
 - **Spawn:** (1) insert the agent row (`starting`) with its precomputed `SessionRef` and the launch row; (2) prepare the workspace; (3) write `launch.<n>.json`; (4) start the shim with `Harness::argv` (which also creates the Pi session dir) plus Demi's identity env (§5) and wait for `ready`; (5) send the task; (6) `running`. The planned handshake step (Pi `get_state`; Claude `initialize`, with capabilities from the first `system/init`) is not built: M1 sends the task straight after `ready`. Spawn is asynchronous: a workspace or launch failure leaves the agent `failed` (run status `idle`) after `demi dispatch` already printed success. `demi ls` shows STATUS `failed` with the reason under the table, `ls --json` has it in the row, the TUI tree shows `failed: <first line>` and its header `failed`, and `demid.log` has it. `send`/`resume` relaunch a failed agent if its workspace allows; attach refuses it (§8). The client that starts the daemon passes its environment and cwd to every later shim, as tmux does. A Pi session file appears only when the first prompt's user message completes, so park, hydrate and attach treat a missing file as an empty transcript.
@@ -195,7 +195,7 @@ workspaces.diff(agentId) -> String        workspaces.forget(agentId, deleteDir: 
 
 Attach semantics are in §8, workspace semantics in §9, and spawn-field rejection (`profile`, `mcp`, `limits`) in §10; `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
 
-**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; later M2 tickets serve the remaining methods below. Methods not yet served return JSON-RPC "method not found".
+**Protocol 4 additions and serving status** (M2-02; types in `demi-protocol`'s `daemon.rs`, `delivery.rs`, `profile.rs` and `control.rs`). M2-04 serves caller identity from `hello.agentId` and derives `agents.send` attribution; M2-05 serves `agents.wait`, `agents.result`, bridge result pushes and acknowledgements. Later M2 tickets serve the remaining methods below. Methods not yet served return JSON-RPC "method not found".
 ```
 hello(…, agentId?)                                      // bridge identity binding (M2-04)
 agents.send(…, origin?: human|director|agent|demi|harness) // demid derives caller origin; request value ignored (M2-04)
@@ -210,7 +210,7 @@ agents.compact(id, instructions?) -> {tokensBefore?, estimatedTokensAfter?}     
 agents.configure(id, model?, thinking?) -> {model?, thinking?}                          // M2-15
 agents.models(id) -> {models: [{provider, id, name?, reasoning, contextWindow?}], thinkingLevels}   // M2-15
 ```
-A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}`; `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) and director rows (M2-06) were already in the types; nothing produces them yet.
+A `Delivery` is `{id, workerId, workerName, parentId, turn, status, text, truncated, usage?, settledAt}` (`parentId` is null for a human-dispatched worker returned by `wait`); `turn` counts the worker's settled turns from 1 and `status` is `done|error|aborted|rate_limited|interrupted`. The `queued` lifecycle (M2-10) and director rows (M2-06) were already in the types; nothing produces them yet.
 
 **Target API not yet served** (unscheduled unless a milestone is named): `agents.list(filter?)`; `agents.get(id) -> AgentDetail` (row + profile + launch + workspace + open requests); `agents.send(…, images?)`; `agents.interrupt(id, cancel_queued?)` (Claude, M4); `agents.configure(…, mcp?: [name])`; `events.subscribe(…, kinds?)` and `events.unsubscribe(subscription_id)`; `attach.begin(id, if_busy: wait|interrupt)`, the target form of today's `force`; `workspaces.list(repo?)`; `daemon.shutdown(park)` and `shims`/`rss?` in `daemon.status`.
 
@@ -251,9 +251,11 @@ workspaces(id PK, repo_root, path, vcs, owned, jj_name, base, base_commit, coloc
 workspace_stats(workspace_id PK, diffstat JSON)     -- settled diffstat
 attach_leases(lease_id PK, agent_id, payload JSON)  -- every attach interval
 requests(id PK, agent_id, launch_n, native_id, payload JSON, state /*open|answered|cancelled|expired*/, created_at)
+deliveries(id PK, worker_id, parent_id, turn, launch_n, settle_seq, payload JSON, full_text,
+           state /*pending|delivered|claimed*/, UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq))
 ```
 
-`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. **Planned:** `profile`, `thinking` and `mcp` columns (M2), `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, a usage history for cost, and `deliveries(id PK, worker_id, parent_id, turn, payload JSON, state /*pending|delivered|claimed*/, created_at)` (M2).
+`owned` becomes true only after `jj workspace add` succeeds and is checked before any delete. Names come from `--name` or are allocated `w<n>` (monotonic, never reused); a name is freed only by `agents.remove`. **Planned:** `profile`, `thinking` and `mcp` columns (M2), `host` (M5), workspace `mode` and `git_branch` (M3), a `kind` column on `requests`, and a usage history for cost. Result delivery is built by M2-05.
 
 **Config.** `$XDG_CONFIG_HOME/demi/config.toml`. Built: `[logs] retention_days` (default 30), `[limits] max_depth` (default 2, integer 0–255), and `[rate_limit] patterns` (default `429`, `rate limit`, `usage limit`, `quota`; case-insensitive substring matches for Pi); malformed TOML or invalid supported values refuse daemon startup; changes apply on daemon restart. **Planned keys:** `limits.{max_running, per_account, writers_per_repo}`, `park.idle_minutes`, `workspaces.root`, `workspaces.default_base` (`trunk()`), `resume.message`, `keymap.*`, `theme`, `notify.{desktop, bell}`, `harness.<id>.{command, extra_args}`. Profiles stay in `~/.pi/agent/agents/*.md`.
 
@@ -271,7 +273,13 @@ The TUI subscribes before loading its snapshot and page, buffering and deduping 
 
 **Start race and version skew.** A client connects to `<runtime>/demid.sock`; on failure it takes `flock(<runtime>/start.lock)`, re-checks, spawns `demi daemon` (which `setsid`s itself, logging to `<state>/demid.log`) and waits for the socket. The daemon holds a separate `demid.lock` for life, so a second daemon fails at once; the start lock only serializes clients. Only the daemon holding `demid.lock` unlinks a stale socket. `daemon.shutdown` is accepted before `hello`, so `demi daemon restart` works across versions. On a `protocol_version` mismatch the client exits, offering `demi daemon restart`, which parks nothing: shims survive and the new daemon reconnects. There is no shim version check (Round 7): an old shim is left to finish and its agent gets the new shim at its next relaunch; unparsable log lines are skipped.
 
-**Result delivery** (M2; `deliveries` table, at-least-once). A settled worker turn, including an autonomous Claude turn (§6), inserts one `pending` row. A pending `wait` covering the worker returns it and marks it `claimed`. Otherwise demid delivers pending rows to an idle director as **one batched message** (`<agent-result>` blocks in turn order), or as one `follow_up` when it is busy, marking them `delivered` once the harness accepts. A crash between accept and mark can deliver twice; each block carries `id` and `turn`, and the director prompt says to ignore repeats. While the director is attached, a live bridge (`hello{client:"bridge", agentId}`) receives `deliveries.claim` pushes and acknowledges them with `deliveries.ack`; without one, rows wait for the lease to return (gap 13).
+**Result delivery** (M2-05 built for headless Pi settlements; at-least-once). Only `agent_settled`, never intermediate `agent_end`, inserts a row with the last finalized assistant text, summed finalized assistant usage and normalized status. `(worker, launch, settle_seq)` makes repeated processing idempotent; `(worker, turn)` numbers settlements across relaunches and daemon restarts. Persist before advancing `last_seq`; historical transcript replay/hydration has no delivery side effects. Text is capped at 16 KiB on a UTF-8 boundary for delivery/display; `agents.result(full:true)` returns the stored full text and session reference.
+
+A pending `agents.wait` takes priority over push for covered workers. Absent ids means the identity-bound caller's current descendants (human callers: the whole tree); explicit ids select workers. Default and maximum timeout are 120000 ms; zero is an immediate check. Claims are atomic against competing waits and pushes. In-memory reservations are released on cancellation/disconnect before the response write, and `claimed` is committed only after a successful socket write, not outbox enqueue. **Transport limit:** wait has no application receipt; a successful write followed by a client failure before reading cannot be distinguished from receipt.
+
+Otherwise demid batches pending rows for each parent as `<agent-result id="<worker-id>" name="<worker-name>" turn="<n>" status="…">` blocks. An idle parent gets a new turn, a busy parent a `follow_up`; headless delivery is marked only on a correlated successful harness prompt receipt, never a shim write. An idle parked parent may relaunch; interrupted/failed/rate-limited parents never auto-resume. Human-parented workers have no push. Reservations disappear on daemon restart, so accept→mark crashes can repeat the same worker id/turn rather than lose it; M2-06's director prompt must instruct it to ignore repeats.
+
+During an active attach lease, demid never writes the session: only an `attached` lease with a live identity-bound bridge receives `deliveries.claim`. The bridge calls `pi.sendMessage` with `triggerTurn:true, deliverAs:"followUp"` (idle starts, busy queues), then acknowledges the offered batch on its matching custom `message_end`. Pi 1.4.0's `sendMessage` is void and hides asynchronous failures; returning from it is not acceptance. The message event means dequeued/processed, not fsync (extension hooks precede session append). Missing acknowledgements remain pending until disconnect/reconnect or lease return; with no bridge they wait for the lease to return. Interactive worker turns themselves are not result sources: hydration remains display-only, as before.
 
 ## 6. Adapters
 
@@ -287,7 +295,7 @@ enum AgentCommand { Send{text, mode: Auto|Steer|FollowUp}, Interrupt, Compact{in
                     GetState, GetStats, GetCommands, Hydrate }
 impl PiCodec {
     fn new(agent_id, launch: u32, session_id, cwd) -> Self;
-    fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded /*Event(AgentEvent) | Response(PiResponse)*/>;
+    fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded /*Event(AgentEvent) | Response(PiResponse) | Settled(Settlement)*/>;
     fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError>;  // lines only; allocates ids, changes no state
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent>;  // the logged stdin side: answers, cancels, ids
     fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent>;   // Pi dialog timeouts, driven by log times
@@ -304,7 +312,8 @@ trait Harness {
 }
 trait Driver {   // one launch's codec state
     fn encode(&mut self, &AgentCommand) -> Result<Vec<String>>;
-    fn decode(&mut self, line, at) -> Vec<Output /*Event | Probed | Hydrated(Result<Hydration>) | QueueCleared(Vec<String>)*/>;
+    fn send_id(&self, line) -> Option<String>;   // opaque receipt correlation
+    fn decode(&mut self, line, at) -> Vec<Output /*Event | Settled(Settlement) | Accepted{id,result} | Probed | Hydrated(Result<Hydration>) | QueueCleared(Vec<String>)*/>;
     fn decode_oversized(&mut self, head, bytes, at) -> Vec<Output>;   // an `x` log record
     fn decode_input / expire / next_deadline / finish;  // as PiCodec
     fn is_busy(&self) -> bool; fn has_open_requests(&self) -> bool;
@@ -324,7 +333,7 @@ Harness behaviour behind each row is in [REFERENCE](REFERENCE.md) (Pi RPC; Claud
 
 | | Pi (`pi --mode rpc`; built) | Claude Code (`claude -p` stream-json; M4) |
 |---|---|---|
-| Launch | `pi --mode rpc --session <D>/<id>.jsonl --session-dir <D> --extension <XDG-data>/demi/bridge/<sha256>/index.ts` + profile flags, `D = ~/.local/share/demi/pi-sessions/<id>`. The adapter installs/verifies all three embedded sources when constructing argv; every headless and attached Pi launch gets the extension (M2-03). Pi uses exactly the session path even before it exists; `--session-dir` keeps `/new` and `/clone` inside D. The extension is only loaded in processes Demi launches; `~/.pi` and plain `pi` are untouched. | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio --session-id <uuid>` (later `--resume <uuid>`), `--mcp-config <file> --strict-mcp-config` (§10), and always an explicit `--permission-mode auto` (Q17; the owner's settings default to `auto`). Env: strip every inherited `CLAUDE*` variable, then set `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` (status depends on `session_state_changed`). Never `--bare` (it ignores subscription OAuth); don't send `initialize.supportedDialogKinds` until Demi renders one (absent = fails closed). |
+| Launch | `pi --mode rpc --session <D>/<id>.jsonl --session-dir <D> --extension <XDG-data>/demi/bridge/<sha256>/index.ts` + profile flags, `D = ~/.local/share/demi/pi-sessions/<id>`. The adapter installs/verifies all five embedded sources when constructing argv; every headless and attached Pi launch gets the extension (M2-03). Pi uses exactly the session path even before it exists; `--session-dir` keeps `/new` and `/clone` inside D. The extension is only loaded in processes Demi launches; `~/.pi` and plain `pi` are untouched. | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio --session-id <uuid>` (later `--resume <uuid>`), `--mcp-config <file> --strict-mcp-config` (§10), and always an explicit `--permission-mode auto` (Q17; the owner's settings default to `auto`). Env: strip every inherited `CLAUDE*` variable, then set `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` (status depends on `session_state_changed`). Never `--bare` (it ignores subscription OAuth); don't send `initialize.supportedDialogKinds` until Demi renders one (absent = fails closed). |
 | Send | Always `prompt{message, streamingBehavior}`: `"steer"` for steer/auto, `"followUp"` for follow-up (ignored when idle). Never the `steer`/`follow_up` commands on an idle agent: they queue without starting a run. | User message with Demi's `uuid`, `priority:"next"` (steer) or `"later"` (follow-up); never `"now"`. `cancel_async_message` withdraws one. |
 | Receipts | `prompt` disposition; `queue_update` carries the full queue | `command_lifecycle` per message, keyed by Demi's uuid |
 | Interrupt | Cancel every open dialog (`cancelled:true`), then `clear_queue`, then `abort` (`abort` alone cancels neither). The cleared texts return to the originating agent's draft: `Output::QueueCleared` → `agents.interrupt` `{cleared}` → that agent's TUI draft (never another's); `demi interrupt` prints them. Interrupts no client waits on (a park, `attach --force`) drop them (Default V). | `interrupt{cancel_queued?}`: one `ctrl+c` keeps the queue (it runs next), two cancel it. |
@@ -493,7 +502,7 @@ MCP OAuth is per harness, and a first use opens a browser on the daemon host; De
 
 ## 11. Dispatch
 
-**Status: M2-04 built for Pi; wait/result, interaction routing and the director follow in M2-05/06 (Claude directors M4).** In M1 only the human dispatched (`demi dispatch`, `agents.spawn`). This ports `/vibe` semantics out of the Pi process into the daemon.
+**Status: M2-04/05 built for Pi (reviews pending); interaction routing and the director follow in M2-07/06 (Claude directors M4).** In M1 only the human dispatched (`demi dispatch`, `agents.spawn`). This ports `/vibe` semantics out of the Pi process into the daemon.
 
 | Role | Description |
 |---|---|
@@ -505,7 +514,7 @@ Nested in-harness subagents (Pi's `subagent`, Claude's `Task`) are **not** Demi 
 
 **Tools**, served by `demi-bridge` (a Pi extension with native tools and compact rows, preferred for Pi directors) and `demi mcp` (a stdio MCP server for Claude directors), named as in vibe mode:
 
-M2-04's current Pi surface is `dispatch(task,name?,cwd?,workspace?,model?,thinking?,tools?)` (worker role fixed), `send`, `agents`, and `stop`. `dispatch` returns one compact row and the agent id in tool details; `send` and `stop` resolve unique agent names or id prefixes. Profiles, `harness`, `mcp`, `wait`, `result`, `inbox`, `answer`, and the Claude MCP server remain future tickets.
+The current Pi surface is `dispatch(task,name?,cwd?,workspace?,model?,thinking?,tools?)` (worker role fixed), `send`, `agents`, `stop`, `wait(agent_ids?,timeout_ms?)`, and `result(agent_id,full?)`. `dispatch` returns one compact row and the agent id in tool details; tools resolve unique names or id prefixes. Profiles, `harness`, `mcp`, `inbox`, `answer`, and the Claude MCP server remain future tickets.
 
 | Tool | Args | Returns |
 |---|---|---|
@@ -580,7 +589,7 @@ Each milestone ends in something the owner can dogfood.
 
 **M1: Pi core, human-driven.** Built ([M1.md](M1.md)): shim, demid (registry, push, park/resume, restart reconcile, history, retention), the Pi adapter, jj create/diff/forget, the CLI, TUI v1 and the inline attach lease. No bridge and no Pi extension. Verified only against the fake harness and fake zmx on Linux; no CI (Round 7). *Exit:* the owner runs three Pi workers in three jj workspaces, closes and reopens the terminal, answers a question, attaches, and merges one by hand ([DOGFOOD.md](DOGFOOD.md)): passed on Linux 2026-10-30 (Pi 1.4.0). The real-Mac check (Q28) is deferred: the owner runs it whenever they have the Mac, independent of milestones (Q42).
 
-**M2: Directors** (tickets in [M2.md](M2.md); in progress; M2-01–04 and M2-13 built; M2-02 reviews passed; M2-03 independent adversarial and user-journey review passed with no P1/P2 after its P3 fix; M2-04 and M2-13 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; M2-13 adds Pi rate-limit stop and manual continuation. Later tickets add result push, profiles, MCP scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
+**M2: Directors** (tickets in [M2.md](M2.md); in progress; M2-01–05 and M2-13 built; M2-02 reviews passed; M2-03 independent adversarial and user-journey review passed with no P1/P2 after its P3 fix; M2-04, M2-05 and M2-13 reviews pending). M2-03 installs and loads the thin `demi-bridge` transport; M2-04 adds native dispatch tools, caller-derived parent/depth and `max_depth`; M2-05 adds persisted results, wait/result tools and acknowledged push; M2-13 adds Pi rate-limit stop and manual continuation. Later tickets add profiles, MCP scoping, other limits and queueing, desktop notifications and the kitty badge, and idle parking. *Exit:* a `/vibe`-style workflow runs entirely through Demi, and `/vibe` can be retired.
 
 **M3: Review.** Conflict surfacing, stale handling, git-only repos, hunk integration, kitty shortcuts, terminal and editor in the workspace.
 
@@ -613,7 +622,7 @@ Open:
 | # | Gap | Why it matters | Plan | Blocks |
 |---|---|---|---|---|
 | 8 | Survival across systemd unit teardown (S2c); sleep/wake and in-flight requests untested | agents can become `interrupted` on some Linux setups | risk accepted, no Linux-only wrapper (Q23); sleep/wake skipped in the Linux dogfood (2026-10-30), left to the real-Mac check step 3 | the deferred real-Mac check / owner (Q42) |
-| 13 | **Bridge delivery while attached.** M2-03 installs the content-addressed extension and passes `--extension` on every headless and attached Pi launch; M2-04 registers dispatch tools and binds caller identity. Result pushes are not served | results lost or duplicated, or the director never woken | M2-05 uses the bridge notification listener for `deliveries.claim`, injects results into Pi and acknowledges them; `~/.pi` stays untouched and plain `pi` never loads the extension | M2-05 |
+| 13 | **Bridge delivery while attached.** M2-03 installs the content-addressed extension and passes `--extension` on every headless and attached Pi launch; M2-04 registers dispatch tools and binds caller identity. M2-05 serves result pushes and acknowledges matching custom message acceptance | at-least-once duplicates; real-Pi tool/delivery integration remains unverified | Fake socket/lease and mocked Pi acceptance tests cover `deliveries.claim`, disconnect and restart; `~/.pi` stays untouched and plain `pi` never loads the extension | M2-05 |
 | 17 | **Claude headless residuals** (most verified in S4): `elicitation`, `request_user_dialog`, multi-select AskUserQuestion, auto-compaction, `rate_limit_event` warning/rejected states, `--fork-session`, `stop_task`, hooks via `initialize`, leaf choice on resume, whether `now` hard-aborts unbackgroundable tools, `get_usage` stability | capabilities and hydration edge cases | **pre-authorized** live fixture recording on S4 terms (Haiku, low effort, subscription, disposable `/tmp` repos, scrubbed, owner checks before commit, about $0.10); rate-limit states only if natural | M4 |
 | 20 | **Claude autonomous turns:** background completions start turns Demi didn't send | status, delivery and inbox can't assume a Demi send per turn | ordinary turns in codec and driver (§6); test with `stream-now-backgrounds-bash`; attach decided (§8) | M4 |
 | 23 | **macOS on real hardware:** launchd reparenting on terminal-app quit, notify-rust's ObjC half and bundle id, zmx, kitty remote control, `periodic` tmp cleaning of live sockets | macOS is first-class | the guided real-Mac check, last, before M1 exit (Q28); remind the owner | the deferred real-Mac check (Q42) |

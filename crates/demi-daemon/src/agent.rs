@@ -7,7 +7,7 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +45,11 @@ const RESTORED_STOP: Duration = Duration::from_secs(1);
 const RECONNECT: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
+    /// Result push: completes only at a correlated harness receipt.
+    Deliver {
+        text: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     AttachBegin {
         force: bool,
         reply: oneshot::Sender<Result<AttachResult>>,
@@ -204,6 +209,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         removed: false,
         want_diffstat: false,
         clearing: VecDeque::new(),
+        delivery_receipts: HashMap::new(),
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
@@ -230,6 +236,7 @@ impl Stopping {
 }
 
 struct Actor {
+    delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
     d: Arc<Daemon>,
     id: AgentId,
     /// The current (or last) launch number; 0 before the first.
@@ -1051,7 +1058,10 @@ impl Actor {
                 Cmd::Interrupt { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
-                Cmd::Respond { reply, .. } | Cmd::Stop { reply, .. } | Cmd::Resume { reply } => {
+                Cmd::Deliver { reply, .. }
+                | Cmd::Respond { reply, .. }
+                | Cmd::Stop { reply, .. }
+                | Cmd::Resume { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 _ => unreachable!(),
@@ -1059,6 +1069,7 @@ impl Actor {
             return;
         }
         match c {
+            Cmd::Deliver { text, reply } => self.deliver(text, reply).await,
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now
@@ -1174,6 +1185,50 @@ impl Actor {
                     let _ = r.send(Err(e.clone()));
                 }
                 Err(e)
+            }
+        }
+    }
+
+    async fn deliver(&mut self, text: String, reply: oneshot::Sender<Result<()>>) {
+        let ready = async {
+            if self.stopping.is_some() {
+                return Err("the agent is stopping".into());
+            }
+            if self.conn.is_none() {
+                if self.record()?.lifecycle != Lifecycle::Parked {
+                    return Err("parent is not running or parked".into());
+                }
+                self.launch().await?;
+            }
+            let codec = self.codec.as_mut().ok_or("the agent is not running")?;
+            let lines = codec.encode(&AgentCommand::Send {
+                text,
+                mode: SendMode::FollowUp,
+                origin: Origin::Demi,
+            })?;
+            if lines.len() != 1 {
+                return Err("delivery requires one correlated send".into());
+            }
+            let line = lines.into_iter().next().unwrap();
+            let id = codec
+                .send_id(&line)
+                .ok_or("harness cannot acknowledge deliveries")?;
+            Ok((id, line))
+        }
+        .await;
+        match ready {
+            Ok((id, line)) => {
+                self.delivery_receipts.insert(id.clone(), reply);
+                self.awaiting_input = true;
+                if !self
+                    .req(json!({"op":"write", "line":line}), Some(id.clone()))
+                    .await
+                {
+                    self.delivery_receipts.remove(&id);
+                }
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
             }
         }
     }
@@ -1404,6 +1459,9 @@ impl Actor {
                     // The answer never reached the harness.
                     if let Some(native) = tag {
                         self.answered.remove(&native);
+                        if let Some(reply) = self.delivery_receipts.remove(&native) {
+                            let _ = reply.send(Err("shim refused delivery write".into()));
+                        }
                     }
                 }
             }
@@ -1431,6 +1489,26 @@ impl Actor {
                     match d {
                         Output::Event(e) => events.push(e),
                         Output::Probed => self.checking_idle = false,
+                        Output::Accepted { id, result } => {
+                            if let Some(reply) = self.delivery_receipts.remove(&id) {
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Output::Settled(settlement) => {
+                            if live {
+                                // Persist before advancing the launch cursor. A repeated
+                                // record is idempotent by (worker, launch, settle seq).
+                                let result = self.record().and_then(|a| {
+                                    self.d.reg.settle(&a, self.launch, r.seq, r.at, settlement)
+                                });
+                                if let Err(e) = result {
+                                    // Do not checkpoint past an unpersisted settlement.
+                                    eprintln!("demid: {}: {e}", self.id);
+                                    self.conn = None;
+                                    return;
+                                }
+                            }
+                        }
                         Output::Hydrated(Ok(h)) => {
                             self.awaiting_hydrate = false;
                             markers.push(AgentEvent::Hydrated);
@@ -1655,6 +1733,7 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        self.delivery_receipts.clear();
         for r in self.clearing.drain(..).flatten() {
             let _ = r.send(Ok(Vec::new()));
         }

@@ -51,6 +51,9 @@ function fakeTypebox(): SchemaBuilder {
     Object: (properties: unknown) => ({ type: "object", properties }),
     String: (options?: unknown) => ({ type: "string", ...(options as object ?? {}) }),
     Optional: (schema: unknown) => schema,
+    Array: (items: unknown) => ({ type: "array", items }),
+    Integer: (options?: unknown) => ({ type: "integer", ...(options as object ?? {}) }),
+    Boolean: () => ({ type: "boolean" }),
     Union: (schemas: unknown[]) => ({ anyOf: schemas }),
     Literal: (constValue: string) => ({ const: constValue }),
   } as unknown as SchemaBuilder;
@@ -186,6 +189,14 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const caller = identity ? agents.get(identity) : undefined;
           sendOrigins.push(caller?.role === "director" ? "director" : "agent");
           send(socket, { id: request.id, result: "sent" });
+        } else if (request.method === "agents.wait") {
+          assert.deepEqual(params.ids, ["worker-1"]);
+          assert.equal(params.timeoutMs, 0);
+          send(socket, { id: request.id, result: { deliveries: [] } });
+        } else if (request.method === "agents.result") {
+          assert.equal(params.id, "worker-1");
+          assert.equal(params.full, true);
+          send(socket, { id: request.id, result: { id: "worker-1", name: "child", turn: 2, status: "done", text: "full answer", truncated: false, settledAt: 1 } });
         } else if (request.method === "agents.stop") {
           const row = agents.get(String(params.id));
           if (row) row.lifecycle = { state: params.mode === "kill" ? "stopped" : "parked" };
@@ -214,7 +225,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }, () => {}, fakeTypebox()),
   ]);
   assert.ok(extensionClients.every(Boolean));
-  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "dispatch", "send", "stop"]);
+  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "dispatch", "result", "send", "stop", "wait"]);
   directors.emit("session_start");
   children.emit("session_start");
   grandchildren.emit("session_start");
@@ -250,6 +261,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
       agent_id: "grandchild", message: "nested status",
     })), /grandchild: sent/);
     assert.deepEqual(sendOrigins, ["director", "agent"]);
+    assert.match(text(await invoke(directors, "wait", { agent_ids: ["child"], timeout_ms: 0 })), /Nothing settled/);
+    assert.match(text(await invoke(directors, "result", { agent_id: "child", full: true })), /turn 2.*done\nfull answer/);
 
     assert.match(text(await invoke(children, "stop", { agent_id: "grandchild" })), /grandchild: parked/);
     assert.deepEqual(agents.get("worker-2")?.lifecycle, { state: "parked" });

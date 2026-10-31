@@ -6,7 +6,8 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{HarnessId, SessionRef};
+use demi_protocol::agent::{HarnessId, SessionRef, UsageSnapshot};
+use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::{AgentId, Timestamp};
 
@@ -58,6 +59,13 @@ pub enum Idle {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
     Event(AgentEvent),
+    /// One fully settled run, never an intermediate low-level agent_end.
+    Settled(Settlement),
+    /// A correlated prompt receipt from the harness, not the shim write.
+    Accepted {
+        id: String,
+        result: Result<(), String>,
+    },
     /// The answer to an idle probe arrived.
     Probed,
     /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
@@ -66,7 +74,18 @@ pub enum Output {
     QueueCleared(Vec<String>),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settlement {
+    pub text: String,
+    pub status: TurnStatus,
+    pub usage: Option<UsageSnapshot>,
+}
+
 pub trait Driver: Send {
+    /// Correlation ids in encoded sends. Opaque to the daemon.
+    fn send_id(&self, _line: &str) -> Option<String> {
+        None
+    }
     /// Stdin lines (no LF). Changes no state but id allocation: lines take
     /// effect when they come back from the log through `decode_input`.
     fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, String>;

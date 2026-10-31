@@ -107,7 +107,11 @@ fn walk(
                     match output {
                         Output::Event(e) => events.push(Step::Event(e)),
                         Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),
-                        Output::Hydrated(Err(_)) | Output::Probed | Output::QueueCleared(_) => {}
+                        Output::Hydrated(Err(_))
+                        | Output::Probed
+                        | Output::QueueCleared(_)
+                        | Output::Settled(_)
+                        | Output::Accepted { .. } => {}
                     }
                 }
             }

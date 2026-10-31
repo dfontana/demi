@@ -13,6 +13,15 @@ use serde_json::{Value, json};
 fn normalized(d: &Decoded) -> Value {
     match d {
         Decoded::Event(e) => json!({"event": e}),
+        Decoded::Settled(s) => {
+            // Workspace feature unification enables serde_json float_roundtrip;
+            // summed provider prices can differ in the last binary digit.
+            let mut usage = s.usage.clone();
+            if let Some(u) = &mut usage {
+                u.cost_usd = u.cost_usd.map(|cost| (cost * 1e12).round() / 1e12);
+            }
+            json!({"settled": {"text": s.text, "status": s.status, "usage": usage}})
+        }
         // Response payloads are the driver's business; keep the snapshot to
         // the correlation fields.
         Decoded::Response(r) => {

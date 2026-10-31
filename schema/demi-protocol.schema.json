@@ -4851,8 +4851,15 @@
           "type": "string"
         },
         "parentId": {
-          "description": "The agent the result goes to (the worker's parent).",
-          "$ref": "#/$defs/AgentId"
+          "description": "The worker's parent; null for a human-dispatched worker.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "turn": {
           "type": "integer",
@@ -4887,7 +4894,6 @@
         "id",
         "workerId",
         "workerName",
-        "parentId",
         "turn",
         "status",
         "text",
@@ -5376,7 +5382,7 @@
       "type": "object",
       "properties": {
         "ids": {
-          "description": "Workers to wait for; absent means every agent whose results go to the\ncaller.",
+          "description": "Workers to wait for; absent means the caller's descendants (or the\nwhole tree for a human caller).",
           "type": [
             "array",
             "null"

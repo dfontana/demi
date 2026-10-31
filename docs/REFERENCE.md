@@ -110,6 +110,7 @@ What M2's bridge, profiles and slash commands rely on; from `docs/{extensions,cl
   - busy: queued as a steer (default) or follow-up, or with `triggerTurn:false` appended after the current turn;
   - idle with `triggerTurn`: starts a run (`before_agent_start` gets `messageType:"custom"`); idle without it: appended, no turn;
   - `nextTurn`: held for the next run.
+  - **M2-05 static acceptance check (1.4.0):** `ExtensionAPI.sendMessage` returns `void`; `agent-session.js` `runner.bindCore` calls async `sendCustomMessage(...).catch(emitError)`, so returning is not an acceptance receipt. With `triggerTurn:true, deliverAs:"followUp"`, idle starts a run and busy queues a follow-up; `triggerTurn:false` while busy only defers an append. The matching custom `message_end` is observable once the message is processed. `_handleAgentEvent` awaits extension hooks **before** appending that custom message to the session: this is acceptance, not durable persistence. Demi's bridge acknowledges at that event, not the void API return. Checked by installed declarations/source plus mocked API tests; not a live Pi delivery probe.
   Demi shows `display:true` entries when hydrating but ignores a live `role:"custom"` `message_end`.
 - `sendUserMessage(content, {deliverAs?: "steer"|"followUp", expandPromptTemplates?})` always triggers a turn; `deliverAs` is required while busy, including while a run starts.
 - `registerFlag(name, {type: "boolean"|"string", default?, description?})` and `getFlag(name)`: long options only.

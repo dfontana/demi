@@ -337,7 +337,7 @@ fn wait_result_and_delivery_shapes() {
     let Notification::DeliveriesClaim(claim) = n else {
         panic!("expected a deliveries.claim push");
     };
-    assert_eq!(claim.deliveries[0].parent_id, "01JDIRECTOR".into());
+    assert_eq!(claim.deliveries[0].parent_id, Some("01JDIRECTOR".into()));
     assert!(claim.deliveries[0].truncated);
     round_trip::<DeliveryAckParams>(json!({"ids": ["01JD1"]}));
 }

@@ -13,7 +13,8 @@ use crate::command::AgentCommand;
 use crate::driver::{Driver, Harness, Idle, Launch, Output};
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 4] = ["dispatch", "send", "agents", "stop"];
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 6] =
+    ["dispatch", "send", "agents", "stop", "wait", "result"];
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
@@ -136,6 +137,13 @@ pub struct PiDriver {
 }
 
 impl Driver for PiDriver {
+    fn send_id(&self, line: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        (v["type"] == "prompt")
+            .then(|| v["id"].as_str().map(str::to_owned))
+            .flatten()
+    }
+
     fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, String> {
         self.codec.encode(cmd).map_err(|e| e.to_string())
     }
@@ -145,6 +153,19 @@ impl Driver for PiDriver {
         for d in self.codec.decode(line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
+                Decoded::Settled(s) => out.push(Output::Settled(s)),
+                Decoded::Response(r) if r.command == "prompt" => {
+                    if let Some(id) = r.id {
+                        out.push(Output::Accepted {
+                            id,
+                            result: if r.success {
+                                Ok(())
+                            } else {
+                                Err(r.error.unwrap_or_else(|| "prompt refused".into()))
+                            },
+                        });
+                    }
+                }
                 Decoded::Response(r) if r.command == "get_state" => out.push(Output::Probed),
                 Decoded::Response(r) if r.command == "get_entries" => {
                     let Some(since) = self.hydrating.take() else {
@@ -212,7 +233,7 @@ impl Driver for PiDriver {
             .into_iter()
             .filter_map(|d| match d {
                 Decoded::Event(e) => Some(Output::Event(e)),
-                Decoded::Response(_) => None,
+                Decoded::Response(_) | Decoded::Settled(_) => None,
             })
             .collect()
     }
@@ -302,7 +323,7 @@ mod tests {
             "--model".into(),
             "m".into(),
             "--tools".into(),
-            "read,edit,dispatch,send,agents,stop".into()
+            "read,edit,dispatch,send,agents,stop,wait,result".into()
         ]));
         let extension = argv
             .windows(2)
@@ -317,10 +338,10 @@ mod tests {
         assert!(!attached.contains(&"rpc".into()));
         assert!(attached.ends_with(&["--tools".into(), "+codemode,-write".into()]));
         let attached_allowlist = h.argv(&launch(false, Some("read"))).unwrap();
-        assert!(
-            attached_allowlist
-                .ends_with(&["--tools".into(), "read,dispatch,send,agents,stop".into()])
-        );
+        assert!(attached_allowlist.ends_with(&[
+            "--tools".into(),
+            "read,dispatch,send,agents,stop,wait,result".into()
+        ]));
         let attached_extension = attached
             .windows(2)
             .find(|pair| pair[0] == "--extension")
@@ -334,7 +355,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop"
+            "read,edit,dispatch,send,agents,stop,wait,result"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");
