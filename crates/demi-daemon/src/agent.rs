@@ -22,6 +22,7 @@ use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -55,6 +56,7 @@ pub enum Cmd {
     Send {
         text: String,
         mode: SendMode,
+        origin: Origin,
         reply: oneshot::Sender<Result<Disposition>>,
     },
     /// Replies with the texts cleared from the harness's queue.
@@ -400,6 +402,7 @@ impl Actor {
             self.write_cmd(AgentCommand::Send {
                 text,
                 mode: SendMode::Auto,
+                origin: rec.spec.origin.unwrap_or(Origin::Human),
             })
             .await?;
         }
@@ -1054,8 +1057,13 @@ impl Actor {
                 };
                 let _ = reply.send(r);
             }
-            Cmd::Send { text, mode, reply } => {
-                let _ = reply.send(self.send(text, mode).await);
+            Cmd::Send {
+                text,
+                mode,
+                origin,
+                reply,
+            } => {
+                let _ = reply.send(self.send(text, mode, origin).await);
             }
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply)).await {
@@ -1171,7 +1179,12 @@ impl Actor {
 
     /// A send to a stopped agent relaunches it; one interrupted mid-turn
     /// gets the resume message ahead of the text, as `resume` would send.
-    async fn send(&mut self, mut text: String, mode: SendMode) -> Result<Disposition> {
+    async fn send(
+        &mut self,
+        mut text: String,
+        mode: SendMode,
+        origin: Origin,
+    ) -> Result<Disposition> {
         let mut disposition = Disposition::Sent;
         if self.conn.is_none() {
             let rec = self.record()?;
@@ -1192,7 +1205,8 @@ impl Actor {
             }
             disposition = Disposition::Relaunched;
         }
-        self.write_cmd(AgentCommand::Send { text, mode }).await?;
+        self.write_cmd(AgentCommand::Send { text, mode, origin })
+            .await?;
         Ok(disposition)
     }
 
@@ -1249,6 +1263,7 @@ impl Actor {
             self.write_cmd(AgentCommand::Send {
                 text,
                 mode: SendMode::Auto,
+                origin: Origin::Demi,
             })
             .await?;
         } else {

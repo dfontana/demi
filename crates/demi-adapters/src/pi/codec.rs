@@ -900,14 +900,15 @@ impl PiCodec {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
             // rejects a busy prompt without it. `steer`/`follow_up` on an
             // idle agent only queue (S3).
-            AgentCommand::Send { text, mode } => {
+            AgentCommand::Send { text, mode, origin } => {
                 let behavior = match mode {
                     SendMode::Auto | SendMode::Steer => "steer",
                     SendMode::FollowUp => "followUp",
                 };
                 let id = self.next_id();
                 vec![line(
-                    json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": behavior}),
+                    json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": behavior,
+                        "_meta": {"demi": {"origin": origin}}}),
                 )]
             }
             // `abort` neither cancels a pending dialog nor runs queued

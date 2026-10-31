@@ -95,17 +95,20 @@ impl Client {
             Ok(c) => c,
             Err(_) => start(paths)?,
         };
-        c.hello()?;
+        c.hello(paths)?;
         Ok(c)
     }
 
-    fn hello(&mut self) -> Result<()> {
-        self.call(
-            "hello",
-            json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
-        )
-        .map(drop)
-        .map_err(|e| {
+    pub(crate) fn hello(&mut self, paths: &Paths) -> Result<()> {
+        let mut hello = json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION});
+        if std::env::var_os("DEMI_SOCKET").as_deref() == Some(paths.socket().as_os_str())
+            && let Some(agent_id) = std::env::var("DEMI_AGENT_ID")
+                .ok()
+                .filter(|id| !id.trim().is_empty())
+        {
+            hello["agentId"] = json!(agent_id);
+        }
+        self.call("hello", hello).map(drop).map_err(|e| {
             if e.contains("protocol") {
                 format!("{e}\n(the running daemon is a different version)")
             } else {
@@ -547,7 +550,7 @@ mod tests {
         let mut client =
             Client::from_stream(UnixStream::connect(paths.socket()).unwrap(), deadlines()).unwrap();
         let began = Instant::now();
-        let error = client.hello().unwrap_err();
+        let error = client.hello(&paths).unwrap_err();
         let elapsed = began.elapsed();
         assert!(Client::is_timeout(&error), "{error}");
         assert!(error.contains("awaiting hello"), "{error}");

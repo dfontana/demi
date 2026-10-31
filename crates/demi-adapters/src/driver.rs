@@ -37,6 +37,8 @@ pub struct Launch<'a> {
     pub session: &'a SessionRef,
     pub model: Option<&'a str>,
     pub thinking: Option<&'a str>,
+    /// Optional configured tool selection (profile-resolved in M2-08).
+    pub tools: Option<&'a str>,
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
 }

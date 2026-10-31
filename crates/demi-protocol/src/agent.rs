@@ -175,9 +175,12 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub role: Role,
-    /// Filled by the bridge or `demi mcp` from `DEMI_AGENT_ID`.
+    /// Filled by demid from the caller's `hello` identity; request fields cannot override it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<AgentId>,
+    /// Source of the initial task, derived by demid from the caller identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::meta::Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +189,9 @@ pub struct SpawnSpec {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Optional Pi `--tools` selection, normally resolved from a profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceReq>,

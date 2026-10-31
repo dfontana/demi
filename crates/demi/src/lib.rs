@@ -245,7 +245,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         }
         Some(cmd) => {
             let mut c = Client::connect(paths)?;
-            command(&mut c, cmd, paths)
+            command(&mut c, cmd)
         }
     }
 }
@@ -413,24 +413,9 @@ fn lock_held(paths: &Paths) -> bool {
 impl Client {
     fn connect_existing(paths: &Paths) -> Result<Client> {
         let mut c = Client::raw(paths)?;
-        c.call(
-            "hello",
-            json!({"client": "cli", "protocolVersion": demi_protocol::PROTOCOL_VERSION}),
-        )?;
+        c.hello(paths)?;
         Ok(c)
     }
-}
-
-/// Attribute a nested CLI dispatch only when it inherited the active daemon's
-/// socket identity from a Demi-launched harness.
-fn inherited_parent(paths: &Paths) -> Option<String> {
-    let socket = std::env::var_os("DEMI_SOCKET")?;
-    if socket != paths.socket().as_os_str() {
-        return None;
-    }
-    std::env::var("DEMI_AGENT_ID")
-        .ok()
-        .filter(|id| !id.is_empty())
 }
 
 fn rows(c: &mut Client) -> Result<Vec<AgentRow>> {
@@ -467,7 +452,7 @@ fn lifecycle(l: &Lifecycle) -> String {
     }
 }
 
-fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
+fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Dispatch(d) => {
             let cwd = match d.cwd {
@@ -479,9 +464,6 @@ fn command(c: &mut Client, cmd: Cmd, paths: &Paths) -> Result<()> {
             let mut spec = json!({"task": d.task.join(" "), "role": "worker", "cwd": cwd});
             if d.isolated || d.base.is_some() {
                 spec["workspace"] = json!({"kind": "isolated", "base": d.base});
-            }
-            if let Some(parent) = inherited_parent(paths) {
-                spec["parentId"] = json!(parent);
             }
             if let Some(n) = d.name {
                 spec["name"] = json!(n);

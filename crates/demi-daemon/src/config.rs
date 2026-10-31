@@ -1,5 +1,6 @@
-//! The currently supported subset of config.toml. Other sections are left
-//! for their owning tickets; malformed TOML or retention values fail startup.
+//! The currently supported subset of config.toml. Malformed TOML and values
+//! outside their Rust types fail daemon startup; other sections wait for
+//! their owning tickets.
 
 use std::path::Path;
 
@@ -21,26 +22,58 @@ impl Default for Logs {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Maximum worker depth. A parentless worker is depth 1; the director is 0.
+    pub max_depth: u8,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_depth: 2 }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    pub logs: Logs,
+    pub limits: Limits,
+}
+
 #[derive(Default, Deserialize)]
 struct FileConfig {
     #[serde(default)]
     logs: Logs,
+    #[serde(default)]
+    limits: Limits,
+}
+
+pub fn settings_from_env() -> Result<Settings> {
+    let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
+    read_settings(&xdg.config_dir().join("demi/config.toml"))
 }
 
 pub fn logs_from_env() -> Result<Logs> {
-    let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
-    read_logs(&xdg.config_dir().join("demi/config.toml"))
+    Ok(settings_from_env()?.logs)
 }
 
-pub fn read_logs(path: &Path) -> Result<Logs> {
+pub fn read_settings(path: &Path) -> Result<Settings> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Logs::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
         Err(e) => return Err(format!("config {}: {e}", path.display())),
     };
     toml::from_str::<FileConfig>(&text)
-        .map(|c| c.logs)
+        .map(|c| Settings {
+            logs: c.logs,
+            limits: c.limits,
+        })
         .map_err(|e| format!("config {}: {e}", path.display()))
+}
+
+pub fn read_logs(path: &Path) -> Result<Logs> {
+    Ok(read_settings(path)?.logs)
 }
 
 #[cfg(test)]
@@ -48,27 +81,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retention_defaults_and_validation() {
+    fn defaults_and_supported_config_values_are_validated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert_eq!(read_logs(&path).unwrap().retention_days, 30);
-        for (text, days) in [
-            ("", 30),
-            ("[logs]\nretention_days = 0", 0),
-            ("[logs]\nretention_days = 7", 7),
+        let defaults = read_settings(&path).unwrap();
+        assert_eq!(defaults.logs.retention_days, 30);
+        assert_eq!(defaults.limits.max_depth, 2);
+        for (text, days, depth) in [
+            ("", 30, 2),
+            ("[logs]\nretention_days = 0", 0, 2),
+            ("[logs]\nretention_days = 7", 7, 2),
+            ("[limits]\nmax_depth = 0", 30, 0),
+            ("[limits]\nmax_depth = 4", 30, 4),
         ] {
             std::fs::write(&path, text).unwrap();
-            assert_eq!(read_logs(&path).unwrap().retention_days, days);
+            let settings = read_settings(&path).unwrap();
+            assert_eq!(settings.logs.retention_days, days);
+            assert_eq!(settings.limits.max_depth, depth);
         }
         for text in [
             "[logs]\nretention_days = -1",
             "[logs]\nretention_days = 'no'",
             "[logs]\nretention_day = 7",
+            "[limits]\nmax_depth = -1",
+            "[limits]\nmax_depth = 256",
+            "[limits]\nmax_running = 8",
             "not toml",
         ] {
             std::fs::write(&path, text).unwrap();
-            let e = read_logs(&path).unwrap_err();
-            assert!(e.contains(&path.display().to_string()), "{e}");
+            let error = read_settings(&path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
         }
     }
 }

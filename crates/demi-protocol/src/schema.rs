@@ -7,9 +7,9 @@ use crate::control::{
     AgentCommand, CompactParams, CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
 };
 use crate::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
-    RequestsListParams, RespondParams, RpcRequest, RpcResponse, SendParams, SpawnResult,
-    StopParams, SubscribeParams, TranscriptResult,
+    AgentDetail, DaemonInfo, DaemonStatus, Disposition, Hello, IdParams, InterruptResult,
+    Notification, RequestsListParams, RespondParams, RpcRequest, RpcResponse, SendParams,
+    SpawnResult, StopParams, SubscribeParams, TranscriptResult,
 };
 use crate::delivery::{
     AgentResult, DeliveriesClaim, Delivery, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
@@ -43,6 +43,7 @@ struct DemiProtocol {
     notification: Notification,
     id_params: IdParams,
     send_params: SendParams,
+    disposition: Disposition,
     stop_params: StopParams,
     respond_params: RespondParams,
     subscribe_params: SubscribeParams,

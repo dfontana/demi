@@ -16,6 +16,8 @@ pub const KEY: &str = "demi";
 pub enum Origin {
     Human,
     Director,
+    /// A Demi-managed worker agent.
+    Agent,
     /// Demi itself, e.g. the resume message.
     Demi,
     /// A turn the harness started on its own (Claude background-task completion).

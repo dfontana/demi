@@ -321,7 +321,10 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let parent_id = parent_out.split_whitespace().nth(1).unwrap().to_owned();
     world.idle("parent");
     let owner_at = world.commit_id(&repo, "@");
-    let parent_path = PathBuf::from(world.row("parent")["cwd"].as_str().unwrap());
+    let parent_row = world.row("parent");
+    assert_eq!(parent_row["parentId"], Value::Null);
+    assert_eq!(parent_row["depth"], 1);
+    let parent_path = PathBuf::from(parent_row["cwd"].as_str().unwrap());
     fs::write(parent_path.join("parent.txt"), "before nested dispatch\n").unwrap();
 
     let nested_out = world
@@ -341,7 +344,23 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let nested_id = nested_out.split_whitespace().nth(1).unwrap().to_owned();
     let nested_row = world.idle("nested");
     assert_eq!(nested_row["parentId"], parent_id);
+    assert_eq!(nested_row["depth"], 2);
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
+    let too_deep = world
+        .cmd(BIN)
+        .current_dir(&child_path)
+        .env("DEMI_AGENT_ID", &nested_id)
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args(["dispatch", "--name", "too-deep", "third-level task"])
+        .output()
+        .unwrap();
+    assert!(!too_deep.status.success());
+    assert!(
+        String::from_utf8_lossy(&too_deep.stderr).contains("maximum dispatch depth 2"),
+        "{}",
+        String::from_utf8_lossy(&too_deep.stderr)
+    );
+    assert!(world.rows().iter().all(|row| row["name"] != "too-deep"));
     assert!(child_path.starts_with(world.path("home/data/demi/workspaces")));
     assert_eq!(child_path.parent(), parent_path.parent());
     assert_eq!(

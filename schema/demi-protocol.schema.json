@@ -55,6 +55,9 @@
     "sendParams": {
       "$ref": "#/$defs/SendParams"
     },
+    "disposition": {
+      "$ref": "#/$defs/Disposition"
+    },
     "stopParams": {
       "$ref": "#/$defs/StopParams"
     },
@@ -167,6 +170,7 @@
     "notification",
     "idParams",
     "sendParams",
+    "disposition",
     "stopParams",
     "respondParams",
     "subscribeParams",
@@ -213,7 +217,7 @@
           "minimum": 0
         },
         "agentId": {
-          "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge and `demi mcp`\nso demid can attribute dispatches and push that agent's deliveries.\nAbsent for the human's TUI and CLI.",
+          "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,\nor an inherited `demi` CLI so demid can attribute calls.\nAbsent for human clients without a Demi agent environment.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"
@@ -415,10 +419,21 @@
           "$ref": "#/$defs/Role"
         },
         "parentId": {
-          "description": "Filled by the bridge or `demi mcp` from `DEMI_AGENT_ID`.",
+          "description": "Filled by demid from the caller's `hello` identity; request fields cannot override it.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "description": "Source of the initial task, derived by demid from the caller identity.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
             },
             {
               "type": "null"
@@ -448,6 +463,13 @@
           ]
         },
         "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "Optional Pi `--tools` selection, normally resolved from a profile.",
           "type": [
             "string",
             "null"
@@ -511,6 +533,33 @@
           "description": "The single global director (owner, default D).",
           "type": "string",
           "const": "director"
+        }
+      ]
+    },
+    "Origin": {
+      "description": "Who sent a user message.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "human",
+            "director"
+          ]
+        },
+        {
+          "description": "A Demi-managed worker agent.",
+          "type": "string",
+          "const": "agent"
+        },
+        {
+          "description": "Demi itself, e.g. the resume message.",
+          "type": "string",
+          "const": "demi"
+        },
+        {
+          "description": "A turn the harness started on its own (Claude background-task completion).",
+          "type": "string",
+          "const": "harness"
         }
       ]
     },
@@ -4894,7 +4943,7 @@
           "default": "auto"
         },
         "origin": {
-          "description": "Who is sending; absent means the human. Agents sending through the\nbridge say `director`. Becomes the message's `_meta.demi.origin`.",
+          "description": "Filled by demid from the connection's hello identity; a caller-supplied\nvalue is ignored. Human clients without an agent identity are `human`.",
           "anyOf": [
             {
               "$ref": "#/$defs/Origin"
@@ -4926,25 +4975,18 @@
         }
       ]
     },
-    "Origin": {
-      "description": "Who sent a user message.",
+    "Disposition": {
+      "description": "What a `send` did.",
       "oneOf": [
         {
+          "description": "Handed to the running harness.",
           "type": "string",
-          "enum": [
-            "human",
-            "director"
-          ]
+          "const": "sent"
         },
         {
-          "description": "Demi itself, e.g. the resume message.",
+          "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
           "type": "string",
-          "const": "demi"
-        },
-        {
-          "description": "A turn the harness started on its own (Claude background-task completion).",
-          "type": "string",
-          "const": "harness"
+          "const": "relaunched"
         }
       ]
     },

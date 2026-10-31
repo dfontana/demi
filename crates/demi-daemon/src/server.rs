@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use demi_protocol::PROTOCOL_VERSION;
-use demi_protocol::agent::Lifecycle;
-use demi_protocol::agent::SpawnSpec;
+use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
@@ -15,6 +14,7 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
+use demi_protocol::meta::Origin;
 use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -88,6 +88,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     let mut greeted = false;
+    let mut caller_id: Option<AgentId> = None;
     let mut tasks = Vec::new();
     loop {
         buf.clear();
@@ -115,8 +116,18 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         }
         match req.method.as_str() {
             "hello" => {
-                let r = call(&d, "hello", req.params).await;
-                greeted |= r.is_ok();
+                let r = if greeted {
+                    Err(refused("hello already completed on this connection"))
+                } else {
+                    match hello(&d, req.params) {
+                        Ok((result, identity)) => {
+                            greeted = true;
+                            caller_id = identity;
+                            Ok(result)
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
                 if let Some(id) = id {
                     let _ = out.send(response(id, r)).await;
                 }
@@ -146,9 +157,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             // Everything else runs concurrently: a slow park doesn't hold up
             // the connection's other requests. Replies carry their ids.
             _ => {
-                let (d, out) = (d.clone(), out.clone());
+                let (d, out, caller_id) = (d.clone(), out.clone(), caller_id.clone());
                 tasks.push(tokio::spawn(async move {
-                    let r = call(&d, &req.method, req.params).await;
+                    let r = call(&d, &req.method, req.params, caller_id).await;
                     if let Some(id) = id {
                         let _ = out.send(response(id, r)).await;
                     }
@@ -291,25 +302,54 @@ async fn ask<T>(
         .map_err(refused)
 }
 
-async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
+fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Option<AgentId>), RpcError> {
+    let h: Hello = params(p)?;
+    if h.protocol_version != PROTOCOL_VERSION {
+        return Err(RpcError::new(
+            RpcError::VERSION,
+            format!(
+                "protocol {} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`",
+                h.protocol_version
+            ),
+        ));
+    }
+    if let Some(id) = &h.agent_id
+        && d.reg.agent(id).map_err(refused)?.is_none()
+    {
+        return Err(refused(format!("unknown caller agent {id}")));
+    }
+    let result = DaemonInfo {
+        daemon_version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: vec!["attach.pi.zmx".into()],
+    };
+    Ok((
+        serde_json::to_value(result).expect("hello result serializes"),
+        h.agent_id,
+    ))
+}
+
+fn caller_origin(
+    d: &Arc<Daemon>,
+    caller_id: Option<&AgentId>,
+) -> std::result::Result<Origin, RpcError> {
+    let Some(id) = caller_id else {
+        return Ok(Origin::Human);
+    };
+    let caller = d
+        .reg
+        .agent(id)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("unknown caller agent {id}")))?;
+    Ok(if caller.role == Role::Director {
+        Origin::Director
+    } else {
+        Origin::Agent
+    })
+}
+
+async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId>) -> RpcResult {
     match method {
-        "hello" => {
-            let h: Hello = params(p)?;
-            if h.protocol_version != PROTOCOL_VERSION {
-                return Err(RpcError::new(
-                    RpcError::VERSION,
-                    format!(
-                        "protocol {} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`",
-                        h.protocol_version
-                    ),
-                ));
-            }
-            ok(DaemonInfo {
-                daemon_version: env!("CARGO_PKG_VERSION").into(),
-                protocol_version: PROTOCOL_VERSION,
-                capabilities: vec!["attach.pi.zmx".into()],
-            })
-        }
         "daemon.status" => {
             let agents = d.reg.agents().map_err(refused)?;
             let running = agents
@@ -348,12 +388,19 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value) -> RpcResult {
         }
         "agents.spawn" => {
             let spec: SpawnSpec = params(p)?;
-            ok(d.spawn(spec).map_err(refused)?)
+            ok(d.spawn(spec, caller_id.as_ref()).map_err(refused)?)
         }
         "agents.send" => {
             let p: SendParams = params(p)?;
             let (text, mode) = (p.text, p.mode);
-            ok(ask(d, &p.id, |reply| Cmd::Send { text, mode, reply }).await?)
+            let origin = caller_origin(d, caller_id.as_ref())?;
+            ok(ask(d, &p.id, |reply| Cmd::Send {
+                text,
+                mode,
+                origin,
+                reply,
+            })
+            .await?)
         }
         "agents.interrupt" => {
             let p: IdParams = params(p)?;

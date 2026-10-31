@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 const INDEX: &str = include_str!("../../../../bridge/src/index.ts");
 const CLIENT: &str = include_str!("../../../../bridge/src/client.ts");
 const PROTOCOL: &str = include_str!("../../../../bridge/src/protocol.ts");
+const TOOLS: &str = include_str!("../../../../bridge/src/tools.ts");
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Install the bridge and return its entry point. Existing content is verified
@@ -27,6 +28,7 @@ pub(super) fn install(data_dir: &Path) -> Result<PathBuf, String> {
     write_or_verify(&install_dir, "index.ts", INDEX.as_bytes())?;
     write_or_verify(&install_dir, "client.ts", CLIENT.as_bytes())?;
     write_or_verify(&install_dir, "protocol.ts", PROTOCOL.as_bytes())?;
+    write_or_verify(&install_dir, "tools.ts", TOOLS.as_bytes())?;
     verify_dir(&install_dir)?;
 
     Ok(install_dir.join("index.ts"))
@@ -39,6 +41,7 @@ fn content_hash() -> String {
         ("index.ts", INDEX.as_bytes()),
         ("client.ts", CLIENT.as_bytes()),
         ("protocol.ts", PROTOCOL.as_bytes()),
+        ("tools.ts", TOOLS.as_bytes()),
     ] {
         hash.update(name.as_bytes());
         hash.update([0]);
@@ -179,13 +182,14 @@ mod tests {
             fs::read(dir.join("protocol.ts")).unwrap(),
             PROTOCOL.as_bytes()
         );
+        assert_eq!(fs::read(dir.join("tools.ts")).unwrap(), TOOLS.as_bytes());
         for private in [&data, &data.join("bridge"), dir] {
             assert_eq!(
                 fs::metadata(private).unwrap().permissions().mode() & 0o777,
                 0o700
             );
         }
-        for file in ["index.ts", "client.ts", "protocol.ts"] {
+        for file in ["index.ts", "client.ts", "protocol.ts", "tools.ts"] {
             assert_eq!(
                 fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -193,7 +197,7 @@ mod tests {
         }
         assert_eq!(
             fs::read_dir(dir).unwrap().count(),
-            3,
+            4,
             "successful atomic writes leave no temporary files"
         );
         let inode = fs::metadata(&index).unwrap().ino();

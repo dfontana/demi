@@ -68,6 +68,7 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
         session: &rec.session_ref,
         model: rec.model.as_deref(),
         thinking: rec.spec.thinking.as_deref(),
+        tools: rec.spec.tools.as_deref(),
         headless,
     })
 }

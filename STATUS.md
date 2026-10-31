@@ -14,7 +14,9 @@ Linux x86_64, Rust 1.96.1, isolated HOME, offline, integrated tree with ticket 2
 
 M2-02: protocol v4 defines the later M2 methods (not served yet), with schema-generated TypeScript and staleness tests. Original full validation: 372 tests passed. Independent adversarial and user-journey review: no P1/P2, 64 targeted tests and strict TypeScript checks passed; v3→v4 daemon restart preserved an active fake turn without duplication. P3 wire-example naming is corrected with M2-03.
 
-M2-03: bridge transport embedded and installed content-addressed in Demi's data directory, loaded on headless and attached Pi launches; plain Pi is untouched. Mock socket/lifecycle, reconnect, installation and launch-failure tests pass. Original full validation: fmt/clippy and 377 workspace tests, 3 Node tests and strict TypeScript. Q41's isolated no-prompt load probe is recorded in REFERENCE; actual dispatch tools arrive with M2-04. Independent M2-03 review pending.
+M2-03: bridge transport embedded and installed content-addressed in Demi's data directory, loaded on headless and attached Pi launches; plain Pi is untouched. Mock socket/lifecycle, reconnect, installation and launch-failure tests pass. Original full validation: fmt/clippy and 377 workspace tests, 3 Node tests and strict TypeScript. Q41's isolated no-prompt load probe is recorded in REFERENCE. Independent M2-03 review pending.
+
+M2-04: added native Pi `dispatch`, `send`, `agents`, and `stop` tools with compact rows; daemon-bound caller identity now derives parent, depth and message origin, with `[limits] max_depth` defaulting to 2. The nested CLI inherits identity only for the matching Demi socket. Plain `--tools` allowlists gain deduplicated bridge tool names; modifier-only and mixed lists are unchanged. Evidence on Linux x86_64, offline, with the required `RUSTUP_TOOLCHAIN=1.96.1`, `CARGO_TARGET_DIR=/home/koss/.cache/demi-recovery-53107344/target-m204`, `TMPDIR=/home/koss/.cache/demi-recovery-53107344/tmp`, debug info/incremental disabled: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, and `cargo test --workspace --locked --offline` all pass (**382 passed, 0 failed, 0 ignored**). The suite includes the fake-daemon nested dispatch/refusal/origin tests, inherited-CLI identity/depth test, and PTY TUI tests. Bridge Node tests: **5 passed** via the isolated `demi-it` Node runner. Strict TypeScript 5.9.3 check passed against the installed Pi 1.4.0 declarations and host TypeBox. No live Pi or network was used; the Q41 load probe predates these four tools, so actual Pi tool registration remains unverified. M2-04's independent adversarial and full user-journey reviews remain pending.
 
 ## Known limits worth knowing
 
@@ -36,14 +38,14 @@ Carried over from the M1 design audit and earlier reviews; each was re-checked a
 - The shim drops a stdout record silently if its log append fails (`demi-shim/src/server.rs`, `let _ = s2.append(…)`), e.g. on a full disk.
 - Registry write failures (e.g. `set_status`) are only logged to `demid.log`; the in-memory state and the registry can then disagree.
 - A demid crash after `jj workspace add` leaves the directory behind with the workspace `failed` and not owned, so Demi won't delete it.
-- An agent can run `demi dispatch` itself (it inherits `DEMI_SOCKET`): depth is recorded but no depth or concurrency limit is enforced in M1.
+- M2-04 closes the previously unbounded nested-dispatch risk with caller-derived depth and a configurable cap; concurrency and queue limits remain M2-10.
 - Rendering: expanding a tool while the transcript follows the tail can scroll that tool's header off screen; Pi edit diffs number lines from the edit snippet, not the file; a tool's summary counts only its first edit.
 - Fixes 06c #4 (commands wait for replay), #6 (persisted stop intent), #7 (a refused answer is un-answered) and #8 (startup edge cases) have no dedicated regression tests.
 - `tui::pending_send_keeps_new_draft_and_never_duplicates` and `daemon::subscribe_replays_a_live_launch_after_the_ring_really_overflows` each failed once under heavy parallel load (2026-10-25) and did not recur.
 
 ## Next action
 
-M2-01 and M2-02 are complete after independent review; review M2-03, then implement M2-04–06 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). Directors are M2. Live harness calls are owner-only.
+M2-01 and M2-02 are complete after independent review. M2-03 and M2-04 are built; next action is independent adversarial and fake-harness user-journey review (M2-03 review is also pending), then continue M2-05/06 ([docs/M2.md](docs/M2.md)). The real-Mac check is deferred until the owner has the Mac (Q42). No live Pi check was authorized or run for M2-04.
 
 ## History
 

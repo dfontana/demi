@@ -1,0 +1,194 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentDetail,
+  AgentRow,
+  Disposition,
+  SendMode,
+  SpawnResult,
+  WorkspaceReq,
+} from "./protocol.ts";
+import type { BridgeClient } from "./client.ts";
+
+export type SchemaBuilder = typeof import("typebox").Type;
+type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
+
+/** Register Demi's model-callable tools. The builder is Pi's host TypeBox. */
+export function registerDemiTools(
+  pi: ToolRegistrar,
+  client: BridgeClient,
+  TypeBox: SchemaBuilder,
+): void {
+  pi.registerTool({
+    name: "dispatch",
+    label: "Dispatch",
+    description:
+      "Start a Demi worker and return its compact tree row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>.",
+    promptSnippet: "Start a worker through Demi; it appears in the agent tree.",
+    parameters: TypeBox.Object({
+      task: TypeBox.String({ description: "The worker's task" }),
+      name: TypeBox.Optional(TypeBox.String({ description: "Optional short agent name" })),
+      cwd: TypeBox.Optional(TypeBox.String({ description: "Absolute working directory" })),
+      workspace: TypeBox.Optional(
+        TypeBox.String({ description: "shared, isolated, or join:<workspace_id>" }),
+      ),
+      model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
+      thinking: TypeBox.Optional(TypeBox.String({ description: "Optional Pi thinking level" })),
+      tools: TypeBox.Optional(
+        TypeBox.String({ description: "Optional Pi tool allowlist or modifier list" }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const workspace = parseWorkspace(params.workspace);
+      const spec = {
+        role: "worker" as const,
+        task: params.task,
+        cwd: params.cwd ?? ctx.cwd,
+        ...(params.name === undefined ? {} : { name: params.name }),
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(params.model === undefined ? {} : { model: params.model }),
+        ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
+        ...(params.tools === undefined ? {} : { tools: params.tools }),
+      };
+      const spawned = await client.call<SpawnResult>("agents.spawn", spec);
+      const detail = await client.call<AgentDetail>("agents.get", { id: spawned.id });
+      return {
+        content: [{ type: "text", text: formatAgentRow(detail.row) }],
+        details: { id: spawned.id, name: spawned.name, row: detail.row },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "send",
+    label: "Send",
+    description:
+      "Send a message to a Demi agent. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
+    promptSnippet: "Send or steer a Demi agent.",
+    parameters: TypeBox.Object({
+      agent_id: TypeBox.String({ description: "Agent name or id" }),
+      message: TypeBox.String({ description: "Message to send" }),
+      mode: TypeBox.Optional(
+        TypeBox.Union([
+          TypeBox.Literal("auto"),
+          TypeBox.Literal("steer"),
+          TypeBox.Literal("follow_up"),
+        ]),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const agent = await resolveAgent(client, params.agent_id);
+      const mode: SendMode = params.mode ?? "auto";
+      const disposition = await client.call<Disposition>("agents.send", {
+        id: agent.id,
+        text: params.message,
+        mode,
+      });
+      return {
+        content: [{ type: "text", text: `${agent.name}: ${disposition}` }],
+        details: { agentId: agent.id, disposition },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "agents",
+    label: "Agents",
+    description:
+      "List Demi agents as compact tree rows with state, usage, workspace, diffstat, activity, and open requests.",
+    promptSnippet: "List agents in the Demi tree.",
+    parameters: TypeBox.Object({
+      filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
+    }),
+    async execute(_toolCallId, params) {
+      const rows = await client.call<AgentRow[]>("agents.list");
+      const filter = params.filter?.trim().toLowerCase();
+      const selected = filter
+        ? rows.filter((row) =>
+            `${row.name} ${row.status} ${lifecycle(row.lifecycle)}`.toLowerCase().includes(filter),
+          )
+        : rows;
+      return {
+        content: [{ type: "text", text: selected.length ? selected.map(formatAgentRow).join("\n") : "No agents." }],
+        details: { rows: selected },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "stop",
+    label: "Stop",
+    description: "Park an agent to free memory, or kill it and leave it stopped.",
+    promptSnippet: "Park or kill a Demi agent.",
+    parameters: TypeBox.Object({
+      agent_id: TypeBox.String({ description: "Agent name or id" }),
+      mode: TypeBox.Optional(
+        TypeBox.Union([TypeBox.Literal("park"), TypeBox.Literal("kill")]),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const agent = await resolveAgent(client, params.agent_id);
+      const mode = params.mode ?? "park";
+      await client.call("agents.stop", { id: agent.id, mode });
+      const detail = await client.call<AgentDetail>("agents.get", { id: agent.id });
+      const text = `${detail.row.name}: ${lifecycle(detail.row.lifecycle)}`;
+      return {
+        content: [{ type: "text", text }],
+        details: { agentId: detail.row.id, mode, lifecycle: detail.row.lifecycle },
+      };
+    },
+  });
+}
+
+async function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
+  const rows = await client.call<AgentRow[]>("agents.list");
+  const named = rows.filter((row) => row.name === value);
+  if (named.length === 1) return named[0]!;
+  if (named.length > 1) throw new Error(`agent name ${value} is ambiguous`);
+  const prefix = value.toUpperCase();
+  const matches = rows.filter((row) => row.id.toUpperCase().startsWith(prefix));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) throw new Error(`${value} matches ${matches.length} agents`);
+  throw new Error(`no agent named ${value}`);
+}
+
+function parseWorkspace(value?: string): WorkspaceReq | undefined {
+  if (value === undefined) return undefined;
+  if (value === "shared") return { kind: "shared" };
+  if (value === "isolated") return { kind: "isolated" };
+  if (value.startsWith("join:") && value.length > "join:".length) {
+    return { kind: "join", workspace_id: value.slice("join:".length) };
+  }
+  throw new Error("workspace must be shared, isolated, or join:<workspace_id>");
+}
+
+export function formatAgentRow(row: AgentRow): string {
+  const fields = [
+    `${row.role === "director" ? "D " : ""}${row.name}`,
+    `${lifecycle(row.lifecycle)}/${row.status}`,
+  ];
+  const usage = row.usage;
+  const context = usage?.context?.percent;
+  if (context != null) fields.push(`ctx ${context.toFixed(0)}%`);
+  if (usage?.costUsd != null) fields.push(`$${usage.costUsd.toFixed(2)}`);
+  if (row.workspaceId) fields.push(`ws ${row.workspaceId}`);
+  if (row.diffstat && row.diffstat.files > 0) {
+    fields.push(`Δ ${row.diffstat.files} +${row.diffstat.added}/-${row.diffstat.removed}`);
+  }
+  if (row.openRequests > 0) fields.push(`?${row.openRequests}`);
+  if (row.lastActivity?.summary) fields.push(oneLine(row.lastActivity.summary, 64));
+  return `${"  ".repeat(Math.min(row.depth, 8))}${fields.join(" · ")}`;
+}
+
+function lifecycle(value: AgentRow["lifecycle"]): string {
+  if (value.state === "failed") return `failed: ${oneLine(value.message, 48)}`;
+  if (value.state === "interrupted" && value.reason) {
+    return `interrupted: ${oneLine(value.reason, 48)}`;
+  }
+  if (value.state === "stopped") return `stopped:${value.reason}`;
+  return value.state;
+}
+
+function oneLine(value: string, max: number): string {
+  const text = value.replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}

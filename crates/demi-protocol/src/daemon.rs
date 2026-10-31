@@ -31,9 +31,9 @@ pub enum ClientKind {
 pub struct Hello {
     pub client: ClientKind,
     pub protocol_version: u32,
-    /// The calling agent (`DEMI_AGENT_ID`), sent by the bridge and `demi mcp`
-    /// so demid can attribute dispatches and push that agent's deliveries.
-    /// Absent for the human's TUI and CLI.
+    /// The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
+    /// or an inherited `demi` CLI so demid can attribute calls.
+    /// Absent for human clients without a Demi agent environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<AgentId>,
 }
@@ -148,8 +148,8 @@ pub struct SendParams {
     pub text: String,
     #[serde(default)]
     pub mode: SendMode,
-    /// Who is sending; absent means the human. Agents sending through the
-    /// bridge say `director`. Becomes the message's `_meta.demi.origin`.
+    /// Filled by demid from the connection's hello identity; a caller-supplied
+    /// value is ignored. Human clients without an agent identity are `human`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
 }

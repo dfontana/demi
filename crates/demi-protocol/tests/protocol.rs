@@ -254,6 +254,12 @@ fn m2_lifecycle_role_and_hello_shapes() {
         round_trip(json!({"client": "bridge", "protocolVersion": 4, "agentId": "01JDIRECTOR"}));
     assert_eq!(bridge.client, ClientKind::Bridge);
     assert_eq!(bridge.agent_id, Some("01JDIRECTOR".into()));
+    let spawn: demi_protocol::agent::SpawnSpec = round_trip(json!({
+        "role": "worker", "cwd": "/repo", "parentId": "01JDIRECTOR",
+        "origin": "director", "tools": "read,edit"
+    }));
+    assert_eq!(spawn.origin, Some(Origin::Director));
+    assert_eq!(spawn.tools.as_deref(), Some("read,edit"));
     // An M1 client's hello still decodes, so the daemon can answer it with
     // the version-mismatch error rather than a parse error.
     let m1: Hello = round_trip(json!({"client": "cli", "protocolVersion": 3}));
@@ -263,7 +269,7 @@ fn m2_lifecycle_role_and_hello_shapes() {
 
 #[test]
 fn send_origin_and_requests_subtree_shapes() {
-    use demi_protocol::daemon::{RequestsListParams, SendMode, SendParams};
+    use demi_protocol::daemon::{Disposition, RequestsListParams, SendMode, SendParams};
     let send: SendParams = round_trip(json!({
         "id": "01JWORKER", "text": "status?", "mode": "follow_up", "origin": "director"
     }));
@@ -274,6 +280,14 @@ fn send_origin_and_requests_subtree_shapes() {
     // M1's shape: no origin means the human.
     let m1: SendParams = serde_json::from_value(json!({"id": "01JWORKER", "text": "hi"})).unwrap();
     assert_eq!((m1.mode, m1.origin), (SendMode::Auto, None));
+    let worker_send: SendParams = round_trip(json!({
+        "id": "01JWORKER", "text": "nested", "mode": "auto", "origin": "agent"
+    }));
+    assert_eq!(worker_send.origin, Some(Origin::Agent));
+    assert_eq!(
+        round_trip::<Disposition>(json!("relaunched")),
+        Disposition::Relaunched
+    );
 
     assert_eq!(
         round_trip::<RequestsListParams>(json!({})),

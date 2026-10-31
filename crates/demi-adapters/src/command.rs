@@ -1,6 +1,7 @@
 //! Commands the daemon sends to an agent, independent of harness.
 
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::meta::Origin;
 
 pub use demi_protocol::daemon::SendMode;
 
@@ -9,6 +10,7 @@ pub enum AgentCommand {
     Send {
         text: String,
         mode: SendMode,
+        origin: Origin,
     },
     /// Cancel open dialogs, clear queued messages and abort the turn.
     Interrupt,

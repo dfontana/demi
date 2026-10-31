@@ -110,6 +110,20 @@ impl World {
         c
     }
 
+    fn agent_client(&self, agent_id: &str) -> Client {
+        let mut c = Client::connect(&self.runtime().join("demid.sock"));
+        c.call(
+            "hello",
+            json!({
+                "client": "bridge",
+                "protocolVersion": PROTOCOL_VERSION,
+                "agentId": agent_id,
+            }),
+        )
+        .unwrap();
+        c
+    }
+
     fn agent_dir(&self, id: &str) -> PathBuf {
         self.path("home/state/demi/agents").join(id)
     }
@@ -317,6 +331,195 @@ fn spawn_send_stats_and_subscribe_since_a_cursor() {
 }
 
 #[test]
+fn caller_identity_derives_tree_depth_and_message_origin() {
+    let mut world = World::new();
+    world.start();
+    let mut human = world.client();
+    let director = human.ok(
+        "agents.spawn",
+        json!({
+            "role": "director", "cwd": world.path("work"),
+            "parentId": "forged-parent", "origin": "agent"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let director_row = human.row(&director);
+    assert_eq!(director_row["parentId"], Value::Null);
+    assert_eq!(director_row["depth"], 0, "a root director is depth zero");
+
+    let root = human.ok(
+        "agents.spawn",
+        json!({
+            "role": "worker", "cwd": world.path("work"),
+            "task": fake(json!({"reply": "human task"})),
+            "parentId": director, "origin": "director", "name": "human-root"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root_row = human.idle(&root);
+    assert_eq!(
+        root_row["parentId"],
+        Value::Null,
+        "human parent claims are ignored"
+    );
+    assert_eq!(root_row["depth"], 1);
+    let prompt = |id: &str, message: &str| {
+        let log = fs::read_to_string(world.agent_dir(id).join("events.1.log")).unwrap();
+        log.lines()
+            .filter(|line| line.contains("\"type\":\"prompt\""))
+            .filter_map(|line| {
+                let payload = line.splitn(4, '\t').nth(3)?;
+                serde_json::from_str::<Value>(payload).ok()
+            })
+            .find(|value| value["message"] == message)
+            .unwrap_or_else(|| panic!("prompt {message:?} missing from {log}"))
+    };
+    assert_eq!(
+        prompt(&root, "fake:{\"reply\":\"human task\"}")["_meta"]["demi"]["origin"],
+        "human"
+    );
+
+    human.ok(
+        "agents.send",
+        json!({"id": root, "text": "human send", "origin": "director"}),
+    );
+    assert!(wait(|| human
+        .messages(&root)
+        .iter()
+        .any(|(_, text)| text == "ok: human send")));
+    assert_eq!(
+        prompt(&root, "human send")["_meta"]["demi"]["origin"],
+        "human"
+    );
+
+    let mut from_director = world.agent_client(&director);
+    from_director.ok(
+        "agents.send",
+        json!({"id": root, "text": "director send", "origin": "human"}),
+    );
+    assert!(wait(|| human
+        .messages(&root)
+        .iter()
+        .any(|(_, text)| text == "ok: director send")));
+    assert_eq!(
+        prompt(&root, "director send")["_meta"]["demi"]["origin"],
+        "director"
+    );
+    let child = from_director.ok(
+        "agents.spawn",
+        json!({
+            "role": "worker", "cwd": world.path("work"),
+            "task": fake(json!({"reply": "director task"})),
+            "parentId": root, "origin": "human", "name": "director-child"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child_row = human.idle(&child);
+    assert_eq!(child_row["parentId"], director);
+    assert_eq!(child_row["depth"], 1);
+    assert_eq!(
+        prompt(&child, "fake:{\"reply\":\"director task\"}")["_meta"]["demi"]["origin"],
+        "director"
+    );
+
+    let mut from_child = world.agent_client(&child);
+    let grandchild = from_child.ok(
+        "agents.spawn",
+        json!({
+            "role": "worker", "cwd": world.path("work"),
+            "task": fake(json!({"reply": "worker task"})),
+            "parentId": director, "origin": "human", "name": "worker-grandchild"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let grandchild_row = human.idle(&grandchild);
+    assert_eq!(grandchild_row["parentId"], child);
+    assert_eq!(grandchild_row["depth"], 2);
+    assert_eq!(
+        prompt(&grandchild, "fake:{\"reply\":\"worker task\"}")["_meta"]["demi"]["origin"],
+        "agent"
+    );
+    from_child.ok(
+        "agents.send",
+        json!({"id": grandchild, "text": "worker send", "origin": "director"}),
+    );
+    assert!(wait(|| human
+        .messages(&grandchild)
+        .iter()
+        .any(|(_, text)| text == "ok: worker send")));
+    assert_eq!(
+        prompt(&grandchild, "worker send")["_meta"]["demi"]["origin"],
+        "agent"
+    );
+
+    let mut from_grandchild = world.agent_client(&grandchild);
+    let refused = from_grandchild.call(
+        "agents.spawn",
+        json!({"role": "worker", "cwd": world.path("work"), "task": "third level"}),
+    );
+    let error = refused.unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum dispatch depth 2"),
+        "{error}"
+    );
+    let tree = human.ok("agents.list", json!({}));
+    assert_eq!(
+        tree.as_array().unwrap().len(),
+        4,
+        "refused child was not recorded"
+    );
+}
+
+#[test]
+fn configured_max_depth_is_enforced_before_recording_a_child() {
+    let mut world = World::new();
+    fs::create_dir_all(world.path("home/config/demi")).unwrap();
+    fs::write(
+        world.path("home/config/demi/config.toml"),
+        "[limits]\nmax_depth = 1\n",
+    )
+    .unwrap();
+    world.start();
+    let mut human = world.client();
+    let root = human.ok(
+        "agents.spawn",
+        json!({"role": "worker", "cwd": world.path("work"), "name": "root"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(human.row(&root)["depth"], 1);
+    let mut worker = world.agent_client(&root);
+    let error = worker
+        .call(
+            "agents.spawn",
+            json!({"role": "worker", "cwd": world.path("work"), "task": "too deep"}),
+        )
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum dispatch depth 1")
+    );
+    assert_eq!(
+        human.ok("agents.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
 fn daemon_kill_mid_turn_replays_without_duplicates() {
     let mut w = World::new();
     w.start();
@@ -521,13 +724,22 @@ fn one_daemon_per_user_and_hello_comes_first() {
         m1["message"],
         format!("protocol 3 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
     );
+    assert_eq!(
+        c.call(
+            "hello",
+            json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION, "agentId": "unknown-agent"}),
+        )
+        .unwrap_err()["code"],
+        1,
+        "caller identities must name an existing agent"
+    );
     c.ok(
         "hello",
         json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
-    // Protocol 4 defines these M2 methods' types; none is served yet.
+    // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
     for method in [
         "agents.wait",
         "agents.result",
@@ -541,11 +753,15 @@ fn one_daemon_per_user_and_hello_comes_first() {
     ] {
         assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32601);
     }
-    let info = c.ok(
-        "hello",
-        json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION, "agentId": "01JX"}),
+    assert_eq!(
+        c.call(
+            "hello",
+            json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION})
+        )
+        .unwrap_err()["code"],
+        1,
+        "a successful hello fixes this connection's caller identity"
     );
-    assert_eq!(info["capabilities"], json!(["attach.pi.zmx"]));
     let st = c.ok("daemon.status", json!({}));
     assert_eq!(st["agents"], 0);
     let mode = |p: &Path| {

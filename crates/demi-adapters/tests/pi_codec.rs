@@ -219,6 +219,7 @@ fn send_always_prompts_with_streaming_behavior() {
             &c.encode(&AgentCommand::Send {
                 text: "hi\nthere".into(),
                 mode,
+                origin: demi_protocol::meta::Origin::Human,
             })
             .unwrap()[0],
         )
@@ -226,7 +227,8 @@ fn send_always_prompts_with_streaming_behavior() {
     };
     assert_eq!(
         send(&mut c, SendMode::Auto),
-        json!({"id": "d1", "type": "prompt", "message": "hi\nthere", "streamingBehavior": "steer"})
+        json!({"id": "d1", "type": "prompt", "message": "hi\nthere", "streamingBehavior": "steer",
+            "_meta": {"demi": {"origin": "human"}}})
     );
     assert_eq!(send(&mut c, SendMode::Steer)["streamingBehavior"], "steer");
     assert_eq!(
@@ -844,6 +846,7 @@ fn replaying_the_log_reproduces_the_live_events() {
         .encode(&AgentCommand::Send {
             text: "awaiting preflight".into(),
             mode: SendMode::Auto,
+            origin: demi_protocol::meta::Origin::Human,
         })
         .unwrap()
     {

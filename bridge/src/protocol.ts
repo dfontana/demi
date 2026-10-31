@@ -9,9 +9,9 @@ export interface Hello {
   client: ClientKind;
   protocolVersion: number;
   /**
-   * The calling agent (`DEMI_AGENT_ID`), sent by the bridge and `demi mcp`
-   * so demid can attribute dispatches and push that agent's deliveries.
-   * Absent for the human's TUI and CLI.
+   * The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
+   * or an inherited `demi` CLI so demid can attribute calls.
+   * Absent for human clients without a Demi agent environment.
    */
   agentId?: AgentId | null;
 }
@@ -80,12 +80,16 @@ export interface SpawnSpec {
   task?: string | null;
   name?: string | null;
   role: Role;
-  /** Filled by the bridge or `demi mcp` from `DEMI_AGENT_ID`. */
+  /** Filled by demid from the caller's `hello` identity; request fields cannot override it. */
   parentId?: AgentId | null;
+  /** Source of the initial task, derived by demid from the caller identity. */
+  origin?: Origin | null;
   profile?: string | null;
   harness?: HarnessId | null;
   model?: string | null;
   thinking?: string | null;
+  /** Optional Pi `--tools` selection, normally resolved from a profile. */
+  tools?: string | null;
   cwd: string;
   workspace?: WorkspaceReq | null;
   mcp?: McpSel | null;
@@ -98,6 +102,17 @@ export type Role =
   | "worker"
   /** The single global director (owner, default D). */
   | "director";
+
+/** Who sent a user message. */
+export type Origin =
+  | "human"
+  | "director"
+  /** A Demi-managed worker agent. */
+  | "agent"
+  /** Demi itself, e.g. the resume message. */
+  | "demi"
+  /** A turn the harness started on its own (Claude background-task completion). */
+  | "harness";
 
 export type HarnessId =
   | "pi"
@@ -2060,8 +2075,8 @@ export interface SendParams {
   text: string;
   mode?: SendMode;
   /**
-   * Who is sending; absent means the human. Agents sending through the
-   * bridge say `director`. Becomes the message's `_meta.demi.origin`.
+   * Filled by demid from the connection's hello identity; a caller-supplied
+   * value is ignored. Human clients without an agent identity are `human`.
    */
   origin?: Origin | null;
 }
@@ -2072,14 +2087,15 @@ export type SendMode =
   /** Steer when busy, start a turn when idle. */
   | "auto";
 
-/** Who sent a user message. */
-export type Origin =
-  | "human"
-  | "director"
-  /** Demi itself, e.g. the resume message. */
-  | "demi"
-  /** A turn the harness started on its own (Claude background-task completion). */
-  | "harness";
+/** What a `send` did. */
+export type Disposition =
+  /** Handed to the running harness. */
+  | "sent"
+  /**
+   * The harness was relaunched first (it was parked, stopped or
+   * interrupted).
+   */
+  | "relaunched";
 
 export interface StopParams {
   id: AgentId;

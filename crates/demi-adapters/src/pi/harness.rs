@@ -1,5 +1,6 @@
 //! Launching and driving `pi --mode rpc` (REFERENCE › Pi RPC).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
@@ -10,6 +11,34 @@ use demi_protocol::ids::{AgentId, Timestamp};
 use super::{Decoded, PiCodec, entry_tail, hydrate_entries};
 use crate::command::AgentCommand;
 use crate::driver::{Driver, Harness, Idle, Launch, Output};
+
+/// Native tools registered by the embedded Demi Pi extension.
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 4] = ["dispatch", "send", "agents", "stop"];
+
+/// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
+/// mode, so preserve any modifier list unchanged (including invalid mixtures).
+pub fn tools_with_bridge(tools: &str) -> String {
+    let names: Vec<&str> = tools
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names
+        .iter()
+        .any(|name| name.starts_with('+') || name.starts_with('-'))
+    {
+        return tools.to_owned();
+    }
+
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for name in names.into_iter().chain(DEMI_BRIDGE_TOOL_NAMES) {
+        if seen.insert(name) {
+            result.push(name);
+        }
+    }
+    result.join(",")
+}
 
 #[derive(Debug, Clone)]
 pub struct PiHarness {
@@ -74,6 +103,9 @@ impl Harness for PiHarness {
         }
         if let Some(t) = l.thinking {
             argv.extend(["--thinking".into(), t.into()]);
+        }
+        if let Some(tools) = l.tools {
+            argv.extend(["--tools".into(), tools_with_bridge(tools)]);
         }
         Ok(argv)
     }
@@ -250,18 +282,24 @@ mod tests {
         let h = harness(&dir);
         let agent = AgentId::from("a");
         let session = h.new_session(&agent);
-        let launch = |headless| Launch {
+        let launch = |headless, tools| Launch {
             agent: &agent,
             session: &session,
             model: Some("m"),
             thinking: None,
+            tools,
             headless,
         };
-        let argv = h.argv(&launch(true)).unwrap();
+        let argv = h.argv(&launch(true, Some("read,edit"))).unwrap();
         let sessions = dir.join("data/pi-sessions/a");
         assert_eq!(argv[..3], ["pi", "--mode", "rpc"]);
         assert!(argv.contains(&sessions.join("a.jsonl").to_string_lossy().into_owned()));
-        assert!(argv.ends_with(&["--model".into(), "m".into()]));
+        assert!(argv.ends_with(&[
+            "--model".into(),
+            "m".into(),
+            "--tools".into(),
+            "read,edit,dispatch,send,agents,stop".into()
+        ]));
         let extension = argv
             .windows(2)
             .find(|pair| pair[0] == "--extension")
@@ -271,8 +309,14 @@ mod tests {
         assert!(extension.is_file());
         assert!(sessions.is_dir());
 
-        let attached = h.argv(&launch(false)).unwrap();
+        let attached = h.argv(&launch(false, Some("+codemode,-write"))).unwrap();
         assert!(!attached.contains(&"rpc".into()));
+        assert!(attached.ends_with(&["--tools".into(), "+codemode,-write".into()]));
+        let attached_allowlist = h.argv(&launch(false, Some("read"))).unwrap();
+        assert!(
+            attached_allowlist
+                .ends_with(&["--tools".into(), "read,dispatch,send,agents,stop".into()])
+        );
         let attached_extension = attached
             .windows(2)
             .find(|pair| pair[0] == "--extension")
@@ -280,6 +324,16 @@ mod tests {
             .expect("attached Pi launch has bridge extension");
         assert_eq!(attached_extension, extension);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
+        assert_eq!(
+            tools_with_bridge("read, edit, dispatch"),
+            "read,edit,dispatch,send,agents,stop"
+        );
+        assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
+        assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");
     }
 
     #[test]
@@ -350,6 +404,7 @@ mod tests {
         let send = AgentCommand::Send {
             text: "hi".into(),
             mode: SendMode::Auto,
+            origin: demi_protocol::meta::Origin::Human,
         };
         for line in d.encode(&send).unwrap() {
             d.decode_input(line.as_bytes(), Timestamp(1));

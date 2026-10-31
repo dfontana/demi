@@ -15,6 +15,7 @@ use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::AgentId;
+use demi_protocol::meta::Origin;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
@@ -46,6 +47,7 @@ pub struct Config {
     pub jj: Jj,
     pub resume_message: String,
     pub logs: crate::config::Logs,
+    pub max_depth: u8,
 }
 
 impl Config {
@@ -65,6 +67,7 @@ impl Config {
             .into_owned();
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
+        let settings = crate::config::settings_from_env()?;
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
@@ -73,7 +76,8 @@ impl Config {
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
-            logs: crate::config::logs_from_env()?,
+            logs: settings.logs,
+            max_depth: settings.limits.max_depth,
         })
     }
 }
@@ -255,7 +259,11 @@ impl Daemon {
 
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
-    pub fn spawn(self: &Arc<Self>, spec: SpawnSpec) -> Result<SpawnResult> {
+    pub fn spawn(
+        self: &Arc<Self>,
+        mut spec: SpawnSpec,
+        caller_id: Option<&AgentId>,
+    ) -> Result<SpawnResult> {
         // Refused rather than silently ignored until they are built.
         for (field, set) in [
             ("profile", spec.profile.is_some()),
@@ -268,6 +276,29 @@ impl Daemon {
                 ));
             }
         }
+        // Caller identity is fixed by this connection's successful hello.
+        // Never trust parent/origin values supplied in the spawn payload.
+        let (parent_id, origin) = match caller_id {
+            Some(id) => {
+                let parent = self
+                    .reg
+                    .agent(id)?
+                    .ok_or_else(|| format!("unknown caller agent {id}"))?;
+                let origin = if parent.role == Role::Director {
+                    Origin::Director
+                } else {
+                    Origin::Agent
+                };
+                (Some(id.clone()), origin)
+            }
+            None => (None, Origin::Human),
+        };
+        if caller_id.is_some() && spec.role == Role::Director {
+            return Err("an agent cannot dispatch another director".into());
+        }
+        spec.parent_id = parent_id;
+        spec.origin = Some(origin);
+
         let harness = self.cfg.harness.id();
         if let Some(h) = spec.harness.as_ref().filter(|h| **h != harness) {
             return Err(format!("harness {h:?} is not supported in M1"));
@@ -278,17 +309,24 @@ impl Daemon {
                 spec.cwd.display()
             ));
         }
-        let depth = match &spec.parent_id {
-            Some(p) => {
-                let parent = self
-                    .reg
-                    .agent(p)?
-                    .ok_or_else(|| format!("unknown parent {p}"))?;
-                parent.depth + 1
-            }
-            None if spec.role == Role::Director => 0,
-            None => 1,
+        let depth = if spec.role == Role::Director {
+            0
+        } else if let Some(parent_id) = &spec.parent_id {
+            self.reg
+                .agent(parent_id)?
+                .ok_or_else(|| format!("unknown parent {parent_id}"))?
+                .depth
+                .checked_add(1)
+                .ok_or_else(|| "dispatch depth exceeds the supported range".to_owned())?
+        } else {
+            1
         };
+        if depth > self.cfg.max_depth {
+            return Err(format!(
+                "maximum dispatch depth {} exceeded (requested depth {depth})",
+                self.cfg.max_depth
+            ));
+        }
         let id = AgentId(ulid());
         let name = match &spec.name {
             Some(n) => n.clone(),
@@ -578,6 +616,7 @@ mod history_tests {
                 jj: Jj::default(),
                 resume_message: RESUME_MESSAGE.into(),
                 logs: crate::config::Logs::default(),
+                max_depth: crate::config::Limits::default().max_depth,
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
@@ -623,7 +662,9 @@ mod history_tests {
         ] {
             let mut spec = json!({"role": "worker", "cwd": cwd, "task": "t"});
             spec[field] = value;
-            let e = d.spawn(serde_json::from_value(spec).unwrap()).unwrap_err();
+            let e = d
+                .spawn(serde_json::from_value(spec).unwrap(), None)
+                .unwrap_err();
             assert!(e.contains(&format!("`{field}`")) && e.contains("M2"), "{e}");
         }
         assert!(d.reg.agents().unwrap().is_empty(), "nothing was recorded");
