@@ -36,6 +36,52 @@ pub struct Hello {
     /// Absent for human clients without a Demi agent environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<AgentId>,
+    /// Desktop-session variables from a TUI only. Demid captures the first
+    /// TUI hello and uses them only for notification delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_environment: Option<DesktopEnvironment>,
+}
+
+/// Environment needed by the cross-Unix desktop notification API.
+/// Values are transient and are never written to logs or the registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopEnvironment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbus_session_bus_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xdg_runtime_dir: Option<String>,
+}
+
+/// Notification channels controlled by `[notify]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct NotificationSettings {
+    pub desktop: bool,
+    pub bell: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            bell: true,
+        }
+    }
+}
+
+/// Focus/visibility telemetry for the connected TUI. This is ephemeral and
+/// scoped to its RPC connection; disconnect removes the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TuiPresenceParams {
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_agent_id: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -45,6 +91,8 @@ pub struct DaemonInfo {
     pub protocol_version: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub notification_settings: NotificationSettings,
 }
 
 /// A JSON-RPC request; without `id` it is a notification.

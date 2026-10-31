@@ -1357,6 +1357,7 @@ fn a_new_open_question_rings_once() {
     app.apply_snapshot(Ok(Snapshot {
         agents: vec![row("agent-a"), row("agent-b")],
         requests: vec![text_request("A", "agent-a")],
+        ..Snapshot::default()
     }));
     assert!(!std::mem::take(&mut app.bell));
     assert_eq!(app.requests.len(), 1);

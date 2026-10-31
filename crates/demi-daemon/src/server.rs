@@ -9,8 +9,9 @@ use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
-    RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
+    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult,
+    Notification, RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams,
+    SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
@@ -89,6 +90,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut buf = Vec::new();
     let mut greeted = false;
     let mut caller_id: Option<AgentId> = None;
+    let mut client_kind: Option<ClientKind> = None;
+    let mut tui_registration = None;
+    let mut _bridge_registration = None;
     let mut tasks = Vec::new();
     loop {
         buf.clear();
@@ -120,9 +124,25 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     Err(refused("hello already completed on this connection"))
                 } else {
                     match hello(&d, req.params) {
-                        Ok((result, identity)) => {
+                        Ok((result, identity, kind, desktop_environment)) => {
                             greeted = true;
-                            caller_id = identity;
+                            caller_id = identity.clone();
+                            client_kind = Some(kind);
+                            match kind {
+                                ClientKind::Tui => {
+                                    d.notifications.capture_first_tui_environment(
+                                        desktop_environment.unwrap_or_default(),
+                                    );
+                                    tui_registration = Some(d.notifications.register_tui());
+                                }
+                                ClientKind::Bridge => {
+                                    if let Some(agent) = identity {
+                                        _bridge_registration =
+                                            Some(d.notifications.register_bridge(agent));
+                                    }
+                                }
+                                ClientKind::Cli | ClientKind::Mcp => {}
+                            }
                             Ok(result)
                         }
                         Err(error) => Err(error),
@@ -130,6 +150,26 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 };
                 if let Some(id) = id {
                     let _ = out.send(response(id, r)).await;
+                }
+            }
+            "tui.presence" => {
+                let result = if client_kind == Some(ClientKind::Tui) {
+                    match params::<TuiPresenceParams>(req.params) {
+                        Ok(presence) => {
+                            if let Some(registration) = &tui_registration {
+                                registration.update(presence);
+                                Ok(json!({}))
+                            } else {
+                                Err(refused("TUI presence registration is unavailable"))
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err(refused("only a TUI client may report focus and visibility"))
+                };
+                if let Some(id) = id {
+                    let _ = out.send(response(id, result)).await;
                 }
             }
             "daemon.shutdown" => {
@@ -302,7 +342,18 @@ async fn ask<T>(
         .map_err(refused)
 }
 
-fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Option<AgentId>), RpcError> {
+fn hello(
+    d: &Arc<Daemon>,
+    p: Value,
+) -> std::result::Result<
+    (
+        Value,
+        Option<AgentId>,
+        ClientKind,
+        Option<demi_protocol::daemon::DesktopEnvironment>,
+    ),
+    RpcError,
+> {
     let h: Hello = params(p)?;
     if h.protocol_version != PROTOCOL_VERSION {
         return Err(RpcError::new(
@@ -322,10 +373,13 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Option<AgentI
         daemon_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
         capabilities: vec!["attach.pi.zmx".into()],
+        notification_settings: d.cfg.notify,
     };
     Ok((
         serde_json::to_value(result).expect("hello result serializes"),
         h.agent_id,
+        h.client,
+        h.desktop_environment,
     ))
 }
 

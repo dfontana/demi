@@ -1617,6 +1617,29 @@ fn one_daemon_per_user_and_hello_comes_first() {
         json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
+    let mut tui = Client::connect(&sock);
+    let info = tui.ok(
+        "hello",
+        json!({
+            "client": "tui",
+            "protocolVersion": PROTOCOL_VERSION,
+            "desktopEnvironment": {"display": ":test"}
+        }),
+    );
+    assert_eq!(
+        info["notificationSettings"],
+        json!({"desktop": true, "bell": true})
+    );
+    tui.ok(
+        "tui.presence",
+        json!({"visible": true, "focusedAgentId": "worker"}),
+    );
+    assert_eq!(
+        c.call("tui.presence", json!({"visible": true}))
+            .unwrap_err()["code"],
+        1,
+        "non-TUI clients cannot report focus telemetry"
+    );
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
     // Protocol 4 defines these later M2 methods; M2-05 and later serve them.
     for method in [

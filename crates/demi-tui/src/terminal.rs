@@ -32,6 +32,7 @@ fn restore_terminal() {
         return;
     }
     let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b]2;\x1b\\");
     let _ = execute!(
         out,
         PopKeyboardEnhancementFlags,

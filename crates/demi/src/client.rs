@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
-use demi_protocol::daemon::RpcError;
+use demi_protocol::daemon::{ClientKind, DesktopEnvironment, NotificationSettings, RpcError};
 use demi_protocol::ids::AgentId;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -63,6 +63,7 @@ pub struct Client {
     poisoned: bool,
     /// Notifications read while awaiting a reply (subscribers only).
     notes: VecDeque<Value>,
+    notification_settings: NotificationSettings,
 }
 
 impl Client {
@@ -79,6 +80,7 @@ impl Client {
             timeouts,
             poisoned: false,
             notes: VecDeque::new(),
+            notification_settings: NotificationSettings::default(),
         })
     }
 
@@ -91,16 +93,43 @@ impl Client {
     /// running. Concurrent clients serialize on `start.lock`, so at most
     /// one starts a daemon; the daemon itself holds `demid.lock`.
     pub fn connect(paths: &Paths) -> Result<Client> {
+        Self::connect_as(paths, ClientKind::Cli)
+    }
+
+    /// TUI connection: reports its session environment and receives the
+    /// daemon's configured notification preferences.
+    pub fn connect_tui(paths: &Paths) -> Result<Client> {
+        Self::connect_as(paths, ClientKind::Tui)
+    }
+
+    fn connect_as(paths: &Paths, kind: ClientKind) -> Result<Client> {
         let mut c = match Self::open(paths) {
             Ok(c) => c,
             Err(_) => start(paths)?,
         };
-        c.hello(paths)?;
+        c.hello_as(paths, kind)?;
         Ok(c)
     }
 
+    pub(crate) fn notification_settings(&self) -> NotificationSettings {
+        self.notification_settings
+    }
+
     pub(crate) fn hello(&mut self, paths: &Paths) -> Result<()> {
-        let mut hello = json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION});
+        self.hello_as(paths, ClientKind::Cli)
+    }
+
+    fn hello_as(&mut self, paths: &Paths, kind: ClientKind) -> Result<()> {
+        let mut hello = json!({"client": kind, "protocolVersion": PROTOCOL_VERSION});
+        if kind == ClientKind::Tui {
+            hello["desktopEnvironment"] = serde_json::to_value(DesktopEnvironment {
+                dbus_session_bus_address: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+                display: std::env::var("DISPLAY").ok(),
+                wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
+                xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
+            })
+            .expect("desktop environment serializes");
+        }
         if std::env::var_os("DEMI_SOCKET").as_deref() == Some(paths.socket().as_os_str())
             && let Some(agent_id) = std::env::var("DEMI_AGENT_ID")
                 .ok()
@@ -108,13 +137,19 @@ impl Client {
         {
             hello["agentId"] = json!(agent_id);
         }
-        self.call("hello", hello).map(drop).map_err(|e| {
+        let info = self.call("hello", hello).map_err(|e| {
             if e.contains("protocol") {
                 format!("{e}\n(the running daemon is a different version)")
             } else {
                 e
             }
-        })
+        })?;
+        self.notification_settings = info
+            .get("notificationSettings")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        Ok(())
     }
 
     /// Whether `error` came from this client's transport deadline rather

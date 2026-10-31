@@ -7,6 +7,15 @@
     "hello": {
       "$ref": "#/$defs/Hello"
     },
+    "desktopEnvironment": {
+      "$ref": "#/$defs/DesktopEnvironment"
+    },
+    "notificationSettings": {
+      "$ref": "#/$defs/NotificationSettings"
+    },
+    "tuiPresenceParams": {
+      "$ref": "#/$defs/TuiPresenceParams"
+    },
     "attachBeginParams": {
       "$ref": "#/$defs/AttachBeginParams"
     },
@@ -154,6 +163,9 @@
   },
   "required": [
     "hello",
+    "desktopEnvironment",
+    "notificationSettings",
+    "tuiPresenceParams",
     "attachBeginParams",
     "attachEndParams",
     "attachResult",
@@ -226,6 +238,17 @@
               "type": "null"
             }
           ]
+        },
+        "desktopEnvironment": {
+          "description": "Desktop-session variables from a TUI only. Demid captures the first\nTUI hello and uses them only for notification delivery.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesktopEnvironment"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -257,6 +280,73 @@
     "AgentId": {
       "description": "A ULID assigned by demid; stable for the agent's whole life.",
       "type": "string"
+    },
+    "DesktopEnvironment": {
+      "description": "Environment needed by the cross-Unix desktop notification API.\nValues are transient and are never written to logs or the registry.",
+      "type": "object",
+      "properties": {
+        "dbusSessionBusAddress": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waylandDisplay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xdgRuntimeDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "NotificationSettings": {
+      "description": "Notification channels controlled by `[notify]`.",
+      "type": "object",
+      "properties": {
+        "desktop": {
+          "type": "boolean",
+          "default": true
+        },
+        "bell": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "TuiPresenceParams": {
+      "description": "Focus/visibility telemetry for the connected TUI. This is ephemeral and\nscoped to its RPC connection; disconnect removes the report.",
+      "type": "object",
+      "properties": {
+        "visible": {
+          "type": "boolean"
+        },
+        "focusedAgentId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "visible"
+      ]
     },
     "AttachBeginParams": {
       "type": "object",
@@ -392,6 +482,13 @@
             "type": "string"
           },
           "default": []
+        },
+        "notificationSettings": {
+          "$ref": "#/$defs/NotificationSettings",
+          "default": {
+            "desktop": true,
+            "bell": true
+          }
         }
       },
       "required": [

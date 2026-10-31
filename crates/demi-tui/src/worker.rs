@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use demi_protocol::agent::Lifecycle;
-use demi_protocol::daemon::{Notification, SendMode, StopMode};
+use demi_protocol::daemon::{Notification, SendMode, StopMode, TuiPresenceParams};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -46,6 +46,7 @@ pub(crate) enum Work {
         revision: u64,
     },
     Action(HostAction),
+    Presence(TuiPresenceParams),
 }
 
 pub(crate) enum Completion {
@@ -80,6 +81,10 @@ pub(crate) enum Completion {
     },
     Resumed(Vec<(AgentId, Result<(), String>)>),
     Action(Result<Box<dyn ActionJob>, String>),
+    Presence {
+        presence: TuiPresenceParams,
+        result: Result<(), String>,
+    },
 }
 
 pub(crate) enum ActionEvent {
@@ -152,6 +157,10 @@ impl Worker {
                             }
                         }
                         Work::Action(action) => Completion::Action(host.action(action)),
+                        Work::Presence(presence) => Completion::Presence {
+                            result: host.presence(presence.clone()),
+                            presence,
+                        },
                     };
                     if tx.send(reply).is_err() {
                         break;

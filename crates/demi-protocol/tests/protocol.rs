@@ -237,7 +237,9 @@ fn push_notification_shapes() {
 #[test]
 fn m2_lifecycle_role_and_hello_shapes() {
     use demi_protocol::agent::{AgentRow, Role};
-    use demi_protocol::daemon::{ClientKind, Hello};
+    use demi_protocol::daemon::{
+        ClientKind, DesktopEnvironment, Hello, NotificationSettings, TuiPresenceParams,
+    };
     round_trip::<Lifecycle>(json!({"state": "queued"}));
     let row: AgentRow = round_trip(json!({
         "id": "01JDIRECTOR", "name": "director", "role": "director", "depth": 0,
@@ -254,6 +256,31 @@ fn m2_lifecycle_role_and_hello_shapes() {
         round_trip(json!({"client": "bridge", "protocolVersion": 4, "agentId": "01JDIRECTOR"}));
     assert_eq!(bridge.client, ClientKind::Bridge);
     assert_eq!(bridge.agent_id, Some("01JDIRECTOR".into()));
+    let tui: Hello = round_trip(json!({
+        "client": "tui", "protocolVersion": 4,
+        "desktopEnvironment": {"display": ":0", "xdgRuntimeDir": "/run/user/1000"}
+    }));
+    assert_eq!(tui.client, ClientKind::Tui);
+    assert_eq!(
+        tui.desktop_environment,
+        Some(DesktopEnvironment {
+            display: Some(":0".into()),
+            xdg_runtime_dir: Some("/run/user/1000".into()),
+            ..DesktopEnvironment::default()
+        })
+    );
+    let presence: TuiPresenceParams = round_trip(json!({
+        "visible": true, "focusedAgentId": "01JWORKER"
+    }));
+    assert_eq!(presence.focused_agent_id, Some("01JWORKER".into()));
+    let settings: NotificationSettings = serde_json::from_value(json!({"desktop": false})).unwrap();
+    assert_eq!(
+        settings,
+        NotificationSettings {
+            desktop: false,
+            bell: true
+        }
+    );
     let spawn: demi_protocol::agent::SpawnSpec = round_trip(json!({
         "role": "worker", "cwd": "/repo", "parentId": "01JDIRECTOR",
         "origin": "director", "tools": "read,edit"

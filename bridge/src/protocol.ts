@@ -14,6 +14,11 @@ export interface Hello {
    * Absent for human clients without a Demi agent environment.
    */
   agentId?: AgentId | null;
+  /**
+   * Desktop-session variables from a TUI only. Demid captures the first
+   * TUI hello and uses them only for notification delivery.
+   */
+  desktopEnvironment?: DesktopEnvironment | null;
 }
 
 export type ClientKind =
@@ -26,6 +31,32 @@ export type ClientKind =
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
 export type AgentId = string;
+
+/**
+ * Environment needed by the cross-Unix desktop notification API.
+ * Values are transient and are never written to logs or the registry.
+ */
+export interface DesktopEnvironment {
+  dbusSessionBusAddress?: string | null;
+  display?: string | null;
+  waylandDisplay?: string | null;
+  xdgRuntimeDir?: string | null;
+}
+
+/** Notification channels controlled by `[notify]`. */
+export interface NotificationSettings {
+  desktop?: boolean;
+  bell?: boolean;
+}
+
+/**
+ * Focus/visibility telemetry for the connected TUI. This is ephemeral and
+ * scoped to its RPC connection; disconnect removes the report.
+ */
+export interface TuiPresenceParams {
+  visible: boolean;
+  focusedAgentId?: AgentId | null;
+}
 
 export interface AttachBeginParams {
   id: AgentId;
@@ -73,6 +104,7 @@ export interface DaemonInfo {
   daemonVersion: string;
   protocolVersion: number;
   capabilities?: string[];
+  notificationSettings?: NotificationSettings;
 }
 
 export interface SpawnSpec {

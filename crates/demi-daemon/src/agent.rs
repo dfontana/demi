@@ -1694,6 +1694,7 @@ impl Actor {
         publish: bool,
     ) {
         let reg = &self.d.reg;
+        let previous_status = self.status;
         let mut row = false;
         let r = match &event {
             AgentEvent::Update(u) => {
@@ -1734,6 +1735,11 @@ impl Actor {
         };
         if let Err(e) = r {
             eprintln!("demid: {}: {e}", self.id);
+        }
+        if live && publish {
+            self.d
+                .notifications
+                .observe(&self.d, &self.id, previous_status, &event);
         }
         self.cursor = Some(cursor);
         let env = EventEnvelope {

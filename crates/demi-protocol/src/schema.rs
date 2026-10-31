@@ -7,9 +7,10 @@ use crate::control::{
     AgentCommand, CompactParams, CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
 };
 use crate::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Disposition, Hello, IdParams, InterruptResult,
-    Notification, RequestsListParams, RespondParams, RpcRequest, RpcResponse, SendParams,
-    SpawnResult, StopParams, SubscribeParams, TranscriptResult,
+    AgentDetail, DaemonInfo, DaemonStatus, DesktopEnvironment, Disposition, Hello, IdParams,
+    InterruptResult, Notification, NotificationSettings, RequestsListParams, RespondParams,
+    RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
+    TranscriptResult, TuiPresenceParams,
 };
 use crate::delivery::{
     AgentResult, DeliveriesClaim, Delivery, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
@@ -27,6 +28,9 @@ use schemars::JsonSchema;
 #[serde(rename_all = "camelCase")]
 struct DemiProtocol {
     hello: Hello,
+    desktop_environment: DesktopEnvironment,
+    notification_settings: NotificationSettings,
+    tui_presence_params: TuiPresenceParams,
     attach_begin_params: AttachBeginParams,
     attach_end_params: AttachEndParams,
     attach_result: AttachResult,

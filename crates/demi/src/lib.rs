@@ -31,7 +31,9 @@ use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
-use demi_protocol::daemon::{AgentDetail, InterruptResult, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{
+    AgentDetail, InterruptResult, Notification, SendMode, StopMode, TuiPresenceParams,
+};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -145,6 +147,9 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
+    /// Internal desktop notification helper, launched with the TUI's session environment.
+    #[command(name = "__notify", hide = true)]
+    Notify { summary: String, body: String },
 }
 
 #[derive(Args)]
@@ -231,6 +236,13 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Daemon {
             action: Some(action),
         }) => daemon(paths, action),
+        Some(Cmd::Notify { summary, body }) => notify_rust::Notification::new()
+            .appname("demi")
+            .summary(&summary)
+            .body(&body)
+            .show()
+            .map(|_| ())
+            .map_err(|e| format!("show desktop notification: {e}")),
         Some(Cmd::Attach {
             agent,
             force,
@@ -261,6 +273,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
 struct TuiHost {
     paths: Paths,
     client: Option<Client>,
+    presence: Option<TuiPresenceParams>,
 }
 
 impl TuiHost {
@@ -268,12 +281,17 @@ impl TuiHost {
         Self {
             paths,
             client: None,
+            presence: None,
         }
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         if self.client.is_none() {
-            self.client = Some(Client::connect(&self.paths)?);
+            let mut client = Client::connect_tui(&self.paths)?;
+            if let Some(presence) = &self.presence {
+                client.call("tui.presence", json!(presence))?;
+            }
+            self.client = Some(client);
         }
         let result = self
             .client
@@ -303,7 +321,7 @@ impl demi_tui::Host for TuiHost {
         &mut self,
         since: BTreeMap<AgentId, Cursor>,
     ) -> Result<Box<dyn demi_tui::Subscription>> {
-        let mut client = Client::connect(&self.paths)?;
+        let mut client = Client::connect_tui(&self.paths)?;
         client.call("events.subscribe", json!({"since": since}))?;
         Ok(Box::new(Subscription(client)))
     }
@@ -313,7 +331,16 @@ impl demi_tui::Host for TuiHost {
             .map_err(|e| format!("decode agent rows: {e}"))?;
         let requests = serde_json::from_value(self.rpc("requests.list", json!({}))?)
             .map_err(|e| format!("decode inbox: {e}"))?;
-        Ok(demi_tui::Snapshot { agents, requests })
+        let notification_settings = self
+            .client
+            .as_ref()
+            .expect("RPC connected")
+            .notification_settings();
+        Ok(demi_tui::Snapshot {
+            agents,
+            requests,
+            notification_settings,
+        })
     }
 
     fn transcript(
@@ -360,6 +387,11 @@ impl demi_tui::Host for TuiHost {
     fn action(&mut self, action: demi_tui::HostAction) -> Result<Box<dyn demi_tui::ActionJob>> {
         let demi_tui::HostAction::Attach(id) = action;
         Ok(Box::new(attach::TuiAttach::new(self.paths.clone(), id)))
+    }
+
+    fn presence(&mut self, presence: TuiPresenceParams) -> Result<()> {
+        self.presence = Some(presence.clone());
+        self.rpc("tui.presence", json!(presence)).map(drop)
     }
 }
 
@@ -462,6 +494,9 @@ fn lifecycle(l: &Lifecycle) -> String {
 
 fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Notify { .. } => {
+            return Err("internal notification helper must not use the daemon client".into());
+        }
         Cmd::Dispatch(d) => {
             let cwd = match d.cwd {
                 Some(p) => {

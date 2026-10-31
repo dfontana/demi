@@ -50,6 +50,8 @@ pub struct Config {
     pub logs: crate::config::Logs,
     pub max_depth: u8,
     pub rate_limit: crate::config::RateLimit,
+    pub notify: demi_protocol::daemon::NotificationSettings,
+    pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub profiles: crate::profiles::ProfileStore,
     pub profile_defaults: crate::config::ProfileDefaults,
@@ -80,7 +82,7 @@ impl Config {
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
-            exec: vec![exe, "attach-exec".into()],
+            exec: vec![exe.clone(), "attach-exec".into()],
             harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
@@ -88,6 +90,8 @@ impl Config {
             logs: settings.logs,
             max_depth: settings.limits.max_depth,
             rate_limit: settings.rate_limit,
+            notify: settings.notify,
+            desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             profiles,
             profile_defaults: settings.profile_defaults,
@@ -101,6 +105,7 @@ pub struct Daemon {
     pub cfg: Config,
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
+    pub notifications: crate::notifications::NotificationService,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub(crate) admission: Mutex<()>,
     pub started: Instant,
@@ -639,10 +644,15 @@ pub fn run(cfg: Config) -> Result<()> {
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(ctx("chmod demid.sock"))?;
         let reg = Registry::open(&cfg.paths.db())?;
+        let notifications = crate::notifications::NotificationService::new(
+            cfg.notify,
+            cfg.desktop_notify_command.clone(),
+        );
         let d = Arc::new(Daemon {
             cfg,
             reg,
             bus: broadcast::channel(4096).0,
+            notifications,
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             started: Instant::now(),
@@ -759,6 +769,8 @@ mod history_tests {
                 logs: crate::config::Logs::default(),
                 max_depth: crate::config::Limits::default().max_depth,
                 rate_limit: crate::config::RateLimit::default(),
+                notify: demi_protocol::daemon::NotificationSettings::default(),
+                desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 profiles: crate::profiles::ProfileStore::new(dir.join("pi-agent/agents")),
                 profile_defaults: crate::config::ProfileDefaults::default(),
@@ -766,6 +778,10 @@ mod history_tests {
                 writers_per_repo: 3,
             },
             bus: broadcast::channel(16).0,
+            notifications: crate::notifications::NotificationService::new(
+                demi_protocol::daemon::NotificationSettings::default(),
+                vec![],
+            ),
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             started: Instant::now(),

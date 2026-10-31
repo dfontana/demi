@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use demi_protocol::agent::{HarnessId, McpSel};
+use demi_protocol::daemon::NotificationSettings;
 use demi_protocol::profile::ProfileWorkspace;
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 use serde::Deserialize;
@@ -76,6 +77,7 @@ pub struct Settings {
     pub logs: Logs,
     pub limits: Limits,
     pub rate_limit: RateLimit,
+    pub notify: NotificationSettings,
     pub profile_defaults: ProfileDefaults,
 }
 
@@ -112,6 +114,8 @@ struct FileConfig {
     limits: Limits,
     rate_limit: RateLimit,
     #[serde(default)]
+    notify: NotificationSettings,
+    #[serde(default)]
     profiles: RawProfiles,
 }
 
@@ -147,6 +151,7 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         logs: parsed.logs,
         limits: parsed.limits,
         rate_limit: parsed.rate_limit,
+        notify: parsed.notify,
         profile_defaults,
     })
 }
@@ -218,6 +223,7 @@ mod tests {
             ["429", "rate limit", "usage limit", "quota"]
         );
         assert!(defaults.profile_defaults.model.is_none());
+        assert_eq!(defaults.notify, NotificationSettings::default());
         assert_eq!(defaults.limits.max_running.get(), 8);
         assert_eq!(defaults.limits.writers_per_repo.get(), 3);
         for (text, days, depth) in [
@@ -231,6 +237,8 @@ mod tests {
             let settings = read_settings(&path).unwrap();
             assert_eq!(settings.logs.retention_days, days);
             assert_eq!(settings.limits.max_depth, depth);
+            assert!(settings.notify.desktop);
+            assert!(settings.notify.bell);
         }
         std::fs::write(
             &path,
@@ -263,6 +271,10 @@ mod tests {
             settings.profile_defaults.mcp,
             Some(McpSel::Names(vec!["linear".into()]))
         );
+        std::fs::write(&path, "[notify]\ndesktop = false\nbell = true").unwrap();
+        let settings = read_settings(&path).unwrap();
+        assert!(!settings.notify.desktop);
+        assert!(settings.notify.bell);
         std::fs::write(&path, "[limits]\nmax_running = 2\nwriters_per_repo = 1").unwrap();
         let settings = read_settings(&path).unwrap();
         assert_eq!(settings.limits.max_running.get(), 2);
@@ -281,6 +293,8 @@ mod tests {
             "[limits]\nwriters_per_repo = 0",
             "[limits]\nwriters_per_repo = 'three'",
             "[limits]\nunknown = 8",
+            "[notify]\ndesktop = 'yes'",
+            "[notify]\nunknown = true",
             "not toml",
         ] {
             std::fs::write(&path, text).unwrap();

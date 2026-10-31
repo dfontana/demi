@@ -297,6 +297,7 @@ def wait_exit():
             attrs = termios.tcgetattr(fd)
             assert attrs[3] & termios.ICANON and attrs[3] & termios.ECHO
             assert b'\x1b[?2004l' in buf and b'\x1b[?1049l' in buf
+            assert b'\x1b]2;\x1b\\' in buf, 'terminal title was not restored'
             assert b'\x1b[?1049l\x1b[2J' not in buf, 'normal screen was erased'
             return
         collect(.02)
@@ -309,7 +310,14 @@ try:
         wait_exit()
     else:
         wait_for(lambda: shown('w1') and calls.count('transcript.get')>=1)
-        if mode == 'snapshot-race':
+        if mode == 'kitty':
+            wait_for(lambda: b'\x1b]2;demi (0)\x1b\\' in buf)
+            open_request(text_request('K', 'w2'))
+            wait_for(lambda: b'\x1b]2;demi (1)\x1b\\' in buf)
+            close_request(next(request for request in requests if request['id'] == 'K'))
+            wait_for(lambda: b'\x1b]2;demi (0)\x1b\\' in buf)
+            quit_ui()
+        elif mode == 'snapshot-race':
             wait_for(lambda: shown('thinking'))
             assert len(requests)==1 and requests[0]['id']=='R', (requests,screen.text())
             key(b'r')
@@ -422,11 +430,14 @@ try:
         elif mode == 'bell':
             assert shown('? help · q quit'), screen.text()
             open_request(text_request('A','w1'))
+            collect(.3)
+            assert buf.count(b'\x07')==0, 'focused agent should not ring in the visible TUI'
+            open_request(text_request('B','w2'))
             wait_for(lambda: buf.count(b'\x07')==1)
             collect(.8)
             assert calls.count('requests.list') == 1, calls
             assert buf.count(b'\x07')==1, 'rang again for the same question'
-            open_request(text_request('B','w2'))
+            open_request(text_request('C','w2'))
             wait_for(lambda: buf.count(b'\x07')==2)
             key(b'?')
             wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
@@ -525,6 +536,11 @@ auto-update-stale = false
 #[test]
 fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     adversarial_pty("bell");
+}
+
+#[test]
+fn kitty_title_tracks_open_requests_and_is_cleared_on_exit() {
+    adversarial_pty("kitty");
 }
 
 #[test]
