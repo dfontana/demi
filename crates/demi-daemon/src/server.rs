@@ -10,13 +10,15 @@ use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::daemon::{
     AgentDetail, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult, Notification,
-    RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams,
+    RequestsListParams, RespondParams, RpcError, RpcRequest, RpcResponse, SendParams, StopParams,
+    SubscribeParams,
 };
 use demi_protocol::delivery::{
     DeliveriesClaim, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
 };
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
+use demi_protocol::interaction::RequestsAckParams;
 use demi_protocol::meta::Origin;
 use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use serde::Serialize;
@@ -116,7 +118,12 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         tokio::select! {
             read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
             Some(batch) = bridge_rx.recv() => {
-                let push = json!({"jsonrpc":"2.0", "method":"deliveries.claim", "params": DeliveriesClaim { deliveries: batch.deliveries.clone() }});
+                let push = match &batch {
+                    crate::delivery::BridgeBatch::Deliveries { deliveries, .. } =>
+                        json!({"jsonrpc":"2.0", "method":"deliveries.claim", "params": DeliveriesClaim { deliveries: deliveries.clone() }}),
+                    crate::delivery::BridgeBatch::Requests { requests, .. } =>
+                        json!({"jsonrpc":"2.0", "method":"requests.claim", "params": demi_protocol::interaction::RequestsClaim { requests: requests.clone() }}),
+                };
                 if out.send(push.to_string().into()).await.is_err() { break }
                 bridge_acks.push(batch);
                 continue;
@@ -201,13 +208,45 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     if registration.is_none() {
                         return Err(refused("only a live bridge may acknowledge deliveries"));
                     }
-                    let Some(i) = bridge_acks.iter().position(|b| {
-                        b.deliveries.len() == p.ids.len()
-                            && b.deliveries.iter().all(|v| p.ids.contains(&v.id))
+                    let Some(i) = bridge_acks.iter().position(|b| match b {
+                        crate::delivery::BridgeBatch::Deliveries { deliveries, .. } => {
+                            deliveries.len() == p.ids.len()
+                                && deliveries.iter().all(|v| p.ids.contains(&v.id))
+                        }
+                        crate::delivery::BridgeBatch::Requests { .. } => false,
                     }) else {
                         return Err(refused("unknown delivery batch"));
                     };
-                    let _ = bridge_acks.swap_remove(i).accepted.send(());
+                    if let crate::delivery::BridgeBatch::Deliveries { accepted, .. } =
+                        bridge_acks.swap_remove(i)
+                    {
+                        let _ = accepted.send(());
+                    }
+                    Ok(json!({}))
+                });
+                if let Some(id) = id {
+                    let _ = out.send(response(id, result).into()).await;
+                }
+            }
+            "requests.ack" => {
+                let result = params::<RequestsAckParams>(req.params).and_then(|p| {
+                    if registration.is_none() {
+                        return Err(refused("only a live bridge may acknowledge requests"));
+                    }
+                    let Some(i) = bridge_acks.iter().position(|b| match b {
+                        crate::delivery::BridgeBatch::Requests { requests, .. } => {
+                            requests.len() == p.ids.len()
+                                && requests.iter().all(|v| p.ids.contains(&v.request.id))
+                        }
+                        crate::delivery::BridgeBatch::Deliveries { .. } => false,
+                    }) else {
+                        return Err(refused("unknown request batch"));
+                    };
+                    if let crate::delivery::BridgeBatch::Requests { accepted, .. } =
+                        bridge_acks.swap_remove(i)
+                    {
+                        let _ = accepted.send(());
+                    }
                     Ok(json!({}))
                 });
                 if let Some(id) = id {
@@ -365,9 +404,11 @@ async fn forward(
             }
             Notification::Row(r) => wanted(&r.id),
             Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
-            // Deliveries go only to their agent's bridge (M2-05), never to
-            // event subscribers.
-            Notification::Lagged | Notification::DeliveriesClaim(_) => false,
+            // Bridge claims go only to the target agent's bridge, never to
+            // ordinary event subscribers.
+            Notification::Lagged
+            | Notification::DeliveriesClaim(_)
+            | Notification::RequestsClaim(_) => false,
         };
         if forward && !send(&n) {
             return;
@@ -415,6 +456,34 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Option<AgentI
         serde_json::to_value(result).expect("hello result serializes"),
         h.agent_id,
     ))
+}
+
+fn is_in_subtree(
+    d: &Daemon,
+    root: &AgentId,
+    target: &AgentId,
+    include_root: bool,
+) -> std::result::Result<bool, RpcError> {
+    let target_agent = d.reg.agent(target).map_err(refused)?;
+    if include_root && root == target {
+        return Ok(target_agent.is_some());
+    }
+    let mut current = target_agent.and_then(|agent| agent.parent_id);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = current {
+        if &id == root {
+            return Ok(true);
+        }
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        current = d
+            .reg
+            .agent(&id)
+            .map_err(refused)?
+            .and_then(|agent| agent.parent_id);
+    }
+    Ok(false)
 }
 
 fn caller_origin(
@@ -640,8 +709,52 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             .map_err(refused)?)
         }
         "requests.list" => {
-            let id = p.get("agentId").and_then(Value::as_str).map(AgentId::from);
-            ok(d.reg.open_requests(id.as_ref()).map_err(refused)?)
+            let p: RequestsListParams = params(p)?;
+            let (root, subtree, exclude_root) = match (&caller_id, p.agent_id) {
+                (Some(caller), Some(agent_id)) => {
+                    if !is_in_subtree(d, caller, &agent_id, false)? {
+                        return Err(refused("requests are outside the caller's subtree"));
+                    }
+                    (Some(agent_id), p.subtree, false)
+                }
+                (Some(caller), None) => (Some(caller.clone()), true, true),
+                (None, Some(agent_id)) => (Some(agent_id), p.subtree, false),
+                (None, None) => (None, false, false),
+            };
+            let requests = if let Some(root) = root {
+                let ids: Vec<_> = if subtree {
+                    d.reg
+                        .agents()
+                        .map_err(refused)?
+                        .into_iter()
+                        .filter_map(|agent| {
+                            if exclude_root && agent.id == root {
+                                return None;
+                            }
+                            match is_in_subtree(d, &root, &agent.id, true) {
+                                Ok(true) => Some(Ok(agent.id)),
+                                Ok(false) => None,
+                                Err(error) => Some(Err(error)),
+                            }
+                        })
+                        .collect::<std::result::Result<_, _>>()?
+                } else {
+                    vec![root]
+                };
+                let mut requests = Vec::new();
+                for id in ids {
+                    requests.extend(d.reg.open_requests(Some(&id)).map_err(refused)?);
+                }
+                requests.sort_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                requests
+            } else {
+                d.reg.open_requests(None).map_err(refused)?
+            };
+            ok(requests)
         }
         "requests.respond" => {
             let p: RespondParams = params(p)?;
@@ -650,11 +763,20 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .request(&p.request_id)
                 .map_err(refused)?
                 .ok_or_else(|| refused(format!("unknown request {}", p.request_id)))?;
+            if let Some(caller) = caller_id.as_ref()
+                && !is_in_subtree(d, caller, &req.agent_id, false)?
+            {
+                return Err(refused("request is outside the caller's subtree"));
+            }
+            if state == "answered" || state == "answering" {
+                return Err(refused("already answered"));
+            }
             if state != "open" {
                 return Err(refused(format!("request is {state}")));
             }
-            let (native_id, response) = (req.native_id, p.response);
+            let (request_id, native_id, response) = (p.request_id, req.native_id, p.response);
             ask(d, &req.agent_id, |reply| Cmd::Respond {
+                request_id,
                 native_id,
                 response,
                 reply,

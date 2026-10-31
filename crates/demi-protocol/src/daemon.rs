@@ -11,7 +11,7 @@ use crate::agent::AgentRow;
 use crate::delivery::DeliveriesClaim;
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::ids::{AgentId, Cursor, RequestId};
-use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::interaction::{InteractionRequest, InteractionResponse, RequestsClaim};
 use crate::meta::Origin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -114,6 +114,10 @@ pub enum Notification {
     /// injects them into its Pi session, then calls `deliveries.ack`.
     #[serde(rename = "deliveries.claim")]
     DeliveriesClaim(DeliveriesClaim),
+    /// Open descendant requests for an attached parent's bridge (M2-07).
+    /// The bridge acknowledges only after Pi processes the custom message.
+    #[serde(rename = "requests.claim")]
+    RequestsClaim(RequestsClaim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

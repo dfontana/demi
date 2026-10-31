@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createBridgeClient, type BridgeClient } from "./client.ts";
 import { registerDemiTools, type SchemaBuilder } from "./tools.ts";
 import { registerDeliveryPush } from "./delivery.ts";
+import { registerRequestPush } from "./requests.ts";
 
 export interface BridgeEnvironment {
   DEMI_AGENT_ID?: string;
@@ -71,6 +72,7 @@ export async function registerDemiExtension(
   const builder = typebox ?? (await import("typebox")).Type;
   registerDemiTools(pi, client, builder);
   registerDeliveryPush(pi, client);
+  registerRequestPush(pi, client);
   return client;
 }
 

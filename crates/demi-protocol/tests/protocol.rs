@@ -1,7 +1,9 @@
 use demi_protocol::agent::{Lifecycle, StopReason, UsageSnapshot};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::Timestamp;
-use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::interaction::{
+    InteractionRequest, InteractionResponse, RequestBody, RequestsAckParams,
+};
 use demi_protocol::meta::{DemiMeta, Origin};
 use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use demi_protocol::{acp, schema};
@@ -339,6 +341,20 @@ fn wait_result_and_delivery_shapes() {
     };
     assert_eq!(claim.deliveries[0].parent_id, Some("01JDIRECTOR".into()));
     assert!(claim.deliveries[0].truncated);
+
+    let request = json!({
+        "id":"r1", "agentId":"01JWORKER", "createdAt":5, "nativeId":"ui-1",
+        "body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s1",
+            "message":"Choose", "requestedSchema":{"type":"object","properties":{"answer":{"type":"string"}}}}}
+    });
+    let request_push: Notification = round_trip(json!({
+        "method":"requests.claim", "params":{"requests":[{"request":request,"agentName":"w1"}]}
+    }));
+    let Notification::RequestsClaim(claim) = request_push else {
+        panic!("expected a requests.claim push");
+    };
+    assert_eq!(claim.requests[0].request.agent_id, "01JWORKER".into());
+    round_trip::<RequestsAckParams>(json!({"ids":["r1"]}));
     round_trip::<DeliveryAckParams>(json!({"ids": ["01JD1"]}));
 }
 

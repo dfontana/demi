@@ -13,7 +13,7 @@ use demi_protocol::daemon::StopMode;
 use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
-use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
+use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS requests(
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, launch_n INTEGER NOT NULL,
   native_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS request_routes(
+  request_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS deliveries(
   id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, parent_id TEXT,
   turn INTEGER NOT NULL, launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
@@ -197,6 +199,12 @@ impl Registry {
         )
         .map_err(ctx("pragmas"))?;
         conn.execute_batch(DDL).map_err(ctx("schema"))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO request_routes(request_id, state)
+             SELECT id, 'pending' FROM requests WHERE state = 'open'",
+            [],
+        )
+        .map_err(ctx("request routes"))?;
         Ok(conn)
     }
 
@@ -501,7 +509,7 @@ impl Registry {
     pub fn expire_requests(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state = 'open'",
+                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state IN ('open', 'answering')",
                 [&id.0],
             )
             .map(drop)
@@ -512,6 +520,11 @@ impl Registry {
     pub fn remove_agent(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM request_routes WHERE request_id IN
+                 (SELECT id FROM requests WHERE agent_id = ?1)",
+                [&id.0],
+            )?;
             for table in ["requests", "attach_leases", "launches"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
@@ -641,7 +654,8 @@ impl Registry {
     /// Records an open request; replaying the same request is a no-op.
     pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<()> {
         self.with(|c| {
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
                 "INSERT OR IGNORE INTO requests(id, agent_id, launch_n, native_id, payload, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
                 params![
@@ -652,6 +666,34 @@ impl Registry {
                     to_json(req),
                     req.created_at.0 as i64
                 ],
+            )?;
+            // Replayed open events keep their original route state; only a
+            // request without a route record gets one pending parent delivery.
+            tx.execute(
+                "INSERT OR IGNORE INTO request_routes(request_id, state) VALUES (?1, 'pending')",
+                [&req.id.0],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Atomically reserves an open request for the first answer. The actor
+    /// commits/reverts this intent around its serialized harness write.
+    pub fn claim_request_answer(&self, id: &RequestId) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = 'answering' WHERE id = ?1 AND state = 'open'",
+                [&id.0],
+            )
+            .map(|changed| changed == 1)
+        })
+    }
+
+    pub fn finish_request_answer(&self, id: &RequestId, accepted: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'answering'",
+                params![if accepted { "answered" } else { "open" }, id.0],
             )
             .map(drop)
         })
@@ -660,8 +702,9 @@ impl Registry {
     pub fn close_request(&self, id: &RequestId, outcome: CloseOutcome) -> Result<()> {
         self.with(|c| {
             c.execute(
-                // Only an open request closes: an answer is never overwritten.
-                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'open'",
+                // A request can be answered just before Pi reports its close.
+                // Keep first-answer state and never overwrite a later outcome.
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state IN ('open', 'answering')",
                 params![to_json(&outcome).trim_matches('"'), id.0],
             )
             .map(drop)
@@ -690,6 +733,45 @@ impl Registry {
                 from_json(&r.get::<_, String>(0)?)
             })?
             .collect()
+        })
+    }
+
+    /// Open requests awaiting their one parent push, paired with the direct
+    /// parent's id. A human-parented request remains inbox-only.
+    pub fn pending_request_routes(&self) -> Result<Vec<(AgentId, RoutedRequest)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT parent.id, req.payload, worker.name
+                 FROM request_routes route
+                 JOIN requests req ON req.id = route.request_id
+                 JOIN agents worker ON worker.id = req.agent_id
+                 JOIN agents parent ON parent.id = worker.parent_id
+                 WHERE route.state = 'pending' AND req.state = 'open'
+                 ORDER BY req.created_at, req.id",
+            )?;
+            st.query_map([], |r| {
+                Ok((
+                    AgentId(r.get(0)?),
+                    RoutedRequest {
+                        request: from_json(&r.get::<_, String>(1)?)?,
+                        agent_name: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+    }
+
+    pub fn mark_request_routes_delivered(&self, ids: &[RequestId]) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE request_routes SET state = 'delivered' WHERE request_id = ?1 AND state = 'pending'",
+                    [&id.0],
+                )?;
+            }
+            tx.commit()
         })
     }
 

@@ -1974,6 +1974,25 @@ export interface ElicitationAcceptAction {
   content?: { [key: string]: ElicitationContentValue } | null;
 }
 
+/**
+ * An open request offered to the agent's parent. The owner's inbox continues
+ * to read the underlying `InteractionRequest` rows independently.
+ */
+export interface RoutedRequest {
+  request: InteractionRequest;
+  agentName: string;
+}
+
+/** `requests.claim`: routed questions for an attached parent's bridge. */
+export interface RequestsClaim {
+  requests: RoutedRequest[];
+}
+
+/** `requests.ack`: requests handed to Pi in one accepted custom message. */
+export interface RequestsAckParams {
+  ids: RequestId[];
+}
+
 /** A JSON-RPC request; without `id` it is a notification. */
 export interface RpcRequest {
   jsonrpc: string;
@@ -2019,7 +2038,12 @@ export type Notification =
    * connection whose `hello` was `bridge` with that `agentId`. The bridge
    * injects them into its Pi session, then calls `deliveries.ack`.
    */
-  | { method: "deliveries.claim"; params: DeliveriesClaim };
+  | { method: "deliveries.claim"; params: DeliveriesClaim }
+  /**
+   * Open descendant requests for an attached parent's bridge (M2-07).
+   * The bridge acknowledges only after Pi processes the custom message.
+   */
+  | { method: "requests.claim"; params: RequestsClaim };
 
 export interface IdParams {
   id: AgentId;

@@ -750,6 +750,16 @@ fn delivery_claim(c: &mut Client) -> Value {
         }
     }
 }
+fn request_claim(c: &mut Client) -> Value {
+    loop {
+        let mut line = String::new();
+        assert!(c.r.read_line(&mut line).unwrap() > 0);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["method"] == "requests.claim" {
+            return value["params"]["requests"].clone();
+        }
+    }
+}
 
 #[test]
 fn attached_result_without_bridge_waits_until_lease_returns() {
@@ -830,6 +840,96 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         !c.messages(&parent).contains("<agent-result"),
         "acked bridge batch must not be pushed headlessly again"
     );
+}
+
+#[test]
+fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = c.ok(
+        "agents.spawn",
+        json!({"role":"director", "name":"director", "task":"seed director", "cwd":w.path("work")}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&parent);
+    let mut bridge = delivery_bridge(&w, &parent);
+    c.begin(&parent, false);
+
+    let task = format!(
+        "fake:{}",
+        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["red","blue"]}}],"reply":"thanks"})
+    );
+    let worker = bridge.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":task}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(wait(|| c.row(&worker)["status"] == "waiting_input"));
+
+    let batch = request_claim(&mut bridge);
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    assert_eq!(batch[0]["request"]["agentId"], worker);
+    assert_eq!(batch[0]["agentName"], "w1");
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1,
+        "the owner's inbox remains open while the parent receives its copy"
+    );
+    assert!(
+        c.call("requests.ack", json!({"ids":[batch[0]["request"]["id"]]}))
+            .is_err(),
+        "only the attached bridge may acknowledge"
+    );
+    drop(bridge);
+
+    let mut bridge = delivery_bridge(&w, &parent);
+    assert_eq!(
+        request_claim(&mut bridge),
+        batch,
+        "disconnect reoffers the pending request"
+    );
+    drop(bridge);
+
+    // Pending bridge claims are memory-reserved only. A daemon restart must
+    // reoffer the same still-open request until the bridge acknowledges it.
+    w.kill();
+    w.start();
+    let mut bridge = delivery_bridge(&w, &parent);
+    assert_eq!(
+        request_claim(&mut bridge),
+        batch,
+        "daemon restart reoffers the pending request"
+    );
+    let request_id = batch[0]["request"]["id"].clone();
+    bridge.ok("requests.ack", json!({"ids":[request_id]}));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(bridge);
+
+    w.kill();
+    w.start();
+    c = w.client();
+    let mut bridge = delivery_bridge(&w, &parent);
+    bridge
+        .r
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut line = String::new();
+    assert!(
+        bridge.r.read_line(&mut line).is_err(),
+        "an acknowledged request is not pushed again after daemon restart: {line}"
+    );
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    w.finish(&parent);
+    c.completed(&parent);
 }
 
 const PI: &str = r#"

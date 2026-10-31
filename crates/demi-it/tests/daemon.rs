@@ -279,6 +279,24 @@ fn ask(method: &str, extra: Value) -> String {
     )
 }
 
+fn spawn_director(c: &mut Client, w: &World, name: &str) -> String {
+    c.ok(
+        "agents.spawn",
+        json!({"role":"director", "name":name, "task":"seed director", "cwd":w.path("work")}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn request_pushes(c: &mut Client, id: &str) -> Vec<String> {
+    c.messages(id)
+        .into_iter()
+        .filter(|(kind, text)| kind == "user_message_chunk" && text.starts_with("<agent-request"))
+        .map(|(_, text)| text)
+        .collect()
+}
+
 fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) -> String {
     let script = w.path(&format!("{name}.jsonl"));
     fs::write(&script, format!("{turn}\n")).unwrap();
@@ -620,6 +638,285 @@ fn requests_survive_restart_and_answers_stay_answered() {
     c.idle(&id);
     assert_eq!(c.ok("requests.list", json!({})), json!([]));
     assert_eq!(c.row(&id)["openRequests"], 0);
+}
+
+#[test]
+fn pending_parent_request_route_survives_daemon_restart() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    c.ok("agents.stop", json!({"id":parent,"mode":"kill"}));
+    c.until(&parent, "stopped director", |r| {
+        r["lifecycle"]["state"] == "stopped"
+    });
+
+    // A stopped parent cannot accept the route yet, leaving it persisted as
+    // pending while the child asks its question.
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    assert!(request_pushes(&mut c, &parent).is_empty());
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+
+    w.kill_daemon();
+    w.start();
+    c = w.client();
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "stopped");
+
+    c.ok("agents.resume", json!({"id":parent}));
+    c.idle(&parent);
+    assert!(
+        wait(|| request_pushes(&mut c, &parent).len() == 1),
+        "the persisted pending route is delivered when the parent returns"
+    );
+}
+
+#[test]
+fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+
+    let request = loop {
+        let requests = c.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request.clone();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let request_id = request["id"].as_str().unwrap().to_owned();
+    assert_eq!(request["agentId"], worker);
+    assert_eq!(
+        director.ok("requests.list", json!({}))[0]["id"],
+        request_id,
+        "the child request is visible in the parent's native inbox"
+    );
+    assert!(
+        wait(|| request_pushes(&mut c, &parent)
+            .iter()
+            .any(|text| text.contains(&request_id))),
+        "the director did not receive the routed request"
+    );
+    c.idle(&parent);
+    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
+
+    // A daemon restart replays the child's open request but must not re-push
+    // a route already accepted by the fake director.
+    w.kill_daemon();
+    w.start();
+    c = w.client();
+    c.idle(&parent);
+    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+
+    let mut director = w.agent_client(&parent);
+    let answer =
+        json!({"kind":"elicitation", "response":{"action":"accept", "content":{"answer":"red"}}});
+    director.ok(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    c.idle(&worker);
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+    let late = c.call(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    assert_eq!(late.unwrap_err()["message"], "already answered");
+}
+
+#[test]
+fn owner_answer_wins_over_parent_answer() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let parent = spawn_director(&mut owner, &w, "director");
+    owner.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    owner.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let request_id = loop {
+        let requests = owner.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request["id"].as_str().unwrap().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(wait(|| request_pushes(&mut owner, &parent)
+        .iter()
+        .any(|text| text.contains(&request_id))));
+
+    let answer =
+        json!({"kind":"elicitation", "response":{"action":"accept", "content":{"answer":"blue"}}});
+    owner.ok(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    let late = director.call(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    assert_eq!(late.unwrap_err()["message"], "already answered");
+    owner.idle(&worker);
+    assert_eq!(owner.ok("requests.list", json!({})), json!([]));
+}
+
+#[test]
+fn concurrent_owner_and_parent_answers_are_serialized_first_wins() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let request_id = loop {
+        let requests = c.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request["id"].as_str().unwrap().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(wait(|| request_pushes(&mut c, &parent)
+        .iter()
+        .any(|text| text.contains(&request_id))));
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let owner_barrier = barrier.clone();
+    let owner_id = request_id.clone();
+    let mut owner_client = w.client();
+    let owner_join = std::thread::spawn(move || {
+        owner_barrier.wait();
+        owner_client.call(
+            "requests.respond",
+            json!({"requestId":owner_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"red"}}}}),
+        )
+    });
+    let parent_barrier = barrier.clone();
+    let parent_id = request_id.clone();
+    let mut parent_client = w.agent_client(&parent);
+    let parent_join = std::thread::spawn(move || {
+        parent_barrier.wait();
+        parent_client.call(
+            "requests.respond",
+            json!({"requestId":parent_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"blue"}}}}),
+        )
+    });
+    let results = [owner_join.join().unwrap(), parent_join.join().unwrap()];
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    let refused: Vec<_> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["message"], "already answered");
+    c.idle(&worker);
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+}
+
+#[test]
+fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let director_a = spawn_director(&mut owner, &w, "director-a");
+    let director_b = spawn_director(&mut owner, &w, "director-b");
+    owner.idle(&director_a);
+    owner.idle(&director_b);
+
+    let mut a = w.agent_client(&director_a);
+    let child = a.spawn(&w.path("work"), &ask("select", json!({})));
+    owner.until(&child, "child question", |r| r["status"] == "waiting_input");
+    let mut child_client = w.agent_client(&child);
+    let grandchild = child_client.spawn(&w.path("work"), &ask("confirm", json!({})));
+    owner.until(&grandchild, "grandchild question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let mut b = w.agent_client(&director_b);
+    let unrelated = b.spawn(&w.path("work"), &ask("input", json!({})));
+    owner.until(&unrelated, "unrelated question", |r| {
+        r["status"] == "waiting_input"
+    });
+
+    assert_eq!(
+        a.ok("requests.list", json!({})).as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        a.ok("requests.list", json!({"agentId":child,"subtree":true}))
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let outside = a.call("requests.list", json!({"agentId":unrelated}));
+    assert!(
+        outside.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the caller's subtree")
+    );
+    let outside_answer = a.call(
+        "requests.respond",
+        json!({"requestId":owner.ok("requests.list", json!({"agentId":unrelated}))[0]["id"],"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"no"}}}}),
+    );
+    assert!(
+        outside_answer.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the caller's subtree")
+    );
+    assert_eq!(
+        b.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        owner
+            .ok("requests.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        owner
+            .ok("requests.list", json!({"agentId":unrelated}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "a same-user human can inspect any agent's request"
+    );
 }
 
 #[test]

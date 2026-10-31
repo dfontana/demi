@@ -40,6 +40,15 @@
     "interactionResponse": {
       "$ref": "#/$defs/InteractionResponse"
     },
+    "routedRequest": {
+      "$ref": "#/$defs/RoutedRequest"
+    },
+    "requestsClaim": {
+      "$ref": "#/$defs/RequestsClaim"
+    },
+    "requestsAckParams": {
+      "$ref": "#/$defs/RequestsAckParams"
+    },
     "rpcRequest": {
       "$ref": "#/$defs/RpcRequest"
     },
@@ -165,6 +174,9 @@
     "transcriptEntry",
     "interactionRequest",
     "interactionResponse",
+    "routedRequest",
+    "requestsClaim",
+    "requestsAckParams",
     "rpcRequest",
     "rpcResponse",
     "notification",
@@ -4649,6 +4661,52 @@
         }
       }
     },
+    "RoutedRequest": {
+      "description": "An open request offered to the agent's parent. The owner's inbox continues\nto read the underlying `InteractionRequest` rows independently.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/InteractionRequest"
+        },
+        "agentName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request",
+        "agentName"
+      ]
+    },
+    "RequestsClaim": {
+      "description": "`requests.claim`: routed questions for an attached parent's bridge.",
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoutedRequest"
+          }
+        }
+      },
+      "required": [
+        "requests"
+      ]
+    },
+    "RequestsAckParams": {
+      "description": "`requests.ack`: requests handed to Pi in one accepted custom message.",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          }
+        }
+      },
+      "required": [
+        "ids"
+      ]
+    },
     "RpcRequest": {
       "description": "A JSON-RPC request; without `id` it is a notification.",
       "type": "object",
@@ -4802,6 +4860,23 @@
             },
             "params": {
               "$ref": "#/$defs/DeliveriesClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "Open descendant requests for an attached parent's bridge (M2-07).\nThe bridge acknowledges only after Pi processes the custom message.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "requests.claim"
+            },
+            "params": {
+              "$ref": "#/$defs/RequestsClaim"
             }
           },
           "required": [

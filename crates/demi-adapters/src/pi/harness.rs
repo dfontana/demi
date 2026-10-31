@@ -13,8 +13,9 @@ use crate::command::AgentCommand;
 use crate::driver::{Driver, Harness, Idle, Launch, Output};
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 6] =
-    ["dispatch", "send", "agents", "stop", "wait", "result"];
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 8] = [
+    "dispatch", "send", "agents", "stop", "wait", "result", "inbox", "answer",
+];
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
@@ -323,7 +324,7 @@ mod tests {
             "--model".into(),
             "m".into(),
             "--tools".into(),
-            "read,edit,dispatch,send,agents,stop,wait,result".into()
+            "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer".into()
         ]));
         let extension = argv
             .windows(2)
@@ -340,7 +341,7 @@ mod tests {
         let attached_allowlist = h.argv(&launch(false, Some("read"))).unwrap();
         assert!(attached_allowlist.ends_with(&[
             "--tools".into(),
-            "read,dispatch,send,agents,stop,wait,result".into()
+            "read,dispatch,send,agents,stop,wait,result,inbox,answer".into()
         ]));
         let attached_extension = attached
             .windows(2)
@@ -355,7 +356,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop,wait,result"
+            "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");

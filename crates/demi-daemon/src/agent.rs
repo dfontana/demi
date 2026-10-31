@@ -7,7 +7,7 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,6 +73,7 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<AttachStatus>>,
     },
     Respond {
+        request_id: demi_protocol::ids::RequestId,
         native_id: String,
         response: InteractionResponse,
         reply: oneshot::Sender<Result<()>>,
@@ -196,7 +197,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         ring: ring.clone(),
         status: RunStatus::Starting,
         stopping: None,
-        answered: HashSet::new(),
+        answer_receipts: HashMap::new(),
         want_stats: false,
         pending: VecDeque::new(),
         tick_for: None,
@@ -213,6 +214,11 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
     };
     tokio::spawn(actor.run(rx, boot));
     Handle { tx, ring }
+}
+
+struct AnswerReceipt {
+    request_id: demi_protocol::ids::RequestId,
+    reply: oneshot::Sender<Result<()>>,
 }
 
 struct Stopping {
@@ -252,8 +258,9 @@ struct Actor {
     ring: Arc<Mutex<Ring>>,
     status: RunStatus,
     stopping: Option<Stopping>,
-    /// Native ids answered but not yet read back from the log.
-    answered: HashSet<String>,
+    /// A successful shim write is the answer receipt; persist the state only
+    /// when that correlated write is accepted.
+    answer_receipts: HashMap<String, AnswerReceipt>,
     want_stats: bool,
     /// One entry per shim request awaiting its reply, in order: the native
     /// id for an answer's write, so a refused write un-answers it.
@@ -1109,27 +1116,45 @@ impl Actor {
                 let _ = reply.send(self.attach_release().await);
             }
             Cmd::Respond {
+                request_id,
                 native_id,
                 response,
                 reply,
             } => {
-                let r = if self.answered.contains(&native_id) {
-                    Err("already answered".into())
-                } else {
-                    let tag = Some(native_id.clone());
-                    self.write_tagged(
-                        AgentCommand::Respond {
-                            native_id: native_id.clone(),
-                            response,
-                        },
-                        tag,
-                    )
-                    .await
+                let claimed = match self.d.reg.claim_request_answer(&request_id) {
+                    Ok(claimed) => claimed,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
                 };
-                if r.is_ok() {
-                    self.answered.insert(native_id);
+                if !claimed {
+                    let _ = reply.send(Err("already answered".into()));
+                } else {
+                    let r = self
+                        .write_tagged(
+                            AgentCommand::Respond {
+                                native_id: native_id.clone(),
+                                response,
+                            },
+                            Some(native_id.clone()),
+                        )
+                        .await;
+                    match r {
+                        Ok(()) => {
+                            self.answer_receipts
+                                .insert(native_id, AnswerReceipt { request_id, reply });
+                        }
+                        Err(e) => {
+                            if let Err(rollback) =
+                                self.d.reg.finish_request_answer(&request_id, false)
+                            {
+                                eprintln!("demid: {}: answer rollback: {rollback}", self.id);
+                            }
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
-                let _ = reply.send(r);
             }
             Cmd::Stop { mode, reply } => self.stop(mode, reply).await,
             Cmd::Resume { reply } => {
@@ -1454,13 +1479,28 @@ impl Actor {
             ShimMsg::Record(r) => self.on_record(r).await,
             ShimMsg::Reply(v) => {
                 let tag = self.pending.pop_front().flatten();
-                if v["ok"] == false {
-                    eprintln!("demid: {}: shim refused: {v}", self.id);
-                    // The answer never reached the harness.
-                    if let Some(native) = tag {
-                        self.answered.remove(&native);
+                if let Some(native) = tag {
+                    if v["ok"] == false {
+                        eprintln!("demid: {}: shim refused: {v}", self.id);
+                        if let Some(receipt) = self.answer_receipts.remove(&native) {
+                            if let Err(e) =
+                                self.d.reg.finish_request_answer(&receipt.request_id, false)
+                            {
+                                eprintln!("demid: {}: answer rollback: {e}", self.id);
+                            }
+                            let _ = receipt.reply.send(Err("shim refused answer write".into()));
+                        }
                         if let Some(reply) = self.delivery_receipts.remove(&native) {
                             let _ = reply.send(Err("shim refused delivery write".into()));
+                        }
+                    } else if let Some(receipt) = self.answer_receipts.remove(&native) {
+                        match self.d.reg.finish_request_answer(&receipt.request_id, true) {
+                            Ok(()) => {
+                                let _ = receipt.reply.send(Ok(()));
+                            }
+                            Err(e) => {
+                                let _ = receipt.reply.send(Err(e));
+                            }
                         }
                     }
                 }
@@ -1704,9 +1744,6 @@ impl Actor {
                 request_id,
                 outcome,
             } => {
-                if let Some(native) = request_id.0.rsplit('/').next() {
-                    self.answered.remove(native);
-                }
                 row = true;
                 reg.close_request(request_id, *outcome)
             }
@@ -1734,6 +1771,11 @@ impl Actor {
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
         self.delivery_receipts.clear();
+        for (_, receipt) in self.answer_receipts.drain() {
+            let _ = receipt
+                .reply
+                .send(Err("agent exited before answer receipt".into()));
+        }
         for r in self.clearing.drain(..).flatten() {
             let _ = r.send(Ok(Vec::new()));
         }
@@ -1801,6 +1843,11 @@ impl Actor {
     async fn lost(&mut self) {
         self.conn = None;
         self.pending.clear();
+        for (_, receipt) in self.answer_receipts.drain() {
+            let _ = receipt
+                .reply
+                .send(Err("shim disconnected before answer receipt".into()));
+        }
         let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
         let sock = self
             .d

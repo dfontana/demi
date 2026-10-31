@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { BridgeClient, BridgeNotification } from "../src/client.ts";
+import { formatRequests, registerRequestPush } from "../src/requests.ts";
+import type { RoutedRequest } from "../src/protocol.ts";
+
+const request: RoutedRequest = {
+  agentName: "worker & one",
+  request: {
+    id: "request-1",
+    agentId: "agent-1",
+    createdAt: 1,
+    nativeId: "ui-1",
+    body: {
+      kind: "elicitation",
+      request: {
+        mode: "form",
+        sessionId: "session-1",
+        message: "Which <colour>?",
+        requestedSchema: {
+          type: "object",
+          properties: { answer: { type: "string", enum: ["red", "blue"] } },
+          required: ["answer"],
+        },
+      },
+    },
+  },
+};
+
+test("request push uses Pi follow-up and acknowledges matching custom message_end", async () => {
+  const handlers = new Map<string, (event?: unknown) => unknown>();
+  const notifications = new Set<(notification: BridgeNotification) => void>();
+  const sent: { message: Record<string, unknown>; options: Record<string, unknown> }[] = [];
+  const acks: unknown[] = [];
+  const pi = {
+    on(event: string, handler: (value?: unknown) => unknown) {
+      handlers.set(event, handler);
+      return () => handlers.delete(event);
+    },
+    sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) {
+      sent.push({ message, options });
+      // Pi's API returns void, not an acceptance receipt.
+    },
+  } as unknown as ExtensionAPI;
+  const client = {
+    onNotification(handler: (notification: BridgeNotification) => void) {
+      notifications.add(handler);
+      return () => notifications.delete(handler);
+    },
+    async call(method: string, params: Record<string, unknown>) {
+      acks.push({ method, params });
+    },
+  } as unknown as BridgeClient;
+
+  registerRequestPush(pi, client);
+  for (const notify of notifications) {
+    notify({ method: "requests.claim", params: { requests: [request] } });
+  }
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.equal(sent[0]!.message.customType, "demi-requests");
+  assert.equal(sent[0]!.message.display, true);
+  assert.match(String(sent[0]!.message.content), /<agent-request id="request-1" agent="worker &amp; one">/);
+  assert.match(String(sent[0]!.message.content), /Which &lt;colour&gt;\?/);
+  assert.deepEqual(acks, [], "the void sendMessage return is not acceptance");
+
+  const onMessageEnd = handlers.get("message_end");
+  assert.ok(onMessageEnd);
+  await onMessageEnd({
+    message: {
+      role: "custom",
+      ...sent[0]!.message,
+    },
+  });
+  assert.deepEqual(acks, [{ method: "requests.ack", params: { ids: ["request-1"] } }]);
+
+  await onMessageEnd({ message: { role: "assistant" } });
+  assert.equal(acks.length, 1, "unrelated message ends do not acknowledge requests");
+});
+
+test("request push formatting escapes body text and batches stable request ids", () => {
+  const text = formatRequests([request, { ...request, request: { ...request.request, id: "request-2" } }]);
+  assert.match(text, /request-1/);
+  assert.match(text, /request-2/);
+  assert.doesNotMatch(text, /Which <colour>/);
+});

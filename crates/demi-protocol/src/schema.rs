@@ -16,7 +16,9 @@ use crate::delivery::{
 };
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
-use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::interaction::{
+    InteractionRequest, InteractionResponse, RequestsAckParams, RequestsClaim, RoutedRequest,
+};
 use crate::profile::{McpCatalogEntry, McpCatalogParams, ProfilesList};
 use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
@@ -38,6 +40,9 @@ struct DemiProtocol {
     transcript_entry: TranscriptEntry,
     interaction_request: InteractionRequest,
     interaction_response: InteractionResponse,
+    routed_request: RoutedRequest,
+    requests_claim: RequestsClaim,
+    requests_ack_params: RequestsAckParams,
     rpc_request: RpcRequest,
     rpc_response: RpcResponse,
     notification: Notification,
