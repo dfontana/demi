@@ -14,6 +14,11 @@ export interface Hello {
    * Absent for human clients without a Demi agent environment.
    */
   agentId?: AgentId | null;
+  /**
+   * Desktop-session variables from a TUI only. Demid captures the first
+   * TUI hello and uses them only for notification delivery.
+   */
+  desktopEnvironment?: DesktopEnvironment | null;
 }
 
 export type ClientKind =
@@ -26,6 +31,32 @@ export type ClientKind =
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
 export type AgentId = string;
+
+/**
+ * Environment needed by the cross-Unix desktop notification API.
+ * Values are transient and are never written to logs or the registry.
+ */
+export interface DesktopEnvironment {
+  dbusSessionBusAddress?: string | null;
+  display?: string | null;
+  waylandDisplay?: string | null;
+  xdgRuntimeDir?: string | null;
+}
+
+/** Notification channels controlled by `[notify]`. */
+export interface NotificationSettings {
+  desktop?: boolean;
+  bell?: boolean;
+}
+
+/**
+ * Focus/visibility telemetry for the connected TUI. This is ephemeral and
+ * scoped to its RPC connection; disconnect removes the report.
+ */
+export interface TuiPresenceParams {
+  visible: boolean;
+  focusedAgentId?: AgentId | null;
+}
 
 export interface AttachBeginParams {
   id: AgentId;
@@ -73,6 +104,7 @@ export interface DaemonInfo {
   daemonVersion: string;
   protocolVersion: number;
   capabilities?: string[];
+  notificationSettings?: NotificationSettings;
 }
 
 export interface SpawnSpec {
@@ -171,8 +203,11 @@ export type Lifecycle =
   | { state: "queued" }
   | { state: "starting" }
   | { state: "running" }
-  /** The harness process exited to free memory; the next send relaunches it. */
-  | { state: "parked" }
+  /**
+   * The harness process exited to free memory; the next send relaunches it.
+   * `auto` records why an idle worker was parked; absent for manual parks.
+   */
+  | { auto?: AutoPark | null; state: "parked" }
   | { state: "stopped" } & StopReason
   /** The owner holds the attach lease; demid does not hold the session. */
   | { state: "attached" }
@@ -184,6 +219,12 @@ export type Lifecycle =
    */
   | { reason?: string | null; state: "interrupted" }
   | { message: string; state: "failed" };
+
+/** Persisted reason and timestamp for an automatic idle park. */
+export interface AutoPark {
+  idleMinutes: number;
+  at: Timestamp;
+}
 
 /** Why an agent was stopped (not parked for memory, not crashed). */
 export type StopReason =
@@ -1976,6 +2017,25 @@ export interface ElicitationAcceptAction {
   content?: { [key: string]: ElicitationContentValue } | null;
 }
 
+/**
+ * An open request offered to the agent's parent. The owner's inbox continues
+ * to read the underlying `InteractionRequest` rows independently.
+ */
+export interface RoutedRequest {
+  request: InteractionRequest;
+  agentName: string;
+}
+
+/** `requests.claim`: routed questions for an attached parent's bridge. */
+export interface RequestsClaim {
+  requests: RoutedRequest[];
+}
+
+/** `requests.ack`: requests handed to Pi in one accepted custom message. */
+export interface RequestsAckParams {
+  ids: RequestId[];
+}
+
 /** A JSON-RPC request; without `id` it is a notification. */
 export interface RpcRequest {
   jsonrpc: string;
@@ -2021,7 +2081,12 @@ export type Notification =
    * connection whose `hello` was `bridge` with that `agentId`. The bridge
    * injects them into its Pi session, then calls `deliveries.ack`.
    */
-  | { method: "deliveries.claim"; params: DeliveriesClaim };
+  | { method: "deliveries.claim"; params: DeliveriesClaim }
+  /**
+   * Open descendant requests for an attached parent's bridge (M2-07).
+   * The bridge acknowledges only after Pi processes the custom message.
+   */
+  | { method: "requests.claim"; params: RequestsClaim };
 
 export interface IdParams {
   id: AgentId;

@@ -22,6 +22,89 @@ const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
 #[test]
+fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
+    let mut w = World::new();
+    w.limits(2, 2);
+    w.one_minute_auto_park();
+    w.start();
+    let mut c = w.client();
+    let worker = c.spawn(&w.path("work"), "worker finishes and idles");
+    c.idle(&worker);
+    let director = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&director);
+    let queued = c.spawn(&w.path("work"), "queued behind idle worker");
+    c.until(&queued, "queued admission", |row| {
+        row["lifecycle"]["state"] == "queued"
+    });
+
+    // The elapsed baseline is intentionally not persisted. After a restart,
+    // this worker must get a fresh full minute before it is parked.
+    std::thread::sleep(Duration::from_secs(15));
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    std::thread::sleep(Duration::from_secs(50));
+    assert_eq!(
+        c.row(&worker)["lifecycle"]["state"],
+        "running",
+        "restart must reset the idle timer rather than reuse the old baseline"
+    );
+
+    let parked = c.until_for(
+        &worker,
+        "automatic idle park after one configured minute",
+        Duration::from_secs(25),
+        |row| row["lifecycle"]["state"] == "parked",
+    );
+    assert_eq!(parked["lifecycle"]["auto"]["idleMinutes"], 1);
+    assert_eq!(
+        parked["lastActivity"]["summary"],
+        "Auto-parked after 1m idle"
+    );
+    c.idle(&queued);
+    assert!(w.agent_dir(&queued).join("launch.1.json").is_file());
+    assert!(
+        c.messages(&queued)
+            .iter()
+            .any(|(_, text)| { text == "ok: queued behind idle worker" })
+    );
+    assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
+    assert_eq!(c.row(&director)["status"], "idle");
+
+    // A send to a parked worker still goes through the shared admission gate.
+    assert_eq!(
+        c.ok(
+            "agents.send",
+            json!({"id":worker,"text":"wake after auto park"})
+        ),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    c.idle(&worker);
+    assert!(w.agent_dir(&worker).join("launch.2.json").is_file());
+    let worker_messages = c.messages(&worker);
+    assert!(
+        worker_messages
+            .iter()
+            .any(|(_, text)| { text == "ok: wake after auto park" })
+    );
+    assert_eq!(
+        worker_messages
+            .iter()
+            .filter(|(_, text)| text == "worker finishes and idles")
+            .count(),
+        1,
+        "send relaunch must not replay the original task"
+    );
+    assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
+}
+
+#[test]
 fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     let mut w = World::new();
     w.limits(2, 3);
@@ -388,6 +471,8 @@ fn limits_directors_count_capacity_but_never_park() {
 mod delivery_cases;
 #[path = "integration/mod.rs"]
 mod integration_cases;
+#[path = "mcp/mod.rs"]
+mod mcp_cases;
 
 struct World {
     tmp: TempDir,
@@ -481,6 +566,17 @@ impl World {
         repo
     }
 
+    fn one_minute_auto_park(&self) {
+        let path = self.path("home/config/demi/config.toml");
+        let mut config = fs::read_to_string(&path).unwrap_or_default();
+        if !config.is_empty() {
+            config.push('\n');
+        }
+        config.push_str("[park]\nidle_minutes = 1\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, config).unwrap();
+    }
+
     fn start(&mut self) {
         self.start_with_pi(json!([BIN, "fake-pi"]));
     }
@@ -555,8 +651,12 @@ impl Drop for World {
     }
 }
 
-fn wait(mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + WAIT;
+fn wait(f: impl FnMut() -> bool) -> bool {
+    wait_for(WAIT, f)
+}
+
+fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
     while Instant::now() < end {
         if f() {
             return true;
@@ -628,8 +728,18 @@ impl Client {
     }
 
     fn until(&mut self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        self.until_for(id, what, WAIT, f)
+    }
+
+    fn until_for(
+        &mut self,
+        id: &str,
+        what: &str,
+        timeout: Duration,
+        f: impl Fn(&Value) -> bool,
+    ) -> Value {
         let mut last = Value::Null;
-        let hit = wait(|| {
+        let hit = wait_for(timeout, || {
             last = self.row(id);
             f(&last)
         });
@@ -689,6 +799,23 @@ fn ask(method: &str, extra: Value) -> String {
         json!({"tools": [{"name": "ask_user_question", "args": {}, "result": "answered", "ask": a}],
         "reply": "thanks"}),
     )
+}
+
+fn spawn_director(c: &mut Client, _w: &World, _name: &str) -> String {
+    let id = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&id);
+    id
+}
+
+fn request_pushes(c: &mut Client, id: &str) -> Vec<String> {
+    c.messages(id)
+        .into_iter()
+        .filter(|(kind, text)| kind == "user_message_chunk" && text.starts_with("<agent-request"))
+        .map(|(_, text)| text)
+        .collect()
 }
 
 fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) -> String {
@@ -766,12 +893,9 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result"
+        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
     );
-    assert!(
-        !argv.iter().any(|arg| arg == "--mcp"),
-        "MCP remains deferred"
-    );
+    assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     let prompt_path = arg("--append-system-prompt").to_owned();
     let prompt = fs::read_to_string(&prompt_path).unwrap();
     assert_eq!(prompt, "Owner system addendum.\n\nProfile system addendum.");
@@ -793,8 +917,9 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result"
+        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
     );
+    assert_eq!(arg("--mcp"), "linear");
     assert_eq!(arg("--append-system-prompt"), prompt_path);
 }
 
@@ -904,7 +1029,10 @@ fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
             for (flag, expected) in [
                 ("--model", "provider/profile-model"),
                 ("--thinking", "high"),
-                ("--tools", "read,edit,dispatch,send,agents,stop,wait,result"),
+                (
+                    "--tools",
+                    "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer",
+                ),
             ] {
                 assert!(
                     argv.windows(2).any(|p| p[0] == flag && p[1] == expected),
@@ -1594,6 +1722,287 @@ fn requests_survive_restart_and_answers_stay_answered() {
 }
 
 #[test]
+fn pending_parent_request_route_survives_daemon_restart() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    c.ok("agents.stop", json!({"id":parent,"mode":"kill"}));
+    c.until(&parent, "stopped director", |r| {
+        r["lifecycle"]["state"] == "stopped"
+    });
+
+    // A stopped parent cannot accept the route yet, leaving it persisted as
+    // pending while the child asks its question.
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    assert!(request_pushes(&mut c, &parent).is_empty());
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+
+    w.kill_daemon();
+    w.start();
+    c = w.client();
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "stopped");
+
+    c.ok("agents.resume", json!({"id":parent}));
+    c.idle(&parent);
+    assert!(
+        wait(|| request_pushes(&mut c, &parent).len() == 1),
+        "the persisted pending route is delivered when the parent returns"
+    );
+}
+
+#[test]
+fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+
+    let request = loop {
+        let requests = c.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request.clone();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let request_id = request["id"].as_str().unwrap().to_owned();
+    assert_eq!(request["agentId"], worker);
+    assert_eq!(
+        director.ok("requests.list", json!({}))[0]["id"],
+        request_id,
+        "the child request is visible in the parent's native inbox"
+    );
+    assert!(
+        wait(|| request_pushes(&mut c, &parent)
+            .iter()
+            .any(|text| text.contains(&request_id))),
+        "the director did not receive the routed request"
+    );
+    c.idle(&parent);
+    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
+
+    // A daemon restart replays the child's open request but must not re-push
+    // a route already accepted by the fake director.
+    w.kill_daemon();
+    w.start();
+    c = w.client();
+    c.idle(&parent);
+    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+
+    let mut director = w.agent_client(&parent);
+    let answer =
+        json!({"kind":"elicitation", "response":{"action":"accept", "content":{"answer":"red"}}});
+    director.ok(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    c.idle(&worker);
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+    let late = c.call(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    assert_eq!(late.unwrap_err()["message"], "already answered");
+}
+
+#[test]
+fn owner_answer_wins_over_parent_answer() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let parent = spawn_director(&mut owner, &w, "director");
+    owner.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    owner.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let request_id = loop {
+        let requests = owner.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request["id"].as_str().unwrap().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(wait(|| request_pushes(&mut owner, &parent)
+        .iter()
+        .any(|text| text.contains(&request_id))));
+
+    let answer =
+        json!({"kind":"elicitation", "response":{"action":"accept", "content":{"answer":"blue"}}});
+    owner.ok(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    let late = director.call(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    assert_eq!(late.unwrap_err()["message"], "already answered");
+    owner.idle(&worker);
+    assert_eq!(owner.ok("requests.list", json!({})), json!([]));
+}
+
+#[test]
+fn concurrent_owner_and_parent_answers_are_serialized_first_wins() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = spawn_director(&mut c, &w, "director");
+    c.idle(&parent);
+    let mut director = w.agent_client(&parent);
+    let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
+    c.until(&worker, "worker question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let request_id = loop {
+        let requests = c.ok("requests.list", json!({}));
+        if let Some(request) = requests.as_array().unwrap().first() {
+            break request["id"].as_str().unwrap().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(wait(|| request_pushes(&mut c, &parent)
+        .iter()
+        .any(|text| text.contains(&request_id))));
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let owner_barrier = barrier.clone();
+    let owner_id = request_id.clone();
+    let mut owner_client = w.client();
+    let owner_join = std::thread::spawn(move || {
+        owner_barrier.wait();
+        owner_client.call(
+            "requests.respond",
+            json!({"requestId":owner_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"red"}}}}),
+        )
+    });
+    let parent_barrier = barrier.clone();
+    let parent_id = request_id.clone();
+    let mut parent_client = w.agent_client(&parent);
+    let parent_join = std::thread::spawn(move || {
+        parent_barrier.wait();
+        parent_client.call(
+            "requests.respond",
+            json!({"requestId":parent_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"blue"}}}}),
+        )
+    });
+    let results = [owner_join.join().unwrap(), parent_join.join().unwrap()];
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    let refused: Vec<_> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["message"], "already answered");
+    c.idle(&worker);
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+}
+
+#[test]
+fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let director_a = spawn_director(&mut owner, &w, "director-a");
+    // The global director is unique; an unrelated human-rooted worker forms
+    // the other subtree without manufacturing a second director.
+    let director_b = owner.spawn(&w.path("work"), "unrelated subtree parent");
+    owner.idle(&director_a);
+    owner.idle(&director_b);
+
+    let mut a = w.agent_client(&director_a);
+    let child = a.spawn(&w.path("work"), &ask("select", json!({})));
+    owner.until(&child, "child question", |r| r["status"] == "waiting_input");
+    let mut child_client = w.agent_client(&child);
+    let grandchild = child_client.spawn(&w.path("work"), &ask("confirm", json!({})));
+    owner.until(&grandchild, "grandchild question", |r| {
+        r["status"] == "waiting_input"
+    });
+    let mut b = w.agent_client(&director_b);
+    let unrelated = b.spawn(&w.path("work"), &ask("input", json!({})));
+    owner.until(&unrelated, "unrelated question", |r| {
+        r["status"] == "waiting_input"
+    });
+
+    assert_eq!(
+        a.ok("requests.list", json!({})).as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        a.ok("requests.list", json!({"agentId":child,"subtree":true}))
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let outside = a.call("requests.list", json!({"agentId":unrelated}));
+    assert!(
+        outside.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the caller's subtree")
+    );
+    let outside_answer = a.call(
+        "requests.respond",
+        json!({"requestId":owner.ok("requests.list", json!({"agentId":unrelated}))[0]["id"],"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"no"}}}}),
+    );
+    assert!(
+        outside_answer.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the caller's subtree")
+    );
+    assert_eq!(
+        b.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        owner
+            .ok("requests.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        owner
+            .ok("requests.list", json!({"agentId":unrelated}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "a same-user human can inspect any agent's request"
+    );
+}
+
+#[test]
 fn dialog_timeouts_expire_the_request() {
     let mut w = World::new();
     w.start();
@@ -1871,6 +2280,29 @@ fn one_daemon_per_user_and_hello_comes_first() {
         json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
     );
     assert_eq!(c.ok("agents.list", json!({})), json!([]));
+    let mut tui = Client::connect(&sock);
+    let info = tui.ok(
+        "hello",
+        json!({
+            "client": "tui",
+            "protocolVersion": PROTOCOL_VERSION,
+            "desktopEnvironment": {"display": ":test"}
+        }),
+    );
+    assert_eq!(
+        info["notificationSettings"],
+        json!({"desktop": true, "bell": true})
+    );
+    tui.ok(
+        "tui.presence",
+        json!({"visible": true, "focusedAgentId": "worker"}),
+    );
+    assert_eq!(
+        c.call("tui.presence", json!({"visible": true}))
+            .unwrap_err()["code"],
+        1,
+        "non-TUI clients cannot report focus telemetry"
+    );
     assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
     assert_eq!(
         c.ok("agents.wait", json!({"timeoutMs":0})),
@@ -1893,10 +2325,9 @@ fn one_daemon_per_user_and_hello_comes_first() {
     ] {
         assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32602);
     }
-    // MCP launch scoping remains the separately owned M2-09 slice.
     assert_eq!(
         c.call("mcp.catalog", json!({})).unwrap_err()["code"],
-        -32601
+        -32602
     );
     assert_eq!(
         c.call(

@@ -30,12 +30,14 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
-use demi_protocol::agent::{AgentRow, Lifecycle, StopReason};
+use demi_protocol::agent::{AgentRow, Lifecycle, McpSel, StopReason};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelInfo,
     ModelsResult,
 };
-use demi_protocol::daemon::{AgentDetail, InterruptResult, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{
+    AgentDetail, InterruptResult, Notification, SendMode, StopMode, TuiPresenceParams,
+};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -170,6 +172,9 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
+    /// Internal desktop notification helper, launched with the TUI's session environment.
+    #[command(name = "__notify", hide = true)]
+    Notify { summary: String, body: String },
 }
 
 #[derive(Args)]
@@ -198,9 +203,9 @@ struct Dispatch {
     /// Name from Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent/agents/*.md`).
     #[arg(long)]
     profile: Option<String>,
-    /// MCP server names, comma-separated (parsed, but launch scoping arrives in M2-09).
-    #[arg(long, value_delimiter = ',')]
-    mcp: Option<Vec<String>>,
+    /// MCP selection: comma-separated names, `inherit`, or `none`.
+    #[arg(long)]
+    mcp: Option<String>,
     #[arg(required = true, trailing_var_arg = true)]
     task: Vec<String>,
 }
@@ -262,6 +267,13 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Daemon {
             action: Some(action),
         }) => daemon(paths, action),
+        Some(Cmd::Notify { summary, body }) => notify_rust::Notification::new()
+            .appname("demi")
+            .summary(&summary)
+            .body(&body)
+            .show()
+            .map(|_| ())
+            .map_err(|e| format!("show desktop notification: {e}")),
         Some(Cmd::Attach {
             agent,
             force,
@@ -292,6 +304,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
 struct TuiHost {
     paths: Paths,
     client: Option<Client>,
+    presence: Option<TuiPresenceParams>,
 }
 
 impl TuiHost {
@@ -299,12 +312,17 @@ impl TuiHost {
         Self {
             paths,
             client: None,
+            presence: None,
         }
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         if self.client.is_none() {
-            self.client = Some(Client::connect(&self.paths)?);
+            let mut client = Client::connect_tui(&self.paths)?;
+            if let Some(presence) = &self.presence {
+                client.call("tui.presence", json!(presence))?;
+            }
+            self.client = Some(client);
         }
         let result = self
             .client
@@ -334,7 +352,7 @@ impl demi_tui::Host for TuiHost {
         &mut self,
         since: BTreeMap<AgentId, Cursor>,
     ) -> Result<Box<dyn demi_tui::Subscription>> {
-        let mut client = Client::connect(&self.paths)?;
+        let mut client = Client::connect_tui(&self.paths)?;
         client.call("events.subscribe", json!({"since": since}))?;
         Ok(Box::new(Subscription(client)))
     }
@@ -345,7 +363,16 @@ impl demi_tui::Host for TuiHost {
             .map_err(|e| format!("decode agent rows: {e}"))?;
         let requests = serde_json::from_value(self.rpc("requests.list", json!({}))?)
             .map_err(|e| format!("decode inbox: {e}"))?;
-        Ok(demi_tui::Snapshot { agents, requests })
+        let notification_settings = self
+            .client
+            .as_ref()
+            .expect("RPC connected")
+            .notification_settings();
+        Ok(demi_tui::Snapshot {
+            agents,
+            requests,
+            notification_settings,
+        })
     }
 
     fn transcript(
@@ -428,6 +455,11 @@ impl demi_tui::Host for TuiHost {
     fn action(&mut self, action: demi_tui::HostAction) -> Result<Box<dyn demi_tui::ActionJob>> {
         let demi_tui::HostAction::Attach(id) = action;
         Ok(Box::new(attach::TuiAttach::new(self.paths.clone(), id)))
+    }
+
+    fn presence(&mut self, presence: TuiPresenceParams) -> Result<()> {
+        self.presence = Some(presence.clone());
+        self.rpc("tui.presence", json!(presence)).map(drop)
     }
 }
 
@@ -521,10 +553,28 @@ fn model_label(model: &ModelInfo) -> String {
     format!("{}/{} · {}", model.provider, model.id, label)
 }
 
+fn parse_mcp_selection(value: &str) -> McpSel {
+    match value.trim() {
+        "inherit" => McpSel::Inherit,
+        "none" => McpSel::None,
+        names => McpSel::Names(
+            names
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ),
+    }
+}
+
 fn lifecycle(l: &Lifecycle) -> String {
     match l {
         Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
         Lifecycle::Stopped(StopReason::User) => "stopped".into(),
+        Lifecycle::Parked { auto: Some(info) } => {
+            format!("auto-parked-{}m", info.idle_minutes)
+        }
         Lifecycle::Failed { .. } => "failed".into(),
         other => serde_json::to_value(other).unwrap()["state"]
             .as_str()
@@ -544,6 +594,9 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 result["name"].as_str().unwrap_or("director"),
                 result["id"].as_str().unwrap_or("?")
             );
+        }
+        Cmd::Notify { .. } => {
+            return Err("internal notification helper must not use the daemon client".into());
         }
         Cmd::Dispatch(d) => {
             let cwd = match d.cwd {
@@ -571,8 +624,8 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             if let Some(p) = d.profile {
                 spec["profile"] = json!(p);
             }
-            if let Some(names) = d.mcp {
-                spec["mcp"] = json!({"kind": "names", "names": names});
+            if let Some(selection) = d.mcp {
+                spec["mcp"] = json!(parse_mcp_selection(&selection));
             }
             let r = c.call("agents.spawn", spec)?;
             outln!(

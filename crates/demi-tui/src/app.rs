@@ -15,7 +15,9 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CommandAction, CompactResult, ConfigureResult,
     ModelsResult, SessionStats,
 };
-use demi_protocol::daemon::{Notification, SendMode, StopMode};
+use demi_protocol::daemon::{
+    Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
+};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -45,6 +47,7 @@ const NOTES_PER_TURN: usize = 4096;
 pub struct Snapshot {
     pub agents: Vec<AgentRow>,
     pub requests: Vec<InteractionRequest>,
+    pub notification_settings: NotificationSettings,
 }
 
 /// The daemon's push stream (`events.subscribe`).
@@ -118,6 +121,11 @@ pub trait Host {
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
+    /// Report which agent is selected and whether Demi currently occupies the
+    /// terminal. The server scopes this state to the TUI connection.
+    fn presence(&mut self, _presence: TuiPresenceParams) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A host action that may wait, e.g. attach waiting for a turn to settle.
@@ -250,6 +258,10 @@ struct App {
     /// questions that were open at startup do not ring.
     known_requests: Option<HashSet<RequestId>>,
     bell: bool,
+    bell_enabled: bool,
+    visible: bool,
+    reported_presence: Option<TuiPresenceParams>,
+    title_request_count: Option<usize>,
     connected: bool,
     status: String,
     previous_transcript_max: usize,
@@ -309,6 +321,10 @@ impl Default for App {
             help: false,
             known_requests: None,
             bell: false,
+            bell_enabled: true,
+            visible: true,
+            reported_presence: None,
+            title_request_count: None,
             connected: false,
             status: "Connecting to demid…".into(),
             previous_transcript_max: 0,
@@ -340,6 +356,59 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
 }
 
 impl App {
+    fn presence(&self) -> TuiPresenceParams {
+        TuiPresenceParams {
+            visible: self.visible,
+            focused_agent_id: self.selected.clone(),
+        }
+    }
+
+    fn send_presence_now(&mut self, worker: &Worker) {
+        let presence = self.presence();
+        if worker
+            .commands
+            .send(Work::Presence(presence.clone()))
+            .is_ok()
+        {
+            self.reported_presence = Some(presence);
+        }
+    }
+
+    fn run_external_editor(
+        &mut self,
+        text: &str,
+        worker: Option<&Worker>,
+    ) -> Result<String, String> {
+        self.visible = false;
+        self.reported_presence = None;
+        self.title_request_count = None;
+        if let Some(worker) = worker {
+            self.send_presence_now(worker);
+        }
+        let result = external_edit(text);
+        self.visible = true;
+        self.reported_presence = None;
+        result
+    }
+
+    fn update_title(&mut self, backend: &mut CrosstermBackend<io::Stdout>) -> Result<(), String> {
+        let count = self.requests.len();
+        if self.title_request_count == Some(count) {
+            return Ok(());
+        }
+        let title = format!("\x1b]2;demi ({count})\x1b\\");
+        backend
+            .write_all(title.as_bytes())
+            .and_then(|()| Write::flush(backend))
+            .map_err(|e| format!("set terminal title: {e}"))?;
+        self.title_request_count = Some(count);
+        Ok(())
+    }
+
+    fn should_ring_for(&self, agent: &AgentId) -> bool {
+        self.bell_enabled && self.visible && self.selected.as_ref() != Some(agent)
+    }
+
     fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -347,14 +416,21 @@ impl App {
     ) -> Result<(), String> {
         loop {
             if let Some(foreground) = self.pump(worker) {
+                self.visible = false;
+                self.reported_presence = None;
+                self.send_presence_now(worker);
                 let result = with_terminal_suspended(foreground.action)
                     .map_err(|e| format!("suspend terminal: {e}"))?;
                 let _ = foreground.done.send(result);
+                self.visible = true;
+                self.reported_presence = None;
+                self.title_request_count = None;
                 self.status = "Foreground command returned; confirming with demid…".into();
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
             self.drain_feed();
+            self.update_title(terminal.backend_mut())?;
             if std::mem::take(&mut self.bell) {
                 let backend = terminal.backend_mut();
                 backend
@@ -382,10 +458,12 @@ impl App {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    if let Some(action) = self.key(key) {
+                    if let Some(action) = self.key_with_worker(key, Some(worker)) {
                         self.start_action(action);
                     }
                     if self.quit {
+                        self.visible = false;
+                        self.send_presence_now(worker);
                         return Ok(());
                     } else if self.redraw_after_external {
                         self.redraw_after_external = false;
@@ -483,6 +561,7 @@ impl App {
                 self.dirty |= self.agents != snapshot.agents || self.requests != snapshot.requests;
                 self.agents = snapshot.agents;
                 self.requests = snapshot.requests;
+                self.bell_enabled = snapshot.notification_settings.bell;
                 self.agents_changed();
                 self.requests_changed();
                 self.snapshot_inflight = false;
@@ -492,7 +571,15 @@ impl App {
                 let current_requests: HashSet<_> =
                     self.requests.iter().map(|r| r.id.clone()).collect();
                 if let Some(known) = known_requests {
-                    self.bell |= current_requests.iter().any(|id| !known.contains(id));
+                    let new_agents: Vec<AgentId> = self
+                        .requests
+                        .iter()
+                        .filter(|request| !known.contains(&request.id))
+                        .map(|request| request.agent_id.clone())
+                        .collect();
+                    for agent in new_agents {
+                        self.bell |= self.should_ring_for(&agent);
+                    }
                 }
                 self.known_requests = Some(current_requests);
             }
@@ -547,7 +634,15 @@ impl App {
         }
         let ids: HashSet<RequestId> = self.requests.iter().map(|r| r.id.clone()).collect();
         if let Some(known) = &self.known_requests {
-            self.bell |= ids.iter().any(|id| !known.contains(id));
+            let new_agents: Vec<AgentId> = self
+                .requests
+                .iter()
+                .filter(|request| !known.contains(&request.id))
+                .map(|request| request.agent_id.clone())
+                .collect();
+            for agent in new_agents {
+                self.bell |= self.should_ring_for(&agent);
+            }
         }
         self.known_requests = Some(ids);
     }
@@ -656,7 +751,9 @@ impl App {
                 }
             }
             // Bridge-only pushes; the TUI never subscribes to them.
-            Notification::Lagged | Notification::DeliveriesClaim(_) => {}
+            Notification::Lagged
+            | Notification::DeliveriesClaim(_)
+            | Notification::RequestsClaim(_) => {}
         }
     }
 
@@ -820,6 +917,8 @@ impl App {
             Some(Work::Subscribe(self.since()))
         } else if self.link != Link::Up {
             None
+        } else if self.reported_presence.as_ref() != Some(&self.presence()) {
+            Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.lists_due) {
             Some(Work::Snapshot)
         } else if self.commands_due
@@ -998,7 +1097,7 @@ impl App {
                         "{verb} {name} changed nothing: it is {}",
                         lifecycle_name(&now)
                     ),
-                    (StopMode::Park, Ok(Lifecycle::Parked)) => format!("Parked {name}"),
+                    (StopMode::Park, Ok(Lifecycle::Parked { .. })) => format!("Parked {name}"),
                     (StopMode::Kill, Ok(Lifecycle::Stopped(_))) => format!("Killed {name}"),
                     (_, Ok(now)) => format!(
                         "{verb} {name} changed nothing: it is {}",
@@ -1173,6 +1272,12 @@ impl App {
                 }
                 self.report(result);
             }
+            Completion::Presence { presence, result } => {
+                self.reported_presence = Some(presence);
+                if let Err(error) = result {
+                    eprintln!("demi: TUI presence telemetry: {error}");
+                }
+            }
             Completion::Action(result) => match result.and_then(spawn_action) {
                 Ok(events) => {
                     if let Some(pending) = &mut self.action {
@@ -1274,7 +1379,12 @@ impl App {
         cleared.len()
     }
 
+    #[cfg(test)]
     fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        self.key_with_worker(key, None)
+    }
+
+    fn key_with_worker(&mut self, key: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
         self.sync_editor_agent();
         if self.kill_armed() {
             if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
@@ -1322,7 +1432,7 @@ impl App {
         }
 
         if self.focus == Focus::Inbox {
-            self.inbox_key(key);
+            self.inbox_key(key, worker);
             return None;
         }
 
@@ -1338,7 +1448,7 @@ impl App {
         match self.focus {
             Focus::Tree => self.tree_key(key),
             Focus::Transcript => self.transcript_key(key),
-            Focus::Input => self.input_key(key),
+            Focus::Input => self.input_key(key, worker),
             Focus::Inbox => unreachable!(),
         }
     }
@@ -1566,7 +1676,7 @@ impl App {
         None
     }
 
-    fn input_key(&mut self, event: KeyEvent) -> Option<HostAction> {
+    fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
         if event.code == CrosstermKeyCode::Tab
             && event.modifiers.is_empty()
             && self.complete_slash_command()
@@ -1598,7 +1708,8 @@ impl App {
             Outcome::Escape => self.focus = Focus::Tree,
             Outcome::ExternalEditor => {
                 self.redraw_after_external = true;
-                match external_edit(&self.editor.text()) {
+                let original = self.editor.text();
+                match self.run_external_editor(&original, worker) {
                     Ok(text) => {
                         self.editor.set_text(&text);
                         self.editor_revision += 1;
@@ -2001,7 +2112,7 @@ impl App {
             .unwrap_or_default();
     }
 
-    fn inbox_key(&mut self, key: KeyEvent) {
+    fn inbox_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x')
         {
             self.answer_inbox(true);
@@ -2051,7 +2162,8 @@ impl App {
                 Outcome::Escape => self.focus = self.prior_focus,
                 Outcome::ExternalEditor => {
                     self.redraw_after_external = true;
-                    match external_edit(&self.inbox_editor.text()) {
+                    let original = self.inbox_editor.text();
+                    match self.run_external_editor(&original, worker) {
                         Ok(text) => {
                             self.inbox_editor.set_text(&text);
                             self.inbox_revision += 1;
@@ -3326,7 +3438,10 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
         Lifecycle::Queued => "queued".into(),
         Lifecycle::Starting => "starting".into(),
         Lifecycle::Running => "running".into(),
-        Lifecycle::Parked => "parked".into(),
+        Lifecycle::Parked { auto: Some(info) } => {
+            format!("auto-parked: idle {}m", info.idle_minutes)
+        }
+        Lifecycle::Parked { auto: None } => "parked".into(),
         Lifecycle::Stopped(reason) => format!("stopped:{reason:?}").to_lowercase(),
         Lifecycle::Attached => "attached".into(),
         Lifecycle::Exited => "exited".into(),
@@ -3368,7 +3483,7 @@ fn lifecycle_style(lifecycle: &Lifecycle) -> Style {
         Lifecycle::Failed { .. } => Style::default().fg(Color::Red),
         Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
         Lifecycle::Running => Style::default().fg(Color::Green),
-        Lifecycle::Parked | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
+        Lifecycle::Parked { .. } | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
         _ => Style::default().fg(Color::Blue),
     }
 }

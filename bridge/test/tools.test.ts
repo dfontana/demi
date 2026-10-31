@@ -55,6 +55,7 @@ function fakeTypebox(): SchemaBuilder {
     Optional: (schema: unknown) => schema,
     Array: (items: unknown) => ({ type: "array", items }),
     Integer: (options?: unknown) => ({ type: "integer", ...(options as object ?? {}) }),
+    Any: (options?: unknown) => ({ type: "any", ...(options as object ?? {}) }),
     Union: (schemas: unknown[]) => ({ anyOf: schemas }),
     Literal: (constValue: string) => ({ const: constValue }),
   } as unknown as SchemaBuilder;
@@ -168,8 +169,12 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
   const spawnedProfiles: (string | undefined)[] = [];
+  const spawnedMcp: unknown[] = [];
+  const spawnedEnvironments: Record<string, string>[] = [];
   const sendOrigins: string[] = [];
   const noQueueValues: unknown[] = [];
+  const requestLists: { identity?: string; params: Record<string, unknown> }[] = [];
+  const answers: Record<string, unknown>[] = [];
   let nextAgent = 0;
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -194,6 +199,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           spawnedParents.push(parent?.id);
           spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
           noQueueValues.push(params.noQueue);
+          spawnedMcp.push(params.mcp);
+          spawnedEnvironments.push((params.env ?? {}) as Record<string, string>);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
             continue;
@@ -225,6 +232,16 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           assert.equal(params.id, "worker-1");
           assert.equal(params.full, true);
           send(socket, { id: request.id, result: { id: "worker-1", name: "child", turn: 2, status: "done", text: "full answer", truncated: false, settledAt: 1 } });
+        } else if (request.method === "requests.list") {
+          requestLists.push({ identity, params });
+          const selected = params.agentId === "worker-1";
+          send(socket, {
+            id: request.id,
+            result: selected ? [{ id: "request-1", agentId: "worker-1", createdAt: 1, nativeId: "ui-1", body: { kind: "elicitation", request: {} } }] : [],
+          });
+        } else if (request.method === "requests.respond") {
+          answers.push(params);
+          send(socket, { id: request.id, result: {} });
         } else if (request.method === "agents.stop") {
           const row = agents.get(String(params.id));
           if (row) row.lifecycle = { state: params.mode === "kill" ? "stopped" : "parked" };
@@ -253,22 +270,41 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }, () => {}, fakeTypebox()),
   ]);
   assert.ok(extensionClients.every(Boolean));
-  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "dispatch", "result", "send", "stop", "wait"]);
+  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "result", "send", "stop", "wait"]);
   directors.emit("session_start");
   children.emit("session_start");
   grandchildren.emit("session_start");
 
+  const providerSymbol = Symbol.for("pi-extensions.subagent.environment-providers.v1");
+  const global = globalThis as Record<symbol, unknown>;
+  const priorProviders = global[providerSymbol];
+  let snapshot = 0;
+  global[providerSymbol] = new Map([
+    ["mcp", () => ({ PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: `dispatch-snapshot-${++snapshot}` })],
+  ]);
+
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
     const child = await invoke(directors, "dispatch", {
-      task: "child task", name: "child", profile: "implementer", no_queue: true,
+      task: "child task", name: "child", profile: "implementer", no_queue: true, mcp: "inherit",
     });
     assert.equal(noQueueValues[0], true, "bridge forwards no_queue as protocol noQueue");
     assert.match(text(child), /child.*starting/);
-    const grandchild = await invoke(children, "dispatch", { task: "grandchild task", name: "grandchild" });
+    const grandchild = await invoke(children, "dispatch", {
+      task: "grandchild task", name: "grandchild", mcp: " linear, github ",
+    });
     assert.match(text(grandchild), /grandchild.*starting/);
     assert.deepEqual(spawnedParents, ["director", "worker-1"]);
     assert.deepEqual(spawnedProfiles, ["implementer", undefined]);
+    assert.deepEqual(spawnedMcp, [
+      { kind: "inherit" },
+      { kind: "names", names: ["linear", "github"] },
+    ]);
+    assert.deepEqual(spawnedEnvironments.map((env) => env.PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT), [
+      "dispatch-snapshot-1",
+      "dispatch-snapshot-2",
+    ]);
+    assert.equal(snapshot, 2, "provider values are collected when dispatch runs");
     assert.equal(agents.get("worker-1")?.depth, 1);
     assert.equal(agents.get("worker-2")?.depth, 2);
     assert.equal(agents.get("worker-2")?.parentId, "worker-1");
@@ -296,9 +332,18 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     assert.match(text(await invoke(directors, "wait", { agent_ids: ["child"], timeout_ms: 0 })), /Nothing settled/);
     assert.match(text(await invoke(directors, "result", { agent_id: "child", full: true })), /turn 2.*done\nfull answer/);
 
+    const inbox = await invoke(directors, "inbox", { agent_ids: ["child"] });
+    assert.match(text(inbox), /request-1.*agent worker-1/);
+    assert.deepEqual(requestLists.at(-1), { identity: "director", params: { agentId: "worker-1" } });
+    const response = { kind: "elicitation", response: { action: "accept", content: { answer: "red" } } };
+    assert.match(text(await invoke(directors, "answer", { request_id: "request-1", response })), /answered/);
+    assert.deepEqual(answers, [{ requestId: "request-1", response }]);
+
     assert.match(text(await invoke(children, "stop", { agent_id: "grandchild" })), /grandchild: parked/);
     assert.deepEqual(agents.get("worker-2")?.lifecycle, { state: "parked" });
   } finally {
+    if (priorProviders === undefined) delete global[providerSymbol];
+    else global[providerSymbol] = priorProviders;
     for (const client of extensionClients) client?.stop();
     await closeServer(server, sockets);
     await rm(directory, { recursive: true, force: true });

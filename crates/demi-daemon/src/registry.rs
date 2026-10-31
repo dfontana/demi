@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use demi_protocol::agent::{
-    AgentRow, Diffstat, HarnessId, Lifecycle, Role, RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
+    AgentRow, AutoPark, Diffstat, HarnessId, LastActivity, Lifecycle, Role, RunStatus, SessionRef,
+    SpawnSpec, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
 use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
-use demi_protocol::interaction::{CloseOutcome, InteractionRequest};
+use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::util::{Result, ctx, now};
 
@@ -50,6 +51,8 @@ CREATE TABLE IF NOT EXISTS requests(
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, launch_n INTEGER NOT NULL,
   native_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS request_routes(
+  request_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS deliveries(
   id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, parent_id TEXT,
   turn INTEGER NOT NULL, launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
@@ -71,6 +74,31 @@ fn opt_json<T: DeserializeOwned>(s: Option<String>) -> rusqlite::Result<Option<T
     s.map(|s| from_json(&s)).transpose()
 }
 
+fn parse_stop_intent(raw: Option<String>) -> rusqlite::Result<Option<StopIntent>> {
+    raw.map(|raw| {
+        let value: serde_json::Value = from_json(&raw)?;
+        if value.is_string() {
+            Ok(StopIntent {
+                mode: from_json(&raw)?,
+                auto_park: None,
+            })
+        } else {
+            from_json(&raw)
+        }
+    })
+    .transpose()
+}
+
+/// A persisted stop in progress. Legacy rows store only a serialized
+/// `StopMode`; auto-parks add their activity without a schema migration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StopIntent {
+    pub mode: StopMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_park: Option<AutoPark>,
+}
+
 /// One agent as stored. `spec` keeps the original request.
 #[derive(Debug, Clone)]
 pub struct AgentRecord {
@@ -89,7 +117,7 @@ pub struct AgentRecord {
     pub last_status_before_interrupt: Option<RunStatus>,
     pub usage: Option<UsageSnapshot>,
     /// A park or kill under way (persisted so a restarted daemon finishes it).
-    pub stop_intent: Option<StopMode>,
+    pub(crate) stop_intent: Option<StopIntent>,
     pub spec: SpawnSpec,
     pub created_at: Timestamp,
 }
@@ -111,7 +139,7 @@ impl AgentRecord {
             run_status: from_json(&r.get::<_, String>("run_status")?)?,
             last_status_before_interrupt: opt_json(r.get("last_status_before_interrupt")?)?,
             usage: opt_json(r.get("usage")?)?,
-            stop_intent: opt_json(r.get("stop_intent")?)?,
+            stop_intent: parse_stop_intent(r.get("stop_intent")?)?,
             spec: from_json(&r.get::<_, String>("spec")?)?,
             created_at: Timestamp(r.get::<_, i64>("created_at")? as u64),
         })
@@ -200,6 +228,12 @@ impl Registry {
         )
         .map_err(ctx("pragmas"))?;
         conn.execute_batch(DDL).map_err(ctx("schema"))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO request_routes(request_id, state)
+             SELECT id, 'pending' FROM requests WHERE state = 'open'",
+            [],
+        )
+        .map_err(ctx("request routes"))?;
         Ok(conn)
     }
 
@@ -571,6 +605,17 @@ impl Registry {
         self.set(id, "stop_intent", mode.as_ref().map(to_json))
     }
 
+    pub(crate) fn set_auto_park_intent(&self, id: &AgentId, info: &AutoPark) -> Result<()> {
+        self.set(
+            id,
+            "stop_intent",
+            Some(to_json(&StopIntent {
+                mode: StopMode::Park,
+                auto_park: Some(info.clone()),
+            })),
+        )
+    }
+
     pub(crate) fn lease(&self, id: &AgentId) -> Result<Option<crate::attach::Lease>> {
         self.with(|c| {
             c.query_row(
@@ -704,7 +749,7 @@ impl Registry {
     pub fn expire_requests(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state = 'open'",
+                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state IN ('open', 'answering')",
                 [&id.0],
             )
             .map(drop)
@@ -715,6 +760,11 @@ impl Registry {
     pub fn remove_agent(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM request_routes WHERE request_id IN
+                 (SELECT id FROM requests WHERE agent_id = ?1)",
+                [&id.0],
+            )?;
             for table in ["requests", "attach_leases", "launches", "admissions"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
@@ -844,7 +894,8 @@ impl Registry {
     /// Records an open request; replaying the same request is a no-op.
     pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<()> {
         self.with(|c| {
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
                 "INSERT OR IGNORE INTO requests(id, agent_id, launch_n, native_id, payload, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
                 params![
@@ -855,6 +906,34 @@ impl Registry {
                     to_json(req),
                     req.created_at.0 as i64
                 ],
+            )?;
+            // Replayed open events keep their original route state; only a
+            // request without a route record gets one pending parent delivery.
+            tx.execute(
+                "INSERT OR IGNORE INTO request_routes(request_id, state) VALUES (?1, 'pending')",
+                [&req.id.0],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Atomically reserves an open request for the first answer. The actor
+    /// commits/reverts this intent around its serialized harness write.
+    pub fn claim_request_answer(&self, id: &RequestId) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = 'answering' WHERE id = ?1 AND state = 'open'",
+                [&id.0],
+            )
+            .map(|changed| changed == 1)
+        })
+    }
+
+    pub fn finish_request_answer(&self, id: &RequestId, accepted: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'answering'",
+                params![if accepted { "answered" } else { "open" }, id.0],
             )
             .map(drop)
         })
@@ -863,8 +942,9 @@ impl Registry {
     pub fn close_request(&self, id: &RequestId, outcome: CloseOutcome) -> Result<()> {
         self.with(|c| {
             c.execute(
-                // Only an open request closes: an answer is never overwritten.
-                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'open'",
+                // A request can be answered just before Pi reports its close.
+                // Keep first-answer state and never overwrite a later outcome.
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state IN ('open', 'answering')",
                 params![to_json(&outcome).trim_matches('"'), id.0],
             )
             .map(drop)
@@ -893,6 +973,45 @@ impl Registry {
                 from_json(&r.get::<_, String>(0)?)
             })?
             .collect()
+        })
+    }
+
+    /// Open requests awaiting their one parent push, paired with the direct
+    /// parent's id. A human-parented request remains inbox-only.
+    pub fn pending_request_routes(&self) -> Result<Vec<(AgentId, RoutedRequest)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT parent.id, req.payload, worker.name
+                 FROM request_routes route
+                 JOIN requests req ON req.id = route.request_id
+                 JOIN agents worker ON worker.id = req.agent_id
+                 JOIN agents parent ON parent.id = worker.parent_id
+                 WHERE route.state = 'pending' AND req.state = 'open'
+                 ORDER BY req.created_at, req.id",
+            )?;
+            st.query_map([], |r| {
+                Ok((
+                    AgentId(r.get(0)?),
+                    RoutedRequest {
+                        request: from_json(&r.get::<_, String>(1)?)?,
+                        agent_name: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+    }
+
+    pub fn mark_request_routes_delivered(&self, ids: &[RequestId]) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE request_routes SET state = 'delivered' WHERE request_id = ?1 AND state = 'pending'",
+                    [&id.0],
+                )?;
+            }
+            tx.commit()
         })
     }
 
@@ -925,7 +1044,13 @@ impl Registry {
             usage: a.usage.clone(),
             open_requests: open,
             subagents_running: 0,
-            last_activity: None,
+            last_activity: match &a.lifecycle {
+                Lifecycle::Parked { auto: Some(info) } => Some(LastActivity {
+                    at: info.at,
+                    summary: format!("Auto-parked after {}m idle", info.idle_minutes),
+                }),
+                _ => None,
+            },
             diffstat,
         })
     }
@@ -984,14 +1109,14 @@ mod tests {
         assert_eq!(reg.next_name().unwrap(), "w1");
         assert_eq!(reg.next_name().unwrap(), "w2");
         reg.insert_agent(&record("A", "w1")).unwrap();
-        reg.set_lifecycle(&AgentId::from("A"), &Lifecycle::Parked)
+        reg.set_lifecycle(&AgentId::from("A"), &Lifecycle::Parked { auto: None })
             .unwrap();
         reg.set_status(&AgentId::from("A"), RunStatus::Idle)
             .unwrap();
         let a = reg.agent(&AgentId::from("A")).unwrap().unwrap();
         assert_eq!(
             (a.lifecycle, a.run_status),
-            (Lifecycle::Parked, RunStatus::Idle)
+            (Lifecycle::Parked { auto: None }, RunStatus::Idle)
         );
         assert!(
             reg.insert_agent(&record("B", "w1")).is_err(),
@@ -1005,6 +1130,47 @@ mod tests {
             reg.launches(&a.id).unwrap()[0].last_seq,
             9,
             "never goes back"
+        );
+    }
+
+    #[test]
+    fn auto_park_reason_activity_and_inflight_intent_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let agent = record("A", "w1");
+        reg.insert_agent(&agent).unwrap();
+
+        // Legacy in-progress manual stops remain readable.
+        reg.set_stop_intent(&agent.id, Some(StopMode::Park))
+            .unwrap();
+        let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+        assert_eq!(intent.mode, StopMode::Park);
+        assert!(intent.auto_park.is_none());
+
+        let info = AutoPark {
+            idle_minutes: 1,
+            at: Timestamp(42_000),
+        };
+        reg.set_auto_park_intent(&agent.id, &info).unwrap();
+        let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+        assert_eq!(intent.mode, StopMode::Park);
+        assert_eq!(intent.auto_park, Some(info.clone()));
+
+        reg.set_lifecycle(
+            &agent.id,
+            &Lifecycle::Parked {
+                auto: Some(info.clone()),
+            },
+        )
+        .unwrap();
+        reg.set_stop_intent(&agent.id, None).unwrap();
+        let row = reg.row(&reg.agent(&agent.id).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            row.last_activity.unwrap(),
+            LastActivity {
+                at: info.at,
+                summary: "Auto-parked after 1m idle".into(),
+            }
         );
     }
 

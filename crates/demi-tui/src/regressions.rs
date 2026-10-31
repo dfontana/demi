@@ -486,7 +486,7 @@ impl Host for FakeHost {
     fn stop(&mut self, _: &AgentId, mode: StopMode) -> Result<Lifecycle, String> {
         self.events.send("stop").unwrap();
         Ok(match mode {
-            StopMode::Park => Lifecycle::Parked,
+            StopMode::Park => Lifecycle::Parked { auto: None },
             StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
         })
     }
@@ -1373,6 +1373,7 @@ fn a_new_open_question_rings_once() {
     app.apply_snapshot(Ok(Snapshot {
         agents: vec![row("agent-a"), row("agent-b")],
         requests: vec![text_request("A", "agent-a")],
+        ..Snapshot::default()
     }));
     assert!(!std::mem::take(&mut app.bell));
     assert_eq!(app.requests.len(), 1);

@@ -7,6 +7,15 @@
     "hello": {
       "$ref": "#/$defs/Hello"
     },
+    "desktopEnvironment": {
+      "$ref": "#/$defs/DesktopEnvironment"
+    },
+    "notificationSettings": {
+      "$ref": "#/$defs/NotificationSettings"
+    },
+    "tuiPresenceParams": {
+      "$ref": "#/$defs/TuiPresenceParams"
+    },
     "attachBeginParams": {
       "$ref": "#/$defs/AttachBeginParams"
     },
@@ -39,6 +48,15 @@
     },
     "interactionResponse": {
       "$ref": "#/$defs/InteractionResponse"
+    },
+    "routedRequest": {
+      "$ref": "#/$defs/RoutedRequest"
+    },
+    "requestsClaim": {
+      "$ref": "#/$defs/RequestsClaim"
+    },
+    "requestsAckParams": {
+      "$ref": "#/$defs/RequestsAckParams"
     },
     "rpcRequest": {
       "$ref": "#/$defs/RpcRequest"
@@ -175,6 +193,9 @@
   },
   "required": [
     "hello",
+    "desktopEnvironment",
+    "notificationSettings",
+    "tuiPresenceParams",
     "attachBeginParams",
     "attachEndParams",
     "attachResult",
@@ -186,6 +207,9 @@
     "transcriptEntry",
     "interactionRequest",
     "interactionResponse",
+    "routedRequest",
+    "requestsClaim",
+    "requestsAckParams",
     "rpcRequest",
     "rpcResponse",
     "notification",
@@ -254,6 +278,17 @@
               "type": "null"
             }
           ]
+        },
+        "desktopEnvironment": {
+          "description": "Desktop-session variables from a TUI only. Demid captures the first\nTUI hello and uses them only for notification delivery.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesktopEnvironment"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -285,6 +320,73 @@
     "AgentId": {
       "description": "A ULID assigned by demid; stable for the agent's whole life.",
       "type": "string"
+    },
+    "DesktopEnvironment": {
+      "description": "Environment needed by the cross-Unix desktop notification API.\nValues are transient and are never written to logs or the registry.",
+      "type": "object",
+      "properties": {
+        "dbusSessionBusAddress": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waylandDisplay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xdgRuntimeDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "NotificationSettings": {
+      "description": "Notification channels controlled by `[notify]`.",
+      "type": "object",
+      "properties": {
+        "desktop": {
+          "type": "boolean",
+          "default": true
+        },
+        "bell": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "TuiPresenceParams": {
+      "description": "Focus/visibility telemetry for the connected TUI. This is ephemeral and\nscoped to its RPC connection; disconnect removes the report.",
+      "type": "object",
+      "properties": {
+        "visible": {
+          "type": "boolean"
+        },
+        "focusedAgentId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "visible"
+      ]
     },
     "AttachBeginParams": {
       "type": "object",
@@ -420,6 +522,13 @@
             "type": "string"
           },
           "default": []
+        },
+        "notificationSettings": {
+          "$ref": "#/$defs/NotificationSettings",
+          "default": {
+            "desktop": true,
+            "bell": true
+          }
         }
       },
       "required": [
@@ -894,9 +1003,19 @@
           ]
         },
         {
-          "description": "The harness process exited to free memory; the next send relaunches it.",
+          "description": "The harness process exited to free memory; the next send relaunches it.\n`auto` records why an idle worker was parked; absent for manual parks.",
           "type": "object",
           "properties": {
+            "auto": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutoPark"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state": {
               "type": "string",
               "const": "parked"
@@ -979,6 +1098,24 @@
             "message"
           ]
         }
+      ]
+    },
+    "AutoPark": {
+      "description": "Persisted reason and timestamp for an automatic idle park.",
+      "type": "object",
+      "properties": {
+        "idleMinutes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "idleMinutes",
+        "at"
       ]
     },
     "StopReason": {
@@ -4681,6 +4818,52 @@
         }
       }
     },
+    "RoutedRequest": {
+      "description": "An open request offered to the agent's parent. The owner's inbox continues\nto read the underlying `InteractionRequest` rows independently.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/InteractionRequest"
+        },
+        "agentName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request",
+        "agentName"
+      ]
+    },
+    "RequestsClaim": {
+      "description": "`requests.claim`: routed questions for an attached parent's bridge.",
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoutedRequest"
+          }
+        }
+      },
+      "required": [
+        "requests"
+      ]
+    },
+    "RequestsAckParams": {
+      "description": "`requests.ack`: requests handed to Pi in one accepted custom message.",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          }
+        }
+      },
+      "required": [
+        "ids"
+      ]
+    },
     "RpcRequest": {
       "description": "A JSON-RPC request; without `id` it is a notification.",
       "type": "object",
@@ -4834,6 +5017,23 @@
             },
             "params": {
               "$ref": "#/$defs/DeliveriesClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "Open descendant requests for an attached parent's bridge (M2-07).\nThe bridge acknowledges only after Pi processes the custom message.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "requests.claim"
+            },
+            "params": {
+              "$ref": "#/$defs/RequestsClaim"
             }
           },
           "required": [

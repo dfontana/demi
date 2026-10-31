@@ -9,16 +9,19 @@ use crate::control::{
     SessionStats, SessionTokens,
 };
 use crate::daemon::{
-    AgentDetail, DaemonInfo, DaemonStatus, Disposition, Hello, IdParams, InterruptResult,
-    Notification, RequestsListParams, RespondParams, RpcRequest, RpcResponse, SendParams,
-    SpawnResult, StopParams, SubscribeParams, TranscriptResult,
+    AgentDetail, DaemonInfo, DaemonStatus, DesktopEnvironment, Disposition, Hello, IdParams,
+    InterruptResult, Notification, NotificationSettings, RequestsListParams, RespondParams,
+    RpcRequest, RpcResponse, SendParams, SpawnResult, StopParams, SubscribeParams,
+    TranscriptResult, TuiPresenceParams,
 };
 use crate::delivery::{
     AgentResult, DeliveriesClaim, Delivery, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
 };
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
-use crate::interaction::{InteractionRequest, InteractionResponse};
+use crate::interaction::{
+    InteractionRequest, InteractionResponse, RequestsAckParams, RequestsClaim, RoutedRequest,
+};
 use crate::profile::{McpCatalogEntry, McpCatalogParams, ProfilesList};
 use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
@@ -29,6 +32,9 @@ use schemars::JsonSchema;
 #[serde(rename_all = "camelCase")]
 struct DemiProtocol {
     hello: Hello,
+    desktop_environment: DesktopEnvironment,
+    notification_settings: NotificationSettings,
+    tui_presence_params: TuiPresenceParams,
     attach_begin_params: AttachBeginParams,
     attach_end_params: AttachEndParams,
     attach_result: AttachResult,
@@ -40,6 +46,9 @@ struct DemiProtocol {
     transcript_entry: TranscriptEntry,
     interaction_request: InteractionRequest,
     interaction_response: InteractionResponse,
+    routed_request: RoutedRequest,
+    requests_claim: RequestsClaim,
+    requests_ack_params: RequestsAckParams,
     rpc_request: RpcRequest,
     rpc_response: RpcResponse,
     notification: Notification,

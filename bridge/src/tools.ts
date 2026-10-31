@@ -3,14 +3,17 @@ import type {
   AgentDetail,
   AgentRow,
   Disposition,
+  McpSel,
   SendMode,
   SpawnResult,
   WorkspaceReq,
   AgentResult,
   WaitResult,
+  InteractionRequest,
 } from "./protocol.ts";
 import type { BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
+import { collectSubagentEnvironment } from "./environment.ts";
 
 export type SchemaBuilder = typeof import("typebox").Type;
 type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
@@ -41,13 +44,21 @@ export function registerDemiTools(
       tools: TypeBox.Optional(
         TypeBox.String({ description: "Optional Pi tool allowlist or modifier list" }),
       ),
+      mcp: TypeBox.Optional(
+        TypeBox.String({ description: "MCP server names as a comma-separated list, or `inherit` / `none`" }),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const workspace = parseWorkspace(params.workspace);
+      const mcp = parseMcpSelection(params.mcp);
+      // Collect provider state now, while the parent's Pi extensions are live;
+      // demid persists this per-dispatch environment for relaunch and attach.
+      const environment = collectSubagentEnvironment();
       const spec = {
         role: "worker" as const,
         task: params.task,
         cwd: params.cwd ?? ctx.cwd,
+        ...(Object.keys(environment).length === 0 ? {} : { env: environment }),
         ...(params.name === undefined ? {} : { name: params.name }),
         ...(workspace === undefined ? {} : { workspace }),
         ...(params.profile === undefined ? {} : { profile: params.profile }),
@@ -55,6 +66,7 @@ export function registerDemiTools(
         ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
         ...(params.tools === undefined ? {} : { tools: params.tools }),
         ...(params.no_queue === undefined ? {} : { noQueue: params.no_queue }),
+        ...(mcp === undefined ? {} : { mcp }),
       };
       const spawned = await client.call<SpawnResult>("agents.spawn", spec);
       const detail = await client.call<AgentDetail>("agents.get", { id: spawned.id });
@@ -155,6 +167,58 @@ export function registerDemiTools(
   });
 
   pi.registerTool({
+    name: "inbox",
+    label: "Inbox",
+    description:
+      "List open questions from agents in your Demi subtree. Use answer to answer a question you can resolve; if you cannot, send a normal message to your parent to escalate.",
+    promptSnippet: "Read open questions from your Demi subtree.",
+    promptGuidelines: [
+      "Check inbox when a worker asks a question. Answer what you can; when you cannot answer, escalate with a concise normal message to your parent. This is guidance, not a gate.",
+    ],
+    parameters: TypeBox.Object({
+      agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String({ description: "Optional agent names or ids within your subtree" }))),
+    }),
+    async execute(_toolCallId, params) {
+      const requests: InteractionRequest[] = [];
+      if (params.agent_ids === undefined) {
+        requests.push(...await client.call<InteractionRequest[]>("requests.list"));
+      } else {
+        const agents = await Promise.all(params.agent_ids.map((id) => resolveAgent(client, id)));
+        for (const agent of agents) {
+          requests.push(...await client.call<InteractionRequest[]>("requests.list", { agentId: agent.id }));
+        }
+      }
+      const unique = [...new Map(requests.map((request) => [request.id, request])).values()];
+      return {
+        content: [{ type: "text", text: unique.length ? formatRequestsForTool(unique) : "No open requests." }],
+        details: { requests: unique },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "answer",
+    label: "Answer",
+    description:
+      "Answer an open request in your Demi subtree. Pass the request id from inbox and its structured response; the first answer wins.",
+    promptSnippet: "Answer an open question from a child agent.",
+    parameters: TypeBox.Object({
+      request_id: TypeBox.String({ description: "Request id from inbox" }),
+      response: TypeBox.Any({ description: "Structured response matching the request kind" }),
+    }),
+    async execute(_toolCallId, params) {
+      await client.call("requests.respond", {
+        requestId: params.request_id,
+        response: params.response,
+      });
+      return {
+        content: [{ type: "text", text: `Request ${params.request_id}: answered.` }],
+        details: { requestId: params.request_id, answered: true },
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "stop",
     label: "Stop",
     description: "Park an agent to free memory, or kill it and leave it stopped.",
@@ -179,6 +243,12 @@ export function registerDemiTools(
   });
 }
 
+function formatRequestsForTool(requests: InteractionRequest[]): string {
+  return requests.map((request) =>
+    `${request.id} · agent ${request.agentId}\n${JSON.stringify(request.body, null, 2)}`,
+  ).join("\n\n");
+}
+
 async function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
   const rows = await client.call<AgentRow[]>("agents.list");
   const named = rows.filter((row) => row.name === value);
@@ -189,6 +259,20 @@ async function resolveAgent(client: BridgeClient, value: string): Promise<AgentR
   if (matches.length === 1) return matches[0]!;
   if (matches.length > 1) throw new Error(`${value} matches ${matches.length} agents`);
   throw new Error(`no agent named ${value}`);
+}
+
+function parseMcpSelection(value?: string): McpSel | undefined {
+  if (value === undefined) return undefined;
+  const selection = value.trim();
+  if (selection === "inherit") return { kind: "inherit" };
+  if (selection === "none") return { kind: "none" };
+  return {
+    kind: "names",
+    names: selection
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean),
+  };
 }
 
 function parseWorkspace(value?: string): WorkspaceReq | undefined {

@@ -142,7 +142,7 @@ impl Daemon {
         let lifecycle = if mode == StopMode::Kill {
             Lifecycle::Stopped(StopReason::User)
         } else {
-            Lifecycle::Parked
+            Lifecycle::Parked { auto: None }
         };
         self.reg.clear_admission(id, &lifecycle)?;
         self.publish_row(id);

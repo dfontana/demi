@@ -233,7 +233,63 @@ fn dispatch_accepts_profiles_and_parsed_mcp_but_rejects_mixed_tools() {
     .unwrap();
     let argv = manifest["argv"].as_array().unwrap();
     assert!(argv.windows(2).any(|pair| pair == ["--thinking", "high"]));
-    assert!(!argv.iter().any(|arg| arg == "--mcp"), "MCP stays unserved");
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--mcp", "linear,github"])
+    );
+
+    w.ok(&["stop", "w1"]);
+    w.ok(&["resume", "w1"]);
+    w.idle("w1");
+    let resumed: Value = serde_json::from_slice(
+        &fs::read(w.path(&format!("home/state/demi/agents/{id}/launch.2.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        resumed["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair == ["--mcp", "linear,github"])
+    );
+
+    w.ok(&["dispatch", "--mcp", "none", "no servers"]);
+    w.idle("w2");
+    let none: Value = serde_json::from_slice(
+        &fs::read(w.path(&format!(
+            "home/state/demi/agents/{}/launch.1.json",
+            w.row("w2")["id"].as_str().unwrap()
+        )))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        none["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair == ["--mcp", ""])
+    );
+
+    w.ok(&["dispatch", "--mcp", "inherit", "normal inherit"]);
+    w.idle("w3");
+    let inherit_id = w.row("w3")["id"].as_str().unwrap().to_owned();
+    let inherit: Value = serde_json::from_slice(
+        &fs::read(w.path(&format!(
+            "home/state/demi/agents/{inherit_id}/launch.1.json"
+        )))
+        .unwrap(),
+    )
+    .unwrap();
+    let inherit_argv = inherit["argv"].as_array().unwrap();
+    assert!(!inherit_argv.iter().any(|arg| arg == "--mcp"));
+    assert!(
+        inherit["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT")
+    );
 }
 
 #[test]

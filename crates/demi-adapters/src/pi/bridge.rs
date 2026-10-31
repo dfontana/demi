@@ -15,6 +15,8 @@ const PROTOCOL: &str = include_str!("../../../../bridge/src/protocol.ts");
 const TOOLS: &str = include_str!("../../../../bridge/src/tools.ts");
 const DELIVERY: &str = include_str!("../../../../bridge/src/delivery.ts");
 const DIRECTOR_PROMPT: &str = include_str!("../../../../bridge/src/director-prompt.ts");
+const REQUESTS: &str = include_str!("../../../../bridge/src/requests.ts");
+const ENVIRONMENT: &str = include_str!("../../../../bridge/src/environment.ts");
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Install the bridge and return its entry point. Existing content is verified
@@ -37,6 +39,8 @@ pub(super) fn install(data_dir: &Path) -> Result<PathBuf, String> {
         "director-prompt.ts",
         DIRECTOR_PROMPT.as_bytes(),
     )?;
+    write_or_verify(&install_dir, "requests.ts", REQUESTS.as_bytes())?;
+    write_or_verify(&install_dir, "environment.ts", ENVIRONMENT.as_bytes())?;
     verify_dir(&install_dir)?;
 
     Ok(install_dir.join("index.ts"))
@@ -52,6 +56,8 @@ fn content_hash() -> String {
         ("tools.ts", TOOLS.as_bytes()),
         ("delivery.ts", DELIVERY.as_bytes()),
         ("director-prompt.ts", DIRECTOR_PROMPT.as_bytes()),
+        ("requests.ts", REQUESTS.as_bytes()),
+        ("environment.ts", ENVIRONMENT.as_bytes()),
     ] {
         hash.update(name.as_bytes());
         hash.update([0]);
@@ -201,6 +207,10 @@ mod tests {
             fs::read(dir.join("director-prompt.ts")).unwrap(),
             DIRECTOR_PROMPT.as_bytes()
         );
+        assert_eq!(
+            fs::read(dir.join("requests.ts")).unwrap(),
+            REQUESTS.as_bytes()
+        );
         for private in [&data, &data.join("bridge"), dir] {
             assert_eq!(
                 fs::metadata(private).unwrap().permissions().mode() & 0o777,
@@ -214,6 +224,8 @@ mod tests {
             "tools.ts",
             "delivery.ts",
             "director-prompt.ts",
+            "requests.ts",
+            "environment.ts",
         ] {
             assert_eq!(
                 fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
@@ -222,7 +234,7 @@ mod tests {
         }
         assert_eq!(
             fs::read_dir(dir).unwrap().count(),
-            6,
+            8,
             "successful atomic writes leave no temporary files"
         );
         let inode = fs::metadata(&index).unwrap().ino();

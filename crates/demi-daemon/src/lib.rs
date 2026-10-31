@@ -9,6 +9,8 @@ pub mod config;
 mod daemon;
 mod delivery;
 mod history;
+mod mcp;
+mod notifications;
 pub mod paths;
 pub mod profiles;
 pub mod registry;
@@ -17,4 +19,4 @@ mod shim;
 pub mod util;
 pub mod workspace;
 
-pub use daemon::{Config, RESUME_MESSAGE, run};
+pub use daemon::{Config, PendingDeliveryGuard, RESUME_MESSAGE, RegistryPendingDeliveries, run};

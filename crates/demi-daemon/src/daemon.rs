@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
@@ -33,6 +33,29 @@ pub const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({rea
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
 
+/// Pending recipient work blocks idle parking; registry errors fail closed.
+pub trait PendingDeliveryGuard: std::fmt::Debug + Send + Sync {
+    fn has_pending(&self, registry: &Registry, recipient: &AgentId) -> Result<bool>;
+}
+
+/// Reads the existing M2-05 result and M2-07 request-route stores, including
+/// reserved but not yet acknowledged batches. No parallel delivery state.
+#[derive(Debug, Default)]
+pub struct RegistryPendingDeliveries;
+
+impl PendingDeliveryGuard for RegistryPendingDeliveries {
+    fn has_pending(&self, registry: &Registry, recipient: &AgentId) -> Result<bool> {
+        Ok(registry
+            .pending_deliveries()?
+            .iter()
+            .any(|delivery| delivery.parent_id.as_ref() == Some(recipient))
+            || registry
+                .pending_request_routes()?
+                .iter()
+                .any(|(parent, _)| parent == recipient))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
@@ -50,11 +73,16 @@ pub struct Config {
     pub logs: crate::config::Logs,
     pub max_depth: u8,
     pub rate_limit: crate::config::RateLimit,
+    pub notify: demi_protocol::daemon::NotificationSettings,
+    pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub profiles: crate::profiles::ProfileStore,
     pub profile_defaults: crate::config::ProfileDefaults,
     pub max_running: u32,
     pub writers_per_repo: u32,
+    pub idle_park_minutes: u32,
+    pub idle_park_after: Duration,
+    pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
 }
 
 impl Config {
@@ -75,12 +103,15 @@ impl Config {
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         let settings = crate::config::settings_from_env()?;
+        let idle_park_minutes = settings.parking.idle_minutes.get();
+        let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
+        let idle_park_after = configured_idle_park_after;
         let pi_agent_dir = crate::profiles::agent_dir_from_env()?;
         let profiles = crate::profiles::ProfileStore::new(pi_agent_dir.join("agents"));
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
-            exec: vec![exe, "attach-exec".into()],
+            exec: vec![exe.clone(), "attach-exec".into()],
             harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
@@ -88,11 +119,16 @@ impl Config {
             logs: settings.logs,
             max_depth: settings.limits.max_depth,
             rate_limit: settings.rate_limit,
+            notify: settings.notify,
+            desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             profiles,
             profile_defaults: settings.profile_defaults,
             max_running: settings.limits.max_running.get(),
             writers_per_repo: settings.limits.writers_per_repo.get(),
+            idle_park_minutes,
+            idle_park_after,
+            pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
         })
     }
 }
@@ -101,6 +137,7 @@ pub struct Daemon {
     pub cfg: Config,
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
+    pub notifications: crate::notifications::NotificationService,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub(crate) admission: Mutex<()>,
     /// Serializes global director ensure/replace operations in one daemon.
@@ -137,7 +174,7 @@ impl Daemon {
 
     /// A live RPC shim holds `shim.lock`; while attached, the interactive
     /// helper holds it instead.
-    fn rpc_live(&self, id: &AgentId) -> Result<bool> {
+    pub(crate) fn rpc_live(&self, id: &AgentId) -> Result<bool> {
         let attached = self
             .reg
             .lease(id)?
@@ -260,7 +297,7 @@ impl Daemon {
                 });
             let ended = matches!(
                 a.lifecycle,
-                Lifecycle::Parked
+                Lifecycle::Parked { .. }
                     | Lifecycle::Exited
                     | Lifecycle::Failed { .. }
                     | Lifecycle::Stopped(_)
@@ -591,9 +628,15 @@ impl Daemon {
                     if let Some(info) = &info {
                         self.reg.set_launch_exit(&rec.id, n, info)?;
                     }
-                    match (exited, rec.stop_intent) {
-                        (true, Some(StopMode::Park)) => Lifecycle::Parked,
-                        (true, Some(StopMode::Kill)) => Lifecycle::Stopped(StopReason::User),
+                    match (exited, rec.stop_intent.as_ref()) {
+                        (true, Some(intent)) if intent.mode == StopMode::Park => {
+                            Lifecycle::Parked {
+                                auto: intent.auto_park.clone(),
+                            }
+                        }
+                        (true, Some(intent)) if intent.mode == StopMode::Kill => {
+                            Lifecycle::Stopped(StopReason::User)
+                        }
                         _ => match crash_reason(&dir, n, info.as_ref()) {
                             None => Lifecycle::Exited,
                             reason => {
@@ -766,10 +809,15 @@ pub fn run(cfg: Config) -> Result<()> {
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(ctx("chmod demid.sock"))?;
         let reg = Registry::open(&cfg.paths.db())?;
+        let notifications = crate::notifications::NotificationService::new(
+            cfg.notify,
+            cfg.desktop_notify_command.clone(),
+        );
         let d = Arc::new(Daemon {
             cfg,
             reg,
             bus: broadcast::channel(4096).0,
+            notifications,
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
@@ -839,6 +887,10 @@ mod crash_tests {
 }
 
 #[cfg(test)]
+#[path = "integration_tests.rs"]
+mod integration_tests;
+
+#[cfg(test)]
 mod history_tests {
     use super::*;
     use demi_adapters::driver::{Driver, Launch};
@@ -870,7 +922,7 @@ mod history_tests {
         }
     }
 
-    fn daemon(dir: &Path) -> Arc<Daemon> {
+    pub(super) fn daemon(dir: &Path) -> Arc<Daemon> {
         let paths = Paths {
             runtime: dir.join("runtime"),
             state: dir.join("state"),
@@ -889,13 +941,22 @@ mod history_tests {
                 logs: crate::config::Logs::default(),
                 max_depth: crate::config::Limits::default().max_depth,
                 rate_limit: crate::config::RateLimit::default(),
+                notify: demi_protocol::daemon::NotificationSettings::default(),
+                desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 profiles: crate::profiles::ProfileStore::new(dir.join("pi-agent/agents")),
                 profile_defaults: crate::config::ProfileDefaults::default(),
                 max_running: 8,
                 writers_per_repo: 3,
+                idle_park_minutes: 20,
+                idle_park_after: Duration::from_secs(20 * 60),
+                pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
             },
             bus: broadcast::channel(16).0,
+            notifications: crate::notifications::NotificationService::new(
+                demi_protocol::daemon::NotificationSettings::default(),
+                vec![],
+            ),
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
@@ -904,7 +965,7 @@ mod history_tests {
         })
     }
 
-    fn record(id: AgentId) -> AgentRecord {
+    pub(super) fn record(id: AgentId) -> AgentRecord {
         let spec: SpawnSpec =
             serde_json::from_value(json!({"role":"worker","cwd":"/unused"})).unwrap();
         AgentRecord {
@@ -920,7 +981,7 @@ mod history_tests {
             session_ref: SessionRef::Pi {
                 session_file: "/unused".into(),
             },
-            lifecycle: Lifecycle::Parked,
+            lifecycle: Lifecycle::Parked { auto: None },
             run_status: RunStatus::Idle,
             last_status_before_interrupt: None,
             usage: None,
@@ -957,7 +1018,7 @@ mod history_tests {
         parent.spec.model = Some("provider/director-model".into());
         parent.spec.thinking = Some("medium".into());
         parent.spec.tools = Some("read,bash".into());
-        parent.spec.mcp = Some(McpSel::Inherit);
+        parent.spec.mcp = Some(McpSel::Names(vec!["parent".into()]));
         parent.spec.workspace = Some(WorkspaceReq::Shared);
 
         let profile = crate::profiles::parse_profile(
@@ -966,7 +1027,8 @@ mod history_tests {
         )
         .unwrap();
         let mut explicit: SpawnSpec = serde_json::from_value(
-            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model"}),
+            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model",
+                "mcp":{"kind":"names", "names":["dispatch"]}}),
         )
         .unwrap();
         resolve_profile_fields(
@@ -986,23 +1048,32 @@ mod history_tests {
                 workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
             })
         );
-        assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["linear".into()])));
+        assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["dispatch".into()])));
 
-        let mut inherited: SpawnSpec =
+        let mut profiled: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
         resolve_profile_fields(
-            &mut inherited,
-            None,
+            &mut profiled,
+            Some(&profile),
             Some(&parent),
             &crate::config::ProfileDefaults::default(),
         )
         .unwrap();
+        assert_eq!(profiled.mcp, Some(McpSel::Names(vec!["linear".into()])));
+
+        let mut inherited: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        let inherited_config = crate::config::ProfileDefaults {
+            mcp: Some(McpSel::None),
+            ..crate::config::ProfileDefaults::default()
+        };
+        resolve_profile_fields(&mut inherited, None, Some(&parent), &inherited_config).unwrap();
         assert_eq!(inherited.model.as_deref(), Some("provider/director-model"));
         assert_eq!(inherited.thinking.as_deref(), Some("medium"));
         assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
         assert_eq!(inherited.harness, Some(HarnessId::Pi));
         assert_eq!(inherited.workspace, Some(WorkspaceReq::Shared));
-        assert_eq!(inherited.mcp, Some(McpSel::Inherit));
+        assert_eq!(inherited.mcp, Some(McpSel::Names(vec!["parent".into()])));
 
         let defaults = crate::config::ProfileDefaults {
             model: Some("provider/config-model".into()),
@@ -1024,6 +1095,17 @@ mod history_tests {
             Some(WorkspaceReq::Isolated { base: None })
         );
         assert_eq!(configured.mcp, Some(McpSel::None));
+
+        let mut defaulted: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut defaulted,
+            None,
+            None,
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(defaulted.mcp, Some(McpSel::Inherit));
     }
 
     #[tokio::test]
@@ -1055,7 +1137,7 @@ mod history_tests {
                 .agents()
                 .unwrap()
                 .iter()
-                .all(|a| a.lifecycle == Lifecycle::Parked)
+                .all(|a| matches!(a.lifecycle, Lifecycle::Parked { .. }))
         );
     }
 

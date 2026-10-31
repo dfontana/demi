@@ -1,6 +1,8 @@
 //! Cross-ticket regressions: use the real daemon/shim and fake harness only.
 use super::*;
 
+mod requests;
+
 fn sql(w: &World, query: &str) -> Value {
     let out = Command::new("python3").args(["-c", "import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))"])
         .arg(w.path("home/state/demi/demi.db")).arg(query).output().unwrap();

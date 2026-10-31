@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
-use demi_protocol::agent::{HarnessId, SessionRef};
+use demi_protocol::agent::{HarnessId, McpSel, SessionRef};
 use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
@@ -22,8 +22,9 @@ use crate::driver::{
 };
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 6] =
-    ["dispatch", "send", "agents", "stop", "wait", "result"];
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 8] = [
+    "dispatch", "send", "agents", "stop", "wait", "result", "inbox", "answer",
+];
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
@@ -298,6 +299,11 @@ impl Harness for PiHarness {
         }
         if let Some(tools) = l.tools {
             argv.extend(["--tools".into(), tools_with_bridge(tools)]);
+        }
+        match l.mcp {
+            Some(McpSel::Names(names)) => argv.extend(["--mcp".into(), names.join(",")]),
+            Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
+            Some(McpSel::Inherit) | None => {}
         }
         argv.extend([
             "--append-system-prompt".into(),
@@ -618,18 +624,22 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner instructions").unwrap();
         let addenda = vec!["Profile instructions".to_owned()];
-        let launch = |headless, tools| Launch {
+        let launch = |headless, tools, mcp| Launch {
             agent: &agent,
             session: &session,
             model: Some("provider/model"),
             thinking: Some("high"),
             tools,
+            mcp,
             agent_dir: &agent_dir,
             cwd: &cwd,
             system_prompt_addenda: &addenda,
             headless,
         };
-        let argv = h.argv(&launch(true, Some("read,edit"))).unwrap();
+        let named_mcp = McpSel::Names(vec!["linear".into(), "github".into()]);
+        let argv = h
+            .argv(&launch(true, Some("read,edit"), Some(&named_mcp)))
+            .unwrap();
         let sessions = dir.path().join("data/pi-sessions/a");
         assert_eq!(argv[..3], ["pi", "--mode", "rpc"]);
         assert!(argv.contains(&sessions.join("a.jsonl").to_string_lossy().into_owned()));
@@ -639,8 +649,15 @@ mod tests {
         );
         assert!(argv.windows(2).any(|pair| pair == ["--thinking", "high"]));
         assert!(argv.windows(2).any(|pair| {
-            pair == ["--tools", "read,edit,dispatch,send,agents,stop,wait,result"]
+            pair == [
+                "--tools",
+                "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer",
+            ]
         }));
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--mcp", "linear,github"])
+        );
         let prompt_path = argv
             .windows(2)
             .find(|pair| pair[0] == "--append-system-prompt")
@@ -659,7 +676,9 @@ mod tests {
         assert!(extension.is_file());
         assert!(sessions.is_dir());
 
-        let attached = h.argv(&launch(false, Some("+codemode,-write"))).unwrap();
+        let attached = h
+            .argv(&launch(false, Some("+codemode,-write"), Some(&named_mcp)))
+            .unwrap();
         assert!(!attached.contains(&"rpc".into()));
         assert!(
             attached
@@ -667,12 +686,22 @@ mod tests {
                 .any(|pair| pair == ["--tools", "+codemode,-write"])
         );
         assert!(attached.iter().any(|arg| arg == "--append-system-prompt"));
-        let attached_allowlist = h.argv(&launch(false, Some("read"))).unwrap();
-        assert!(
-            attached_allowlist
-                .windows(2)
-                .any(|pair| { pair == ["--tools", "read,dispatch,send,agents,stop,wait,result"] })
-        );
+        let attached_allowlist = h
+            .argv(&launch(false, Some("read"), Some(&named_mcp)))
+            .unwrap();
+        assert!(attached_allowlist.windows(2).any(|pair| {
+            pair == [
+                "--tools",
+                "read,dispatch,send,agents,stop,wait,result,inbox,answer",
+            ]
+        }));
+        let inherited = McpSel::Inherit;
+        let inherited_argv = h.argv(&launch(true, None, Some(&inherited))).unwrap();
+        assert!(!inherited_argv.iter().any(|arg| arg == "--mcp"));
+        let none = McpSel::None;
+        let none_argv = h.argv(&launch(false, None, Some(&none))).unwrap();
+        assert!(none_argv.windows(2).any(|pair| pair == ["--mcp", ""]));
+
         let attached_extension = attached
             .windows(2)
             .find(|pair| pair[0] == "--extension")
@@ -723,7 +752,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop,wait,result"
+            "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");
@@ -867,6 +896,30 @@ mod tests {
             })
         ));
         assert_eq!(d.idle(), Idle::Confirmed);
+
+        let mut queued = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        let probe = queued
+            .encode(&AgentCommand::GetState)
+            .unwrap()
+            .lines
+            .remove(0);
+        queued.decode_input(probe.as_bytes(), Timestamp(1));
+        let reply = r#"{"type":"response","id":"d1","command":"get_state","success":true,"data":{"isStreaming":false,"pendingMessageCount":1}}"#;
+        assert!(matches!(
+            &queued.decode(reply.as_bytes(), Timestamp(2))[..],
+            [
+                Output::Probed,
+                Output::Control {
+                    result: Ok(ControlResponse::SessionState { .. }),
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(
+            queued.idle(),
+            Idle::Unconfirmed,
+            "a queued follow-up must block auto-park"
+        );
 
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
         assert_eq!(

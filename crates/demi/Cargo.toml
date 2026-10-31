@@ -18,6 +18,7 @@ demi-protocol = { path = "../demi-protocol" }
 demi-shim = { path = "../demi-shim" }
 demi-tui = { path = "../demi-tui" }
 nix.workspace = true
+notify-rust.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
