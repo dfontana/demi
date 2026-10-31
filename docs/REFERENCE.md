@@ -1,6 +1,6 @@
 # Reference: external facts Demi depends on
 
-Recorded facts with evidence; design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked 2026-10-22/23, the S5b crate survey 2026-10-24. When a harness version changes, re-check them and rerun the codec fixtures. **[L]** marks a live observation from S3/S4 or the recorded trust follow-up; no live calls have been made since.
+Recorded facts with evidence; design decisions live in [DESIGN.md](DESIGN.md). Harness facts were checked 2026-10-22/23, the S5b crate survey 2026-10-24. When a harness version changes, re-check them and rerun the codec fixtures. **[L]** marks a live observation from S3/S4, the recorded trust follow-up, or the owner's Linux dogfood run (2026-10-30, Pi 1.4.0, zmx 0.8.1), which ran Demi's M1 Pi path end to end on 1.4.0; the Pi facts below were not re-checked field by field against 1.4.0.
 
 ## Pi RPC (Pi 1.2.0)
 
@@ -95,7 +95,7 @@ Sources: the installed docs `@earendil-works/pi-coding-agent/docs/{rpc,rpc-comma
 | **subagent** (`/vibe`) | Works, but nests a second orchestrator | **The prototype.** Tools `subagent`, `subagent_send`, `subagent_wait`, `subagent_list`, `subagent_kill`. Results are pushed to the director, capped at 16 KiB. Cache warming is off for idle workers. No replay on restart. Agent files `~/.pi/agent/agents/*.md` become profiles. `rpc.ts` hardening: LF-only, an 8 MiB record cap, skip huge `agent_end`, a stderr tail, TERM→KILL. `fake-rpc.ts` is the model for the fake harness. `environment.ts` holds the env-provider registry. |
 | **mcp** | Works. The `/mcp` panel is `custom()`, so it is TUI-only. Emits an empty `setStatus{statusKey:"mcp"}` at startup and after tool calls [L]. | One `mcp` proxy tool. Servers are off by default. Children receive `PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT = {version:1, servers:[{name, identity}]}` (no credentials). `identity = sha256(JSON.stringify([command,args,env,cwd,url,headers,auth]))[:16]`, which depends on key order; porting it would need `serde_json/preserve_order`. Catalog: `~/.pi/agent/mcp.json` plus `<cwd>/.mcp.json` (the project wins). |
 | **helix-mode** | Irrelevant | About 1.9k lines subclassing Pi's `CustomEditor`. Historical UX reference for Normal/Insert/Select, `gw` labels, search and tool-row navigation; real Helix, not this best-effort extension's quirks, is authoritative for `demi-editor` (Q24). |
-| **rpiv-ask-user-question** (third party) | Works through `rpc-fallback.ts`, as sequential select/input dialogs [L]: select options read `"1. red — Choose red."` plus `"3. Type something."` (which opens an input titled `…\n\nType your answer:`); multi-select becomes an input with numbered options in the title and placeholder `"1,3"`. The tool result's `details.answers[]` holds `kind` option/custom/multi. Lost: previews, real multi-select and tabbed review. Prints one stderr warning about `typebox` peerDependencies. Its dialog passes no abort `signal`. | Becomes a sequence of inbox requests. |
+| **rpiv-ask-user-question** (third party) | Works through `rpc-fallback.ts`, as sequential select/input dialogs [L]: select options read `"1. red — Choose red."` plus `"3. Type something."` (which opens an input titled `…\n\nType your answer:`); multi-select becomes an input with numbered options in the title and placeholder `"1,3"`. The tool result's `details.answers[]` holds `kind` option/custom/multi. Lost: previews, real multi-select and tabbed review. Prints one stderr warning about `typebox` peerDependencies (Pi 1.4.0 words it as host-provided packages needing a `"*"` peerDependencies range). Its dialog passes no abort `signal`. | Becomes a sequence of inbox requests. |
 | **builtin-rows**, `shared/tool-row.ts` | Renderers don't run headless | The compact row style: `name <state> <params…> → <summary>`, expanded on demand. |
 | **todo** | The widget arrives as `setWidget` | A widget in the agent view. |
 | **notify** | Skips itself outside the TUI | Superseded by Demi notifications. |
@@ -304,6 +304,7 @@ Cursor's ACP sessions are separate from its terminal chats, so attach varies by 
 ## Terminal tools
 
 - **zmx 0.8.1** (S3 [L], Linux): a session persister on libghostty-vt that claims kitty-graphics compatibility. Default socket dir `$XDG_RUNTIME_DIR/zmx`, relocatable with `ZMX_DIR`.
+  - Interactive Pi consumes Ctrl+C typed through zmx without exiting; Pi rewrites its process title to plain `pi`, so its `--session` argv is only visible on the parent (`demi shim` or `demi attach-exec`) (dogfood [L]).
   - `zmx attach [--labels k=v] <name> <cmd…>` (no `--`) creates a session; with stdin from `/dev/null` the client exits 0 at once and the command keeps running in a PTY. `zmx attach <name>` from a terminal redraws the screen. `zmx list` shows `name=… pid=… clients=N … cmd=… <labels>`.
   - **`ZMX_SESSION` hazard:** when inherited (the caller is itself inside zmx), `attach` tries to switch the current client and fails (`session "…" does not exist`). Unset it.
   - `ctrl+\` (0x1c) detaches: the client exits 0 and the session survives. `ZMX_NO_DETACH_KEY` disables the key; `zmx detach` detaches all clients.
@@ -311,7 +312,7 @@ Cursor's ACP sessions are separate from its terminal chats, so attach varies by 
   - **Exit:** the session disappears within about 1 s of its command exiting. `zmx wait <name>` blocks until then but exits **1** ("1 session(s) disappeared before completing"), losing the exit code; `history` is then gone, only `$ZMX_DIR/logs/<name>.log` remains. `zmx run <name> -d cmd` types into a login shell instead: `wait` returns the real code and `list` shows `ended=… exit_code=…`, but the shell outlives the command and needs `zmx kill`.
   - macOS: release tarballs `macos-aarch64` and `macos-x86_64`, and `brew install neurosnap/tap/zmx`; not run on a Mac.
   - `zmx attach` returns at once even with captured stdio pipes, and `zmx list` exits 0 when there are no sessions (verified with 0.8.1 during the M1 design audit; Demi's session probe relies on both).
-  - Untested: kitty graphics across reattach; closing the terminal while a client is attached.
+  - Closing the terminal while a client is attached left the session running, and `zmx attach` from a new terminal reached it (owner dogfood, 2026-10-30 [L]). Untested: kitty graphics across reattach.
 - **kitty**: `kitty @ launch --type=tab|window --cwd <dir> …` requires `allow_remote_control`.
 
 ## Spike findings

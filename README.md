@@ -11,7 +11,7 @@ History is loaded lazily from Demi's launch logs; `transcript.get` pages it with
 
 Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary); a thin TypeScript Pi extension for directors arrives in M2. It targets Linux and macOS only.
 
-**Status:** milestone M1 (Pi core, human-driven) is built: tickets 01–12 and 14–26 are done and verified against a fake harness on Linux. Ticket 13, the owner's Linux dogfood run and then the real-Mac check, remains; nothing has run against real Pi/zmx or on a Mac yet. Directors, the Pi bridge and Claude are not built; M1 loads no Pi extension, and switching sessions while attached is unsupported (Demi continues the session it launched). Read, in order:
+**Status:** milestone M1 (Pi core, human-driven) is built: tickets 01–12 and 14–26 are done and verified against a fake harness on Linux, and the owner's Linux dogfood run against real Pi 1.4.0 and zmx passed on 2026-10-30. The real-Mac check (ticket 13) remains; nothing has run on a Mac yet. Directors, the Pi bridge and Claude are not built; M1 loads no Pi extension, and switching sessions while attached is unsupported (Demi continues the session it launched). Read, in order:
 1. [STATUS.md](STATUS.md)
 2. [docs/M1.md](docs/M1.md)
 3. [docs/DESIGN.md](docs/DESIGN.md)
