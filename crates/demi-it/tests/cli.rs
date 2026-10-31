@@ -199,21 +199,41 @@ fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
 }
 
 #[test]
-fn dispatch_refuses_m2_profile_and_mcp_by_name() {
+fn dispatch_accepts_profiles_and_parsed_mcp_but_rejects_mixed_tools() {
     let w = World::new();
-    for (args, field) in [
-        (
-            ["dispatch", "--profile", "implementer", "task"],
-            "`profile`",
-        ),
-        (["dispatch", "--mcp", "linear,github", "task"], "`mcp`"),
-    ] {
-        let out = w.demi(&args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success());
-        assert!(err.contains(field) && err.contains("M2"), "{err}");
-    }
-    assert!(w.rows().is_empty(), "no agent was created");
+    let profile_dir = w.path("home/.pi/agent/agents");
+    fs::create_dir_all(&profile_dir).unwrap();
+    fs::write(
+        profile_dir.join("implementer.md"),
+        "---\nname: implementer\nthinking: high\n---\nProfile instructions.",
+    )
+    .unwrap();
+
+    let invalid = w.demi(&["dispatch", "--tools", "read,+edit", "invalid"]);
+    let error = String::from_utf8_lossy(&invalid.stderr);
+    assert!(!invalid.status.success());
+    assert!(error.contains("cannot mix a plain allowlist"), "{error}");
+    assert!(w.rows().is_empty(), "invalid tools do not create an agent");
+
+    w.ok(&[
+        "dispatch",
+        "--profile",
+        "implementer",
+        "--mcp",
+        "linear,github",
+        "task",
+    ]);
+    w.idle("w1");
+    let row = w.row("w1");
+    assert_eq!(row["lifecycle"]["state"], "running");
+    let id = row["id"].as_str().unwrap();
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(w.path(&format!("home/state/demi/agents/{id}/launch.1.json"))).unwrap(),
+    )
+    .unwrap();
+    let argv = manifest["argv"].as_array().unwrap();
+    assert!(argv.windows(2).any(|pair| pair == ["--thinking", "high"]));
+    assert!(!argv.iter().any(|arg| arg == "--mcp"), "MCP stays unserved");
 }
 
 #[test]

@@ -226,6 +226,8 @@ pub enum Disposition {
     /// The harness was relaunched first (it was parked, stopped or
     /// interrupted).
     Relaunched,
+    /// A relaunch and its prompt are durably waiting for capacity.
+    Queued,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

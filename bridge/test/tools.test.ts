@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerDemiExtension } from "../src/index.ts";
-import type { SchemaBuilder } from "../src/tools.ts";
+import { registerDemiTools, type SchemaBuilder } from "../src/tools.ts";
+import type { BridgeClient } from "../src/client.ts";
 
 interface RpcRecord {
   id?: number;
@@ -50,6 +51,7 @@ function fakeTypebox(): SchemaBuilder {
   return {
     Object: (properties: unknown) => ({ type: "object", properties }),
     String: (options?: unknown) => ({ type: "string", ...(options as object ?? {}) }),
+    Boolean: (options?: unknown) => ({ type: "boolean", ...(options as object ?? {}) }),
     Optional: (schema: unknown) => schema,
     Union: (schemas: unknown[]) => ({ anyOf: schemas }),
     Literal: (constValue: string) => ({ const: constValue }),
@@ -127,6 +129,29 @@ async function closeServer(server: Server, sockets: Set<Socket>): Promise<void> 
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
+test("native agents names actual parents for siblings and a later grandchild, even filtered", async () => {
+  const row = (id: string, parentId?: string, depth = 1): FakeAgent => ({
+    id, name: id, role: id === "director" ? "director" : "worker", parentId, depth,
+    lifecycle: { state: "running" }, status: "idle", openRequests: 0,
+    subagentsRunning: 0, cwd: "/repo",
+  });
+  const rows = [
+    row("director", undefined, 0), row("child-A", "director"),
+    row("child-B", "director"), row("grandchild-A", "child-A", 2),
+    row("human-root"),
+  ];
+  const pi = mockPi();
+  const client = { call: async () => rows } as unknown as BridgeClient;
+  registerDemiTools(pi.api, client, fakeTypebox());
+  const result = text(await invoke(pi, "agents"));
+  assert.match(result, /child-B .*parent director\ngrandchild-A .*parent child-A/);
+  assert.ok(result.split("\n").every((line) => !line.startsWith(" ")), "no false tree nesting");
+  assert.doesNotMatch(result.split("\n").at(-1)!, /parent/);
+  const filtered = text(await invoke(pi, "agents", { filter: "grandchild" }));
+  assert.match(filtered, /^grandchild-A .*parent child-A/);
+  assert.equal(filtered.split("\n").length, 1);
+});
+
 test("native dispatch tools derive nested parents and refuse work beyond max_depth", async () => {
   const directory = await mkdtemp(join(tmpdir(), "demi-bridge-tools-"));
   const socketPath = join(directory, "demid.sock");
@@ -140,7 +165,9 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   ]);
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
+  const spawnedProfiles: (string | undefined)[] = [];
   const sendOrigins: string[] = [];
+  const noQueueValues: unknown[] = [];
   let nextAgent = 0;
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -163,6 +190,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
           spawnedParents.push(parent?.id);
+          spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
+          noQueueValues.push(params.noQueue);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
             continue;
@@ -221,11 +250,15 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
 
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
-    const child = await invoke(directors, "dispatch", { task: "child task", name: "child" });
+    const child = await invoke(directors, "dispatch", {
+      task: "child task", name: "child", profile: "implementer", no_queue: true,
+    });
+    assert.equal(noQueueValues[0], true, "bridge forwards no_queue as protocol noQueue");
     assert.match(text(child), /child.*starting/);
     const grandchild = await invoke(children, "dispatch", { task: "grandchild task", name: "grandchild" });
     assert.match(text(grandchild), /grandchild.*starting/);
     assert.deepEqual(spawnedParents, ["director", "worker-1"]);
+    assert.deepEqual(spawnedProfiles, ["implementer", undefined]);
     assert.equal(agents.get("worker-1")?.depth, 1);
     assert.equal(agents.get("worker-2")?.depth, 2);
     assert.equal(agents.get("worker-2")?.parentId, "worker-1");
@@ -237,8 +270,8 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
 
     const rows = await invoke(directors, "agents");
     assert.match(text(rows), /D director/);
-    assert.match(text(rows), /\n  child/);
-    assert.match(text(rows), /\n    grandchild/);
+    assert.match(text(rows), /\nchild .*parent director/);
+    assert.match(text(rows), /\ngrandchild .*parent worker-1/);
     assert.match(text(rows), /ctx 30%/);
     assert.match(text(rows), /\$1\.25/);
     assert.match(text(rows), /\?1/);

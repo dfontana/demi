@@ -22,7 +22,7 @@ export function registerDemiTools(
     name: "dispatch",
     label: "Dispatch",
     description:
-      "Start a Demi worker and return its compact tree row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>.",
+      "Start a Demi worker and return its compact row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>.",
     promptSnippet: "Start a worker through Demi; it appears in the agent tree.",
     parameters: TypeBox.Object({
       task: TypeBox.String({ description: "The worker's task" }),
@@ -31,8 +31,10 @@ export function registerDemiTools(
       workspace: TypeBox.Optional(
         TypeBox.String({ description: "shared, isolated, or join:<workspace_id>" }),
       ),
+      profile: TypeBox.Optional(TypeBox.String({ description: "Pi agent profile name" })),
       model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
       thinking: TypeBox.Optional(TypeBox.String({ description: "Optional Pi thinking level" })),
+      no_queue: TypeBox.Optional(TypeBox.Boolean({ description: "Refuse instead of queueing at capacity" })),
       tools: TypeBox.Optional(
         TypeBox.String({ description: "Optional Pi tool allowlist or modifier list" }),
       ),
@@ -45,9 +47,11 @@ export function registerDemiTools(
         cwd: params.cwd ?? ctx.cwd,
         ...(params.name === undefined ? {} : { name: params.name }),
         ...(workspace === undefined ? {} : { workspace }),
+        ...(params.profile === undefined ? {} : { profile: params.profile }),
         ...(params.model === undefined ? {} : { model: params.model }),
         ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
         ...(params.tools === undefined ? {} : { tools: params.tools }),
+        ...(params.no_queue === undefined ? {} : { noQueue: params.no_queue }),
       };
       const spawned = await client.call<SpawnResult>("agents.spawn", spec);
       const detail = await client.call<AgentDetail>("agents.get", { id: spawned.id });
@@ -94,7 +98,7 @@ export function registerDemiTools(
     name: "agents",
     label: "Agents",
     description:
-      "List Demi agents as compact tree rows with state, usage, workspace, diffstat, activity, and open requests.",
+      "List Demi agents as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
     promptSnippet: "List agents in the Demi tree.",
     parameters: TypeBox.Object({
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
@@ -166,6 +170,7 @@ export function formatAgentRow(row: AgentRow): string {
     `${row.role === "director" ? "D " : ""}${row.name}`,
     `${lifecycle(row.lifecycle)}/${row.status}`,
   ];
+  if (row.parentId) fields.push(`parent ${row.parentId}`);
   const usage = row.usage;
   const context = usage?.context?.percent;
   if (context != null) fields.push(`ctx ${context.toFixed(0)}%`);
@@ -176,7 +181,7 @@ export function formatAgentRow(row: AgentRow): string {
   }
   if (row.openRequests > 0) fields.push(`?${row.openRequests}`);
   if (row.lastActivity?.summary) fields.push(oneLine(row.lastActivity.summary, 64));
-  return `${"  ".repeat(Math.min(row.depth, 8))}${fields.join(" · ")}`;
+  return fields.join(" · ");
 }
 
 function lifecycle(value: AgentRow["lifecycle"]): string {

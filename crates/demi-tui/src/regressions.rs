@@ -53,6 +53,18 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn queued_agents_are_visible_as_queued_in_the_tree() {
+    let mut app = app();
+    app.agents[0].lifecycle = Lifecycle::Queued;
+    app.agents[0].status = RunStatus::Starting;
+    let rendered = screen(&mut app, 160, 35);
+    let tree = rendered
+        .lines()
+        .find(|line| line.contains("agent-a") && line.contains("queued"));
+    assert!(tree.is_some(), "{rendered}");
+}
+
+#[test]
 fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
     let mut app = app();
     let a = text_request("A", "agent-a");

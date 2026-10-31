@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
-use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec};
+use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
@@ -20,6 +20,7 @@ use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
+use crate::admission::{LaunchIntent, Prompt};
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
 use crate::registry::{AgentRecord, Registry, WorkspaceRecord};
@@ -49,6 +50,11 @@ pub struct Config {
     pub logs: crate::config::Logs,
     pub max_depth: u8,
     pub rate_limit: crate::config::RateLimit,
+    pub pi_agent_dir: PathBuf,
+    pub profiles: crate::profiles::ProfileStore,
+    pub profile_defaults: crate::config::ProfileDefaults,
+    pub max_running: u32,
+    pub writers_per_repo: u32,
 }
 
 impl Config {
@@ -69,6 +75,8 @@ impl Config {
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         let settings = crate::config::settings_from_env()?;
+        let pi_agent_dir = crate::profiles::agent_dir_from_env()?;
+        let profiles = crate::profiles::ProfileStore::new(pi_agent_dir.join("agents"));
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
@@ -80,6 +88,11 @@ impl Config {
             logs: settings.logs,
             max_depth: settings.limits.max_depth,
             rate_limit: settings.rate_limit,
+            pi_agent_dir,
+            profiles,
+            profile_defaults: settings.profile_defaults,
+            max_running: settings.limits.max_running.get(),
+            writers_per_repo: settings.limits.writers_per_repo.get(),
         })
     }
 }
@@ -89,6 +102,7 @@ pub struct Daemon {
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
     agents: Mutex<HashMap<AgentId, Handle>>,
+    pub(crate) admission: Mutex<()>,
     pub started: Instant,
 }
 
@@ -233,6 +247,7 @@ impl Daemon {
                 continue;
             }
             let uses = a.workspace_id.as_ref() == Some(&ws.id)
+                || matches!(&a.spec.workspace, Some(demi_protocol::agent::WorkspaceReq::Join { workspace_id }) if workspace_id == &ws.id)
                 || a.cwd.starts_with(&ws.path)
                 || path.as_ref().is_some_and(|p| {
                     std::fs::canonicalize(&a.cwd).is_ok_and(|cwd| cwd.starts_with(p))
@@ -261,49 +276,64 @@ impl Daemon {
 
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
-    pub fn spawn(
+    pub async fn spawn(
         self: &Arc<Self>,
         mut spec: SpawnSpec,
         caller_id: Option<&AgentId>,
     ) -> Result<SpawnResult> {
-        // Refused rather than silently ignored until they are built.
-        for (field, set) in [
-            ("profile", spec.profile.is_some()),
-            ("mcp", spec.mcp.is_some()),
-            ("limits", spec.limits.is_some()),
-        ] {
-            if set {
-                return Err(format!(
-                    "spawn field `{field}` is not supported in M1; it arrives in M2"
-                ));
-            }
+        // Spawn limits are budgets and remain later scope. MCP selections are
+        // parsed and persisted, but M2-09 owns their launch behavior.
+        if spec.limits.is_some() {
+            return Err("spawn field `limits` is not supported yet (budgets are later)".into());
         }
         // Caller identity is fixed by this connection's successful hello.
         // Never trust parent/origin values supplied in the spawn payload.
-        let (parent_id, origin) = match caller_id {
-            Some(id) => {
-                let parent = self
-                    .reg
+        let parent = caller_id
+            .map(|id| {
+                self.reg
                     .agent(id)?
-                    .ok_or_else(|| format!("unknown caller agent {id}"))?;
-                let origin = if parent.role == Role::Director {
-                    Origin::Director
-                } else {
-                    Origin::Agent
-                };
-                (Some(id.clone()), origin)
-            }
-            None => (None, Origin::Human),
-        };
+                    .ok_or_else(|| format!("unknown caller agent {id}"))
+            })
+            .transpose()?;
         if caller_id.is_some() && spec.role == Role::Director {
             return Err("an agent cannot dispatch another director".into());
         }
-        spec.parent_id = parent_id;
+        let origin = parent.as_ref().map_or(Origin::Human, |parent| {
+            if parent.role == Role::Director {
+                Origin::Director
+            } else {
+                Origin::Agent
+            }
+        });
+        spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
+
+        let profile = spec
+            .profile
+            .as_deref()
+            .map(|name| self.cfg.profiles.get(name))
+            .transpose()?;
+        resolve_profile_fields(
+            &mut spec,
+            profile.as_ref(),
+            parent.as_ref(),
+            &self.cfg.profile_defaults,
+        )?;
+        if let Some(thinking) = spec.thinking.as_deref()
+            && !matches!(
+                thinking,
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        {
+            return Err(format!("unsupported Pi thinking level `{thinking}`"));
+        }
+        if let Some(tools) = spec.tools.as_deref() {
+            crate::profiles::validate_tool_selection(tools)?;
+        }
 
         let harness = self.cfg.harness.id();
         if let Some(h) = spec.harness.as_ref().filter(|h| **h != harness) {
-            return Err(format!("harness {h:?} is not supported in M1"));
+            return Err(format!("harness {h:?} is not supported yet"));
         }
         if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
             return Err(format!(
@@ -335,7 +365,7 @@ impl Daemon {
             None => self.reg.next_name()?,
         };
         let session_ref = self.cfg.harness.new_session(&id);
-        let rec = AgentRecord {
+        let mut rec = AgentRecord {
             id: id.clone(),
             name: name.clone(),
             role: spec.role,
@@ -346,7 +376,7 @@ impl Daemon {
             cwd: spec.cwd.clone(),
             workspace_id: None,
             session_ref,
-            lifecycle: Lifecycle::Starting,
+            lifecycle: Lifecycle::Queued,
             run_status: RunStatus::Starting,
             last_status_before_interrupt: None,
             usage: None,
@@ -354,9 +384,29 @@ impl Daemon {
             spec: spec.clone(),
             created_at: now(),
         };
-        self.reg.insert_agent(&rec)?;
-        let handle = agent::start(self.clone(), id.clone(), Boot::New { task: spec.task });
-        self.agents.lock().unwrap().insert(id.clone(), handle);
+        let repo = self.writer_repo(&rec).await?;
+        let intent = LaunchIntent {
+            prepare: true,
+            prompt: spec.task.map(|text| Prompt {
+                text,
+                mode: demi_protocol::daemon::SendMode::Auto,
+                origin,
+            }),
+        };
+        let _gate = self.admission.lock().unwrap();
+        let admitted = self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?;
+        if !admitted && spec.no_queue {
+            return Err("capacity limit reached; dispatch refused by no_queue".into());
+        }
+        if admitted {
+            rec.lifecycle = Lifecycle::Starting;
+        }
+        self.reg
+            .insert_scheduled_agent(&rec, repo.as_deref(), (!admitted).then_some(&intent))?;
+        if admitted {
+            let handle = agent::start(self.clone(), id.clone(), Boot::Launch(intent));
+            self.agents.lock().unwrap().insert(id.clone(), handle);
+        }
         self.publish_row(&id);
         Ok(SpawnResult { id, name })
     }
@@ -364,8 +414,18 @@ impl Daemon {
     /// Startup: live shims are reattached and replayed; dead ones leave
     /// their agent `exited` (an exit file exists) or `interrupted`. Nothing
     /// is resumed.
-    fn reconcile(self: &Arc<Self>) -> Result<()> {
+    async fn reconcile(self: &Arc<Self>) -> Result<()> {
         for rec in self.reg.agents()? {
+            // Seed writer keys for rows from pre-queue versions, without
+            // enqueueing or resuming interrupted work.
+            if matches!(
+                rec.lifecycle,
+                Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
+            ) && self.reg.admission_repo(&rec.id)?.is_none()
+                && let Some(repo) = self.writer_repo(&rec).await?
+            {
+                self.reg.remember_repo(&rec.id, &repo)?;
+            }
             let dir = self.cfg.paths.agent_dir(&rec.id);
             // Any agent whose shim still runs is reattached, whatever the
             // registry says: a live harness is never left unread.
@@ -430,6 +490,82 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+}
+
+fn resolve_profile_fields(
+    spec: &mut SpawnSpec,
+    profile: Option<&crate::profiles::LoadedProfile>,
+    parent: Option<&AgentRecord>,
+    config: &crate::config::ProfileDefaults,
+) -> Result<()> {
+    let summary = profile.map(|profile| &profile.summary);
+    if spec.model.is_none() {
+        spec.model = summary
+            .and_then(|profile| profile.model.clone())
+            .or_else(|| parent.and_then(|record| record.spec.model.clone()))
+            .or_else(|| config.model.clone());
+    }
+    if spec.thinking.is_none() {
+        spec.thinking = summary
+            .and_then(|profile| profile.thinking.clone())
+            .or_else(|| parent.and_then(|record| record.spec.thinking.clone()))
+            .or_else(|| config.thinking.clone());
+    }
+    if spec.tools.is_none() {
+        spec.tools = summary
+            .and_then(|profile| profile.tools.as_ref().map(|tools| tools.join(",")))
+            .or_else(|| parent.and_then(|record| record.spec.tools.clone()))
+            .or_else(|| config.tools.as_ref().map(|tools| tools.join(",")));
+    }
+    if spec.harness.is_none() {
+        spec.harness = summary
+            .and_then(|profile| profile.harness.clone())
+            .or_else(|| {
+                parent.map(|record| {
+                    record
+                        .spec
+                        .harness
+                        .clone()
+                        .unwrap_or_else(|| record.harness.clone())
+                })
+            })
+            .or_else(|| config.harness.clone());
+    }
+    if spec.workspace.is_none() {
+        spec.workspace = summary
+            .and_then(|profile| profile.workspace)
+            .map(|workspace| workspace_request(workspace, parent))
+            .or_else(|| parent.and_then(|record| record.spec.workspace.clone()))
+            .or_else(|| {
+                config
+                    .workspace
+                    .map(|workspace| workspace_request(workspace, parent))
+            });
+    }
+    if spec.mcp.is_none() {
+        spec.mcp = summary
+            .and_then(|profile| profile.mcp.clone())
+            .or_else(|| parent.and_then(|record| record.spec.mcp.clone()))
+            .or_else(|| config.mcp.clone())
+            .or(Some(demi_protocol::agent::McpSel::Inherit));
+    }
+    Ok(())
+}
+
+fn workspace_request(
+    workspace: demi_protocol::profile::ProfileWorkspace,
+    parent: Option<&AgentRecord>,
+) -> WorkspaceReq {
+    use demi_protocol::profile::ProfileWorkspace;
+    match workspace {
+        ProfileWorkspace::Isolated => WorkspaceReq::Isolated { base: None },
+        ProfileWorkspace::Shared => WorkspaceReq::Shared,
+        ProfileWorkspace::Inherit => parent
+            .and_then(|record| record.workspace_id.clone())
+            .map_or(WorkspaceReq::Shared, |workspace_id| WorkspaceReq::Join {
+                workspace_id,
+            }),
     }
 }
 
@@ -508,9 +644,12 @@ pub fn run(cfg: Config) -> Result<()> {
             reg,
             bus: broadcast::channel(4096).0,
             agents: Mutex::new(HashMap::new()),
+            admission: Mutex::new(()),
             started: Instant::now(),
         });
-        d.reconcile()?;
+        d.reconcile().await?;
+        // Queued intents are explicit pending requests, not interrupted turns.
+        d.drain_queue();
         // Retention is metadata-driven and never reads finished logs. Sweep
         // once on startup, then hourly; protect every live shim/active lease.
         let maintenance = d.clone();
@@ -620,9 +759,15 @@ mod history_tests {
                 logs: crate::config::Logs::default(),
                 max_depth: crate::config::Limits::default().max_depth,
                 rate_limit: crate::config::RateLimit::default(),
+                pi_agent_dir: dir.join("pi-agent"),
+                profiles: crate::profiles::ProfileStore::new(dir.join("pi-agent/agents")),
+                profile_defaults: crate::config::ProfileDefaults::default(),
+                max_running: 8,
+                writers_per_repo: 3,
             },
             bus: broadcast::channel(16).0,
             agents: Mutex::new(HashMap::new()),
+            admission: Mutex::new(()),
             started: Instant::now(),
         })
     }
@@ -654,23 +799,99 @@ mod history_tests {
     }
 
     #[tokio::test]
-    async fn m2_spawn_fields_are_refused_by_name() {
+    async fn spawn_budgets_remain_rejected_without_recording_an_agent() {
         let temp = tempfile::tempdir().unwrap();
         let d = daemon(temp.path());
-        let cwd = temp.path().display().to_string();
-        for (field, value) in [
-            ("profile", json!("implementer")),
-            ("mcp", json!({"kind": "none"})),
-            ("limits", json!({"maxTurns": 3})),
-        ] {
-            let mut spec = json!({"role": "worker", "cwd": cwd, "task": "t"});
-            spec[field] = value;
-            let e = d
-                .spawn(serde_json::from_value(spec).unwrap(), None)
-                .unwrap_err();
-            assert!(e.contains(&format!("`{field}`")) && e.contains("M2"), "{e}");
-        }
+        let spec = serde_json::from_value(json!({
+            "role": "worker", "cwd": temp.path(), "task": "t", "limits": {"maxTurns": 3}
+        }))
+        .unwrap();
+        let error = d.spawn(spec, None).await.unwrap_err();
+        assert!(
+            error.contains("`limits`") && error.contains("budgets are later"),
+            "{error}"
+        );
         assert!(d.reg.agents().unwrap().is_empty(), "nothing was recorded");
+    }
+
+    #[test]
+    fn profile_fields_resolve_dispatch_then_profile_then_parent_then_config() {
+        use demi_protocol::agent::McpSel;
+        use demi_protocol::profile::ProfileWorkspace;
+
+        let mut parent = record(AgentId("DIRECTOR".into()));
+        parent.role = Role::Director;
+        parent.workspace_id = Some(demi_protocol::ids::WorkspaceId("parent-ws".into()));
+        parent.spec.model = Some("provider/director-model".into());
+        parent.spec.thinking = Some("medium".into());
+        parent.spec.tools = Some("read,bash".into());
+        parent.spec.mcp = Some(McpSel::Inherit);
+        parent.spec.workspace = Some(WorkspaceReq::Shared);
+
+        let profile = crate::profiles::parse_profile(
+            Path::new("worker.md"),
+            "---\nname: worker\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\nharness: pi\nworkspace: inherit\nmcp: [linear]\n---\nprofile prompt",
+        )
+        .unwrap();
+        let mut explicit: SpawnSpec = serde_json::from_value(
+            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model"}),
+        )
+        .unwrap();
+        resolve_profile_fields(
+            &mut explicit,
+            Some(&profile),
+            Some(&parent),
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(explicit.model.as_deref(), Some("provider/dispatch-model"));
+        assert_eq!(explicit.thinking.as_deref(), Some("high"));
+        assert_eq!(explicit.tools.as_deref(), Some("read,edit"));
+        assert_eq!(explicit.harness, Some(HarnessId::Pi));
+        assert_eq!(
+            explicit.workspace,
+            Some(WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
+            })
+        );
+        assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["linear".into()])));
+
+        let mut inherited: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut inherited,
+            None,
+            Some(&parent),
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(inherited.model.as_deref(), Some("provider/director-model"));
+        assert_eq!(inherited.thinking.as_deref(), Some("medium"));
+        assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
+        assert_eq!(inherited.harness, Some(HarnessId::Pi));
+        assert_eq!(inherited.workspace, Some(WorkspaceReq::Shared));
+        assert_eq!(inherited.mcp, Some(McpSel::Inherit));
+
+        let defaults = crate::config::ProfileDefaults {
+            model: Some("provider/config-model".into()),
+            thinking: Some("low".into()),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            harness: Some(HarnessId::Pi),
+            workspace: Some(ProfileWorkspace::Isolated),
+            mcp: Some(McpSel::None),
+        };
+        let mut configured: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(&mut configured, None, None, &defaults).unwrap();
+        assert_eq!(configured.model.as_deref(), Some("provider/config-model"));
+        assert_eq!(configured.thinking.as_deref(), Some("low"));
+        assert_eq!(configured.tools.as_deref(), Some("read,grep"));
+        assert_eq!(configured.harness, Some(HarnessId::Pi));
+        assert_eq!(
+            configured.workspace,
+            Some(WorkspaceReq::Isolated { base: None })
+        );
+        assert_eq!(configured.mcp, Some(McpSel::None));
     }
 
     #[tokio::test]
@@ -687,7 +908,7 @@ mod history_tests {
         }
         // Old code would attempt to read this directory as a log and fail.
         std::fs::create_dir_all(d.cfg.paths.agent_dir(&rec.id).join("events.1.log")).unwrap();
-        d.reconcile().unwrap();
+        d.reconcile().await.unwrap();
         assert!(
             d.agents.lock().unwrap().is_empty(),
             "no dormant actors/rings/transcripts"

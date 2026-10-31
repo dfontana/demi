@@ -23,7 +23,7 @@ use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
-use demi_protocol::meta::DemiMeta;
+use demi_protocol::meta::{DemiMeta, Origin};
 use serde_json::{Value, json};
 
 use crate::command::{AgentCommand, SendMode};
@@ -94,6 +94,15 @@ struct Tool {
     args: Value,
 }
 
+/// A logged prompt, retained until its user message or a refusal/cancellation.
+/// Pi does not echo command metadata; only exact text can be correlated.
+struct PromptAttribution {
+    id: String,
+    text: String,
+    origin: Option<Origin>,
+    queued: bool,
+}
+
 pub struct PiCodec {
     agent_id: AgentId,
     launch: u32,
@@ -109,6 +118,7 @@ pub struct PiCodec {
     /// Prompts written but not yet acknowledged by their correlated receipt.
     /// Input handlers/auth can await while Pi still reports idle.
     pending_prompts: HashSet<String>,
+    prompt_origins: Vec<PromptAttribution>,
     /// State requests written after all prompt receipts and the last run edge.
     idle_checks: HashSet<String>,
     idle_confirmed: bool,
@@ -169,6 +179,7 @@ impl PiCodec {
             status: None,
             running: false,
             pending_prompts: HashSet::new(),
+            prompt_origins: Vec::new(),
             idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_errors: Vec::new(),
@@ -367,6 +378,14 @@ impl PiCodec {
             self.idle_confirmed = false;
             self.idle_checks.clear();
             self.pending_prompts.insert(id.to_owned());
+            if let Some(text) = r["message"].as_str() {
+                self.prompt_origins.push(PromptAttribution {
+                    id: id.to_owned(),
+                    text: text.to_owned(),
+                    origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
+                    queued: false,
+                });
+            }
         }
         if r["type"] == "get_state"
             && self.pending_prompts.is_empty()
@@ -443,6 +462,10 @@ impl PiCodec {
                 self.idle_confirmed = false;
                 self.running = false;
                 self.idle_checks.clear();
+                // Queued messages survive a settled/aborted run. A transformed
+                // started prompt cannot safely be matched in a later run.
+                self.prompt_origins
+                    .retain(|p| p.queued || self.pending_prompts.contains(&p.id));
                 // Settlements have no prompt id: another prompt can still be
                 // awaiting input/auth preflight, outside this settled run.
                 let aborted = r["aborted"].as_bool().unwrap_or(false);
@@ -548,6 +571,36 @@ impl PiCodec {
                     self.idle_confirmed = false;
                     self.idle_checks.clear();
                 }
+                if r["command"] == "prompt" {
+                    if r["success"] == false || r["data"]["disposition"] == "handled" {
+                        self.prompt_origins
+                            .retain(|p| Some(p.id.as_str()) != r["id"].as_str());
+                    } else if r["data"]["disposition"] == "queued"
+                        && let Some(p) = self
+                            .prompt_origins
+                            .iter_mut()
+                            .find(|p| Some(p.id.as_str()) == r["id"].as_str())
+                    {
+                        p.queued = true;
+                    }
+                }
+                if r["command"] == "clear_queue" && r["success"] == true {
+                    // The response names exactly the cancelled texts, unlike
+                    // queue_update (which also fires when work is consumed).
+                    for key in ["steering", "followUp"] {
+                        if let Some(texts) = r["data"][key].as_array() {
+                            for text in texts {
+                                if let Some(i) = self
+                                    .prompt_origins
+                                    .iter()
+                                    .position(|p| p.queued && text.as_str() == Some(&p.text))
+                                {
+                                    self.prompt_origins.remove(i);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.response(r, at, out);
             }
             // Known records with nothing to show: run/turn edges, queue echoes
@@ -582,9 +635,17 @@ impl PiCodec {
             // User messages are emitted once, complete, from message_end.
             Some("user") => {
                 self.messages += 1;
-                let chunk = ContentChunk::new(text_block(text_of(&m["content"]))).message_id(
-                    MessageId::new(format!("L{}u{}", self.launch, self.messages)),
-                );
+                let text = text_of(&m["content"]);
+                let origin = self.take_prompt_origin(&text);
+                let chunk = ContentChunk::new(text_block(text))
+                    .message_id(MessageId::new(format!(
+                        "L{}u{}",
+                        self.launch, self.messages
+                    )))
+                    .meta(with_meta(&DemiMeta {
+                        origin,
+                        ..Default::default()
+                    }));
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
             }
             Some("assistant") => {
@@ -603,6 +664,23 @@ impl PiCodec {
             // events) and extension messages are not transcript text.
             _ => {}
         }
+    }
+
+    fn take_prompt_origin(&mut self, text: &str) -> Option<Origin> {
+        let i = self.prompt_origins.iter().position(|p| p.text == text)?;
+        let origin = self.prompt_origins[i].origin;
+        // Identical queued texts can be delivered out of submission order
+        // (steer before follow-up). Do not guess between different senders.
+        if self
+            .prompt_origins
+            .iter()
+            .any(|p| p.text == text && p.origin != origin)
+        {
+            for p in self.prompt_origins.iter_mut().filter(|p| p.text == text) {
+                p.origin = None;
+            }
+        }
+        self.prompt_origins.remove(i).origin
     }
 
     fn message_update(&mut self, e: &Value, out: &mut Vec<Decoded>) {
@@ -957,6 +1035,8 @@ impl PiCodec {
                     SendMode::FollowUp => "followUp",
                 };
                 let id = self.next_id();
+                // `_meta` is a shim-log annotation, NOT a supported Pi
+                // passthrough. decode_input correlates it to normalized users.
                 vec![line(
                     json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": behavior,
                         "_meta": {"demi": {"origin": origin}}}),

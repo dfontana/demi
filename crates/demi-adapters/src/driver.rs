@@ -39,6 +39,12 @@ pub struct Launch<'a> {
     pub thinking: Option<&'a str>,
     /// Optional configured tool selection (profile-resolved in M2-08).
     pub tools: Option<&'a str>,
+    /// The Pi agent directory, used only to mirror Pi's APPEND_SYSTEM discovery.
+    pub agent_dir: &'a Path,
+    /// The working directory for project-level Pi resources.
+    pub cwd: &'a Path,
+    /// Ordered Demi addenda (profile now; director prompt can compose later).
+    pub system_prompt_addenda: &'a [String],
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
 }

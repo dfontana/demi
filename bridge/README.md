@@ -1,6 +1,6 @@
 # demi-bridge
 
-A thin Pi extension embedded by `demi-adapters` and installed under the XDG data directory as `demi/bridge/<sha256>/`. Pi loads it only when Demi passes `--extension`; it is not installed in or discovered from `~/.pi`. M2-04 adds four native Pi tools (`dispatch`, `send`, `agents`, `stop`) on top of the lifecycle-scoped daemon RPC client. The extension registers no agent loop or provider client; demid remains the dispatcher.
+A thin Pi extension embedded by `demi-adapters` and installed under the XDG data directory as `demi/bridge/<sha256>/`. Pi loads it only when Demi passes `--extension`; it is not installed in or discovered from `~/.pi`. M2-04 adds four native Pi tools (`dispatch`, `send`, `agents`, `stop`) on top of the lifecycle-scoped daemon RPC client. The extension registers no agent loop or provider client; demid remains the dispatcher. Dispatch normally queues at Demi's capacity limits; `no_queue: true` requests an immediate refusal instead (M2-10). Compact rows show `queued`; sending to an already queued worker refuses rather than bypassing admission.
 
 The extension has no npm dependencies. Pi's host-provided extension API and TypeBox are imported without bundling; runtime code uses only `node:net` and the relative TypeScript sources. `index.ts`, `client.ts`, generated `protocol.ts` and `tools.ts` are embedded and installed together so relative imports resolve. Pi 1.4.0 documents `typebox` as host-provided and its extension loader maps the `typebox` specifier to Pi's own copy.
 

@@ -514,6 +514,10 @@
               "type": "null"
             }
           ]
+        },
+        "noQueue": {
+          "description": "Refuse dispatch instead of queueing when capacity is unavailable.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4987,6 +4991,11 @@
           "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
           "type": "string",
           "const": "relaunched"
+        },
+        {
+          "description": "A relaunch and its prompt are durably waiting for capacity.",
+          "type": "string",
+          "const": "queued"
         }
       ]
     },

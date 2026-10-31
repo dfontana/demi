@@ -29,6 +29,155 @@ fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
         .collect()
 }
 
+#[test]
+fn logged_origins_reach_normalized_users_in_delivery_order_and_replay() {
+    // Pi echoes no `_meta`; follow-up is submitted first but steer arrives first.
+    let records = vec![
+        (
+            true,
+            json!({"type":"prompt","id":"d1","message":"initial","_meta":{"demi":{"origin":"human"}}}),
+        ),
+        (
+            false,
+            json!({"type":"message_end","message":{"role":"user","content":"initial"}}),
+        ),
+        (
+            false,
+            json!({"type":"response","command":"prompt","id":"d1","success":true,"data":{"disposition":"started"}}),
+        ),
+        (
+            true,
+            json!({"type":"prompt","id":"d2","message":"follow","streamingBehavior":"followUp","_meta":{"demi":{"origin":"director"}}}),
+        ),
+        (
+            false,
+            json!({"type":"response","command":"prompt","id":"d2","success":true,"data":{"disposition":"queued"}}),
+        ),
+        (
+            true,
+            json!({"type":"prompt","id":"d3","message":"steer","streamingBehavior":"steer","_meta":{"demi":{"origin":"agent"}}}),
+        ),
+        (
+            false,
+            json!({"type":"response","command":"prompt","id":"d3","success":true,"data":{"disposition":"queued"}}),
+        ),
+        (
+            false,
+            json!({"type":"queue_update","steering":[],"followUp":["follow"]}),
+        ),
+        (
+            false,
+            json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"steer"}]}}),
+        ),
+        (false, json!({"type":"agent_settled","aborted":true})),
+        (
+            false,
+            json!({"type":"queue_update","steering":[],"followUp":[]}),
+        ),
+        (
+            false,
+            json!({"type":"message_end","message":{"role":"user","content":"follow"}}),
+        ),
+        (
+            true,
+            json!({"type":"prompt","id":"d4","message":"Demi: re-check, then continue","_meta":{"demi":{"origin":"demi"}}}),
+        ),
+        (
+            false,
+            json!({"type":"message_end","message":{"role":"user","content":"Demi: re-check, then continue"}}),
+        ),
+    ];
+    let decode = || {
+        let mut c = codec();
+        records
+            .iter()
+            .flat_map(|(input, r)| {
+                if *input {
+                    c.decode_input(r.to_string().as_bytes(), Timestamp(7))
+                } else {
+                    feed(&mut c, std::slice::from_ref(r))
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = decode();
+    let origins = live
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Update(SessionUpdate::UserMessageChunk(c)) => {
+                Some(DemiMeta::read(c.meta.as_ref()).origin)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    use demi_protocol::meta::Origin::*;
+    assert_eq!(
+        origins,
+        [Some(Human), Some(Agent), Some(Director), Some(Demi)]
+    );
+    assert_eq!(
+        decode(),
+        live,
+        "a fresh reducer rebuilds attribution from both log directions"
+    );
+}
+
+#[test]
+fn refused_handled_and_cleared_prompts_cannot_attribute_a_later_identical_user() {
+    for disposition in ["refused", "handled", "cleared"] {
+        let mut c = codec();
+        c.decode_input(br#"{"type":"prompt","id":"d1","message":"same","_meta":{"demi":{"origin":"director"}}}"#, Timestamp(1));
+        feed(
+            &mut c,
+            &[
+                json!({"type":"response","command":"prompt","id":"d1","success":disposition != "refused",
+            "data":{"disposition":if disposition == "cleared" { "queued" } else { disposition }}}),
+            ],
+        );
+        if disposition == "cleared" {
+            c.decode_input(br#"{"type":"clear_queue","id":"d2"}"#, Timestamp(2));
+            feed(
+                &mut c,
+                &[
+                    json!({"type":"response","command":"clear_queue","id":"d2","success":true,
+                "data":{"steering":[],"followUp":["same"]}}),
+                ],
+            );
+        }
+        let events = feed(
+            &mut c,
+            &[json!({"type":"message_end","message":{"role":"user","content":"same"}})],
+        );
+        assert!(
+            matches!(&events[..], [AgentEvent::Update(SessionUpdate::UserMessageChunk(chunk))]
+            if DemiMeta::read(chunk.meta.as_ref()).origin.is_none()),
+            "{disposition}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_or_transformed_users_are_not_falsely_attributed() {
+    let mut c = codec();
+    for (id, origin) in [("d1", "human"), ("d2", "agent")] {
+        let r =
+            json!({"type":"prompt","id":id,"message":"same","_meta":{"demi":{"origin":origin}}});
+        c.decode_input(r.to_string().as_bytes(), Timestamp(1));
+    }
+    let events = feed(
+        &mut c,
+        &[
+            json!({"type":"message_end","message":{"role":"user","content":"transformed"}}),
+            json!({"type":"message_end","message":{"role":"user","content":"same"}}),
+            json!({"type":"message_end","message":{"role":"user","content":"same"}}),
+        ],
+    );
+    assert!(events.iter().all(
+        |e| matches!(e, AgentEvent::Update(SessionUpdate::UserMessageChunk(chunk))
+        if DemiMeta::read(chunk.meta.as_ref()).origin.is_none())
+    ));
+}
+
 fn opened(events: &[AgentEvent]) -> &InteractionRequest {
     events
         .iter()

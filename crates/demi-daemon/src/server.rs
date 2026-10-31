@@ -374,6 +374,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .collect();
             ok(rows.map_err(refused)?)
         }
+        "profiles.list" => ok(d.cfg.profiles.list()),
         "agents.get" => {
             let p: IdParams = params(p)?;
             let rec = d
@@ -388,7 +389,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         "agents.spawn" => {
             let spec: SpawnSpec = params(p)?;
-            ok(d.spawn(spec, caller_id.as_ref()).map_err(refused)?)
+            ok(d.spawn(spec, caller_id.as_ref()).await.map_err(refused)?)
         }
         "agents.send" => {
             let p: SendParams = params(p)?;

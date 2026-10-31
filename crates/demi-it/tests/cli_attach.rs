@@ -119,6 +119,29 @@ impl World {
             .collect()
     }
 
+    fn pi_argv(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.path("home/pi-argv.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn wait_for_pi_launches(&self, count: usize) -> Vec<Vec<String>> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let launches = self.pi_argv();
+            if launches.len() >= count {
+                return launches;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Pi launch argv log is incomplete: {launches:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn tui_attach(&self, expected_calls: usize) {
         let driver = r#"
 import fcntl, json, os, pty, select, signal, struct, sys, termios, time
@@ -223,16 +246,50 @@ impl Drop for World {
 fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     let world = World::new();
     let cwd = world.path("work/agent-cwd");
+    let agent_dir = world.path("home/.pi/agent");
+    fs::create_dir_all(agent_dir.join("agents")).unwrap();
+    fs::write(
+        agent_dir.join("agents/implementer.md"),
+        "---\nname: implementer\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\n---\nProfile system addendum.",
+    )
+    .unwrap();
+    fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner system addendum.").unwrap();
     world.ok(&[
         "dispatch",
         "--cwd",
         cwd.to_str().unwrap(),
+        "--profile",
+        "implementer",
+        "--model",
+        "provider/dispatch-model",
+        "--tools",
+        "+codemode,-write",
         "fake:{\"reply\":\"ready\"}",
     ]);
     world.idle("w1");
+    let launches = world.wait_for_pi_launches(1);
+    fn option<'a>(args: &'a [String], flag: &str) -> &'a str {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+            .unwrap_or_else(|| panic!("missing {flag} in {args:?}"))
+    }
+    assert_eq!(option(&launches[0], "--model"), "provider/dispatch-model");
+    assert_eq!(option(&launches[0], "--thinking"), "high");
+    assert_eq!(option(&launches[0], "--tools"), "+codemode,-write");
+    let append_path = option(&launches[0], "--append-system-prompt").to_owned();
+    assert_eq!(
+        fs::read_to_string(&append_path).unwrap(),
+        "Owner system addendum.\n\nProfile system addendum."
+    );
 
     let first = world.ok(&["attach", "--force", "w1"]);
     assert!(first.contains("lease retained"), "{first}");
+    let launches = world.wait_for_pi_launches(2);
+    assert_eq!(option(&launches[1], "--model"), "provider/dispatch-model");
+    assert_eq!(option(&launches[1], "--thinking"), "high");
+    assert_eq!(option(&launches[1], "--tools"), "+codemode,-write");
+    assert_eq!(option(&launches[1], "--append-system-prompt"), append_path);
     let denied = world.demi(&["send", "w1", "must-not-write"]);
     assert!(!denied.status.success());
     assert!(
@@ -683,6 +740,7 @@ fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
 const PI: &str = r#"
 import sys,os,json,subprocess,threading,time,pathlib,fcntl
 args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
+with open(home/'pi-argv.jsonl','a') as f: f.write(json.dumps(args)+'\n')
 extension=args[args.index('--extension')+1]; assert pathlib.Path(extension).is_file()
 if '--mode' in args:
     child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)

@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS agents(
   run_status TEXT NOT NULL, last_status_before_interrupt TEXT, usage TEXT,
   stop_intent TEXT, spec TEXT NOT NULL, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS admissions(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL UNIQUE,
+  repo_root TEXT, intent TEXT);
 CREATE TABLE IF NOT EXISTS launches(
   agent_id TEXT NOT NULL, n INTEGER NOT NULL, shim_sock TEXT, shim_pid INTEGER,
   child_pid INTEGER, started_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
@@ -223,8 +226,32 @@ impl Registry {
     }
 
     pub fn insert_agent(&self, a: &AgentRecord) -> Result<()> {
+        self.with(|c| Self::insert_agent_on(c, a))
+    }
+
+    pub(crate) fn insert_scheduled_agent(
+        &self,
+        a: &AgentRecord,
+        repo: Option<&Path>,
+        intent: Option<&crate::admission::LaunchIntent>,
+    ) -> Result<()> {
         self.with(|c| {
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            Self::insert_agent_on(&tx, a)?;
+            tx.execute(
+                "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
+                params![
+                    a.id.0,
+                    repo.map(|p| p.to_string_lossy()),
+                    intent.map(to_json)
+                ],
+            )?;
+            tx.commit()
+        })
+    }
+
+    fn insert_agent_on(c: &Connection, a: &AgentRecord) -> rusqlite::Result<()> {
+        c.execute(
                 "INSERT INTO agents(id, name, role, parent_id, depth, harness, model, cwd,
                    workspace_id, session_ref, lifecycle, run_status, last_status_before_interrupt,
                    usage, spec, created_at, updated_at)
@@ -249,7 +276,6 @@ impl Registry {
                 ],
             )
             .map(drop)
-        })
     }
 
     pub fn agent(&self, id: &AgentId) -> Result<Option<AgentRecord>> {
@@ -276,6 +302,91 @@ impl Registry {
         self.with(|c| {
             c.execute(&sql, params![value, now().0 as i64, id.0])
                 .map(drop)
+        })
+    }
+
+    /// Durable FIFO intent and lifecycle change are one transaction. Admitted
+    /// rows retain only the writer's repository key, never replayable work.
+    pub(crate) fn schedule(
+        &self,
+        id: &AgentId,
+        repo: Option<&Path>,
+        intent: Option<&crate::admission::LaunchIntent>,
+    ) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&id.0])?;
+            tx.execute(
+                "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
+                params![id.0, repo.map(|p| p.to_string_lossy()), intent.map(to_json)],
+            )?;
+            tx.execute(
+                "UPDATE agents SET lifecycle = ?1, run_status = ?2, updated_at = ?3 WHERE id = ?4",
+                params![
+                    to_json(&if intent.is_some() {
+                        Lifecycle::Queued
+                    } else {
+                        Lifecycle::Starting
+                    }),
+                    to_json(&RunStatus::Starting),
+                    now().0 as i64,
+                    id.0
+                ],
+            )?;
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn remember_repo(&self, id: &AgentId, repo: &Path) -> Result<()> {
+        self.with(|c| c.execute(
+            "INSERT INTO admissions(agent_id, repo_root) VALUES (?1, ?2) ON CONFLICT(agent_id) DO UPDATE SET repo_root = excluded.repo_root",
+            params![id.0, repo.to_string_lossy()],
+        ).map(drop))
+    }
+
+    pub(crate) fn admission_repo(&self, id: &AgentId) -> Result<Option<PathBuf>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT repo_root FROM admissions WHERE agent_id = ?1",
+                [&id.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|p| p.flatten().map(PathBuf::from))
+        })
+    }
+
+    pub(crate) fn queue(
+        &self,
+    ) -> Result<Vec<(AgentId, Option<PathBuf>, crate::admission::LaunchIntent)>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT agent_id, repo_root, intent FROM admissions WHERE intent IS NOT NULL ORDER BY seq")?;
+            st.query_map([], |r| Ok((AgentId(r.get(0)?), r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                from_json(&r.get::<_, String>(2)?)?)))?.collect()
+        })
+    }
+
+    pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE admissions SET intent = NULL WHERE agent_id = ?1",
+                [&id.0],
+            )?;
+            tx.execute(
+                "UPDATE agents SET lifecycle = ?1, updated_at = ?2, run_status = ?4 WHERE id = ?3",
+                params![
+                    to_json(lifecycle),
+                    now().0 as i64,
+                    id.0,
+                    to_json(&if *lifecycle == Lifecycle::Starting {
+                        RunStatus::Starting
+                    } else {
+                        RunStatus::Idle
+                    })
+                ],
+            )?;
+            tx.commit()
         })
     }
 
@@ -443,7 +554,7 @@ impl Registry {
     pub fn remove_agent(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            for table in ["requests", "attach_leases", "launches"] {
+            for table in ["requests", "attach_leases", "launches", "admissions"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
             tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
@@ -683,6 +794,7 @@ mod tests {
             usage: None,
             stop_intent: None,
             spec: SpawnSpec {
+                no_queue: false,
                 task: Some("t".into()),
                 name: None,
                 role: Role::Worker,
