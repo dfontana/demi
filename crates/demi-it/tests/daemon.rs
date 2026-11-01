@@ -3149,3 +3149,35 @@ fn oversized_records_end_the_turn_and_replay_bounded() {
         .messages(&id)
         .contains(&("agent_message_chunk".into(), "ok: again".into()))));
 }
+
+#[test]
+fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worker = c.spawn(&w.path("work"), "no model chosen");
+    for id in [&director, &worker] {
+        let row = c.until(id, "reported model", |row| row["model"] == "fake/fake-1");
+        assert_eq!(row["thinking"], "minimal", "{row}");
+    }
+
+    c.ok(
+        "agents.configure",
+        json!({"id": worker, "thinking": "high"}),
+    );
+    c.until(&worker, "reported thinking after configure", |row| {
+        row["thinking"] == "high" && row["model"] == "fake/fake-1"
+    });
+
+    // A restarted demid learns it again from the still-running harness.
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    c.until(&director, "reported model after restart", |row| {
+        row["model"] == "fake/fake-1" && row["thinking"] == "minimal"
+    });
+}

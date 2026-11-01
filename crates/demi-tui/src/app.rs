@@ -40,6 +40,10 @@ const EVENT_POLL: Duration = Duration::from_millis(35);
 const RECONNECT: Duration = Duration::from_millis(500);
 /// Notifications applied per loop turn, so keys stay responsive in a burst.
 const NOTES_PER_TURN: usize = 4096;
+/// The revision of a configure that has no draft to clear (shift+tab).
+const NO_DRAFT: u64 = u64::MAX;
+/// Rows the slash-command popup shows at once.
+const SLASH_ROWS: usize = 8;
 /// Shown while a slash input waits for the agent's command catalog.
 const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
 
@@ -273,6 +277,17 @@ struct App {
     previous_transcript_max: usize,
     tree_rect: Rect,
     transcript_inner: Rect,
+    input_rect: Rect,
+    /// The highlighted row of the slash-command popup, and whether the
+    /// owner chose it (↑/↓ or a click) rather than it being the default.
+    slash_index: usize,
+    slash_chosen: bool,
+    /// Where the popup was drawn and its first row's match index.
+    slash_popup: Option<(Rect, usize)>,
+    /// The draft revision of a picker load started by typing a space.
+    picker_load: Option<u64>,
+    /// A command submitted while that load was in flight; it runs instead.
+    submit_after_picker: Option<(AgentId, String, SendMode, u64)>,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -337,6 +352,12 @@ impl Default for App {
             previous_transcript_max: 0,
             tree_rect: Rect::default(),
             transcript_inner: Rect::default(),
+            input_rect: Rect::default(),
+            slash_index: 0,
+            slash_chosen: false,
+            slash_popup: None,
+            picker_load: None,
+            submit_after_picker: None,
             quit: false,
             redraw_after_external: false,
         }
@@ -1214,9 +1235,28 @@ impl App {
                 id,
                 kind,
                 revision,
+                cycle,
                 result,
             } => {
                 self.mutation_pending = false;
+                if cycle {
+                    self.apply_next_thinking(id, result);
+                    return;
+                }
+                self.picker_load = None;
+                if let Some((owner, text, mode, submitted)) = self.submit_after_picker.take() {
+                    if self.editor_agent.as_ref() == Some(&owner)
+                        && self.editor_revision == submitted
+                    {
+                        self.submit_input(owner, text, mode, submitted);
+                    }
+                    return;
+                }
+                if self.editor_revision != revision {
+                    // The draft moved on (e.g. arguments typed): no picker.
+                    self.status.clear();
+                    return;
+                }
                 match result {
                     Ok(models) if self.selected.as_ref() == Some(&id) => {
                         let count = match kind {
@@ -1545,8 +1585,8 @@ impl App {
 
     fn shared_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            CrosstermKeyCode::Tab => self.cycle_focus(false),
-            CrosstermKeyCode::BackTab => self.cycle_focus(true),
+            CrosstermKeyCode::Tab => self.cycle_focus(),
+            CrosstermKeyCode::BackTab => self.cycle_thinking(),
             CrosstermKeyCode::Char(' ') => {
                 self.leader = true;
                 self.status =
@@ -1705,6 +1745,34 @@ impl App {
     }
 
     fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
+        if event.code == CrosstermKeyCode::BackTab {
+            self.cycle_thinking();
+            return None;
+        }
+        let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
+        if plain && let Some(count) = self.slash_matches().map(|m| m.len()).filter(|&n| n > 0) {
+            match event.code {
+                CrosstermKeyCode::Up => {
+                    self.slash_index = self.slash_index.min(count - 1).saturating_sub(1);
+                    self.slash_chosen = true;
+                    return None;
+                }
+                CrosstermKeyCode::Down => {
+                    self.slash_index = (self.slash_index + 1).min(count - 1);
+                    self.slash_chosen = true;
+                    return None;
+                }
+                // Enter runs the exact, only or chosen command; an ambiguous
+                // prefix (or a bare `/`) waits for a choice instead of guessing.
+                CrosstermKeyCode::Enter
+                    if event.modifiers.is_empty() && !self.accept_slash_match(false) =>
+                {
+                    self.dirty = true;
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if event.code == CrosstermKeyCode::Tab
             && event.modifiers.is_empty()
             && self.complete_slash_command()
@@ -1713,8 +1781,38 @@ impl App {
         }
         let before = self.editor.text();
         let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
-        if self.editor.text() != before {
+        let text = self.editor.text();
+        if text != before {
             self.editor_revision += 1;
+            self.slash_index = 0;
+            self.slash_chosen = false;
+            if let Some(id) = self.selected.clone() {
+                if text.starts_with('/') && !self.commands.contains_key(&id) {
+                    self.commands_due = true;
+                }
+                // `/model ` or `/thinking `: open the picker as soon as the
+                // space is typed; esc keeps the draft for typed arguments.
+                if text.strip_suffix(' ') == Some(before.as_str())
+                    && self.editor.mode() == demi_editor::Mode::Insert
+                    && let Some(name) = text.strip_prefix('/').and_then(|t| t.strip_suffix(' '))
+                    && !name.contains(char::is_whitespace)
+                    && let Some(command) = self
+                        .commands
+                        .get(&id)
+                        .and_then(|commands| commands.iter().find(|c| c.name == name))
+                        .filter(|c| {
+                            matches!(c.action, CommandAction::Model | CommandAction::Thinking)
+                        })
+                        .cloned()
+                {
+                    let revision = self.editor_revision;
+                    self.run_slash_command(id, text, SendMode::Auto, revision, command, "");
+                    if self.mutation_pending {
+                        self.picker_load = Some(revision);
+                    }
+                    return None;
+                }
+            }
         }
         match outcome {
             Outcome::Submit(kind) => {
@@ -1729,6 +1827,10 @@ impl App {
                 let text = self.editor.text();
                 if text.trim().is_empty() {
                     self.status = "Message is empty".into();
+                } else if self.picker_load.is_some() && self.mutation_pending {
+                    // Typed straight through `/thinking high`: run it once the
+                    // picker's load returns, rather than refusing it.
+                    self.submit_after_picker = Some((id, text, mode, self.editor_revision));
                 } else {
                     self.submit_input(id, text, mode, self.editor_revision);
                 }
@@ -1775,27 +1877,13 @@ impl App {
             self.dirty = true;
             return true;
         };
-        let matches: Vec<&AgentCommand> = commands
+        if !commands
             .iter()
-            .filter(|command| command.name.starts_with(body))
-            .collect();
-        match matches.as_slice() {
-            [command] => {
-                let completed = format!("/{}", command.name);
-                self.editor.set_text(&completed);
-                self.editor_revision += 1;
-                self.status = format!("Completed /{}", command.name);
-            }
-            [] => self.status = format!("No slash command starts with /{body}"),
-            commands => {
-                let names = commands
-                    .iter()
-                    .take(8)
-                    .map(|command| format!("/{}", command.name))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                self.status = format!("Commands: {names}");
-            }
+            .any(|command| command.name.starts_with(body))
+        {
+            self.status = format!("No slash command starts with /{body}");
+        } else if self.accept_slash_match(true) {
+            self.status = format!("Completed {}", self.editor.text());
         }
         self.dirty = true;
         true
@@ -1876,6 +1964,7 @@ impl App {
                         id,
                         kind: PickerKind::Model,
                         revision,
+                        cycle: false,
                     },
                     format!("Loading models for {name}…"),
                 );
@@ -1895,6 +1984,7 @@ impl App {
                         id,
                         kind: PickerKind::Thinking,
                         revision,
+                        cycle: false,
                     },
                     format!("Loading thinking levels for {name}…"),
                 );
@@ -1974,7 +2064,20 @@ impl App {
             self.cancel_kill();
             return;
         }
-        if self.help {
+        // Modal overlays own the screen; clicks never reach the panes behind.
+        if self.help || self.focus == Focus::Inbox || self.picker.is_some() {
+            return;
+        }
+        if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = kind
+            && let Some((popup, start)) = self.slash_popup
+            && popup.contains(Position::new(x, y))
+        {
+            let row = y.saturating_sub(popup.y + 1) as usize;
+            let count = self.slash_matches().map_or(0, |m| m.len());
+            if row < popup.height.saturating_sub(2) as usize && start + row < count {
+                self.slash_index = start + row;
+                self.slash_chosen = true;
+            }
             return;
         }
         match kind {
@@ -1988,7 +2091,6 @@ impl App {
                             let width = Span::raw(switcher_label(agent)).width();
                             if (col..col.saturating_add(width)).contains(&target) {
                                 self.selected = Some(agent.id.clone());
-                                self.focus = Focus::Tree;
                                 break;
                             }
                             col = col.saturating_add(width);
@@ -1998,14 +2100,15 @@ impl App {
                             self.tree_scroll + y.saturating_sub(self.tree_rect.y + 1) as usize;
                         if let Some(agent) = visible.get(row) {
                             self.selected = Some(agent.id.clone());
-                            self.focus = Focus::Tree;
                         }
                     }
+                    self.focus = Focus::Tree;
                 } else if self.transcript_inner.contains(Position::new(x, y)) {
                     let row = y.saturating_sub(self.transcript_inner.y) as usize;
-                    if self.transcript.click(row) {
-                        self.focus = Focus::Transcript;
-                    }
+                    self.transcript.click(row);
+                    self.focus = Focus::Transcript;
+                } else if self.input_rect.contains(Position::new(x, y)) {
+                    self.focus = Focus::Input;
                 }
             }
             MouseEventKind::ScrollDown if self.transcript_inner.contains(Position::new(x, y)) => {
@@ -2027,16 +2130,125 @@ impl App {
         self.transcript.scroll = self.transcript.scroll.saturating_sub(rows);
     }
 
-    fn cycle_focus(&mut self, backwards: bool) {
-        self.focus = match (self.focus, backwards) {
-            (Focus::Tree, false) => Focus::Transcript,
-            (Focus::Transcript, false) => Focus::Input,
-            (Focus::Input, false) => Focus::Tree,
-            (Focus::Tree, true) => Focus::Input,
-            (Focus::Input, true) => Focus::Transcript,
-            (Focus::Transcript, true) => Focus::Tree,
-            (Focus::Inbox, _) => Focus::Tree,
+    fn cycle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Tree => Focus::Transcript,
+            Focus::Transcript => Focus::Input,
+            Focus::Input | Focus::Inbox => Focus::Tree,
         };
+    }
+
+    /// Shift+tab, as in Pi: move the selected agent to its next thinking level.
+    fn cycle_thinking(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            self.status = "No agent selected".into();
+            return;
+        };
+        let status = format!("Cycling {}'s thinking level…", self.agent_name(&id));
+        self.queue_lifecycle(
+            Work::Models {
+                id,
+                kind: PickerKind::Thinking,
+                revision: NO_DRAFT,
+                cycle: true,
+            },
+            status,
+        );
+    }
+
+    fn apply_next_thinking(&mut self, id: AgentId, result: Result<ModelsResult, String>) {
+        let models = match result {
+            Ok(models) => models,
+            Err(error) => return self.report(Err(error)),
+        };
+        let levels = &models.thinking_levels;
+        if levels.is_empty() {
+            self.status = "No thinking levels are available".into();
+            return;
+        }
+        let next = models
+            .thinking
+            .as_deref()
+            .and_then(|current| levels.iter().position(|level| level == current))
+            .map_or(0, |index| (index + 1) % levels.len());
+        let level = levels[next].clone();
+        let status = format!("Setting {} thinking to {level}…", self.agent_name(&id));
+        self.queue_lifecycle(
+            Work::Configure {
+                id,
+                model: None,
+                thinking: Some(level),
+                revision: NO_DRAFT,
+            },
+            status,
+        );
+    }
+
+    /// The selected agent's commands matching a `/prefix` draft, or `None`
+    /// when the draft is not a bare command name or the catalog is unloaded.
+    /// An exact name comes first; the rest keep the catalog's order.
+    fn slash_matches(&self) -> Option<Vec<&AgentCommand>> {
+        if self.focus != Focus::Input || self.editor.mode() != demi_editor::Mode::Insert {
+            return None;
+        }
+        let text = self.editor.text();
+        let body = text.strip_prefix('/')?;
+        if body.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let commands = self.commands.get(self.selected.as_ref()?)?;
+        let mut matches: Vec<_> = commands
+            .iter()
+            .filter(|command| command.name.starts_with(body))
+            .collect();
+        matches.sort_by_key(|command| command.name != body);
+        Some(matches)
+    }
+
+    /// Complete a `/prefix` draft: to an exact name, a single match or the
+    /// owner's chosen row; when several match and none was chosen, `extend`
+    /// (Tab) completes their shared prefix. False when nothing was decided.
+    fn accept_slash_match(&mut self, extend: bool) -> bool {
+        let Some(matches) = self
+            .slash_matches()
+            .filter(|m| !m.is_empty())
+            .map(|m| m.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+        else {
+            return false;
+        };
+        let body = self.editor.text()[1..].to_owned();
+        let index = self.slash_index.min(matches.len() - 1);
+        let name = if matches[0] == body && !self.slash_chosen {
+            matches[0].clone()
+        } else if matches.len() == 1 || self.slash_chosen {
+            matches[index].clone()
+        } else {
+            let mut prefix = matches[0].clone();
+            for name in &matches[1..] {
+                let shared = prefix
+                    .char_indices()
+                    .zip(name.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(prefix.len().min(name.len()), |((i, _), _)| i);
+                prefix.truncate(shared);
+            }
+            if !extend || prefix.len() <= body.len() {
+                self.status = format!(
+                    "{} commands start with /{body}; choose with ↑/↓",
+                    matches.len()
+                );
+                return false;
+            }
+            prefix
+        };
+        let completed = format!("/{name}");
+        if self.editor.text() != completed {
+            self.editor.set_text(&completed);
+            self.editor_revision += 1;
+        }
+        self.slash_index = 0;
+        self.slash_chosen = false;
+        true
     }
 
     fn move_tree(&mut self, step: isize) {
@@ -2567,6 +2779,8 @@ impl App {
                 area,
             );
             self.transcript_inner = Rect::default();
+            self.input_rect = Rect::default();
+            self.slash_popup = None;
             return;
         };
         let width = area.width.saturating_sub(2);
@@ -2586,6 +2800,7 @@ impl App {
             .split(area);
         self.draw_agent_header(frame, parts[0], &agent);
         self.draw_transcript(frame, parts[1]);
+        self.input_rect = parts[2];
         let view = EditorView {
             editor: &self.editor,
             border: input_border(self.focus, &self.editor),
@@ -2595,6 +2810,69 @@ impl App {
         {
             frame.set_cursor_position(cursor);
         }
+        self.draw_slash_popup(frame, parts[2]);
+    }
+
+    /// Commands matching a `/prefix` draft, just above the input.
+    fn draw_slash_popup(&mut self, frame: &mut ratatui::Frame<'_>, input: Rect) {
+        self.slash_popup = None;
+        let mut first = 0;
+        let lines: Vec<Line<'static>> = match self.slash_matches() {
+            Some(matches) if matches.is_empty() => vec![Line::from("  no matching command")],
+            Some(matches) => {
+                let index = self.slash_index.min(matches.len() - 1);
+                let start = index.saturating_sub(SLASH_ROWS - 1);
+                first = start;
+                matches
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(SLASH_ROWS)
+                    .map(|(row, command)| {
+                        let description = command.description.as_deref().unwrap_or("");
+                        let line = Line::from(vec![
+                            Span::styled(
+                                format!(" /{} ", command.name),
+                                Style::default().fg(Color::Cyan),
+                            ),
+                            Span::styled(
+                                format!(" {description}"),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ]);
+                        if row == index {
+                            line.style(Style::default().add_modifier(Modifier::REVERSED))
+                        } else {
+                            line
+                        }
+                    })
+                    .collect()
+            }
+            None if self.focus == Focus::Input
+                && self.editor.mode() == demi_editor::Mode::Insert
+                && self.editor.text().starts_with('/')
+                && !self.editor.text().contains(char::is_whitespace) =>
+            {
+                vec![Line::from("  Loading slash commands…")]
+            }
+            None => return,
+        };
+        // Cover only the transcript, never the agent header above it.
+        let room = input
+            .y
+            .saturating_sub(self.transcript_inner.y.saturating_sub(1));
+        let height = (lines.len() as u16 + 2).min(room);
+        if height < 3 {
+            return;
+        }
+        let area = Rect::new(input.x, input.y - height, input.width, height);
+        self.slash_popup = Some((area, first));
+        let block = Block::default()
+            .title(" Commands · ↑/↓ choose · tab complete · enter run ")
+            .borders(Borders::ALL)
+            .border_style(Color::Cyan);
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
     }
 
     fn draw_agent_header(&self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
@@ -2637,30 +2915,35 @@ impl App {
             || "diff —".into(),
             |d| format!("diff {} files +{} -{}", d.files, d.added, d.removed),
         );
+        // The director has no project directory or workspace of its own.
+        let director = agent.role == Role::Director;
+        let place = if director {
+            String::new()
+        } else {
+            format!(" · {workspace} · {}", agent.cwd.display())
+        };
         let first = Line::from(vec![
             Span::styled(
                 format!("{} ", agent.name),
                 Style::default().fg(Color::Cyan).bold(),
             ),
-            Span::raw(format!(
-                "{harness} · {model} · thinking {thinking} · {workspace} · {}",
-                agent.cwd.display()
-            )),
+            Span::raw(format!("{harness} · {model} · thinking {thinking}{place}")),
         ]);
-        let second = Line::from(vec![
-            Span::styled(
-                format!(
-                    "{} · {} · {} · {} · {}",
-                    status_label(agent),
-                    percent,
-                    cost,
-                    tokens,
-                    cache
-                ),
-                Style::default().fg(Color::DarkGray),
+        let mut second = vec![Span::styled(
+            format!(
+                "{} · {} · {} · {} · {}",
+                status_label(agent),
+                percent,
+                cost,
+                tokens,
+                cache
             ),
-            Span::raw(format!(" · {diff}")),
-        ]);
+            Style::default().fg(Color::DarkGray),
+        )];
+        if !director {
+            second.push(Span::raw(format!(" · {diff}")));
+        }
+        let second = Line::from(second);
         frame.render_widget(Paragraph::new(vec![first, second]), area);
     }
 
@@ -3336,7 +3619,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Anywhere (outside typing)",
         &[
-            ("tab/shift+tab", "next/prev pane"),
+            ("tab, click", "next pane / focus pane"),
+            ("shift+tab", "cycle thinking level"),
             ("i", "type a message"),
             ("r", "inbox"),
             ("?", "this help"),
@@ -3377,7 +3661,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("shift+enter, ctrl+j", "new line"),
             ("esc", "normal mode / leave input"),
             ("ctrl+g", "edit in $EDITOR"),
-            ("/", "slash command"),
+            ("/", "slash commands: ↑/↓ choose, tab complete"),
+            ("/model, /thinking + space", "open the picker"),
         ],
     ),
     (

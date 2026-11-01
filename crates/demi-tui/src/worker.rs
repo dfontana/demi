@@ -62,10 +62,12 @@ pub(crate) enum Work {
         thinking: Option<String>,
         revision: u64,
     },
+    /// `cycle`: apply the next thinking level instead of opening a picker.
     Models {
         id: AgentId,
         kind: PickerKind,
         revision: u64,
+        cycle: bool,
     },
     Control {
         id: AgentId,
@@ -125,6 +127,7 @@ pub(crate) enum Completion {
         id: AgentId,
         kind: PickerKind,
         revision: u64,
+        cycle: bool,
         result: Result<ModelsResult, String>,
     },
     Controlled {
@@ -232,11 +235,17 @@ impl Worker {
                             id,
                             revision,
                         },
-                        Work::Models { id, kind, revision } => Completion::Models {
+                        Work::Models {
+                            id,
+                            kind,
+                            revision,
+                            cycle,
+                        } => Completion::Models {
                             result: host.models(&id),
                             id,
                             kind,
                             revision,
+                            cycle,
                         },
                         Work::Control {
                             id,

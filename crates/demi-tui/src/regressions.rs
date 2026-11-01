@@ -1692,3 +1692,358 @@ fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
     assert!(text.contains("failed · ctx —"), "{text}");
     assert!(!text.contains("starting"), "{text}");
 }
+
+fn commands(names: &[(&str, &str)]) -> Vec<AgentCommand> {
+    names
+        .iter()
+        .map(|(name, action)| {
+            serde_json::from_value(json!({"name":name,"description":format!("{name} help"),
+                "source":"builtin","action":action}))
+            .unwrap()
+        })
+        .collect()
+}
+
+fn slash_app() -> App {
+    let mut app = app();
+    app.commands.insert(
+        "agent-a".into(),
+        commands(&[
+            ("compact", "compact"),
+            ("copy", "copy"),
+            ("model", "model"),
+            ("thinking", "thinking"),
+        ]),
+    );
+    app.focus = Focus::Input;
+    app
+}
+
+#[test]
+fn director_header_omits_cwd_workspace_and_diff() {
+    let mut app = app();
+    app.agents[0].role = Role::Director;
+    app.agents[0].cwd = "/home/owner/.local/share/demi/director".into();
+    app.agents[0].model = Some("anthropic/claude-x".into());
+    app.agents[0].thinking = Some("high".into());
+    let rendered = screen(&mut app, 160, 30);
+    assert!(
+        rendered.contains("anthropic/claude-x · thinking high"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("share/demi/director"), "{rendered}");
+    assert!(!rendered.contains("diff"), "{rendered}");
+    assert!(!rendered.contains("shared ·"), "{rendered}");
+
+    app.agents[0].role = Role::Worker;
+    let rendered = screen(&mut app, 160, 30);
+    assert!(rendered.contains("share/demi/director"), "{rendered}");
+    assert!(rendered.contains("diff —"), "{rendered}");
+}
+
+#[test]
+fn typing_slash_lists_matching_commands_and_enter_runs_the_highlighted_one() {
+    let mut app = slash_app();
+    app.key(key('/'));
+    let rendered = screen(&mut app, 120, 30);
+    for name in ["/compact", "/copy", "/model", "/thinking"] {
+        assert!(rendered.contains(name), "{name}: {rendered}");
+    }
+    app.key(key('c'));
+    app.key(key('o'));
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("/compact") && rendered.contains("/copy"));
+    assert!(!rendered.contains("/model"), "{rendered}");
+
+    app.key(code(CrosstermKeyCode::Down));
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "/copy");
+
+    app.editor.set_text("/mo");
+    app.editor_revision += 1;
+    app.slash_index = 0;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        matches!(
+            app.pending.take(),
+            Some(Work::Models {
+                kind: PickerKind::Model,
+                cycle: false,
+                ..
+            })
+        ),
+        "enter completes /mo to /model and opens the picker"
+    );
+}
+
+#[test]
+fn space_after_model_or_thinking_opens_the_picker() {
+    for (name, kind) in [
+        ("model", PickerKind::Model),
+        ("thinking", PickerKind::Thinking),
+    ] {
+        let mut app = slash_app();
+        for c in format!("/{name} ").chars() {
+            app.key(key(c));
+        }
+        let Some(Work::Models {
+            kind: queued,
+            revision,
+            cycle: false,
+            ..
+        }) = app.pending.take()
+        else {
+            panic!("/{name} + space should load the picker");
+        };
+        assert_eq!(queued, kind);
+        assert_eq!(
+            revision, app.editor_revision,
+            "the draft clears once a choice applies"
+        );
+        assert_eq!(app.editor.text(), format!("/{name} "));
+    }
+
+    // A prompt-forwarding command takes arguments as usual.
+    let mut app = slash_app();
+    app.commands
+        .insert("agent-a".into(), commands(&[("review", "prompt")]));
+    for c in "/review ".chars() {
+        app.key(key(c));
+    }
+    assert!(app.pending.is_none());
+    assert!(screen(&mut app, 120, 30).contains("/review"));
+}
+
+#[test]
+fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
+    let mut app = app();
+    app.editor.set_text("draft");
+    for focus in [Focus::Tree, Focus::Input] {
+        app.focus = focus;
+        app.key(KeyEvent::new(
+            CrosstermKeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(
+            app.pending.take(),
+            Some(Work::Models {
+                cycle: true,
+                revision: NO_DRAFT,
+                ..
+            })
+        ));
+        assert_eq!(app.focus, focus, "shift+tab no longer moves focus");
+        app.mutation_pending = false;
+    }
+
+    let models: ModelsResult = serde_json::from_value(json!({"models":[],
+        "thinkingLevels":["off","low","high"],"thinking":"high"}))
+    .unwrap();
+    app.complete(Completion::Models {
+        id: "agent-a".into(),
+        kind: PickerKind::Thinking,
+        revision: NO_DRAFT,
+        cycle: true,
+        result: Ok(models),
+    });
+    assert!(app.picker.is_none());
+    let Some(Work::Configure {
+        thinking,
+        revision,
+        model: None,
+        ..
+    }) = app.pending.take()
+    else {
+        panic!("cycling configures the next level");
+    };
+    assert_eq!(
+        thinking.as_deref(),
+        Some("off"),
+        "wraps after the last level"
+    );
+    assert_eq!(revision, NO_DRAFT);
+    app.mutation_pending = false;
+    app.complete(Completion::Configured {
+        id: "agent-a".into(),
+        revision: NO_DRAFT,
+        result: Ok(serde_json::from_value(json!({"thinking":"off"})).unwrap()),
+    });
+    assert_eq!(app.editor.text(), "draft");
+}
+
+#[test]
+fn clicking_a_pane_focuses_it() {
+    let mut app = app();
+    screen(&mut app, 120, 30);
+    let input = app.input_rect;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        input.x + 2,
+        input.y + 1,
+    );
+    assert_eq!(app.focus, Focus::Input);
+    let transcript = app.transcript_inner;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        transcript.x + 1,
+        transcript.y + transcript.height - 1,
+    );
+    assert_eq!(app.focus, Focus::Transcript);
+    let tree = app.tree_rect;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        tree.x + 1,
+        tree.y + tree.height - 2,
+    );
+    assert_eq!(
+        app.focus,
+        Focus::Tree,
+        "an empty tree row still focuses the tree"
+    );
+}
+
+fn thinking_levels() -> ModelsResult {
+    serde_json::from_value(json!({"models":[],"thinkingLevels":["low","high"],"thinking":"low"}))
+        .unwrap()
+}
+
+#[test]
+fn typing_thinking_with_an_argument_straight_through_applies_it() {
+    // The picker load answers while the owner is still typing.
+    let mut app = slash_app();
+    for c in "/thinking ".chars() {
+        app.key(key(c));
+    }
+    let Some(Work::Models { revision, .. }) = app.pending.take() else {
+        panic!("space opens the picker");
+    };
+    for c in "high".chars() {
+        app.key(key(c));
+    }
+    app.complete(Completion::Models {
+        id: "agent-a".into(),
+        kind: PickerKind::Thinking,
+        revision,
+        cycle: false,
+        result: Ok(thinking_levels()),
+    });
+    assert!(app.picker.is_none(), "a draft that moved on gets no picker");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
+    );
+
+    // Enter before the load answers: the command runs once it does.
+    let mut app = slash_app();
+    for c in "/thinking ".chars() {
+        app.key(key(c));
+    }
+    let Some(Work::Models { revision, .. }) = app.pending.take() else {
+        panic!("space opens the picker");
+    };
+    for c in "high".chars() {
+        app.key(key(c));
+    }
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none(), "one action at a time");
+    app.complete(Completion::Models {
+        id: "agent-a".into(),
+        kind: PickerKind::Thinking,
+        revision,
+        cycle: false,
+        result: Ok(thinking_levels()),
+    });
+    assert!(app.picker.is_none());
+    assert!(
+        matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
+    );
+}
+
+#[test]
+fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
+    let mut app = slash_app();
+    app.commands.insert(
+        "agent-a".into(),
+        commands(&[
+            ("copy-diff", "prompt"),
+            ("commit", "prompt"),
+            ("copy", "copy"),
+        ]),
+    );
+    for c in "/copy".chars() {
+        app.key(key(c));
+    }
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        matches!(
+            app.pending.take(),
+            Some(Work::Control {
+                action: AgentControl::CopyAssistantText,
+                ..
+            })
+        ),
+        "exact /copy wins over a dynamic /copy-diff listed first"
+    );
+    app.mutation_pending = false;
+
+    app.editor.set_text("/co");
+    app.editor_revision += 1;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none(), "ambiguous prefix waits for a choice");
+    assert_eq!(app.editor.text(), "/co");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "/co", "no longer shared prefix than /co");
+    app.key(key('p'));
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(
+        app.editor.text(),
+        "/copy",
+        "tab extends to the shared prefix"
+    );
+
+    app.editor.set_text("/");
+    app.editor_revision += 1;
+    app.slash_index = 0;
+    app.slash_chosen = false;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.pending.is_none(),
+        "a bare / never runs the first command"
+    );
+    app.key(code(CrosstermKeyCode::Down));
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "/commit", "an explicit choice completes");
+}
+
+#[test]
+fn clicks_do_not_reach_panes_behind_overlays_and_pick_popup_rows() {
+    let mut app = slash_app();
+    app.key(key('/'));
+    screen(&mut app, 120, 30);
+    let (popup, start) = app.slash_popup.expect("popup drawn");
+    assert_eq!(start, 0);
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        popup.x + 3,
+        popup.y + 3,
+    );
+    assert_eq!(app.focus, Focus::Input, "a popup click keeps typing focus");
+    assert_eq!(app.slash_index, 2);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "/model");
+
+    app.requests = vec![text_request("q1", "agent-a")];
+    app.open_inbox();
+    assert_eq!(app.focus, Focus::Inbox);
+    let input = app.input_rect;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        input.x + 2,
+        input.y + 1,
+    );
+    assert_eq!(
+        app.focus,
+        Focus::Inbox,
+        "the inbox stays open under a click"
+    );
+}

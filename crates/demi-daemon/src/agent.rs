@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::daemon::Daemon;
-use crate::registry::{AgentRecord, WorkspaceRecord};
+use crate::registry::{AgentRecord, Reported, WorkspaceRecord};
 use crate::shim::{self, Dir, Record, ShimConn, ShimMsg};
 use crate::util::{Result, ctx, now};
 use crate::workspace;
@@ -362,6 +362,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         awaiting_input: false,
         awaiting_hydrate: false,
         checking_idle: false,
+        probe_state: false,
         idle_since: None,
         removed: false,
         want_diffstat: false,
@@ -431,6 +432,8 @@ struct Actor {
     awaiting_input: bool,
     awaiting_hydrate: bool,
     checking_idle: bool,
+    /// Ask the restored harness for its model/thinking once replay catches up.
+    probe_state: bool,
     /// Starts only after a fresh harness idle confirmation; never restored
     /// across daemon restarts.
     idle_since: Option<Instant>,
@@ -610,6 +613,13 @@ impl Actor {
             // Until the replay of a live launch has caught up, the codec's
             // state is partial: commands wait, and so do dialog timers.
             let caught_up = self.caught_up();
+            if caught_up
+                && std::mem::take(&mut self.probe_state)
+                && self.conn.is_some()
+                && let Err(error) = self.write_cmd(AgentCommand::GetState).await
+            {
+                eprintln!("demid: {}: state probe: {error}", self.id);
+            }
             let deadline = self
                 .codec
                 .as_ref()
@@ -1115,6 +1125,12 @@ impl Actor {
         self.status = RunStatus::Starting;
         self.d.reg.set_status(&self.id, RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
+        // Learn the harness's actual model/thinking (its defaults when the
+        // launch chose none). Until it answers, the row shows the selection.
+        self.d.reg.clear_reported(&self.id);
+        if let Err(error) = self.write_cmd(AgentCommand::GetState).await {
+            eprintln!("demid: {}: state probe: {error}", self.id);
+        }
         if self
             .d
             .reg
@@ -1183,6 +1199,9 @@ impl Actor {
         }
         // Replay the logged hydration at its original boundary; never fetch
         // a new snapshot during restore (it can erase an in-flight prefix).
+        // A state probe is safe once replay catches up: it refreshes the
+        // row's model/thinking from the still-running harness.
+        self.probe_state = self.stopping.is_none();
         Ok(())
     }
 
@@ -2536,6 +2555,21 @@ impl Actor {
         request_id: String,
         result: std::result::Result<ControlResponse, String>,
     ) {
+        // Every state reply, including idle probes nobody awaits, says what
+        // the harness is really running; rows show it.
+        if let Ok(ControlResponse::SessionState {
+            model, thinking, ..
+        }) = &result
+            && self.d.reg.set_reported(
+                &self.id,
+                Reported {
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                },
+            )
+        {
+            self.d.publish_row(&self.id);
+        }
         let Some(pending) = self.pending_controls.remove(&request_id) else {
             return;
         };

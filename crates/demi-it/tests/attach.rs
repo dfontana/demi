@@ -714,13 +714,17 @@ fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
     assert_eq!(w.launches().len(), 3);
     let log =
         fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.1.log"))).unwrap();
+    let prompt = log.find("\"type\":\"prompt\"").expect("prompt input");
     let receipt = log.find("\"command\":\"prompt\"").expect("prompt receipt");
     assert_eq!(
-        log[..receipt].matches("\"type\":\"get_state\"").count(),
+        log[prompt..receipt]
+            .matches("\"type\":\"get_state\"")
+            .count(),
         0,
         "no idle sample is polled while the prompt awaits its receipt: {log}"
     );
-    assert!(log.matches("\"type\":\"get_state\"").count() <= 3, "{log}");
+    // One launch-time state probe (model/thinking for the row) may precede it.
+    assert!(log.matches("\"type\":\"get_state\"").count() <= 4, "{log}");
     assert_eq!(
         log.matches("\"message\":\"async preflight work\"").count(),
         1

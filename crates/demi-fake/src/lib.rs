@@ -818,7 +818,8 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
 }
 
 /// Runs the fake on stdin/stdout until stdin closes. `args` are the
-/// process arguments (only `--session <file>` is read).
+/// process arguments (`--session <file>`, `--model [provider/]id` and
+/// `--thinking <level>` are read).
 pub fn main(args: Vec<String>) {
     let arg = |k: &str| {
         args.iter()
@@ -845,6 +846,19 @@ pub fn main(args: Vec<String>) {
         ..State::default()
     };
     load_session(&mut state);
+    // Like Pi, launch flags win over the session's saved selection.
+    if let Some(model) = arg("--model") {
+        match model.split_once('/') {
+            Some((provider, id)) => {
+                state.model_provider = provider.into();
+                state.model_id = id.into();
+            }
+            None => state.model_id = model,
+        }
+    }
+    if let Some(level) = arg("--thinking") {
+        state.thinking_level = level;
+    }
     if let Ok(path) = std::env::var("DEMI_FAKE_SCRIPT") {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("DEMI_FAKE_SCRIPT {path}: {e}"));

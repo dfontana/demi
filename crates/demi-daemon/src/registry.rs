@@ -3,6 +3,7 @@
 //! rebuildable metadata. An unknown schema version is renamed aside, never
 //! migrated and never deleted.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -174,6 +175,15 @@ pub struct WorkspaceRecord {
 
 pub struct Registry {
     conn: Mutex<Connection>,
+    /// The model and thinking level each live harness last reported. Shown
+    /// in rows instead of the launch selection; never persisted or inherited.
+    reported: Mutex<HashMap<AgentId, Reported>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reported {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
 }
 
 impl Registry {
@@ -219,6 +229,7 @@ impl Registry {
         }
         Ok(Registry {
             conn: Mutex::new(conn),
+            reported: Mutex::default(),
         })
     }
 
@@ -680,6 +691,17 @@ impl Registry {
         })
     }
 
+    /// Record what the harness says it is using; returns whether it changed.
+    pub fn set_reported(&self, id: &AgentId, reported: Reported) -> bool {
+        let mut map = self.reported.lock().unwrap();
+        map.insert(id.clone(), reported.clone()) != Some(reported)
+    }
+
+    /// Forget the last report; a new launch reports afresh.
+    pub fn clear_reported(&self, id: &AgentId) {
+        self.reported.lock().unwrap().remove(id);
+    }
+
     pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
         self.set(id, "usage", Some(to_json(u)))
     }
@@ -1065,6 +1087,7 @@ impl Registry {
                 |r| r.get(0),
             )
         })?;
+        let reported = self.reported.lock().unwrap().get(&a.id).cloned();
         let diffstat = a
             .workspace_id
             .as_ref()
@@ -1078,8 +1101,13 @@ impl Registry {
             parent_id: a.parent_id.clone(),
             depth: a.depth,
             harness: a.harness.clone(),
-            model: a.model.clone(),
-            thinking: a.spec.thinking.clone(),
+            model: reported
+                .as_ref()
+                .and_then(|r| r.model.clone())
+                .or_else(|| a.model.clone()),
+            thinking: reported
+                .and_then(|r| r.thinking)
+                .or_else(|| a.spec.thinking.clone()),
             cwd: a.cwd.clone(),
             workspace_id: a.workspace_id.clone(),
             lifecycle: a.lifecycle.clone(),
