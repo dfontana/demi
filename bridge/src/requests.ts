@@ -119,9 +119,33 @@ export function answerResponse(request: InteractionRequest | undefined, input: A
     return { kind, response: { outcome: { outcome: "selected", optionId: id } } };
   }
   if (action !== "accept") return { kind, response: { action } } as InteractionResponse;
-  if (content === undefined && answer !== undefined) content = { answer: coerce(request, "answer", answer) };
+  if (content === undefined && answer !== undefined) content = { answer };
   if (content === undefined) throw new Error(`missing answer; expected ${ELICITATION_SHAPE}`);
+  content = Object.fromEntries(
+    Object.entries(content).map(([field, value]) => [field, coerce(request, field, value)]),
+  );
+  validateOptions(request, content);
   return { kind, response: { action: "accept", content } } as InteractionResponse;
+}
+
+function validateOptions(request: InteractionRequest | undefined, content: Record<string, unknown>): void {
+  if (request?.body.kind !== "elicitation" || request.body.request.mode !== "form") return;
+  const form = request.body.request;
+  if (!("requestedSchema" in form)) return;
+  const properties = form.requestedSchema.properties ?? {};
+  for (const [field, value] of Object.entries(content)) {
+    const property = properties[field];
+    if (!property) continue;
+    const choices: unknown[] = "enum" in property && Array.isArray(property.enum)
+      ? property.enum
+      : "oneOf" in property && Array.isArray(property.oneOf)
+        ? property.oneOf.map((option: unknown) => isObject(option) ? option.const : undefined)
+        : [];
+    const options = choices.filter((option): option is string => typeof option === "string");
+    if (options.length > 0 && (typeof value !== "string" || !options.includes(value))) {
+      throw new Error(`invalid ${field} ${JSON.stringify(value)}; choose one of: ${options.join(", ")}`);
+    }
+  }
 }
 
 /** Booleans are often written as words; numbers and other values pass as is. */

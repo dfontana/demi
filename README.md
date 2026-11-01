@@ -11,7 +11,7 @@ History is loaded lazily from Demi's launch logs; `transcript.get` pages it with
 
 Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary); plus a thin TypeScript Pi extension (`bridge/`) that gives Pi agents Demi's dispatch, result and question tools. It targets Linux and macOS only.
 
-**Status:** M1 (Pi core, human-driven) is done; the owner's Linux dogfood against real Pi 1.4.0 and zmx passed on 2026-10-30. M2 (directors) is built and reviewed against a fake harness: a global director, dispatch/result/question tools, profiles, MCP scoping, capacity and idle park, rate-limit stops, notifications and slash commands. What remains is the owner's live M2 dogfood and the deferred real-Mac check; nothing has run on a Mac yet. Claude Code support is M4. Read, in order:
+**Status:** M1 passed the owner's Linux dogfood on 2026-10-30. M2 directors are built and integrated; final review findings are closed, with 487 Rust tests, 12 bridge tests and independent native/PTY fake journeys passing (see STATUS for evidence and limits). M2-14 still needs the owner's live run and Q43/Q44 decisions. First deploy the reviewed MCP flag (`~/code/pi-extensions-demi-mcp`, `uprqvysv`) into the extension Pi actually loads, exactly once; installing Demi alone does not deploy it. No owner extension/settings changes were made. macOS remains separately owner-deferred (Q42) and untested; Claude Code support is M4. Read, in order:
 1. [STATUS.md](STATUS.md)
 2. [docs/M1.md](docs/M1.md)
 3. [docs/DESIGN.md](docs/DESIGN.md)

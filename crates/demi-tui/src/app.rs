@@ -1146,14 +1146,20 @@ impl App {
                     Ok(commands) => {
                         self.commands.insert(id.clone(), commands);
                         if let Some((_, text, mode, revision)) = deferred {
-                            if self.selected.as_ref() == Some(&id)
-                                && self.editor_agent.as_ref() == Some(&id)
-                                && self.editor_revision == revision
-                            {
+                            let selected_draft = self.selected.as_ref() == Some(&id)
+                                && self.editor_agent.as_ref() == Some(&id);
+                            if selected_draft && self.editor_revision == revision {
                                 self.submit_input(id, text, mode, revision);
-                            } else {
-                                // The draft changed or the owner moved on: don't run a stale command.
-                                self.status = "Slash commands loaded; press Enter to run".into();
+                            } else if self.status
+                                == "Loading slash commands…; the command runs once they arrive"
+                            {
+                                // Keep an edited draft actionable, but clear a switched-away notice.
+                                self.status = if selected_draft {
+                                    "Slash commands loaded; press Enter to run"
+                                } else {
+                                    ""
+                                }
+                                .into();
                             }
                         }
                     }
@@ -3542,6 +3548,74 @@ mod tests {
             "nativeId":"native-1", "body": body
         }))
         .unwrap()
+    }
+
+    fn defer_slash(app: &mut App, id: &AgentId, text: &str, revision: u64) {
+        app.selected = Some(id.clone());
+        app.sync_editor_agent();
+        app.editor.set_text(text);
+        app.editor_revision = revision;
+        app.submit_input(id.clone(), text.to_owned(), SendMode::Auto, revision);
+    }
+
+    #[test]
+    fn delayed_slash_catalog_clears_loading_status_after_agent_switch() {
+        let mut app = App::default();
+        let source = AgentId::from("source");
+        let selected = AgentId::from("selected");
+        defer_slash(&mut app, &source, "/custom", 1);
+        app.selected = Some(selected.clone());
+
+        app.complete(Completion::Commands {
+            id: source.clone(),
+            result: Ok(Vec::new()),
+        });
+
+        assert_eq!(app.selected.as_ref(), Some(&selected));
+        assert_eq!(app.editor_agent.as_ref(), Some(&selected));
+        assert_eq!(app.editor.text(), "");
+        assert_eq!(
+            app.drafts.get(&source).map(|draft| draft.text.as_str()),
+            Some("/custom")
+        );
+        assert!(app.deferred_slash.is_none());
+        assert!(app.status.is_empty());
+    }
+
+    #[test]
+    fn delayed_slash_catalog_keeps_edited_draft_and_loaded_status() {
+        let mut app = App::default();
+        let id = AgentId::from("agent");
+        defer_slash(&mut app, &id, "/custom", 1);
+        app.editor.set_text("/custom edited");
+        app.editor_revision = 2;
+
+        app.complete(Completion::Commands {
+            id,
+            result: Ok(Vec::new()),
+        });
+
+        assert_eq!(app.editor.text(), "/custom edited");
+        assert_eq!(app.status, "Slash commands loaded; press Enter to run");
+        assert!(app.deferred_slash.is_none());
+    }
+
+    #[test]
+    fn delayed_slash_catalog_does_not_replace_a_later_status() {
+        let mut app = App::default();
+        let id = AgentId::from("agent");
+        defer_slash(&mut app, &id, "/custom", 1);
+        app.editor.set_text("edited");
+        app.editor_revision = 2;
+        app.status = "Parked worker".into();
+
+        app.complete(Completion::Commands {
+            id,
+            result: Ok(Vec::new()),
+        });
+
+        assert_eq!(app.editor.text(), "edited");
+        assert_eq!(app.status, "Parked worker");
     }
 
     #[test]

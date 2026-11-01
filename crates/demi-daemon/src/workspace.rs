@@ -205,7 +205,7 @@ impl Jj {
         let root_commit = self.resolve(command_workspace, "root()")?;
         if base_commit == root_commit {
             return Err(Error::BadBase(format!(
-                "{} resolves to the root commit; choose a non-root base with --base",
+                "{} resolves to the root commit; choose a non-root base with CLI `demi dispatch --base <rev>` or the native `dispatch` tool's `base` argument",
                 plan.base
             )));
         }

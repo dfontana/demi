@@ -1,36 +1,57 @@
 # Demi: status
 
-## Current (2026-10-31)
+## Current (2026-11-01)
 
-M1's owner Linux dogfood passed against Pi 1.4.0 and zmx 0.8.1; macOS remains owner-deferred (Q42), sleep/wake skipped, kitty graphics untried. No CI. See [DOGFOOD](docs/DOGFOOD.md), [M2](docs/M2.md) and [owner decisions](docs/OPEN-QUESTIONS.md).
+M1's owner Linux dogfood passed against Pi 1.4.0 and zmx 0.8.1. macOS remains owner-deferred independently of milestones (Q42); sleep/wake and kitty graphics remain unverified. No CI.
 
-**M2-01–13 and 15 are built, integrated and independently reviewed.** Every ticket had an adversarial and an owner-journey review against the fake harness, and a cross-feature review then walked the whole director workflow on the combined tree. Every P1/P2 those reviews reproduced is fixed with a regression, and the fixes were re-reviewed. **M2-14, the owner's live dogfood that retires `/vibe`, is the only ticket left; it is owner-only.**
+**M2-01–13 and 15 are built and integrated; the final engineering review findings are closed in `xtolsozm`. M2-14 is still owner-only and has not run.** The original feature reviews and later combined-tree reviews are recovered. M2-01's dedicated review was static-only; subsequent independent fake-harness journeys cover the shared Pi baseline, not a separate M2-01 journey. See [M2](docs/M2.md), [DOGFOOD](docs/DOGFOOD.md), and [owner decisions](docs/OPEN-QUESTIONS.md).
 
-History (oldest first): per-ticket changes `vpvnkqkx`…`xnpulpnk`; integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; review fixes `kvvvlrvy`, `rslrpmxp`, `utrzzprw` (merged `xzqqytkr`); cross-feature fixes `xqsxsozv`, `yrmwxztm` (merged `vzmvtzkr`, which also carries the last re-review P3s).
+Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original review fixes merged in `xzqqytkr`; cross-feature fixes merged in `vzmvtzkr`; final corrections in `xtolsozm`. No original workspaces/revisions were discarded.
 
-What the review rounds changed (details in DESIGN):
-- Native `wait` honours Pi's abort: each wait runs on its own identity-bound connection, closed on abort, so an interrupted wait claims nothing (§5).
-- A result or request pushed to a busy Pi as a follow-up counts as delivered only when Pi consumes it; an interrupt, kill or stop that drops it returns it to pending, and Demi's own queued pushes never land in the owner's draft (§5).
-- The `answer` tool takes plain forms (`answer`, `content`, `option_id`, `action`) and the bridge wraps them per request kind; pushed requests carry an `answer with:` hint and plain JSON bodies; error/rate-limited results carry their error text; refused pushes back off 200 ms → 2 s.
-- Directors are exempt from `max_running`: never queued, never holding a worker slot (lead decision, §11). Workers a director dispatches take the profile/config workspace, not the director's shared placement.
-- Profiles: Pi trust flags in `DEMI_PI_COMMAND` override saved trust; `PI_CODING_AGENT_DIR` follows Pi's `getAgentDir()` (empty = unset, `~` expanded); unquoted YAML booleans/numbers are per-file errors.
-- `/model` and `/thinking` persist as the agent's launch selection (row, header, relaunch, attach); children a director dispatches afterwards inherit the switched model. A slash command typed before the command list loads waits for it; the daemon refuses control-only built-ins as prompts.
-- `agents.get` hides non-descendant requests from agent callers (consistency, not access control); `demi ls` columns size to content.
+## Finished in this recovery
 
-## Evidence
+- Native `dispatch` accepts `base` for isolated workspaces (implies isolated; refuses shared/join combinations). Root-base errors and director guidance name the native argument as well as CLI `--base`.
+- Fixed a second, independently reproduced nested-dispatch P2: children inherit isolated mode, **not the parent's dispatch-specific base**. Default nested dispatch checkpoints and includes the parent's edits; a genuinely explicit child base still skips the checkpoint.
+- Confirm answers coerce yes/no in `content` as well as the simple form; invalid select answers list choices; late/unavailable requests give an already-answered/no-longer-open message without exposing unrelated request bodies.
+- Delayed slash catalogs preserve edited drafts but clear stale loading hints after an agent switch and do not replace an unrelated later status.
+- Reconciled contradictory review/capacity/precedence docs, recovered the M2-04/13 fix re-reviews, and made the live checklist's MCP deployment and observable fields accurate. Q43/Q44 remain open, not owner approvals.
 
-Final tree `vzmvtzkr` (Linux, Rust 1.96.1, offline Cargo, temporary HOME/XDG/Pi dirs): `cargo fmt --check`, clippy `-D warnings`, **481 Rust tests passed, 0 failed**; bridge `node --test` 12/12; strict TypeScript against installed Pi 1.4.0 declarations passed; schema and generated TS regenerated and snapshot-checked. Review reports and reproducers live under `/home/koss/.cache/demi-recovery-53107344/` (`review-final/`, `rereview/`, `rereview2/`) and `/tmp/demi-recovery-53107344/` (per-ticket reports; may be cleaned by the OS).
+Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queued result/request delivery and owner-only returned drafts; natural answer shapes; request reoffer on director replacement; error text and retry backoff; director capacity exemption; profile trust/agent-directory/YAML semantics; persistent model/thinking controls and safe early slash input.
 
-No live Pi/provider/MCP/network/credentials, owner sessions or state, real desktop notifications, real zmx or macOS were used. The owner's `mcp` extension `--mcp` flag change is in `~/code/pi-extensions-demi-mcp` (`uprqvysv`), reviewed, not pushed.
+## Validation and independent review
 
-## Known limits worth knowing
+Evidence root: `/home/koss/.cache/demi-recovery-53107344/`.
 
-- Under heavy parallel load (several cargo runs at once) three timing-based tests each failed once (`a_busy_director_is_not_replaced_or_duplicated`, `park_then_send_relaunches_on_the_same_session`, a hydration test); each passed on rerun and in every quiet full run. Revisit if one fails alone.
-- A model/thinking change made inside attached Pi is reverted by the next headless launch's flags; switch from Demi's input to keep it.
-- Queued-push consumption is matched by exact prompt text; an extension that rewrites a queued push leaves it pending until the launch ends, then it is re-pushed (at-least-once).
-- Profile body is re-read on every launch; scalar options are fixed at dispatch (or by configure).
-- Desktop notification backends and everything macOS remain unverified (Q42).
+Final source validation (`pi-final3-validate.sh`, `pi-final3-*.log` and `.exit`):
+
+- Rust **1.96.1**, offline/locked Cargo, fresh HOME/XDG/Pi directories, short temporary runtime, target `target-merge`; exact environment in the script and `pi-final3-environment.txt`.
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo test --workspace --locked --no-fail-fast`: **487 passed, 0 failed, 0 ignored**, across 44 test binaries, including 18 TUI PTY tests and schema/generated-TypeScript snapshots.
+- `node --test --experimental-strip-types bridge/test/*.test.ts`: **12 passed**.
+- Strict TypeScript against installed Pi 1.4.0 declarations: passed (absolute compiler/config in the script). Full workspace build also passed.
+
+The first recovery full run had one PTY failure (`tui_sends_from_editor_and_restores_the_terminal`: did not exit after q). It passed three isolated reruns, the next full run, and the final full run without a test/code workaround; its root cause is not established. Earlier load-sensitive failures remain historical limits. Initial strict TS failures in the final answer patch were corrected and independently re-reviewed; do not mistake the older failed logs for the final result.
+
+Independent final reports:
+- `pi-m2-readiness.md`: recovered per-ticket evidence map, including successful original M2-04/13 fix re-reviews.
+- `pi-final-review/report.md`: original final findings closed; reproduced the additional nested-base P2.
+- `pi-final-journey/report.md`: actual native-tool/daemon journey (24 checks), real edited-draft PTY (21), switched-agent PTY (16), and interrupt/restart delivery probes passed with documented outcomes.
+- `pi-nested-review/report.md`: nested-base P2 independently closed through 11 actual native dispatches and file/commit checks, including explicit-base and profile/shared/join controls.
+- `pi-type-review.md`: final type corrections reviewed; strict TS and direct-source checks passed.
+
+Historical reports remain under `session/`, `review-final/`, `rereview/`, `rereview2/`. The prior 481-test baseline is evidenced by `/home/koss/.claude/jobs/53107344/tmp/validate-merge2.log`; it is not the final 487-test run.
+
+No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desktop, real zmx, or macOS tests were used. Native bridge implementations ran with a mocked Pi registrar against the real disposable daemon/shim and fake harness; this does not prove real-Pi tool hosting. Release reinstall is in progress (`pi-final-install.log`); the owner's real daemon is deliberately not restarted.
+
+## Known limits
+
+- Ctrl+C can clear a queued result only for it to be re-pushed and immediately start another director turn. Delivery is at-least-once: daemon restart while Pi still holds a follow-up can duplicate the stable worker/turn or request id, not just a consumption-to-mark crash.
+- Queued-push consumption uses exact prompt text. A rewriting extension leaves it pending until the launch ends, then it is re-pushed.
+- Model/thinking changes inside attached Pi are not read back; the next headless launch uses Demi's persisted flags. Switch from Demi's input to keep it.
+- Profile bodies are re-read on launch; scalar choices persist at dispatch or successful configure. Desktop backends and all macOS behavior remain unverified.
+- The reviewed external MCP flag is in `~/code/pi-extensions-demi-mcp` (`uprqvysv`), not pushed/deployed by this recovery. Installing Demi alone does not make it the extension Pi loads.
 
 ## Next action
 
-Owner: run M2-14 (live director dogfood, docs/DOGFOOD.md) and decide whether `/vibe` can be retired; answer Q43 (director exempt from `max_running`) and Q44 (children inherit a director `/model` switch) in OPEN-QUESTIONS; both are built with the recommended option. Then the deferred real-Mac check.
+Owner: answer Q43 (director capacity exemption) and Q44 (later children inherit the director's switched model/thinking; explicit dispatch/profile wins, config does not override parent). Integrate the reviewed MCP flag into the extension actually loaded **exactly once**, then run M2-14 in [DOGFOOD](docs/DOGFOOD.md), restarting the real daemon when ready. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.

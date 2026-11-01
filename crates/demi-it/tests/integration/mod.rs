@@ -1,6 +1,7 @@
 //! Cross-ticket regressions: use the real daemon/shim and fake harness only.
 use super::*;
 
+mod base;
 mod requests;
 
 fn sql(w: &World, query: &str) -> Value {

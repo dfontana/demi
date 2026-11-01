@@ -172,11 +172,13 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   const spawnedParents: (string | undefined)[] = [];
   const spawnedProfiles: (string | undefined)[] = [];
   const spawnedMcp: unknown[] = [];
+  const spawnedWorkspaces: unknown[] = [];
   const spawnedEnvironments: Record<string, string>[] = [];
   const sendOrigins: string[] = [];
   const noQueueValues: unknown[] = [];
   const requestLists: { identity?: string; params: Record<string, unknown> }[] = [];
   const answers: Record<string, unknown>[] = [];
+  let hideRequests = false;
   let nextAgent = 0;
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -202,6 +204,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
           noQueueValues.push(params.noQueue);
           spawnedMcp.push(params.mcp);
+          spawnedWorkspaces.push(params.workspace);
           spawnedEnvironments.push((params.env ?? {}) as Record<string, string>);
           if (depth > 2) {
             send(socket, { id: request.id, error: { code: 1, message: "maximum dispatch depth 2 exceeded (requested depth 3)" } });
@@ -236,7 +239,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           send(socket, { id: request.id, result: { id: "worker-1", name: "child", turn: 2, status: "done", text: "full answer", truncated: false, settledAt: 1 } });
         } else if (request.method === "requests.list") {
           requestLists.push({ identity, params });
-          const selected = params.agentId === undefined || params.agentId === "worker-1";
+          const selected = !hideRequests && (params.agentId === undefined || params.agentId === "worker-1");
           const form = { mode: "form", message: "Pick", requestedSchema: { type: "object", properties: { answer: { type: "string", enum: ["red", "blue"] } } } };
           const confirm = { mode: "form", message: "Sure?", requestedSchema: { type: "object", properties: { answer: { type: "boolean" } } } };
           const permission = { sessionId: "s", toolCall: { toolCallId: "t" }, options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Reject", kind: "reject_once" }] };
@@ -320,6 +323,15 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     assert.equal(agents.get("worker-2")?.depth, 2);
     assert.equal(agents.get("worker-2")?.parentId, "worker-1");
 
+    await invoke(directors, "dispatch", { task: "based writer", workspace: "isolated", base: "main" });
+    assert.deepEqual(spawnedWorkspaces.at(-1), { kind: "isolated", base: "main" });
+    await invoke(directors, "dispatch", { task: "base implies isolated", base: "main" });
+    assert.deepEqual(spawnedWorkspaces.at(-1), { kind: "isolated", base: "main" });
+    const beforeIncompatible = spawnedWorkspaces.length;
+    await assert.rejects(invoke(directors, "dispatch", { task: "bad shared base", workspace: "shared", base: "main" }), /base requires workspace isolated/);
+    await assert.rejects(invoke(directors, "dispatch", { task: "bad joined base", workspace: "join:workspace-1", base: "main" }), /base requires workspace isolated/);
+    assert.equal(spawnedWorkspaces.length, beforeIncompatible, "incompatible base choices are rejected before dispatch");
+
     await assert.rejects(
       invoke(grandchildren, "dispatch", { task: "too deep" }),
       /maximum dispatch depth 2 exceeded/,
@@ -362,6 +374,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
       [{ request_id: "request-1", content: { answer: "red" } }, accept],
       [{ request_id: "request-1", action: "decline" }, { kind: "elicitation", response: { action: "decline" } }],
       [{ request_id: "request-2", answer: "yes" }, { kind: "elicitation", response: { action: "accept", content: { answer: true } } }],
+      [{ request_id: "request-2", content: { answer: "yes" } }, { kind: "elicitation", response: { action: "accept", content: { answer: true } } }],
       [{ request_id: "request-3", option_id: "allow" }, { kind: "permission", response: { outcome: { outcome: "selected", optionId: "allow" } } }],
       [{ request_id: "request-3", answer: "Reject" }, { kind: "permission", response: { outcome: { outcome: "selected", optionId: "deny" } } }],
       [{ request_id: "request-3", action: "cancel" }, { kind: "permission", response: { outcome: { outcome: "cancelled" } } }],
@@ -373,9 +386,15 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }
     answers.length = 0;
     await assert.rejects(invoke(directors, "answer", { request_id: "request-1" }), /missing answer; expected \{"answer":<value>\}/);
+    await assert.rejects(invoke(directors, "answer", { request_id: "request-1", answer: "green" }), /choose one of: red, blue/);
     await assert.rejects(invoke(directors, "answer", { request_id: "request-3", option_id: "maybe" }), /option_id is one of: allow, deny/);
-    await assert.rejects(invoke(directors, "answer", { request_id: "gone", answer: "red" }), /not open in your subtree/);
+    const missingRequest = await invoke(directors, "answer", { request_id: "gone", answer: "red" });
+    assert.match(text(missingRequest), /no longer open in your subtree/);
     assert.deepEqual(answers, [], "refused shapes never reach demid");
+    hideRequests = true;
+    const lateAnswer = await invoke(directors, "answer", { request_id: "request-1", answer: "red" });
+    assert.match(text(lateAnswer), /already answered/);
+    assert.deepEqual(answers, [], "a closed request is not answered again");
 
     assert.match(text(await invoke(children, "stop", { agent_id: "grandchild" })), /grandchild: parked/);
     assert.deepEqual(agents.get("worker-2")?.lifecycle, { state: "parked" });

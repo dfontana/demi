@@ -713,7 +713,14 @@ fn resolve_profile_fields(
             .or_else(|| {
                 parent
                     .filter(|record| record.role != Role::Director)
-                    .and_then(|record| record.spec.workspace.clone())
+                    .and_then(|record| record.spec.workspace.as_ref())
+                    // A base belongs to the dispatch that selected it. Keep
+                    // inheriting isolated mode, but let a default nested child
+                    // reach the parent-checkpoint path in create_workspace.
+                    .map(|workspace| match workspace {
+                        WorkspaceReq::Isolated { .. } => WorkspaceReq::Isolated { base: None },
+                        workspace => workspace.clone(),
+                    })
             })
             .or_else(|| {
                 config
@@ -1141,6 +1148,88 @@ mod history_tests {
         )
         .unwrap();
         assert_eq!(defaulted.mcp, Some(McpSel::Inherit));
+    }
+
+    #[test]
+    fn inherited_workspace_keeps_mode_but_not_parent_base() {
+        let mut parent = record(AgentId("PARENT".into()));
+        parent.spec.workspace = Some(WorkspaceReq::Isolated {
+            base: Some("main".into()),
+        });
+
+        let mut inherited: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut inherited,
+            None,
+            Some(&parent),
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            inherited.workspace,
+            Some(WorkspaceReq::Isolated { base: None }),
+            "inherit isolated mode, not the parent's dispatch-specific base"
+        );
+
+        let mut explicit: SpawnSpec = serde_json::from_value(json!({
+            "role":"worker", "cwd":"/repo",
+            "workspace":{"kind":"isolated", "base":"main"}
+        }))
+        .unwrap();
+        resolve_profile_fields(
+            &mut explicit,
+            None,
+            Some(&parent),
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.workspace,
+            Some(WorkspaceReq::Isolated {
+                base: Some("main".into())
+            }),
+            "a child-supplied base remains explicit"
+        );
+
+        let isolated_profile = crate::profiles::parse_profile(
+            Path::new("isolated.md"),
+            "---\nname: isolated\nworkspace: isolated\n---\n",
+        )
+        .unwrap();
+        let mut profiled: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut profiled,
+            Some(&isolated_profile),
+            Some(&parent),
+            &crate::config::ProfileDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            profiled.workspace,
+            Some(WorkspaceReq::Isolated { base: None }),
+            "profile-selected isolated mode keeps its ordinary default base"
+        );
+
+        for workspace in [
+            WorkspaceReq::Shared,
+            WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId("joined-ws".into()),
+            },
+        ] {
+            parent.spec.workspace = Some(workspace.clone());
+            let mut child: SpawnSpec =
+                serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+            resolve_profile_fields(
+                &mut child,
+                None,
+                Some(&parent),
+                &crate::config::ProfileDefaults::default(),
+            )
+            .unwrap();
+            assert_eq!(child.workspace, Some(workspace));
+        }
     }
 
     #[tokio::test]

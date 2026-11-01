@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
   AgentDetail,
   AgentRow,
@@ -10,6 +10,7 @@ import type {
   AgentResult,
   WaitResult,
   InteractionRequest,
+  InteractionResponse,
 } from "./protocol.ts";
 import type { BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
@@ -29,7 +30,7 @@ export function registerDemiTools(
     name: "dispatch",
     label: "Dispatch",
     description:
-      "Start a Demi worker and return its compact row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>.",
+      "Start a Demi worker and return its compact row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>. For an isolated workspace, base selects its starting revision; base implies isolated when workspace is omitted.",
     promptSnippet: "Start a worker through Demi; it appears in the agent tree.",
     parameters: TypeBox.Object({
       task: TypeBox.String({ description: "The worker's task" }),
@@ -37,6 +38,9 @@ export function registerDemiTools(
       cwd: TypeBox.Optional(TypeBox.String({ description: "Absolute working directory" })),
       workspace: TypeBox.Optional(
         TypeBox.String({ description: "shared, isolated, or join:<workspace_id>" }),
+      ),
+      base: TypeBox.Optional(
+        TypeBox.String({ description: "Base revset for an isolated workspace; implies isolated if workspace is omitted" }),
       ),
       profile: TypeBox.Optional(TypeBox.String({ description: "Pi agent profile name" })),
       model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
@@ -50,7 +54,7 @@ export function registerDemiTools(
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const workspace = parseWorkspace(params.workspace);
+      const workspace = parseWorkspace(params.workspace, params.base);
       const mcp = parseMcpSelection(params.mcp);
       // Collect provider state now, while the parent's Pi extensions are live;
       // demid persists this per-dispatch environment for relaunch and attach.
@@ -232,9 +236,19 @@ export function registerDemiTools(
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params): Promise<AgentToolResult<{
+      requestId: string;
+      answered: boolean;
+      response?: InteractionResponse;
+    }>> {
       const open = await client.call<InteractionRequest[]>("requests.list");
       const request = open.find((r) => r.id === params.request_id);
+      if (!request) {
+        return {
+          content: [{ type: "text", text: `Request ${params.request_id}: already answered or no longer open in your subtree.` }],
+          details: { requestId: params.request_id, answered: false },
+        };
+      }
       const response = answerResponse(request, params);
       await client.call("requests.respond", {
         requestId: params.request_id,
@@ -304,7 +318,13 @@ function parseMcpSelection(value?: string): McpSel | undefined {
   };
 }
 
-function parseWorkspace(value?: string): WorkspaceReq | undefined {
+function parseWorkspace(value?: string, base?: string): WorkspaceReq | undefined {
+  if (base !== undefined) {
+    if (value !== undefined && value !== "isolated") {
+      throw new Error("base requires workspace isolated; omit workspace to imply isolated");
+    }
+    return { kind: "isolated", base };
+  }
   if (value === undefined) return undefined;
   if (value === "shared") return { kind: "shared" };
   if (value === "isolated") return { kind: "isolated" };
