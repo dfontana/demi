@@ -44,6 +44,7 @@ fn actual_pending_results_and_request_routes_block_idle_park_and_follow_replacem
             Settlement {
                 status: TurnStatus::Done,
                 text: "result".into(),
+                error: None,
                 usage: None,
             },
         )
@@ -72,6 +73,7 @@ fn actual_pending_results_and_request_routes_block_idle_park_and_follow_replacem
             Settlement {
                 status: TurnStatus::Done,
                 text: "next result".into(),
+                error: None,
                 usage: None,
             },
         )

@@ -138,6 +138,8 @@ pub enum Output {
 pub struct Settlement {
     pub text: String,
     pub status: TurnStatus,
+    /// The error message of an `Error`/`RateLimited` turn.
+    pub error: Option<String>,
     pub usage: Option<UsageSnapshot>,
 }
 

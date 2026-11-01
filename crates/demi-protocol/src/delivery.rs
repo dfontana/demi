@@ -74,6 +74,9 @@ pub struct AgentResult {
     pub text: String,
     /// `text` was cut at [`RESULT_TEXT_CAP`] bytes.
     pub truncated: bool,
+    /// The harness's error message for an `error` or `rate_limited` turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     /// The harness session holding the full transcript.
@@ -100,6 +103,9 @@ pub struct Delivery {
     /// the rest.
     pub text: String,
     pub truncated: bool,
+    /// The harness's error message for an `error` or `rate_limited` turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     pub settled_at: Timestamp,

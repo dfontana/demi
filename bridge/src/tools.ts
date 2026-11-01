@@ -14,6 +14,7 @@ import type {
 import type { BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
+import { answerHint, answerResponse } from "./requests.ts";
 
 export type SchemaBuilder = typeof import("typebox").Type;
 type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
@@ -166,7 +167,7 @@ export function registerDemiTools(
     async execute(_toolCallId, params) {
       const agent = await resolveAgent(client, params.agent_id);
       const result = await client.call<AgentResult | null>("agents.result", { id: agent.id, full: params.full ?? false });
-      return { content: [{ type: "text", text: result ? `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}\n${result.text}` : "No settled result yet." }], details: result };
+      return { content: [{ type: "text", text: result ? `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}\n${result.text}${result.error == null ? "" : `\nerror: ${result.error}`}` : "No settled result yet." }], details: result };
     },
   });
 
@@ -204,20 +205,44 @@ export function registerDemiTools(
     name: "answer",
     label: "Answer",
     description:
-      "Answer an open request in your Demi subtree. Pass the request id from inbox and its structured response; the first answer wins.",
+      "Answer an open request in your Demi subtree; the first answer wins. For a question pass `answer` (the value for its \"answer\" field: one of the listed options, true/false for a confirm, or text), or `content` for other form fields. For a permission pass `option_id`. Use `action` decline or cancel to refuse.",
     promptSnippet: "Answer an open question from a child agent.",
     parameters: TypeBox.Object({
-      request_id: TypeBox.String({ description: "Request id from inbox" }),
-      response: TypeBox.Any({ description: "Structured response matching the request kind" }),
+      request_id: TypeBox.String({ description: "Request id from inbox or the <agent-request> block" }),
+      answer: TypeBox.Optional(
+        TypeBox.Union([TypeBox.String(), TypeBox.Number(), TypeBox.Boolean()], {
+          description: "The answer: a listed option, true/false for a confirm, or text",
+        }),
+      ),
+      content: TypeBox.Optional(
+        TypeBox.Record(TypeBox.String(), TypeBox.Union([TypeBox.String(), TypeBox.Number(), TypeBox.Boolean(), TypeBox.Array(TypeBox.String())]), {
+          description: "Form fields by name, for questions with fields other than answer",
+        }),
+      ),
+      option_id: TypeBox.Optional(TypeBox.String({ description: "For a permission request: the chosen option's optionId" })),
+      action: TypeBox.Optional(
+        TypeBox.Union([TypeBox.Literal("accept"), TypeBox.Literal("decline"), TypeBox.Literal("cancel")], {
+          description: "accept (default) answers; decline or cancel refuses",
+        }),
+      ),
+      response: TypeBox.Optional(
+        TypeBox.Any({
+          description:
+            'Advanced: a full envelope {"kind":"elicitation","response":{"action":"accept","content":{"answer":...}}} or {"kind":"permission","response":{"outcome":{"outcome":"selected","optionId":...}}}',
+        }),
+      ),
     }),
     async execute(_toolCallId, params) {
+      const open = await client.call<InteractionRequest[]>("requests.list");
+      const request = open.find((r) => r.id === params.request_id);
+      const response = answerResponse(request, params);
       await client.call("requests.respond", {
         requestId: params.request_id,
-        response: params.response,
+        response,
       });
       return {
         content: [{ type: "text", text: `Request ${params.request_id}: answered.` }],
-        details: { requestId: params.request_id, answered: true },
+        details: { requestId: params.request_id, answered: true, response },
       };
     },
   });
@@ -249,7 +274,7 @@ export function registerDemiTools(
 
 function formatRequestsForTool(requests: InteractionRequest[]): string {
   return requests.map((request) =>
-    `${request.id} · agent ${request.agentId}\n${JSON.stringify(request.body, null, 2)}`,
+    `${request.id} · agent ${request.agentId}\n${JSON.stringify(request.body, null, 2)}\n${answerHint(request)}`,
   ).join("\n\n");
 }
 

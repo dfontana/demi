@@ -5108,6 +5108,13 @@
         "truncated": {
           "type": "boolean"
         },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "usage": {
           "anyOf": [
             {
@@ -5695,6 +5702,13 @@
         "truncated": {
           "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
           "type": "boolean"
+        },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "usage": {
           "anyOf": [

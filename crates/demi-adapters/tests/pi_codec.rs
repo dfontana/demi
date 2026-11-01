@@ -24,7 +24,7 @@ fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
         .flat_map(|r| c.decode(r.to_string().as_bytes(), Timestamp(7)))
         .filter_map(|d| match d {
             Decoded::Event(e) => Some(e),
-            Decoded::Response(_) | Decoded::Settled(_) => None,
+            _ => None,
         })
         .collect()
 }
@@ -625,7 +625,7 @@ fn pi_1_4_aborted_stop_reason_fixture_is_an_interrupt_not_a_failure() {
                 }
                 Decoded::Event(event) => events.push(event),
                 Decoded::Response(response) => panic!("unexpected RPC response: {response:?}"),
-                Decoded::Settled(_) => {}
+                _ => {}
             }
         }
     }
@@ -1121,7 +1121,7 @@ fn replaying_the_log_reproduces_the_live_events() {
                 .into_iter()
                 .filter_map(|d| match d {
                     Decoded::Event(e) => Some(e),
-                    Decoded::Response(_) | Decoded::Settled(_) => None,
+                    _ => None,
                 }),
         );
         log.push((at, Rec::Out(v)));
@@ -1214,7 +1214,7 @@ fn replaying_the_log_reproduces_the_live_events() {
                     .into_iter()
                     .filter_map(|d| match d {
                         Decoded::Event(e) => Some(e),
-                        Decoded::Response(_) | Decoded::Settled(_) => None,
+                        _ => None,
                     }),
             ),
             Rec::In(l) => replayed.extend(replay.decode_input(l.as_bytes(), Timestamp(*at))),

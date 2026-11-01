@@ -872,7 +872,15 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             ok(requests)
         }
         "requests.respond" => {
-            let p: RespondParams = params(p)?;
+            let p: RespondParams = params(p).map_err(|e| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "{}; response must be {{\"kind\":\"elicitation\",\"response\":{{\"action\":\"accept\",\"content\":{{\"answer\":...}}}}}} (or action decline/cancel) or {{\"kind\":\"permission\",\"response\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":...}}}}}}; the native answer tool also takes answer/content/action/option_id",
+                        e.message
+                    ),
+                )
+            })?;
             let (req, state) = d
                 .reg
                 .request(&p.request_id)

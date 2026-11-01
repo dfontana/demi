@@ -2117,6 +2117,8 @@ export interface Delivery {
    */
   text: string;
   truncated: boolean;
+  /** The harness's error message for an `error` or `rate_limited` turn. */
+  error?: string | null;
   usage?: UsageSnapshot | null;
   settledAt: Timestamp;
 }
@@ -2332,6 +2334,8 @@ export interface AgentResult {
   text: string;
   /** `text` was cut at [`RESULT_TEXT_CAP`] bytes. */
   truncated: boolean;
+  /** The harness's error message for an `error` or `rate_limited` turn. */
+  error?: string | null;
   usage?: UsageSnapshot | null;
   /** The harness session holding the full transcript. */
   session?: SessionRef | null;

@@ -2,6 +2,7 @@
 {"event":{"type":"status_line","data":{"key":"prompt-stash"}}}
 {"response":{"id":"r1","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r1"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Call the ask_user_question tool exactly once to ask me one single-choice question: 'Which color?' with options 'red' and 'blue'. Then reply with the chosen color only."},"messageId":"L1u1"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_d56fb27205dd463c81484c7e5da333b1|fc_01eccd64d742a629016adbff10b65c819d8a688f0e75688f0d","title":"ask_user_question","name":"ask_user_question","_meta":{"demi":{"toolKind":"question"}}}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d56fb27205dd463c81484c7e5da333b1|fc_01eccd64d742a629016adbff10b65c819d8a688f0e75688f0d","kind":"other","status":"pending","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}

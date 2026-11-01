@@ -47,3 +47,67 @@ fn director_replacement_reparents_pending_request_and_new_parent_can_answer() {
     assert_eq!(request_pushes(&mut c, &next).len(), 1);
     assert_eq!(c.row(&worker)["parentId"], next);
 }
+
+#[test]
+fn delivered_open_request_is_pushed_again_to_a_replacement_director_in_plain_json_with_a_hint() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let old = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&old);
+    let mut parent = w.agent_client(&old);
+    let worker = parent.spawn(
+        &w.path("work"),
+        &ask("select", json!({"title":"Pick \"one\" <now>"})),
+    );
+    c.until(&worker, "asking", |row| row["openRequests"] == 1);
+    let request_id = c.ok("requests.list", json!({}))[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(wait(
+        || sql(&w, "SELECT state FROM request_routes")[0][0] == "delivered"
+    ));
+    c.idle(&old);
+    let pushed = request_pushes(&mut c, &old);
+    assert_eq!(pushed.len(), 1);
+    assert!(!pushed[0].contains("&quot;"), "{}", pushed[0]);
+    assert!(pushed[0].contains(r#"Pick \"one\" <now>"#), "{}", pushed[0]);
+    assert!(
+        pushed[0].contains(&format!(
+            r#"answer with: answer {{"request_id":"{request_id}","answer":<value>}}"#
+        )),
+        "{}",
+        pushed[0]
+    );
+
+    let next = c.ok("director.new", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&next);
+    assert!(
+        wait(|| request_pushes(&mut c, &next)
+            .iter()
+            .any(|text| text.contains(&request_id))),
+        "the open request reaches the new director"
+    );
+    // A shape error names the expected envelope.
+    let mut director = w.agent_client(&next);
+    let refused = director
+        .call(
+            "requests.respond",
+            json!({"requestId":request_id,"response":{"answer":"red"}}),
+        )
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"response must be {"kind":"elicitation""#),
+        "{refused}"
+    );
+}

@@ -45,8 +45,14 @@ export function registerDeliveryPush(pi: ExtensionAPI, client: BridgeClient): vo
 
 export function formatResults(deliveries: Delivery[]): string {
   return deliveries.map((v) =>
-    `<agent-result id="${escape(v.workerId)}" name="${escape(v.workerName)}" turn="${v.turn}" status="${v.status}">\n${v.text}\n</agent-result>`,
+    `<agent-result id="${escape(v.workerId)}" name="${escape(v.workerName)}" turn="${v.turn}" status="${v.status}">\n${resultBody(v)}\n</agent-result>`,
   ).join("\n");
+}
+
+/** The settled text, plus the error of an error/rate_limited turn (as demid's `result_body`). */
+function resultBody(v: Delivery): string {
+  if (v.error == null) return v.text;
+  return v.text === "" ? `error: ${v.error}` : `${v.text}\n\nerror: ${v.error}`;
 }
 function escape(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");

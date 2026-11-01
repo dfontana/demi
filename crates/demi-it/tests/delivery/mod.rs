@@ -418,3 +418,139 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     )[0][0]
         == "delivered"));
 }
+
+#[test]
+fn queued_follow_up_push_is_delivered_only_when_consumed_and_survives_interrupt_and_kill() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = director(&mut c, &w);
+    let mut owner = w.agent_client(&parent);
+    let state = |w: &World, worker: &str| {
+        sql(
+            w,
+            &format!("SELECT state FROM deliveries WHERE worker_id='{worker}'"),
+        )[0][0]
+            .clone()
+    };
+    let queued = |w: &World, worker: &str| {
+        let log = fs::read_to_string(w.agent_dir(&parent).join("events.1.log")).unwrap();
+        log.lines()
+            .any(|l| l.contains("\ti\t") && l.contains(worker) && l.contains("followUp"))
+    };
+
+    // Busy director: the result waits in Pi's follow-up queue, which is not
+    // consumption, so the row stays pending (reserved) rather than delivered.
+    c.ok(
+        "agents.send",
+        json!({"id":parent,"text":slow("busy parent",40,100)}),
+    );
+    c.until(&parent, "busy", |r| r["status"] == "thinking");
+    let first = owner.spawn(&w.path("work"), "interrupted child");
+    c.idle(&first);
+    assert!(wait(|| queued(&w, &first)));
+    c.ok(
+        "agents.send",
+        json!({"id":parent,"text":"owner later","mode":"follow_up"}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state(&w, &first), "pending", "queued is not delivered");
+
+    // The owner's interrupt clears Pi's queue: only the owner's own queued
+    // text returns to the draft; Demi's push goes back to pending and is
+    // pushed again to the now idle director.
+    assert_eq!(
+        c.ok("agents.interrupt", json!({"id":parent})),
+        json!({"cleared": ["owner later"]})
+    );
+    assert!(
+        wait(|| pushes(&mut c, &parent).iter().any(|t| t.contains(&first))),
+        "the cleared result was not pushed again"
+    );
+    assert!(wait(|| state(&w, &first) == "delivered"));
+    c.idle(&parent);
+    assert_eq!(
+        pushes(&mut c, &parent)
+            .iter()
+            .filter(|t| t.contains(&first))
+            .count(),
+        1,
+        "the cleared follow-up never reached the session; the re-push did once"
+    );
+
+    // Killing a busy director with a queued push leaves the row pending for
+    // the replacement director.
+    c.ok(
+        "agents.send",
+        json!({"id":parent,"text":slow("busy again",40,100)}),
+    );
+    c.until(&parent, "busy again", |r| r["status"] == "thinking");
+    let second = owner.spawn(&w.path("work"), "killed child");
+    c.idle(&second);
+    assert!(wait(|| queued(&w, &second)));
+    c.ok("agents.stop", json!({"id":parent,"mode":"kill"}));
+    c.until(&parent, "killed", |r| r["lifecycle"]["state"] == "stopped");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state(&w, &second), "pending");
+    let next = c.ok("director.new", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        wait(|| pushes(&mut c, &next).iter().any(|t| t.contains(&second))),
+        "the killed director's queued result reaches its replacement"
+    );
+    assert!(wait(|| state(&w, &second) == "delivered"));
+}
+
+#[test]
+fn error_and_rate_limited_result_pushes_carry_the_error_text() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = director(&mut c, &w);
+    let mut owner = w.agent_client(&parent);
+    let failed = owner.spawn(&w.path("work"), &fake(json!({"error":"provider exploded"})));
+    assert!(
+        wait(
+            || pushes(&mut c, &parent).iter().any(|t| t.contains(&failed)
+                && t.contains("status=\"error\"")
+                && t.contains("error: provider exploded"))
+        ),
+        "{:?}",
+        pushes(&mut c, &parent)
+    );
+    assert_eq!(result(&mut c, &failed)["error"], "provider exploded");
+}
+
+#[test]
+fn refused_push_to_a_compacting_director_backs_off() {
+    let mut w = World::new();
+    w.start_with_pi(json!([
+        "env",
+        "DEMI_FAKE_COMPACT_DELAY_MS=3000",
+        BIN,
+        "fake-pi"
+    ]));
+    let mut c = w.client();
+    let parent = director(&mut c, &w);
+    let mut owner = w.agent_client(&parent);
+    let mut compactor = w.client();
+    let id = parent.clone();
+    let compact = std::thread::spawn(move || compactor.ok("agents.compact", json!({"id":id})));
+    c.until(&parent, "compacting", |r| r["status"] == "compacting");
+    let worker = owner.spawn(&w.path("work"), "result during compaction");
+    c.idle(&worker);
+    compact.join().unwrap();
+    assert!(wait(|| pushes(&mut c, &parent)
+        .iter()
+        .any(|t| t.contains(&worker))));
+    let log = fs::read_to_string(w.agent_dir(&parent).join("events.1.log")).unwrap();
+    let refused = log
+        .lines()
+        .filter(|l| l.contains("currently compacting"))
+        .count();
+    // Every 100 ms would be ~25 refusals in this window; the capped
+    // exponential backoff (0.2, 0.4, 0.8, 1.6, 2 s…) needs a handful.
+    assert!((1..=8).contains(&refused), "{refused} refused pushes");
+}

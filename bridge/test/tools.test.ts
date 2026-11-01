@@ -55,6 +55,8 @@ function fakeTypebox(): SchemaBuilder {
     Optional: (schema: unknown) => schema,
     Array: (items: unknown) => ({ type: "array", items }),
     Integer: (options?: unknown) => ({ type: "integer", ...(options as object ?? {}) }),
+    Number: (options?: unknown) => ({ type: "number", ...(options as object ?? {}) }),
+    Record: (_key: unknown, value: unknown, options?: unknown) => ({ type: "object", additionalProperties: value, ...(options as object ?? {}) }),
     Any: (options?: unknown) => ({ type: "any", ...(options as object ?? {}) }),
     Union: (schemas: unknown[]) => ({ anyOf: schemas }),
     Literal: (constValue: string) => ({ const: constValue }),
@@ -234,10 +236,19 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           send(socket, { id: request.id, result: { id: "worker-1", name: "child", turn: 2, status: "done", text: "full answer", truncated: false, settledAt: 1 } });
         } else if (request.method === "requests.list") {
           requestLists.push({ identity, params });
-          const selected = params.agentId === "worker-1";
+          const selected = params.agentId === undefined || params.agentId === "worker-1";
+          const form = { mode: "form", message: "Pick", requestedSchema: { type: "object", properties: { answer: { type: "string", enum: ["red", "blue"] } } } };
+          const confirm = { mode: "form", message: "Sure?", requestedSchema: { type: "object", properties: { answer: { type: "boolean" } } } };
+          const permission = { sessionId: "s", toolCall: { toolCallId: "t" }, options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Reject", kind: "reject_once" }] };
           send(socket, {
             id: request.id,
-            result: selected ? [{ id: "request-1", agentId: "worker-1", createdAt: 1, nativeId: "ui-1", body: { kind: "elicitation", request: {} } }] : [],
+            result: selected ? [
+              { id: "request-1", agentId: "worker-1", createdAt: 1, nativeId: "ui-1", body: { kind: "elicitation", request: form } },
+              ...(params.agentId === undefined ? [
+                { id: "request-2", agentId: "worker-1", createdAt: 1, nativeId: "ui-2", body: { kind: "elicitation", request: confirm } },
+                { id: "request-3", agentId: "worker-1", createdAt: 1, nativeId: "ui-3", body: { kind: "permission", request: permission } },
+              ] : []),
+            ] : [],
           });
         } else if (request.method === "requests.respond") {
           answers.push(params);
@@ -338,6 +349,33 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     const response = { kind: "elicitation", response: { action: "accept", content: { answer: "red" } } };
     assert.match(text(await invoke(directors, "answer", { request_id: "request-1", response })), /answered/);
     assert.deepEqual(answers, [{ requestId: "request-1", response }]);
+    assert.match(text(inbox), /answer with: answer \{"request_id":"request-1","answer":<value>\}/);
+
+    // The natural shapes a model tries are wrapped per request kind.
+    const accept = { kind: "elicitation", response: { action: "accept", content: { answer: "red" } } };
+    const natural: [Record<string, unknown>, unknown][] = [
+      [{ request_id: "request-1", answer: "red" }, accept],
+      [{ request_id: "request-1", response: "red" }, accept],
+      [{ request_id: "request-1", response: { answer: "red" } }, accept],
+      [{ request_id: "request-1", response: { kind: "elicitation", response: { answer: "red" } } }, accept],
+      [{ request_id: "request-1", response: { action: "accept", content: { answer: "red" } } }, accept],
+      [{ request_id: "request-1", content: { answer: "red" } }, accept],
+      [{ request_id: "request-1", action: "decline" }, { kind: "elicitation", response: { action: "decline" } }],
+      [{ request_id: "request-2", answer: "yes" }, { kind: "elicitation", response: { action: "accept", content: { answer: true } } }],
+      [{ request_id: "request-3", option_id: "allow" }, { kind: "permission", response: { outcome: { outcome: "selected", optionId: "allow" } } }],
+      [{ request_id: "request-3", answer: "Reject" }, { kind: "permission", response: { outcome: { outcome: "selected", optionId: "deny" } } }],
+      [{ request_id: "request-3", action: "cancel" }, { kind: "permission", response: { outcome: { outcome: "cancelled" } } }],
+    ];
+    for (const [params, expected] of natural) {
+      answers.length = 0;
+      await invoke(directors, "answer", params);
+      assert.deepEqual(answers, [{ requestId: params.request_id, response: expected }], JSON.stringify(params));
+    }
+    answers.length = 0;
+    await assert.rejects(invoke(directors, "answer", { request_id: "request-1" }), /missing answer; expected \{"answer":<value>\}/);
+    await assert.rejects(invoke(directors, "answer", { request_id: "request-3", option_id: "maybe" }), /option_id is one of: allow, deny/);
+    await assert.rejects(invoke(directors, "answer", { request_id: "gone", answer: "red" }), /not open in your subtree/);
+    assert.deepEqual(answers, [], "refused shapes never reach demid");
 
     assert.match(text(await invoke(children, "stop", { agent_id: "grandchild" })), /grandchild: parked/);
     assert.deepEqual(agents.get("worker-2")?.lifecycle, { state: "parked" });

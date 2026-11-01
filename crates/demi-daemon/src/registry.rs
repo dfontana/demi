@@ -271,7 +271,7 @@ impl Registry {
             }
             let result = AgentResult {
                 id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
-                text, truncated, usage: s.usage, session: Some(a.session_ref.clone()), settled_at: at,
+                text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), settled_at: at,
             };
             tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
                 params![format!("{}/{launch}/{seq}", a.id), a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text])?;
@@ -293,7 +293,7 @@ impl Registry {
             st.query_map([], |r| {
                 let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
                 Ok(Delivery { id: DeliveryId(r.get(0)?), parent_id: r.get::<_, Option<String>>(1)?.map(AgentId), worker_id: a.id, worker_name: a.name,
-                    turn: a.turn, status: a.status, text: a.text, truncated: a.truncated, usage: a.usage, settled_at: a.settled_at })
+                    turn: a.turn, status: a.status, text: a.text, truncated: a.truncated, error: a.error, usage: a.usage, settled_at: a.settled_at })
             })?.collect()
         })
     }
@@ -452,6 +452,16 @@ impl Registry {
                     params![new.id.0, to_json(&child.spec), now().0 as i64, child.id.0],
                 )?;
             }
+
+            // Questions the retired director received but nobody answered
+            // are still open: offer them to the new director too.
+            tx.execute(
+                "UPDATE request_routes SET state = 'pending'
+                 WHERE state = 'delivered' AND request_id IN (
+                   SELECT req.id FROM requests req JOIN agents child ON child.id = req.agent_id
+                   WHERE req.state = 'open' AND child.parent_id = ?1)",
+                [&new.id.0],
+            )?;
 
             // Settled results already exist independently of agent rows.
             // Move their destination in the same transaction as child links.

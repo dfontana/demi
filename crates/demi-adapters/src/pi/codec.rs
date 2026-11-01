@@ -44,6 +44,15 @@ pub enum Decoded {
     /// A command response, for the driver (correlated by `id`).
     Response(PiResponse),
     Settled(crate::driver::Settlement),
+    /// A submitted prompt reached the session as a user message (a queued
+    /// follow-up is consumed only here, not at its `queued` response).
+    Consumed(String),
+    /// `clear_queue` removed this queued prompt before Pi consumed it.
+    Cleared {
+        id: String,
+        text: String,
+        origin: Option<Origin>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -489,9 +498,17 @@ impl PiCodec {
                 } else {
                     demi_protocol::delivery::TurnStatus::Done
                 };
+                let error = match status {
+                    demi_protocol::delivery::TurnStatus::RateLimited => {
+                        self.rate_limit_match(&errors).cloned()
+                    }
+                    demi_protocol::delivery::TurnStatus::Error => Some(errors.join("\n")),
+                    _ => None,
+                };
                 out.push(Decoded::Settled(crate::driver::Settlement {
                     text: std::mem::take(&mut self.final_text),
                     status,
+                    error,
                     usage: self.turn_usage.take().map(|mut u| {
                         u.at = at;
                         u
@@ -621,7 +638,12 @@ impl PiCodec {
                                     .iter()
                                     .position(|p| p.queued && text.as_str() == Some(&p.text))
                                 {
-                                    self.prompt_origins.remove(i);
+                                    let p = self.prompt_origins.remove(i);
+                                    out.push(Decoded::Cleared {
+                                        id: p.id,
+                                        text: p.text,
+                                        origin: p.origin,
+                                    });
                                 }
                             }
                         }
@@ -662,7 +684,13 @@ impl PiCodec {
             Some("user") => {
                 self.messages += 1;
                 let text = text_of(&m["content"]);
-                let origin = self.take_prompt_origin(&text);
+                let origin = match self.take_prompt_origin(&text) {
+                    Some((id, origin)) => {
+                        out.push(Decoded::Consumed(id));
+                        origin
+                    }
+                    None => None,
+                };
                 let chunk = ContentChunk::new(text_block(text))
                     .message_id(MessageId::new(format!(
                         "L{}u{}",
@@ -713,7 +741,7 @@ impl PiCodec {
         }
     }
 
-    fn take_prompt_origin(&mut self, text: &str) -> Option<Origin> {
+    fn take_prompt_origin(&mut self, text: &str) -> Option<(String, Option<Origin>)> {
         let i = self.prompt_origins.iter().position(|p| p.text == text)?;
         let origin = self.prompt_origins[i].origin;
         // Identical queued texts can be delivered out of submission order
@@ -727,7 +755,8 @@ impl PiCodec {
                 p.origin = None;
             }
         }
-        self.prompt_origins.remove(i).origin
+        let p = self.prompt_origins.remove(i);
+        Some((p.id, p.origin))
     }
 
     fn message_update(&mut self, e: &Value, out: &mut Vec<Decoded>) {
@@ -1227,7 +1256,7 @@ fn events_only(out: Vec<Decoded>) -> Vec<AgentEvent> {
     out.into_iter()
         .filter_map(|d| match d {
             Decoded::Event(e) => Some(e),
-            Decoded::Response(_) | Decoded::Settled(_) => None,
+            _ => None,
         })
         .collect()
 }

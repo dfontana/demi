@@ -8,6 +8,7 @@
 {"response":{"id":"r8","command":"get_state","success":true}}
 {"response":{"id":"r9","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r9"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P1"},"messageId":"L1u1"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle steer: reply with exactly: S1"},"messageId":"L1u2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m3"}}}
@@ -19,6 +20,7 @@
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r10","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r10"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P2"},"messageId":"L1u6"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"L1m7"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m7"}}}
@@ -26,6 +28,7 @@
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r11","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r11"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"L1u8"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","title":"bash","name":"bash","kind":"execute"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
@@ -43,6 +46,7 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r13"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply: X"},"messageId":"L1u10"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"X"},"messageId":"L1m11"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Steer: after the tool finishes, also say S2."},"messageId":"L1u12"}}}
@@ -55,6 +59,7 @@
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m14"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m14"}}}
+{"consumed":"r14"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Queued follow-up via prompt: reply with exactly: F2"},"messageId":"L1u15"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m16"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m16"}}}
@@ -67,6 +72,7 @@
 {"response":{"id":"r19","command":"get_session_stats","success":true}}
 {"response":{"id":"r20","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r20"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"L1u19"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","title":"bash","name":"bash","kind":"execute"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
@@ -82,6 +88,7 @@
 {"response":{"id":"r24","command":"abort","success":true}}
 {"response":{"id":"r25","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"consumed":"r25"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one word: done."},"messageId":"L1u22"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","title":"bash","name":"bash","kind":"execute"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}

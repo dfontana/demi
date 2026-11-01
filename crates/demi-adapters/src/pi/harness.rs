@@ -14,6 +14,7 @@ use demi_protocol::agent::{HarnessId, McpSel, SessionRef};
 use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
+use demi_protocol::meta::Origin;
 
 use super::{Decoded, PiCodec, commands, entry_tail, hydrate_entries};
 use crate::command::AgentCommand;
@@ -392,15 +393,35 @@ impl Driver for PiDriver {
 
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output> {
         let mut out = Vec::new();
+        // Texts Demi itself queued (result/request pushes) that this record's
+        // clear_queue removed: they go back to pending, not to the owner.
+        let mut internal: Vec<String> = Vec::new();
         for d in self.codec.decode(line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
+                // A queued prompt is accepted only once Pi consumes it.
+                Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
+                Decoded::Cleared { id, text, origin } => {
+                    if origin == Some(Origin::Demi) {
+                        internal.push(text);
+                    }
+                    out.push(Output::Accepted {
+                        id,
+                        result: Err("removed from Pi's queue before it ran".into()),
+                    });
+                }
                 Decoded::Response(r) if r.command == "prompt" => {
                     if let Some(response) = control_response(&r) {
                         out.push(response);
                     }
-                    if let Some(id) = r.id {
+                    // `queued` is not consumption: an interrupt's clear_queue,
+                    // a kill or a forced attach can still drop it. Its receipt
+                    // is `Consumed` (or `Cleared`/exit as a refusal).
+                    let queued = r.success && r.data["disposition"] == "queued";
+                    if let Some(id) = r.id
+                        && !queued
+                    {
                         out.push(Output::Accepted {
                             id,
                             result: if r.success {
@@ -439,6 +460,10 @@ impl Driver for PiDriver {
                         .iter()
                         .flat_map(|k| r.data[*k].as_array().cloned().unwrap_or_default())
                         .filter_map(|v| v.as_str().map(str::to_owned))
+                        .filter(|text| {
+                            let i = internal.iter().position(|t| t == text);
+                            i.map(|i| internal.remove(i)).is_none()
+                        })
                         .collect();
                     out.push(Output::QueueCleared(texts));
                 }
@@ -487,7 +512,7 @@ impl Driver for PiDriver {
             .into_iter()
             .filter_map(|d| match d {
                 Decoded::Event(e) => Some(Output::Event(e)),
-                Decoded::Response(_) | Decoded::Settled(_) => None,
+                _ => None,
             })
             .collect()
     }

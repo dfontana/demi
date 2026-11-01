@@ -7,7 +7,7 @@ use std::time::Duration;
 use demi_protocol::attach::LeaseState;
 use demi_protocol::delivery::{Delivery, MAX_WAIT_MS, WaitParams};
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
-use demi_protocol::interaction::RoutedRequest;
+use demi_protocol::interaction::{InteractionRequest, RequestBody, RoutedRequest};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
@@ -25,6 +25,34 @@ struct State {
     reserved: HashSet<DeliveryId>,
     reserved_requests: HashSet<RequestId>,
     bridges: HashMap<AgentId, (u64, mpsc::UnboundedSender<BridgeBatch>)>,
+    /// Refused pushes (e.g. Pi refusing a prompt while compacting) retry
+    /// after an exponential delay per parent instead of every pump tick.
+    backoff: HashMap<AgentId, (tokio::time::Instant, Duration)>,
+}
+const BACKOFF_FIRST: Duration = Duration::from_millis(200);
+const BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+impl State {
+    fn backing_off(&self, parent: &AgentId) -> bool {
+        self.backoff
+            .get(parent)
+            .is_some_and(|(until, _)| tokio::time::Instant::now() < *until)
+    }
+}
+
+/// Record a push outcome for `parent`'s retry delay.
+fn pushed(d: &Daemon, parent: &AgentId, accepted: bool) {
+    let mut s = d.deliveries.state.lock().unwrap();
+    if accepted {
+        s.backoff.remove(parent);
+        return;
+    }
+    let delay = s
+        .backoff
+        .get(parent)
+        .map_or(BACKOFF_FIRST, |(_, delay)| (*delay * 2).min(BACKOFF_MAX));
+    s.backoff
+        .insert(parent.clone(), (tokio::time::Instant::now() + delay, delay));
 }
 struct Scope {
     caller: Option<AgentId>,
@@ -287,6 +315,9 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         }
     }
     for (parent, deliveries) in groups {
+        if s.backing_off(&parent) {
+            continue;
+        }
         let bridge = s.bridges.get(&parent).filter(|(_, tx)| !tx.is_closed());
         let Some(target) = recipient(d, &parent, bridge.is_some())? else {
             continue;
@@ -325,6 +356,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
                     _ => false,
                 }
             };
+            pushed(&d, &parent, accepted);
             if accepted && let Err(e) = claim.commit("delivered") {
                 eprintln!("demid: deliveries: {e}");
             }
@@ -339,6 +371,9 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         }
     }
     for (parent, requests) in request_groups {
+        if s.backing_off(&parent) {
+            continue;
+        }
         let bridge = s.bridges.get(&parent).filter(|(_, tx)| !tx.is_closed());
         let Some(target) = recipient(d, &parent, bridge.is_some())? else {
             continue;
@@ -376,6 +411,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
                     _ => false,
                 }
             };
+            pushed(&d, &parent, accepted);
             if accepted && let Err(e) = claim.commit() {
                 eprintln!("demid: request routes: {e}");
             }
@@ -384,29 +420,76 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     Ok(())
 }
 
+/// Same text as the bridge's `formatRequests`. Only attributes are escaped;
+/// the JSON body is verbatim (as result text is), except that a literal
+/// closing tag is written `<\/agent-request`, which is the same JSON.
 pub fn format_requests(requests: &[RoutedRequest]) -> String {
     requests
         .iter()
         .map(|r| {
             let body = serde_json::to_string_pretty(&r.request.body)
-                .unwrap_or_else(|e| format!("request body unavailable: {e}"));
+                .unwrap_or_else(|e| format!("request body unavailable: {e}"))
+                .replace("</agent-request", "<\\/agent-request");
             format!(
-                "<agent-request id=\"{}\" agent=\"{}\">\n{}\n</agent-request>",
+                "<agent-request id=\"{}\" agent=\"{}\">\n{}\n{}\n</agent-request>",
                 escape(&r.request.id.0),
                 escape(&r.agent_name),
-                escape(&body)
+                body,
+                answer_hint(&r.request)
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// One line telling the model how to call the native `answer` tool; the
+/// bridge's `answerHint` is the same text.
+fn answer_hint(request: &InteractionRequest) -> String {
+    let id = serde_json::to_string(&request.id.0).unwrap_or_default();
+    match &request.body {
+        RequestBody::Permission(p) => {
+            let options = p
+                .options
+                .iter()
+                .map(|o| o.option_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "answer with: answer {{\"request_id\":{id},\"option_id\":\"<one of: {options}>\"}} or {{\"request_id\":{id},\"action\":\"cancel\"}}"
+            )
+        }
+        RequestBody::Elicitation(_) => format!(
+            "answer with: answer {{\"request_id\":{id},\"answer\":<value>}} (fills the form's \"answer\" field; \"content\":{{...}} for other fields; \"action\":\"decline\" or \"cancel\" to refuse)"
+        ),
+    }
+}
+
 pub fn format_results(deliveries: &[Delivery]) -> String {
-    deliveries.iter().map(|v| {
-        let status = serde_json::to_value(v.status).unwrap();
-        format!("<agent-result id=\"{}\" name=\"{}\" turn=\"{}\" status=\"{}\">\n{}\n</agent-result>",
-            escape(&v.worker_id.0), escape(&v.worker_name), v.turn, status.as_str().unwrap(), v.text)
-    }).collect::<Vec<_>>().join("\n")
+    deliveries
+        .iter()
+        .map(|v| {
+            let status = serde_json::to_value(v.status).unwrap();
+            format!(
+                "<agent-result id=\"{}\" name=\"{}\" turn=\"{}\" status=\"{}\">\n{}\n</agent-result>",
+                escape(&v.worker_id.0),
+                escape(&v.worker_name),
+                v.turn,
+                status.as_str().unwrap(),
+                result_body(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The settled text, plus the error of an `error`/`rate_limited` turn; the
+/// bridge's `resultBody` is the same text.
+fn result_body(v: &Delivery) -> String {
+    match &v.error {
+        Some(error) if v.text.is_empty() => format!("error: {error}"),
+        Some(error) => format!("{}\n\nerror: {error}", v.text),
+        None => v.text.clone(),
+    }
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
