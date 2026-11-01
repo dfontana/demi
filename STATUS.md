@@ -50,8 +50,8 @@ No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desk
 - Queued-push consumption uses exact prompt text. A rewriting extension leaves it pending until the launch ends, then it is re-pushed.
 - Model/thinking changes inside attached Pi are not read back; the next headless launch uses Demi's persisted flags. Switch from Demi's input to keep it.
 - Profile bodies are re-read on launch; scalar choices persist at dispatch or successful configure. Desktop backends and all macOS behavior remain unverified.
-- The reviewed external MCP flag is in `~/code/pi-extensions-demi-mcp` (`uprqvysv`), not pushed/deployed by this recovery. Installing Demi alone does not make it the extension Pi loads.
+- The reviewed external MCP flag is deployed on 2026-11-01: `~/code/pi-extensions` local `master` at `uprqvysv`, the checkout Pi loads (not pushed). Pi processes started before then keep the old extension until relaunched.
 
 ## Next action
 
-Q43/Q44 are confirmed (OPEN-QUESTIONS, Round 9). Owner: integrate the reviewed MCP flag into the extension actually loaded **exactly once**, then run M2-14 in [DOGFOOD](docs/DOGFOOD.md), restarting the real daemon when ready. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
+Q43/Q44 are confirmed (OPEN-QUESTIONS, Round 9). The MCP flag is deployed and the real daemon runs the M2 build. Dogfood setup is ready (DOGFOOD "M2-14 setup in place"): owner runs M2-14 in [DOGFOOD](docs/DOGFOOD.md), then removes the temporary config. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
