@@ -40,6 +40,8 @@ const EVENT_POLL: Duration = Duration::from_millis(35);
 const RECONNECT: Duration = Duration::from_millis(500);
 /// Notifications applied per loop turn, so keys stay responsive in a burst.
 const NOTES_PER_TURN: usize = 4096;
+/// Shown while a slash input waits for the agent's command catalog.
+const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
 /// rows and request events keep them current afterwards.
@@ -1150,9 +1152,7 @@ impl App {
                                 && self.editor_agent.as_ref() == Some(&id);
                             if selected_draft && self.editor_revision == revision {
                                 self.submit_input(id, text, mode, revision);
-                            } else if self.status
-                                == "Loading slash commands…; the command runs once they arrive"
-                            {
+                            } else if self.status == SLASH_WAITING {
                                 // Keep an edited draft actionable, but clear a switched-away notice.
                                 self.status = if selected_draft {
                                     "Slash commands loaded; press Enter to run"
@@ -1810,7 +1810,7 @@ impl App {
         if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
             self.deferred_slash = Some((id, text, mode, revision));
             self.commands_due = true;
-            self.status = "Loading slash commands…; the command runs once they arrive".into();
+            self.status = SLASH_WAITING.into();
             self.dirty = true;
             return;
         }
