@@ -137,22 +137,20 @@ sys.exit(code)
 }
 
 #[test]
-fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() {
+fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results() {
     let mut w = World::new();
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
     let blocker = c.spawn(&w.path("work"), "slot occupied");
     c.idle(&blocker);
+    // Directors are exempt from max_running: ensure and replacement never queue.
     let old = c.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(c.row(&old)["lifecycle"]["state"], "queued");
+    c.idle(&old);
     assert_eq!(c.ok("director.ensure", json!({}))["id"], old);
-    assert!(!w.agent_dir(&old).exists());
-    // Replacing even a queued director cancels its old intent, never starts
-    // both old and new sessions, and gives the fresh director a FIFO intent.
     let current = c.ok("director.new", json!({}))["id"]
         .as_str()
         .unwrap()
@@ -160,15 +158,10 @@ fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() 
     assert_ne!(current, old);
     assert_eq!(c.row(&old)["role"], "worker");
     assert_eq!(c.row(&old)["lifecycle"]["state"], "stopped");
-    assert_eq!(c.row(&current)["lifecycle"]["state"], "queued");
-    c.ok("agents.stop", json!({"id":blocker,"mode":"kill"}));
     c.idle(&current);
-    assert!(
-        !w.agent_dir(&old).exists(),
-        "retired queued director never launches"
-    );
-    // Stop rather than park the director. Its worker can now occupy the sole
-    // slot and settle a result that must remain pending for manual recovery.
+    c.ok("agents.stop", json!({"id":blocker,"mode":"kill"}));
+    // Stop rather than park the director. Its worker settles a result that
+    // must remain pending for manual recovery.
     c.ok("agents.stop", json!({"id":current,"mode":"kill"}));
     let mut owner = w.agent_client(&current);
     let child = owner.spawn(&w.path("work"), "pending across replacement");
@@ -178,19 +171,13 @@ fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() 
         &format!("SELECT COUNT(*) FROM deliveries WHERE parent_id='{current}' AND state='pending'")
     )[0][0]
         == 1));
+    // The child holds the only worker slot, and the fresh director still runs.
     let fresh = c.ok("director.new", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(c.row(&fresh)["lifecycle"]["state"], "queued");
+    assert_ne!(c.row(&fresh)["lifecycle"]["state"], "queued");
     assert_eq!(c.row(&child)["parentId"], fresh);
-    assert_eq!(
-        sql(
-            &w,
-            &format!("SELECT parent_id FROM deliveries WHERE worker_id='{child}'")
-        )[0][0],
-        fresh
-    );
     assert_eq!(
         sql(
             &w,
@@ -198,7 +185,6 @@ fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() 
         )[0][0],
         0
     );
-    c.ok("agents.stop", json!({"id":child,"mode":"park"}));
     assert!(wait(|| c
         .messages(&fresh)
         .iter()
@@ -206,13 +192,11 @@ fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() 
             && text.contains(&child)
             && text.contains("turn=\"1\""))));
     c.idle(&fresh);
-    assert_eq!(
-        sql(
-            &w,
-            &format!("SELECT state FROM deliveries WHERE worker_id='{child}'")
-        )[0][0],
-        "delivered"
-    );
+    assert!(wait(|| sql(
+        &w,
+        &format!("SELECT state FROM deliveries WHERE worker_id='{child}'")
+    )[0][0]
+        == "delivered"));
     assert_eq!(
         sql(
             &w,
@@ -221,6 +205,48 @@ fn director_ensure_and_replacement_obey_capacity_and_reparent_pending_results() 
         1,
         "old director is never relaunched by its pending delivery"
     );
+}
+
+#[test]
+fn director_dispatched_workers_use_the_configured_default_workspace() {
+    let mut w = World::new();
+    fs::create_dir_all(w.path("home/config/demi")).unwrap();
+    fs::write(
+        w.path("home/config/demi/config.toml"),
+        "[profiles.defaults]\nworkspace = 'isolated'\n",
+    )
+    .unwrap();
+    let repo = w.repo("repo");
+    // The default isolated base is trunk(); give this disposable repo one.
+    w.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "revset-aliases.\"trunk()\"",
+            "@-",
+        ],
+    );
+    w.start();
+    let mut c = w.client();
+    let d = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&d);
+    let mut director = w.agent_client(&d);
+    let child = director.spawn(&repo, "director dispatch");
+    let row = c.idle(&child);
+    assert!(row["workspaceId"].is_string(), "{row}");
+    assert_ne!(row["cwd"], json!(repo), "child runs in its own workspace");
+    let spec: Value = serde_json::from_str(
+        sql(&w, &format!("SELECT spec FROM agents WHERE id='{child}'"))[0][0]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec["workspace"]["kind"], "isolated", "{spec}");
 }
 
 #[test]

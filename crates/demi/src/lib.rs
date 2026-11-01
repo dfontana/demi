@@ -640,8 +640,15 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
                 return Ok(());
             }
+            // Size NAME and STATE to content (e.g. `auto-parked-<N>m`, retired
+            // director names) so later columns stay aligned.
+            let name_w = rows.iter().map(|r| r.name.len()).fold(10, usize::max);
+            let state_w = rows
+                .iter()
+                .map(|r| lifecycle(&r.lifecycle).len())
+                .fold(13, usize::max);
             outln!(
-                "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
+                "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
                 "NAME",
                 "STATE",
                 "STATUS",
@@ -691,7 +698,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                     .filter(|d| d.files > 0)
                     .map_or(String::new(), |d| format!("+{} -{}", d.added, d.removed));
                 outln!(
-                    "{:<10} {:<13} {:<13} {:>5} {:>8} {:>3} {:>11}  {}",
+                    "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>11}  {}",
                     r.name,
                     lifecycle(&r.lifecycle),
                     status,
