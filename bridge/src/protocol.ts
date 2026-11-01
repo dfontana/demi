@@ -187,6 +187,8 @@ export interface AgentRow {
   depth: number;
   harness: HarnessId;
   model?: string | null;
+  /** Thinking level the next launch passes (dispatch, or the last accepted configure). */
+  thinking?: string | null;
   cwd: string;
   workspaceId?: WorkspaceId | null;
   lifecycle: Lifecycle;

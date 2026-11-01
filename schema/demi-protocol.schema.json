@@ -890,6 +890,13 @@
             "null"
           ]
         },
+        "thinking": {
+          "description": "Thinking level the next launch passes (dispatch, or the last accepted configure).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cwd": {
           "type": "string"
         },

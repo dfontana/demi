@@ -24,7 +24,8 @@ const WAIT: Duration = Duration::from_secs(15);
 #[test]
 fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
     let mut w = World::new();
-    w.limits(2, 2);
+    // The director is exempt from max_running; one worker fills the cap.
+    w.limits(1, 1);
     w.one_minute_auto_park();
     w.start();
     let mut c = w.client();
@@ -442,18 +443,21 @@ fn limits_concurrent_dispatch_and_resume_share_one_admission_gate() {
 }
 
 #[test]
-fn limits_directors_count_capacity_but_never_park() {
+fn limits_directors_are_exempt_from_capacity_and_never_park() {
     let mut w = World::new();
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
+    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
+    c.idle(&worker);
+    // Capacity is full, yet the director is admitted and takes no slot.
     let d = c.ok("director.ensure", json!({}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
     c.idle(&d);
-    let worker = c.spawn(&w.path("work"), "queued behind director");
-    assert_eq!(c.row(&worker)["lifecycle"]["state"], "queued");
+    let queued = c.spawn(&w.path("work"), "queued behind the worker");
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     let err = c
         .call("agents.stop", json!({"id":d,"mode":"park"}))
         .unwrap_err();
@@ -463,8 +467,80 @@ fn limits_directors_count_capacity_but_never_park() {
             .unwrap()
             .contains("directors never park")
     );
+    // Stopping the director frees no worker slot.
     c.ok("agents.stop", json!({"id":d,"mode":"kill"}));
+    c.until(&d, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    c.ok("agents.stop", json!({"id":worker,"mode":"kill"}));
+    c.idle(&queued);
+}
+
+#[test]
+fn director_new_at_full_capacity_runs_and_leaves_the_queue_alone() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let old = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&old);
+    let mut director = w.agent_client(&old);
+    let running = director.spawn(&w.path("work"), "running child");
+    let queued = director.spawn(&w.path("work"), "queued child");
+    c.idle(&running);
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    let fresh = c.ok("director.new", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(fresh, old);
+    assert_eq!(c.row(&old)["lifecycle"]["state"], "stopped");
+    c.idle(&fresh);
+    assert_eq!(c.row(&fresh)["lifecycle"]["state"], "running");
+    // The retired director's stop must not hand its (uncounted) slot over.
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    assert_eq!(c.row(&queued)["parentId"], fresh);
+    assert_eq!(c.row(&running)["lifecycle"]["state"], "running");
+}
+
+#[test]
+fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let d = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&d);
+    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
     c.idle(&worker);
+    let queued = c.spawn(&w.path("work"), "queued behind the worker");
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    c.ok(
+        "agents.send",
+        json!({"id":d,"text":fake(json!({"error":"429 rate limit exceeded"}))}),
+    );
+    c.until(&d, "rate limited", |r| {
+        r["lifecycle"]["reason"] == "rate_limited"
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
+    assert_eq!(
+        c.ok("agents.send", json!({"id":d,"text":"owner: carry on"})),
+        "relaunched"
+    );
+    c.idle(&d);
+    assert!(
+        c.messages(&d)
+            .iter()
+            .any(|(_, text)| text.ends_with("owner: carry on"))
+    );
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
 }
 
 #[path = "delivery/mod.rs"]

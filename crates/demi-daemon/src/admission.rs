@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{Lifecycle, StopReason, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, Role, StopReason, WorkspaceReq};
 use demi_protocol::daemon::{SendMode, StopMode};
 use demi_protocol::ids::AgentId;
 use demi_protocol::meta::Origin;
@@ -68,10 +68,15 @@ impl Daemon {
 
     /// Called only with the admission mutex held. Attached/releasing agents
     /// retain their slot throughout handoff, including the process-free gap.
+    /// The global director is exempt from `max_running`: it never counts
+    /// toward the cap, so retiring or stopping it frees no worker slot.
     pub(crate) fn capacity(&self, repo: Option<&Path>) -> Result<bool> {
         let mut running = 0;
         let mut writers = 0;
         for a in self.reg.agents()? {
+            if a.role == Role::Director {
+                continue;
+            }
             let active = matches!(
                 a.lifecycle,
                 Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
@@ -92,8 +97,16 @@ impl Daemon {
             && (repo.is_none() || writers < self.cfg.writers_per_repo as usize))
     }
 
-    /// Reserve immediately or persist a queue intent. The caller executes an
-    /// immediate reservation itself; the drain sends queued ones to the actor.
+    fn is_director(&self, id: &AgentId) -> Result<bool> {
+        Ok(self
+            .reg
+            .agent(id)?
+            .is_some_and(|a| a.role == Role::Director))
+    }
+
+    /// Reserve immediately or persist a queue intent. Directors are always
+    /// reserved immediately. The caller executes an immediate reservation
+    /// itself; the drain sends queued ones to the actor.
     pub(crate) fn submit(
         &self,
         id: &AgentId,
@@ -101,7 +114,8 @@ impl Daemon {
         intent: &LaunchIntent,
     ) -> Result<bool> {
         let _gate = self.admission.lock().unwrap();
-        let admitted = self.reg.queue()?.is_empty() && self.capacity(repo)?;
+        let admitted =
+            self.is_director(id)? || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
         self.reg.schedule(id, repo, (!admitted).then_some(intent))?;
         self.publish_row(id);
         Ok(admitted)
@@ -113,7 +127,8 @@ impl Daemon {
         let _gate = self.admission.lock().unwrap();
         let drain = || -> Result<()> {
             for (id, repo, intent) in self.reg.queue()? {
-                if !self.capacity(repo.as_deref())? {
+                // A director queued by an older demid is admitted regardless.
+                if !self.is_director(&id)? && !self.capacity(repo.as_deref())? {
                     break;
                 }
                 self.reg.clear_admission(&id, &Lifecycle::Starting)?;
@@ -157,7 +172,7 @@ impl Daemon {
         if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
             return Err("agent is queued or starting; wait for admission before attaching".into());
         }
-        if !self.reg.queue()?.is_empty() || !self.capacity(repo)? {
+        if rec.role != Role::Director && (!self.reg.queue()?.is_empty() || !self.capacity(repo)?) {
             return Err(
                 "capacity limit reached; resume the agent to queue it before attaching".into(),
             );

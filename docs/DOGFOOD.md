@@ -2,14 +2,31 @@
 
 Two runs, in this order: the Linux dogfood run, then the real-Mac check (Q28), last, before M1 exit. Both use your real Pi and credentials, so only you may choose to run them. This checklist is not authorization for extra live calls or fixture recording; do not capture or commit fixtures as part of these checks. Note anything surprising in the log at the bottom (or tell Claude) as you go; a confusing moment is a finding even if nothing broke.
 
-## M2 global director smoke (owner-only; not run by implementation)
+## M2-14: the director run (owner-only; retires `/vibe`)
 
-This is separate from the M2-14 `/vibe` retirement checklist below. Use a disposable repository and the owner's normal Pi setup; the director has no initial task and lives at `$XDG_DATA_HOME/demi/director/` in shared mode. It must dispatch with an explicit `cwd` because its own cwd is not the project. Do not replace the director while attached, busy, or holding an open question; `demi director new` must refuse without creating a second one. Once idle and returned to Demi, `demi director new` starts a fresh session, keeps the old transcript/session, and moves its children to the fresh director. Directors cannot be parked; `demi stop --kill director` is the explicit stop action.
+Your real Pi, models and credentials, so only you run it. Build and install first (`RUSTUP_TOOLCHAIN=1.96.1 cargo install --locked --path crates/demi`) and run `demi daemon restart` so the new demid is live. Use a disposable jj repo. Note anything confusing in the log as you go.
 
-1. Open `demi` twice in separate terminals. Both should show the same single `D director` row; the director is selected on startup, and `g` selects it from another row. Send a small prompt and verify the real Pi response appears in Demi.
-2. Ask it to dispatch one read-only scout and one isolated writer in parallel, each with an explicit absolute `cwd`; verify child attribution. After M2-05 is integrated, verify worker results reach the director. After M2-07 is integrated, exercise a worker question, answer confidently from the director when appropriate, and otherwise escalate enough context for the owner.
-3. With the director attached or with a turn/question open, run `demi director new` and verify the refusal leaves the existing director and session untouched. Return to Demi and let it settle; run `demi director new` again. Verify there is one active `director`, its child rows point to the new id, and `demi show <old-id>` still reads the retired transcript.
-4. Confirm the prompt composes with (and does not replace) the owner's `APPEND_SYSTEM.md`. Do not use this manual check to authorize profile, MCP, result-push, or other work not yet implemented.
+Before you start, put a low limit and a short idle park in `~/.config/demi/config.toml` (remove them afterwards):
+
+```toml
+[limits]
+max_running = 2      # the director doesn't count; two workers run, a third queues
+[park]
+idle_minutes = 2
+```
+
+and have at least one profile in `~/.pi/agent/agents/` (for example a read-only `scout`).
+
+1. **Director.** Run `demi`. A single `D director` row is created and selected; `g` selects it from anywhere. Open a second `demi` in another terminal: it shows the same director, not a second one. Talk to it about a small piece of work in the repo.
+2. **Parallel workers.** Ask it to dispatch two or three workers in parallel with an explicit absolute `cwd` (one using your profile, one isolated writer). Check the tree shows them under the director, the third one `queued` until a slot frees, and `demi ls` agrees. The director's own cwd is `~/.local/share/demi/director/`, not the project.
+3. **Results pushed back.** As each worker finishes, its result reaches the director without you asking: idle, it starts a turn; busy, it arrives as a follow-up. Try interrupting the director (`Ctrl+C`) while a result is queued behind its turn: only your own queued messages return to your draft, and the result is re-pushed afterwards.
+4. **A question.** Have a worker ask a question (e.g. "ask me which of two approaches with your ask_user_question tool"). It goes to the director, which either answers it with its `answer` tool or escalates to you; the badge `demi (1)` and the inbox (`r`) show it. Answer one yourself from the inbox first, and check the director's late answer is refused as already answered.
+5. **Profile and MCP.** Dispatch with your profile and an MCP selection (`demi dispatch --profile scout --mcp <name> …`, or ask the director to); `demi ls --json` and the launched Pi should show that model/tools and only those MCP servers.
+6. **Slash commands on the director.** From Demi's input: `/com` then Tab completes `/compact`; `/model` opens the picker and the header changes; `/thinking high` shows in the header. With a turn running, `/compact` is refused rather than interrupting the turn. A worker dispatched after a `/model` switch inherits the new model (confirm that's what you want).
+7. **Idle park.** Leave a finished worker alone for `idle_minutes`: it shows `auto-parked-2m` and frees its slot (a queued worker starts). Send it something: it relaunches on the same session.
+8. **Notification.** Switch to another window while a worker asks a question or finishes with no director listening: a desktop notification appears (kitty title shows `demi (N)` for open questions). Nothing for the agent you have focused.
+9. **Replace the director.** While it's busy or holding a question, `demi director new` refuses. Once idle, it starts a fresh director; its children and any pending results/questions move to the new one, and `demi show <old-id>` still has the old transcript.
+10. **Decide on `/vibe`.** If you'd use this instead of `/vibe` for real work, retire `/vibe`; otherwise log what's missing.
 
 ## Setup (both machines)
 
@@ -49,7 +66,7 @@ With a separate worker busy, put the machine to sleep and wake it; inspect `demi
 - Finished launch logs expire after 30 days by default (startup/hourly sweeps). Configure `[logs] retention_days = 30` in `$XDG_CONFIG_HOME/demi/config.toml` (default `~/.config/demi/config.toml`) and restart the daemon. `demi show` prints the whole transcript and names expired launches (the harness session file still has them); the TUI names missing launch logs in its status line when encountered while paging. There is no automatic session-file fallback.
 - `Ctrl+C` in the TUI returns queued steers and follow-ups to that agent's input draft, appended to any existing draft; switching agents does not mix them. `demi interrupt` only prints them. `demi attach --force` and a park mid-turn still drop them.
 - A crashed Pi shows as `interrupted`: `demi ls` includes its exit code or signal and up to 20 non-empty lines from the last 16 KiB of stderr; the TUI row shows the first reason line, space permitting. The full log is `~/.local/state/demi/agents/<id>/stderr.<n>.log`. `demi resume <agent>` re-checks and continues a cut-off turn; a `send` to an interrupted agent includes the same resume context ahead of your message.
-- The TUI rings BEL for newly opened questions, but does not send desktop notifications or set a kitty title badge. Questions already open when the TUI starts do not ring. Light-terminal contrast has only been checked by tests (see the palette check above).
+- The TUI rings BEL for newly opened questions; M2-12 adds desktop notifications and the kitty `demi (N)` title. Questions already open when the TUI starts do not ring. Light-terminal contrast has only been checked by tests (see the palette check above).
 - No live transcript while attached; it catches up after you exit Pi. The return appends what you did in Pi and shows a compaction marker without dropping older messages. Navigating with `/tree` alone is not saved and changes nothing; if you navigate and then type, Demi shows a "branch changed in Pi" notice and appends the new branch. This is display history only and never feeds Pi's model context. Switching sessions while attached (`/new`, `/resume`, `/fork`, `/clone`) is unsupported: Demi continues the session it launched, the work done in the other session stays in Pi's files but is not shown, and the agent goes back to its own session when you exit Pi.
 - Restarting the daemon while `demi attach` waits for a turn keeps waiting; the waiting `demi attach` itself loses its connection, so run it again once the turn settles to reach the same lease. A restart after the handoff closed Pi's stdin can let a cancel succeed while that Pi exits; the agent then ends `exited` or `interrupted` rather than attached.
 - In the TUI, `space s` parks, `space x` then `y` kills, `space R` resumes the selected agent and `space ctrl+r` resumes every interrupted one (`demi resume --all` from the shell); nothing resumes on its own. The TUI can't show a workspace diff or forget a workspace; use `demi diff`/`demi forget`.

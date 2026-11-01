@@ -4,24 +4,33 @@
 
 M1's owner Linux dogfood passed against Pi 1.4.0 and zmx 0.8.1; macOS remains owner-deferred (Q42), sleep/wake skipped, kitty graphics untried. No CI. See [DOGFOOD](docs/DOGFOOD.md), [M2](docs/M2.md) and [owner decisions](docs/OPEN-QUESTIONS.md).
 
-M2-01–13 and 15 implementations are combined in default-workspace revision `vxssyvkr` from `mlwsuvky`, `uuoxuqyo`, `rtumnvmr`, `pkwylyuk`, `xnpulpnk`. **Final integration validation is in progress.** No jj history/parent mutations were made.
+**M2-01–13 and 15 are built, integrated and independently reviewed.** Every ticket had an adversarial and an owner-journey review against the fake harness, and a cross-feature review then walked the whole director workflow on the combined tree. Every P1/P2 those reviews reproduced is fixed with a regression, and the fixes were re-reviewed. **M2-14, the owner's live dogfood that retires `/vibe`, is the only ticket left; it is owner-only.**
 
-Integration contracts:
-- Persisted results and parent request routes retain correlated acceptance/at-least-once semantics, wait priority, subtree inbox/answer isolation and first-answer wins. Director replacement reparents children/results; outstanding requests follow the worker's reparented link in the same transaction.
-- Auto-park now uses the real result AND request-route stores, including reserved/unacknowledged pending batches; registry errors fail closed. Attach leases, shim receipts, queued harness work, open requests and activity remain blockers. Directors never park; idle baselines reset after daemon restart.
-- Notifications observe normalized settlement/request/error events and share actual recipient eligibility with result/request routing; a dead/stopping director or attached session without its bridge is not a listener. Focus/visibility and first-TUI desktop environment stay connection-scoped/transient. Tests inject a notifier or use fake processes, never a desktop service.
-- All eight native bridge tools are embedded/allowlisted. MCP selection and dispatch-time snapshot persist unchanged across headless/relaunch/attach; absent/explicit selections mask stale daemon-startup snapshots. Owner/profile addenda and role environment remain on every launch. M2-04 normalized-origin fixes and M2-13's deterministic delayed-exit restart regression are retained.
+History (oldest first): per-ticket changes `vpvnkqkx`…`xnpulpnk`; integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; review fixes `kvvvlrvy`, `rslrpmxp`, `utrzzprw` (merged `xzqqytkr`); cross-feature fixes `xqsxsozv`, `yrmwxztm` (merged `vzmvtzkr`, which also carries the last re-review P3s).
 
-## Evidence and limits
+What the review rounds changed (details in DESIGN):
+- Native `wait` honours Pi's abort: each wait runs on its own identity-bound connection, closed on abort, so an interrupted wait claims nothing (§5).
+- A result or request pushed to a busy Pi as a follow-up counts as delivered only when Pi consumes it; an interrupt, kill or stop that drops it returns it to pending, and Demi's own queued pushes never land in the owner's draft (§5).
+- The `answer` tool takes plain forms (`answer`, `content`, `option_id`, `action`) and the bridge wraps them per request kind; pushed requests carry an `answer with:` hint and plain JSON bodies; error/rate-limited results carry their error text; refused pushes back off 200 ms → 2 s.
+- Directors are exempt from `max_running`: never queued, never holding a worker slot (lead decision, §11). Workers a director dispatches take the profile/config workspace, not the director's shared placement.
+- Profiles: Pi trust flags in `DEMI_PI_COMMAND` override saved trust; `PI_CODING_AGENT_DIR` follows Pi's `getAgentDir()` (empty = unset, `~` expanded); unquoted YAML booleans/numbers are per-file errors.
+- `/model` and `/thinking` persist as the agent's launch selection (row, header, relaunch, attach); children a director dispatches afterwards inherit the switched model. A slash command typed before the command list loads waits for it; the daemon refuses control-only built-ins as prompts.
+- `agents.get` hides non-descendant requests from agent callers (consistency, not access control); `demi ls` columns size to content.
 
-Current partial evidence: regenerated Rust schema/TypeScript tests pass; workspace all-target `cargo check` passes; direct Node tests and strict TypeScript pass. Initial full validation exposed integration-only stale expectations (six-tool lists, queued probe's added control reply) and one request test still creating a director through unrestricted spawn; corrected before final rerun. New real-registry guard/listener/event/replacement regressions are being verified. No final all-green claim yet.
+## Evidence
 
-All integration commands use Linux, Rust 1.96.1, offline Cargo, temporary HOME/XDG/Pi/runtime, debug info/incremental disabled, target `/home/koss/.cache/demi-recovery-53107344/target-integration`, TMPDIR `/home/koss/.cache/demi-recovery-53107344/tmp`. Exact environment: cache `integration3-env.sh`; logs: `integration3-*`; early recovery notes: `/tmp/demi-recovery-53107344/integration3-progress.md`. Earlier `mlwsuvky` evidence (historical, not this tree): 441 Rust/9 Node tests, fmt/clippy, schema/TS snapshots and strict TypeScript; cache `integration2-final-*`, `integration2-recovery-env.sh`.
+Final tree `vzmvtzkr` (Linux, Rust 1.96.1, offline Cargo, temporary HOME/XDG/Pi dirs): `cargo fmt --check`, clippy `-D warnings`, **481 Rust tests passed, 0 failed**; bridge `node --test` 12/12; strict TypeScript against installed Pi 1.4.0 declarations passed; schema and generated TS regenerated and snapshot-checked. Review reports and reproducers live under `/home/koss/.cache/demi-recovery-53107344/` (`review-final/`, `rereview/`, `rereview2/`) and `/tmp/demi-recovery-53107344/` (per-ticket reports; may be cleaned by the OS).
 
-No live Pi/provider/MCP/network/credentials, owner sessions/state, real desktop or zmx, or macOS checks were used. Pi/TypeBox declarations and absolute TypeScript compiler are read-only inputs, with no package installation. The external MCP-extension flag work is separate (`uprqvysv`); this integration does not validate a live server or OAuth.
+No live Pi/provider/MCP/network/credentials, owner sessions or state, real desktop notifications, real zmx or macOS were used. The owner's `mcp` extension `--mcp` flag change is in `~/code/pi-extensions-demi-mcp` (`uprqvysv`), reviewed, not pushed.
 
-## Reviews and next action
+## Known limits worth knowing
 
-M2-01/02 independently reviewed; M2-03 passed after its hello-refusal P3 fix. M2-04's two reproduced P2 fixes and M2-13's restart P2 fix await independent re-review. Independent adversarial and full fake-harness owner-journey reviews for the other built tickets are running/pending in sibling branches; **not claimed passed**. Integration regressions do not replace them.
+- Under heavy parallel load (several cargo runs at once) three timing-based tests each failed once (`a_busy_director_is_not_replaced_or_duplicated`, `park_then_send_relaunches_on_the_same_session`, a hydration test); each passed on rerun and in every quiet full run. Revisit if one fails alone.
+- A model/thinking change made inside attached Pi is reverted by the next headless launch's flags; switch from Demi's input to keep it.
+- Queued-push consumption is matched by exact prompt text; an extension that rewrites a queued push leaves it pending until the launch ends, then it is re-pushed (at-least-once).
+- Profile body is re-read on every launch; scalar options are fixed at dispatch (or by configure).
+- Desktop notification backends and everything macOS remain unverified (Q42).
 
-**Next:** finish full fmt/clippy/workspace tests, Node and strict absolute tsc; record failures honestly, then consume sibling independent reviews and run an independent end-to-end fake CLI/TUI review of the final combined tree. M2-14 remains owner-only; retiring `/vibe` and the real-Mac check are not claimed done.
+## Next action
+
+Owner: run M2-14 (live director dogfood, docs/DOGFOOD.md) and decide whether `/vibe` can be retired; answer Q43 (director exempt from `max_running`) and Q44 (children inherit a director `/model` switch) in OPEN-QUESTIONS; both are built with the recommended option. Then the deferred real-Mac check.

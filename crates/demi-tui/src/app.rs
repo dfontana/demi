@@ -1145,12 +1145,16 @@ impl App {
                 match result {
                     Ok(commands) => {
                         self.commands.insert(id.clone(), commands);
-                        if let Some((_, text, mode, revision)) = deferred
-                            && self.selected.as_ref() == Some(&id)
-                            && self.editor_agent.as_ref() == Some(&id)
-                            && self.editor_revision == revision
-                        {
-                            self.submit_input(id, text, mode, revision);
+                        if let Some((_, text, mode, revision)) = deferred {
+                            if self.selected.as_ref() == Some(&id)
+                                && self.editor_agent.as_ref() == Some(&id)
+                                && self.editor_revision == revision
+                            {
+                                self.submit_input(id, text, mode, revision);
+                            } else {
+                                // The draft changed or the owner moved on: don't run a stale command.
+                                self.status = "Slash commands loaded; press Enter to run".into();
+                            }
                         }
                     }
                     Err(error) if self.selected.as_ref() == Some(&id) => {
@@ -2618,6 +2622,7 @@ impl App {
             HarnessId::Acp(name) => format!("ACP:{name}"),
         };
         let model = agent.model.as_deref().unwrap_or("model —");
+        let thinking = agent.thinking.as_deref().unwrap_or("—");
         let workspace = agent
             .workspace_id
             .as_ref()
@@ -2632,7 +2637,7 @@ impl App {
                 Style::default().fg(Color::Cyan).bold(),
             ),
             Span::raw(format!(
-                "{harness} · {model} · thinking — · {workspace} · {}",
+                "{harness} · {model} · thinking {thinking} · {workspace} · {}",
                 agent.cwd.display()
             )),
         ]);

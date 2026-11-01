@@ -404,6 +404,11 @@ fn configured_model_and_thinking_survive_park_resume_and_attach() {
     );
     assert_eq!(configured, json!({"model":"fake/fake-2","thinking":"high"}));
     assert_eq!(c.row(&id)["model"], "fake/fake-2", "row follows configure");
+    assert_eq!(
+        c.row(&id)["thinking"],
+        "high",
+        "row carries the thinking level"
+    );
     let listed = c.ok("agents.list", json!({}));
     let listed = listed
         .as_array()

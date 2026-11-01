@@ -6,7 +6,8 @@ Only the explicit answers below and the accepted Defaults are owner decisions; o
 
 ## Open
 
-None. New questions go here as they come up.
+- **Q43. Director and capacity.** Built (lead decision after the cross-feature review): the director is exempt from `[limits] max_running`, never queued and never holding a worker slot, so it stays reachable when workers fill capacity. (a) keep (Recommended); (b) count it as one of the `max_running` slots and give it priority in the queue. → DESIGN §11 Limits.
+- **Q44. Model switches and children.** Built: `/model` and `/thinking` on an agent persist as its launch selection, and workers a director dispatches afterwards inherit the switched model/thinking unless a profile, `[profiles.defaults]` or the dispatch sets one. (a) keep (Recommended); (b) children inherit only the director's original dispatch-time model. → DESIGN §6, §10.
 
 ## Decisions
 

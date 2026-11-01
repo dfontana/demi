@@ -1079,6 +1079,7 @@ impl Registry {
             depth: a.depth,
             harness: a.harness.clone(),
             model: a.model.clone(),
+            thinking: a.spec.thinking.clone(),
             cwd: a.cwd.clone(),
             workspace_id: a.workspace_id.clone(),
             lifecycle: a.lifecycle.clone(),

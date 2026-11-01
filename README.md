@@ -9,9 +9,9 @@
 
 History is loaded lazily from Demi's launch logs; `transcript.get` pages it with `before`/`limit` (latest 200 entries by default), and the TUI prepends older pages when you scroll above the loaded top. Finished logs expire after 30 days, configurable as `[logs] retention_days = 30` in `~/.config/demi/config.toml` (XDG config respected). `demi remove <agent>` frees a stopped agent's name and logs; run `demi forget <agent>` first, or pass `--forget-workspace` to forget and delete its owned workspace in the same step, after you've checked/merged it. Harness session files are never deleted; expired-log history has no automatic session-file fallback.
 
-Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary); a thin TypeScript Pi extension for directors arrives in M2. It targets Linux and macOS only.
+Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary); plus a thin TypeScript Pi extension (`bridge/`) that gives Pi agents Demi's dispatch, result and question tools. It targets Linux and macOS only.
 
-**Status:** milestone M1 (Pi core, human-driven) is built: tickets 01–12 and 14–26 are done and verified against a fake harness on Linux, and the owner's Linux dogfood run against real Pi 1.4.0 and zmx passed on 2026-10-30. The real-Mac check (ticket 13) remains; nothing has run on a Mac yet. Directors, the Pi bridge and Claude are not built; M1 loads no Pi extension, and switching sessions while attached is unsupported (Demi continues the session it launched). Read, in order:
+**Status:** M1 (Pi core, human-driven) is done; the owner's Linux dogfood against real Pi 1.4.0 and zmx passed on 2026-10-30. M2 (directors) is built and reviewed against a fake harness: a global director, dispatch/result/question tools, profiles, MCP scoping, capacity and idle park, rate-limit stops, notifications and slash commands. What remains is the owner's live M2 dogfood and the deferred real-Mac check; nothing has run on a Mac yet. Claude Code support is M4. Read, in order:
 1. [STATUS.md](STATUS.md)
 2. [docs/M1.md](docs/M1.md)
 3. [docs/DESIGN.md](docs/DESIGN.md)

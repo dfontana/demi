@@ -538,7 +538,9 @@ impl Daemon {
             }),
         };
         let _gate = self.admission.lock().unwrap();
-        let admitted = self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?;
+        // The director is exempt from `max_running` and never queues.
+        let admitted = spec.role == Role::Director
+            || (self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?);
         if !admitted && spec.no_queue {
             return Err("capacity limit reached; dispatch refused by no_queue".into());
         }
@@ -706,7 +708,13 @@ fn resolve_profile_fields(
         spec.workspace = summary
             .and_then(|profile| profile.workspace)
             .map(|workspace| workspace_request(workspace, parent))
-            .or_else(|| parent.and_then(|record| record.spec.workspace.clone()))
+            // The director's shared data directory is not a workspace to
+            // inherit: its children fall through to the config default.
+            .or_else(|| {
+                parent
+                    .filter(|record| record.role != Role::Director)
+                    .and_then(|record| record.spec.workspace.clone())
+            })
             .or_else(|| {
                 config
                     .workspace
@@ -1072,8 +1080,35 @@ mod history_tests {
         assert_eq!(inherited.thinking.as_deref(), Some("medium"));
         assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
         assert_eq!(inherited.harness, Some(HarnessId::Pi));
-        assert_eq!(inherited.workspace, Some(WorkspaceReq::Shared));
+        // A director parent's shared placement is never inherited (P2-C):
+        // with no profile/config workspace the spawn runs shared by default.
+        assert_eq!(inherited.workspace, None);
         assert_eq!(inherited.mcp, Some(McpSel::Names(vec!["parent".into()])));
+
+        let mut worker_parent = parent.clone();
+        worker_parent.role = Role::Worker;
+        let mut from_worker: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(
+            &mut from_worker,
+            None,
+            Some(&worker_parent),
+            &inherited_config,
+        )
+        .unwrap();
+        assert_eq!(from_worker.workspace, Some(WorkspaceReq::Shared));
+
+        let isolated_default = crate::config::ProfileDefaults {
+            workspace: Some(ProfileWorkspace::Isolated),
+            ..crate::config::ProfileDefaults::default()
+        };
+        let mut from_director: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_profile_fields(&mut from_director, None, Some(&parent), &isolated_default).unwrap();
+        assert_eq!(
+            from_director.workspace,
+            Some(WorkspaceReq::Isolated { base: None })
+        );
 
         let defaults = crate::config::ProfileDefaults {
             model: Some("provider/config-model".into()),
