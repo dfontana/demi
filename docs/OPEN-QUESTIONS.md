@@ -6,10 +6,14 @@ Only the explicit answers below and the accepted Defaults are owner decisions; o
 
 ## Open
 
-- **Q43. Director and capacity.** Recommended implementation is built: the director is exempt from `[limits] max_running`, never queued and never holding a worker slot, so it stays reachable when workers fill capacity. This is not yet an owner decision. (a) keep (Recommended); (b) count it as one of the `max_running` slots and give it priority in the queue. → DESIGN §11 Limits.
-- **Q44. Model switches and children.** Recommended implementation is built; owner decision remains open. A successful `/model` or `/thinking` selection persists on the parent and is inherited by later children unless overridden, with precedence **explicit dispatch > selected profile > parent's persisted selection > `[profiles.defaults]` > absent/harness default**. Config fills a missing parent selection; it does not override one. (a) keep (Recommended); (b) children inherit only the director's original dispatch-time model/thinking. → DESIGN §6, §10.
+None.
 
 ## Decisions
+
+### Round 9 (2026-11-01: M2 recovery and final review)
+
+- Q43 · Keep the global director exempt from `[limits] max_running`: it never queues or holds a worker slot and remains reachable when workers fill capacity. → §11.
+- Q44 · Later children inherit model/thinking switches made on the director through Demi. Precedence remains explicit dispatch → selected profile → parent's persisted selection → `[profiles.defaults]` → harness default; config only fills a missing parent selection. → §6, §10.
 
 ### Round 8 (2026-10-30: after the Linux dogfood; M2 planning)
 

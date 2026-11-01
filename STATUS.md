@@ -14,7 +14,7 @@ Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original rev
 - Fixed a second, independently reproduced nested-dispatch P2: children inherit isolated mode, **not the parent's dispatch-specific base**. Default nested dispatch checkpoints and includes the parent's edits; a genuinely explicit child base still skips the checkpoint.
 - Confirm answers coerce yes/no in `content` as well as the simple form; invalid select answers list choices; late/unavailable requests give an already-answered/no-longer-open message without exposing unrelated request bodies.
 - Delayed slash catalogs preserve edited drafts but clear stale loading hints after an agent switch and do not replace an unrelated later status.
-- Reconciled contradictory review/capacity/precedence docs, recovered the M2-04/13 fix re-reviews, and made the live checklist's MCP deployment and observable fields accurate. Q43/Q44 remain open, not owner approvals.
+- Reconciled contradictory review/capacity/precedence docs, recovered the M2-04/13 fix re-reviews, and made the live checklist's MCP deployment and observable fields accurate. The owner confirmed Q43/Q44 during this recovery: keep director capacity exemption and switched model/thinking inheritance; no code change was needed.
 
 Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queued result/request delivery and owner-only returned drafts; natural answer shapes; request reoffer on director replacement; error text and retry backoff; director capacity exemption; profile trust/agent-directory/YAML semantics; persistent model/thinking controls and safe early slash input.
 
@@ -42,7 +42,7 @@ Independent final reports:
 
 Historical reports remain under `session/`, `review-final/`, `rereview/`, `rereview2/`. The prior 481-test baseline is evidenced by `/home/koss/.claude/jobs/53107344/tmp/validate-merge2.log`; it is not the final 487-test run.
 
-No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desktop, real zmx, or macOS tests were used. Native bridge implementations ran with a mocked Pi registrar against the real disposable daemon/shim and fake harness; this does not prove real-Pi tool hosting. Release reinstall is in progress (`pi-final-install.log`); the owner's real daemon is deliberately not restarted.
+No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desktop, real zmx, or macOS tests were used. Native bridge implementations ran with a mocked Pi registrar against the real disposable daemon/shim and fake harness; this does not prove real-Pi tool hosting. Release reinstall passed (`pi-final-install.log`, Rust 1.96.1, offline/locked, isolated HOME); `/home/koss/.cargo/bin/demi` matches the built artifact's SHA-256 (`pi-installed-sha256.txt`). The default workspace is now `qmnqnpsu`, based on reviewed source `xtolsozm`; only handoff/owner-decision docs differ. An installed-release smoke also passed (`pi-release-smoke.py` / `.log`): production daemon/shim with fake Pi in isolated HOME, dispatch/transcript round-trip and installed bridge hash check; all scratch processes stopped. The owner's real daemon is deliberately not restarted.
 
 ## Known limits
 
@@ -54,4 +54,4 @@ No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desk
 
 ## Next action
 
-Owner: answer Q43 (director capacity exemption) and Q44 (later children inherit the director's switched model/thinking; explicit dispatch/profile wins, config does not override parent). Integrate the reviewed MCP flag into the extension actually loaded **exactly once**, then run M2-14 in [DOGFOOD](docs/DOGFOOD.md), restarting the real daemon when ready. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
+Q43/Q44 are confirmed (OPEN-QUESTIONS, Round 9). Owner: integrate the reviewed MCP flag into the extension actually loaded **exactly once**, then run M2-14 in [DOGFOOD](docs/DOGFOOD.md), restarting the real daemon when ready. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
