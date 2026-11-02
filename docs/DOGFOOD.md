@@ -99,3 +99,12 @@ Known unverified on macOS, not testable in a short run: whether the periodic `/t
 | 2026-10-30 | Linux | sleep/wake | **Not run** (owner skipped). |
 | 2026-10-30 | Linux | extras | Pass: `demi daemon restart` mid-turn (TUI reconnected, busy `b` finished, `c`'s question survived and was answered), multi-line paste, `Ctrl+G` with `hx`. Finding: the editor's trailing newline is kept in the input. |
 | 2026-10-30 | Linux | light palette | Pass by eye (markdown, code block, edit diff, thinking, question, tree, status line). |
+| 2026-11-01 | Linux, Pi 1.4.0, M2 build | M2-14 1 | Pass after fixes: one director across two TUIs. Findings fixed in `unzkkutq`: director header showed cwd and diff; model/thinking blank on first open (now Pi's reported values); `/` gave no feedback; wanted `/model` + space → picker, Shift+Tab → thinking, click to focus. |
+| 2026-11-01 | Linux | M2-14 2–3 | Pass: three workers, third `queued` until idle park freed a slot (idle workers hold slots by design); results pushed unprompted. |
+| 2026-11-01 | Linux | M2-14 4 | Pass: question routed to the director, answered from the inbox, the director's late answer refused. |
+| 2026-11-01 | Linux | M2-14 5 | Pass: `--profile scout --mcp echo` loadout as intended. Owner wants to revisit profiles. |
+| 2026-11-01 | Linux | M2-14 6 | Pass (all five checks). Finding: footer text near-white on the light theme (fixed in `slqozquq`). |
+| 2026-11-01 | Linux | M2-14 7 | Pass: auto-parked worker relaunched on the same session and remembered its work. |
+| 2026-11-01 | Linux | M2-14 8 | **Not run** (owner unavailable). |
+| 2026-11-01 | Linux | M2-14 9 | Pass. Findings fixed in `slqozquq`: Up didn't recall earlier messages; an owner-dispatched worker was indented like a director child. |
+| 2026-11-01 | Linux | M2-14 10 | **Not yet**: `/vibe` stays until profiles are revisited and a Pi-UX scoping pass is reviewed. |

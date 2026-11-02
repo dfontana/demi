@@ -4,7 +4,7 @@
 
 M1's owner Linux dogfood passed against Pi 1.4.0 and zmx 0.8.1. macOS remains owner-deferred independently of milestones (Q42); sleep/wake and kitty graphics remain unverified. No CI.
 
-**M2-01–13 and 15 are built and integrated; the final engineering review findings are closed in `xtolsozm`. M2-14 is still owner-only and has not run.** The original feature reviews and later combined-tree reviews are recovered. M2-01's dedicated review was static-only; subsequent independent fake-harness journeys cover the shared Pi baseline, not a separate M2-01 journey. See [M2](docs/M2.md), [DOGFOOD](docs/DOGFOOD.md), and [owner decisions](docs/OPEN-QUESTIONS.md).
+**M2-01–13 and 15 are built and integrated; the final engineering review findings are closed in `xtolsozm`. M2-14 owner run (2026-11-01, Linux, real Pi 1.4.0 director on `openai-codex/gpt-6-luna`): steps 1–7 and 9 passed, step 8 (desktop notification) skipped as unavailable, and the owner chose **not yet** to retire `/vibe`.** UX fixes from the run are in `unzkkutq` and `slqozquq` (below). The original feature reviews and later combined-tree reviews are recovered. M2-01's dedicated review was static-only; subsequent independent fake-harness journeys cover the shared Pi baseline, not a separate M2-01 journey. See [M2](docs/M2.md), [DOGFOOD](docs/DOGFOOD.md), and [owner decisions](docs/OPEN-QUESTIONS.md).
 
 Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original review fixes merged in `xzqqytkr`; cross-feature fixes merged in `vzmvtzkr`; final corrections in `xtolsozm`. No original workspaces/revisions were discarded.
 
@@ -17,6 +17,14 @@ Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original rev
 - Reconciled contradictory review/capacity/precedence docs, recovered the M2-04/13 fix re-reviews, and made the live checklist's MCP deployment and observable fields accurate. The owner confirmed Q43/Q44 during this recovery: keep director capacity exemption and switched model/thinking inheritance; no code change was needed.
 
 Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queued result/request delivery and owner-only returned drafts; natural answer shapes; request reoffer on director replacement; error text and retry backoff; director capacity exemption; profile trust/agent-directory/YAML semantics; persistent model/thinking controls and safe early slash input.
+
+## M2-14 run and follow-ups
+
+- Passed with the owner: single shared director across two TUIs; three parallel workers (profile scout, two isolated writers with `base: "main"` where `trunk()` is root), third queued at `max_running = 2` until idle park freed a slot; results pushed unprompted; a worker question routed to the director, answered by the owner from the inbox, the director's late answer refused as already answered; profile `scout` + `--mcp echo` loadout (tools and MCP server as intended); `/` commands, `/model` picker, `/thinking`, Shift+Tab, busy `/compact` refusal, child inheriting the switched model/thinking; auto-park and send-to-relaunch on the same session; `demi director new` refusal while busy and replacement with children moved.
+- Not run: step 8 (desktop notification / kitty title badge), owner unavailable. Desktop backends stay unverified.
+- Fixed during the run (`unzkkutq`, owner feedback after step 1, then an independent review's P1/P2s): director header without cwd/workspace/diff; rows show Pi's reported model/thinking (`get_state` at launch, restore and configure; display-only); `/` popup with exact-first matching and no guessing; `/model`/`/thinking` + space opens the picker (typing an argument straight through still applies it); Shift+Tab cycles thinking (no longer reverse pane cycling); click to focus panes, never through overlays.
+- Fixed after the run (`slqozquq`): workers the owner dispatched are top-level in the tree, not indented as if under the director (indent follows drawn nesting, not dispatch depth); muted text and idle borders use the dimmed theme foreground instead of ANSI dark gray, which was near-white on the owner's light theme; Up on an empty input recalls messages sent to that agent this TUI session (Down steps back; in-memory only).
+- **Gaps before retiring `/vibe` (owner, "not yet"):** revisit Pi profiles like `scout` (owner to discuss); the Pi-UX scoping pass in [PI-UX-GAPS](docs/PI-UX-GAPS.md), for the owner to schedule. The `/vibe` decision is open again after that.
 
 ## Validation and independent review
 
@@ -54,4 +62,4 @@ No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desk
 
 ## Next action
 
-Q43/Q44 are confirmed (OPEN-QUESTIONS, Round 9). The MCP flag is deployed and the real daemon runs the M2 build. Dogfood setup is ready (DOGFOOD "M2-14 setup in place"): owner runs M2-14 in [DOGFOOD](docs/DOGFOOD.md), then removes the temporary config. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
+Owner and lead: discuss profiles, review the Pi-UX scoping pass, and decide which gaps to close before retiring `/vibe`; then rerun the affected M2-14 steps and step 8 when a desktop session is available. The dogfood setup (`~/.config/demi/config.toml`, `~/code/demi-dogfood`, `scout.md`) is still in place until the owner says to remove it. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.

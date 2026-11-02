@@ -34,7 +34,7 @@ impl EditorView<'_> {
     pub fn render_with_cursor(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let ed = self.editor;
         let (label, label_style) = match ed.mode() {
-            Mode::Insert => (ed.mode_label(), Style::new().fg(Color::DarkGray)),
+            Mode::Insert => (ed.mode_label(), Style::new().add_modifier(Modifier::DIM)),
             Mode::Normal => (
                 ed.mode_label(),
                 Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),

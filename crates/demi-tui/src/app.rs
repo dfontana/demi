@@ -42,8 +42,13 @@ const RECONNECT: Duration = Duration::from_millis(500);
 const NOTES_PER_TURN: usize = 4096;
 /// The revision of a configure that has no draft to clear (shift+tab).
 const NO_DRAFT: u64 = u64::MAX;
+/// Submitted messages remembered per agent for Up/Down recall.
+const HISTORY: usize = 100;
 /// Rows the slash-command popup shows at once.
 const SLASH_ROWS: usize = 8;
+/// Secondary text and idle borders: the theme's foreground, dimmed, which
+/// reads on light and dark themes alike (ANSI dark gray does not).
+const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 /// Shown while a slash input waits for the agent's command catalog.
 const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
 
@@ -288,6 +293,10 @@ struct App {
     picker_load: Option<u64>,
     /// A command submitted while that load was in flight; it runs instead.
     submit_after_picker: Option<(AgentId, String, SendMode, u64)>,
+    /// What the owner submitted to each agent this session, oldest first,
+    /// and the entry Up/Down is showing (only while the editor still holds it).
+    history: HashMap<AgentId, Vec<String>>,
+    history_pos: Option<(AgentId, usize)>,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -358,6 +367,8 @@ impl Default for App {
             slash_popup: None,
             picker_load: None,
             submit_after_picker: None,
+            history: HashMap::new(),
+            history_pos: None,
             quit: false,
             redraw_after_external: false,
         }
@@ -1749,6 +1760,12 @@ impl App {
             self.cycle_thinking();
             return None;
         }
+        if event.modifiers.is_empty()
+            && matches!(event.code, CrosstermKeyCode::Up | CrosstermKeyCode::Down)
+            && self.recall_history(event.code == CrosstermKeyCode::Up)
+        {
+            return None;
+        }
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
         if plain && let Some(count) = self.slash_matches().map(|m| m.len()).filter(|&n| n > 0) {
             match event.code {
@@ -1895,6 +1912,14 @@ impl App {
             self.dirty = true;
             return;
         }
+        let history = self.history.entry(id.clone()).or_default();
+        if history.last() != Some(&text) {
+            history.push(text.clone());
+            if history.len() > HISTORY {
+                history.remove(0);
+            }
+        }
+        self.history_pos = None;
         if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
             self.deferred_slash = Some((id, text, mode, revision));
             self.commands_due = true;
@@ -2136,6 +2161,40 @@ impl App {
             Focus::Transcript => Focus::Input,
             Focus::Input | Focus::Inbox => Focus::Tree,
         };
+    }
+
+    /// Up on an empty input recalls the last message sent to this agent;
+    /// while a recalled entry is unedited, Up/Down step through the rest and
+    /// Down past the newest clears the input. Otherwise the keys edit.
+    fn recall_history(&mut self, older: bool) -> bool {
+        if self.editor.mode() != demi_editor::Mode::Insert {
+            return false;
+        }
+        let Some(id) = self.selected.clone() else {
+            return false;
+        };
+        let Some(history) = self.history.get(&id).filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let text = self.editor.text();
+        let browsing = self
+            .history_pos
+            .as_ref()
+            .filter(|(agent, pos)| agent == &id && history.get(*pos) == Some(&text))
+            .map(|(_, pos)| *pos);
+        let next = match (browsing, older) {
+            (None, true) if text.is_empty() => Some(history.len() - 1),
+            (Some(pos), true) => Some(pos.saturating_sub(1)),
+            (Some(pos), false) if pos + 1 < history.len() => Some(pos + 1),
+            (Some(_), false) => None,
+            (None, _) => return false,
+        };
+        let recalled = next.map_or_else(String::new, |pos| history[pos].clone());
+        self.editor.set_text(&recalled);
+        self.editor_revision += 1;
+        self.history_pos = next.map(|pos| (id, pos));
+        self.dirty = true;
+        true
     }
 
     /// Shift+tab, as in Pi: move the selected agent to its next thinking level.
@@ -2503,6 +2562,24 @@ impl App {
         self.selected_form().is_some_and(|form| form.is_text)
     }
 
+    /// How deep a row sits in the tree as drawn: the parents shown above it.
+    /// Dispatch depth differs: a worker the owner dispatched has depth 1 but
+    /// no parent row, so it is a top-level row like the director.
+    fn tree_level(&self, agent: &AgentRow) -> usize {
+        let mut level = 0;
+        let mut parent = agent.parent_id.as_ref();
+        while let Some(id) = parent
+            && level < self.agents.len()
+        {
+            let Some(row) = self.agents.iter().find(|a| &a.id == id) else {
+                break;
+            };
+            level += 1;
+            parent = row.parent_id.as_ref();
+        }
+        level
+    }
+
     fn visible_agents(&self) -> Vec<&AgentRow> {
         let mut children: HashMap<Option<AgentId>, Vec<&AgentRow>> = HashMap::new();
         for agent in &self.agents {
@@ -2641,10 +2718,7 @@ impl App {
         if self.focus == Focus::Tree {
             footer_line += " · q quit";
         }
-        frame.render_widget(
-            Paragraph::new(footer_line).style(Style::default().fg(Color::DarkGray)),
-            footer,
-        );
+        frame.render_widget(Paragraph::new(footer_line).style(MUTED), footer);
         if self.focus == Focus::Inbox {
             self.draw_inbox(frame, area);
         }
@@ -2713,9 +2787,9 @@ impl App {
             .title(format!(" Agents · inbox {} ", self.requests.len()))
             .borders(Borders::ALL)
             .border_style(if self.focus == Focus::Tree {
-                Color::Cyan
+                Style::default().fg(Color::Cyan)
             } else {
-                Color::DarkGray
+                MUTED
             });
         let inner = block.inner(area);
         let rows: Vec<_> = self.visible_agents().into_iter().cloned().collect();
@@ -2756,6 +2830,7 @@ impl App {
                 };
                 ListItem::new(tree_row(
                     agent,
+                    self.tree_level(agent),
                     disclosure,
                     tool,
                     selected,
@@ -2835,10 +2910,7 @@ impl App {
                                 format!(" /{} ", command.name),
                                 Style::default().fg(Color::Cyan),
                             ),
-                            Span::styled(
-                                format!(" {description}"),
-                                Style::default().fg(Color::DarkGray),
-                            ),
+                            Span::styled(format!(" {description}"), MUTED),
                         ]);
                         if row == index {
                             line.style(Style::default().add_modifier(Modifier::REVERSED))
@@ -2938,7 +3010,7 @@ impl App {
                 tokens,
                 cache
             ),
-            Style::default().fg(Color::DarkGray),
+            MUTED,
         )];
         if !director {
             second.push(Span::raw(format!(" · {diff}")));
@@ -2953,9 +3025,9 @@ impl App {
             .title(" Transcript · ,/. row · enter expand ")
             .borders(Borders::ALL)
             .border_style(if focused {
-                Color::Cyan
+                Style::default().fg(Color::Cyan)
             } else {
-                Color::DarkGray
+                MUTED
             });
         let inner = block.inner(area);
         self.transcript_inner = inner;
@@ -3123,10 +3195,7 @@ impl App {
             ),
             content[0],
         );
-        frame.render_widget(
-            Paragraph::new(self.status.clone()).style(Style::default().fg(Color::DarkGray)),
-            content[1],
-        );
+        frame.render_widget(Paragraph::new(self.status.clone()).style(MUTED), content[1]);
         if form.is_text {
             let editor = EditorView {
                 editor: &self.inbox_editor,
@@ -3407,7 +3476,9 @@ fn input_border(focus: Focus, editor: &Editor) -> Color {
             Color::Cyan
         }
     } else {
-        Color::DarkGray
+        // The theme's own foreground: ANSI dark gray is near-white on some
+        // light themes.
+        Color::Reset
     }
 }
 
@@ -3459,6 +3530,7 @@ fn status_name(status: RunStatus) -> &'static str {
 /// long status/tool name is allowed to consume their space.
 fn tree_row(
     agent: &AgentRow,
+    level: usize,
     disclosure: &str,
     tool: Option<&str>,
     selected: bool,
@@ -3497,7 +3569,7 @@ fn tree_row(
     let name_width = Line::from(agent.name.as_str()).width();
     let fixed_width = 6 + requests.as_ref().map_or(0, Span::width);
     let min_name_width = name_width.min(width.saturating_sub(fixed_width)).max(1);
-    let indent_width = (agent.depth as usize)
+    let indent_width = level
         .saturating_mul(2)
         .min(width.saturating_sub(min_name_width.saturating_add(fixed_width)));
     let director_mark = if agent.role == Role::Director {
@@ -3804,7 +3876,7 @@ fn lifecycle_style(lifecycle: &Lifecycle) -> Style {
         Lifecycle::Failed { .. } => Style::default().fg(Color::Red),
         Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
         Lifecycle::Running => Style::default().fg(Color::Green),
-        Lifecycle::Parked { .. } | Lifecycle::Exited => Style::default().fg(Color::DarkGray),
+        Lifecycle::Parked { .. } | Lifecycle::Exited => MUTED,
         _ => Style::default().fg(Color::Blue),
     }
 }

@@ -2047,3 +2047,79 @@ fn clicks_do_not_reach_panes_behind_overlays_and_pick_popup_rows() {
         "the inbox stays open under a click"
     );
 }
+
+#[test]
+fn tree_indents_by_drawn_nesting_not_dispatch_depth() {
+    let mut app = app();
+    let mut director = row("director");
+    director.role = Role::Director;
+    let mut child = row("child");
+    child.parent_id = Some("director".into());
+    child.depth = 1;
+    let mut owners = row("owners-worker");
+    owners.depth = 1; // dispatched by the owner: depth 1, no parent row
+    app.agents = vec![director, child, owners];
+    app.selected = Some("director".into());
+    let rendered = screen(&mut app, 120, 20);
+    let line = |name: &str| {
+        rendered
+            .lines()
+            .filter(|l| l.starts_with('│'))
+            .find_map(|l| l.find(name).map(|byte| l[..byte].chars().count()))
+            .unwrap_or_else(|| panic!("{name}: {rendered}"))
+    };
+    // Name columns within the tree pane (its rows start with the border).
+    let director = line("D director") + "D ".len();
+    assert_eq!(line("owners-worker"), director, "{rendered}");
+    assert!(line("child") > director, "{rendered}");
+}
+
+#[test]
+fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    for text in ["first", "second"] {
+        app.editor.set_text(text);
+        app.editor_revision += 1;
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+        app.mutation_pending = false;
+        app.editor.clear();
+    }
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "second");
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "first");
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "first", "stops at the oldest");
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.editor.text(), "second");
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.editor.text(), "", "down past the newest clears");
+
+    // An edited draft keeps Up/Down for the editor; other agents have their own.
+    app.editor.set_text("typing");
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "typing");
+    app.selected = Some("agent-b".into());
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "", "agent-b has no history");
+}
+
+#[test]
+fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
+    let mut app = app();
+    app.status = "status text".into();
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let footer = 19;
+    let cell = &buffer[(0, footer)];
+    assert_eq!(cell.symbol(), "s");
+    assert_eq!(
+        cell.fg,
+        Color::Reset,
+        "light themes render dark gray near-white"
+    );
+    assert!(cell.modifier.contains(Modifier::DIM));
+}
