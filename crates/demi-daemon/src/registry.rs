@@ -181,6 +181,9 @@ pub struct Registry {
     live: Mutex<HashMap<AgentId, Live>>,
 }
 
+/// Characters of each queued message a row carries (its first line).
+const QUEUED_PREVIEW: usize = 240;
+
 /// One harness process's display state. The model/thinking report outlives
 /// the process (a parked row shows what it last ran); extension UI and the
 /// queue end with it.
@@ -736,8 +739,24 @@ impl Registry {
                 None => live.widgets.remove(key).is_some(),
             },
             AgentEvent::Queue(queued) => {
-                let changed = live.queued != *queued;
-                live.queued = queued.clone();
+                // Rows go to every client on every change; the TUI shows one
+                // line each, and dequeue takes the full texts from Pi.
+                let queued: Vec<_> = queued
+                    .iter()
+                    .map(|q| QueuedMessage {
+                        text: q
+                            .text
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(QUEUED_PREVIEW)
+                            .collect(),
+                        ..q.clone()
+                    })
+                    .collect();
+                let changed = live.queued != queued;
+                live.queued = queued;
                 changed
             }
             _ => false,

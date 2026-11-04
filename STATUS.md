@@ -32,6 +32,10 @@ Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queu
 
 ## Validation and independent review
 
+**Latest (2026-11-03, `szznsqnk` on the profile-removal merge `spvqtwqn`):** fmt and clippy clean; `cargo test --workspace --locked --no-fail-fast` **499 passed, 0 failed**; bridge Node tests 12 passed; strict TypeScript passed; isolated HOME, Rust 1.96.1, offline. Independent reviews: `unzkkutq` (UX, P1/P2s fixed), `qwsozuwy` M2-16/17 (no P1; P2 lost-shim staleness and step-10 wording fixed, P3 layout/origin/row-size/escape fixes). In the merged full run `a_busy_director_is_not_replaced_or_duplicated` failed once under parallel load and passed three isolated reruns (known load-sensitive). `slqozquq`'s small fixes (tree indent, colours, history) have unit tests but no separate review. Installed to `~/.cargo/bin/demi`; the owner's daemon was restarted on it.
+
+Earlier evidence:
+
 Evidence root: `/home/koss/.cache/demi-recovery-53107344/`.
 
 Final source validation (`pi-final3-validate.sh`, `pi-final3-*.log` and `.exit`):

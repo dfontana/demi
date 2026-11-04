@@ -2978,6 +2978,11 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        // Clean exit or lost shim alike: the process's extension UI and
+        // queue went with it.
+        if self.d.reg.end_live_process(&self.id) {
+            self.d.publish_row(&self.id);
+        }
         self.delivery_receipts.clear();
         for (_, receipt) in self.answer_receipts.drain() {
             let _ = receipt
@@ -3012,7 +3017,6 @@ impl Actor {
         self.req(json!({"op": "ack_exit"}), None).await;
         self.conn = None;
         self.pending.clear();
-        self.d.reg.end_live_process(&self.id);
         self.fail_controls("Pi exited before replying");
         self.persist_stop(None);
         self.status = RunStatus::Idle;

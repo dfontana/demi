@@ -2162,13 +2162,19 @@ fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
         "one line per queued message"
     );
     assert!(row("alt+↑ to edit all queued messages") < row("TIP-BELOW"));
-    assert!(row("TIP-BELOW") < row("2 servers · 3 open"), "{rendered}");
+    assert!(
+        row("2 servers · 3 open") < row("TIP-BELOW"),
+        "status first: {rendered}"
+    );
     assert!(!rendered.contains("[32m"), "escapes stripped: {rendered}");
 }
 
 #[test]
 fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
     let mut app = app();
+    app.agents[0].queued = vec![
+        serde_json::from_value(json!({"text":"one","followUp":true,"origin":"human"})).unwrap(),
+    ];
     app.focus = Focus::Input;
     app.editor.set_text("typing");
     app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
@@ -2197,6 +2203,42 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         "{}",
         app.status
     );
+
+    // Only Demi's own pushes queued: no clear_queue round trip that would
+    // just re-send them.
+    app.agents[0].queued = vec![
+        serde_json::from_value(json!({"text":"worker result","followUp":true,"origin":"demi"}))
+            .unwrap(),
+    ];
+    app.status.clear();
+    app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
+    assert!(app.pending.is_none());
+    assert!(
+        app.status.contains("Nothing of yours is queued"),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn a_short_pane_keeps_the_input_and_the_status_line() {
+    let mut app = app();
+    app.agents[0] = serde_json::from_value(json!({"id":"agent-a","name":"agent-a","role":"worker",
+        "depth":0,"harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"thinking",
+        "openRequests":0,"subagentsRunning":0,"extensionStatus":{"mcp":"STATUS-LINE"},
+        "widgets":[{"key":"big","lines":["W1","W2","W3","W4","W5","W6"],"placement":"above_editor"},
+                   {"key":"low","lines":["L1","L2","L3","L4"],"placement":"below_editor"}],
+        "queued":[{"text":"q1","followUp":true,"origin":"human"}]}))
+    .unwrap();
+    app.focus = Focus::Input;
+    app.editor.set_text("DRAFT-TEXT");
+    let rendered = screen(&mut app, 120, 14);
+    assert!(
+        rendered.contains("DRAFT-TEXT"),
+        "the input keeps a content row: {rendered}"
+    );
+    assert!(rendered.contains("STATUS-LINE"), "{rendered}");
+    assert!(app.input_rect.height >= 3, "{:?}", app.input_rect);
 }
 
 #[test]
@@ -2207,4 +2249,9 @@ fn extension_text_drops_terminal_escapes_and_controls() {
         "link"
     );
     assert_eq!(plain_text("bell\u{7}"), "bell");
+    assert_eq!(
+        plain_text("\u{1b}(Bplain"),
+        "plain",
+        "tput sgr0's charset escape"
+    );
 }

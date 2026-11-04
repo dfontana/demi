@@ -268,7 +268,8 @@ pub struct AgentRow {
     /// The live harness's extension widgets (Pi `setWidget`), by key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widgets: Vec<ExtensionWidget>,
-    /// Messages waiting in the live harness's queue, in run order.
+    /// Messages waiting in the live harness's queue, in run order; each text
+    /// is a preview (first line, capped), not the full message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
 }

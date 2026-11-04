@@ -961,7 +961,7 @@
           }
         },
         "queued": {
-          "description": "Messages waiting in the live harness's queue, in run order.",
+          "description": "Messages waiting in the live harness's queue, in run order; each text\nis a preview (first line, capped), not the full message.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/QueuedMessage"

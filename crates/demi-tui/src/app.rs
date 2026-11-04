@@ -1498,7 +1498,19 @@ impl App {
             && key.code == CrosstermKeyCode::Up
             && self.focus != Focus::Inbox
         {
+            let owners = |a: &&AgentRow| a.queued.iter().any(|q| q.origin != Some(Origin::Demi));
             match self.selected.clone() {
+                // Only Demi's own pushes queued: clearing would just re-send them.
+                Some(id)
+                    if !self
+                        .agents
+                        .iter()
+                        .filter(|a| a.id == id)
+                        .any(|a| owners(&a)) =>
+                {
+                    self.status =
+                        format!("Nothing of yours is queued for {}", self.agent_name(&id));
+                }
                 Some(id) => {
                     let status = format!("Taking back {}'s queued messages…", self.agent_name(&id));
                     self.queue_lifecycle(Work::Dequeue(id), status);
@@ -2893,8 +2905,11 @@ impl App {
         .desired_height(width, 5)
         .min(area.height.saturating_sub(4).max(3));
         let (above, below) = around_input(&agent);
-        let above_height = (above.len() as u16).min(area.height / 3);
-        let below_height = (below.len() as u16).min(area.height / 4);
+        // Header, a minimal transcript and the input come first; the extras
+        // share what is left, so a short pane never squeezes the input.
+        let budget = area.height.saturating_sub(4 + editor_height);
+        let below_height = (below.len() as u16).min((budget / 3).max(budget.min(1)));
+        let above_height = (above.len() as u16).min(budget - below_height);
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -3853,10 +3868,11 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
         } else {
             "Steering"
         };
-        let by = if queued.origin == Some(Origin::Demi) {
-            " (Demi)"
-        } else {
-            ""
+        let by = match queued.origin {
+            Some(Origin::Demi) => " (Demi)",
+            Some(Origin::Director) => " (director)",
+            Some(Origin::Agent) => " (agent)",
+            _ => "",
         };
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
         above.push(Line::styled(format!("{kind}{by}: {text}"), MUTED));
@@ -3864,7 +3880,8 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     if agent.queued.iter().any(|q| q.origin != Some(Origin::Demi)) {
         above.push(Line::styled("↳ alt+↑ to edit all queued messages", MUTED));
     }
-    let mut below: Vec<Line<'static>> = widget_lines(WidgetPlacement::BelowEditor).collect();
+    // The status line first, so a tall lower widget can't push it out.
+    let mut below = Vec::new();
     if !agent.extension_status.is_empty() {
         let status = agent
             .extension_status
@@ -3874,6 +3891,7 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             .join(" · ");
         below.push(Line::styled(status, MUTED));
     }
+    below.extend(widget_lines(WidgetPlacement::BelowEditor));
     (above, below)
 }
 
@@ -3893,6 +3911,11 @@ fn plain_text(text: &str) -> String {
                                 break;
                             }
                         }
+                    }
+                    // `ESC ( B` and friends: intermediates, then one final.
+                    Some(' '..='/') => {
+                        while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                        chars.next();
                     }
                     Some(']') => {
                         while let Some(c) = chars.next() {

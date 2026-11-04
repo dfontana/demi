@@ -201,7 +201,10 @@ export interface AgentRow {
   extensionStatus?: { [key: string]: string };
   /** The live harness's extension widgets (Pi `setWidget`), by key. */
   widgets?: ExtensionWidget[];
-  /** Messages waiting in the live harness's queue, in run order. */
+  /**
+   * Messages waiting in the live harness's queue, in run order; each text
+   * is a preview (first line, capped), not the full message.
+   */
   queued?: QueuedMessage[];
 }
 
