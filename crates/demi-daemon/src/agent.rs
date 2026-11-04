@@ -370,6 +370,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         idle_since: None,
         removed: false,
         want_diffstat: false,
+        stale_note: None,
         clearing: VecDeque::new(),
         delivery_receipts: HashMap::new(),
         pending_controls: HashMap::new(),
@@ -443,6 +444,9 @@ struct Actor {
     idle_since: Option<Instant>,
     removed: bool,
     want_diffstat: bool,
+    /// Demi's note for the agent after a stale update kept unsaved edits in
+    /// a separate commit; prepended to the next plain prompt.
+    stale_note: Option<String>,
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
     clearing: VecDeque<Option<oneshot::Sender<Result<Vec<String>>>>>,
@@ -864,6 +868,7 @@ impl Actor {
         if intent.prepare {
             self.prepare_workspace().await?;
         }
+        self.refresh_stale_workspace().await?;
         self.launch().await?;
         self.d
             .reg
@@ -948,10 +953,21 @@ impl Actor {
             base.as_deref().unwrap_or(workspace::DEFAULT_BASE)
         };
         let ws_id = WorkspaceId(self.id.0.to_lowercase());
+        // Held until `workspace add` finishes: two dispatches whose names
+        // slug alike must not both pick the same free name (jj would merge
+        // the concurrent adds into one workspace).
+        let _repo_lock = self.d.repo_lock(&repo).await;
+        let (jj, names_repo) = (self.d.cfg.jj.clone(), repo.clone());
+        let mut existing = tokio::task::spawn_blocking(move || jj.workspace_names(&names_repo))
+            .await
+            .map_err(ctx("jj"))?
+            .map_err(|e| format!("workspace: {e}"))?;
+        existing.extend(self.d.reg.workspace_jj_names()?);
         let mut plan = workspace::plan(
             &self.d.cfg.paths.workspaces(),
             &repo,
             &ws_id.0,
+            workspace::jj_name(&rec.name, &self.id.0, &existing),
             Some(initial_base),
         );
         self.d.reg.insert_workspace(&WorkspaceRecord {
@@ -968,12 +984,18 @@ impl Actor {
         self.d.reg.set_cwd(&self.id, &plan.path, Some(&ws_id))?;
 
         if freeze_parent {
-            let parent_path = nested.as_ref().expect("nested parent").path.clone();
+            let parent = nested.as_ref().expect("nested parent");
+            let parent_path = parent.path.clone();
             let jj = self.d.cfg.jj.clone();
             let frozen = tokio::task::spawn_blocking(move || jj.freeze_parent(&parent_path))
                 .await
-                .map_err(ctx("jj"))?
-                .map_err(|e| e.to_string());
+                .map_err(ctx("jj"))?;
+            if let Err(e) = &frozen
+                && e.is_stale()
+            {
+                self.d.mark_workspace_stale(&parent.id);
+            }
+            let frozen = frozen.map_err(|e| e.to_string());
             match frozen {
                 Ok(base_commit) => {
                     plan.base = base_commit.clone();
@@ -1825,7 +1847,10 @@ impl Actor {
                 if !self.relaunch(None).await? {
                     return Err("parent relaunch queued for capacity".into());
                 }
+            } else if self.settled() {
+                self.refresh_stale_workspace().await?;
             }
+            let text = self.with_stale_note(text);
             let codec = self.codec.as_mut().ok_or("the agent is not running")?;
             let encoded = codec.encode(&AgentCommand::Send {
                 text,
@@ -1989,6 +2014,9 @@ impl Actor {
                     return Err(error);
                 }
                 disposition = Disposition::Relaunched;
+            } else if self.settled() {
+                // This send starts a new turn: never update mid-turn.
+                self.refresh_stale_workspace().await?;
             }
             Ok::<_, String>(disposition)
         }
@@ -2034,6 +2062,7 @@ impl Actor {
                 let _ = reply.send(Err(error));
                 return;
             }
+            let text = self.with_stale_note(text);
             let pending = PendingControl::Prompt {
                 reply: Some(reply),
                 disposition,
@@ -2839,6 +2868,109 @@ impl Actor {
         });
     }
 
+    /// No turn is running or waiting to start: the next prompt starts one.
+    fn settled(&self) -> bool {
+        matches!(self.status, RunStatus::Idle | RunStatus::RateLimited)
+            && !self.awaiting_input
+            && self
+                .codec
+                .as_ref()
+                .is_none_or(|c| !c.has_open_requests() && !c.is_busy())
+            && !self.pending_controls.values().any(|p| {
+                matches!(
+                    p,
+                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }
+                )
+            })
+    }
+
+    /// Prepends Demi's stale-update note to a prompt that starts a turn.
+    /// Slash commands keep their text; the note waits for a plain prompt.
+    /// Only a prompt that starts a turn carries it: a steer or follow-up
+    /// into a running turn leaves it held.
+    fn with_stale_note(&mut self, text: String) -> String {
+        let fresh_launch =
+            self.status == RunStatus::Starting && self.codec.as_ref().is_none_or(|c| !c.is_busy());
+        if text.trim_start().starts_with('/') || !(self.settled() || fresh_launch) {
+            return text;
+        }
+        match self.stale_note.take() {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text,
+        }
+    }
+
+    /// Before a new turn (M3-02): if the agent's own Demi workspace is stale
+    /// because its commit was rewritten elsewhere, run `jj workspace
+    /// update-stale` there. Only for a Demi-owned workspace no other agent
+    /// uses; never mid-turn (callers start a turn right after). A failed
+    /// update refuses the turn.
+    async fn refresh_stale_workspace(&mut self) -> Result<()> {
+        let rec = self.record()?;
+        let Some(workspace_id) = rec.workspace_id else {
+            return Ok(());
+        };
+        let Some(ws) = self.d.reg.workspace(&workspace_id)? else {
+            return Ok(());
+        };
+        if !ws.owned
+            || ws.state != "active"
+            || !self.d.workspace_users(&ws, Some(&self.id))?.is_empty()
+        {
+            return Ok(());
+        }
+        let notice_cleared = self.d.reg.set_workspace_notice(&workspace_id, None);
+        // One stale update per repository at a time, so the heads it compares
+        // before and after are its own.
+        let _repo_lock = self.d.repo_lock(&ws.path).await;
+        let (jj, path) = (self.d.cfg.jj.clone(), ws.path.clone());
+        let stale = tokio::task::spawn_blocking(move || jj.stale_since(&path))
+            .await
+            .map_err(ctx("jj"))?
+            .map_err(|e| format!("workspace {}: {e}", ws.jj_name))?;
+        let Some(stale_op) = stale else {
+            if self.d.reg.set_workspace_stale(&workspace_id, false) | notice_cleared {
+                self.d.publish_row(&self.id);
+            }
+            return Ok(());
+        };
+        self.d.mark_workspace_stale(&workspace_id);
+        let (jj, path, name) = (self.d.cfg.jj.clone(), ws.path.clone(), ws.jj_name.clone());
+        let kept = tokio::task::spawn_blocking(move || jj.update_stale(&path, &name, &stale_op))
+            .await
+            .map_err(ctx("jj"))?
+            .map_err(|e| {
+                format!(
+                    "workspace {} is stale (its commit was rewritten outside it) and `jj workspace update-stale` failed, so the turn was not started: {e}",
+                    ws.jj_name
+                )
+            })?;
+        drop(_repo_lock);
+        self.d.reg.set_workspace_stale(&workspace_id, false);
+        if let Some(kept) = kept {
+            let files = kept.paths.join(", ");
+            let restore = kept.restore_command();
+            eprintln!(
+                "demid: {}: updated stale workspace {}; unsaved edits kept in {} ({files})",
+                self.id, ws.jj_name, kept.commit
+            );
+            self.d.reg.set_workspace_notice(
+                &workspace_id,
+                Some(format!(
+                    "unsaved edits kept in commit {} ({files}): the workspace was stale and has been updated; the agent was asked to run `{restore}` (whole files: check any you already landed) and then `jj abandon {}`",
+                    kept.commit, kept.commit
+                )),
+            );
+            self.stale_note = Some(format!(
+                "[Demi] Your workspace was stale (its commit was rewritten outside this workspace) and has been updated. Edits you made that weren't recorded yet ({files}) were saved in commit {}. Before continuing, bring back exactly those files with `{restore}`. It restores whole files: if one of them was already taken from your workspace (it may be in your parent commits now) or you changed it again since, check the result with `jj diff` and merge by hand. Then run `jj abandon {}` so the saved commit doesn't linger.",
+                kept.commit, kept.commit
+            ));
+        }
+        self.snapshot_diffstat().await;
+        self.d.publish_row(&self.id);
+        Ok(())
+    }
+
     /// Snapshot the settled working copy and persist the tree's diffstat.
     async fn snapshot_diffstat(&mut self) {
         let Ok(rec) = self.record() else {
@@ -2857,12 +2989,14 @@ impl Actor {
         let stat = tokio::task::spawn_blocking(move || jj.diffstat(&path, &base_commit)).await;
         match stat {
             Ok(Ok(stat)) => {
+                self.d.reg.set_workspace_stale(&workspace_id, false);
                 if let Err(e) = self.d.reg.set_workspace_diffstat(&workspace_id, &stat) {
                     eprintln!("demid: {}: workspace diffstat: {e}", self.id);
                 } else {
                     self.d.publish_row(&self.id);
                 }
             }
+            Ok(Err(e)) if e.is_stale() => self.d.mark_workspace_stale(&workspace_id),
             Ok(Err(e)) => eprintln!("demid: {}: workspace diffstat: {e}", self.id),
             Err(e) => eprintln!("demid: {}: workspace diffstat task: {e}", self.id),
         }

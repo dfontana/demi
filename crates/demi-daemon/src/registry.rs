@@ -179,6 +179,17 @@ pub struct Registry {
     /// What each harness process last reported: shown in rows, never
     /// persisted or inherited.
     live: Mutex<HashMap<AgentId, Live>>,
+    /// Workspace staleness (M3-02) as Demi last observed it: in memory only.
+    /// After a restart the check before each turn finds it again.
+    stale: Mutex<HashMap<WorkspaceId, StaleState>>,
+}
+
+/// What Demi knows about a workspace's staleness.
+#[derive(Debug, Clone, Default)]
+struct StaleState {
+    stale: bool,
+    /// The last update-stale's notice for the owner, until the next check.
+    notice: Option<String>,
 }
 
 /// Characters of each queued message a row carries (its first line).
@@ -245,6 +256,7 @@ impl Registry {
         Ok(Registry {
             conn: Mutex::new(conn),
             live: Mutex::default(),
+            stale: Mutex::default(),
         })
     }
 
@@ -763,6 +775,20 @@ impl Registry {
         }
     }
 
+    /// Record whether the workspace is stale; returns whether it changed.
+    pub fn set_workspace_stale(&self, id: &WorkspaceId, stale: bool) -> bool {
+        let mut map = self.stale.lock().unwrap();
+        let entry = map.entry(id.clone()).or_default();
+        std::mem::replace(&mut entry.stale, stale) != stale
+    }
+
+    /// Set or clear the owner-facing notice of the last update-stale.
+    pub fn set_workspace_notice(&self, id: &WorkspaceId, notice: Option<String>) -> bool {
+        let mut map = self.stale.lock().unwrap();
+        let entry = map.entry(id.clone()).or_default();
+        std::mem::replace(&mut entry.notice, notice.clone()) != notice
+    }
+
     /// A new launch reports afresh.
     pub fn clear_live(&self, id: &AgentId) {
         self.live.lock().unwrap().remove(id);
@@ -998,6 +1024,7 @@ impl Registry {
     }
 
     pub fn forget_workspace(&self, id: &WorkspaceId) -> Result<()> {
+        self.stale.lock().unwrap().remove(id);
         self.with(|c| {
             c.execute(
                 "DELETE FROM workspace_stats WHERE workspace_id = ?1",
@@ -1008,6 +1035,17 @@ impl Registry {
                 [&id.0],
             )
             .map(drop)
+        })
+    }
+
+    /// jj names of all of Demi's workspace rows that jj may still know (any
+    /// state but forgotten, including rows whose `workspace add` is still
+    /// running), in every repository: an occasional needless suffix is
+    /// simpler than matching repositories.
+    pub fn workspace_jj_names(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut q = c.prepare("SELECT jj_name FROM workspaces WHERE state != 'forgotten'")?;
+            q.query_map([], |r| r.get(0))?.collect()
         })
     }
 
@@ -1181,6 +1219,17 @@ impl Registry {
             .map(|id| self.workspace_diffstat(id))
             .transpose()?
             .flatten();
+        let ws = a
+            .workspace_id
+            .as_ref()
+            .map(|id| self.workspace(id))
+            .transpose()?
+            .flatten();
+        let stale = a
+            .workspace_id
+            .as_ref()
+            .and_then(|id| self.stale.lock().unwrap().get(id).cloned())
+            .unwrap_or_default();
         Ok(AgentRow {
             id: a.id.clone(),
             name: a.name.clone(),
@@ -1210,6 +1259,9 @@ impl Registry {
                 _ => None,
             },
             diffstat,
+            jj_workspace: ws.filter(|w| w.state == "active").map(|w| w.jj_name),
+            workspace_stale: stale.stale,
+            workspace_notice: stale.notice,
             extension_status: live.status,
             widgets: live.widgets.into_values().collect(),
             queued: live.queued,

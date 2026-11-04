@@ -946,6 +946,24 @@
             }
           ]
         },
+        "jjWorkspace": {
+          "description": "The jj workspace name of the agent's Demi workspace (`demi-scout`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaceStale": {
+          "description": "The workspace's working copy is stale: its commit was rewritten from\nanother workspace. Demi updates it before the agent's next turn.",
+          "type": "boolean"
+        },
+        "workspaceNotice": {
+          "description": "What the last stale update did, e.g. the commit that kept unsaved\nedits; cleared at the next check.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "extensionStatus": {
           "description": "The live harness's extension status entries (Pi `setStatus`), by key.",
           "type": "object",
@@ -5618,10 +5636,42 @@
         "workspaceForgotten": {
           "description": "The workspace is forgotten, by this removal or an earlier forget.",
           "type": "boolean"
+        },
+        "keptEdits": {
+          "description": "The forgotten workspace was stale and its unsaved edits were kept.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEdits"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "workspaceForgotten"
+      ]
+    },
+    "KeptEdits": {
+      "description": "Edits a stale workspace held that jj had never recorded, kept by\n`jj workspace update-stale` in a separate commit (M3-02).",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "Short commit id (a change id may be divergent).",
+          "type": "string"
+        },
+        "files": {
+          "description": "The unsaved files: the commit's diff from the old working copy.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "commit",
+        "files"
       ]
     },
     "AgentDetail": {
