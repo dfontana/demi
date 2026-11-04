@@ -3,6 +3,7 @@
 //! actions. It never connects to a daemon or harness itself.
 
 mod app;
+mod files;
 mod terminal;
 mod worker;
 

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
@@ -33,8 +34,11 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
+use crate::files::{self, AtToken, Entry, Query, Source};
 use crate::terminal::{TerminalGuard, with_terminal_suspended};
-use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
+use crate::worker::{
+    ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
+};
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
 /// How soon a lost subscription is retried.
@@ -52,6 +56,9 @@ const SLASH_ROWS: usize = 8;
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 /// Shown while a slash input waits for the agent's command catalog.
 const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
+/// `@` popup hints; they clear once the popup moves on.
+const PATH_CHOICE: &str = "Several paths; type to filter or choose with ↑/↓";
+const PATH_WAITING: &str = "No path to complete yet";
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
 /// rows and request events keep them current afterwards.
@@ -216,6 +223,20 @@ struct Picker {
     revision: u64,
 }
 
+/// `@` completion candidates for one source.
+enum Listing {
+    Loading(Receiver<Result<Vec<Entry>, String>>),
+    Ready(Vec<Entry>),
+    Failed(String),
+}
+
+/// What the `@` popup shows.
+enum AtState {
+    Loading,
+    Failed(String),
+    Ready(Vec<Entry>),
+}
+
 struct App {
     agents: Vec<AgentRow>,
     requests: Vec<InteractionRequest>,
@@ -300,6 +321,13 @@ struct App {
     /// and the entry Up/Down is showing (only while the editor still holds it).
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
+    /// `@` completion: the home `~/` means, listings by source (kept only
+    /// while the popup is open), the last ranking, and the agent and draft
+    /// revision Esc closed the popup at.
+    home: Option<PathBuf>,
+    listings: HashMap<Source, Listing>,
+    at_ranked: Option<(Query, Vec<Entry>)>,
+    at_dismissed: Option<(Option<AgentId>, u64)>,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -372,6 +400,10 @@ impl Default for App {
             submit_after_picker: None,
             history: HashMap::new(),
             history_pos: None,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            listings: HashMap::new(),
+            at_ranked: None,
+            at_dismissed: None,
             quit: false,
             redraw_after_external: false,
         }
@@ -932,6 +964,7 @@ impl App {
 
     fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
         self.sync_editor_agent();
+        self.refresh_listings();
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
@@ -1806,6 +1839,44 @@ impl App {
             return None;
         }
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
+        if self.status == PATH_CHOICE || self.status == PATH_WAITING {
+            self.status.clear();
+        }
+        if plain && let Some((token, query, state)) = self.at_matches() {
+            let matches = match state {
+                AtState::Ready(matches) if !matches.is_empty() => matches,
+                // Nothing to choose yet: Enter sends the text as typed.
+                _ if event.code == CrosstermKeyCode::Tab => {
+                    self.status = PATH_WAITING.into();
+                    return None;
+                }
+                _ => Vec::new(),
+            };
+            let count = matches.len();
+            match event.code {
+                CrosstermKeyCode::Esc => {
+                    self.at_dismissed = Some((self.selected.clone(), self.editor_revision));
+                    return None;
+                }
+                CrosstermKeyCode::Up if count > 0 => {
+                    self.slash_index = self.slash_index.min(count - 1).saturating_sub(1);
+                    self.slash_chosen = true;
+                    return None;
+                }
+                CrosstermKeyCode::Down if count > 0 => {
+                    self.slash_index = (self.slash_index + 1).min(count - 1);
+                    self.slash_chosen = true;
+                    return None;
+                }
+                CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
+                    if count > 0 && event.modifiers.is_empty() =>
+                {
+                    self.accept_path(token, query, matches);
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if plain && let Some(count) = self.slash_matches().map(|m| m.len()).filter(|&n| n > 0) {
             match event.code {
                 CrosstermKeyCode::Up => {
@@ -2137,7 +2208,10 @@ impl App {
             && popup.contains(Position::new(x, y))
         {
             let row = y.saturating_sub(popup.y + 1) as usize;
-            let count = self.slash_matches().map_or(0, |m| m.len());
+            let count = match self.at_matches() {
+                Some((_, _, AtState::Ready(matches))) => matches.len(),
+                _ => self.slash_matches().map_or(0, |m| m.len()),
+            };
             if row < popup.height.saturating_sub(2) as usize && start + row < count {
                 self.slash_index = start + row;
                 self.slash_chosen = true;
@@ -2347,6 +2421,108 @@ impl App {
         self.slash_index = 0;
         self.slash_chosen = false;
         true
+    }
+
+    /// The `@` query at the cursor while the popup may show: Insert mode in
+    /// the input, not a slash command, and not closed with Esc since.
+    fn at_query(&self) -> Option<(AtToken, Query)> {
+        if self.focus != Focus::Input
+            || self.editor.mode() != demi_editor::Mode::Insert
+            || self.at_dismissed.as_ref() == Some(&(self.selected.clone(), self.editor_revision))
+        {
+            return None;
+        }
+        let selected = self.selected.as_ref()?;
+        let cwd = &self.agents.iter().find(|a| &a.id == selected)?.cwd;
+        let text = self.editor.text();
+        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            return None;
+        }
+        // A recalled message is resent as it was until the owner edits it.
+        if let Some((agent, pos)) = &self.history_pos
+            && agent == selected
+            && self.history.get(agent).and_then(|h| h.get(*pos)) == Some(&text)
+        {
+            return None;
+        }
+        let token = files::at_token(&text, self.editor.cursor_offset())?;
+        let query = files::parse_query(&token.query, cwd, self.home.as_deref());
+        Some((token, query))
+    }
+
+    /// Start the listing the open `@` popup needs and collect finished ones;
+    /// a closed popup drops them all, so a stale result is never shown.
+    fn refresh_listings(&mut self) {
+        let Some((_, query)) = self.at_query() else {
+            self.listings.clear();
+            self.at_ranked = None;
+            return;
+        };
+        let source = query.source;
+        self.listings
+            .entry(source.clone())
+            .or_insert_with(|| match spawn_listing(source) {
+                Ok(listing) => Listing::Loading(listing),
+                Err(error) => Listing::Failed(error),
+            });
+        for listing in self.listings.values_mut() {
+            if let Listing::Loading(rx) = listing {
+                *listing = match rx.try_recv() {
+                    Ok(Ok(entries)) => Listing::Ready(entries),
+                    Ok(Err(error)) => Listing::Failed(error),
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => Listing::Failed("listing stopped".into()),
+                };
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// The open `@` popup: its token, query and ranked matches.
+    fn at_matches(&mut self) -> Option<(AtToken, Query, AtState)> {
+        let (token, query) = self.at_query()?;
+        let state = match self.listings.get(&query.source) {
+            None | Some(Listing::Loading(_)) => AtState::Loading,
+            Some(Listing::Failed(error)) => AtState::Failed(error.clone()),
+            Some(Listing::Ready(entries)) => match &self.at_ranked {
+                Some((ranked_for, ranked)) if ranked_for == &query => {
+                    AtState::Ready(ranked.clone())
+                }
+                _ => {
+                    let ranked = query.matches(entries);
+                    self.at_ranked = Some((query.clone(), ranked.clone()));
+                    AtState::Ready(ranked)
+                }
+            },
+        };
+        Some((token, query, state))
+    }
+
+    /// Insert the highlighted path; a bare `@` (or `@dir/`) with several
+    /// candidates waits for a choice instead of guessing.
+    fn accept_path(&mut self, token: AtToken, query: Query, matches: Vec<Entry>) {
+        if matches.len() > 1 && !self.slash_chosen && query.needle.is_empty() {
+            self.status = PATH_CHOICE.into();
+            return;
+        }
+        let entry = &matches[self.slash_index.min(matches.len() - 1)];
+        let (text, cursor) = files::insertion(&query.prefix, entry);
+        // Whitespace already after the token: consume it rather than
+        // doubling it, and step past the inserted space as usual.
+        let end = token.end
+            + usize::from(
+                text.ends_with(' ')
+                    && self
+                        .editor
+                        .text()
+                        .chars()
+                        .nth(token.end)
+                        .is_some_and(|c| c == ' '),
+            );
+        self.editor.replace(token.start, end, &text, cursor);
+        self.editor_revision += 1;
+        self.slash_index = 0;
+        self.slash_chosen = false;
     }
 
     fn move_tree(&mut self, step: isize) {
@@ -2941,46 +3117,85 @@ impl App {
         self.draw_slash_popup(frame, parts[2]);
     }
 
-    /// Commands matching a `/prefix` draft, just above the input.
+    /// Commands matching a `/prefix` draft, or paths matching an `@` query,
+    /// just above the input.
     fn draw_slash_popup(&mut self, frame: &mut ratatui::Frame<'_>, input: Rect) {
         self.slash_popup = None;
         let mut first = 0;
-        let lines: Vec<Line<'static>> = match self.slash_matches() {
-            Some(matches) if matches.is_empty() => vec![Line::from("  no matching command")],
-            Some(matches) => {
-                let index = self.slash_index.min(matches.len() - 1);
-                let start = index.saturating_sub(SLASH_ROWS - 1);
-                first = start;
-                matches
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(SLASH_ROWS)
-                    .map(|(row, command)| {
-                        let description = command.description.as_deref().unwrap_or("");
-                        let line = Line::from(vec![
-                            Span::styled(
-                                format!(" /{} ", command.name),
-                                Style::default().fg(Color::Cyan),
-                            ),
-                            Span::styled(format!(" {description}"), MUTED),
-                        ]);
-                        if row == index {
-                            line.style(Style::default().add_modifier(Modifier::REVERSED))
-                        } else {
-                            line
-                        }
-                    })
-                    .collect()
+        let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
+        let lines: Vec<Line<'static>> = if let Some((_, query, state)) = self.at_matches() {
+            title = " Files · ↑/↓ choose · tab/enter insert · esc close ";
+            match state {
+                AtState::Loading => vec![Line::from("  Listing files…")],
+                AtState::Failed(error) => vec![Line::from(format!("  {error}"))],
+                AtState::Ready(matches) if matches.is_empty() => {
+                    vec![Line::from("  no matching path")]
+                }
+                AtState::Ready(matches) => {
+                    let index = self.slash_index.min(matches.len() - 1);
+                    first = index.saturating_sub(SLASH_ROWS - 1);
+                    matches
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .take(SLASH_ROWS)
+                        .map(|(row, entry)| {
+                            let style = if entry.dir {
+                                Style::default().fg(Color::Cyan)
+                            } else {
+                                Style::default()
+                            };
+                            let line = Line::from(Span::styled(
+                                format!(" {}{} ", query.prefix, entry.path),
+                                style,
+                            ));
+                            if row == index {
+                                line.style(Style::default().add_modifier(Modifier::REVERSED))
+                            } else {
+                                line
+                            }
+                        })
+                        .collect()
+                }
             }
-            None if self.focus == Focus::Input
-                && self.editor.mode() == demi_editor::Mode::Insert
-                && self.editor.text().starts_with('/')
-                && !self.editor.text().contains(char::is_whitespace) =>
-            {
-                vec![Line::from("  Loading slash commands…")]
+        } else {
+            match self.slash_matches() {
+                Some(matches) if matches.is_empty() => vec![Line::from("  no matching command")],
+                Some(matches) => {
+                    let index = self.slash_index.min(matches.len() - 1);
+                    let start = index.saturating_sub(SLASH_ROWS - 1);
+                    first = start;
+                    matches
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(SLASH_ROWS)
+                        .map(|(row, command)| {
+                            let description = command.description.as_deref().unwrap_or("");
+                            let line = Line::from(vec![
+                                Span::styled(
+                                    format!(" /{} ", command.name),
+                                    Style::default().fg(Color::Cyan),
+                                ),
+                                Span::styled(format!(" {description}"), MUTED),
+                            ]);
+                            if row == index {
+                                line.style(Style::default().add_modifier(Modifier::REVERSED))
+                            } else {
+                                line
+                            }
+                        })
+                        .collect()
+                }
+                None if self.focus == Focus::Input
+                    && self.editor.mode() == demi_editor::Mode::Insert
+                    && self.editor.text().starts_with('/')
+                    && !self.editor.text().contains(char::is_whitespace) =>
+                {
+                    vec![Line::from("  Loading slash commands…")]
+                }
+                None => return,
             }
-            None => return,
         };
         // Cover only the transcript, never the agent header above it.
         let room = input
@@ -2993,7 +3208,7 @@ impl App {
         let area = Rect::new(input.x, input.y - height, input.width, height);
         self.slash_popup = Some((area, first));
         let block = Block::default()
-            .title(" Commands · ↑/↓ choose · tab complete · enter run ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Color::Cyan);
         frame.render_widget(Clear, area);
@@ -3787,6 +4002,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("esc", "normal mode / leave input"),
             ("ctrl+g", "edit in $EDITOR"),
             ("/", "slash commands: ↑/↓ choose, tab complete"),
+            ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
             ("/model, /thinking + space", "open the picker"),
         ],
     ),

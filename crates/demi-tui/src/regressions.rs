@@ -2255,3 +2255,232 @@ fn extension_text_drops_terminal_escapes_and_controls() {
         "tput sgr0's charset escape"
     );
 }
+
+/// An agent whose cwd is `root/repo` and whose `~` is `root/home`.
+fn at_app(root: &std::path::Path) -> App {
+    for dir in ["repo/src/a/b", "repo/docs", "repo/target", "home/notes"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        "repo/src/main.rs",
+        "repo/src/app.rs",
+        "repo/src/a/b/deepname.rs",
+        "repo/docs/my notes.md",
+        "repo/target/built",
+        "home/notes/todo.md",
+    ] {
+        std::fs::write(root.join(file), "").unwrap();
+    }
+    std::fs::write(root.join("repo/.gitignore"), "target\n").unwrap();
+    let mut app = app();
+    app.agents[0].cwd = root.join("repo");
+    app.home = Some(root.join("home"));
+    app.focus = Focus::Input;
+    app
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.key(key(c));
+    }
+}
+
+/// Let the `@` popup's listing arrive, as the event loop's pump would.
+fn listed(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.refresh_listings();
+        if !app
+            .listings
+            .values()
+            .any(|l| matches!(l, Listing::Loading(_)))
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "listing never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    type_text(&mut app, "see @");
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("Listing files…"), "{rendered}");
+    listed(&mut app);
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains(" Files ·"), "{rendered}");
+    assert!(rendered.contains("src/main.rs"), "{rendered}");
+    assert!(!rendered.contains("target"), "ignored: {rendered}");
+
+    type_text(&mut app, "main");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "see @src/main.rs ");
+    listed(&mut app);
+    assert!(!screen(&mut app, 120, 30).contains(" Files ·"));
+
+    type_text(&mut app, "@app");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "see @src/main.rs @src/app.rs ");
+    assert!(app.pending.is_none(), "enter inserted rather than sent");
+
+    type_text(&mut app, "@my no");
+    // The space ended the token: no popup, no completion.
+    assert!(app.at_query().is_none());
+    app.editor.set_text("@\"my no");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@\"docs/my notes.md\" ");
+}
+
+#[test]
+fn bare_at_waits_for_a_choice_and_directories_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    type_text(&mut app, "@");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@", "no guess on a bare @");
+    assert!(app.status.contains("choose"), "{}", app.status);
+    assert!(app.pending.is_none());
+
+    // Rows: .gitignore, docs/, src/, … — click the second, then enter.
+    screen(&mut app, 120, 30);
+    let (popup, _) = app.slash_popup.expect("popup drawn");
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        popup.x + 2,
+        popup.y + 2,
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@docs/", "a directory adds no space");
+    listed(&mut app);
+    // The popup now lists the directory's contents, never `docs/` itself.
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("docs/my notes.md"), "{rendered}");
+    assert!(!rendered.contains("src/"), "{rendered}");
+    assert!(!rendered.contains(" docs/ "), "{rendered}");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@\"docs/my notes.md\" ");
+
+    // A directory under the cwd is searched recursively, inserted cwd-relative.
+    app.editor.set_text("@src/deepn");
+    app.editor_revision += 1;
+    listed(&mut app);
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("src/a/b/deepname.rs"), "{rendered}");
+    assert!(!rendered.contains("src/main.rs"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@src/a/b/deepname.rs ");
+
+    app.editor.set_text("@~");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@~/notes/");
+    listed(&mut app);
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("~/notes/todo.md"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@~/notes/todo.md ");
+
+    app.editor.set_text("@../ho");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@../home/");
+}
+
+#[test]
+fn esc_closes_the_at_popup_and_other_inputs_do_not_open_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    type_text(&mut app, "@src");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.editor.mode(), demi_editor::Mode::Insert);
+    assert_eq!(app.editor.text(), "@src");
+    assert!(!screen(&mut app, 120, 30).contains(" Files ·"));
+    type_text(&mut app, "/");
+    assert!(app.at_query().is_some(), "typing reopens it");
+
+    for text in ["mail a@b", "/co", "done @x "] {
+        app.editor.set_text(text);
+        app.editor_revision += 1;
+        assert!(app.at_query().is_none(), "{text}");
+    }
+    app.editor.set_text("@src");
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+    assert!(app.at_query().is_none(), "normal mode");
+
+    // Before the listing arrives, enter sends the text as typed.
+    let mut app = at_app(root.path());
+    type_text(&mut app, "@x");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+}
+
+#[test]
+fn a_quoted_directory_keeps_its_closing_quote_and_completion_continues_inside() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    std::fs::create_dir_all(root.path().join("repo/my dir/sub")).unwrap();
+    std::fs::write(root.path().join("repo/my dir/inner.txt"), "").unwrap();
+    type_text(&mut app, "@my di");
+    // The space ended the token; a quote keeps it open.
+    app.editor.set_text("@\"my di");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@\"my dir/\"");
+    assert_eq!(app.editor.cursor_offset(), 9, "before the closing quote");
+    listed(&mut app);
+    type_text(&mut app, "inn");
+    assert_eq!(app.editor.text(), "@\"my dir/inn\"");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@\"my dir/inner.txt\" ");
+}
+
+#[test]
+fn a_recalled_message_resends_instead_of_completing_a_path() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    app.history
+        .insert("agent-a".into(), vec!["look at @src".to_string()]);
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "look at @src");
+    listed(&mut app);
+    assert!(app.at_query().is_none(), "no popup on a recalled entry");
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Send { text, .. }) = app.pending.take() else {
+        panic!("enter resends the recalled message");
+    };
+    assert_eq!(text, "look at @src");
+}
+
+#[test]
+fn path_hints_clear_and_completion_mid_text_keeps_one_space() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    type_text(&mut app, "@");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.status.contains("choose"), "{}", app.status);
+    type_text(&mut app, "m");
+    assert!(app.status.is_empty(), "hint cleared: {}", app.status);
+
+    app.editor.set_text("@ma rest");
+    app.editor.replace(0, 3, "@ma", 3);
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@src/main.rs rest");
+    assert_eq!(app.editor.cursor_offset(), 13, "after the one space");
+}

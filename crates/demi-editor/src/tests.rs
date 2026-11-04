@@ -1513,3 +1513,17 @@ fn supported_keys_preserve_internal_selection_invariants() {
         }
     }
 }
+
+#[test]
+fn replace_puts_the_cursor_after_the_inserted_text_and_is_undoable() {
+    let mut ed = Editor::new("see @sr and more");
+    ed.replace(4, 7, "@src/", 5);
+    assert_eq!(ed.text(), "see @src/ and more");
+    assert_eq!(ed.cursor_offset(), 9);
+    press(&mut ed, "x");
+    assert_eq!(ed.text(), "see @src/x and more");
+    press(&mut ed, "<esc>uu");
+    assert_eq!(ed.text(), "see @sr and more");
+    ed.replace(4, 7, "@\"a b/\"", 6);
+    assert_eq!(ed.cursor_offset(), 10, "inside the closing quote");
+}

@@ -18,6 +18,7 @@ use demi_protocol::interaction::InteractionResponse;
 use crate::app::{
     ActionJob, ForegroundAction, Host, HostAction, PickerKind, Snapshot, Subscription,
 };
+use crate::files::{self, Entry, Source};
 
 /// Notifications buffered between the stream reader and the UI. A UI this
 /// far behind stops reading; demid then reports it lagged.
@@ -341,4 +342,20 @@ pub(crate) fn spawn_feed(mut sub: Box<dyn Subscription>) -> Result<Receiver<Feed
         })
         .map_err(|e| format!("start event reader: {e}"))?;
     Ok(feed)
+}
+
+/// Lists `@` completion candidates on their own thread: a big cwd walk must
+/// never stall the UI or queue behind host work. Dropping the receiver (the
+/// popup closed) discards the result.
+pub(crate) fn spawn_listing(
+    source: Source,
+) -> Result<Receiver<Result<Vec<Entry>, String>>, String> {
+    let (tx, listing) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("demi-files".into())
+        .spawn(move || {
+            let _ = tx.send(files::list(&source));
+        })
+        .map_err(|e| format!("start file listing: {e}"))?;
+    Ok(listing)
 }

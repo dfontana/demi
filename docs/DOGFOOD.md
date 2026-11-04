@@ -31,6 +31,10 @@ The `--mcp` flag change (`uprqvysv`) is deployed in `~/code/pi-extensions`, the 
 10. **Extension UI and the queue** (M2-16/17). Select a busy **worker** first (`j`/`k`; the TUI opens on the director). Your extensions' status entries (e.g. `mcp N/M`) show under the input. Widgets show only for extensions that send plain text lines over RPC; your `todo` widget is TUI-only (it checks `ctx.mode === "tui"` and passes a component, which Pi drops in RPC mode), so expect none from it. While a worker is busy, send it a follow-up (alt+enter): it shows above the input as `Follow-up: …`; alt+↑ puts it back in your draft and the turn keeps running.
 11. **Decide.** Would you use this director workflow for daily work? If not, log what's missing.
 
+## M3 try-outs (owner)
+
+1. **`@` file completion** (M3-01). In a worker's input type `@` then part of a file name: the popup lists matching paths from the worker's cwd (ignored files such as `target/` absent); Tab or Enter inserts `@path ` and the message sends only on the next Enter. Pick a directory: the popup then searches inside it (`@src/` + part of a deeply nested file name finds it), so keep typing or Tab again; try `@~/` and `@../` (one level listed, the form you typed kept). ↑ to recall an earlier message containing `@` and Enter: it resends rather than completing. Esc closes the popup and leaves you in Insert. An email like `me@example.com` opens nothing. Send a message naming a file and check Pi reads it.
+
 ## M2-14 prerequisites (Linux)
 
 - Pi **1.4.0**, `zmx` and `jj` on `PATH`. Demi runs `pi` and `zmx` by name; `DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND` (JSON argv arrays) override them. Demi's embedded bridge loads on every Pi launch it makes; plain Pi is not changed by installing Demi.

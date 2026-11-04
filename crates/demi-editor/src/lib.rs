@@ -241,6 +241,24 @@ impl Editor {
         self.commit();
     }
 
+    /// Replaces the chars `from..to` of the input with `text` and puts the
+    /// cursor `cursor` chars into it (a completion); undoable.
+    pub fn replace(&mut self, from: usize, to: usize, text: &str, cursor: usize) {
+        self.cancel_pending();
+        self.restore_cursor = false;
+        self.commit();
+        let end = self.body().len_chars();
+        let from = from.min(end);
+        let to = to.clamp(from, end);
+        let tx = Transaction::change(
+            &self.doc,
+            [(from, to, Some(Tendril::from(text)))].into_iter(),
+        );
+        let cursor = from + cursor.min(text.chars().count());
+        self.apply(tx.with_selection(Selection::point(cursor)));
+        self.commit();
+    }
+
     /// Helix `paste_bracketed_value`: literal terminal paste with CRLF/CR/LF
     /// normalized to LF. Insert and Select paste at each cursor; Select then
     /// returns to Normal. Normal pastes before each selection (at line start
