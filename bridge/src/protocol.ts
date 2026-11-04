@@ -197,6 +197,18 @@ export interface AgentRow {
   subagentsRunning: number;
   lastActivity?: LastActivity | null;
   diffstat?: Diffstat | null;
+  /** The jj workspace name of the agent's Demi workspace (`demi-scout`). */
+  jjWorkspace?: string | null;
+  /**
+   * The workspace's working copy is stale: its commit was rewritten from
+   * another workspace. Demi updates it before the agent's next turn.
+   */
+  workspaceStale?: boolean;
+  /**
+   * What the last stale update did, e.g. the commit that kept unsaved
+   * edits; cleared at the next check.
+   */
+  workspaceNotice?: string | null;
   /** The live harness's extension status entries (Pi `setStatus`), by key. */
   extensionStatus?: { [key: string]: string };
   /** The live harness's extension widgets (Pi `setWidget`), by key. */
@@ -2301,6 +2313,19 @@ export interface RemoveResult {
   jjWorkspace?: string | null;
   /** The workspace is forgotten, by this removal or an earlier forget. */
   workspaceForgotten: boolean;
+  /** The forgotten workspace was stale and its unsaved edits were kept. */
+  keptEdits?: KeptEdits | null;
+}
+
+/**
+ * Edits a stale workspace held that jj had never recorded, kept by
+ * `jj workspace update-stale` in a separate commit (M3-02).
+ */
+export interface KeptEdits {
+  /** Short commit id (a change id may be divergent). */
+  commit: string;
+  /** The unsaved files: the commit's diff from the old working copy. */
+  files: string[];
 }
 
 export interface AgentDetail {

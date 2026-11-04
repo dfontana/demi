@@ -376,7 +376,10 @@ fn isolated_dispatch_works_in_a_colocated_jj_workspace() {
         .args(["workspace", "list"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&list.stdout).contains(&format!("demi-{}", id.to_lowercase())));
+    // M3-03: the jj workspace is named after the agent (`out` starts with it).
+    let name = out.split_whitespace().next().unwrap();
+    let list = String::from_utf8_lossy(&list.stdout);
+    assert!(list.contains(&format!("demi-{name}: ")), "{list}");
 }
 
 #[test]

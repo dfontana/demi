@@ -50,6 +50,75 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// What jj 0.46 prints when another workspace rewrote this workspace's
+/// working-copy commit.
+const STALE_MARKER: &str = "working copy is stale";
+
+impl Error {
+    /// The command failed because the workspace's working copy is stale.
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Error::Jj { stderr, .. } if stderr.contains(STALE_MARKER))
+    }
+
+    /// The operation a stale working copy was last updated at: jj 0.46 says
+    /// "(not updated since operation <id>)".
+    pub fn stale_op(&self) -> Option<String> {
+        let Error::Jj { stderr, .. } = self else {
+            return None;
+        };
+        let rest = stderr.split("not updated since operation ").nth(1)?;
+        let op: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+        (!op.is_empty()).then_some(op)
+    }
+}
+
+/// Unsaved edits a stale update kept in a separate commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// Short commit id (not a change id, which may be divergent).
+    pub commit: String,
+    /// Files the agent changed after its last snapshot.
+    pub paths: Vec<String>,
+}
+
+impl From<Kept> for demi_protocol::workspace::KeptEdits {
+    fn from(k: Kept) -> Self {
+        demi_protocol::workspace::KeptEdits {
+            commit: k.commit,
+            files: k.paths,
+        }
+    }
+}
+
+impl Kept {
+    /// The command, run in the workspace, that brings back exactly the
+    /// unsaved files: `jj restore --from <commit> --into @ <paths>`.
+    pub fn restore_command(&self) -> String {
+        let paths: Vec<String> = self.paths.iter().map(|p| fileset_arg(p)).collect();
+        format!(
+            "jj restore --from {} --into @ {}",
+            self.commit,
+            paths.join(" ")
+        )
+    }
+}
+
+/// A repo-relative path as a shell-safe jj fileset argument.
+fn fileset_arg(path: &str) -> String {
+    let plain = !path.starts_with('-')
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+    if plain {
+        return path.to_owned();
+    }
+    let fileset = format!(
+        "root-file:\"{}\"",
+        path.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    format!("'{}'", fileset.replace('\'', r"'\''"))
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
@@ -92,8 +161,12 @@ impl Jj {
         S: AsRef<OsStr>,
     {
         let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = self
-            .command()
+        let mut command = self.command();
+        // Paths jj prints (`diff --name-only`) are relative to the cwd.
+        if repo.is_dir() {
+            command.current_dir(repo);
+        }
+        let out = command
             .arg("--repository")
             .arg(repo)
             .args([
@@ -252,6 +325,119 @@ impl Jj {
         Ok(self.diff_with_stat(path, base_commit)?.1)
     }
 
+    /// Names of the repository's jj workspaces.
+    pub fn workspace_names(&self, repo: &Path) -> Result<Vec<String>> {
+        let out = self.query(repo, ["workspace", "list", "-T", r#"name ++ "\n""#])?;
+        Ok(out
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Whether the workspace's working copy is stale. Snapshots it when it
+    /// is not, as any jj command there would.
+    pub fn is_stale(&self, path: &Path) -> Result<bool> {
+        Ok(self.stale_since(path)?.is_some())
+    }
+
+    /// `None` when the working copy is fresh (it is snapshotted); when stale,
+    /// the operation it was last updated at, from jj's error (empty if jj
+    /// didn't name one).
+    pub fn stale_since(&self, path: &Path) -> Result<Option<String>> {
+        match self.snapshot(path) {
+            Ok(()) => Ok(None),
+            Err(e) if e.is_stale() => Ok(Some(e.stale_op().unwrap_or_default())),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `jj workspace update-stale` in the workspace jj knows as `name`.
+    ///
+    /// When the stale working copy had edits that were never snapshotted,
+    /// jj 0.46 snapshots them on top of the workspace's old working-copy
+    /// commit as a new visible commit beside the fresh `@` ("Concurrent
+    /// modification detected"). It keeps the old commit's change id, so
+    /// after a rebase it is divergent with the new `@`, and after a
+    /// squash-out it still carries the files the owner already took.
+    ///
+    /// Callers hold the repository lock so the before/after head queries
+    /// see only this update. The kept commit is a new visible head (not a
+    /// working copy) whose change id is the old working-copy commit's, read
+    /// at the stale operation; its unsaved files are its diff from that old
+    /// commit. Returns `None` when nothing unsaved was kept.
+    pub fn update_stale(&self, path: &Path, name: &str, stale_op: &str) -> Result<Option<Kept>> {
+        let wc = format!("{name}@");
+        let old = if stale_op.is_empty() {
+            None
+        } else {
+            self.query(
+                path,
+                [
+                    "--at-op",
+                    stale_op,
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    &wc,
+                    "-T",
+                    r#"change_id ++ " " ++ commit_id"#,
+                ],
+            )
+            .ok()
+            .and_then(|l| {
+                l.trim()
+                    .split_once(' ')
+                    .map(|(c, k)| (c.to_owned(), k.to_owned()))
+            })
+        };
+        let heads = |jj: &Self| {
+            jj.query(
+                path,
+                [
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    "visible_heads() ~ working_copies()",
+                    "-T",
+                    r#"commit_id ++ " " ++ change_id ++ "\n""#,
+                ],
+            )
+        };
+        let before = heads(self)?;
+        let before: Vec<&str> = before.lines().filter_map(|l| l.split(' ').next()).collect();
+        self.run(path, &[], ["workspace", "update-stale"])?;
+        let after = heads(self)?;
+        let Some(commit) = after
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(commit, _)| !before.contains(commit))
+            .find(|(_, change)| old.as_ref().is_none_or(|(c, _)| c == change))
+            .map(|(commit, _)| commit.to_owned())
+        else {
+            return Ok(None);
+        };
+        let diff = match &old {
+            Some((_, old_commit)) => self.query(
+                path,
+                ["diff", "--name-only", "--from", old_commit, "--to", &commit],
+            )?,
+            None => self.query(path, ["diff", "--name-only", "-r", &commit])?,
+        };
+        let paths: Vec<String> = diff
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Kept {
+            commit: commit.chars().take(12).collect(),
+            paths,
+        }))
+    }
+
     /// Snapshot a parent workspace, create its next working-copy commit and
     /// return the now-frozen previous commit (`@-`) for a nested child.
     pub fn freeze_parent(&self, path: &Path) -> Result<String> {
@@ -266,19 +452,33 @@ impl Jj {
 
     /// Forgets the jj workspace (and its git worktree, if colocated). An
     /// existing directory is snapshotted first so unsaved agent edits survive
-    /// as a visible commit; that snapshot must succeed before deleting.
+    /// as a visible commit; that snapshot must succeed before deleting. A
+    /// stale Demi-owned workspace is updated instead, and edits jj then kept
+    /// in a separate commit are returned.
     pub fn forget(
         &self,
         workspaces_root: &Path,
         plan: &Plan,
         owned: bool,
         delete_dir: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Kept>> {
         if delete_dir {
             check_owned(workspaces_root, plan, owned)?;
         }
+        let mut kept = None;
         if plan.path.exists() {
-            let snapshot = self.snapshot(&plan.path);
+            let mut snapshot = self.snapshot(&plan.path);
+            // A stale Demi-owned workspace: updating it keeps unsaved edits
+            // as a visible commit, which is all the snapshot was for.
+            if owned
+                && let Err(e) = &snapshot
+                && e.is_stale()
+            {
+                let op = e.stale_op().unwrap_or_default();
+                snapshot = self
+                    .update_stale(&plan.path, &plan.name, &op)
+                    .map(|k| kept = k);
+            }
             if delete_dir {
                 snapshot?;
             }
@@ -291,7 +491,7 @@ impl Jj {
         if delete_dir {
             remove_dir(workspaces_root, plan, owned)?;
         }
-        Ok(())
+        Ok(kept)
     }
 }
 
@@ -343,16 +543,60 @@ pub fn repo_slug(repo: &Path) -> String {
 pub struct Plan {
     pub repo: PathBuf,
     pub path: PathBuf,
-    /// The jj workspace name, `demi-<id>`.
+    /// The jj workspace name, `demi-<agent name>` (see [`jj_name`]).
     pub name: String,
     pub base: String,
 }
 
-pub fn plan(workspaces_root: &Path, repo: &Path, id: &str, base: Option<&str>) -> Plan {
+/// Longest agent-name part of a workspace name.
+const NAME_SLUG_MAX: usize = 32;
+
+/// An agent name as a jj workspace name part: lowercase `[a-z0-9-]`, other
+/// runs collapsed to one `-`, trimmed, at most 32 characters.
+pub fn name_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_matches('-').chars().take(NAME_SLUG_MAX).collect();
+    slug.trim_end_matches('-').to_owned()
+}
+
+/// `demi-<agent name slug>`, or `demi-<id>` when the name has no usable
+/// characters. When the repo already has that workspace, six characters of
+/// the lowercase id are appended (`demi-scout-k3f9a2`).
+pub fn jj_name(agent_name: &str, id: &str, existing: &[String]) -> String {
+    let id = id.to_lowercase();
+    let slug = match name_slug(agent_name) {
+        s if s.is_empty() => id.clone(),
+        s => s,
+    };
+    let name = format!("demi-{slug}");
+    if !existing.contains(&name) {
+        return name;
+    }
+    let tail: String = id
+        .chars()
+        .skip(id.chars().count().saturating_sub(6))
+        .collect();
+    format!("{name}-{tail}")
+}
+
+pub fn plan(
+    workspaces_root: &Path,
+    repo: &Path,
+    id: &str,
+    jj_name: String,
+    base: Option<&str>,
+) -> Plan {
     Plan {
         repo: repo.to_owned(),
         path: workspaces_root.join(repo_slug(repo)).join(id),
-        name: format!("demi-{id}"),
+        name: jj_name,
         base: base.unwrap_or(DEFAULT_BASE).to_owned(),
     }
 }
@@ -405,8 +649,14 @@ mod tests {
 
     #[test]
     fn plan_paths_and_names() {
-        let p = plan(Path::new("/ws"), Path::new("/code/demi"), "w1", None);
-        assert_eq!(p.name, "demi-w1");
+        let p = plan(
+            Path::new("/ws"),
+            Path::new("/code/demi"),
+            "w1",
+            "demi-scout".into(),
+            None,
+        );
+        assert_eq!(p.name, "demi-scout");
         assert_eq!(p.base, DEFAULT_BASE);
         assert_eq!(
             p.path,
@@ -415,8 +665,51 @@ mod tests {
                 .join("w1")
         );
         assert_eq!(
-            plan(Path::new("/ws"), Path::new("/r"), "w2", Some("main")).base,
+            plan(
+                Path::new("/ws"),
+                Path::new("/r"),
+                "w2",
+                "n".into(),
+                Some("main")
+            )
+            .base,
             "main"
+        );
+    }
+
+    #[test]
+    fn workspace_names_follow_the_agent_name() {
+        assert_eq!(name_slug("Scout"), "scout");
+        assert_eq!(name_slug("  Fix the API: v2!! "), "fix-the-api-v2");
+        assert_eq!(name_slug("a__b--c"), "a-b-c");
+        assert_eq!(name_slug("Ünïcode café"), "n-code-caf");
+        assert_eq!(name_slug("!!!"), "");
+        let long = name_slug(&"abcdefghij-".repeat(5));
+        assert!(long.len() <= 32 && !long.ends_with('-'), "{long}");
+        assert_eq!(long, "abcdefghij-abcdefghij-abcdefghij");
+
+        assert_eq!(jj_name("Scout", "K3F9A2XY", &[]), "demi-scout");
+        assert_eq!(jj_name("???", "K3F9A2XY", &[]), "demi-k3f9a2xy");
+        let taken = vec!["default".to_owned(), "demi-scout".to_owned()];
+        assert_eq!(jj_name("scout", "AB12K3F9A2", &taken), "demi-scout-k3f9a2");
+        assert_eq!(jj_name("scout", "Ab1", &taken), "demi-scout-ab1");
+    }
+
+    #[test]
+    fn stale_errors_name_their_operation_and_restore_commands_quote_paths() {
+        let e = Error::Jj {
+            args: "diff".into(),
+            stderr: "Error: The working copy is stale (not updated since operation 8735ce837c8c).\nHint: …".into(),
+        };
+        assert!(e.is_stale());
+        assert_eq!(e.stale_op().as_deref(), Some("8735ce837c8c"));
+        let kept = Kept {
+            commit: "3174e3ba91c4".into(),
+            paths: vec!["src/a.rs".into(), "my file's \"x\".txt".into(), "-n".into()],
+        };
+        assert_eq!(
+            kept.restore_command(),
+            r#"jj restore --from 3174e3ba91c4 --into @ src/a.rs 'root-file:"my file'\''s \"x\".txt"' 'root-file:"-n"'"#
         );
     }
 

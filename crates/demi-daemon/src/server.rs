@@ -734,7 +734,17 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             let result = tokio::task::spawn_blocking(move || jj.diff_with_stat(&path, &base))
                 .await
                 .map_err(|e| refused(format!("jj diff task: {e}")))?
-                .map_err(|e| refused(e.to_string()))?;
+                .map_err(|e| {
+                    if !e.is_stale() {
+                        return refused(e.to_string());
+                    }
+                    d.mark_workspace_stale(&workspace_id);
+                    refused(format!(
+                        "workspace {} is stale: its commit was rewritten from another workspace. Demi runs `jj workspace update-stale` there before the agent's next turn; to look now while the agent is idle, run it yourself in {}",
+                        workspace.jj_name,
+                        workspace.path.display()
+                    ))
+                })?;
             d.reg
                 .set_workspace_diffstat(&workspace_id, &result.1)
                 .map_err(refused)?;
@@ -756,12 +766,14 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .workspace(&workspace_id)
                 .map_err(refused)?
                 .ok_or_else(|| refused(format!("unknown workspace {workspace_id}")))?;
-            d.forget_workspace(&workspace, p.delete_dir, None)
+            let kept = d
+                .forget_workspace(&workspace, p.delete_dir, None)
                 .await
                 .map_err(refused)?;
             Ok(json!({
                 "path": workspace.path,
                 "directoryDeleted": p.delete_dir,
+                "keptEdits": kept,
             }))
         }
         "attach.begin" => {

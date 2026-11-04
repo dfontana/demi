@@ -11,6 +11,17 @@ pub struct WorkspaceParams {
     pub id: AgentId,
 }
 
+/// Edits a stale workspace held that jj had never recorded, kept by
+/// `jj workspace update-stale` in a separate commit (M3-02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptEdits {
+    /// Short commit id (a change id may be divergent).
+    pub commit: String,
+    /// The unsaved files: the commit's diff from the old working copy.
+    pub files: Vec<String>,
+}
+
 /// Forgets a workspace, optionally deleting its Demi-created directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

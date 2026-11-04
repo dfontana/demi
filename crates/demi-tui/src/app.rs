@@ -3247,10 +3247,11 @@ impl App {
         };
         let model = agent.model.as_deref().unwrap_or("model —");
         let thinking = agent.thinking.as_deref().unwrap_or("—");
-        let workspace = agent
-            .workspace_id
-            .as_ref()
-            .map_or("shared".into(), |w| format!("ws:{}", w));
+        let workspace = match (&agent.workspace_id, &agent.jj_workspace) {
+            (Some(_), Some(jj)) => format!("ws:{jj}@"),
+            (Some(w), None) => format!("ws:{w}"),
+            (None, _) => "shared".into(),
+        };
         let diff = agent.diffstat.map_or_else(
             || "diff —".into(),
             |d| format!("diff {} files +{} -{}", d.files, d.added, d.removed),
@@ -3282,6 +3283,15 @@ impl App {
         )];
         if !director {
             second.push(Span::raw(format!(" · {diff}")));
+        }
+        if agent.workspace_stale {
+            second.push(Span::styled(" · stale", Style::default().fg(Color::Yellow)));
+        }
+        if let Some(notice) = &agent.workspace_notice {
+            second.push(Span::styled(
+                format!(" · {notice}"),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         let second = Line::from(second);
         frame.render_widget(Paragraph::new(vec![first, second]), area);
@@ -3817,6 +3827,13 @@ fn tree_row(
             lifecycle_name(&agent.lifecycle),
             lifecycle_style(&agent.lifecycle),
         )
+    };
+    // M3-02: the working copy was rewritten elsewhere; Demi updates it
+    // before the next turn.
+    let word = if agent.workspace_stale {
+        format!("{word} stale")
+    } else {
+        word
     };
     let usage = agent.usage.as_ref();
     let percent = usage

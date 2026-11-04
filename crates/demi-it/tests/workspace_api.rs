@@ -239,8 +239,9 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
         json!({"files": 1, "added": 1, "removed": 0})
     );
 
-    let ws_name = format!("demi-{}@", id.to_ascii_lowercase());
-    let owner_diff = world.jj(&repo, &["diff", "-r", &ws_name, "--git"]);
+    let ws_name = "demi-reviewer@";
+    assert_eq!(world.row("reviewer")["jjWorkspace"], "demi-reviewer");
+    let owner_diff = world.jj(&repo, &["diff", "-r", ws_name, "--git"]);
     assert!(owner_diff.contains("+settled edit"), "{owner_diff}");
     let cli_diff = world.ok(&["diff", "reviewer"]);
     assert!(cli_diff.contains("+settled edit"), "{cli_diff}");
@@ -292,10 +293,7 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
     assert!(!relaunched.status.success());
     assert!(String::from_utf8_lossy(&relaunched.stderr).contains("agent workspace is forgotten"));
     let list = world.jj(&repo, &["workspace", "list"]);
-    assert!(
-        !list.contains(&format!("demi-{}", id.to_ascii_lowercase())),
-        "{list}"
-    );
+    assert!(!list.contains("demi-reviewer"), "{list}");
 }
 
 #[test]
@@ -369,8 +367,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     );
 
     let frozen = world.commit_id(&parent_path, "@-");
-    let child_parent =
-        world.commit_id(&repo, &format!("demi-{}@-", nested_id.to_ascii_lowercase()));
+    let child_parent = world.commit_id(&repo, "demi-nested@-");
     assert_eq!(
         child_parent, frozen,
         "child base differs from frozen parent @-"
@@ -386,8 +383,8 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert!(!child_path.join("after-child.txt").exists());
 
     // Explicit bases take precedence and do not run `jj new` in the parent.
-    let parent_ws = format!("demi-{}@", parent_id.to_ascii_lowercase());
-    let parent_change = world.change_id(&repo, &parent_ws);
+    let parent_ws = "demi-parent@";
+    let parent_change = world.change_id(&repo, parent_ws);
     let parent_frozen = world.commit_id(&repo, &format!("{parent_ws}-"));
     let explicit_out = world
         .cmd(BIN)
@@ -411,18 +408,15 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         String::from_utf8_lossy(&explicit_out.stderr)
     );
     let explicit_out = String::from_utf8(explicit_out.stdout).unwrap();
-    let explicit_id = explicit_out.split_whitespace().nth(1).unwrap().to_owned();
+    assert!(explicit_out.starts_with("explicit "), "{explicit_out}");
     let explicit_row = world.idle("explicit");
     let explicit_path = PathBuf::from(explicit_row["cwd"].as_str().unwrap());
     assert_eq!(
-        world.commit_id(
-            &repo,
-            &format!("demi-{}@-", explicit_id.to_ascii_lowercase())
-        ),
+        world.commit_id(&repo, "demi-explicit@-"),
         world.commit_id(&repo, "main")
     );
     assert!(!explicit_path.join("parent.txt").exists());
-    assert_eq!(world.change_id(&repo, &parent_ws), parent_change);
+    assert_eq!(world.change_id(&repo, parent_ws), parent_change);
     assert_eq!(
         world.commit_id(&repo, &format!("{parent_ws}-")),
         parent_frozen
@@ -619,4 +613,436 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
         String::from_utf8_lossy(&single.stderr),
         "demi: no agent named x\n"
     );
+}
+
+fn dispatch_isolated(world: &World, repo: &Path, name: &str) -> String {
+    let out = world.ok(&[
+        "dispatch",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--isolated",
+        "--base",
+        "main",
+        "--name",
+        name,
+        "first task",
+    ]);
+    world.idle(name);
+    out.split_whitespace().nth(1).unwrap().to_owned()
+}
+
+fn show_until(world: &World, name: &str, want: &str) -> String {
+    let end = Instant::now() + WAIT;
+    let mut show = String::new();
+    while Instant::now() < end {
+        show = world.ok(&["show", name]);
+        if show.contains(want) {
+            return show;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{name} never showed {want:?}:\n{show}");
+}
+
+/// M3-03: workspaces are named after the agent; an existing name gets six
+/// characters of the agent id.
+#[test]
+fn workspaces_are_named_after_the_agent_with_an_id_suffix_on_collision() {
+    let world = World::new();
+    let repo = world.repo("named");
+    dispatch_isolated(&world, &repo, "Scout");
+    let names = world.jj(&repo, &["workspace", "list", "-T", "name ++ \"\\n\""]);
+    assert!(names.lines().any(|n| n == "demi-scout"), "{names}");
+    assert_eq!(world.row("Scout")["jjWorkspace"], "demi-scout");
+    let ls = world.ok(&["ls"]);
+    assert!(ls.contains("(demi-scout@)"), "{ls}");
+
+    // The owner already has a workspace called demi-taken.
+    world.jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "demi-taken",
+            world.path("owner-taken").to_str().unwrap(),
+        ],
+    );
+    let id = dispatch_isolated(&world, &repo, "taken");
+    let lower = id.to_lowercase();
+    let want = format!("demi-taken-{}", &lower[lower.len() - 6..]);
+    assert_eq!(world.row("taken")["jjWorkspace"], want.as_str());
+    let names = world.jj(&repo, &["workspace", "list", "-T", "name ++ \"\\n\""]);
+    assert!(names.lines().any(|n| n == want), "{names}");
+}
+
+/// M3-02: the owner squashes a settled edit out of an idle agent's commit;
+/// the workspace goes stale, and the next send updates it before the turn.
+#[test]
+fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
+    let world = World::new();
+    let repo = world.repo("stale");
+    dispatch_isolated(&world, &repo, "worker");
+    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
+    fs::write(workspace.join("done.txt"), "agent work\n").unwrap();
+    world.ok(&["send", "worker", "record it"]);
+    world.until("worker", "settle with the edit", |row| {
+        row["status"] == "idle" && row["diffstat"]["files"] == 1
+    });
+
+    world.jj(&repo, &["squash", "--from", "demi-worker@", "--into", "@"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("done.txt")).unwrap(),
+        "agent work\n"
+    );
+    let diff = world.demi(&["diff", "worker"]);
+    assert!(!diff.status.success());
+    let stderr = String::from_utf8_lossy(&diff.stderr);
+    assert!(stderr.contains("demi-worker is stale"), "{stderr}");
+    let row = world.until("worker", "show stale", |row| row["workspaceStale"] == true);
+    assert_eq!(row["workspaceNotice"], Value::Null);
+    let ls = world.ok(&["ls"]);
+    assert!(ls.contains("stale"), "{ls}");
+
+    world.ok(&["send", "worker", "next step"]);
+    let show = show_until(&world, "worker", "ok: next step");
+    assert!(
+        !show.contains("[Demi]"),
+        "no recovery commit, no note:\n{show}"
+    );
+    let row = world.until("worker", "settle updated", |row| {
+        row["status"] == "idle" && row.get("workspaceStale").is_none()
+    });
+    assert_eq!(row["diffstat"]["files"], 0, "{row}");
+    assert!(!workspace.join("done.txt").exists());
+    assert!(world.ok(&["diff", "worker"]).contains("(no changes)"));
+
+    // A parked agent is updated before its relaunch, too.
+    fs::write(workspace.join("more.txt"), "more work\n").unwrap();
+    world.ok(&["send", "worker", "record more"]);
+    world.until("worker", "settle with more", |row| {
+        row["status"] == "idle" && row["diffstat"]["files"] == 1
+    });
+    world.ok(&["stop", "worker"]);
+    world.until("worker", "park", |row| {
+        row["lifecycle"]["state"] == "parked"
+    });
+    world.jj(&repo, &["squash", "--from", "demi-worker@", "--into", "@"]);
+    assert_eq!(
+        world.ok(&["send", "worker", "after park"]),
+        "worker: relaunched\n"
+    );
+    show_until(&world, "worker", "ok: after park");
+    let row = world.until("worker", "settle relaunched", |row| {
+        row["status"] == "idle" && row["diffstat"]["files"] == 0
+    });
+    assert!(row.get("workspaceStale").is_none(), "{row}");
+}
+
+/// M3-02: edits the agent wrote after its last snapshot survive the update
+/// in a separate commit; the owner sees it and the agent is told.
+#[test]
+fn unsnapshotted_edits_of_a_stale_workspace_are_reported_to_owner_and_agent() {
+    unsnapshotted_edits_survive(false);
+}
+
+/// The same after the owner rebased the agent's commit instead: the kept
+/// commit is a divergent sibling sharing the new `@`'s change id, so Demi
+/// names it by commit id.
+#[test]
+fn unsnapshotted_edits_survive_an_owner_rebase_as_a_divergent_commit() {
+    unsnapshotted_edits_survive(true);
+}
+
+fn unsnapshotted_edits_survive(rebase: bool) {
+    let world = World::new();
+    let repo = world.repo("recover");
+    dispatch_isolated(&world, &repo, "writer");
+    let workspace = PathBuf::from(world.row("writer")["cwd"].as_str().unwrap());
+    fs::write(workspace.join("first.txt"), "settled\n").unwrap();
+    world.ok(&["send", "writer", "record it"]);
+    world.until("writer", "settle with the edit", |row| {
+        row["status"] == "idle" && row["diffstat"]["files"] == 1
+    });
+    if rebase {
+        fs::write(repo.join("owner.txt"), "owner\n").unwrap();
+        world.jj(&repo, &["commit", "-m", "owner work"]);
+        world.jj(&repo, &["rebase", "-r", "demi-writer@", "-d", "@-"]);
+    } else {
+        world.jj(&repo, &["squash", "--from", "demi-writer@", "--into", "@"]);
+    }
+    // Written after Demi's last snapshot: only on disk.
+    fs::write(workspace.join("late.txt"), "unsaved\n").unwrap();
+
+    world.ok(&["send", "writer", "carry on"]);
+    let show = show_until(&world, "writer", "carry on");
+    assert!(
+        show.contains("[Demi] Your workspace was stale"),
+        "the agent is told:\n{show}"
+    );
+    let row = world.until("writer", "report the kept commit", |row| {
+        row["workspaceNotice"].is_string()
+    });
+    let notice = row["workspaceNotice"].as_str().unwrap().to_owned();
+    let commit = notice
+        .split("kept in commit ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(notice.contains("(late.txt)"), "{notice}");
+    let restore = format!("jj restore --from {commit} --into @ late.txt");
+    assert!(show.contains(&format!("`{restore}`")), "{show}");
+    assert!(notice.contains(&restore), "{notice}");
+    // Following the note's exact command brings back only the unsaved file,
+    // not the work the owner already took or that is already in `@`.
+    show_until(&world, "writer", "ok: [Demi] Your workspace was stale");
+    world.idle("writer");
+    let at = world.commit_id(&workspace, "@");
+    let restored = world
+        .cmd("sh")
+        .current_dir(&workspace)
+        .args(["-c", &restore])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let changed = world.jj(
+        &workspace,
+        &["diff", "--name-only", "--from", &at, "--to", "@"],
+    );
+    assert_eq!(changed, "late.txt\n");
+    assert!(row.get("workspaceStale").is_none(), "{row}");
+    let ls = world.ok(&["ls"]);
+    assert!(ls.contains(&format!("writer: {notice}")), "{ls}");
+}
+
+fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {
+    world
+        .cmd(BIN)
+        .args([
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            "main",
+            "--name",
+            name,
+            "first task",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// Review P1: concurrent dispatches whose names slug alike get distinct jj
+/// workspaces (jj would merge two concurrent adds of one name).
+#[test]
+fn concurrent_dispatches_with_colliding_names_get_distinct_workspaces() {
+    let world = World::new();
+    let repo = world.repo("race");
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[limits]\nwriters_per_repo = 8\n",
+    )
+    .unwrap();
+    let long_a = format!("{}-a", "l".repeat(40));
+    let long_b = format!("{}-b", "l".repeat(40));
+    let names = ["x y", "x-y", "X_Y", long_a.as_str(), long_b.as_str()];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = names
+            .iter()
+            .map(|name| scope.spawn(|| dispatch_isolated_quiet(&world, &repo, name)))
+            .collect();
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    });
+    let mut jj_names = Vec::new();
+    let mut dirs = Vec::new();
+    for name in names {
+        let row = world.idle(name);
+        jj_names.push(row["jjWorkspace"].as_str().unwrap().to_owned());
+        dirs.push(row["cwd"].as_str().unwrap().to_owned());
+    }
+    let mut unique = jj_names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{jj_names:?}");
+    let listed = world.jj(&repo, &["workspace", "list", "-T", "name ++ \"\\n\""]);
+    for n in &jj_names {
+        assert!(listed.lines().any(|l| l == n), "{n} in {listed}");
+    }
+    // Each jj workspace is its own directory's.
+    for (n, dir) in jj_names.iter().zip(&dirs) {
+        let root = world.jj(
+            Path::new(dir),
+            &["workspace", "root", "--ignore-working-copy"],
+        );
+        assert_eq!(root.trim(), dir.as_str(), "{n}");
+        let at = world.commit_id(Path::new(dir), "@");
+        assert_eq!(at, world.commit_id(&repo, &format!("{n}@")), "{n}");
+    }
+}
+
+/// Review P2: two stale agents of one repo updated at the same time are
+/// each told only about their own kept commit.
+#[test]
+fn concurrent_stale_updates_attribute_each_kept_commit_to_its_agent() {
+    let world = World::new();
+    let repo = world.repo("pair");
+    for name in ["p", "q"] {
+        dispatch_isolated(&world, &repo, name);
+    }
+    let ws = |name: &str| PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
+    for name in ["p", "q"] {
+        fs::write(ws(name).join(format!("{name}-done.txt")), "work\n").unwrap();
+        world.ok(&["send", name, "record it"]);
+    }
+    for name in ["p", "q"] {
+        world.until(name, "settle with the edit", |row| {
+            row["status"] == "idle" && row["diffstat"]["files"] == 1
+        });
+        world.jj(
+            &repo,
+            &["squash", "--from", &format!("demi-{name}@"), "--into", "@"],
+        );
+        fs::write(ws(name).join(format!("{name}-late.txt")), "unsaved\n").unwrap();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ["p", "q"]
+            .iter()
+            .map(|name| scope.spawn(|| world.ok(&["send", name, "carry on"])))
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut commits = Vec::new();
+    for (name, other) in [("p", "q"), ("q", "p")] {
+        let row = world.until(name, "report its kept commit", |row| {
+            row["workspaceNotice"].is_string()
+        });
+        let notice = row["workspaceNotice"].as_str().unwrap().to_owned();
+        assert!(notice.contains(&format!("({name}-late.txt)")), "{notice}");
+        assert!(!notice.contains(&format!("{other}-late.txt")), "{notice}");
+        let show = show_until(&world, name, "carry on");
+        assert!(!show.contains(&format!("{other}-late.txt")), "{show}");
+        commits.push(notice.split("kept in commit ").nth(1).unwrap()[..12].to_owned());
+    }
+    assert_ne!(commits[0], commits[1]);
+}
+
+/// Re-review P2: dispatches from two workspaces of one repository share
+/// one lock and one namespace, so same-slug names stay distinct.
+#[test]
+fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_names() {
+    let world = World::new();
+    let repo = world.repo("p2");
+    let second = world.path("work/p2b");
+    world.jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "owner2",
+            "-r",
+            "main",
+            second.to_str().unwrap(),
+        ],
+    );
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[limits]\nwriters_per_repo = 8\n",
+    )
+    .unwrap();
+    let pairs = [
+        (&repo, "rr 1"),
+        (&second, "rr-1"),
+        (&repo, "RR_1"),
+        (&second, "rr..1"),
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = pairs
+            .iter()
+            .map(|(dir, name)| scope.spawn(|| dispatch_isolated_quiet(&world, dir, name)))
+            .collect();
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    });
+    let mut names: Vec<String> = pairs
+        .iter()
+        .map(|(_, name)| world.idle(name)["jjWorkspace"].as_str().unwrap().to_owned())
+        .collect();
+    let listed = world.jj(&repo, &["workspace", "list", "-T", "name ++ \"\\n\""]);
+    for n in &names {
+        assert!(listed.lines().any(|l| l == n), "{n} in {listed}");
+    }
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), pairs.len(), "{names:?}");
+}
+
+/// Re-review P3: forgetting a stale workspace reports the commit jj kept
+/// its unsaved edits in, and a forgotten workspace's name leaves `demi ls`.
+#[test]
+fn forgetting_a_stale_workspace_reports_its_kept_edits() {
+    let world = World::new();
+    let repo = world.repo("gone");
+    dispatch_isolated(&world, &repo, "old");
+    let workspace = PathBuf::from(world.row("old")["cwd"].as_str().unwrap());
+    fs::write(workspace.join("done.txt"), "work\n").unwrap();
+    world.ok(&["send", "old", "record it"]);
+    world.until("old", "settle with the edit", |row| {
+        row["status"] == "idle" && row["diffstat"]["files"] == 1
+    });
+    world.ok(&["stop", "old"]);
+    world.until("old", "park", |row| row["lifecycle"]["state"] == "parked");
+    world.jj(&repo, &["squash", "--from", "demi-old@", "--into", "@"]);
+    fs::write(workspace.join("late.txt"), "unsaved\n").unwrap();
+    assert!(world.ok(&["ls"]).contains("(demi-old@)"));
+
+    let out = world.ok(&["forget", "old", "--delete-dir"]);
+    assert!(out.contains("old: forgotten; directory deleted"), "{out}");
+    let line = out
+        .lines()
+        .find(|l| l.contains("unsaved edits (late.txt) were kept in commit "))
+        .unwrap_or_else(|| panic!("{out}"));
+    let commit = line
+        .split("kept in commit ")
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let files = world.jj(
+        &repo,
+        &["--ignore-working-copy", "diff", "--name-only", "-r", commit],
+    );
+    assert!(files.contains("late.txt"), "{files}");
+    assert!(!workspace.exists());
+    let ls = world.ok(&["ls"]);
+    assert!(!ls.contains("(demi-old@)"), "{ls}");
+    assert_eq!(world.row("old").get("jjWorkspace"), None);
 }

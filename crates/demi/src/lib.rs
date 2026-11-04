@@ -572,6 +572,38 @@ fn parse_mcp_selection(value: &str) -> McpSel {
     }
 }
 
+/// After forgetting a stale workspace: where jj kept its unsaved edits.
+fn kept_edits_line(name: &str, kept: &Value) {
+    let Some(commit) = kept["commit"].as_str() else {
+        return;
+    };
+    let files: Vec<&str> = kept["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    outln!(
+        "{name}: its workspace was stale; unsaved edits ({}) were kept in commit {commit}. Restore what you want from it (`jj restore --from {commit} <files>`, whole files) or `jj abandon {commit}`.",
+        files.join(", ")
+    );
+}
+
+/// `demi ls`'s DIFF cell: `+12 -3`, blank when unchanged, and `stale` when
+/// the workspace's commit was rewritten elsewhere (its diffstat predates it).
+fn diff_cell(r: &AgentRow) -> String {
+    let diff = r
+        .diffstat
+        .as_ref()
+        .filter(|d| d.files > 0)
+        .map_or(String::new(), |d| format!("+{} -{}", d.added, d.removed));
+    match (r.workspace_stale, diff.is_empty()) {
+        (false, _) => diff,
+        (true, true) => "stale".to_owned(),
+        (true, false) => format!("{diff} stale"),
+    }
+}
+
 fn lifecycle(l: &Lifecycle) -> String {
     match l {
         Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
@@ -648,8 +680,9 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 .iter()
                 .map(|r| lifecycle(&r.lifecycle).len())
                 .fold(13, usize::max);
+            let diff_w = rows.iter().map(|r| diff_cell(r).len()).fold(11, usize::max);
             outln!(
-                "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>11}  CWD",
+                "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>diff_w$}  CWD",
                 "NAME",
                 "STATE",
                 "STATUS",
@@ -659,7 +692,11 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 "DIFF"
             );
             let mut reasons = Vec::new();
+            let mut notices = Vec::new();
             for r in rows {
+                if let Some(notice) = &r.workspace_notice {
+                    notices.push((r.name.clone(), notice.clone()));
+                }
                 match &r.lifecycle {
                     Lifecycle::Interrupted {
                         reason: Some(reason),
@@ -693,13 +730,14 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 } else {
                     "-".into()
                 };
-                let diff = r
-                    .diffstat
+                let diff = diff_cell(&r);
+                // The jj workspace name, as `jj log` shows it (`demi-scout@`).
+                let jj = r
+                    .jj_workspace
                     .as_ref()
-                    .filter(|d| d.files > 0)
-                    .map_or(String::new(), |d| format!("+{} -{}", d.added, d.removed));
+                    .map_or(String::new(), |n| format!("  ({n}@)"));
                 outln!(
-                    "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>11}  {}",
+                    "{:<name_w$} {:<state_w$} {:<13} {:>5} {:>8} {:>3} {:>diff_w$}  {}{jj}",
                     r.name,
                     lifecycle(&r.lifecycle),
                     status,
@@ -709,6 +747,9 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                     diff,
                     r.cwd.display()
                 );
+            }
+            for (name, notice) in notices {
+                outln!("\n{name}: {notice}");
             }
             for (name, state, reason) in reasons {
                 let mut lines = reason.lines();
@@ -890,6 +931,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
             )?;
             outln!("{}: removed", a.name);
+            kept_edits_line(&a.name, &r["keptEdits"]);
             if r["workspaceForgotten"] != true
                 && let Some(path) = r["workspacePath"].as_str()
             {
@@ -971,6 +1013,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                     result["path"].as_str().unwrap_or("?")
                 );
             }
+            kept_edits_line(&a.name, &result["keptEdits"]);
             Ok(())
         })?,
         Cmd::Inbox => {

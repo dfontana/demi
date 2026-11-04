@@ -84,7 +84,7 @@ fn colocated_workspace_lifecycle() {
     let repo = sb.repo("proj", true);
     assert_eq!(sb.jj.repo_root(&repo.join(".")).unwrap(), repo);
 
-    let plan = workspace::plan(&sb.workspaces, &repo, "w1", Some("main"));
+    let plan = workspace::plan(&sb.workspaces, &repo, "w1", "demi-w1".into(), Some("main"));
     assert!(!plan.path.exists(), "planning does no external work");
     let created = sb.jj.create(&plan).unwrap();
     assert!(created.colocated);
@@ -159,7 +159,7 @@ fn colocated_workspace_lifecycle() {
 fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
     let sb = Sandbox::new();
     let repo = sb.repo("plain", false);
-    let plan = workspace::plan(&sb.workspaces, &repo, "w2", Some("main"));
+    let plan = workspace::plan(&sb.workspaces, &repo, "w2", "demi-w2".into(), Some("main"));
     let created = sb.jj.create(&plan).unwrap();
     assert!(!created.colocated);
     assert!(!plan.path.join(".git").exists());
@@ -183,7 +183,13 @@ fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
 fn root_commit_is_never_an_accepted_base() {
     let sb = Sandbox::new();
     let repo = sb.repo("root-base", true);
-    let plan = workspace::plan(&sb.workspaces, &repo, "root", Some("root()"));
+    let plan = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "root",
+        "demi-root".into(),
+        Some("root()"),
+    );
     assert!(
         matches!(sb.jj.create(&plan), Err(Error::BadBase(message)) if message.contains("root commit"))
     );
@@ -194,7 +200,13 @@ fn root_commit_is_never_an_accepted_base() {
 fn nested_base_freezes_parent_without_touching_owner_checkout() {
     let sb = Sandbox::new();
     let repo = sb.repo("nested", true);
-    let parent = workspace::plan(&sb.workspaces, &repo, "parent", Some("main"));
+    let parent = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "parent",
+        "demi-parent".into(),
+        Some("main"),
+    );
     sb.jj.create(&parent).unwrap();
     fs::write(parent.path.join("parent.txt"), "parent before child\n").unwrap();
     let owner_at = sb.jj.resolve(&repo, "@").unwrap();
@@ -208,7 +220,13 @@ fn nested_base_freezes_parent_without_touching_owner_checkout() {
     );
     assert!(!repo.join("parent.txt").exists());
 
-    let child = workspace::plan(&sb.workspaces, &repo, "child", Some(&frozen));
+    let child = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "child",
+        "demi-child".into(),
+        Some(&frozen),
+    );
     sb.jj.create(&child).unwrap();
     assert_eq!(
         fs::read_to_string(child.path.join("parent.txt")).unwrap(),
@@ -234,15 +252,21 @@ fn refusals() {
     fs::create_dir(&not_repo).unwrap();
     assert!(matches!(sb.jj.repo_root(&not_repo), Err(Error::NotJj(_))));
 
-    let bad = workspace::plan(&sb.workspaces, &repo, "w3", Some("nonexistent_bookmark"));
+    let bad = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "w3",
+        "demi-w3".into(),
+        Some("nonexistent_bookmark"),
+    );
     assert!(matches!(sb.jj.create(&bad), Err(Error::Jj { .. })));
-    let many = workspace::plan(&sb.workspaces, &repo, "w4", Some("all()"));
+    let many = workspace::plan(&sb.workspaces, &repo, "w4", "demi-w4".into(), Some("all()"));
     assert!(matches!(sb.jj.create(&many), Err(Error::BadBase(_))));
     assert!(!many.path.exists());
 
     // Never delete a directory Demi didn't create, or one outside the root,
     // and refuse before touching jj.
-    let plan = workspace::plan(&sb.workspaces, &repo, "w5", Some("main"));
+    let plan = workspace::plan(&sb.workspaces, &repo, "w5", "demi-w5".into(), Some("main"));
     sb.jj.create(&plan).unwrap();
     assert!(matches!(
         sb.jj.forget(&sb.workspaces, &plan, false, true),
@@ -269,4 +293,155 @@ fn refusals() {
         ..plan.clone()
     };
     assert!(matches!(sb.jj.create(&dup), Err(Error::Jj { .. })));
+}
+
+/// Probe and update like the daemon does before a turn.
+fn update(sb: &Sandbox, plan: &workspace::Plan) -> Option<workspace::Kept> {
+    let op = sb.jj.stale_since(&plan.path).unwrap().expect("stale");
+    sb.jj.update_stale(&plan.path, &plan.name, &op).unwrap()
+}
+
+/// Runs the kept commit's restore command in the workspace, exactly as the
+/// agent is told to, and returns the files it changed in `@`.
+fn follow(sb: &Sandbox, plan: &workspace::Plan, kept: &workspace::Kept) -> Vec<String> {
+    let at = sb.sh(
+        &plan.path,
+        "jj",
+        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+    );
+    sb.sh(&plan.path, "sh", &["-c", &kept.restore_command()]);
+    let changed = sb.sh(
+        &plan.path,
+        "jj",
+        &["diff", "--name-only", "--from", &at, "--to", "@"],
+    );
+    changed.lines().map(str::to_owned).collect()
+}
+
+/// M3-02: the owner rewrites an agent's working-copy commit from their own
+/// workspace; the agent's workspace goes stale until `update-stale`.
+#[test]
+fn stale_workspace_is_detected_and_updated() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("proj", false);
+    let plan = workspace::plan(&sb.workspaces, &repo, "s1", "demi-s1".into(), Some("main"));
+    let created = sb.jj.create(&plan).unwrap();
+    assert!(
+        sb.jj
+            .workspace_names(&repo)
+            .unwrap()
+            .contains(&"demi-s1".to_owned())
+    );
+    assert!(!sb.jj.is_stale(&plan.path).unwrap());
+
+    // Clean case: the edit was snapshotted before the owner squashed it out.
+    fs::write(plan.path.join("b.txt"), "agent\n").unwrap();
+    sb.jj.snapshot(&plan.path).unwrap();
+    sb.sh(
+        &repo,
+        "jj",
+        &["squash", "--from", "demi-s1@", "--into", "@"],
+    );
+    let err = sb
+        .jj
+        .diffstat(&plan.path, &created.base_commit)
+        .unwrap_err();
+    assert!(err.is_stale(), "{err}");
+    assert!(err.stale_op().is_some(), "{err}");
+    assert_eq!(update(&sb, &plan), None);
+    assert!(!sb.jj.is_stale(&plan.path).unwrap());
+    assert!(
+        !plan.path.join("b.txt").exists(),
+        "the edit moved to the owner"
+    );
+
+    // Squash-out with an unsaved edit: jj keeps the old commit (with the
+    // file the owner already took) plus the edit; only the edit is reported
+    // and following the command brings back only it.
+    fs::write(plan.path.join("c.txt"), "x\n").unwrap();
+    sb.jj.snapshot(&plan.path).unwrap();
+    sb.sh(
+        &repo,
+        "jj",
+        &["squash", "--from", "demi-s1@", "--into", "@"],
+    );
+    fs::write(plan.path.join("d.txt"), "unsaved\n").unwrap();
+    let kept = update(&sb, &plan).expect("kept");
+    assert_eq!(kept.paths, ["d.txt"]);
+    let all = sb.sh(
+        &repo,
+        "jj",
+        &[
+            "--ignore-working-copy",
+            "diff",
+            "--name-only",
+            "-r",
+            &kept.commit,
+        ],
+    );
+    assert!(
+        all.contains("c.txt"),
+        "the kept commit also holds landed work: {all}"
+    );
+    assert_eq!(follow(&sb, &plan, &kept), ["d.txt"]);
+    assert!(!plan.path.join("c.txt").exists());
+
+    // Rebase case: the kept commit is a divergent sibling sharing the new
+    // `@`'s change id; it is still found and named by commit id. Paths with
+    // spaces are quoted.
+    fs::write(plan.path.join("g.txt"), "z\n").unwrap();
+    sb.jj.snapshot(&plan.path).unwrap();
+    fs::write(repo.join("owner.txt"), "owner\n").unwrap();
+    sb.sh(&repo, "jj", &["commit", "-m", "owner work"]);
+    sb.sh(&repo, "jj", &["rebase", "-r", "demi-s1@", "-d", "@-"]);
+    fs::write(plan.path.join("h.txt"), "unsaved\n").unwrap();
+    fs::write(plan.path.join("sp ace.txt"), "unsaved\n").unwrap();
+    let kept = update(&sb, &plan).expect("kept");
+    assert_eq!(kept.paths, ["h.txt", "sp ace.txt"]);
+    let divergent = sb.sh(
+        &repo,
+        "jj",
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &kept.commit,
+            "-T",
+            "divergent",
+        ],
+    );
+    assert_eq!(divergent, "true");
+    assert_eq!(follow(&sb, &plan, &kept), ["h.txt", "sp ace.txt"]);
+
+    // A stale Demi-owned workspace can still be forgotten and deleted.
+    fs::write(plan.path.join("f.txt"), "y\n").unwrap();
+    sb.jj.snapshot(&plan.path).unwrap();
+    sb.sh(
+        &repo,
+        "jj",
+        &["squash", "--from", "demi-s1@", "--into", "@"],
+    );
+    fs::write(plan.path.join("e.txt"), "unsaved\n").unwrap();
+    sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
+    assert!(!plan.path.exists());
+    let all = sb.sh(
+        &repo,
+        "jj",
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "all()",
+            "-T",
+            "change_id ++ \"\\n\"",
+            "--",
+            "e.txt",
+        ],
+    );
+    assert!(
+        !all.trim().is_empty(),
+        "the unsaved edit survives as a commit"
+    );
 }

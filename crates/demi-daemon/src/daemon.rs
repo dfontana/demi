@@ -14,7 +14,7 @@ use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, Wor
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
-use demi_protocol::ids::AgentId;
+use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::meta::Origin;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
@@ -139,6 +139,11 @@ pub struct Daemon {
     pub(crate) admission: Mutex<()>,
     /// Serializes global director ensure/replace operations in one daemon.
     director_lock: AsyncMutex<()>,
+    /// Per repository (canonical owning store root, shared by all of its
+    /// workspaces): serializes Demi's workspace naming
+    /// and `jj workspace add`, and its update-stale with the head queries
+    /// that attribute a kept commit (M3-02/03).
+    repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     pub started: Instant,
     pub deliveries: crate::delivery::Router,
 }
@@ -210,9 +215,10 @@ impl Daemon {
             .as_ref()
             .is_some_and(|w| w.state == "failed" && std::fs::symlink_metadata(&w.path).is_err());
         let ws = ws.filter(|_| !never_created);
+        let mut kept_edits = None;
         if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
-            self.forget_workspace(ws, true, Some(id)).await?;
+            kept_edits = self.forget_workspace(ws, true, Some(id)).await?;
         }
         for launch in self.reg.launches(id)? {
             crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
@@ -226,6 +232,7 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| workspace == RemoveWorkspace::Forget || w.state == "forgotten"),
             jj_workspace: ws.map(|w| w.jj_name),
+            kept_edits,
         })
     }
 
@@ -239,7 +246,7 @@ impl Daemon {
         ws: &WorkspaceRecord,
         delete_dir: bool,
         except: Option<&AgentId>,
-    ) -> Result<()> {
+    ) -> Result<Option<demi_protocol::workspace::KeptEdits>> {
         let forgotten = ws.state == "forgotten";
         if ws.state != "active" && !(forgotten && delete_dir) {
             return Err(format!("workspace is {}", ws.state));
@@ -258,9 +265,11 @@ impl Daemon {
             base: ws.base.clone(),
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
-        tokio::task::spawn_blocking(move || {
+        // A stale workspace's forget may run update-stale.
+        let _repo_lock = self.repo_lock(&ws.repo_root).await;
+        let kept = tokio::task::spawn_blocking(move || {
             if forgotten {
-                crate::workspace::remove_dir(&root, &plan, owned)
+                crate::workspace::remove_dir(&root, &plan, owned).map(|()| None)
             } else {
                 jj.forget(&root, &plan, owned, delete_dir)
             }
@@ -268,14 +277,15 @@ impl Daemon {
         .await
         .map_err(ctx("jj forget task"))?
         .map_err(|e| e.to_string())?;
-        self.reg.forget_workspace(&ws.id)
+        self.reg.forget_workspace(&ws.id)?;
+        Ok(kept.map(Into::into))
     }
 
     /// Agents that run in the workspace now or after a restart: members by
     /// id, or by cwd (canonical aliases too). Parked and ended agents don't
     /// block a forget unless a live shim or attach lease remains; a later
     /// resume fails because the workspace is forgotten.
-    fn workspace_users(
+    pub(crate) fn workspace_users(
         &self,
         ws: &WorkspaceRecord,
         except: Option<&AgentId>,
@@ -304,6 +314,45 @@ impl Daemon {
             }
         }
         Ok(users)
+    }
+
+    /// Holds this repository's workspace lock (see `repo_locks`). `dir` is
+    /// any workspace of the repository: the key is the owning store's root,
+    /// shared by all of its workspaces.
+    pub async fn repo_lock(&self, dir: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let (jj, d) = (self.cfg.jj.clone(), dir.to_owned());
+        let key = tokio::task::spawn_blocking(move || jj.canonical_repo_root(&d).ok())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
+        let lock = self
+            .repo_locks
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// A jj command in the workspace reported it stale: show it on every
+    /// row using it.
+    pub fn mark_workspace_stale(&self, id: &WorkspaceId) {
+        if self.reg.set_workspace_stale(id, true) {
+            self.publish_workspace_rows(id);
+        }
+    }
+
+    fn publish_workspace_rows(&self, id: &WorkspaceId) {
+        if let Ok(agents) = self.reg.agents() {
+            for a in agents
+                .iter()
+                .filter(|a| a.workspace_id.as_ref() == Some(id))
+            {
+                self.publish_row(&a.id);
+            }
+        }
     }
 
     pub fn publish_row(&self, id: &AgentId) {
@@ -827,6 +876,7 @@ pub fn run(cfg: Config) -> Result<()> {
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
+            repo_locks: Mutex::default(),
             started: Instant::now(),
             deliveries: crate::delivery::Router::default(),
         });
@@ -965,6 +1015,7 @@ mod history_tests {
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
+            repo_locks: Mutex::default(),
             started: Instant::now(),
             deliveries: crate::delivery::Router::default(),
         })
