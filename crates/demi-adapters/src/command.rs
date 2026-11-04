@@ -14,6 +14,9 @@ pub enum AgentCommand {
     },
     /// Cancel open dialogs, clear queued messages and abort the turn.
     Interrupt,
+    /// Clear queued messages without aborting the turn; their texts come
+    /// back like an interrupt's (Pi's alt+up "edit queued messages").
+    Dequeue,
     Compact {
         instructions: Option<String>,
     },

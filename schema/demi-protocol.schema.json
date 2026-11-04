@@ -955,6 +955,27 @@
               "type": "null"
             }
           ]
+        },
+        "extensionStatus": {
+          "description": "The live harness's extension status entries (Pi `setStatus`), by key.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "widgets": {
+          "description": "The live harness's extension widgets (Pi `setWidget`), by key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExtensionWidget"
+          }
+        },
+        "queued": {
+          "description": "Messages waiting in the live harness's queue, in run order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QueuedMessage"
+          }
         }
       },
       "required": [
@@ -1315,6 +1336,64 @@
         "removed"
       ]
     },
+    "ExtensionWidget": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "placement": {
+          "$ref": "#/$defs/WidgetPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "lines",
+        "placement"
+      ]
+    },
+    "WidgetPlacement": {
+      "description": "Where an extension widget sits relative to the input.",
+      "type": "string",
+      "enum": [
+        "above_editor",
+        "below_editor"
+      ]
+    },
+    "QueuedMessage": {
+      "description": "A message waiting in the harness's queue for the running turn.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "followUp": {
+          "description": "Runs after the whole task (Pi follow-up) rather than after the\ncurrent response (steering).",
+          "type": "boolean"
+        },
+        "origin": {
+          "description": "Who queued it, when Demi sent it; Demi's own pushes never return to\nthe owner's draft.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "followUp"
+      ]
+    },
     "EventEnvelope": {
       "description": "An event as delivered to clients.",
       "type": "object",
@@ -1453,6 +1532,10 @@
                   "items": {
                     "type": "string"
                   }
+                },
+                "placement": {
+                  "$ref": "#/$defs/WidgetPlacement",
+                  "default": "above_editor"
                 }
               },
               "required": [
@@ -1489,6 +1572,26 @@
               "required": [
                 "key"
               ]
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ]
+        },
+        {
+          "description": "The harness's whole pending queue after a change (Pi `queue_update`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "queue"
+            },
+            "data": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/QueuedMessage"
+              }
             }
           },
           "required": [

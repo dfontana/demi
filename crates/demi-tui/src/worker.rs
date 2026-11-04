@@ -37,6 +37,8 @@ pub(crate) enum Work {
         revision: u64,
     },
     Interrupt(AgentId),
+    /// Take the agent's queued messages back without interrupting it.
+    Dequeue(AgentId),
     /// `before`: the lifecycle the UI showed, to tell a no-op stop apart.
     Stop {
         id: AgentId,
@@ -92,6 +94,10 @@ pub(crate) enum Completion {
         result: Result<(), String>,
     },
     /// The agent and texts the interrupt cleared from its queue.
+    Dequeued {
+        id: AgentId,
+        result: Result<Vec<String>, String>,
+    },
     Interrupted {
         id: AgentId,
         result: Result<Vec<String>, String>,
@@ -184,6 +190,10 @@ impl Worker {
                         }
                         Work::Interrupt(id) => Completion::Interrupted {
                             result: host.interrupt(&id),
+                            id,
+                        },
+                        Work::Dequeue(id) => Completion::Dequeued {
+                            result: host.dequeue(&id),
                             id,
                         },
                         Work::Stop { id, mode, before } => Completion::Stopped {

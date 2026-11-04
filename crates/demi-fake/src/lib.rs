@@ -49,6 +49,9 @@ struct Turn {
     agent_end_bytes: usize,
     /// Emits an unknown record of at least this many bytes before the reply.
     blob_bytes: usize,
+    /// Fire-and-forget extension UI calls (`setStatus`, `setWidget`), each
+    /// emitted as an `extension_ui_request` before the reply.
+    ui: Vec<Value>,
     /// Simulates Pi's auto-retry lifecycle, including aborts in backoff or a
     /// streamed retry. Used only by scripted tests.
     retry: Option<Retry>,
@@ -370,6 +373,13 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         s.agent_end_bytes = s.agent_end_bytes.max(t.agent_end_bytes);
         t
     };
+    for (i, call) in script.ui.iter().enumerate() {
+        let mut request = json!({"type": "extension_ui_request", "id": format!("fake-ui-{i}")});
+        if let (Some(request), Some(call)) = (request.as_object_mut(), call.as_object()) {
+            request.extend(call.clone());
+        }
+        out(request);
+    }
     if script.blob_bytes > 0 {
         out(json!({"type": "fake_blob", "data": "z".repeat(script.blob_bytes)}));
     }

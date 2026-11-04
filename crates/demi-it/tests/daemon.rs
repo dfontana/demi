@@ -3181,3 +3181,60 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
         row["model"] == "fake/fake-1" && row["thinking"] == "minimal"
     });
 }
+
+#[test]
+fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = format!(
+        "fake:{}",
+        json!({"reply":"long answer","chunks":30,"delay_ms":100,"ui":[
+            {"method":"setStatus","statusKey":"mcp","statusText":"2 servers"},
+            {"method":"setWidget","widgetKey":"todo","widgetLines":["- a","- b"],"widgetPlacement":"belowEditor"}
+        ]})
+    );
+    let id = c.spawn(&w.path("work"), &task);
+    let row = c.until(&id, "extension ui on the row", |row| {
+        row["extensionStatus"]["mcp"] == "2 servers" && row["widgets"][0]["key"] == "todo"
+    });
+    assert_eq!(row["widgets"][0]["placement"], "below_editor", "{row}");
+    assert_eq!(row["widgets"][0]["lines"], json!(["- a", "- b"]));
+
+    c.ok(
+        "agents.send",
+        json!({"id": id, "text": "owner afterthought", "mode": "follow_up"}),
+    );
+    let row = c.until(&id, "queued follow-up", |row| {
+        row["queued"][0]["text"] == "owner afterthought"
+    });
+    assert_eq!(row["queued"][0]["followUp"], true, "{row}");
+    assert_eq!(row["queued"][0]["origin"], "human", "{row}");
+
+    let cleared = c.ok("agents.dequeue", json!({"id": id}));
+    assert_eq!(cleared["cleared"], json!(["owner afterthought"]));
+    c.until(&id, "queue emptied", |row| row.get("queued").is_none());
+    let row = c.idle(&id);
+    assert_eq!(
+        row["lifecycle"]["state"], "running",
+        "dequeue never interrupts"
+    );
+    let messages = c.messages(&id);
+    assert!(
+        messages
+            .iter()
+            .any(|(_, text)| text.contains("long answer")),
+        "{messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(_, text)| text.contains("owner afterthought")),
+        "{messages:?}"
+    );
+
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    let row = c.until(&id, "parked", |row| row["lifecycle"]["state"] == "parked");
+    assert!(row.get("extensionStatus").is_none(), "{row}");
+    assert!(row.get("widgets").is_none(), "{row}");
+}

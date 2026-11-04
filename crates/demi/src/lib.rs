@@ -396,6 +396,13 @@ impl demi_tui::Host for TuiHost {
         Ok(r.cleared)
     }
 
+    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>> {
+        let r: InterruptResult =
+            serde_json::from_value(self.rpc("agents.dequeue", json!({"id": id}))?)
+                .map_err(|e| format!("decode dequeue: {e}"))?;
+        Ok(r.cleared)
+    }
+
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle> {
         self.rpc("agents.stop", json!({"id": id, "mode": mode}))?;
         let now: AgentDetail = serde_json::from_value(self.rpc("agents.get", json!({"id": id}))?)

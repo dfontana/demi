@@ -186,6 +186,7 @@ director.ensure() -> {id, name}                         // idempotent global dir
 agents.spawn(SpawnSpec) -> {id, name}                    // starting or queued; clients cannot create Role::Director
 agents.send(id, text, mode: auto|steer|follow_up) -> {disposition}   // auto: steer if busy, else a new turn
 agents.interrupt(id) -> {cleared: [text]}               // the cleared queue (§6 Interrupt)
+agents.dequeue(id) -> {cleared: [text]}                 // clear_queue without abort: the turn runs on (M2-17)
 agents.stop(id, mode: park|kill)   agents.resume(id)
 agents.remove(id, workspace: keep|forget = keep) -> {workspaceId, workspaceForgotten}
 agents.commands(id) -> [AgentCommand]  agents.compact(id, instructions?) -> CompactResult
@@ -580,6 +581,7 @@ The current Pi surface is `dispatch(task,name?,profile?,cwd?,workspace?,base?,mo
 | `j`/`k` | next/previous agent (tree focused; they scroll a focused transcript); `J`/`K` next/previous agent needing input |
 | `tab` | cycle tree → transcript → input (clicking a pane also focuses it) |
 | `shift+tab` | cycle the focused agent's thinking level |
+| `alt+↑` | take the focused agent's queued messages back into its draft; the turn continues (as Pi) |
 | `↑` / `↓` in an empty input | recall messages sent to that agent this TUI session (in memory; an edited recall gives the keys back to the editor) |
 | `,` / `.` | previous/next tool or thinking row; `enter` or click expands/collapses |
 | `i` | focus the input; `enter` sends (`auto`), `alt+enter` as follow-up |
@@ -615,9 +617,9 @@ Each milestone ends in something the owner can dogfood.
 
 **M1: Pi core, human-driven.** Built ([M1.md](M1.md)): shim, demid (registry, push, park/resume, restart reconcile, history, retention), the Pi adapter, jj create/diff/forget, the CLI, TUI v1 and the inline attach lease. No bridge and no Pi extension. Verified only against the fake harness and fake zmx on Linux; no CI (Round 7). *Exit:* the owner runs three Pi workers in three jj workspaces, closes and reopens the terminal, answers a question, attaches, and merges one by hand ([DOGFOOD.md](DOGFOOD.md)): passed on Linux 2026-10-30 (Pi 1.4.0). The real-Mac check is deferred: the owner runs it whenever they have the Mac, independent of milestones (Q42; originally scoped as Q28).
 
-**M2: Directors** (tickets in [M2.md](M2.md); in progress). M2-01–13 and 15 are built/integrated: bridge, native tools/attribution/depth, persisted results and acknowledged push/wait, global director/replacement, profiles, serialized capacity/FIFO, rate-limit stop/manual continuation, and slash/session controls. Per-ticket reports recover independent adversarial reviews and, for all but M2-01, dedicated owner-journey reviews; M2-01's dedicated review was static-only, while later independent fake journeys exercised its Pi 1.4.0 baseline. The original M2-04 P2s and M2-13 restart P2, plus cross-feature findings for results, director capacity/workspaces, answer routing, profiles/MCP, notifications/idle park and slash controls, were fixed and independently re-reviewed. The final native-dispatch base and inherited nested-base P2s, plus answer/slash UX edges, are fixed and independently re-reviewed in `xtolsozm`. Final integrated validation passes fmt/clippy, 487 Rust tests, 12 Node tests and strict TypeScript, with real native-tool/daemon and PTY fake journeys (STATUS records evidence and limits). M2-14 owner dogfood remains outstanding. The reviewed external MCP flag is deployed on 2026-11-01: `~/code/pi-extensions` local `master` at `uprqvysv`, the checkout Pi loads (not pushed). *Exit:* the `/vibe`-style workflow runs entirely through Demi and the owner can retire `/vibe`. The real-Mac check (Q42) is independent of M2 and remains owner-deferred.
+**M2: Directors** (tickets in [M2.md](M2.md); in progress). M2-01–13 and 15 are built/integrated: bridge, native tools/attribution/depth, persisted results and acknowledged push/wait, global director/replacement, profiles, serialized capacity/FIFO, rate-limit stop/manual continuation, and slash/session controls. Per-ticket reports recover independent adversarial reviews and, for all but M2-01, dedicated owner-journey reviews; M2-01's dedicated review was static-only, while later independent fake journeys exercised its Pi 1.4.0 baseline. The original M2-04 P2s and M2-13 restart P2, plus cross-feature findings for results, director capacity/workspaces, answer routing, profiles/MCP, notifications/idle park and slash controls, were fixed and independently re-reviewed. The final native-dispatch base and inherited nested-base P2s, plus answer/slash UX edges, are fixed and independently re-reviewed in `xtolsozm`. Final integrated validation passes fmt/clippy, 487 Rust tests, 12 Node tests and strict TypeScript, with real native-tool/daemon and PTY fake journeys (STATUS records evidence and limits). M2-14 owner dogfood remains outstanding. The reviewed external MCP flag is deployed on 2026-11-01: `~/code/pi-extensions` local `master` at `uprqvysv`, the checkout Pi loads (not pushed). *Exit:* the director workflow runs entirely through Demi and the owner adopts it (`/vibe` let go, 2026-11-03; M2-16/17 extension UI and queue built after the run). The real-Mac check (Q42) is independent of M2 and remains owner-deferred.
 
-**M3: Review.** Conflict surfacing, stale handling, git-only repos, hunk integration, kitty shortcuts, terminal and editor in the workspace.
+**M3: Review.** Stale handling, hunk integration, kitty shortcuts, terminal and editor in the workspace, and `@` file completion in the input: typing `@` offers paths under the focused agent's cwd, fuzzy-matched by an existing Rust crate (directory walking that respects ignore files, plus a fuzzy matcher) so it is fast and small to build; it accepts `~` and `..` and inserts the path text, which Pi reads as usual.
 
 **Backlog (unscheduled; owner to decide):** name jj workspaces after the agent as well as its id, since `demi-<ulid>@` in `jj log` doesn't say which agent it is (Linux dogfood, 2026-10-30).
 
@@ -625,7 +627,7 @@ Each milestone ends in something the owner can dogfood.
 
 **M5: Remote hosts** (Q18, right after M4). Each machine keeps its own daemon and state; the local TUI and CLI reach a remote `demid` over SSH; `AgentRow` gains `host`. Design to be written before M5.
 
-**Later.** The ACP adapter, once the owner uses an ACP agent (Q20); transcript search, budgets, images, Mermaid polish. Never adopting sessions Demi didn't start (Q19).
+**Later.** The ACP adapter, once the owner uses an ACP agent (Q20); transcript search, budgets, images, Mermaid polish; conflict surfacing and git-only repos (moved out of M3 by the owner, 2026-11-03). Never adopting sessions Demi didn't start (Q19).
 
 | Risk | Signal | Fallback |
 |---|---|---|

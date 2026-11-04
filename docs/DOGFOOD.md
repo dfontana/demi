@@ -2,7 +2,7 @@
 
 The Linux M1 dogfood below is historical and passed on 2026-10-30. M2-14 is a separate owner-only live run; the real-Mac check (Q42) is independently deferred and may happen whenever the owner has the Mac, not as an M2 gate. Both use real Pi and credentials, so only the owner may run them. This checklist is not authorization for extra live calls or fixture recording; do not capture or commit fixtures as part of these checks. Note anything surprising in the log as you go; a confusing moment is a finding even if nothing broke.
 
-## M2-14: the director run (owner-only; retires `/vibe`)
+## M2-14: the director run (owner-only)
 
 Your real Pi, models and credentials, so only you run it. Run after the lead records final-delta review and integrated validation as closed in STATUS. Build and install (`RUSTUP_TOOLCHAIN=1.96.1 cargo install --locked --path crates/demi`) and run `demi daemon restart` so the new demid is live. Use a disposable jj repo with a real non-root base such as `main`; if `trunk()` resolves to jj's root commit, the director must dispatch with `base: "main"` for an isolated workspace. Note anything confusing in the log as you go.
 
@@ -28,7 +28,8 @@ and have at least one profile in `~/.pi/agent/agents/` (for example a read-only 
 7. **Idle park.** Leave a finished worker alone for `idle_minutes`: it shows `auto-parked-2m` and frees its slot (a queued worker starts). Send it something: it relaunches on the same session.
 8. **Notification.** Switch to another window while a worker asks a question: a desktop notification appears (kitty title shows `demi (N)` for open questions). Nothing for the agent you have focused. Do not expect a desktop completion alert for an ordinary successful worker while its director is listening; if separately checking completion, use a human-parented worker/no-listener case or an error/rate-limit that occurs naturally (do not provoke one).
 9. **Replace the director.** While it's busy or holding a question, `demi director new` refuses. Once idle, it starts a fresh director; its children and any pending results/questions move to the new one, and `demi show <old-id>` still has the old transcript.
-10. **Decide on `/vibe`.** If you'd use this instead of `/vibe` for real work, retire `/vibe`; otherwise log what's missing.
+10. **Extension UI and the queue** (M2-16/17). Your extensions' status entries show under the input and their widgets around it. While a worker is busy, send it a follow-up (alt+enter): it shows above the input as `Follow-up: …`; alt+↑ puts it back in your draft and the turn keeps running.
+11. **Decide.** Would you use this director workflow for daily work? If not, log what's missing.
 
 ## M2-14 prerequisites (Linux)
 
@@ -107,4 +108,4 @@ Known unverified on macOS, not testable in a short run: whether the periodic `/t
 | 2026-11-01 | Linux | M2-14 7 | Pass: auto-parked worker relaunched on the same session and remembered its work. |
 | 2026-11-01 | Linux | M2-14 8 | **Not run** (owner unavailable). |
 | 2026-11-01 | Linux | M2-14 9 | Pass. Findings fixed in `slqozquq`: Up didn't recall earlier messages; an owner-dispatched worker was indented like a director child. |
-| 2026-11-01 | Linux | M2-14 10 | **Not yet**: `/vibe` stays until profiles are revisited and a Pi-UX scoping pass is reviewed. |
+| 2026-11-01 | Linux | M2-14 10 | **Not yet**: owner wanted profiles revisited and a Pi-UX scoping pass first. 2026-11-03: `/vibe` let go (never used); profiles removed; M2-16/17 built; rerun pending. |

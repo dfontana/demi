@@ -77,6 +77,10 @@ pub enum Cmd {
     Interrupt {
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
+    /// Replies with the texts cleared from the harness's queue; the turn runs on.
+    Dequeue {
+        reply: oneshot::Sender<Result<Vec<String>>>,
+    },
     /// The owner's escape hatch for a stuck lease.
     AttachRelease {
         reply: oneshot::Sender<Result<AttachStatus>>,
@@ -1127,7 +1131,7 @@ impl Actor {
         self.set_lifecycle(Lifecycle::Running);
         // Learn the harness's actual model/thinking (its defaults when the
         // launch chose none). Until it answers, the row shows the selection.
-        self.d.reg.clear_reported(&self.id);
+        self.d.reg.clear_live(&self.id);
         if let Err(error) = self.write_cmd(AgentCommand::GetState).await {
             eprintln!("demid: {}: state probe: {error}", self.id);
         }
@@ -1606,7 +1610,7 @@ impl Actor {
                 Cmd::Remove { reply, .. } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
-                Cmd::Interrupt { reply } => {
+                Cmd::Interrupt { reply } | Cmd::Dequeue { reply } => {
                     let _ = reply.send(Err("attach lease owns the session".into()));
                 }
                 Cmd::RetireDirector { reply } => {
@@ -1673,6 +1677,12 @@ impl Actor {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
                 }
             }
+            Cmd::Dequeue { reply } => match self.write_cmd(AgentCommand::Dequeue).await {
+                Ok(()) => self.clearing.push_back(Some(reply)),
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
             Cmd::AttachRelease { reply } => {
                 let _ = reply.send(self.attach_release().await);
             }
@@ -2529,6 +2539,15 @@ impl Actor {
                 }
             )
         });
+        // Extension status/widgets and the queue live on the row; a replay
+        // rebuilds them silently.
+        let mut live_ui_changed = false;
+        for e in &events {
+            live_ui_changed |= self.d.reg.apply_live_event(&self.id, e);
+        }
+        if live && live_ui_changed {
+            self.d.publish_row(&self.id);
+        }
         for (i, e) in events.into_iter().enumerate() {
             let cursor = Cursor {
                 launch: self.launch,
@@ -2993,6 +3012,7 @@ impl Actor {
         self.req(json!({"op": "ack_exit"}), None).await;
         self.conn = None;
         self.pending.clear();
+        self.d.reg.end_live_process(&self.id);
         self.fail_controls("Pi exited before replying");
         self.persist_stop(None);
         self.status = RunStatus::Idle;

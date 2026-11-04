@@ -24,7 +24,7 @@ Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queu
 - Not run: step 8 (desktop notification / kitty title badge), owner unavailable. Desktop backends stay unverified.
 - Fixed during the run (`unzkkutq`, owner feedback after step 1, then an independent review's P1/P2s): director header without cwd/workspace/diff; rows show Pi's reported model/thinking (`get_state` at launch, restore and configure; display-only); `/` popup with exact-first matching and no guessing; `/model`/`/thinking` + space opens the picker (typing an argument straight through still applies it); Shift+Tab cycles thinking (no longer reverse pane cycling); click to focus panes, never through overlays.
 - Fixed after the run (`slqozquq`): workers the owner dispatched are top-level in the tree, not indented as if under the director (indent follows drawn nesting, not dispatch depth); muted text and idle borders use the dimmed theme foreground instead of ANSI dark gray, which was near-white on the owner's light theme; Up on an empty input recalls messages sent to that agent this TUI session (Down steps back; in-memory only).
-- **Gaps before retiring `/vibe` (owner, "not yet"):** revisit Pi profiles like `scout` (owner to discuss); the Pi-UX scoping pass in [PI-UX-GAPS](docs/PI-UX-GAPS.md), for the owner to schedule. The `/vibe` decision is open again after that.
+- **Owner "not yet" (2026-11-01), resolved 2026-11-03 (Round 10):** `/vibe` let go; profiles removed; M2-16 extension status/widgets and M2-17 queued messages + alt+up built; `!` commands out of scope; `@` completion added to M3. Originally: revisit Pi profiles like `scout` (owner to discuss); the Pi-UX scoping pass in [PI-UX-GAPS](docs/PI-UX-GAPS.md), for the owner to schedule. The `/vibe` decision is open again after that.
 
 ## Validation and independent review
 
@@ -62,4 +62,4 @@ No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desk
 
 ## Next action
 
-Owner and lead: discuss profiles, review the Pi-UX scoping pass, and decide which gaps to close before retiring `/vibe`; then rerun the affected M2-14 steps and step 8 when a desktop session is available. The dogfood setup (`~/.config/demi/config.toml`, `~/code/demi-dogfood`, `scout.md`) is still in place until the owner says to remove it. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.
+Owner: rerun M2-14 steps 2, 5, 6 and the new step 10 (extension UI and queue) with the new build, plus step 8 when a desktop session is available, then decide step 11 (adopt the director workflow). The dogfood setup (`~/.config/demi/config.toml`, `~/code/demi-dogfood`, `scout.md`) is still in place until the owner says to remove it. Only the owner can decide to retire `/vibe`. The real-Mac check remains separate/deferred (Q42); no M3/M4 work or live acceptance is claimed done.

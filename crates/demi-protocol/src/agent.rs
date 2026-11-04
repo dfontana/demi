@@ -1,5 +1,6 @@
 //! Agent records and spawn requests (DESIGN §5, §6).
 
+use crate::event::{QueuedMessage, WidgetPlacement};
 use crate::ids::{AgentId, Timestamp, WorkspaceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -263,4 +264,21 @@ pub struct AgentRow {
     pub last_activity: Option<LastActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diffstat: Option<Diffstat>,
+    /// The live harness's extension status entries (Pi `setStatus`), by key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extension_status: BTreeMap<String, String>,
+    /// The live harness's extension widgets (Pi `setWidget`), by key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<ExtensionWidget>,
+    /// Messages waiting in the live harness's queue, in run order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<QueuedMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionWidget {
+    pub key: String,
+    pub lines: Vec<String>,
+    pub placement: WidgetPlacement,
 }

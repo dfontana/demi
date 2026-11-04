@@ -686,6 +686,11 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             let cleared = ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
             ok(InterruptResult { cleared })
         }
+        "agents.dequeue" => {
+            let p: IdParams = params(p)?;
+            let cleared = ask(d, &p.id, |reply| Cmd::Dequeue { reply }).await?;
+            ok(InterruptResult { cleared })
+        }
         "agents.stop" => {
             let p: StopParams = params(p)?;
             let mode = p.mode;

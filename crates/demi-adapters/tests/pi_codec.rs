@@ -6,12 +6,12 @@ use demi_protocol::acp::{
     ToolCallStatus,
 };
 use demi_protocol::agent::RunStatus;
-use demi_protocol::event::AgentEvent;
+use demi_protocol::event::{AgentEvent, QueuedMessage, WidgetPlacement};
 use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
-use demi_protocol::meta::DemiMeta;
+use demi_protocol::meta::{DemiMeta, Origin};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -795,7 +795,8 @@ fn notify_status_and_widget_requests() {
         ev[3],
         AgentEvent::Widget {
             key: "todo".into(),
-            lines: Some(vec!["a".into(), "b".into()])
+            lines: Some(vec!["a".into(), "b".into()]),
+            placement: WidgetPlacement::AboveEditor,
         }
     );
     assert_eq!(ev.len(), 4);
@@ -1304,4 +1305,60 @@ fn oversized_records_skip_agent_end_and_warn_otherwise() {
         "{desc}"
     );
     assert!(desc.len() < 300, "bounded: {}", desc.len());
+}
+
+#[test]
+fn queue_updates_carry_demi_origins_and_widgets_their_placement() {
+    let mut c = codec();
+    for prompt in [
+        r#"{"type":"prompt","id":"d1","message":"owner steer","streamingBehavior":"steer","_meta":{"demi":{"origin":"human"}}}"#,
+        r#"{"type":"prompt","id":"d2","message":"worker result","streamingBehavior":"followUp","_meta":{"demi":{"origin":"demi"}}}"#,
+    ] {
+        c.decode_input(prompt.as_bytes(), Timestamp(1));
+    }
+    let ev = feed(
+        &mut c,
+        &[
+            json!({"type":"queue_update","steering":["owner steer"],"followUp":["worker result","typed in pi"]}),
+            json!({"type":"extension_ui_request","id":"u1","method":"setWidget","widgetKey":"plan",
+                "widgetLines":["step 1"],"widgetPlacement":"belowEditor"}),
+        ],
+    );
+    assert_eq!(
+        ev[0],
+        AgentEvent::Queue(vec![
+            QueuedMessage {
+                text: "owner steer".into(),
+                follow_up: false,
+                origin: Some(Origin::Human)
+            },
+            QueuedMessage {
+                text: "worker result".into(),
+                follow_up: true,
+                origin: Some(Origin::Demi)
+            },
+            QueuedMessage {
+                text: "typed in pi".into(),
+                follow_up: true,
+                origin: None
+            },
+        ])
+    );
+    assert_eq!(
+        ev[1],
+        AgentEvent::Widget {
+            key: "plan".into(),
+            lines: Some(vec!["step 1".into()]),
+            placement: WidgetPlacement::BelowEditor,
+        }
+    );
+}
+
+#[test]
+fn dequeue_clears_the_queue_without_aborting() {
+    let mut c = codec();
+    let lines = c.encode(&AgentCommand::Dequeue).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let sent: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(sent["type"], "clear_queue");
 }

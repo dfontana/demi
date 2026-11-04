@@ -10,6 +10,12 @@ None.
 
 ## Decisions
 
+### Round 10 (2026-11-03: after the M2-14 run)
+
+- `/vibe` is let go: it was a prototype branch, never used; it is no longer an exit criterion. M2 exits when the owner adopts the director workflow → §13.
+- Build Pi extension status lines/widgets (M2-16) and Pi-style queued messages with alt+up dequeue (M2-17) in M2. `!` shell commands are out of scope. Readline-style ctrl keys in the input are not wanted (the owner doesn't use Helix ctrl bindings).
+- M3 gains `@` file completion (a Rust crate for fast walking/fuzzy matching; `~` and `..`). Conflict surfacing and git-only repos move to Later → §13.
+
 ### Round 9 (2026-11-01: M2 recovery and final review)
 
 - Q43 · Keep the global director exempt from `[limits] max_running`: it never queues or holds a worker slot and remains reachable when workers fill capacity. → §11.

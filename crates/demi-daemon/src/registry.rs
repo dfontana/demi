@@ -3,16 +3,17 @@
 //! rebuildable metadata. An unknown schema version is renamed aside, never
 //! migrated and never deleted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use demi_protocol::agent::{
-    AgentRow, AutoPark, Diffstat, HarnessId, LastActivity, Lifecycle, Role, RunStatus, SessionRef,
-    SpawnSpec, UsageSnapshot,
+    AgentRow, AutoPark, Diffstat, ExtensionWidget, HarnessId, LastActivity, Lifecycle, Role,
+    RunStatus, SessionRef, SpawnSpec, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
 use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
+use demi_protocol::event::{AgentEvent, QueuedMessage};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
@@ -175,9 +176,20 @@ pub struct WorkspaceRecord {
 
 pub struct Registry {
     conn: Mutex<Connection>,
-    /// The model and thinking level each live harness last reported. Shown
-    /// in rows instead of the launch selection; never persisted or inherited.
-    reported: Mutex<HashMap<AgentId, Reported>>,
+    /// What each harness process last reported: shown in rows, never
+    /// persisted or inherited.
+    live: Mutex<HashMap<AgentId, Live>>,
+}
+
+/// One harness process's display state. The model/thinking report outlives
+/// the process (a parked row shows what it last ran); extension UI and the
+/// queue end with it.
+#[derive(Debug, Clone, Default)]
+struct Live {
+    reported: Option<Reported>,
+    status: BTreeMap<String, String>,
+    widgets: BTreeMap<String, ExtensionWidget>,
+    queued: Vec<QueuedMessage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -229,7 +241,7 @@ impl Registry {
         }
         Ok(Registry {
             conn: Mutex::new(conn),
-            reported: Mutex::default(),
+            live: Mutex::default(),
         })
     }
 
@@ -693,13 +705,62 @@ impl Registry {
 
     /// Record what the harness says it is using; returns whether it changed.
     pub fn set_reported(&self, id: &AgentId, reported: Reported) -> bool {
-        let mut map = self.reported.lock().unwrap();
-        map.insert(id.clone(), reported.clone()) != Some(reported)
+        let mut map = self.live.lock().unwrap();
+        let live = map.entry(id.clone()).or_default();
+        live.reported.replace(reported.clone()) != Some(reported)
     }
 
-    /// Forget the last report; a new launch reports afresh.
-    pub fn clear_reported(&self, id: &AgentId) {
-        self.reported.lock().unwrap().remove(id);
+    /// Apply an extension status/widget or queue event; returns whether the
+    /// row changed.
+    pub fn apply_live_event(&self, id: &AgentId, event: &AgentEvent) -> bool {
+        let mut map = self.live.lock().unwrap();
+        let live = map.entry(id.clone()).or_default();
+        match event {
+            AgentEvent::StatusLine { key, text } => match text {
+                Some(text) => live.status.insert(key.clone(), text.clone()).as_ref() != Some(text),
+                None => live.status.remove(key).is_some(),
+            },
+            AgentEvent::Widget {
+                key,
+                lines,
+                placement,
+            } => match lines {
+                Some(lines) => {
+                    let widget = ExtensionWidget {
+                        key: key.clone(),
+                        lines: lines.clone(),
+                        placement: *placement,
+                    };
+                    live.widgets.insert(key.clone(), widget.clone()) != Some(widget)
+                }
+                None => live.widgets.remove(key).is_some(),
+            },
+            AgentEvent::Queue(queued) => {
+                let changed = live.queued != *queued;
+                live.queued = queued.clone();
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// A new launch reports afresh.
+    pub fn clear_live(&self, id: &AgentId) {
+        self.live.lock().unwrap().remove(id);
+    }
+
+    /// The harness process ended: its extension UI and queue went with it.
+    pub fn end_live_process(&self, id: &AgentId) -> bool {
+        let mut map = self.live.lock().unwrap();
+        let Some(live) = map.get_mut(id) else {
+            return false;
+        };
+        let changed =
+            !live.status.is_empty() || !live.widgets.is_empty() || !live.queued.is_empty();
+        live.status.clear();
+        live.widgets.clear();
+        live.queued.clear();
+        changed
     }
 
     pub fn set_usage(&self, id: &AgentId, u: &UsageSnapshot) -> Result<()> {
@@ -1087,7 +1148,14 @@ impl Registry {
                 |r| r.get(0),
             )
         })?;
-        let reported = self.reported.lock().unwrap().get(&a.id).cloned();
+        let live = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&a.id)
+            .cloned()
+            .unwrap_or_default();
+        let reported = live.reported;
         let diffstat = a
             .workspace_id
             .as_ref()
@@ -1123,6 +1191,9 @@ impl Registry {
                 _ => None,
             },
             diffstat,
+            extension_status: live.status,
+            widgets: live.widgets.into_values().collect(),
+            queued: live.queued,
         })
     }
 }

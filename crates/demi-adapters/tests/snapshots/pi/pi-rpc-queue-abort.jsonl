@@ -1,7 +1,9 @@
+{"event":{"type":"queue","data":[{"text":"Idle steer: reply with exactly: S1","followUp":false}]}}
 {"response":{"id":"r1","command":"steer","success":true}}
 {"response":{"id":"r2","command":"get_state","success":true}}
 {"response":{"id":"r3","command":"get_state","success":true}}
 {"response":{"id":"r4","command":"get_state","success":true}}
+{"event":{"type":"queue","data":[{"text":"Idle steer: reply with exactly: S1","followUp":false},{"text":"Idle follow-up: reply with exactly: F1","followUp":true}]}}
 {"response":{"id":"r5","command":"follow_up","success":true}}
 {"response":{"id":"r6","command":"get_state","success":true}}
 {"response":{"id":"r7","command":"get_state","success":true}}
@@ -10,9 +12,11 @@
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"consumed":"r9"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P1"},"messageId":"L1u1"}}}
+{"event":{"type":"queue","data":[{"text":"Idle follow-up: reply with exactly: F1","followUp":true}]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle steer: reply with exactly: S1"},"messageId":"L1u2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m3"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"L1m3"}}}
+{"event":{"type":"queue","data":[]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle follow-up: reply with exactly: F1"},"messageId":"L1u4"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m5"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"L1m5"}}}
@@ -36,9 +40,13 @@
 {"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"notice","severity":"warning","title":"pi rejected prompt","description":"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."}}}
 {"response":{"id":"r12","command":"prompt","success":false}}
+{"event":{"type":"queue","data":[{"text":"Reply: X","followUp":false}]}}
 {"response":{"id":"r13","command":"prompt","success":true}}
+{"event":{"type":"queue","data":[{"text":"Reply: X","followUp":false},{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true}]}}
 {"response":{"id":"r14","command":"prompt","success":true}}
+{"event":{"type":"queue","data":[{"text":"Reply: X","followUp":false},{"text":"Steer: after the tool finishes, also say S2.","followUp":false},{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true}]}}
 {"response":{"id":"r15","command":"steer","success":true}}
+{"event":{"type":"queue","data":[{"text":"Reply: X","followUp":false},{"text":"Steer: after the tool finishes, also say S2.","followUp":false},{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true},{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"response":{"id":"r16","command":"follow_up","success":true}}
 {"response":{"id":"r17","command":"get_state","success":true}}
 {"event":{"type":"usage","data":{"input":6838,"output":45,"cacheRead":2048,"cacheWrite":0,"costUsd":0.0007267800000000001,"context":{"used":2290,"window":272000,"percent":0.841911792755127},"model":"openai-codex/gpt-6-luna","at":14033}}}
@@ -46,9 +54,11 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"event":{"type":"queue","data":[{"text":"Steer: after the tool finishes, also say S2.","followUp":false},{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true},{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"consumed":"r13"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply: X"},"messageId":"L1u10"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"X"},"messageId":"L1m11"}}}
+{"event":{"type":"queue","data":[{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true},{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Steer: after the tool finishes, also say S2."},"messageId":"L1u12"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","title":"bash","name":"bash","kind":"execute"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
@@ -59,10 +69,12 @@
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m14"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m14"}}}
+{"event":{"type":"queue","data":[{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"consumed":"r14"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Queued follow-up via prompt: reply with exactly: F2"},"messageId":"L1u15"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m16"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m16"}}}
+{"event":{"type":"queue","data":[]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Follow-up: reply with exactly: F3"},"messageId":"L1u17"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m18"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"3"},"messageId":"L1m18"}}}
@@ -78,8 +90,11 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
 {"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"event":{"type":"queue","data":[{"text":"Steer to be cleared","followUp":false}]}}
 {"response":{"id":"r21","command":"steer","success":true}}
+{"event":{"type":"queue","data":[{"text":"Steer to be cleared","followUp":false},{"text":"Follow-up to be cleared","followUp":true}]}}
 {"response":{"id":"r22","command":"follow_up","success":true}}
+{"event":{"type":"queue","data":[]}}
 {"response":{"id":"r23","command":"clear_queue","success":true}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
@@ -94,6 +109,7 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","kind":"execute","status":"pending","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","kind":"execute","status":"in_progress","title":"bash: sleep 8; echo slept","locations":[],"rawInput":{"command":"sleep 8; echo slept","timeout":null}}}}
 {"event":{"type":"status","data":{"status":"tool","detail":"bash"}}}
+{"event":{"type":"queue","data":[{"text":"Surviving follow-up: reply with exactly: F4","followUp":true}]}}
 {"response":{"id":"r26","command":"follow_up","success":true}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}

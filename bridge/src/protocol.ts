@@ -198,6 +198,12 @@ export interface AgentRow {
   subagentsRunning: number;
   lastActivity?: LastActivity | null;
   diffstat?: Diffstat | null;
+  /** The live harness's extension status entries (Pi `setStatus`), by key. */
+  extensionStatus?: { [key: string]: string };
+  /** The live harness's extension widgets (Pi `setWidget`), by key. */
+  widgets?: ExtensionWidget[];
+  /** Messages waiting in the live harness's queue, in run order. */
+  queued?: QueuedMessage[];
 }
 
 /** Process-level state, owned by demid. */
@@ -279,6 +285,32 @@ export interface Diffstat {
   removed: number;
 }
 
+export interface ExtensionWidget {
+  key: string;
+  lines: string[];
+  placement: WidgetPlacement;
+}
+
+/** Where an extension widget sits relative to the input. */
+export type WidgetPlacement =
+  | "above_editor"
+  | "below_editor";
+
+/** A message waiting in the harness's queue for the running turn. */
+export interface QueuedMessage {
+  text: string;
+  /**
+   * Runs after the whole task (Pi follow-up) rather than after the
+   * current response (steering).
+   */
+  followUp: boolean;
+  /**
+   * Who queued it, when Demi sent it; Demi's own pushes never return to
+   * the owner's draft.
+   */
+  origin?: Origin | null;
+}
+
 /** An event as delivered to clients. */
 export interface EventEnvelope {
   agentId: AgentId;
@@ -317,13 +349,19 @@ export type AgentEvent =
   /** A Pi `setWidget` block; `None` clears it. */
   | {
     type: "widget";
-    data: { key: string; lines?: string[] | null };
+    data: {
+      key: string;
+      lines?: string[] | null;
+      placement?: WidgetPlacement;
+    };
   }
   /** A Pi `setStatus` entry; `None` clears it. */
   | {
     type: "status_line";
     data: { key: string; text?: string | null };
   }
+  /** The harness's whole pending queue after a change (Pi `queue_update`). */
+  | { type: "queue"; data: QueuedMessage[] }
   | { type: "interaction_open"; data: InteractionRequest }
   | {
     type: "interaction_close";

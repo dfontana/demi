@@ -2,6 +2,10 @@
 
 Context: after the M2-14 run the owner said "not yet" to retiring `/vibe` and asked what a Pi TUI user would miss in Demi's TUI, and what later milestones already cover. This is a read-only pass over Pi 1.4.0's docs (`docs/*.md` in the installed package) against Demi's design and code. It records findings for the owner to schedule; nothing here is a decision.
 
+## Owner decisions (2026-11-03, Round 10)
+
+#1 readline keys: not wanted. #2 extension status/widgets: built (M2-16). #3 `@` completion: M3. #4 `!` commands: out of scope. #5 queued messages and alt+up: built (M2-17). #6 profile picker: moot, profiles removed. #7 images: stays Later.
+
 ## Already fixed from the run
 
 Up-arrow recall (per agent, in memory), readable muted text on light themes, owner-dispatched workers top-level in the tree, `/` popup, `/model` + space picker, Shift+Tab thinking, click to focus, director header, Pi-reported model/thinking (STATUS "M2-14 run and follow-ups").

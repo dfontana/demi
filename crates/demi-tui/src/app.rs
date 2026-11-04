@@ -18,10 +18,11 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
 };
-use demi_protocol::event::{AgentEvent, EventEnvelope};
+use demi_protocol::event::{AgentEvent, EventEnvelope, WidgetPlacement};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
 use demi_render::TranscriptView;
 use ratatui::Terminal;
@@ -96,6 +97,8 @@ pub trait Host {
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
     /// Returns the queued messages the interrupt cleared (Default V).
     fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    /// Returns the queued messages taken back; the running turn continues.
+    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
     /// Park or kill; returns the agent's lifecycle afterwards, since stopping
     /// an agent that isn't running may change nothing.
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
@@ -1091,6 +1094,15 @@ impl App {
                 }
                 self.report(result.map(|()| "Inbox response accepted".into()));
             }
+            Completion::Dequeued { id, result } => {
+                self.mutation_pending = false;
+                let name = self.agent_name(&id);
+                let result = result.map(|cleared| self.restore_queue(&id, cleared));
+                self.report(result.map(|n| match n {
+                    0 => format!("Nothing of yours is queued for {name}"),
+                    n => format!("{n} queued message(s) returned to {name}'s draft"),
+                }));
+            }
             Completion::Interrupted { id, result } => {
                 self.mutation_pending = false;
                 let during_attach = std::mem::take(&mut self.interrupt_during_attach);
@@ -1434,13 +1446,13 @@ impl App {
             let draft = self.drafts.remove(id).unwrap_or_default();
             (draft.text, draft.revision)
         };
-        if !draft.is_empty() {
-            if !draft.ends_with('\n') {
-                draft.push('\n');
-            }
-            draft.push('\n');
+        // As in Pi: the queued messages first, then whatever was being typed.
+        let mut restored = cleared.join("\n\n");
+        if !draft.trim().is_empty() {
+            restored.push_str("\n\n");
+            restored.push_str(&draft);
         }
-        draft.push_str(&cleared.join("\n\n"));
+        draft = restored;
         let revision = revision + 1;
         if active {
             self.editor.set_text(&draft);
@@ -1478,6 +1490,21 @@ impl App {
         }
         if self.picker.is_some() {
             self.picker_key(key);
+            return None;
+        }
+        // Pi's alt+up: take the queued messages back into the draft; the
+        // running turn continues.
+        if key.modifiers == KeyModifiers::ALT
+            && key.code == CrosstermKeyCode::Up
+            && self.focus != Focus::Inbox
+        {
+            match self.selected.clone() {
+                Some(id) => {
+                    let status = format!("Taking back {}'s queued messages…", self.agent_name(&id));
+                    self.queue_lifecycle(Work::Dequeue(id), status);
+                }
+                None => self.status = "No focused agent".into(),
+            }
             return None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
@@ -2865,16 +2892,27 @@ impl App {
         }
         .desired_height(width, 5)
         .min(area.height.saturating_sub(4).max(3));
+        let (above, below) = around_input(&agent);
+        let above_height = (above.len() as u16).min(area.height / 3);
+        let below_height = (below.len() as u16).min(area.height / 4);
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(2),
                 Constraint::Min(2),
+                Constraint::Length(above_height),
                 Constraint::Length(editor_height),
+                Constraint::Length(below_height),
             ])
             .split(area);
         self.draw_agent_header(frame, parts[0], &agent);
         self.draw_transcript(frame, parts[1]);
+        // Like Pi: widgets and the queue sit above the input, the newest
+        // queued message nearest it; status entries and lower widgets below.
+        let skip = above.len().saturating_sub(above_height as usize);
+        frame.render_widget(Paragraph::new(above[skip..].to_vec()), parts[2]);
+        frame.render_widget(Paragraph::new(below), parts[4]);
+        let parts = [parts[0], parts[1], parts[3]];
         self.input_rect = parts[2];
         let view = EditorView {
             editor: &self.editor,
@@ -3796,6 +3834,83 @@ pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
         )
     });
     rows.into_iter().map(|r| r.id.clone()).collect()
+}
+
+/// Extension widgets, the queue and extension status entries, as Pi draws
+/// them around its input: (lines above, lines below).
+fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let widget_lines = |placement| {
+        agent
+            .widgets
+            .iter()
+            .filter(move |w| w.placement == placement)
+            .flat_map(|w| w.lines.iter().map(|l| Line::from(plain_text(l))))
+    };
+    let mut above: Vec<Line<'static>> = widget_lines(WidgetPlacement::AboveEditor).collect();
+    for queued in &agent.queued {
+        let kind = if queued.follow_up {
+            "Follow-up"
+        } else {
+            "Steering"
+        };
+        let by = if queued.origin == Some(Origin::Demi) {
+            " (Demi)"
+        } else {
+            ""
+        };
+        let text = plain_text(queued.text.lines().next().unwrap_or_default());
+        above.push(Line::styled(format!("{kind}{by}: {text}"), MUTED));
+    }
+    if agent.queued.iter().any(|q| q.origin != Some(Origin::Demi)) {
+        above.push(Line::styled("↳ alt+↑ to edit all queued messages", MUTED));
+    }
+    let mut below: Vec<Line<'static>> = widget_lines(WidgetPlacement::BelowEditor).collect();
+    if !agent.extension_status.is_empty() {
+        let status = agent
+            .extension_status
+            .values()
+            .map(|text| plain_text(text))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        below.push(Line::styled(status, MUTED));
+    }
+    (above, below)
+}
+
+/// Extension text without terminal escapes or control characters; Demi
+/// draws with its own styles.
+fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // CSI `ESC [ … final` or OSC `ESC ] … BEL/ST`; else one char.
+                match chars.next() {
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn slash_parts(text: &str) -> Option<(&str, &str)> {

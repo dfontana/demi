@@ -132,19 +132,27 @@ fn interrupt_returns_cleared_queue_to_the_draft() {
         id: "agent-a".into(),
         result: Ok(vec!["third".into()]),
     });
-    assert_eq!(app.editor.text(), "my draft\n\nthird");
+    assert_eq!(
+        app.editor.text(),
+        "third\n\nmy draft\n",
+        "queued first, as in Pi"
+    );
     assert!(app.status.contains("1 queued message"), "{}", app.status);
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
         result: Ok(vec![]),
     });
-    assert_eq!(app.editor.text(), "my draft\n\nthird");
+    assert_eq!(
+        app.editor.text(),
+        "third\n\nmy draft\n",
+        "queued first, as in Pi"
+    );
     app.editor.set_text("keep trailing spaces  ");
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
         result: Ok(vec!["fourth".into()]),
     });
-    assert_eq!(app.editor.text(), "keep trailing spaces  \n\nfourth");
+    assert_eq!(app.editor.text(), "fourth\n\nkeep trailing spaces  ");
 }
 
 #[test]
@@ -189,7 +197,7 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     app.key(key('k'));
     app.sync_editor_agent();
     assert_eq!(app.selected, Some("w1".into()));
-    assert_eq!(app.editor.text(), "draft for w1\n\nqueued for w1");
+    assert_eq!(app.editor.text(), "queued for w1\n\ndraft for w1");
 }
 
 #[test]
@@ -481,6 +489,10 @@ impl Host for FakeHost {
     }
     fn interrupt(&mut self, _: &AgentId) -> Result<Vec<String>, String> {
         self.events.send("interrupt").unwrap();
+        Ok(Vec::new())
+    }
+    fn dequeue(&mut self, _: &AgentId) -> Result<Vec<String>, String> {
+        self.events.send("dequeue").unwrap();
         Ok(Vec::new())
     }
     fn stop(&mut self, _: &AgentId, mode: StopMode) -> Result<Lifecycle, String> {
@@ -2122,4 +2134,77 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
         "light themes render dark gray near-white"
     );
     assert!(cell.modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
+    let mut app = app();
+    app.agents[0] = serde_json::from_value(json!({"id":"agent-a","name":"agent-a","role":"worker",
+        "depth":0,"harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"thinking",
+        "openRequests":0,"subagentsRunning":0,
+        "extensionStatus":{"mcp":"\u{1b}[32m2 servers\u{1b}[0m","todo":"3 open"},
+        "widgets":[{"key":"plan","lines":["PLAN-ABOVE"],"placement":"above_editor"},
+                   {"key":"tips","lines":["TIP-BELOW"],"placement":"below_editor"}],
+        "queued":[{"text":"steer me","followUp":false,"origin":"human"},
+                  {"text":"result text\nsecond line","followUp":true,"origin":"demi"}]}))
+    .unwrap();
+    let rendered = screen(&mut app, 120, 30);
+    let row = |needle: &str| {
+        rendered
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {rendered}"))
+    };
+    assert!(row("PLAN-ABOVE") < row("Steering: steer me"));
+    assert!(row("Steering: steer me") < row("Follow-up (Demi): result text"));
+    assert!(
+        !rendered.contains("second line"),
+        "one line per queued message"
+    );
+    assert!(row("alt+↑ to edit all queued messages") < row("TIP-BELOW"));
+    assert!(row("TIP-BELOW") < row("2 servers · 3 open"), "{rendered}");
+    assert!(!rendered.contains("[32m"), "escapes stripped: {rendered}");
+}
+
+#[test]
+fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("typing");
+    app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Dequeue(id)) if id == AgentId::from("agent-a"))
+    );
+    app.complete(Completion::Dequeued {
+        id: "agent-a".into(),
+        result: Ok(vec!["one".into(), "two".into()]),
+    });
+    assert_eq!(app.editor.text(), "one\n\ntwo\n\ntyping");
+    assert!(app.status.contains("2 queued message(s)"), "{}", app.status);
+
+    app.focus = Focus::Tree;
+    app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Dequeue(_))),
+        "works from the tree too"
+    );
+    app.complete(Completion::Dequeued {
+        id: "agent-a".into(),
+        result: Ok(vec![]),
+    });
+    assert!(
+        app.status.contains("Nothing of yours is queued"),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn extension_text_drops_terminal_escapes_and_controls() {
+    assert_eq!(plain_text("\u{1b}[1;32mok\u{1b}[0m\tdone"), "ok done");
+    assert_eq!(
+        plain_text("\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\"),
+        "link"
+    );
+    assert_eq!(plain_text("bell\u{7}"), "bell");
 }

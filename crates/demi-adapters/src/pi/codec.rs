@@ -18,7 +18,7 @@ use demi_protocol::acp::{
     ToolCallUpdateFields,
 };
 use demi_protocol::agent::{ContextUsage, RunStatus, UsageSnapshot};
-use demi_protocol::event::AgentEvent;
+use demi_protocol::event::{AgentEvent, QueuedMessage, WidgetPlacement};
 use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
@@ -651,13 +651,36 @@ impl PiCodec {
                 }
                 self.response(r, at, out);
             }
-            // Known records with nothing to show: run/turn edges, queue echoes
-            // (an interrupt returns the queue from clear_queue's response,
-            // `Output::QueueCleared`), config changes.
+            // The whole current queue, shown above the input. Texts Demi
+            // queued carry their origin so its own pushes are labelled.
+            "queue_update" => {
+                let mut used = HashSet::new();
+                let mut queued = Vec::new();
+                for (key, follow_up) in [("steering", false), ("followUp", true)] {
+                    for text in r[key].as_array().into_iter().flatten() {
+                        let Some(text) = text.as_str() else { continue };
+                        let origin = self
+                            .prompt_origins
+                            .iter()
+                            .enumerate()
+                            .find(|(i, p)| p.text == text && !used.contains(i))
+                            .and_then(|(i, p)| {
+                                used.insert(i);
+                                p.origin
+                            });
+                        queued.push(QueuedMessage {
+                            text: text.to_owned(),
+                            follow_up,
+                            origin,
+                        });
+                    }
+                }
+                Self::event(out, AgentEvent::Queue(queued));
+            }
+            // Known records with nothing to show: run/turn edges, config changes.
             "turn_start"
             | "turn_end"
             | "agent_end"
-            | "queue_update"
             | "thinking_level_changed"
             | "entry_appended"
             | "bash_execution_update"
@@ -967,7 +990,19 @@ impl PiCodec {
                         .map(|l| l.as_str().unwrap_or_default().to_owned())
                         .collect()
                 });
-                return Self::event(out, AgentEvent::Widget { key, lines });
+                let placement = if s("widgetPlacement") == Some("belowEditor") {
+                    WidgetPlacement::BelowEditor
+                } else {
+                    WidgetPlacement::AboveEditor
+                };
+                return Self::event(
+                    out,
+                    AgentEvent::Widget {
+                        key,
+                        lines,
+                        placement,
+                    },
+                );
             }
             // Terminal title and input-box prefill have no Demi surface.
             "setTitle" | "set_editor_text" => return,
@@ -1141,6 +1176,9 @@ impl PiCodec {
                 v.push(line(json!({"id": a, "type": "clear_queue"})));
                 v.push(line(json!({"id": b, "type": "abort"})));
                 v
+            }
+            AgentCommand::Dequeue => {
+                vec![line(json!({"id": self.next_id(), "type": "clear_queue"}))]
             }
             AgentCommand::Compact { instructions } => {
                 let id = self.next_id();
