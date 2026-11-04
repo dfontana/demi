@@ -8,6 +8,10 @@ M1's owner Linux dogfood passed against Pi 1.4.0 and zmx 0.8.1. macOS remains ow
 
 Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original review fixes merged in `xzqqytkr`; cross-feature fixes merged in `vzmvtzkr`; final corrections in `xtolsozm`. No original workspaces/revisions were discarded.
 
+## Profiles removed (2026-11-03, owner decision)
+
+- Named profiles (Pi agent files, `--profile`, the bridge `dispatch` `profile`, `profiles.list`, `SpawnSpec.profile`) are gone; dispatch passes model/thinking/tools/MCP/workspace directly. Launch fields still resolve explicit dispatch → parent's persisted selection → config → harness default (Q44); the config section is now `[defaults]` (no legacy alias: an old `[profiles.defaults]` table is silently ignored, so move its keys). Demi no longer passes `--append-system-prompt`, so Pi discovers `APPEND_SYSTEM.md` itself. Validation (Rust 1.96.1, offline/locked, target `target-noprofiles`): fmt and clippy `-D warnings` passed; `cargo test --workspace --locked --no-fail-fast` **492 passed, 0 failed, 0 ignored** (44 binaries); Node bridge tests 12 passed; strict TypeScript passed. Fake harness only; Pi's own `APPEND_SYSTEM.md` discovery under Demi launches is not live-verified. **Next:** owner moves any `[profiles.defaults]` keys in `~/.config/demi/config.toml` to `[defaults]`, reinstalls and restarts demid.
+
 ## Finished in this recovery
 
 - Native `dispatch` accepts `base` for isolated workspaces (implies isolated; refuses shared/join combinations). Root-base errors and director guidance name the native argument as well as CLI `--base`.
@@ -16,15 +20,15 @@ Recovered history: integrations `knxlrptl`, `mlwsuvky`, `vxssyvkr`; original rev
 - Delayed slash catalogs preserve edited drafts but clear stale loading hints after an agent switch and do not replace an unrelated later status.
 - Reconciled contradictory review/capacity/precedence docs, recovered the M2-04/13 fix re-reviews, and made the live checklist's MCP deployment and observable fields accurate. The owner confirmed Q43/Q44 during this recovery: keep director capacity exemption and switched model/thinking inheritance; no code change was needed.
 
-Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queued result/request delivery and owner-only returned drafts; natural answer shapes; request reoffer on director replacement; error text and retry backoff; director capacity exemption; profile trust/agent-directory/YAML semantics; persistent model/thinking controls and safe early slash input.
+Earlier reviewed fixes remain: abortable native wait; consumption-confirmed queued result/request delivery and owner-only returned drafts; natural answer shapes; request reoffer on director replacement; error text and retry backoff; director capacity exemption; agent-directory semantics; persistent model/thinking controls and safe early slash input.
 
 ## M2-14 run and follow-ups
 
-- Passed with the owner: single shared director across two TUIs; three parallel workers (profile scout, two isolated writers with `base: "main"` where `trunk()` is root), third queued at `max_running = 2` until idle park freed a slot; results pushed unprompted; a worker question routed to the director, answered by the owner from the inbox, the director's late answer refused as already answered; profile `scout` + `--mcp echo` loadout (tools and MCP server as intended); `/` commands, `/model` picker, `/thinking`, Shift+Tab, busy `/compact` refusal, child inheriting the switched model/thinking; auto-park and send-to-relaunch on the same session; `demi director new` refusal while busy and replacement with children moved.
+- Passed with the owner: single shared director across two TUIs; three parallel workers (a read-only scout, two isolated writers with `base: "main"` where `trunk()` is root), third queued at `max_running = 2` until idle park freed a slot; results pushed unprompted; a worker question routed to the director, answered by the owner from the inbox, the director's late answer refused as already answered; a `scout` + `--mcp echo` loadout (tools and MCP server as intended); `/` commands, `/model` picker, `/thinking`, Shift+Tab, busy `/compact` refusal, child inheriting the switched model/thinking; auto-park and send-to-relaunch on the same session; `demi director new` refusal while busy and replacement with children moved.
 - Not run: step 8 (desktop notification / kitty title badge), owner unavailable. Desktop backends stay unverified.
 - Fixed during the run (`unzkkutq`, owner feedback after step 1, then an independent review's P1/P2s): director header without cwd/workspace/diff; rows show Pi's reported model/thinking (`get_state` at launch, restore and configure; display-only); `/` popup with exact-first matching and no guessing; `/model`/`/thinking` + space opens the picker (typing an argument straight through still applies it); Shift+Tab cycles thinking (no longer reverse pane cycling); click to focus panes, never through overlays.
 - Fixed after the run (`slqozquq`): workers the owner dispatched are top-level in the tree, not indented as if under the director (indent follows drawn nesting, not dispatch depth); muted text and idle borders use the dimmed theme foreground instead of ANSI dark gray, which was near-white on the owner's light theme; Up on an empty input recalls messages sent to that agent this TUI session (Down steps back; in-memory only).
-- **Owner "not yet" (2026-11-01), resolved 2026-11-03 (Round 10):** `/vibe` let go; profiles removed; M2-16 extension status/widgets and M2-17 queued messages + alt+up built; `!` commands out of scope; `@` completion added to M3. Originally: revisit Pi profiles like `scout` (owner to discuss); the Pi-UX scoping pass in [PI-UX-GAPS](docs/PI-UX-GAPS.md), for the owner to schedule. The `/vibe` decision is open again after that.
+- **Owner "not yet" (2026-11-01), resolved 2026-11-03 (Round 10):** `/vibe` let go; profiles removed; M2-16 extension status/widgets and M2-17 queued messages + alt+up built; `!` commands out of scope; `@` completion added to M3. Originally: the Pi-UX scoping pass in [PI-UX-GAPS](docs/PI-UX-GAPS.md), for the owner to schedule. The `/vibe` decision is open again after that.
 
 ## Validation and independent review
 
@@ -45,7 +49,7 @@ Independent final reports:
 - `pi-m2-readiness.md`: recovered per-ticket evidence map, including successful original M2-04/13 fix re-reviews.
 - `pi-final-review/report.md`: original final findings closed; reproduced the additional nested-base P2.
 - `pi-final-journey/report.md`: actual native-tool/daemon journey (24 checks), real edited-draft PTY (21), switched-agent PTY (16), and interrupt/restart delivery probes passed with documented outcomes.
-- `pi-nested-review/report.md`: nested-base P2 independently closed through 11 actual native dispatches and file/commit checks, including explicit-base and profile/shared/join controls.
+- `pi-nested-review/report.md`: nested-base P2 independently closed through 11 actual native dispatches and file/commit checks, including explicit-base and shared/join controls.
 - `pi-type-review.md`: final type corrections reviewed; strict TS and direct-source checks passed.
 
 Historical reports remain under `session/`, `review-final/`, `rereview/`, `rereview2/`. The prior 481-test baseline is evidenced by `/home/koss/.claude/jobs/53107344/tmp/validate-merge2.log`; it is not the final 487-test run.
@@ -57,7 +61,7 @@ No new live Pi/provider/MCP/network/credentials, owner sessions/state, real desk
 - Ctrl+C can clear a queued result only for it to be re-pushed and immediately start another director turn. Delivery is at-least-once: daemon restart while Pi still holds a follow-up can duplicate the stable worker/turn or request id, not just a consumption-to-mark crash.
 - Queued-push consumption uses exact prompt text. A rewriting extension leaves it pending until the launch ends, then it is re-pushed.
 - Model/thinking changes inside attached Pi are not read back; the next headless launch uses Demi's persisted flags. Switch from Demi's input to keep it.
-- Profile bodies are re-read on launch; scalar choices persist at dispatch or successful configure. Desktop backends and all macOS behavior remain unverified.
+- Launch choices persist at dispatch or successful configure. Desktop backends and all macOS behavior remain unverified.
 - The reviewed external MCP flag is deployed on 2026-11-01: `~/code/pi-extensions` local `master` at `uprqvysv`, the checkout Pi loads (not pushed). Pi processes started before then keep the old extension until relaunched.
 
 ## Next action

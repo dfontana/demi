@@ -19,7 +19,7 @@ Up-arrow recall (per agent, in memory), readable muted text on light themes, own
 | 3 | `@` file mention / Tab path completion | usage.md | Missing | Fuzzy file picker rooted at the agent's cwd, inserting the path | medium |
 | 4 | `!` / `!!` shell commands | usage.md | Refused as attach-only | Pi RPC `bash` (`excludeFromContext` for `!!`), render as an execute row; Pi runs it, so Demi stays a dispatcher | medium |
 | 5 | See queued messages; dequeue without interrupting (alt+up) | usage.md | Only Ctrl+C returns the queue to the draft | Queued strip above the input; dequeue via Pi `clear_queue` | cheap–medium |
-| 6 | Dispatch / profile picker in the TUI | (Demi §10/§12 planned key `p`) | CLI and director only | Leader `p`: pick a profile, type a task, dispatch | medium |
+| 6 | Dispatch from the TUI | — | CLI and director only | A leader key: type a task and optional model/tools/MCP, dispatch | medium |
 | 7 | Image paste and display | usage.md | `[image]` placeholder | Already **Later** | medium–high |
 
 Lower value: expand-all tools / global thinking toggle, JSONL export, a `cycle_model` key, extension `set_editor_text` prefill, jump to previous/next prompt, persisting input history across TUI restarts. Unverified: whether terminal text selection still works while Demi captures the mouse.

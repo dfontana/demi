@@ -142,9 +142,6 @@
     "deliveryAckParams": {
       "$ref": "#/$defs/DeliveryAckParams"
     },
-    "profilesList": {
-      "$ref": "#/$defs/ProfilesList"
-    },
     "mcpCatalogParams": {
       "$ref": "#/$defs/McpCatalogParams"
     },
@@ -238,7 +235,6 @@
     "delivery",
     "deliveriesClaim",
     "deliveryAckParams",
-    "profilesList",
     "mcpCatalogParams",
     "mcpCatalogEntry",
     "agentCommand",
@@ -577,12 +573,6 @@
             }
           ]
         },
-        "profile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "harness": {
           "anyOf": [
             {
@@ -606,7 +596,7 @@
           ]
         },
         "tools": {
-          "description": "Optional Pi `--tools` selection, normally resolved from a profile.",
+          "description": "Optional Pi `--tools` selection.",
           "type": [
             "string",
             "null"
@@ -785,7 +775,7 @@
       "type": "string"
     },
     "McpSel": {
-      "description": "MCP server selection (DESIGN §10). Resolution: dispatch, then profile,\nthen `Inherit` (owner, default J).",
+      "description": "MCP server selection (DESIGN §10). Resolution: dispatch, then the\ncaller's selection, then config, then `Inherit` (owner, default J).",
       "oneOf": [
         {
           "type": "object",
@@ -5933,135 +5923,6 @@
       },
       "required": [
         "ids"
-      ]
-    },
-    "ProfilesList": {
-      "description": "`profiles.list` result.",
-      "type": "object",
-      "properties": {
-        "profiles": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ProfileSummary"
-          }
-        },
-        "errors": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ProfileError"
-          }
-        }
-      },
-      "required": [
-        "profiles"
-      ]
-    },
-    "ProfileSummary": {
-      "description": "One profile from `~/.pi/agent/agents/*.md`, as read. Absent keys are\nabsent here; resolution against dispatch, director and config defaults\nhappens at dispatch.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "description": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "source": {
-          "description": "The file it came from.",
-          "type": "string"
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tools": {
-          "description": "Pi's `--tools` allowlist.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "harness": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/HarnessId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "workspace": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProfileWorkspace"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "mcp": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/McpSel"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "name",
-        "source"
-      ]
-    },
-    "ProfileWorkspace": {
-      "description": "A profile's `workspace` key.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "isolated",
-            "shared"
-          ]
-        },
-        {
-          "description": "The dispatching agent's workspace.",
-          "type": "string",
-          "const": "inherit"
-        }
-      ]
-    },
-    "ProfileError": {
-      "description": "A profile file that could not be read; reported, not fatal.",
-      "type": "object",
-      "properties": {
-        "source": {
-          "type": "string"
-        },
-        "message": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "source",
-        "message"
       ]
     },
     "McpCatalogParams": {

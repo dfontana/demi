@@ -2,7 +2,7 @@
 
 A thin Pi extension embedded by `demi-adapters` under XDG data as `demi/bridge/<sha256>/`. Only Demi launches pass `--extension`; plain Pi and `~/.pi` are untouched. Eight native tools (`dispatch`, `send`, `agents`, `stop`, `wait`, `result`, `inbox`, `answer`) use the lifecycle-scoped daemon RPC client. No agent loop or provider client is added.
 
-All eight sources (`index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts`, `delivery.ts`, `requests.ts`, `director-prompt.ts`, `environment.ts`) are hashed, installed and verified together. Pi supplies its extension API and TypeBox; runtime code uses Node built-ins and relative sources, with no npm dependencies. For `DEMI_ROLE=director`, a structured system-prompt section adds guidance while preserving owner/profile addenda.
+All eight sources (`index.ts`, `client.ts`, generated `protocol.ts`, `tools.ts`, `delivery.ts`, `requests.ts`, `director-prompt.ts`, `environment.ts`) are hashed, installed and verified together. Pi supplies its extension API and TypeBox; runtime code uses Node built-ins and relative sources, with no npm dependencies. For `DEMI_ROLE=director`, a structured system-prompt section adds guidance alongside the owner's `APPEND_SYSTEM.md`, which Pi discovers itself.
 
 Dispatch queues at capacity; `no_queue: true` requests refusal. Already-queued sends cannot bypass admission. Rows show explicit parent ids. MCP names/inherit/none selections are forwarded; dispatch snapshots the generic `Symbol.for("pi-extensions.subagent.environment-providers.v1")` registry without importing the MCP extension. The daemon persists those values for relaunch/attach and masks stale daemon-startup MCP state.
 

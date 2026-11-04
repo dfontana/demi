@@ -910,53 +910,29 @@ fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) 
 }
 
 #[test]
-fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
+fn dispatch_options_and_config_defaults_reach_every_launch() {
     let mut world = World::new();
-    let agent_dir = world.path("home/.pi/agent");
-    fs::create_dir_all(agent_dir.join("agents")).unwrap();
-    fs::write(
-        agent_dir.join("agents/implementer.md"),
-        "---\nname: implementer\ndescription: Writes code\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\nharness: pi\nworkspace: shared\nmcp: [linear]\n---\nProfile system addendum.",
-    )
-    .unwrap();
-    fs::write(agent_dir.join("agents/broken.md"), "not YAML frontmatter").unwrap();
-    fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner system addendum.").unwrap();
     fs::create_dir_all(world.path("home/config/demi")).unwrap();
     fs::write(
         world.path("home/config/demi/config.toml"),
-        "[profiles.defaults]\nmodel = 'provider/config-model'\nthinking = 'low'\ntools = ['read', 'bash']\n",
+        "[defaults]\nmodel = 'provider/config-model'\nthinking = 'high'\ntools = ['read', 'edit']\nmcp = ['linear']\n",
     )
     .unwrap();
     world.start();
     let mut client = world.client();
 
-    let listed = client.ok("profiles.list", json!({}));
-    assert_eq!(listed["profiles"].as_array().unwrap().len(), 1, "{listed}");
-    assert_eq!(listed["profiles"][0]["name"], "implementer");
-    assert_eq!(
-        listed["profiles"][0]["mcp"],
-        json!({"kind":"names", "names":["linear"]})
-    );
-    assert_eq!(listed["errors"].as_array().unwrap().len(), 1, "{listed}");
-    assert!(
-        listed["errors"][0]["source"]
-            .as_str()
-            .unwrap()
-            .ends_with("broken.md")
-    );
-
     let spawned = client.ok(
         "agents.spawn",
         json!({
             "task": "hello", "role": "worker", "cwd": world.path("work"),
-            "profile": "implementer", "model": "provider/dispatch-model"
+            "model": "provider/dispatch-model"
         }),
     );
     let id = spawned["id"].as_str().unwrap();
     let row = client.idle(id);
     assert_eq!(
         row["model"], "provider/dispatch-model",
-        "dispatch beats profile"
+        "dispatch beats config"
     );
 
     let manifest: Value =
@@ -976,9 +952,8 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
         "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
-    let prompt_path = arg("--append-system-prompt").to_owned();
-    let prompt = fs::read_to_string(&prompt_path).unwrap();
-    assert_eq!(prompt, "Owner system addendum.\n\nProfile system addendum.");
+    // Pi discovers the owner's APPEND_SYSTEM.md itself.
+    assert!(!argv.iter().any(|arg| arg == "--append-system-prompt"));
 
     client.ok("agents.stop", json!({"id": id, "mode": "park"}));
     client.ok("agents.resume", json!({"id": id}));
@@ -1000,47 +975,30 @@ fn profiles_list_and_real_profile_launch_use_temporary_pi_home() {
         "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
     );
     assert_eq!(arg("--mcp"), "linear");
-    assert_eq!(arg("--append-system-prompt"), prompt_path);
 }
 
 /// `PI_CODING_AGENT_DIR` follows Pi's `getAgentDir()`: a leading `~/` is
 /// HOME-relative and an empty value means the default. The one resolved root
-/// feeds profiles, the MCP catalog, the owner addendum and the launch env.
+/// feeds the MCP catalog and the launch env.
 #[test]
-fn pi_agent_dir_tilde_and_empty_follow_pi_for_profiles_catalog_and_launch_env() {
+fn pi_agent_dir_tilde_and_empty_follow_pi_for_catalog_and_launch_env() {
     for (value, root) in [("~/custom", "home/custom"), ("", "home/.pi/agent")] {
         let mut world = World::new();
         world
             .extra_env
             .push(("PI_CODING_AGENT_DIR".into(), value.into()));
         let agent_dir = world.path(root);
-        fs::create_dir_all(agent_dir.join("agents")).unwrap();
-        fs::write(
-            agent_dir.join("agents/scout.md"),
-            "---\nname: scout\n---\nScout addendum.",
-        )
-        .unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
         fs::write(
             agent_dir.join("mcp.json"),
             r#"{"mcpServers":{"global":{"command":"global-server"}}}"#,
         )
         .unwrap();
-        fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner addendum.").unwrap();
         // Record the agent directory each Pi launch receives, then run the fake.
         let script = r#"printf '%s\n' "$PI_CODING_AGENT_DIR" >> "$HOME/pi-agent-dirs"; exec "$0" fake-pi "$@""#;
         world.start_with_pi(json!(["sh", "-c", script, BIN]));
         let mut client = world.client();
 
-        let listed = client.ok("profiles.list", json!({}));
-        assert_eq!(
-            listed["profiles"].as_array().unwrap().len(),
-            1,
-            "{value:?}: {listed}"
-        );
-        assert_eq!(
-            listed["profiles"][0]["source"],
-            agent_dir.join("agents/scout.md").to_string_lossy().as_ref()
-        );
         let catalog = client.ok("mcp.catalog", json!({"cwd": world.path("work")}));
         assert_eq!(catalog[0]["name"], "global", "{value:?}: {catalog}");
         assert_eq!(
@@ -1050,7 +1008,7 @@ fn pi_agent_dir_tilde_and_empty_follow_pi_for_profiles_catalog_and_launch_env() 
 
         let spawned = client.ok(
             "agents.spawn",
-            json!({"task": "hello", "role": "worker", "cwd": world.path("work"), "profile": "scout"}),
+            json!({"task": "hello", "role": "worker", "cwd": world.path("work")}),
         );
         let id = spawned["id"].as_str().unwrap();
         client.idle(id);
@@ -1060,40 +1018,25 @@ fn pi_agent_dir_tilde_and_empty_follow_pi_for_profiles_catalog_and_launch_env() 
             [agent_dir.to_string_lossy().as_ref()],
             "{value:?}"
         );
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(world.agent_dir(id).join("launch.1.json")).unwrap())
-                .unwrap();
-        let argv = manifest["argv"].as_array().unwrap();
-        let prompt = argv
-            .windows(2)
-            .find(|pair| pair[0] == "--append-system-prompt")
-            .map(|pair| pair[1].as_str().unwrap().to_owned())
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(prompt).unwrap(),
-            "Owner addendum.\n\nScout addendum."
-        );
     }
 }
 
 #[test]
-fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
+fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
     for action in ["resume", "send"] {
         let mut w = World::new();
         let repo = w.repo("repo");
-        let profiles = w.path("home/.pi/agent/agents");
-        fs::create_dir_all(&profiles).unwrap();
-        fs::write(profiles.join("writer.md"), "---\nname: writer\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\nworkspace: isolated\n---\nWriter addendum.").unwrap();
         let config = w.path("home/config/demi/config.toml");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(&config, "[limits]\nmax_running = 1\nwriters_per_repo = 1\n[rate_limit]\npatterns = ['custom window']\n[profiles.defaults]\nmodel = 'provider/default-model'\n").unwrap();
+        fs::write(&config, "[limits]\nmax_running = 1\nwriters_per_repo = 1\n[rate_limit]\npatterns = ['custom window']\n[defaults]\nmodel = 'provider/default-model'\n").unwrap();
         let script = w.path("rate-limit.jsonl");
         fs::write(&script, "{\"error\":\"CUSTOM WINDOW reached\"}\n").unwrap();
         w.start();
         let mut c = w.client();
         let blocker = c.spawn(&repo, "block capacity");
         c.idle(&blocker);
-        let spec = json!({"role":"worker", "cwd":repo, "profile":"writer", "task":"original task",
+        let spec = json!({"role":"worker", "cwd":repo, "task":"original task",
+            "model":"provider/dispatch-model", "thinking":"high", "tools":"read,edit",
             "workspace":{"kind":"isolated","base":"@-"}, "env":{"DEMI_FAKE_SCRIPT":script}});
         let mut refused = spec.clone();
         refused["noQueue"] = json!(true);
@@ -1180,7 +1123,7 @@ fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
             .unwrap();
             let argv = manifest["argv"].as_array().unwrap();
             for (flag, expected) in [
-                ("--model", "provider/profile-model"),
+                ("--model", "provider/dispatch-model"),
                 ("--thinking", "high"),
                 (
                     "--tools",
@@ -1192,13 +1135,6 @@ fn profiled_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin() {
                     "{manifest}"
                 );
             }
-            let prompt = argv
-                .windows(2)
-                .find(|p| p[0] == "--append-system-prompt")
-                .unwrap()[1]
-                .as_str()
-                .unwrap();
-            assert_eq!(fs::read_to_string(prompt).unwrap(), "Writer addendum.");
         }
     }
 }
@@ -2545,7 +2481,6 @@ fn one_daemon_per_user_and_hello_comes_first() {
         1,
         "a successful hello fixes this connection's caller identity"
     );
-    assert_eq!(c.ok("profiles.list", json!({})), json!({"profiles": []}));
     let st = c.ok("daemon.status", json!({}));
     assert_eq!(st["agents"], 0);
     let mode = |p: &Path| {

@@ -64,15 +64,6 @@ impl Lease {
 
 /// The harness argv for `rec`, headless or for the interactive TUI.
 pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
-    let system_prompt_addenda = rec
-        .spec
-        .profile
-        .as_deref()
-        .map(|name| cfg.profiles.get(name).map(|profile| profile.system_prompt))
-        .transpose()?
-        .into_iter()
-        .filter(|prompt| !prompt.is_empty())
-        .collect::<Vec<_>>();
     cfg.harness.argv(&Launch {
         agent: &rec.id,
         session: &rec.session_ref,
@@ -80,9 +71,6 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
         thinking: rec.spec.thinking.as_deref(),
         tools: rec.spec.tools.as_deref(),
         mcp: rec.spec.mcp.as_ref(),
-        agent_dir: &cfg.pi_agent_dir,
-        cwd: &rec.cwd,
-        system_prompt_addenda: &system_prompt_addenda,
         headless,
     })
 }
@@ -99,7 +87,7 @@ pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<S
     }
     let snapshot = env.get(MCP_SNAPSHOT_ENV).cloned().unwrap_or_default();
     env.insert(MCP_SNAPSHOT_ENV.into(), snapshot);
-    // Keep Pi's own resource directory consistent with the profile files Demi
+    // Keep Pi's own resource directory consistent with the MCP catalog Demi
     // resolved, even when the configured override was relative to the daemon.
     env.insert(
         "PI_CODING_AGENT_DIR".into(),

@@ -76,8 +76,7 @@ pub struct Config {
     pub notify: demi_protocol::daemon::NotificationSettings,
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
-    pub profiles: crate::profiles::ProfileStore,
-    pub profile_defaults: crate::config::ProfileDefaults,
+    pub defaults: crate::config::Defaults,
     pub max_running: u32,
     pub writers_per_repo: u32,
     pub idle_park_minutes: u32,
@@ -106,8 +105,7 @@ impl Config {
         let idle_park_minutes = settings.parking.idle_minutes.get();
         let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
         let idle_park_after = configured_idle_park_after;
-        let pi_agent_dir = crate::profiles::agent_dir_from_env()?;
-        let profiles = crate::profiles::ProfileStore::new(pi_agent_dir.join("agents"));
+        let pi_agent_dir = crate::pi_agent_dir::agent_dir_from_env()?;
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
@@ -122,8 +120,7 @@ impl Config {
             notify: settings.notify,
             desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
-            profiles,
-            profile_defaults: settings.profile_defaults,
+            defaults: settings.defaults,
             max_running: settings.limits.max_running.get(),
             writers_per_repo: settings.limits.writers_per_repo.get(),
             idle_park_minutes,
@@ -384,7 +381,6 @@ impl Daemon {
             role: Role::Director,
             parent_id: None,
             origin: None,
-            profile: None,
             harness: None,
             model: None,
             thinking: None,
@@ -452,17 +448,7 @@ impl Daemon {
         spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
 
-        let profile = spec
-            .profile
-            .as_deref()
-            .map(|name| self.cfg.profiles.get(name))
-            .transpose()?;
-        resolve_profile_fields(
-            &mut spec,
-            profile.as_ref(),
-            parent.as_ref(),
-            &self.cfg.profile_defaults,
-        )?;
+        resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref()
             && !matches!(
                 thinking,
@@ -472,7 +458,7 @@ impl Daemon {
             return Err(format!("unsupported Pi thinking level `{thinking}`"));
         }
         if let Some(tools) = spec.tools.as_deref() {
-            crate::profiles::validate_tool_selection(tools)?;
+            validate_tool_selection(tools)?;
         }
 
         let harness = self.cfg.harness.id();
@@ -665,62 +651,51 @@ impl Daemon {
     }
 }
 
-fn resolve_profile_fields(
+/// Fill unset launch fields: explicit dispatch → the caller's persisted
+/// selection → `[defaults]` config → harness default (Q44, DESIGN §10).
+fn resolve_launch_fields(
     spec: &mut SpawnSpec,
-    profile: Option<&crate::profiles::LoadedProfile>,
     parent: Option<&AgentRecord>,
-    config: &crate::config::ProfileDefaults,
-) -> Result<()> {
-    let summary = profile.map(|profile| &profile.summary);
+    config: &crate::config::Defaults,
+) {
     if spec.model.is_none() {
-        spec.model = summary
-            .and_then(|profile| profile.model.clone())
-            .or_else(|| parent.and_then(|record| record.spec.model.clone()))
+        spec.model = parent
+            .and_then(|record| record.spec.model.clone())
             .or_else(|| config.model.clone());
     }
     if spec.thinking.is_none() {
-        spec.thinking = summary
-            .and_then(|profile| profile.thinking.clone())
-            .or_else(|| parent.and_then(|record| record.spec.thinking.clone()))
+        spec.thinking = parent
+            .and_then(|record| record.spec.thinking.clone())
             .or_else(|| config.thinking.clone());
     }
     if spec.tools.is_none() {
-        spec.tools = summary
-            .and_then(|profile| profile.tools.as_ref().map(|tools| tools.join(",")))
-            .or_else(|| parent.and_then(|record| record.spec.tools.clone()))
+        spec.tools = parent
+            .and_then(|record| record.spec.tools.clone())
             .or_else(|| config.tools.as_ref().map(|tools| tools.join(",")));
     }
     if spec.harness.is_none() {
-        spec.harness = summary
-            .and_then(|profile| profile.harness.clone())
-            .or_else(|| {
-                parent.map(|record| {
-                    record
-                        .spec
-                        .harness
-                        .clone()
-                        .unwrap_or_else(|| record.harness.clone())
-                })
+        spec.harness = parent
+            .map(|record| {
+                record
+                    .spec
+                    .harness
+                    .clone()
+                    .unwrap_or_else(|| record.harness.clone())
             })
             .or_else(|| config.harness.clone());
     }
     if spec.workspace.is_none() {
-        spec.workspace = summary
-            .and_then(|profile| profile.workspace)
-            .map(|workspace| workspace_request(workspace, parent))
-            // The director's shared data directory is not a workspace to
-            // inherit: its children fall through to the config default.
-            .or_else(|| {
-                parent
-                    .filter(|record| record.role != Role::Director)
-                    .and_then(|record| record.spec.workspace.as_ref())
-                    // A base belongs to the dispatch that selected it. Keep
-                    // inheriting isolated mode, but let a default nested child
-                    // reach the parent-checkpoint path in create_workspace.
-                    .map(|workspace| match workspace {
-                        WorkspaceReq::Isolated { .. } => WorkspaceReq::Isolated { base: None },
-                        workspace => workspace.clone(),
-                    })
+        // The director's shared data directory is not a workspace to
+        // inherit: its children fall through to the config default.
+        spec.workspace = parent
+            .filter(|record| record.role != Role::Director)
+            .and_then(|record| record.spec.workspace.as_ref())
+            // A base belongs to the dispatch that selected it. Keep
+            // inheriting isolated mode, but let a default nested child
+            // reach the parent-checkpoint path in create_workspace.
+            .map(|workspace| match workspace {
+                WorkspaceReq::Isolated { .. } => WorkspaceReq::Isolated { base: None },
+                workspace => workspace.clone(),
             })
             .or_else(|| {
                 config
@@ -729,29 +704,45 @@ fn resolve_profile_fields(
             });
     }
     if spec.mcp.is_none() {
-        spec.mcp = summary
-            .and_then(|profile| profile.mcp.clone())
-            .or_else(|| parent.and_then(|record| record.spec.mcp.clone()))
+        spec.mcp = parent
+            .and_then(|record| record.spec.mcp.clone())
             .or_else(|| config.mcp.clone())
             .or(Some(demi_protocol::agent::McpSel::Inherit));
     }
-    Ok(())
 }
 
 fn workspace_request(
-    workspace: demi_protocol::profile::ProfileWorkspace,
+    workspace: crate::config::DefaultWorkspace,
     parent: Option<&AgentRecord>,
 ) -> WorkspaceReq {
-    use demi_protocol::profile::ProfileWorkspace;
+    use crate::config::DefaultWorkspace;
     match workspace {
-        ProfileWorkspace::Isolated => WorkspaceReq::Isolated { base: None },
-        ProfileWorkspace::Shared => WorkspaceReq::Shared,
-        ProfileWorkspace::Inherit => parent
+        DefaultWorkspace::Isolated => WorkspaceReq::Isolated { base: None },
+        DefaultWorkspace::Shared => WorkspaceReq::Shared,
+        DefaultWorkspace::Inherit => parent
             .and_then(|record| record.workspace_id.clone())
             .map_or(WorkspaceReq::Shared, |workspace_id| WorkspaceReq::Join {
                 workspace_id,
             }),
     }
+}
+
+fn validate_tool_selection(value: &str) -> Result<()> {
+    let names: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let has_modifier = names
+        .iter()
+        .any(|name| name.starts_with('+') || name.starts_with('-'));
+    let has_plain = names
+        .iter()
+        .any(|name| !name.starts_with('+') && !name.starts_with('-'));
+    if has_modifier && has_plain {
+        return Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into());
+    }
+    Ok(())
 }
 
 /// Lines of the harness's stderr kept in an interrupted agent's reason.
@@ -959,8 +950,7 @@ mod history_tests {
                 notify: demi_protocol::daemon::NotificationSettings::default(),
                 desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
-                profiles: crate::profiles::ProfileStore::new(dir.join("pi-agent/agents")),
-                profile_defaults: crate::config::ProfileDefaults::default(),
+                defaults: crate::config::Defaults::default(),
                 max_running: 8,
                 writers_per_repo: 3,
                 idle_park_minutes: 20,
@@ -1023,9 +1013,9 @@ mod history_tests {
     }
 
     #[test]
-    fn profile_fields_resolve_dispatch_then_profile_then_parent_then_config() {
+    fn launch_fields_resolve_dispatch_then_parent_then_config() {
+        use crate::config::{DefaultWorkspace, Defaults};
         use demi_protocol::agent::McpSel;
-        use demi_protocol::profile::ProfileWorkspace;
 
         let mut parent = record(AgentId("DIRECTOR".into()));
         parent.role = Role::Director;
@@ -1036,98 +1026,109 @@ mod history_tests {
         parent.spec.mcp = Some(McpSel::Names(vec!["parent".into()]));
         parent.spec.workspace = Some(WorkspaceReq::Shared);
 
-        let profile = crate::profiles::parse_profile(
-            Path::new("worker.md"),
-            "---\nname: worker\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\nharness: pi\nworkspace: inherit\nmcp: [linear]\n---\nprofile prompt",
-        )
+        let mut explicit: SpawnSpec = serde_json::from_value(json!({
+            "role":"worker", "cwd":"/repo", "model":"provider/dispatch-model",
+            "thinking":"high", "tools":"read,edit",
+            "workspace":{"kind":"isolated"},
+            "mcp":{"kind":"names", "names":["dispatch"]}
+        }))
         .unwrap();
-        let mut explicit: SpawnSpec = serde_json::from_value(
-            json!({"role":"worker", "cwd":"/repo", "model":"provider/dispatch-model",
-                "mcp":{"kind":"names", "names":["dispatch"]}}),
-        )
-        .unwrap();
-        resolve_profile_fields(
-            &mut explicit,
-            Some(&profile),
-            Some(&parent),
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
+        let config = Defaults {
+            model: Some("provider/config-model".into()),
+            thinking: Some("low".into()),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            harness: Some(HarnessId::Pi),
+            workspace: Some(DefaultWorkspace::Shared),
+            mcp: Some(McpSel::None),
+        };
+        resolve_launch_fields(&mut explicit, Some(&parent), &config);
         assert_eq!(explicit.model.as_deref(), Some("provider/dispatch-model"));
         assert_eq!(explicit.thinking.as_deref(), Some("high"));
         assert_eq!(explicit.tools.as_deref(), Some("read,edit"));
         assert_eq!(explicit.harness, Some(HarnessId::Pi));
         assert_eq!(
             explicit.workspace,
-            Some(WorkspaceReq::Join {
-                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
-            })
+            Some(WorkspaceReq::Isolated { base: None })
         );
         assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["dispatch".into()])));
 
-        let mut profiled: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(
-            &mut profiled,
-            Some(&profile),
-            Some(&parent),
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
-        assert_eq!(profiled.mcp, Some(McpSel::Names(vec!["linear".into()])));
-
+        // The parent's persisted selection outranks config (Q44).
         let mut inherited: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        let inherited_config = crate::config::ProfileDefaults {
-            mcp: Some(McpSel::None),
-            ..crate::config::ProfileDefaults::default()
-        };
-        resolve_profile_fields(&mut inherited, None, Some(&parent), &inherited_config).unwrap();
+        resolve_launch_fields(&mut inherited, Some(&parent), &Defaults::default());
         assert_eq!(inherited.model.as_deref(), Some("provider/director-model"));
         assert_eq!(inherited.thinking.as_deref(), Some("medium"));
         assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
         assert_eq!(inherited.harness, Some(HarnessId::Pi));
         // A director parent's shared placement is never inherited (P2-C):
-        // with no profile/config workspace the spawn runs shared by default.
+        // with no config workspace the spawn runs shared by default.
         assert_eq!(inherited.workspace, None);
         assert_eq!(inherited.mcp, Some(McpSel::Names(vec!["parent".into()])));
+        let mut over_config: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_launch_fields(&mut over_config, Some(&parent), &config);
+        assert_eq!(
+            over_config.model.as_deref(),
+            Some("provider/director-model")
+        );
+        assert_eq!(over_config.mcp, Some(McpSel::Names(vec!["parent".into()])));
+        assert_eq!(over_config.workspace, Some(WorkspaceReq::Shared));
+
+        // Config fills a missing parent selection.
+        let mut sparse_parent = parent.clone();
+        sparse_parent.spec.model = None;
+        sparse_parent.spec.mcp = None;
+        let mut filled: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_launch_fields(&mut filled, Some(&sparse_parent), &config);
+        assert_eq!(filled.model.as_deref(), Some("provider/config-model"));
+        assert_eq!(filled.thinking.as_deref(), Some("medium"));
+        assert_eq!(filled.mcp, Some(McpSel::None));
 
         let mut worker_parent = parent.clone();
         worker_parent.role = Role::Worker;
         let mut from_worker: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(
-            &mut from_worker,
-            None,
-            Some(&worker_parent),
-            &inherited_config,
-        )
-        .unwrap();
+        resolve_launch_fields(&mut from_worker, Some(&worker_parent), &Defaults::default());
         assert_eq!(from_worker.workspace, Some(WorkspaceReq::Shared));
 
-        let isolated_default = crate::config::ProfileDefaults {
-            workspace: Some(ProfileWorkspace::Isolated),
-            ..crate::config::ProfileDefaults::default()
+        let isolated_default = Defaults {
+            workspace: Some(DefaultWorkspace::Isolated),
+            ..Defaults::default()
         };
         let mut from_director: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(&mut from_director, None, Some(&parent), &isolated_default).unwrap();
+        resolve_launch_fields(&mut from_director, Some(&parent), &isolated_default);
         assert_eq!(
             from_director.workspace,
             Some(WorkspaceReq::Isolated { base: None })
         );
 
-        let defaults = crate::config::ProfileDefaults {
-            model: Some("provider/config-model".into()),
-            thinking: Some("low".into()),
-            tools: Some(vec!["read".into(), "grep".into()]),
-            harness: Some(HarnessId::Pi),
-            workspace: Some(ProfileWorkspace::Isolated),
-            mcp: Some(McpSel::None),
+        // A configured `inherit` joins the dispatching agent's workspace.
+        let inherit_default = Defaults {
+            workspace: Some(DefaultWorkspace::Inherit),
+            ..Defaults::default()
         };
+        let mut joined: SpawnSpec =
+            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
+        resolve_launch_fields(&mut joined, Some(&parent), &inherit_default);
+        assert_eq!(
+            joined.workspace,
+            Some(WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
+            })
+        );
+
         let mut configured: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(&mut configured, None, None, &defaults).unwrap();
+        resolve_launch_fields(
+            &mut configured,
+            None,
+            &Defaults {
+                workspace: Some(DefaultWorkspace::Isolated),
+                ..config.clone()
+            },
+        );
         assert_eq!(configured.model.as_deref(), Some("provider/config-model"));
         assert_eq!(configured.thinking.as_deref(), Some("low"));
         assert_eq!(configured.tools.as_deref(), Some("read,grep"));
@@ -1140,14 +1141,14 @@ mod history_tests {
 
         let mut defaulted: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(
-            &mut defaulted,
-            None,
-            None,
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
+        resolve_launch_fields(&mut defaulted, None, &Defaults::default());
         assert_eq!(defaulted.mcp, Some(McpSel::Inherit));
+        assert!(
+            validate_tool_selection("read,+codemode")
+                .unwrap_err()
+                .contains("cannot mix")
+        );
+        assert!(validate_tool_selection("+codemode,-write").is_ok());
     }
 
     #[test]
@@ -1159,13 +1160,11 @@ mod history_tests {
 
         let mut inherited: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(
+        resolve_launch_fields(
             &mut inherited,
-            None,
             Some(&parent),
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
+            &crate::config::Defaults::default(),
+        );
         assert_eq!(
             inherited.workspace,
             Some(WorkspaceReq::Isolated { base: None }),
@@ -1177,13 +1176,11 @@ mod history_tests {
             "workspace":{"kind":"isolated", "base":"main"}
         }))
         .unwrap();
-        resolve_profile_fields(
+        resolve_launch_fields(
             &mut explicit,
-            None,
             Some(&parent),
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
+            &crate::config::Defaults::default(),
+        );
         assert_eq!(
             explicit.workspace,
             Some(WorkspaceReq::Isolated {
@@ -1192,24 +1189,22 @@ mod history_tests {
             "a child-supplied base remains explicit"
         );
 
-        let isolated_profile = crate::profiles::parse_profile(
-            Path::new("isolated.md"),
-            "---\nname: isolated\nworkspace: isolated\n---\n",
-        )
-        .unwrap();
-        let mut profiled: SpawnSpec =
+        let mut director = parent.clone();
+        director.role = Role::Director;
+        let mut configured: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_profile_fields(
-            &mut profiled,
-            Some(&isolated_profile),
-            Some(&parent),
-            &crate::config::ProfileDefaults::default(),
-        )
-        .unwrap();
+        resolve_launch_fields(
+            &mut configured,
+            Some(&director),
+            &crate::config::Defaults {
+                workspace: Some(crate::config::DefaultWorkspace::Isolated),
+                ..crate::config::Defaults::default()
+            },
+        );
         assert_eq!(
-            profiled.workspace,
+            configured.workspace,
             Some(WorkspaceReq::Isolated { base: None }),
-            "profile-selected isolated mode keeps its ordinary default base"
+            "config-selected isolated mode keeps its ordinary default base"
         );
 
         for workspace in [
@@ -1221,13 +1216,11 @@ mod history_tests {
             parent.spec.workspace = Some(workspace.clone());
             let mut child: SpawnSpec =
                 serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-            resolve_profile_fields(
+            resolve_launch_fields(
                 &mut child,
-                None,
                 Some(&parent),
-                &crate::config::ProfileDefaults::default(),
-            )
-            .unwrap();
+                &crate::config::Defaults::default(),
+            );
             assert_eq!(child.workspace, Some(workspace));
         }
     }

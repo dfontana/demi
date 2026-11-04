@@ -170,7 +170,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   ]);
   const connections = new Set<Socket>();
   const spawnedParents: (string | undefined)[] = [];
-  const spawnedProfiles: (string | undefined)[] = [];
+  const spawnedModels: (string | undefined)[] = [];
   const spawnedMcp: unknown[] = [];
   const spawnedWorkspaces: unknown[] = [];
   const spawnedEnvironments: Record<string, string>[] = [];
@@ -201,7 +201,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
           spawnedParents.push(parent?.id);
-          spawnedProfiles.push(typeof params.profile === "string" ? params.profile : undefined);
+          spawnedModels.push(typeof params.model === "string" ? params.model : undefined);
           noQueueValues.push(params.noQueue);
           spawnedMcp.push(params.mcp);
           spawnedWorkspaces.push(params.workspace);
@@ -300,7 +300,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
   try {
     await waitFor(() => connections.size === 3, "bridge identities did not connect");
     const child = await invoke(directors, "dispatch", {
-      task: "child task", name: "child", profile: "implementer", no_queue: true, mcp: "inherit",
+      task: "child task", name: "child", model: "provider/model", no_queue: true, mcp: "inherit",
     });
     assert.equal(noQueueValues[0], true, "bridge forwards no_queue as protocol noQueue");
     assert.match(text(child), /child.*starting/);
@@ -309,7 +309,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     });
     assert.match(text(grandchild), /grandchild.*starting/);
     assert.deepEqual(spawnedParents, ["director", "worker-1"]);
-    assert.deepEqual(spawnedProfiles, ["implementer", undefined]);
+    assert.deepEqual(spawnedModels, ["provider/model", undefined]);
     assert.deepEqual(spawnedMcp, [
       { kind: "inherit" },
       { kind: "names", names: ["linear", "github"] },

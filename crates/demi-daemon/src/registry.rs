@@ -1229,7 +1229,6 @@ mod tests {
                 role: Role::Worker,
                 parent_id: None,
                 origin: None,
-                profile: None,
                 harness: None,
                 model: None,
                 thinking: None,

@@ -20,8 +20,8 @@ use demi_protocol::delivery::{
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 use demi_protocol::interaction::RequestsAckParams;
+use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
-use demi_protocol::profile::McpCatalogParams;
 use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -593,7 +593,6 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .collect();
             ok(rows.map_err(refused)?)
         }
-        "profiles.list" => ok(d.cfg.profiles.list()),
         "mcp.catalog" => {
             let p: McpCatalogParams = params(p)?;
             ok(crate::mcp::catalog(&d.cfg.pi_agent_dir, &p.cwd).map_err(refused)?)

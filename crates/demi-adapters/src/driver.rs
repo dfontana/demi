@@ -85,16 +85,10 @@ pub struct Launch<'a> {
     pub session: &'a SessionRef,
     pub model: Option<&'a str>,
     pub thinking: Option<&'a str>,
-    /// Optional configured tool selection (profile-resolved in M2-08).
+    /// Optional Pi `--tools` selection resolved at dispatch.
     pub tools: Option<&'a str>,
     /// MCP selection resolved at dispatch (M2-09).
     pub mcp: Option<&'a McpSel>,
-    /// The Pi agent directory, used only to mirror Pi's APPEND_SYSTEM discovery.
-    pub agent_dir: &'a Path,
-    /// The working directory for project-level Pi resources.
-    pub cwd: &'a Path,
-    /// Ordered Demi addenda (profile now; director prompt can compose later).
-    pub system_prompt_addenda: &'a [String],
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
 }

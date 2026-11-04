@@ -42,7 +42,6 @@ export function registerDemiTools(
       base: TypeBox.Optional(
         TypeBox.String({ description: "Base revset for an isolated workspace; implies isolated if workspace is omitted" }),
       ),
-      profile: TypeBox.Optional(TypeBox.String({ description: "Pi agent profile name" })),
       model: TypeBox.Optional(TypeBox.String({ description: "Optional Pi model" })),
       thinking: TypeBox.Optional(TypeBox.String({ description: "Optional Pi thinking level" })),
       no_queue: TypeBox.Optional(TypeBox.Boolean({ description: "Refuse instead of queueing at capacity" })),
@@ -66,7 +65,6 @@ export function registerDemiTools(
         ...(Object.keys(environment).length === 0 ? {} : { env: environment }),
         ...(params.name === undefined ? {} : { name: params.name }),
         ...(workspace === undefined ? {} : { workspace }),
-        ...(params.profile === undefined ? {} : { profile: params.profile }),
         ...(params.model === undefined ? {} : { model: params.model }),
         ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
         ...(params.tools === undefined ? {} : { tools: params.tools }),

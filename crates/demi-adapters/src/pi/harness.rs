@@ -1,13 +1,9 @@
 //! Launching and driving `pi --mode rpc` (REFERENCE › Pi RPC).
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{HarnessId, McpSel, SessionRef};
@@ -79,217 +75,6 @@ impl PiHarness {
     }
 }
 
-static PROMPT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Pi 1.4's process-level trust override from `--approve`/`-a` or
-/// `--no-approve`/`-na` in the configured command prefix. Pi's parser assigns
-/// the override for each occurrence, so the last one wins. `argv[0]` is the
-/// program and is not inspected.
-fn command_trust_override(command: &[String]) -> Option<bool> {
-    command
-        .iter()
-        .skip(1)
-        .filter_map(|arg| match arg.as_str() {
-            "--approve" | "-a" => Some(true),
-            "--no-approve" | "-na" => Some(false),
-            _ => None,
-        })
-        .next_back()
-}
-
-fn install_append_system_prompt(
-    data: &Path,
-    launch: &Launch<'_>,
-    trust_override: Option<bool>,
-) -> Result<PathBuf, String> {
-    let mut sections = Vec::new();
-    if let Some(owner) = discovered_owner_addendum(launch.agent_dir, launch.cwd, trust_override)?
-        && !owner.trim().is_empty()
-    {
-        sections.push(owner);
-    }
-    sections.extend(
-        launch
-            .system_prompt_addenda
-            .iter()
-            .filter(|section| !section.trim().is_empty())
-            .cloned(),
-    );
-    let contents = sections.join("\n\n");
-    let mut digest = Sha256::new();
-    digest.update(b"demi-pi-append-system-v1\0");
-    digest.update(contents.as_bytes());
-    let hash = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let directory = data.join("pi-system-prompts");
-    fs::create_dir_all(&directory)
-        .map_err(|error| format!("Pi prompt directory {}: {error}", directory.display()))?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
-        format!(
-            "protect Pi prompt directory {}: {error}",
-            directory.display()
-        )
-    })?;
-    let path = directory.join(format!("{hash}.md"));
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_file() {
-                return Err(format!(
-                    "Pi prompt file {} is not a regular file",
-                    path.display()
-                ));
-            }
-            let existing = fs::read(&path)
-                .map_err(|error| format!("read Pi prompt file {}: {error}", path.display()))?;
-            if existing != contents.as_bytes() {
-                return Err(format!(
-                    "Pi prompt file {} has unexpected contents",
-                    path.display()
-                ));
-            }
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("protect Pi prompt file {}: {error}", path.display()))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_prompt_atomically(&directory, &path, contents.as_bytes())?;
-        }
-        Err(error) => {
-            return Err(format!(
-                "inspect Pi prompt file {}: {error}",
-                path.display()
-            ));
-        }
-    }
-    Ok(path)
-}
-
-fn write_prompt_atomically(
-    directory: &Path,
-    destination: &Path,
-    contents: &[u8],
-) -> Result<(), String> {
-    let temp = directory.join(format!(
-        ".prompt.{}.{}.tmp",
-        std::process::id(),
-        PROMPT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let write_result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|error| format!("create Pi prompt file {}: {error}", temp.display()))?;
-        file.write_all(contents)
-            .map_err(|error| format!("write Pi prompt file {}: {error}", temp.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("flush Pi prompt file {}: {error}", temp.display()))?;
-        drop(file);
-        fs::rename(&temp, destination)
-            .map_err(|error| format!("install Pi prompt file {}: {error}", destination.display()))
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    write_result
-}
-
-/// Pi 1.4.0 prefers a trusted project APPEND_SYSTEM.md, otherwise the user's
-/// agent-directory file. Supplying the CLI flag suppresses Pi's own discovery,
-/// so the selected file is read here before the profile addenda are composed.
-/// An explicit command-line trust override applies first, as in Pi.
-fn discovered_owner_addendum(
-    agent_dir: &Path,
-    cwd: &Path,
-    trust_override: Option<bool>,
-) -> Result<Option<String>, String> {
-    let project = cwd.join(".pi/APPEND_SYSTEM.md");
-    if exists(&project)?
-        && match trust_override {
-            Some(decision) => decision,
-            None => project_is_trusted(agent_dir, cwd)?,
-        }
-    {
-        return read_prompt_source(&project).map(Some);
-    }
-    let global = agent_dir.join("APPEND_SYSTEM.md");
-    if exists(&global)? {
-        return read_prompt_source(&global).map(Some);
-    }
-    Ok(None)
-}
-
-fn exists(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "inspect Pi prompt source {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-fn read_prompt_source(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path)
-        .map_err(|error| format!("read Pi prompt source {}: {error}", path.display()))
-}
-
-/// Mirrors the persisted/default part of Pi 1.4's project-trust selection.
-/// Trust extensions can override the decision and are not introspected here.
-fn project_is_trusted(agent_dir: &Path, cwd: &Path) -> Result<bool, String> {
-    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    let trust_path = agent_dir.join("trust.json");
-    let trust = match fs::read_to_string(&trust_path) {
-        Ok(text) => {
-            let value: Value = serde_json::from_str(&text).map_err(|error| {
-                format!("read Pi trust store {}: {error}", trust_path.display())
-            })?;
-            value.as_object().cloned().ok_or_else(|| {
-                format!(
-                    "Pi trust store {} must contain an object",
-                    trust_path.display()
-                )
-            })?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(error) => {
-            return Err(format!(
-                "read Pi trust store {}: {error}",
-                trust_path.display()
-            ));
-        }
-    };
-    let mut path = Some(cwd.as_path());
-    while let Some(current) = path {
-        if let Some(value) = trust.get(current.to_string_lossy().as_ref()) {
-            match value {
-                Value::Bool(decision) => return Ok(*decision),
-                Value::Null => {}
-                _ => {
-                    return Err(format!(
-                        "Pi trust store {} has an invalid value for {}",
-                        trust_path.display(),
-                        current.display()
-                    ));
-                }
-            }
-        }
-        path = current.parent();
-    }
-    let settings_path = agent_dir.join("settings.json");
-    let default = match fs::read_to_string(&settings_path) {
-        Ok(text) => serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| value["defaultProjectTrust"].as_str().map(str::to_owned)),
-        Err(_) => None,
-    };
-    Ok(default.as_deref() == Some("always"))
-}
-
 impl Harness for PiHarness {
     fn id(&self) -> HarnessId {
         HarnessId::Pi
@@ -309,8 +94,6 @@ impl Harness for PiHarness {
         let dir = session_file.parent().ok_or("bad session path")?;
         let extension = super::bridge::install(&self.data)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("pi session dir: {e}"))?;
-        let append_prompt =
-            install_append_system_prompt(&self.data, l, command_trust_override(&self.command))?;
         let mut argv = self.command.clone();
         if l.headless {
             argv.extend(["--mode".into(), "rpc".into()]);
@@ -337,10 +120,6 @@ impl Harness for PiHarness {
             Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
             Some(McpSel::Inherit) | None => {}
         }
-        argv.extend([
-            "--append-system-prompt".into(),
-            append_prompt.to_string_lossy().into_owned(),
-        ]);
         Ok(argv)
     }
 
@@ -669,17 +448,11 @@ mod tests {
     }
 
     #[test]
-    fn argv_keeps_the_session_and_system_addenda_on_every_launch() {
+    fn argv_keeps_the_session_and_launch_options_on_every_launch() {
         let dir = tempfile::tempdir().unwrap();
         let h = harness(dir.path());
         let agent = AgentId::from("a");
         let session = h.new_session(&agent);
-        let agent_dir = dir.path().join("pi-agent");
-        let cwd = dir.path().join("cwd");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner instructions").unwrap();
-        let addenda = vec!["Profile instructions".to_owned()];
         let launch = |headless, tools, mcp| Launch {
             agent: &agent,
             session: &session,
@@ -687,9 +460,6 @@ mod tests {
             thinking: Some("high"),
             tools,
             mcp,
-            agent_dir: &agent_dir,
-            cwd: &cwd,
-            system_prompt_addenda: &addenda,
             headless,
         };
         let named_mcp = McpSel::Names(vec!["linear".into(), "github".into()]);
@@ -714,15 +484,9 @@ mod tests {
             argv.windows(2)
                 .any(|pair| pair == ["--mcp", "linear,github"])
         );
-        let prompt_path = argv
-            .windows(2)
-            .find(|pair| pair[0] == "--append-system-prompt")
-            .map(|pair| PathBuf::from(&pair[1]))
-            .expect("every Pi launch receives a composed addendum");
-        assert_eq!(
-            std::fs::read_to_string(prompt_path).unwrap(),
-            "Owner instructions\n\nProfile instructions"
-        );
+        // Pi discovers the owner's APPEND_SYSTEM.md itself; the flag would
+        // suppress that discovery.
+        assert!(!argv.iter().any(|arg| arg == "--append-system-prompt"));
         let extension = argv
             .windows(2)
             .find(|pair| pair[0] == "--extension")
@@ -741,7 +505,7 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--tools", "+codemode,-write"])
         );
-        assert!(attached.iter().any(|arg| arg == "--append-system-prompt"));
+        assert!(!attached.iter().any(|arg| arg == "--append-system-prompt"));
         let attached_allowlist = h
             .argv(&launch(false, Some("read"), Some(&named_mcp)))
             .unwrap();
@@ -764,122 +528,6 @@ mod tests {
             .map(|pair| PathBuf::from(&pair[1]))
             .expect("attached Pi launch has bridge extension");
         assert_eq!(attached_extension, extension);
-    }
-
-    #[test]
-    fn project_append_system_is_used_only_for_a_persistently_trusted_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let agent_dir = dir.path().join("pi-agent");
-        let cwd = dir.path().join("project");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".pi")).unwrap();
-        std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner instructions").unwrap();
-        std::fs::write(cwd.join(".pi/APPEND_SYSTEM.md"), "Project instructions").unwrap();
-        let canonical_cwd = std::fs::canonicalize(&cwd).unwrap();
-        let trust_key = canonical_cwd.to_string_lossy().into_owned();
-        let mut trust = serde_json::Map::new();
-        trust.insert(trust_key.clone(), serde_json::json!(true));
-        std::fs::write(
-            agent_dir.join("trust.json"),
-            serde_json::Value::Object(trust.clone()).to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            discovered_owner_addendum(&agent_dir, &cwd, None)
-                .unwrap()
-                .as_deref(),
-            Some("Project instructions")
-        );
-        trust.insert(trust_key, serde_json::json!(false));
-        std::fs::write(
-            agent_dir.join("trust.json"),
-            serde_json::Value::Object(trust).to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            discovered_owner_addendum(&agent_dir, &cwd, None)
-                .unwrap()
-                .as_deref(),
-            Some("Owner instructions")
-        );
-    }
-
-    /// Pi applies `--approve`/`--no-approve` (and `-a`/`-na`) from its argv
-    /// before saved trust; the composed addendum must follow the same choice.
-    #[test]
-    fn command_trust_flags_override_saved_trust_for_the_append_system_choice() {
-        let dir = tempfile::tempdir().unwrap();
-        let agent_dir = dir.path().join("pi-agent");
-        let cwd = dir.path().join("project");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".pi")).unwrap();
-        std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner append").unwrap();
-        std::fs::write(cwd.join(".pi/APPEND_SYSTEM.md"), "Project append").unwrap();
-        let trust_key = std::fs::canonicalize(&cwd)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let save_trust = |decision: bool| {
-            let mut trust = serde_json::Map::new();
-            trust.insert(trust_key.clone(), serde_json::json!(decision));
-            std::fs::write(
-                agent_dir.join("trust.json"),
-                serde_json::Value::Object(trust).to_string(),
-            )
-            .unwrap();
-        };
-        let agent = AgentId::from("a");
-        let addenda: Vec<String> = Vec::new();
-        let composed = |command: &[&str]| {
-            let h = PiHarness {
-                command: command.iter().map(|arg| (*arg).to_owned()).collect(),
-                data: dir.path().join("data"),
-            };
-            let session = h.new_session(&agent);
-            let argv = h
-                .argv(&Launch {
-                    agent: &agent,
-                    session: &session,
-                    model: None,
-                    thinking: None,
-                    tools: None,
-                    mcp: None,
-                    agent_dir: &agent_dir,
-                    cwd: &cwd,
-                    system_prompt_addenda: &addenda,
-                    headless: true,
-                })
-                .unwrap();
-            assert_eq!(argv[..command.len()], *command, "prefix is preserved");
-            let path = argv
-                .windows(2)
-                .find(|pair| pair[0] == "--append-system-prompt")
-                .map(|pair| PathBuf::from(&pair[1]))
-                .unwrap();
-            std::fs::read_to_string(path).unwrap()
-        };
-
-        save_trust(true);
-        assert_eq!(composed(&["pi"]), "Project append");
-        assert_eq!(composed(&["pi", "--no-approve"]), "Owner append");
-        assert_eq!(composed(&["pi", "-na"]), "Owner append");
-        assert_eq!(
-            composed(&["pi", "--no-approve", "--approve"]),
-            "Project append",
-            "the last override wins, as in Pi's parser"
-        );
-
-        save_trust(false);
-        assert_eq!(composed(&["pi"]), "Owner append");
-        assert_eq!(composed(&["pi", "--approve"]), "Project append");
-        assert_eq!(composed(&["pi", "-a"]), "Project append");
-        assert_eq!(
-            composed(&["pi", "--approve", "-na"]),
-            "Owner append",
-            "the last override wins, as in Pi's parser"
-        );
-        // argv[0] is the program, never a flag.
-        assert_eq!(command_trust_override(&["--approve".into()]), None);
     }
 
     #[test]
