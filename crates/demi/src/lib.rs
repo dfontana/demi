@@ -200,9 +200,6 @@ struct Dispatch {
     /// Pi tool allowlist or modifier-only list.
     #[arg(long)]
     tools: Option<String>,
-    /// Name from Pi's agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent/agents/*.md`).
-    #[arg(long)]
-    profile: Option<String>,
     /// MCP selection: comma-separated names, `inherit`, or `none`.
     #[arg(long)]
     mcp: Option<String>,
@@ -620,9 +617,6 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             }
             if let Some(t) = d.tools {
                 spec["tools"] = json!(t);
-            }
-            if let Some(p) = d.profile {
-                spec["profile"] = json!(p);
             }
             if let Some(selection) = d.mcp {
                 spec["mcp"] = json!(parse_mcp_selection(&selection));

@@ -116,11 +116,10 @@ export interface SpawnSpec {
   parentId?: AgentId | null;
   /** Source of the initial task, derived by demid from the caller identity. */
   origin?: Origin | null;
-  profile?: string | null;
   harness?: HarnessId | null;
   model?: string | null;
   thinking?: string | null;
-  /** Optional Pi `--tools` selection, normally resolved from a profile. */
+  /** Optional Pi `--tools` selection. */
   tools?: string | null;
   cwd: string;
   workspace?: WorkspaceReq | null;
@@ -165,8 +164,8 @@ export type WorkspaceReq =
 export type WorkspaceId = string;
 
 /**
- * MCP server selection (DESIGN §10). Resolution: dispatch, then profile,
- * then `Inherit` (owner, default J).
+ * MCP server selection (DESIGN §10). Resolution: dispatch, then the
+ * caller's selection, then config, then `Inherit` (owner, default J).
  */
 export type McpSel =
   | { kind: "names"; names: string[] }
@@ -2364,44 +2363,6 @@ export type SessionRef =
  */
 export interface DeliveryAckParams {
   ids: DeliveryId[];
-}
-
-/** `profiles.list` result. */
-export interface ProfilesList {
-  profiles: ProfileSummary[];
-  errors?: ProfileError[];
-}
-
-/**
- * One profile from `~/.pi/agent/agents/*.md`, as read. Absent keys are
- * absent here; resolution against dispatch, director and config defaults
- * happens at dispatch.
- */
-export interface ProfileSummary {
-  name: string;
-  description?: string | null;
-  /** The file it came from. */
-  source: string;
-  model?: string | null;
-  thinking?: string | null;
-  /** Pi's `--tools` allowlist. */
-  tools?: string[] | null;
-  harness?: HarnessId | null;
-  workspace?: ProfileWorkspace | null;
-  mcp?: McpSel | null;
-}
-
-/** A profile's `workspace` key. */
-export type ProfileWorkspace =
-  | "isolated"
-  | "shared"
-  /** The dispatching agent's workspace. */
-  | "inherit";
-
-/** A profile file that could not be read; reported, not fatal. */
-export interface ProfileError {
-  source: string;
-  message: string;
 }
 
 /**

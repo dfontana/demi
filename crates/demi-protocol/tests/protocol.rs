@@ -409,28 +409,8 @@ fn wait_result_and_delivery_shapes() {
 }
 
 #[test]
-fn profile_and_mcp_catalog_shapes() {
-    use demi_protocol::agent::{HarnessId, McpSel};
-    use demi_protocol::profile::{
-        McpCatalogEntry, McpCatalogParams, McpTransport, ProfileWorkspace, ProfilesList,
-    };
-    let list: ProfilesList = round_trip(json!({
-        "profiles": [{
-            "name": "implementer", "description": "Writes code",
-            "source": "/home/o/.pi/agent/agents/implementer.md",
-            "model": "anthropic/claude-sonnet-4-6", "thinking": "medium",
-            "tools": ["read", "edit", "bash"], "harness": "pi", "workspace": "isolated",
-            "mcp": {"kind": "names", "names": ["linear"]}
-        }, {"name": "bare", "source": "/home/o/.pi/agent/agents/bare.md"}],
-        "errors": [{"source": "/home/o/.pi/agent/agents/bad.md", "message": "bad frontmatter"}]
-    }));
-    let p = &list.profiles[0];
-    assert_eq!(p.harness, Some(HarnessId::Pi));
-    assert_eq!(p.workspace, Some(ProfileWorkspace::Isolated));
-    assert_eq!(p.mcp, Some(McpSel::Names(vec!["linear".into()])));
-    round_trip::<ProfilesList>(json!({"profiles": []}));
-    round_trip::<ProfileWorkspace>(json!("inherit"));
-
+fn mcp_catalog_shapes() {
+    use demi_protocol::mcp::{McpCatalogEntry, McpCatalogParams, McpTransport};
     round_trip::<McpCatalogParams>(json!({"cwd": "/repo"}));
     let e: McpCatalogEntry =
         round_trip(json!({"name": "linear", "transport": "http", "source": "/repo/.mcp.json"}));

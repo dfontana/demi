@@ -151,8 +151,8 @@ pub enum WorkspaceReq {
     },
 }
 
-/// MCP server selection (DESIGN §10). Resolution: dispatch, then profile,
-/// then `Inherit` (owner, default J).
+/// MCP server selection (DESIGN §10). Resolution: dispatch, then the
+/// caller's selection, then config, then `Inherit` (owner, default J).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "names", rename_all = "snake_case")]
 pub enum McpSel {
@@ -186,14 +186,12 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::meta::Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
-    /// Optional Pi `--tools` selection, normally resolved from a profile.
+    /// Optional Pi `--tools` selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,
     pub cwd: PathBuf,

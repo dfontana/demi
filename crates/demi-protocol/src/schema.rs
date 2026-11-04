@@ -22,7 +22,7 @@ use crate::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParam
 use crate::interaction::{
     InteractionRequest, InteractionResponse, RequestsAckParams, RequestsClaim, RoutedRequest,
 };
-use crate::profile::{McpCatalogEntry, McpCatalogParams, ProfilesList};
+use crate::mcp::{McpCatalogEntry, McpCatalogParams};
 use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
 
@@ -78,7 +78,6 @@ struct DemiProtocol {
     delivery: Delivery,
     deliveries_claim: DeliveriesClaim,
     delivery_ack_params: DeliveryAckParams,
-    profiles_list: ProfilesList,
     mcp_catalog_params: McpCatalogParams,
     mcp_catalog_entry: McpCatalogEntry,
     agent_command: AgentCommand,

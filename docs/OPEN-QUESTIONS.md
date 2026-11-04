@@ -10,10 +10,14 @@ None.
 
 ## Decisions
 
+### Round 10 (2026-11-03: after the M2-14 run)
+
+- Profiles removed (owner, 2026-11-03): never requested; dispatch passes model/thinking/tools/mcp/workspace directly; the prompt body wasn't valuable. Config defaults are `[defaults]` → §10.
+
 ### Round 9 (2026-11-01: M2 recovery and final review)
 
 - Q43 · Keep the global director exempt from `[limits] max_running`: it never queues or holds a worker slot and remains reachable when workers fill capacity. → §11.
-- Q44 · Later children inherit model/thinking switches made on the director through Demi. Precedence remains explicit dispatch → selected profile → parent's persisted selection → `[profiles.defaults]` → harness default; config only fills a missing parent selection. → §6, §10.
+- Q44 · Later children inherit model/thinking switches made on the director through Demi. Precedence remains explicit dispatch → parent's persisted selection → `[defaults]` config → harness default; config only fills a missing parent selection. → §6, §10.
 
 ### Round 8 (2026-10-30: after the Linux dogfood; M2 planning)
 
@@ -29,7 +33,7 @@ None.
 - TUI lifecycle controls (park, kill, resume, Resume all) built before the owner runs → §4.
 - Pi RPC framing: 8 MiB record cap, oversized `agent_end` skipped → §6.
 - Version warnings dropped: no untested-version warning, no shim version check (replaces Default P's warning) → §3, §5.
-- Spawn `profile`/`mcp`/`limits` are M2 and rejected by name until then → §10.
+- Spawn `mcp`/`limits` are M2 and rejected by name until then → §10.
 - Budgets measured once with the fake harness; no new machinery → §12.
 - CI out of scope; the real-Mac check is the only macOS evidence → §13.
 - Gap 27 resume fixture not needed; the dogfood crash-mid-dialog check covers it → §14.
@@ -113,7 +117,7 @@ All accepted as written except D, F, J and R, which the owner changed.
 - G · Build caches: per-repo opt-in env (the original example was a shared `CARGO_TARGET_DIR`), none by default → §9. Engineering note: a `target` dir shared across jj workspaces of one repo gave wrong builds (REFERENCE › Crates and libraries), so that example is unsafe as stated.
 - H · Read-only work runs `shared` → §9.
 - I · Forget is offered, never automatic; delete only directories Demi created → §9.
-- J (changed) · Worker MCP defaults to `inherit`; a profile or dispatch selection overrides → §10.
+- J (changed) · Worker MCP defaults to `inherit`; a dispatch selection overrides → §10.
 - K · Skill scoping not in the MVP; harnesses discover skills → §10.
 - L · Browser-opening extensions (plannotator, MCP OAuth) are allowed in workers and shown as a notice.
 - M · No Claude `WorktreeCreate` → jj hooks → §9.

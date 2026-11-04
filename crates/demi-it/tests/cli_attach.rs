@@ -248,20 +248,12 @@ impl Drop for World {
 fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     let world = World::new();
     let cwd = world.path("work/agent-cwd");
-    let agent_dir = world.path("home/.pi/agent");
-    fs::create_dir_all(agent_dir.join("agents")).unwrap();
-    fs::write(
-        agent_dir.join("agents/implementer.md"),
-        "---\nname: implementer\nmodel: provider/profile-model\nthinking: high\ntools: [read, edit]\n---\nProfile system addendum.",
-    )
-    .unwrap();
-    fs::write(agent_dir.join("APPEND_SYSTEM.md"), "Owner system addendum.").unwrap();
     world.ok(&[
         "dispatch",
         "--cwd",
         cwd.to_str().unwrap(),
-        "--profile",
-        "implementer",
+        "--thinking",
+        "high",
         "--model",
         "provider/dispatch-model",
         "--tools",
@@ -279,10 +271,11 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(option(&launches[0], "--model"), "provider/dispatch-model");
     assert_eq!(option(&launches[0], "--thinking"), "high");
     assert_eq!(option(&launches[0], "--tools"), "+codemode,-write");
-    let append_path = option(&launches[0], "--append-system-prompt").to_owned();
-    assert_eq!(
-        fs::read_to_string(&append_path).unwrap(),
-        "Owner system addendum.\n\nProfile system addendum."
+    // Pi discovers the owner's APPEND_SYSTEM.md itself.
+    assert!(
+        !launches[0]
+            .iter()
+            .any(|arg| arg == "--append-system-prompt")
     );
 
     let first = world.ok(&["attach", "--force", "w1"]);
@@ -291,7 +284,11 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(option(&launches[1], "--model"), "provider/dispatch-model");
     assert_eq!(option(&launches[1], "--thinking"), "high");
     assert_eq!(option(&launches[1], "--tools"), "+codemode,-write");
-    assert_eq!(option(&launches[1], "--append-system-prompt"), append_path);
+    assert!(
+        !launches[1]
+            .iter()
+            .any(|arg| arg == "--append-system-prompt")
+    );
     let denied = world.demi(&["send", "w1", "must-not-write"]);
     assert!(!denied.status.success());
     assert!(

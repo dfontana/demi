@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use demi_protocol::profile::{McpCatalogEntry, McpTransport};
+use demi_protocol::mcp::{McpCatalogEntry, McpTransport};
 use serde_json::Value;
 
 /// Merge the global MCP config with `<cwd>/.mcp.json`, with project entries

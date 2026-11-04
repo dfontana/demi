@@ -5,11 +5,9 @@ use std::path::{Path, PathBuf};
 
 use demi_protocol::agent::{HarnessId, McpSel};
 use demi_protocol::daemon::NotificationSettings;
-use demi_protocol::profile::ProfileWorkspace;
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 use serde::Deserialize;
 
-use crate::profiles::parse_harness;
 use crate::util::Result;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,13 +76,25 @@ impl Default for Parking {
     }
 }
 
+/// The default `workspace` for a dispatch that names none (`[defaults]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultWorkspace {
+    Isolated,
+    Shared,
+    /// The dispatching agent's workspace.
+    Inherit,
+}
+
+/// `[defaults]`: launch fields used when neither the dispatch nor the
+/// caller's persisted spec selects them (DESIGN §10).
 #[derive(Debug, Clone, Default)]
-pub struct ProfileDefaults {
+pub struct Defaults {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub tools: Option<Vec<String>>,
     pub harness: Option<HarnessId>,
-    pub workspace: Option<ProfileWorkspace>,
+    pub workspace: Option<DefaultWorkspace>,
     pub mcp: Option<McpSel>,
 }
 
@@ -95,24 +105,17 @@ pub struct Settings {
     pub rate_limit: RateLimit,
     pub parking: Parking,
     pub notify: NotificationSettings,
-    pub profile_defaults: ProfileDefaults,
+    pub defaults: Defaults,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RawProfiles {
-    #[serde(default)]
-    defaults: RawProfileDefaults,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawProfileDefaults {
+struct RawDefaults {
     model: Option<String>,
     thinking: Option<String>,
     tools: Option<Vec<String>>,
     harness: Option<String>,
-    workspace: Option<ProfileWorkspace>,
+    workspace: Option<DefaultWorkspace>,
     mcp: Option<RawMcp>,
 }
 
@@ -135,7 +138,7 @@ struct FileConfig {
     #[serde(default)]
     notify: NotificationSettings,
     #[serde(default)]
-    profiles: RawProfiles,
+    defaults: RawDefaults,
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -164,15 +167,15 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
     };
     let parsed = toml::from_str::<FileConfig>(&text)
         .map_err(|e| format!("config {}: {e}", path.display()))?;
-    let profile_defaults = profile_defaults(parsed.profiles.defaults)
-        .map_err(|e| format!("config {}: {e}", path.display()))?;
+    let defaults =
+        parse_defaults(parsed.defaults).map_err(|e| format!("config {}: {e}", path.display()))?;
     Ok(Settings {
         logs: parsed.logs,
         limits: parsed.limits,
         rate_limit: parsed.rate_limit,
         parking: parsed.park,
         notify: parsed.notify,
-        profile_defaults,
+        defaults,
     })
 }
 
@@ -185,16 +188,14 @@ pub fn read(path: &Path) -> Result<(Logs, RateLimit)> {
     Ok((settings.logs, settings.rate_limit))
 }
 
-fn profile_defaults(raw: RawProfileDefaults) -> Result<ProfileDefaults> {
+fn parse_defaults(raw: RawDefaults) -> Result<Defaults> {
     if let Some(value) = raw.thinking.as_deref()
         && !matches!(
             value,
             "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
         )
     {
-        return Err(format!(
-            "profiles.defaults.thinking: invalid level `{value}`"
-        ));
+        return Err(format!("defaults.thinking: invalid level `{value}`"));
     }
     let harness = raw.harness.map(|value| parse_harness(&value)).transpose()?;
     let mcp = raw
@@ -217,7 +218,7 @@ fn profile_defaults(raw: RawProfileDefaults) -> Result<ProfileDefaults> {
             }
         })
         .transpose()?;
-    Ok(ProfileDefaults {
+    Ok(Defaults {
         model: raw.model,
         thinking: raw.thinking,
         tools: raw.tools,
@@ -225,6 +226,19 @@ fn profile_defaults(raw: RawProfileDefaults) -> Result<ProfileDefaults> {
         workspace: raw.workspace,
         mcp,
     })
+}
+
+fn parse_harness(value: &str) -> Result<HarnessId> {
+    match value {
+        "pi" => Ok(HarnessId::Pi),
+        "claude" => Ok(HarnessId::Claude),
+        value if value.starts_with("acp:") && value.len() > "acp:".len() => {
+            Ok(HarnessId::Acp(value["acp:".len()..].to_owned()))
+        }
+        _ => Err(format!(
+            "invalid harness `{value}` (expected pi, claude, or acp:<id>)"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +256,10 @@ mod tests {
             defaults.rate_limit.patterns,
             ["429", "rate limit", "usage limit", "quota"]
         );
-        assert!(defaults.profile_defaults.model.is_none());
+        assert!(
+            defaults.defaults.model.is_none(),
+            "no [defaults] by default"
+        );
         assert_eq!(defaults.notify, NotificationSettings::default());
         assert_eq!(defaults.limits.max_running.get(), 8);
         assert_eq!(defaults.limits.writers_per_repo.get(), 3);
@@ -263,18 +280,18 @@ mod tests {
         }
         std::fs::write(
             &path,
-            "[profiles.defaults]\nmodel = 'anthropic/claude-sonnet-4-6'\nthinking = 'high'\ntools = ['read', 'edit']\nharness = 'pi'\nworkspace = 'isolated'\nmcp = ['linear']\n",
+            "[defaults]\nmodel = 'anthropic/claude-sonnet-4-6'\nthinking = 'high'\ntools = ['read', 'edit']\nharness = 'pi'\nworkspace = 'isolated'\nmcp = ['linear']\n",
         )
         .unwrap();
         let settings = read_settings(&path).unwrap();
         assert_eq!(
-            settings.profile_defaults.model.as_deref(),
+            settings.defaults.model.as_deref(),
             Some("anthropic/claude-sonnet-4-6")
         );
-        assert_eq!(settings.profile_defaults.thinking.as_deref(), Some("high"));
+        assert_eq!(settings.defaults.thinking.as_deref(), Some("high"));
         assert_eq!(
             settings
-                .profile_defaults
+                .defaults
                 .tools
                 .as_deref()
                 .unwrap()
@@ -283,13 +300,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["read", "edit"]
         );
-        assert_eq!(settings.profile_defaults.harness, Some(HarnessId::Pi));
+        assert_eq!(settings.defaults.harness, Some(HarnessId::Pi));
         assert_eq!(
-            settings.profile_defaults.workspace,
-            Some(ProfileWorkspace::Isolated)
+            settings.defaults.workspace,
+            Some(DefaultWorkspace::Isolated)
         );
         assert_eq!(
-            settings.profile_defaults.mcp,
+            settings.defaults.mcp,
             Some(McpSel::Names(vec!["linear".into()]))
         );
         std::fs::write(&path, "[notify]\ndesktop = false\nbell = true").unwrap();
@@ -308,9 +325,9 @@ mod tests {
             "[logs]\nretention_day = 7",
             "[limits]\nmax_depth = -1",
             "[limits]\nmax_depth = 256",
-            "[profiles.defaults]\nthinking = 'turbo'",
-            "[profiles.defaults]\nharness = 'mystery'",
-            "[profiles.defaults]\nunknown = true",
+            "[defaults]\nthinking = 'turbo'",
+            "[defaults]\nharness = 'mystery'",
+            "[defaults]\nunknown = true",
             "[limits]\nmax_running = 0",
             "[limits]\nmax_running = -1",
             "[limits]\nwriters_per_repo = 0",

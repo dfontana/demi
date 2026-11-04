@@ -12,7 +12,7 @@ mod history;
 mod mcp;
 mod notifications;
 pub mod paths;
-pub mod profiles;
+mod pi_agent_dir;
 pub mod registry;
 mod server;
 mod shim;

@@ -199,15 +199,8 @@ fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
 }
 
 #[test]
-fn dispatch_accepts_profiles_and_parsed_mcp_but_rejects_mixed_tools() {
+fn dispatch_accepts_launch_options_and_parsed_mcp_but_rejects_mixed_tools() {
     let w = World::new();
-    let profile_dir = w.path("home/.pi/agent/agents");
-    fs::create_dir_all(&profile_dir).unwrap();
-    fs::write(
-        profile_dir.join("implementer.md"),
-        "---\nname: implementer\nthinking: high\n---\nProfile instructions.",
-    )
-    .unwrap();
 
     let invalid = w.demi(&["dispatch", "--tools", "read,+edit", "invalid"]);
     let error = String::from_utf8_lossy(&invalid.stderr);
@@ -217,8 +210,8 @@ fn dispatch_accepts_profiles_and_parsed_mcp_but_rejects_mixed_tools() {
 
     w.ok(&[
         "dispatch",
-        "--profile",
-        "implementer",
+        "--thinking",
+        "high",
         "--mcp",
         "linear,github",
         "task",

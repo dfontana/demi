@@ -226,6 +226,6 @@ done in another session after a switch while attached is not shown
 (unsupported). A hung Pi shutdown retains the lease rather than killing a default-wait
 turn on a timer. A demid restart after stdin closed can let a cancel succeed
 while the harness exits; the agent then ends `exited` or `interrupted` rather
-than attached. `SpawnSpec.profile`, `.mcp` and `.limits` are rejected until M2
+than attached. `SpawnSpec.mcp` and `.limits` are rejected until M2
 (ticket 23); attach adds no director/dispatch tools, Claude handling, or trust
 configuration.

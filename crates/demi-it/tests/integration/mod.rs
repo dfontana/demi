@@ -214,7 +214,7 @@ fn director_dispatched_workers_use_the_configured_default_workspace() {
     fs::create_dir_all(w.path("home/config/demi")).unwrap();
     fs::write(
         w.path("home/config/demi/config.toml"),
-        "[profiles.defaults]\nworkspace = 'isolated'\n",
+        "[defaults]\nworkspace = 'isolated'\n",
     )
     .unwrap();
     let repo = w.repo("repo");
