@@ -3219,14 +3219,14 @@ impl App {
         let usage = agent.usage.as_ref();
         let cost = usage
             .and_then(|u| u.cost_usd)
-            .map_or_else(|| "cost —".into(), |c| format!("cost ${c:.4}"));
+            .map_or_else(|| "—".into(), |c| format!("${c:.4}"));
         let ctx = usage.and_then(|u| u.context.as_ref());
         let percent = ctx
             .and_then(|c| c.percent)
-            .map_or_else(|| "ctx —".into(), |p| format!("ctx {p:.0}%"));
+            .map_or_else(|| "—".into(), |p| format!("{p:.0}%"));
         let tokens = usage.map_or_else(
             || "tokens —".into(),
-            |u| format!("in {} out {}", compact(u.input), compact(u.output)),
+            |u| format!("↓{} ↑{}", compact(u.input), compact(u.output)),
         );
         let cache = usage.map_or_else(
             || "cache —".into(),
