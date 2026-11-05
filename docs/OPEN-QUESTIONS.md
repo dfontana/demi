@@ -10,6 +10,11 @@ None.
 
 ## Decisions
 
+### Round 11 (2026-11-04: dogfooding while changing Demi)
+
+- An agent never lands work on its own initiative, but the owner's explicit request ("integrate it") is the permission: the director then integrates the named worker changes itself with jj (Q14/Q37 refined) → §9, director prompt.
+- Alt+↑ takes back only the owner's queued messages; messages agents, the director or Demi queued stay queued, and the queue display folds them into one count line.
+
 ### Round 10 (2026-11-03: after the M2-14 run)
 
 - `/vibe` is let go: it was a prototype branch, never used; it is no longer an exit criterion. M2 exits when the owner adopts the director workflow → §13.
