@@ -8,6 +8,28 @@ use unicode_width::UnicodeWidthStr;
 
 const BODY_CAP: usize = 40; // full detail lives in the harness TUI (attach)
 
+fn is_table_border(line: &Line<'_>) -> bool {
+    let mut horizontal = false;
+    line.spans
+        .iter()
+        .flat_map(|span| span.content.chars())
+        .all(|c| match c {
+            '─' | '┬' | '┼' | '┴' => {
+                horizontal = true;
+                true
+            }
+            '┌' | '┐' | '└' | '┘' | '├' | '┤' | '│' | ' ' => true,
+            _ => false,
+        })
+        && horizontal
+}
+
+fn first_substantive_line(lines: &[Line<'static>]) -> Option<&Line<'static>> {
+    lines
+        .iter()
+        .find(|line| line.width() > 0 && !is_table_border(line))
+}
+
 fn glyph(s: ToolStatus) -> Span<'static> {
     match s {
         ToolStatus::Pending => "○".dim(),
@@ -21,6 +43,11 @@ fn glyph(s: ToolStatus) -> Span<'static> {
 pub fn summary(t: &Tool) -> String {
     if let Some(s) = &t.summary {
         return s.clone();
+    }
+    // Dispatch completion means the worker was accepted, not that its task finished.
+    // Its adapter-normalized title already carries the useful launch metadata.
+    if t.name == "dispatch" && !t.params.is_empty() && t.status != ToolStatus::Failed {
+        return String::new();
     }
     let n = |s: &str| s.lines().count();
     t.output
@@ -53,12 +80,18 @@ pub fn summary(t: &Tool) -> String {
             }
             ToolOut::Text(s) if t.kind == ToolKind::Read => format!("{} lines", n(s)),
             ToolOut::Text(s) if t.kind == ToolKind::Search => format!("{} matches", n(s)),
-            ToolOut::Text(s) | ToolOut::Markdown(s) => {
+            ToolOut::Text(s) => {
                 if n(s) <= 1 {
                     s.trim().to_string()
                 } else {
                     format!("{} · {} lines", s.lines().next().unwrap_or("").trim(), n(s))
                 }
+            }
+            ToolOut::Markdown(s) => {
+                let rendered = crate::markdown(s, 120);
+                first_substantive_line(&rendered)
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .unwrap_or_default()
             }
         })
         .unwrap_or_else(|| {
@@ -179,29 +212,26 @@ pub fn thinking_lines(
         return Vec::new();
     }
     let text = if redacted { "(redacted)" } else { text };
-    let gist = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut head = truncate(
-        Line::from(vec![
-            Span::from("thinking").bold().italic(),
-            " ".into(),
-            Span::from(gist).dim().italic(),
-        ]),
-        width,
-    );
+    let indent = width.saturating_sub(1).min(2);
+    let rendered = crate::markdown(text, width - indent);
+    let mut spans = vec![Span::from("thinking").bold().italic(), " ".into()];
+    if let Some(gist) = first_substantive_line(&rendered) {
+        spans.extend(gist.spans.iter().cloned().map(|mut s| {
+            s.style = gist.style.patch(s.style).dim().italic();
+            s
+        }));
+    }
+    let mut head = truncate(Line::from(spans), width);
     if focused {
         head = head.style(Style::new().reversed());
     }
     let mut v = vec![head];
     if expanded {
-        let indent = width.saturating_sub(1).min(2);
-        v.extend(
-            text.lines()
-                .flat_map(|l| wrap_line(Line::from(l.to_string()).dim().italic(), width - indent))
-                .map(|mut l| {
-                    l.spans.insert(0, Span::raw(" ".repeat(indent)));
-                    l
-                }),
-        );
+        v.extend(rendered.into_iter().map(|mut l| {
+            l.style = l.style.dim().italic();
+            l.spans.insert(0, Span::raw(" ".repeat(indent)));
+            l
+        }));
     }
     v
 }

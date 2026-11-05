@@ -12,6 +12,7 @@ pub mod acp;
 pub mod diff;
 pub mod highlight;
 pub mod markdown;
+mod markup;
 pub mod mermaid;
 pub mod model;
 pub mod stream;

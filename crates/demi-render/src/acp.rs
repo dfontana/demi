@@ -80,6 +80,12 @@ fn tool(t: &ToolCall) -> Tool {
                         text: s,
                         exit_code: None,
                     }
+                } else if matches!(kind, ToolKind::Delegate | ToolKind::Fetch) && name != "dispatch"
+                    || matches!(name.as_str(), "wait" | "result")
+                {
+                    // Prose-producing normalized tools, not arbitrary file/terminal data.
+                    // Native dispatch's expanded compact row remains verbatim.
+                    ToolOut::Markdown(s)
                 } else {
                     ToolOut::Text(s)
                 })

@@ -155,6 +155,8 @@ pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
+    let readable = crate::markup::readable(src);
+    let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
     // Preserve document-wide link definitions across our top-level code segments.
     // Footnote numbering across fences is still a spike limitation.
