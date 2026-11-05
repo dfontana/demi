@@ -47,6 +47,19 @@ struct Stamp {
 
 fn render_item(item: &Item, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
     match &item.body {
+        // Pushed results and agent messages arrive as user prompts: render Demi's
+        // envelopes; the owner's own text stays verbatim.
+        ItemBody::User(text) if width > 2 && crate::markup::envelopes(text).is_some() => {
+            crate::markdown(text, width - 2)
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut l)| {
+                    l.spans
+                        .insert(0, Span::raw(if i == 0 { "› " } else { "  " }));
+                    l
+                })
+                .collect()
+        }
         ItemBody::User(text) => wrap_line_indent(
             Line::from(vec![Span::raw("› "), Span::raw(text.clone())]).bold(),
             width,

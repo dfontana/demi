@@ -48,7 +48,8 @@ fn dispatch_title_uses_explicit_args_then_the_actual_returned_selection() {
     };
     assert_eq!(
         DemiMeta::read(start.meta.as_ref()).tool_kind,
-        Some(ExtraToolKind::Delegate)
+        None,
+        "dispatch output is the agent row, kept verbatim"
     );
     let SessionUpdate::ToolCallUpdate(args) = &updates[1] else {
         panic!()
@@ -161,5 +162,17 @@ fn inherited_dispatch_metadata_is_shown_only_when_returned_and_failures_stay_fai
                     .contains("maximum dispatch depth exceeded")
             );
         }
+    }
+}
+
+#[test]
+fn wait_and_result_are_classified_as_delegation_prose() {
+    for (name, args, title) in [
+        ("wait", json!({"agent_ids":["a"]}), "wait"),
+        ("result", json!({"agent_id":"scout"}), "result scout"),
+    ] {
+        let desc = demi_adapters::tools::describe_pi(name, &args, std::path::Path::new("/repo"));
+        assert_eq!(desc.extra, Some(ExtraToolKind::Delegate), "{name}");
+        assert_eq!(desc.title, title);
     }
 }

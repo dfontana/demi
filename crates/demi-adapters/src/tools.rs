@@ -15,6 +15,8 @@ enum Class {
     Execute,
     Fetch,
     Delegate,
+    /// Demi's `dispatch`: its title is the launched agent's metadata.
+    Dispatch,
     Todo,
     Mcp,
     Question,
@@ -31,7 +33,10 @@ const PI_TOOLS: &[(&str, Class)] = &[
     ("web_fetch", Class::Fetch),
     ("web_search", Class::Fetch),
     ("subagent", Class::Delegate),
-    ("dispatch", Class::Delegate),
+    ("dispatch", Class::Dispatch),
+    // Demi's bridge tools whose output is worker prose (result envelopes).
+    ("wait", Class::Delegate),
+    ("result", Class::Delegate),
     ("todo", Class::Todo),
     ("mcp", Class::Mcp),
     ("ask_user_question", Class::Question),
@@ -161,14 +166,15 @@ pub fn describe_pi(name: &str, args: &Value, cwd: &Path) -> ToolDesc {
                 Vec::new(),
             )
         }
-        Some(Class::Delegate) if name == "dispatch" => (
+        // Its expanded output is the agent row, kept verbatim, so it is not `Delegate`.
+        Some(Class::Dispatch) => (
             ToolKind::Other,
-            Some(ExtraToolKind::Delegate),
+            None,
             dispatch_title(s("name"), s("model"), s("thinking")),
             Vec::new(),
         ),
         Some(Class::Delegate) => {
-            let who = s("agent").map(str::to_owned);
+            let who = s("agent").or_else(|| s("agent_id")).map(str::to_owned);
             let task = s("task").map(one_line);
             let t = match (who, task) {
                 (Some(a), Some(t)) => format!("{name} {a}: {t}"),

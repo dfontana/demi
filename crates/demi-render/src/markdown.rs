@@ -151,10 +151,27 @@ fn reference_definitions(src: &str) -> String {
     out
 }
 
+/// Markdown as wrapped lines. Text that consists of Demi envelopes (pushed results,
+/// agent messages) renders as a heading per envelope over its Markdown body.
 pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
+    let Some(envelopes) = crate::markup::envelopes(src) else {
+        return document(src, width);
+    };
+    let mut out = Vec::new();
+    for e in envelopes {
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.extend(wrap_line(e.heading(true), width));
+        out.extend(document(e.body, width));
+    }
+    out
+}
+
+fn document(src: &str, width: usize) -> Vec<Line<'static>> {
     let readable = crate::markup::readable(src);
     let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
@@ -193,9 +210,26 @@ pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
 
 /// A one-line summary of `src` for collapsed rows: the inline text of its first block
 /// with text (a table's header row, a code block's first line), with emphasis styles.
-/// Unlike [`markdown`] it never lays out or highlights the body, so it stays cheap for
-/// long output.
+/// Envelopes summarise as the first one's id-less heading and body. Unlike [`markdown`]
+/// it still parses the whole text but never lays it out or highlights it.
 pub(crate) fn gist(src: &str) -> Line<'static> {
+    let Some(envelopes) = crate::markup::envelopes(src) else {
+        return document_gist(src);
+    };
+    let mut line = envelopes[0].heading(false);
+    let body = document_gist(envelopes[0].body);
+    if !body.spans.is_empty() {
+        line.spans.push(" — ".dim());
+        line.spans.extend(body.spans);
+    }
+    if envelopes.len() > 1 {
+        line.spans
+            .push(format!(" (+{} more)", envelopes.len() - 1).dim());
+    }
+    line
+}
+
+fn document_gist(src: &str) -> Line<'static> {
     let src = crate::markup::readable(src);
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut styles = vec![Style::new()];

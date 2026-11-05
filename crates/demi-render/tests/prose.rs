@@ -52,6 +52,15 @@ fn entry(update: SessionUpdate) -> TranscriptEntry {
 }
 
 fn tool(name: &str, title: &str, kind: ToolKind, output: &str) -> ToolCall {
+    // As the Pi adapter classifies Demi's prose-producing bridge tools.
+    let mut meta = None;
+    if matches!(name, "wait" | "result") {
+        DemiMeta {
+            tool_kind: Some(ExtraToolKind::Delegate),
+            ..Default::default()
+        }
+        .write(&mut meta);
+    }
     ToolCall::new("t1", title)
         .name(name)
         .kind(kind)
@@ -59,6 +68,7 @@ fn tool(name: &str, title: &str, kind: ToolKind, output: &str) -> ToolCall {
         .content(vec![ToolCallContent::from(ContentBlock::Text(
             TextContent::new(output),
         ))])
+        .meta(meta)
 }
 
 #[test]
@@ -149,19 +159,12 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
 #[test]
 fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expansion_and_error() {
     let raw = "scout · starting · parent=director\nraw **not markdown**";
-    let meta = DemiMeta {
-        tool_kind: Some(ExtraToolKind::Delegate),
-        ..Default::default()
-    };
-    let mut metadata = None;
-    meta.write(&mut metadata);
     let call = tool(
         "dispatch",
         "dispatch scout · gpt-6-luna · max",
         ToolKind::Other,
         raw,
     )
-    .meta(metadata)
     // Harness wire data is deliberately irrelevant to rendering.
     .raw_output(json!({"details":{"row":{"name":"WRONG","model":"WRONG"}}}));
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(call.clone()))]);
@@ -243,15 +246,9 @@ fn result_wrappers_preserve_metadata_and_render_inner_markdown_and_code() {
     let rows = view.layout(200).to_vec();
     let text = plain(&rows);
     for value in [
-        "agent result",
-        "id: 01ABC",
-        "name: scout & test",
-        "turn: 2",
-        "status: done",
-        "extra: keep",
-        "id: legacy",
-        "status: error",
-        "turn: t3",
+        "scout & test · done · turn 2 · extra: keep · 01ABC",
+        // The legacy shape has no name: the id names it.
+        "legacy · error · turn t3",
     ] {
         assert!(text.contains(value), "missing {value}: {text}");
     }
@@ -326,18 +323,12 @@ fn multiline_result_wrapper_attributes_are_scanned_to_the_closing_angle() {
     let src = "<agent-result\n id=\"x\"\n name=\"**literal**\"\n turn=\"2\"\n status=\"done\"\n extra=\"x > y\">\n**OK**\n</agent-result>";
     let rows = markdown(src, 240);
     let text = plain(&rows);
-    for value in [
-        "agent result",
-        "id: x",
-        "name: **literal**",
-        "turn: 2",
-        "status: done",
-        "extra: x > y",
-    ] {
-        assert!(text.contains(value), "missing {value:?}: {text:?}");
-    }
+    // Attribute values are shown verbatim, never as Markdown.
+    assert!(
+        text.contains("**literal** · done · turn 2 · extra: x > y · x"),
+        "{text:?}"
+    );
     assert!(bold(&rows, "OK"), "{rows:?}");
-    assert!(!bold(&rows, "literal"), "{rows:?}");
 }
 
 #[test]
@@ -409,7 +400,7 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
     let envelope = "<agent-result id=\"w1\" name=\"scout\" turn=\"2\" status=\"done\">\n**Complete**\n</agent-result>";
     assert_eq!(
         summary("wait", envelope),
-        "wait ✓  → agent result · id: w1 · name: scout · turn: 2 · status: done"
+        "wait ✓  → scout · done · turn 2 — Complete"
     );
     assert_eq!(
         summary("wait", "\n```rust\n\nfn main() {}\n```\nlater"),
@@ -503,4 +494,107 @@ fn tool_and_thinking_rows_are_dimmed_so_assistant_text_stands_out_but_failures_d
         "{row:?}"
     );
     assert!(!undimmed.contains("bash"), "{row:?}");
+}
+
+fn env(name: &str, body: &str) -> String {
+    format!(
+        "<agent-result id=\"01JZ{name:0>22}\" name=\"{name}\" turn=\"1\" status=\"done\">\n{body}\n</agent-result>"
+    )
+}
+
+#[test]
+fn batched_results_pair_each_opening_and_closing_tag_in_any_order() {
+    let short = env("a", "Done **ok**.");
+    let long = env("b", "## Report\n\nFixed **it**.\n\nAll tests pass.");
+    let empty = env("c", "");
+    let fenced = env("d", "```html\n</agent-result>\n```\n**after** the example");
+    for parts in [
+        vec![&short, &long],
+        vec![&long, &short],
+        vec![&short, &short, &long],
+        vec![&long, &empty, &short],
+        vec![&fenced, &short],
+    ] {
+        // As demid and the bridge join a batch.
+        let src = parts
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = markdown(&src, 100);
+        let text = plain(&rows);
+        assert!(!text.contains("<agent-result"), "{text}");
+        assert_eq!(
+            text.matches("</agent-result>").count(),
+            usize::from(parts.contains(&&fenced)),
+            "{text}"
+        );
+        for (part, name) in [(&short, "a"), (&long, "b"), (&empty, "c"), (&fenced, "d")] {
+            if parts.contains(&part) {
+                assert!(text.contains(&format!("{name} · done · turn 1")), "{text}");
+            }
+        }
+        if parts.contains(&&short) {
+            assert!(bold(&rows, "ok"), "{rows:?}");
+        }
+        if parts.contains(&&long) {
+            assert!(bold(&rows, "Report") && bold(&rows, "it"), "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
+    let user = |text: &str| {
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(text)),
+        )))
+    };
+    let pushed = format!(
+        "{}\n{}",
+        env("a", "Done **ok**."),
+        env("b", "## Report\n\nFixed.")
+    );
+    let message = "<agent-message from=\"scout &amp; co\" id=\"01JZMSG\">\nPlease **look**.\n</agent-message>";
+    let mut view = TranscriptView::from_entries(&[
+        user(&pushed),
+        user(message),
+        user("my **own** <b>text</b>"),
+    ]);
+    let rows = view.layout(80).to_vec();
+    let text = plain(&rows);
+    assert!(text.starts_with("› a · done · turn 1"), "{text}");
+    assert!(text.contains("  b · done · turn 1"), "{text}");
+    assert!(bold(&rows, "ok") && bold(&rows, "Report"), "{rows:?}");
+    assert!(text.contains("› scout & co · message · 01JZMSG"), "{text}");
+    assert!(bold(&rows, "look"), "{rows:?}");
+    assert!(!text.contains("<agent-"), "{text}");
+    assert!(text.contains("› my **own** <b>text</b>"), "{text}");
+    for width in 0..=12 {
+        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+    }
+}
+
+#[test]
+fn collapsed_result_rows_lead_with_name_and_status_not_the_id() {
+    let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(tool(
+        "wait",
+        "wait",
+        ToolKind::Other,
+        &format!("{}\n{}", env("scout", "Fixed **it**."), env("b", "x")),
+    )))]);
+    assert_eq!(
+        plain(view.layout(200)),
+        "wait ✓  → scout · done · turn 1 — Fixed it. (+1 more)"
+    );
+    assert_eq!(plain(view.layout(24)), "wait ✓  → scout · done …");
+}
+
+#[test]
+fn an_unclosed_attribute_quote_does_not_swallow_the_following_paragraphs() {
+    let rows = markdown("<div title=\"unclosed>\n\n**Visible** text\n\n- item", 100);
+    let text = plain(&rows);
+    assert!(text.contains("<div title=\"unclosed>"), "{text}");
+    assert!(bold(&rows, "Visible"), "{rows:?}");
+    assert!(text.contains("item"), "{text}");
 }
