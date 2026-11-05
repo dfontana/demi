@@ -16,10 +16,12 @@
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle steer: reply with exactly: S1"},"messageId":"L1u2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m3"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"L1m3"}}}
+{"turnEnded":true}
 {"event":{"type":"queue","data":[]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Idle follow-up: reply with exactly: F1"},"messageId":"L1u4"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m5"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1"},"messageId":"L1m5"}}}
+{"turnEnded":true}
 {"settled":{"text":"F1","status":"done","usage":{"input":4396,"output":12,"cacheRead":0,"cacheWrite":0,"costUsd":0.0004456,"model":"openai-codex/gpt-6-luna","at":10481}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r10","command":"prompt","success":true}}
@@ -28,6 +30,7 @@
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with exactly: P2"},"messageId":"L1u6"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"L1m7"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m7"}}}
+{"turnEnded":true}
 {"settled":{"text":"P2","status":"done","usage":{"input":2227,"output":6,"cacheRead":0,"cacheWrite":0,"costUsd":0.0002257,"model":"openai-codex/gpt-6-luna","at":12983}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r11","command":"prompt","success":true}}
@@ -54,10 +57,12 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_d3a1714a0e95431395e89bcd596a1795|fc_083d30ac130e8738016adbfe45c1ac8191a125fe9358b22c2e","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
 {"event":{"type":"queue","data":[{"text":"Steer: after the tool finishes, also say S2.","followUp":false},{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true},{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"consumed":"r13"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply: X"},"messageId":"L1u10"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"X"},"messageId":"L1m11"}}}
+{"turnEnded":true}
 {"event":{"type":"queue","data":[{"text":"Queued follow-up via prompt: reply with exactly: F2","followUp":true},{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Steer: after the tool finishes, also say S2."},"messageId":"L1u12"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","title":"bash","name":"bash","kind":"execute"}}}
@@ -67,17 +72,21 @@
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}]}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_5771b9d5c4154cdf92e8d88f096f0feb|fc_083d30ac130e8738016adbfe50e3448191a5007efca1d8db2f","status":"completed","content":[{"type":"content","content":{"type":"text","text":"slept\n"}}],"rawOutput":{"content":[{"type":"text","text":"slept\n"}],"structuredContent":{"output":"slept\n","truncated":false,"exit_code":0,"wall_time_seconds":8}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"S"},"messageId":"L1m14"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m14"}}}
+{"turnEnded":true}
 {"event":{"type":"queue","data":[{"text":"Follow-up: reply with exactly: F3","followUp":true}]}}
 {"consumed":"r14"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Queued follow-up via prompt: reply with exactly: F2"},"messageId":"L1u15"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m16"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"2"},"messageId":"L1m16"}}}
+{"turnEnded":true}
 {"event":{"type":"queue","data":[]}}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Follow-up: reply with exactly: F3"},"messageId":"L1u17"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"F"},"messageId":"L1m18"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"3"},"messageId":"L1m18"}}}
+{"turnEnded":true}
 {"settled":{"text":"F3","status":"done","usage":{"input":1434,"output":77,"cacheRead":12672,"cacheWrite":0,"costUsd":0.00030862,"model":"openai-codex/gpt-6-luna","at":35614}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"event":{"type":"usage","data":{"input":8057,"output":95,"cacheRead":12672,"cacheWrite":0,"costUsd":0.00097992,"context":{"used":2427,"window":272000,"percent":0.8922793865203857},"model":"openai-codex/gpt-6-luna","at":36615}}}
@@ -98,6 +107,8 @@
 {"response":{"id":"r23","command":"clear_queue","success":true}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
+{"turnEnded":true}
 {"settled":{"text":"","status":"aborted","usage":{"input":153,"output":27,"cacheRead":2304,"cacheWrite":0,"costUsd":0.00005184,"model":"openai-codex/gpt-6-luna","at":37512}}}
 {"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
 {"response":{"id":"r24","command":"abort","success":true}}
@@ -113,6 +124,8 @@
 {"response":{"id":"r26","command":"follow_up","success":true}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_57f41997c0d847ebbe163bec7a7a297f|fc_083d30ac130e8738016adbfe60063c8191b9f9bacd8bf6dce1","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
+{"turnEnded":true}
 {"settled":{"text":"","status":"aborted","usage":{"input":221,"output":27,"cacheRead":2304,"cacheWrite":0,"costUsd":0.00005864,"model":"openai-codex/gpt-6-luna","at":40289}}}
 {"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
 {"response":{"id":"r27","command":"abort","success":true}}

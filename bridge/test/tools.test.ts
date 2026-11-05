@@ -284,7 +284,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }, () => {}, fakeTypebox()),
   ]);
   assert.ok(extensionClients.every(Boolean));
-  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "result", "send", "stop", "wait"]);
+  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "remove", "result", "send", "stop", "wait"]);
   directors.emit("session_start");
   children.emit("session_start");
   grandchildren.emit("session_start");
@@ -491,4 +491,116 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
     await closeServer(server, sockets);
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("native wait retries across a daemon restart within its timeout and reports an owner message", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-wait-retry-"));
+  const socketPath = join(directory, "demid.sock");
+  const sockets = new Set<Socket>();
+  const waits: Record<string, unknown>[] = [];
+  let refuse = false;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    let input = "";
+    socket.on("data", (chunk: string) => {
+      input += chunk;
+      let newline: number;
+      while ((newline = input.indexOf("\n")) !== -1) {
+        const request = JSON.parse(input.slice(0, newline)) as RpcRecord;
+        input = input.slice(newline + 1);
+        const params = request.params ?? {};
+        if (request.method === "hello") {
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+        } else if (request.method === "agents.wait") {
+          waits.push(params);
+          if (refuse) {
+            send(socket, { id: request.id, error: { code: 1, message: "an agent cannot wait on itself" } });
+          } else if (waits.length === 1) {
+            // The daemon restarts mid-wait: the connection drops unanswered.
+            socket.destroy();
+          } else {
+            send(socket, { id: request.id, result: { deliveries: [], ownerMessage: true } });
+          }
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  const pi = mockPi();
+  const client = await registerDemiExtension(pi.api, {
+    DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
+  }, () => {}, fakeTypebox());
+  assert.ok(client);
+  pi.emit("session_start");
+  const wait = pi.tools.get("wait")!;
+  try {
+    const result = await wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
+    assert.equal(waits.length, 2, "the dropped wait is asked again");
+    assert.equal(waits[0]!.timeoutMs, 60000);
+    const retried = waits[1]!.timeoutMs as number;
+    assert.ok(retried < 60000 && retried > 50000, `retry keeps the original deadline: ${retried}`);
+    assert.match(text(result), /owner sent you a message/);
+    assert.doesNotMatch(text(result), /Nothing settled/);
+
+    // A refusal is an answer, not a transport failure: never retried.
+    refuse = true;
+    await assert.rejects(
+      wait.execute("call", { timeout_ms: 1000 }, undefined, undefined, { cwd: "/repo" }),
+      /cannot wait on itself/,
+    );
+    assert.equal(waits.length, 3);
+
+    // With the daemon gone for the whole wait, the tool fails at the deadline.
+    refuse = false;
+    await closeServer(server, sockets);
+    const started = Date.now();
+    await assert.rejects(
+      wait.execute("call", { timeout_ms: 600 }, undefined, undefined, { cwd: "/repo" }),
+      /did not come back within the wait/,
+    );
+    assert.ok(Date.now() - started < 3000);
+  } finally {
+    client.stop();
+    if (server.listening) await closeServer(server, sockets);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("native remove resolves the agent, keeps or forgets its workspace and reports refusals", async () => {
+  const rows = [
+    { id: "01DONE", name: "done", role: "worker", lifecycle: { state: "stopped", reason: "killed" } },
+    { id: "01LIVE", name: "live", role: "worker", lifecycle: { state: "running" } },
+  ];
+  const calls: { method: string; params?: Record<string, unknown> }[] = [];
+  const client = {
+    call: async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params });
+      if (method === "agents.list") return rows;
+      if (method !== "agents.remove") throw new Error(`unexpected ${method}`);
+      if (params?.id === "01LIVE") throw new Error("the agent has a live shim or active lease; stop it before removal");
+      return params?.workspace === "forget"
+        ? { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: true,
+            keptEdits: { commit: "abc123", files: ["a.rs"] } }
+        : { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: false };
+    },
+  } as unknown as BridgeClient;
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+
+  const kept = await invoke(pi, "remove", { agent_id: "done" });
+  assert.equal(text(kept), "done: removed\nworkspace kept: demi-done@ in /ws/demi-done");
+  assert.deepEqual(calls.at(-1), { method: "agents.remove", params: { id: "01DONE", workspace: "keep" } });
+
+  const forgotten = await invoke(pi, "remove", { agent_id: "01DO", forget_workspace: true });
+  assert.equal(
+    text(forgotten),
+    "done: removed\nworkspace forgotten (/ws/demi-done)\nunsaved edits kept in commit abc123 (a.rs)",
+  );
+  assert.deepEqual(calls.at(-1), { method: "agents.remove", params: { id: "01DONE", workspace: "forget" } });
+
+  await assert.rejects(invoke(pi, "remove", { agent_id: "live" }), /stop it before removal/);
 });

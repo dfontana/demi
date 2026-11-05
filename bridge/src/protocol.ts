@@ -2379,6 +2379,11 @@ export interface WaitParams {
 /** `agents.wait` result; empty when the timeout passed with nothing settled. */
 export interface WaitResult {
   deliveries: Delivery[];
+  /**
+   * The wait returned early because the owner's message is queued for the
+   * caller; it arrives when this call returns. Respond, then wait again.
+   */
+  ownerMessage?: boolean;
 }
 
 /**

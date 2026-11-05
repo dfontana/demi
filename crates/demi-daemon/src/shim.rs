@@ -131,6 +131,8 @@ pub fn spawn(l: &Launch) -> Result<Ready> {
         .args(["--id", l.id, "--launch", &l.n.to_string(), "--"])
         .args(l.argv)
         .current_dir(l.cwd)
+        // Never inherit demid's own value; `env` sets it when the agent has one.
+        .env_remove(crate::attach::CACHE_ENV)
         .envs(l.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())

@@ -247,8 +247,20 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
     let parked = c.spawn(&w, "parked", json!({}));
     c.idle(&parked);
     c.ok("agents.stop", json!({"id":parked,"mode":"park"}));
-    let active = c.spawn(&w, "active", json!({}));
-    c.idle(&active);
+    // Mid-turn, it holds the only slot (idle workers hold none).
+    let active = c.spawn(
+        &w,
+        &format!(
+            "fake:{}",
+            json!({"reply":"busy","chunks":1,"delay_ms":600_000})
+        ),
+        json!({}),
+    );
+    assert!(wait(|| {
+        let row = c.row(&active);
+        row["lifecycle"]["state"] == "running"
+            && !matches!(row["status"].as_str(), Some("idle" | "starting"))
+    }));
     let error = c.call("attach.begin", json!({"id":parked})).unwrap_err();
     assert!(
         error["message"]
@@ -257,20 +269,24 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
             .contains("capacity limit")
     );
     assert_eq!(c.row(&parked)["lifecycle"]["state"], "parked");
-    let queued = c.spawn(&w, "pending", json!({}));
+    let busy = format!(
+        "fake:{}",
+        json!({"reply":"busy","chunks":1,"delay_ms":600_000})
+    );
+    let queued = c.spawn(&w, &busy, json!({}));
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
-    c.begin(&active, false); // transfers the existing slot, never a new one
+    c.begin(&active, true); // transfers the existing slot, never a new one
     assert_eq!(c.row(&active)["lifecycle"]["state"], "attached");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     w.finish(&active);
     c.completed(&active);
-    assert_eq!(
-        c.row(&queued)["lifecycle"]["state"],
-        "queued",
-        "headless return retains capacity too"
-    );
+    // Back headless and idle, the worker holds no slot: the queue drains.
+    assert!(wait(|| {
+        let row = c.row(&queued);
+        row["lifecycle"]["state"] == "running"
+            && !matches!(row["status"].as_str(), Some("idle" | "starting"))
+    }));
     c.ok("agents.stop", json!({"id":active,"mode":"park"}));
-    c.idle(&queued);
     let cancelled = c.spawn(&w, "not yet launched", json!({}));
     c.ok("agents.stop", json!({"id":cancelled,"mode":"park"}));
     c.ok("agents.stop", json!({"id":queued,"mode":"park"}));

@@ -261,14 +261,15 @@ fn parked_parent_delivery_queues_behind_existing_admission_without_duplicate_pro
     c.ok("agents.stop", json!({"id":parent,"mode":"park"}));
     let mut owner = w.agent_client(&parent);
     let child = owner.spawn(&w.path("work"), &slow("child result", 4, 100));
-    let ahead = c.spawn(&w.path("work"), "already waiting");
+    // Busy once admitted, so it holds the only slot ahead of the parent.
+    let ahead = c.spawn(&w.path("work"), &busy());
     c.idle(&child);
     c.until(&parent, "delivery relaunch waiting for capacity", |row| {
         row["lifecycle"]["state"] == "queued"
     });
     assert!(!w.agent_dir(&parent).join("launch.2.json").exists());
     c.ok("agents.stop", json!({"id":child,"mode":"park"}));
-    c.idle(&ahead);
+    c.working(&ahead);
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "queued");
     w.kill_daemon();
     w.start();
@@ -299,8 +300,8 @@ fn a_queued_slash_send_preflights_after_restart_and_never_reaches_the_model() {
     let parent = c.spawn(&w.path("work"), "idle");
     c.idle(&parent);
     c.ok("agents.stop", json!({"id":parent,"mode":"park"}));
-    let blocker = c.spawn(&w.path("work"), "blocker");
-    c.idle(&blocker);
+    let blocker = c.spawn(&w.path("work"), &busy());
+    c.working(&blocker);
     assert_eq!(
         c.ok("agents.send", json!({"id":parent,"text":"/panel"})),
         "queued"

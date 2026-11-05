@@ -299,7 +299,12 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     let (d, out, caller) = (d.clone(), out.clone(), caller_id.clone());
                     tasks.push(tokio::spawn(async move {
                         let result = match params::<WaitParams>(req.params) {
-                            Ok(p) => crate::delivery::wait(d, caller, p).await.map_err(refused),
+                            Ok(p) => match authorize_wait(&d, caller.as_ref(), &p) {
+                                Ok(()) => {
+                                    crate::delivery::wait(d, caller, p).await.map_err(refused)
+                                }
+                                Err(e) => Err(e),
+                            },
                             Err(e) => Err(e),
                         };
                         let message = match result {
@@ -308,6 +313,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                     id,
                                     ok(WaitResult {
                                         deliveries: claim.deliveries.clone(),
+                                        owner_message: claim.owner_message,
                                     }),
                                 ),
                                 claim: Some(claim),
@@ -541,6 +547,89 @@ fn is_in_subtree(
     Ok(false)
 }
 
+/// What an identity-bound caller may do to `target` (DESIGN §5 "Agent
+/// reach"). The owner (no identity) reaches every agent. No agent may target
+/// itself. The director reaches every other agent; any other agent reaches
+/// its own descendants and, for sends only (`parent_ok`), its parent: a
+/// worker may message its parent but never stop or interrupt it (owner,
+/// 2026-11-05).
+fn authorize_target(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+    target: &AgentId,
+    verb: &str,
+    parent_ok: bool,
+) -> std::result::Result<(), RpcError> {
+    let Some(caller_id) = caller_id else {
+        return Ok(());
+    };
+    if caller_id == target {
+        return Err(refused(format!(
+            "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
+        )));
+    }
+    let caller = d
+        .reg
+        .agent(caller_id)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("unknown caller agent {caller_id}")))?;
+    if caller.role == Role::Director {
+        return Ok(());
+    }
+    if parent_ok && caller.parent_id.as_ref() == Some(target) {
+        return Ok(());
+    }
+    if is_in_subtree(d, caller_id, target, false)? {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "{target} is outside your reach: an agent may {verb} only {}its own descendants",
+        if parent_ok { "its parent and " } else { "" }
+    )))
+}
+
+/// An agent waits only on others (never itself); a non-director agent only
+/// on its own descendants. `agents.result` stays readable for any agent.
+fn authorize_wait(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+    p: &WaitParams,
+) -> std::result::Result<(), RpcError> {
+    for id in p.ids.iter().flatten() {
+        if d.reg.agent(id).map_err(refused)?.is_none() {
+            return Err(refused(format!("unknown agent {id}")));
+        }
+        authorize_target(d, caller_id, id, "wait on", false)?;
+    }
+    Ok(())
+}
+
+/// The text another agent's message shows its recipient, attributed like a
+/// result (`<agent-result …>`). Human sends stay plain; a slash command stays
+/// a command.
+fn attribute_message(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+    text: String,
+) -> std::result::Result<String, RpcError> {
+    let Some(caller_id) = caller_id else {
+        return Ok(text);
+    };
+    if text.trim_start().starts_with('/') {
+        return Ok(text);
+    }
+    let caller = d
+        .reg
+        .agent(caller_id)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("unknown caller agent {caller_id}")))?;
+    Ok(crate::delivery::format_agent_message(
+        &caller.name,
+        caller_id,
+        &text,
+    ))
+}
+
 fn caller_origin(
     d: &Arc<Daemon>,
     caller_id: Option<&AgentId>,
@@ -622,7 +711,9 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         "agents.send" => {
             let p: SendParams = params(p)?;
-            let (text, mode) = (p.text, p.mode);
+            authorize_target(d, caller_id.as_ref(), &p.id, "send to", true)?;
+            let text = attribute_message(d, caller_id.as_ref(), p.text)?;
+            let mode = p.mode;
             let origin = caller_origin(d, caller_id.as_ref())?;
             ok(ask(d, &p.id, |reply| Cmd::Send {
                 text,
@@ -682,6 +773,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         "agents.interrupt" => {
             let p: IdParams = params(p)?;
+            authorize_target(d, caller_id.as_ref(), &p.id, "interrupt", false)?;
             let cleared = ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
             ok(InterruptResult { cleared })
         }
@@ -692,12 +784,24 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         "agents.stop" => {
             let p: StopParams = params(p)?;
+            authorize_target(d, caller_id.as_ref(), &p.id, "stop", false)?;
             let mode = p.mode;
             ask(d, &p.id, |reply| Cmd::Stop { mode, reply }).await?;
             ok(json!({}))
         }
         "agents.remove" => {
             let p: RemoveParams = params(p)?;
+            // The native `remove` tool: the director may remove any stopped
+            // worker, another agent only its own descendants.
+            if let Some(caller) = caller_id.as_ref()
+                && caller_origin(d, Some(caller))? != Origin::Director
+                && !is_in_subtree(d, caller, &p.id, false)?
+            {
+                return Err(refused(format!(
+                    "agent {} is not in your subtree; only the director or an ancestor can remove it",
+                    p.id
+                )));
+            }
             ok(ask(d, &p.id, |reply| Cmd::Remove {
                 workspace: p.workspace,
                 reply,

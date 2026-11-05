@@ -16,7 +16,9 @@
 {"event":{"type":"status","data":{"status":"tool"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User has answered your questions: \"Which color?\"=\"blue\". You can now continue with the user's answers in mind."}}],"rawOutput":{"content":[{"type":"text","text":"User has answered your questions: \"Which color?\"=\"blue\". You can now continue with the user's answers in mind."}],"details":{"answers":[{"questionIndex":0,"question":"Which color?","kind":"option","answer":"blue"}],"cancelled":false}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"blue"},"messageId":"L1m3"}}}
+{"turnEnded":true}
 {"settled":{"text":"blue","status":"done","usage":{"input":5377,"output":58,"cacheRead":5120,"cacheWrite":0,"costUsd":0.0006179,"model":"openai-codex/gpt-6-luna","at":7038}}}
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r4","command":"prompt","success":true}}
@@ -35,6 +37,8 @@
 {"event":{"type":"status","data":{"status":"tool"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","status":"completed","content":[{"type":"content","content":{"type":"text","text":"User declined to answer questions"}}],"rawOutput":{"content":[{"type":"text","text":"User declined to answer questions"}],"details":{"answers":[],"cancelled":true}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
+{"turnEnded":true}
+{"turnEnded":true}
 {"settled":{"text":"","status":"aborted","usage":{"input":221,"output":53,"cacheRead":5120,"cacheWrite":0,"costUsd":0.0000998,"model":"openai-codex/gpt-6-luna","at":28959}}}
 {"event":{"type":"status","data":{"status":"idle","detail":"interrupted"}}}
 {"response":{"id":"r5","command":"abort","success":true}}

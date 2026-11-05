@@ -54,6 +54,13 @@ fn pushed(d: &Daemon, parent: &AgentId, accepted: bool) {
     s.backoff
         .insert(parent.clone(), (tokio::time::Instant::now() + delay, delay));
 }
+impl Router {
+    /// `agent` is blocked in a native `wait` (capacity: §11 Limits).
+    pub(crate) fn waiting(&self, agent: &AgentId) -> bool {
+        let s = self.state.lock().unwrap();
+        s.waits.values().any(|w| w.caller.as_ref() == Some(agent))
+    }
+}
 struct Scope {
     caller: Option<AgentId>,
     ids: Option<Vec<AgentId>>,
@@ -74,6 +81,8 @@ pub enum BridgeBatch {
 pub struct Claim {
     d: Arc<Daemon>,
     pub deliveries: Vec<Delivery>,
+    /// The wait ended because the owner's message is queued for the caller.
+    pub owner_message: bool,
 }
 impl Claim {
     pub fn commit(&self, state: &str) -> Result<()> {
@@ -169,6 +178,7 @@ fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
 }
 
 pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Result<Claim> {
+    let p_caller = caller.clone();
     let ms = p.timeout_ms.unwrap_or(MAX_WAIT_MS);
     if ms > MAX_WAIT_MS {
         return Err("timeoutMs must be at most 120000".into());
@@ -184,10 +194,24 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
         let mut s = d.deliveries.state.lock().unwrap();
         s.next += 1;
         let id = s.next;
-        s.waits.insert(id, Scope { caller, ids: p.ids });
+        s.waits.insert(
+            id,
+            Scope {
+                caller: caller.clone(),
+                ids: p.ids,
+            },
+        );
         WaitRegistration { d: d.clone(), id }
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    // The owner's steering message waits in the caller's queue until this
+    // tool call returns; holding it for the whole timeout made the owner
+    // retype. Such a wait returns at once, with whatever has settled.
+    let owner_waiting = |d: &Daemon| {
+        p_caller
+            .as_ref()
+            .is_some_and(|caller| d.reg.owner_steer_queued(caller))
+    };
     loop {
         {
             let mut s = d.deliveries.state.lock().unwrap();
@@ -199,11 +223,13 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
                     deliveries.push(v);
                 }
             }
-            if !deliveries.is_empty() {
+            let owner_message = owner_waiting(&d);
+            if !deliveries.is_empty() || owner_message {
                 s.reserved.extend(deliveries.iter().map(|v| v.id.clone()));
                 return Ok(Claim {
                     d: d.clone(),
                     deliveries,
+                    owner_message,
                 });
             }
         }
@@ -211,6 +237,7 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
             return Ok(Claim {
                 d,
                 deliveries: vec![],
+                owner_message: false,
             });
         }
         tokio::time::sleep_until(
@@ -329,6 +356,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         let claim = Claim {
             d: d.clone(),
             deliveries,
+            owner_message: false,
         };
         let d = d.clone();
         tokio::spawn(async move {
@@ -491,6 +519,16 @@ fn result_body(v: &Delivery) -> String {
         None => v.text.clone(),
     }
 }
+/// What a recipient sees of another agent's `agents.send`: attributed like
+/// `<agent-result …>`, the body verbatim as result text is.
+pub fn format_agent_message(name: &str, id: &AgentId, text: &str) -> String {
+    format!(
+        "<agent-message from=\"{}\" id=\"{}\">\n{text}\n</agent-message>",
+        escape(name),
+        escape(&id.0)
+    )
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
