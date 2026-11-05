@@ -293,6 +293,12 @@ struct App {
     /// a click, a paste, or another status message cancels it.
     confirm_kill: Option<(AgentId, String)>,
     help: bool,
+    /// First row of the single-column help overlay on narrow terminals.
+    help_scroll: u16,
+    /// The wheel moved the tree's viewport on its own: drawing leaves it
+    /// there instead of snapping back to the selection until the next key
+    /// or click.
+    tree_free_scroll: bool,
     /// Open requests already seen; `None` until the first snapshot, so
     /// questions that were open at startup do not ring.
     known_requests: Option<HashSet<RequestId>>,
@@ -305,6 +311,14 @@ struct App {
     status: String,
     previous_transcript_max: usize,
     tree_rect: Rect,
+    /// The one-line agent switcher of the narrow layout (empty when wide).
+    switcher_rect: Rect,
+    /// The last draw used the narrow layout, where one main pane shows at a
+    /// time: the agent tree while it is focused, otherwise the transcript.
+    narrow: bool,
+    /// The last draw hid the transcript behind the narrow tree pane, so
+    /// `transcript_inner` is stale and must not take clicks.
+    transcript_hidden: bool,
     transcript_inner: Rect,
     input_rect: Rect,
     /// The highlighted row of the slash-command popup, and whether the
@@ -381,6 +395,8 @@ impl Default for App {
             leader: false,
             confirm_kill: None,
             help: false,
+            help_scroll: 0,
+            tree_free_scroll: false,
             known_requests: None,
             bell: false,
             bell_enabled: true,
@@ -391,6 +407,9 @@ impl Default for App {
             status: "Connecting to demid…".into(),
             previous_transcript_max: 0,
             tree_rect: Rect::default(),
+            switcher_rect: Rect::default(),
+            narrow: false,
+            transcript_hidden: false,
             transcript_inner: Rect::default(),
             input_rect: Rect::default(),
             slash_index: 0,
@@ -1510,6 +1529,7 @@ impl App {
 
     fn key_with_worker(&mut self, key: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
         self.sync_editor_agent();
+        self.tree_free_scroll = false;
         if self.kill_armed() {
             if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
                 let (id, _) = self.confirm_kill.take().expect("armed");
@@ -1573,11 +1593,21 @@ impl App {
         }
 
         if self.help {
-            if matches!(
-                key.code,
-                CrosstermKeyCode::Esc | CrosstermKeyCode::Enter | CrosstermKeyCode::Char('?' | 'q')
-            ) {
-                self.help = false;
+            match key.code {
+                CrosstermKeyCode::Esc
+                | CrosstermKeyCode::Enter
+                | CrosstermKeyCode::Char('?' | 'q') => {
+                    self.help = false;
+                    self.help_scroll = 0;
+                }
+                // The narrow overlay is one scrolling column.
+                CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                }
+                CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                _ => {}
             }
             return None;
         }
@@ -1795,7 +1825,19 @@ impl App {
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.move_tree(-1),
             CrosstermKeyCode::Char('J') => self.jump_needing_input(true),
             CrosstermKeyCode::Char('K') => self.jump_needing_input(false),
-            CrosstermKeyCode::Enter => self.toggle_tree_row(),
+            CrosstermKeyCode::Enter => {
+                // Narrow terminals show one pane at a time: Enter opens the
+                // selected agent's transcript; h/l fold there.
+                if self.narrow {
+                    if self.selected.is_some() {
+                        self.focus = Focus::Transcript;
+                    }
+                } else {
+                    self.toggle_tree_row();
+                }
+            }
+            CrosstermKeyCode::Char('h') | CrosstermKeyCode::Left => self.fold_tree_row(true),
+            CrosstermKeyCode::Char('l') | CrosstermKeyCode::Right => self.fold_tree_row(false),
             CrosstermKeyCode::PageUp => self.move_tree(-10),
             CrosstermKeyCode::PageDown => self.move_tree(10),
             CrosstermKeyCode::Char('g') => self.focus_director(),
@@ -1822,6 +1864,8 @@ impl App {
             }
             CrosstermKeyCode::Enter => self.transcript.toggle_focused(),
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
+            // Narrow terminals hide the tree behind the transcript.
+            CrosstermKeyCode::Esc if self.narrow => self.focus = Focus::Tree,
             _ => {}
         }
         None
@@ -2218,30 +2262,39 @@ impl App {
             }
             return;
         }
+        if matches!(kind, MouseEventKind::Down(_)) {
+            self.tree_free_scroll = false;
+        }
         match kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                if self.tree_rect.contains(Position::new(x, y)) {
-                    let visible = self.visible_agents();
-                    if self.tree_rect.height <= 1 {
-                        let mut col = SWITCHER_PREFIX.len();
-                        let target = x.saturating_sub(self.tree_rect.x) as usize;
-                        for agent in visible.into_iter().skip(self.switcher_start) {
-                            let width = Span::raw(switcher_label(agent)).width();
-                            if (col..col.saturating_add(width)).contains(&target) {
-                                self.selected = Some(agent.id.clone());
-                                break;
-                            }
-                            col = col.saturating_add(width);
-                        }
-                    } else {
-                        let row =
-                            self.tree_scroll + y.saturating_sub(self.tree_rect.y + 1) as usize;
-                        if let Some(agent) = visible.get(row) {
+                if self.switcher_rect.contains(Position::new(x, y)) {
+                    // Picks the agent under the click; the pane shown below
+                    // stays as it was.
+                    let mut col = SWITCHER_PREFIX.len();
+                    let target = x.saturating_sub(self.switcher_rect.x) as usize;
+                    for agent in self.visible_agents().into_iter().skip(self.switcher_start) {
+                        let width = Span::raw(switcher_label(agent)).width();
+                        if (col..col.saturating_add(width)).contains(&target) {
                             self.selected = Some(agent.id.clone());
+                            break;
                         }
+                        col = col.saturating_add(width);
                     }
-                    self.focus = Focus::Tree;
-                } else if self.transcript_inner.contains(Position::new(x, y)) {
+                } else if self.tree_rect.contains(Position::new(x, y)) {
+                    let row = self.tree_scroll + y.saturating_sub(self.tree_rect.y + 1) as usize;
+                    if let Some(agent) = self.visible_agents().get(row) {
+                        self.selected = Some(agent.id.clone());
+                        // On a narrow terminal a tap opens the agent: only one
+                        // pane shows, so selecting alone would change nothing.
+                        self.focus = if self.narrow {
+                            Focus::Transcript
+                        } else {
+                            Focus::Tree
+                        };
+                    } else {
+                        self.focus = Focus::Tree;
+                    }
+                } else if self.transcript_visible(x, y) {
                     let row = y.saturating_sub(self.transcript_inner.y) as usize;
                     self.transcript.click(row);
                     self.focus = Focus::Transcript;
@@ -2249,14 +2302,26 @@ impl App {
                     self.focus = Focus::Input;
                 }
             }
-            MouseEventKind::ScrollDown if self.transcript_inner.contains(Position::new(x, y)) => {
+            MouseEventKind::ScrollDown if self.tree_rect.contains(Position::new(x, y)) => {
+                self.tree_scroll = self.tree_scroll.saturating_add(3);
+                self.tree_free_scroll = true;
+            }
+            MouseEventKind::ScrollUp if self.tree_rect.contains(Position::new(x, y)) => {
+                self.tree_scroll = self.tree_scroll.saturating_sub(3);
+                self.tree_free_scroll = true;
+            }
+            MouseEventKind::ScrollDown if self.transcript_visible(x, y) => {
                 self.transcript.scroll += 3;
             }
-            MouseEventKind::ScrollUp if self.transcript_inner.contains(Position::new(x, y)) => {
+            MouseEventKind::ScrollUp if self.transcript_visible(x, y) => {
                 self.scroll_up(3);
             }
             _ => {}
         }
+    }
+
+    fn transcript_visible(&self, x: u16, y: u16) -> bool {
+        !self.transcript_hidden && self.transcript_inner.contains(Position::new(x, y))
     }
 
     /// Scrolling up past the top fetches the preceding page.
@@ -2571,15 +2636,31 @@ impl App {
         }
     }
 
+    fn selected_has_children(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|id| self.agents.iter().any(|a| a.parent_id.as_ref() == Some(id)))
+    }
+
+    fn fold_tree_row(&mut self, fold: bool) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        if !self.selected_has_children() {
+            return;
+        }
+        if fold {
+            self.collapsed.insert(id);
+        } else {
+            self.collapsed.remove(&id);
+        }
+    }
+
     fn toggle_tree_row(&mut self) {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let has_children = self
-            .agents
-            .iter()
-            .any(|a| a.parent_id.as_ref() == Some(&id));
-        if has_children && !self.collapsed.remove(&id) {
+        if self.selected_has_children() && !self.collapsed.remove(&id) {
             self.collapsed.insert(id);
         }
     }
@@ -2891,6 +2972,10 @@ impl App {
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         let narrow = area.width < 92;
+        self.narrow = narrow;
+        self.transcript_hidden = false;
+        self.tree_rect = Rect::default();
+        self.switcher_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
             (
                 Rect::new(area.x, area.y, area.width, 1),
@@ -2909,10 +2994,13 @@ impl App {
                 .split(body);
             (cols[0], cols[1])
         };
-        self.tree_rect = tree_area;
         if narrow {
+            // One main pane at a time below the switcher: the agent tree
+            // while it is focused, otherwise the transcript (draw_agent).
+            self.switcher_rect = tree_area;
             self.draw_switcher(frame, tree_area);
         } else {
+            self.tree_rect = tree_area;
             self.draw_tree(frame, tree_area);
         }
         self.draw_agent(frame, right_area);
@@ -2938,7 +3026,7 @@ impl App {
             self.draw_inbox(frame, area);
         }
         if self.help {
-            draw_help(frame, area);
+            self.help_scroll = draw_help(frame, area, self.help_scroll);
         }
         if self.picker.is_some() {
             self.draw_picker(frame, area);
@@ -3010,7 +3098,8 @@ impl App {
         let rows: Vec<_> = self.visible_agents().into_iter().cloned().collect();
         let max_scroll = rows.len().saturating_sub(inner.height as usize);
         self.tree_scroll = self.tree_scroll.min(max_scroll);
-        if let Some(selected) = self.selected.as_ref()
+        if !self.tree_free_scroll
+            && let Some(selected) = self.selected.as_ref()
             && let Some(index) = rows.iter().position(|a| &a.id == selected)
         {
             if index < self.tree_scroll {
@@ -3063,6 +3152,14 @@ impl App {
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
+            if self.narrow && self.focus == Focus::Tree && !self.agents.is_empty() {
+                self.tree_rect = area;
+                self.transcript_hidden = true;
+                self.input_rect = Rect::default();
+                self.slash_popup = None;
+                self.draw_tree(frame, area);
+                return;
+            }
             frame.render_widget(
                 Paragraph::new("No agents yet. Dispatch one with `demi dispatch`.")
                     .block(Block::bordered().title(" Demi ")),
@@ -3096,8 +3193,17 @@ impl App {
                 Constraint::Length(below_height),
             ])
             .split(area);
-        self.draw_agent_header(frame, parts[0], &agent);
-        self.draw_transcript(frame, parts[1]);
+        if self.narrow && self.focus == Focus::Tree {
+            // The tree takes the header's and the transcript's rows; the
+            // input stays below it.
+            let main = parts[0].union(parts[1]);
+            self.tree_rect = main;
+            self.transcript_hidden = true;
+            self.draw_tree(frame, main);
+        } else {
+            self.draw_agent_header(frame, parts[0], &agent);
+            self.draw_transcript(frame, parts[1]);
+        }
         // Like Pi: widgets and the queue sit above the input, the newest
         // queued message nearest it; status entries and lower widgets below.
         let skip = above.len().saturating_sub(above_height as usize);
@@ -3998,7 +4104,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j/k", "next/prev agent"),
             ("J/K", "next/prev needing input"),
             ("pgup/pgdn", "move 10 agents"),
-            ("enter", "fold/unfold subagents"),
+            ("enter", "fold (narrow: open transcript)"),
+            ("h/l, ←/→", "fold/unfold subagents"),
             ("g", "the director"),
         ],
     ),
@@ -4008,6 +4115,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j/k, pgup/pgdn", "scroll"),
             (",/.", "prev/next expandable row"),
             ("enter/click", "expand/collapse"),
+            ("esc", "back to agents (narrow)"),
         ],
     ),
     (
@@ -4035,9 +4143,37 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect) {
+/// Draws the help overlay and returns the scroll it used: two columns when
+/// they fit, otherwise one column that j/k scroll.
+fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
     let height = 24.min(area.height);
     let width = 90.min(area.width);
+    if width < 70 {
+        let modal = Rect::new(area.x, area.y, width, area.height);
+        let block = Block::bordered().title(" Keys · j/k scroll · esc closes ");
+        let inner = block.inner(modal);
+        let mut lines = Vec::new();
+        for (section, keys) in HELP {
+            lines.push(Line::from(*section).bold());
+            for (key, what) in *keys {
+                let key = Span::styled(format!(" {key} "), Style::default().fg(Color::Cyan));
+                // Too long for one row: the description goes on its own.
+                if key.width() + Span::raw(*what).width() > inner.width as usize {
+                    lines.push(Line::from(key));
+                    lines.push(Line::from(format!("     {what}")));
+                } else {
+                    lines.push(Line::from(vec![key, Span::raw(*what)]));
+                }
+            }
+        }
+        let scroll = scroll.min((lines.len() as u16).saturating_sub(inner.height));
+        frame.render_widget(Clear, modal);
+        frame.render_widget(
+            Paragraph::new(lines).block(block).scroll((scroll, 0)),
+            modal,
+        );
+        return scroll;
+    }
     let modal = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -4066,6 +4202,7 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect) {
     for (area, lines) in columns.iter().zip(lines) {
         frame.render_widget(Paragraph::new(lines), *area);
     }
+    0
 }
 
 /// The `interrupted` agents in Resume-all order (DESIGN §4): directors
@@ -4112,7 +4249,13 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
         above.push(Line::styled(format!("{kind}: {text}"), MUTED));
     }
-    let count = |origin| agent.queued.iter().filter(|q| q.origin == Some(origin)).count();
+    let count = |origin| {
+        agent
+            .queued
+            .iter()
+            .filter(|q| q.origin == Some(origin))
+            .count()
+    };
     let others: Vec<String> = [
         (Origin::Agent, "agents"),
         (Origin::Director, "director"),
