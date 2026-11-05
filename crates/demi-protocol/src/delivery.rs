@@ -49,6 +49,10 @@ pub struct WaitParams {
 #[serde(rename_all = "camelCase")]
 pub struct WaitResult {
     pub deliveries: Vec<Delivery>,
+    /// The wait returned early because the owner's message is queued for the
+    /// caller; it arrives when this call returns. Respond, then wait again.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub owner_message: bool,
 }
 
 /// `agents.result`: the agent's last settled turn. Returns `AgentResult`, or

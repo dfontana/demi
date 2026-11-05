@@ -492,3 +492,80 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("native wait retries across a daemon restart within its timeout and reports an owner message", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-wait-retry-"));
+  const socketPath = join(directory, "demid.sock");
+  const sockets = new Set<Socket>();
+  const waits: Record<string, unknown>[] = [];
+  let refuse = false;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    let input = "";
+    socket.on("data", (chunk: string) => {
+      input += chunk;
+      let newline: number;
+      while ((newline = input.indexOf("\n")) !== -1) {
+        const request = JSON.parse(input.slice(0, newline)) as RpcRecord;
+        input = input.slice(newline + 1);
+        const params = request.params ?? {};
+        if (request.method === "hello") {
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+        } else if (request.method === "agents.wait") {
+          waits.push(params);
+          if (refuse) {
+            send(socket, { id: request.id, error: { code: 1, message: "an agent cannot wait on itself" } });
+          } else if (waits.length === 1) {
+            // The daemon restarts mid-wait: the connection drops unanswered.
+            socket.destroy();
+          } else {
+            send(socket, { id: request.id, result: { deliveries: [], ownerMessage: true } });
+          }
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  const pi = mockPi();
+  const client = await registerDemiExtension(pi.api, {
+    DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
+  }, () => {}, fakeTypebox());
+  assert.ok(client);
+  pi.emit("session_start");
+  const wait = pi.tools.get("wait")!;
+  try {
+    const result = await wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
+    assert.equal(waits.length, 2, "the dropped wait is asked again");
+    assert.equal(waits[0]!.timeoutMs, 60000);
+    const retried = waits[1]!.timeoutMs as number;
+    assert.ok(retried < 60000 && retried > 50000, `retry keeps the original deadline: ${retried}`);
+    assert.match(text(result), /owner sent you a message/);
+    assert.doesNotMatch(text(result), /Nothing settled/);
+
+    // A refusal is an answer, not a transport failure: never retried.
+    refuse = true;
+    await assert.rejects(
+      wait.execute("call", { timeout_ms: 1000 }, undefined, undefined, { cwd: "/repo" }),
+      /cannot wait on itself/,
+    );
+    assert.equal(waits.length, 3);
+
+    // With the daemon gone for the whole wait, the tool fails at the deadline.
+    refuse = false;
+    await closeServer(server, sockets);
+    const started = Date.now();
+    await assert.rejects(
+      wait.execute("call", { timeout_ms: 600 }, undefined, undefined, { cwd: "/repo" }),
+      /did not come back within the wait/,
+    );
+    assert.ok(Date.now() - started < 3000);
+  } finally {
+    client.stop();
+    if (server.listening) await closeServer(server, sockets);
+    await rm(directory, { recursive: true, force: true });
+  }
+});

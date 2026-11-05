@@ -731,6 +731,11 @@ impl Drop for World {
     }
 }
 
+/// What a recipient sees of another agent's send (DESIGN §5).
+fn agent_msg(name: &str, id: &str, text: &str) -> String {
+    format!("<agent-message from=\"{name}\" id=\"{id}\">\n{text}\n</agent-message>")
+}
+
 fn wait(f: impl FnMut() -> bool) -> bool {
     wait_for(WAIT, f)
 }
@@ -1072,7 +1077,13 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         if action == "resume" {
             c.ok("agents.resume", json!({"id":limited}));
         } else {
-            let mut caller = w.agent_client(&tail);
+            // The director reaches any agent; a worker only its parent and
+            // descendants.
+            let director = c.ok("director.ensure", json!({}))["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut caller = w.agent_client(&director);
             assert_eq!(
                 caller.ok(
                     "agents.send",
@@ -1106,14 +1117,18 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         );
         assert_eq!(
             continued["_meta"]["demi"]["origin"],
-            if action == "resume" { "demi" } else { "agent" }
+            if action == "resume" {
+                "demi"
+            } else {
+                "director"
+            }
         );
         if action == "send" {
             assert!(
                 continued["content"]["text"]
                     .as_str()
                     .unwrap()
-                    .ends_with("continue after limit")
+                    .ends_with("continue after limit\n</agent-message>")
             );
         }
         for n in [1, 2] {
@@ -1561,12 +1576,17 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agents.send",
         json!({"id": root, "text": "director send", "origin": "human"}),
     );
+    let director_send = agent_msg(
+        director_row["name"].as_str().unwrap(),
+        &director,
+        "director send",
+    );
     assert!(wait(|| human
         .messages(&root)
         .iter()
-        .any(|(_, text)| text == "ok: director send")));
+        .any(|(_, text)| *text == format!("ok: {director_send}"))));
     assert_eq!(
-        prompt(&root, "director send")["_meta"]["demi"]["origin"],
+        prompt(&root, &director_send)["_meta"]["demi"]["origin"],
         "director"
     );
     let child = from_director.ok(
@@ -1611,12 +1631,13 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agents.send",
         json!({"id": grandchild, "text": "worker send", "origin": "director"}),
     );
+    let worker_send = agent_msg("director-child", &child, "worker send");
     assert!(wait(|| human
         .messages(&grandchild)
         .iter()
-        .any(|(_, text)| text == "ok: worker send")));
+        .any(|(_, text)| *text == format!("ok: {worker_send}"))));
     assert_eq!(
-        prompt(&grandchild, "worker send")["_meta"]["demi"]["origin"],
+        prompt(&grandchild, &worker_send)["_meta"]["demi"]["origin"],
         "agent"
     );
 
@@ -1667,9 +1688,21 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         .to_owned();
     let worker = c.spawn(&w.path("work"), "worker caller");
     c.idle(&worker);
-    let target = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 250));
-    c.until(&target, "busy target", |r| r["status"] == "thinking");
+    // A worker may message only its parent and descendants: the target is
+    // its child.
     let mut from_worker = w.agent_client(&worker);
+    let target = from_worker.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":slow("a b c d e f g h", 8, 250)}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.until(&target, "busy target", |r| r["status"] == "thinking");
+    let worker_name = c.row(&worker)["name"].as_str().unwrap().to_owned();
+    let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    let worker_text = agent_msg(&worker_name, &worker, "queued worker follow-up");
+    let director_text = agent_msg(&director_name, &director, "queued director steer");
     from_worker.ok(
         "agents.send",
         json!({"id":target,"text":"queued worker follow-up","mode":"follow_up","origin":"human"}),
@@ -1686,10 +1719,10 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         let messages = c.messages(&target);
         messages
             .iter()
-            .any(|(_, text)| text == "ok: queued worker follow-up")
+            .any(|(_, text)| *text == format!("ok: {worker_text}"))
             && messages
                 .iter()
-                .any(|(_, text)| text == "ok: queued director steer")
+                .any(|(_, text)| *text == format!("ok: {director_text}"))
     }));
     c.idle(&target);
     let transcript = c.transcript(&target);
@@ -1705,10 +1738,11 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         3,
         "no original prompt or queued work is replayed"
     );
-    assert_eq!(users[0]["_meta"]["demi"]["origin"], "human");
-    assert_eq!(users[1]["content"]["text"], "queued director steer");
+    // The worker dispatched the target, so its task is the worker's.
+    assert_eq!(users[0]["_meta"]["demi"]["origin"], "agent");
+    assert_eq!(users[1]["content"]["text"], director_text.as_str());
     assert_eq!(users[1]["_meta"]["demi"]["origin"], "director");
-    assert_eq!(users[2]["content"]["text"], "queued worker follow-up");
+    assert_eq!(users[2]["content"]["text"], worker_text.as_str());
     assert_eq!(users[2]["_meta"]["demi"]["origin"], "agent");
     c.ok("agents.stop", json!({"id":target,"mode":"park"}));
     assert_eq!(
@@ -3129,7 +3163,23 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
             {"method":"setWidget","widgetKey":"todo","widgetLines":["- a","- b"],"widgetPlacement":"belowEditor"}
         ]})
     );
-    let id = c.spawn(&w.path("work"), &task);
+    // A worker reaches its descendants: the peer that messages this agent
+    // below is its parent.
+    let peer = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"peer","name":"peer"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&peer);
+    let id = w.agent_client(&peer).ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":task}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let row = c.until(&id, "extension ui on the row", |row| {
         row["extensionStatus"]["mcp"] == "2 servers" && row["widgets"][0]["key"] == "todo"
     });
@@ -3146,14 +3196,14 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     assert_eq!(row["queued"][0]["origin"], "human", "{row}");
     // Another agent's message in the same queue is not the owner's to edit.
-    let peer = c.spawn(&w.path("work"), "peer");
-    c.idle(&peer);
     w.agent_client(&peer).ok(
         "agents.send",
         json!({"id": id, "text": "peer note", "mode": "follow_up"}),
     );
+    // A row carries each queued message's first line: the attribution tag.
+    let peer_tag = format!("<agent-message from=\"peer\" id=\"{peer}\">");
     c.until(&id, "peer note queued", |row| {
-        row["queued"][1]["text"] == "peer note" && row["queued"][1]["origin"] == "agent"
+        row["queued"][1]["text"] == peer_tag.as_str() && row["queued"][1]["origin"] == "agent"
     });
 
     let cleared = c.ok("agents.dequeue", json!({"id": id}));
@@ -3161,7 +3211,7 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     let row = c.until(&id, "only the peer note requeued", |row| {
         row["queued"].as_array().is_some_and(|q| q.len() == 1)
     });
-    assert_eq!(row["queued"][0]["text"], "peer note", "{row}");
+    assert_eq!(row["queued"][0]["text"], peer_tag.as_str(), "{row}");
     assert_eq!(row["queued"][0]["origin"], "agent", "{row}");
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     c.until(&id, "queue emptied", |row| row.get("queued").is_none());
@@ -3192,4 +3242,174 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     let row = c.until(&id, "parked", |row| row["lifecycle"]["state"] == "parked");
     assert!(row.get("extensionStatus").is_none(), "{row}");
     assert!(row.get("widgets").is_none(), "{row}");
+}
+
+#[test]
+fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = spawn_director(&mut c, &w, "director");
+    let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    let mut from_director = w.agent_client(&director);
+    let spawn = |client: &mut Client, name: &str| {
+        client.ok(
+            "agents.spawn",
+            json!({"role":"worker","cwd":w.path("work"),"task":"hello","name":name}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let worker = spawn(&mut from_director, "impl");
+    let sibling = spawn(&mut from_director, "sibling");
+    let mut from_worker = w.agent_client(&worker);
+    let child = spawn(&mut from_worker, "impl-child");
+    for id in [&worker, &sibling, &child] {
+        c.idle(id);
+    }
+    c.idle(&director);
+    let refusal = |client: &mut Client, method: &str, params: Value| -> String {
+        client.call(method, params).unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Never itself: send, wait, stop and interrupt all refuse, the director too.
+    for (method, params) in [
+        ("agents.send", json!({"id": worker, "text": "me?"})),
+        ("agents.wait", json!({"ids": [worker], "timeoutMs": 0})),
+        ("agents.stop", json!({"id": worker, "mode": "kill"})),
+        ("agents.interrupt", json!({"id": worker})),
+    ] {
+        let message = refusal(&mut from_worker, method, params);
+        assert!(message.contains("itself"), "{method}: {message}");
+    }
+    let message = refusal(
+        &mut from_director,
+        "agents.send",
+        json!({"id": director, "text": "me?"}),
+    );
+    assert!(message.contains("itself"), "{message}");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+
+    // Outside the worker's parent and subtree: refused, but result is readable.
+    for (method, params) in [
+        ("agents.send", json!({"id": sibling, "text": "hi"})),
+        ("agents.wait", json!({"ids": [sibling], "timeoutMs": 0})),
+        ("agents.stop", json!({"id": sibling, "mode": "park"})),
+        ("agents.interrupt", json!({"id": sibling})),
+    ] {
+        let message = refusal(&mut from_worker, method, params);
+        assert!(
+            message.contains("outside your reach"),
+            "{method}: {message}"
+        );
+    }
+    let message = refusal(
+        &mut from_worker,
+        "agents.wait",
+        json!({"ids": [director], "timeoutMs": 0}),
+    );
+    assert!(message.contains("outside your reach"), "{message}");
+    assert_eq!(
+        from_worker.ok("agents.result", json!({"id": sibling}))["text"],
+        "ok: hello"
+    );
+    assert_eq!(c.row(&sibling)["lifecycle"]["state"], "running");
+
+    // A worker messages its parent and its child; the recipient sees who sent it.
+    from_worker.ok(
+        "agents.send",
+        json!({"id": director, "text": "Architecture note: use one renderer."}),
+    );
+    let to_director = agent_msg("impl", &worker, "Architecture note: use one renderer.");
+    assert!(
+        wait(|| c
+            .messages(&director)
+            .iter()
+            .any(|(kind, text)| kind == "user_message_chunk" && *text == to_director)),
+        "{:?}",
+        c.messages(&director)
+    );
+    from_worker.ok("agents.send", json!({"id": child, "text": "next step"}));
+    let to_child = agent_msg("impl", &worker, "next step");
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| *text == format!("ok: {to_child}"))));
+    from_worker.ok("agents.wait", json!({"ids": [child], "timeoutMs": 0}));
+
+    // The director reaches any other agent; the owner's sends stay plain.
+    from_director.ok("agents.send", json!({"id": child, "text": "from above"}));
+    let from_above = agent_msg(&director_name, &director, "from above");
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| *text == format!("ok: {from_above}"))));
+    c.ok("agents.send", json!({"id": child, "text": "owner words"}));
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| text == "ok: owner words")));
+
+    // The child may stop its parent; the worker its child.
+    from_worker.ok("agents.stop", json!({"id": child, "mode": "park"}));
+    c.until(&child, "parked", |r| r["lifecycle"]["state"] == "parked");
+}
+
+#[test]
+fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = spawn_director(&mut c, &w, "director");
+    // The director is mid-turn (as in a tool call); its wait covers its
+    // descendants, of which none settles.
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": slow("a b c d e f g h i j", 40, 250)}),
+    );
+    c.until(&director, "busy director", |r| r["status"] == "thinking");
+    let waiter = {
+        let mut from_director = w.agent_client(&director);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = from_director.ok("agents.wait", json!({"timeoutMs": 12000}));
+            (result, started.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = Instant::now();
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": "owner: stop and look at this", "mode": "steer"}),
+    );
+    let (result, elapsed) = waiter.join().unwrap();
+    assert_eq!(result, json!({"deliveries": [], "ownerMessage": true}));
+    assert!(
+        sent.elapsed() < Duration::from_secs(8) && elapsed < Duration::from_secs(10),
+        "returned after {elapsed:?}"
+    );
+    // A message the owner queued as a follow-up does not end a wait: it
+    // arrives only after the whole run, not after this tool call.
+    c.idle(&director);
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": slow("a b c d e f g h i j", 40, 250)}),
+    );
+    c.until(&director, "busy again", |r| r["status"] == "thinking");
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": "owner: later", "mode": "follow_up"}),
+    );
+    c.until(&director, "follow-up queued", |r| {
+        r["queued"][0]["origin"] == "human" && r["queued"][0]["followUp"] == true
+    });
+    let mut from_director = w.agent_client(&director);
+    let started = Instant::now();
+    let result = from_director.ok("agents.wait", json!({"timeoutMs": 1000}));
+    assert_eq!(result, json!({"deliveries": []}));
+    assert!(started.elapsed() >= Duration::from_millis(900));
 }

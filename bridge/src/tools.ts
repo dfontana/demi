@@ -12,7 +12,7 @@ import type {
   InteractionRequest,
   InteractionResponse,
 } from "./protocol.ts";
-import type { BridgeClient } from "./client.ts";
+import { BridgeDisconnectedError, type BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
@@ -84,7 +84,7 @@ export function registerDemiTools(
     name: "send",
     label: "Send",
     description:
-      "Send a message to a Demi agent. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
+      "Send a message to a Demi agent: your parent or one of your descendants (the director may message any other agent); never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, so it is never mistaken for the owner's words; the owner's own messages arrive plain. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
     promptSnippet: "Send or steer a Demi agent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -139,7 +139,8 @@ export function registerDemiTools(
   pi.registerTool({
     name: "wait",
     label: "Wait",
-    description: "Wait for settled worker results, claiming them instead of pushing them. Defaults to your descendants. At most 120 seconds.",
+    description:
+      "Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself; the director may also wait on other agents. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most 120 seconds; a daemon restart during the wait is retried within that time.",
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: 120000 })),
@@ -150,11 +151,8 @@ export function registerDemiTools(
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
-      const result = await client.callIsolated<WaitResult>("agents.wait", {
-        ...(ids === undefined ? {} : { ids }),
-        ...(params.timeout_ms === undefined ? {} : { timeoutMs: params.timeout_ms }),
-      }, signal);
-      return { content: [{ type: "text", text: result.deliveries.length ? formatResults(result.deliveries) : "Nothing settled yet." }], details: result };
+      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, signal);
+      return { content: [{ type: "text", text: formatWait(result) }], details: result };
     },
   });
 
@@ -262,7 +260,8 @@ export function registerDemiTools(
   pi.registerTool({
     name: "stop",
     label: "Stop",
-    description: "Park an agent to free memory, or kill it and leave it stopped.",
+    description:
+      "Park an agent to free memory, or kill it and leave it stopped. Only your parent or your descendants (the director: any other agent); never yourself — to finish, end your turn instead.",
     promptSnippet: "Park or kill a Demi agent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -282,6 +281,70 @@ export function registerDemiTools(
       };
     },
   });
+}
+
+/** Pi's wait ceiling and default, as demid's `MAX_WAIT_MS`. */
+const MAX_WAIT_MS = 120_000;
+
+/**
+ * `agents.wait` on its own connection, retried when that connection closes
+ * before the reply (a daemon restart): demid released the wait's coverage and
+ * any unwritten claim with the connection, so asking again within the
+ * original deadline claims nothing twice. Refusals and aborts are not retried.
+ */
+async function waitAcrossRestarts(
+  client: BridgeClient,
+  ids: string[] | undefined,
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<WaitResult> {
+  const deadline = Date.now() + (timeoutMs ?? MAX_WAIT_MS);
+  let backoff = 250;
+  let first = true;
+  for (;;) {
+    const remaining = Math.max(0, deadline - Date.now());
+    const wanted = first ? timeoutMs : remaining;
+    first = false;
+    try {
+      return await client.callIsolated<WaitResult>("agents.wait", {
+        ...(ids === undefined ? {} : { ids }),
+        ...(wanted === undefined ? {} : { timeoutMs: wanted }),
+      }, signal);
+    } catch (error) {
+      if (!(error instanceof BridgeDisconnectedError)) throw error;
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new Error(`${error.message}; the Demi daemon did not come back within the wait`);
+      }
+      await sleep(Math.min(backoff, left), signal);
+      backoff = Math.min(2_000, backoff * 2);
+    }
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason instanceof Error ? signal!.reason : new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function formatWait(result: WaitResult): string {
+  const parts: string[] = [];
+  if (result.ownerMessage) {
+    parts.push("The owner sent you a message; it arrives as soon as this call returns. Respond to it, then call wait again if you still need to.");
+  }
+  if (result.deliveries.length) parts.push(formatResults(result.deliveries));
+  else if (!result.ownerMessage) parts.push("Nothing settled yet.");
+  return parts.join("\n\n");
 }
 
 function formatRequestsForTool(requests: InteractionRequest[]): string {

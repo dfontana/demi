@@ -17,6 +17,7 @@ use demi_protocol::event::{AgentEvent, QueuedMessage};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
+use demi_protocol::meta::Origin;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -787,6 +788,16 @@ impl Registry {
         let mut map = self.stale.lock().unwrap();
         let entry = map.entry(id.clone()).or_default();
         std::mem::replace(&mut entry.notice, notice.clone()) != notice
+    }
+
+    /// Whether the owner's (human) steering message waits in the agent's
+    /// harness queue, i.e. arrives once its current tool call returns.
+    pub fn owner_steer_queued(&self, id: &AgentId) -> bool {
+        self.live.lock().unwrap().get(id).is_some_and(|live| {
+            live.queued
+                .iter()
+                .any(|q| !q.follow_up && q.origin == Some(Origin::Human))
+        })
     }
 
     /// A new launch reports afresh.
