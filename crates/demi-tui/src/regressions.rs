@@ -51,6 +51,18 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+fn header_stats(agent: &AgentRow) -> String {
+    let app = App::default();
+    let mut terminal = Terminal::new(TestBackend::new(160, 2)).unwrap();
+    terminal
+        .draw(|frame| app.draw_agent_header(frame, frame.area(), agent))
+        .unwrap();
+    (0..160)
+        .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
 
 #[test]
 fn queued_agents_are_visible_as_queued_in_the_tree() {
@@ -1701,7 +1713,7 @@ fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
     };
     let text = screen(&mut app, 140, 28);
     assert!(text.contains("failed: workspace: bad base"), "{text}");
-    assert!(text.contains("failed · ctx —"), "{text}");
+    assert!(text.contains("failed · — · — · tokens —"), "{text}");
     assert!(!text.contains("starting"), "{text}");
 }
 
@@ -1729,6 +1741,56 @@ fn slash_app() -> App {
     );
     app.focus = Focus::Input;
     app
+}
+
+#[test]
+fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
+    let mut app = app();
+    app.agents[0].usage = serde_json::from_value(json!({
+        "input":12345,"output":2000000,"cacheRead":500,"cacheWrite":0,
+        "costUsd":1.23456,"at":1,"context":{"window":200000,"percent":36.4}
+    }))
+    .unwrap();
+    let worker = header_stats(&app.agents[0]);
+    assert!(
+        worker.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · cache r500 w0 hit4%"),
+        "{worker}"
+    );
+    assert!(!worker.contains("ctx "), "{worker}");
+    assert!(!worker.contains("cost "), "{worker}");
+
+    app.agents[0].role = Role::Director;
+    let director = header_stats(&app.agents[0]);
+    assert!(
+        director.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · cache r500 w0 hit4%"),
+        "{director}"
+    );
+    assert!(!director.contains("diff"), "{director}");
+
+    app.agents[0].usage = serde_json::from_value(json!({
+        "input":0,"output":0,"cacheRead":0,"cacheWrite":0,"at":1
+    }))
+    .unwrap();
+    let missing_context_and_cost = header_stats(&app.agents[0]);
+    assert!(
+        missing_context_and_cost.contains("idle · — · — · ↓0 ↑0 · cache r0 w0 hit—"),
+        "{missing_context_and_cost}"
+    );
+    assert!(
+        !missing_context_and_cost.contains("ctx "),
+        "{missing_context_and_cost}"
+    );
+    assert!(
+        !missing_context_and_cost.contains("cost "),
+        "{missing_context_and_cost}"
+    );
+
+    app.agents[0].usage = None;
+    let missing_usage = header_stats(&app.agents[0]);
+    assert!(
+        missing_usage.contains("idle · — · — · tokens — · cache —"),
+        "{missing_usage}"
+    );
 }
 
 #[test]
