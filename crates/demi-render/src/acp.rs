@@ -93,13 +93,17 @@ fn tool(t: &ToolCall) -> Tool {
             _ => None,
         })
         .collect();
+    // A dispatch completes once the worker is accepted, not when its task finishes; the
+    // adapter-normalized title already carries the launch metadata worth showing.
+    let summary = (name == "dispatch" && !params.is_empty() && status != ToolStatus::Failed)
+        .then(String::new);
     Tool {
         name,
         kind,
         params,
         status,
         output,
-        summary: None,
+        summary,
     }
 }
 

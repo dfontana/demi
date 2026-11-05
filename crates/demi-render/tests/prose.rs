@@ -120,10 +120,11 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
     assert!(!header.contains('┌'), "{header:?}");
     assert!(!header.contains('|'), "{header:?}");
     assert!(!header.contains("**"), "{header:?}");
+    // Rendered emphasis survives under the thinking row's dim italic.
     let agent = thinking[0]
         .spans
         .iter()
-        .find(|span| span.content.contains("Agent"))
+        .find(|span| span.content == "A")
         .expect("rendered table header");
     let style = thinking[0].style.patch(agent.style);
     for modifier in [Modifier::BOLD, Modifier::DIM, Modifier::ITALIC] {
@@ -359,4 +360,147 @@ fn html_preprocessing_does_not_rewrite_code_examples_entities_or_valid_autolinks
     let raw = "```html\n<agent-result id=\"x\" turn=\"1\" status=\"done\">\n**literal** &amp;\n</agent-result>\n```";
     assert!(plain(&markdown(raw, 200)).contains("**literal** &amp;"));
     assert!(!plain(&markdown(raw, 200)).contains("agent result"));
+}
+
+#[test]
+fn multiline_html_attributes_stay_literal_including_the_closing_angle() {
+    let src = "<div\n title=\"**literal**\"\n>\n**OK**\n</div>";
+    let rows = markdown(src, 240);
+    let text = plain(&rows);
+    let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    assert!(
+        compact(&text).contains(&compact("<div title=\"**literal**\" >")),
+        "{text:?}"
+    );
+    assert!(text.contains("</div>"), "{text:?}");
+    assert!(bold(&rows, "OK"), "{rows:?}");
+    assert!(!bold(&rows, "literal"), "{rows:?}");
+}
+
+#[test]
+fn unclosed_result_envelopes_stay_literal_when_the_only_closer_is_code_or_comment() {
+    let open = "<agent-result id=\"x\" turn=\"1\" status=\"done\">";
+    for tail in [
+        "```html\n</agent-result>\n```",
+        "`</agent-result>`",
+        "<!-- </agent-result> -->",
+        "<!--\n</agent-result>\n-->",
+    ] {
+        let src = format!("{open}\n**Visible**\n\n{tail}");
+        let rows = markdown(&src, 200);
+        let text = plain(&rows);
+        assert!(text.contains(open), "{tail:?}: {text:?}");
+        assert!(!text.contains("agent result"), "{tail:?}: {text:?}");
+        assert!(bold(&rows, "Visible"), "{tail:?}: {rows:?}");
+    }
+}
+
+#[test]
+fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_body() {
+    let summary = |name: &str, output: &str| {
+        let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(tool(
+            name,
+            name,
+            ToolKind::Other,
+            output,
+        )))]);
+        plain(view.layout(200))
+    };
+    let envelope = "<agent-result id=\"w1\" name=\"scout\" turn=\"2\" status=\"done\">\n**Complete**\n</agent-result>";
+    assert_eq!(
+        summary("wait", envelope),
+        "wait ✓  → agent result · id: w1 · name: scout · turn: 2 · status: done"
+    );
+    assert_eq!(
+        summary("wait", "\n```rust\n\nfn main() {}\n```\nlater"),
+        "wait ✓  → fn main() {}"
+    );
+    assert_eq!(
+        summary("wait", "---\n\n| a | b |\n|---|---|\n| 1 | 2 |"),
+        "wait ✓  → a b"
+    );
+
+    // A long highlighted tail used to be rendered whole for one collapsed row.
+    let code = "    let value = some::path::call(argument, &mut other)?;\n".repeat(1300);
+    let long = format!("**Done** with the change\n\n```rust\n{code}```\n");
+    assert!(long.len() > 70_000);
+    let started = std::time::Instant::now();
+    assert_eq!(summary("result", &long), "result ✓  → Done with the change");
+    let mut thinking = TranscriptView::from_entries(&[entry(SessionUpdate::AgentThoughtChunk(
+        ContentChunk::new(ContentBlock::Text(TextContent::new(long.as_str()))),
+    ))]);
+    assert_eq!(plain(thinking.layout(200)), "thinking Done with the change");
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_millis() < 300, "{elapsed:?}");
+}
+
+#[test]
+fn tool_and_thinking_rows_are_dimmed_so_assistant_text_stands_out_but_failures_do_not() {
+    let dim = |row: &Line<'_>, span: &ratatui::text::Span<'_>| {
+        row.style
+            .patch(span.style)
+            .add_modifier
+            .contains(Modifier::DIM)
+    };
+    let all_dim = |rows: &[Line<'_>]| {
+        rows.iter().all(|r| {
+            r.spans
+                .iter()
+                .filter(|s| !s.content.trim().is_empty())
+                .all(|s| dim(r, s))
+        })
+    };
+    let mut view = TranscriptView::from_entries(&[
+        entry(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Answer text")),
+        ))),
+        entry(SessionUpdate::ToolCall(tool(
+            "wait",
+            "wait scout",
+            ToolKind::Other,
+            "**Complete**\n\nbody",
+        ))),
+        entry(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("**Plan** it")),
+        ))),
+    ]);
+    view.toggle(1);
+    let rows = view.layout(80).to_vec();
+    let text = plain(&rows);
+    let answer = rows
+        .iter()
+        .position(|r| plain(std::slice::from_ref(r)).contains("Answer"))
+        .unwrap();
+    assert!(
+        rows[answer].spans.iter().all(|s| !dim(&rows[answer], s)),
+        "{:?}",
+        rows[answer]
+    );
+    let tool_row = rows
+        .iter()
+        .position(|r| plain(std::slice::from_ref(r)).starts_with("wait"))
+        .unwrap();
+    let thinking_row = rows
+        .iter()
+        .position(|r| plain(std::slice::from_ref(r)).starts_with("thinking"))
+        .unwrap();
+    assert!(tool_row < thinking_row, "{text}");
+    // Collapsed header, expanded Markdown body and thinking row are all secondary.
+    assert!(all_dim(&rows[tool_row..=thinking_row]), "{rows:?}");
+
+    let mut failed = tool("bash", "bash: false", ToolKind::Execute, "boom");
+    failed.status = ToolCallStatus::Failed;
+    let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(failed))]);
+    let row = view.layout(80)[0].clone();
+    let undimmed: String = row
+        .spans
+        .iter()
+        .filter(|s| !dim(&row, s))
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        undimmed.contains('✗') && undimmed.contains("boom"),
+        "{row:?}"
+    );
+    assert!(!undimmed.contains("bash"), "{row:?}");
 }

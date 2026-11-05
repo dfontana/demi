@@ -191,6 +191,78 @@ pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// A one-line summary of `src` for collapsed rows: the inline text of its first block
+/// with text (a table's header row, a code block's first line), with emphasis styles.
+/// Unlike [`markdown`] it never lays out or highlights the body, so it stays cheap for
+/// long output.
+pub(crate) fn gist(src: &str) -> Line<'static> {
+    let src = crate::markup::readable(src);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut styles = vec![Style::new()];
+    let mut in_code = false;
+    for event in Parser::new_ext(&src, parse_opts()) {
+        let style = *styles.last().unwrap();
+        let text = match event {
+            Event::Start(tag) => {
+                in_code = matches!(tag, Tag::CodeBlock(_));
+                styles.push(match tag {
+                    Tag::Strong | Tag::Heading { .. } | Tag::TableHead => style.bold(),
+                    Tag::Emphasis => style.italic(),
+                    Tag::Strikethrough => style.crossed_out(),
+                    _ => style,
+                });
+                continue;
+            }
+            Event::End(end) => {
+                styles.pop();
+                match end {
+                    TagEnd::TableCell => " ".into(),
+                    TagEnd::Emphasis
+                    | TagEnd::Strong
+                    | TagEnd::Strikethrough
+                    | TagEnd::Superscript
+                    | TagEnd::Subscript
+                    | TagEnd::Link
+                    | TagEnd::Image => continue,
+                    _ if spans.is_empty() => continue,
+                    _ => break, // the first block with text is the summary
+                }
+            }
+            Event::Text(t) if in_code => match t.lines().find(|l| !l.trim().is_empty()) {
+                Some(line) => {
+                    spans.push(Span::styled(line.to_owned(), style));
+                    break;
+                }
+                None => continue,
+            },
+            Event::Code(t) => {
+                spans.push(Span::styled(t.into_string(), style.cyan()));
+                continue;
+            }
+            Event::TaskListMarker(done) => (if done { "[x] " } else { "[ ] " }).into(),
+            Event::FootnoteReference(label) => format!("[^{label}]"),
+            Event::SoftBreak | Event::HardBreak | Event::Rule => " ".into(),
+            Event::Text(t)
+            | Event::Html(t)
+            | Event::InlineHtml(t)
+            | Event::InlineMath(t)
+            | Event::DisplayMath(t) => t.replace('\n', " "),
+        };
+        if spans.is_empty() {
+            let text = text.trim_start();
+            if !text.is_empty() {
+                spans.push(Span::styled(text.to_owned(), style));
+            }
+        } else {
+            spans.push(Span::styled(text, style));
+        }
+    }
+    if let Some(last) = spans.last_mut() {
+        last.content = last.content.trim_end().to_owned().into();
+    }
+    Line::from(spans)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/reference_definitions.rs"]
 mod tests;
