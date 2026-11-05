@@ -16,6 +16,8 @@ pub struct Paths {
     pub state: PathBuf,
     /// Harness sessions and workspaces: `$XDG_DATA_HOME/demi`.
     pub data: PathBuf,
+    /// Agents' cache directories (`DEMI_CACHE_DIR`): `$XDG_CACHE_HOME/demi`.
+    pub cache: PathBuf,
 }
 
 impl Paths {
@@ -31,6 +33,7 @@ impl Paths {
             runtime,
             state: state.join("demi"),
             data: xdg.data_dir().join("demi"),
+            cache: xdg.cache_dir().join("demi"),
         })
     }
 
@@ -52,5 +55,16 @@ impl Paths {
 
     pub fn workspaces(&self) -> PathBuf {
         self.data.join("workspaces")
+    }
+
+    /// Root of the per-workspace cache directories: `cache/ws`.
+    pub fn workspace_caches(&self) -> PathBuf {
+        self.cache.join("ws")
+    }
+
+    /// Root of the per-repository cache directories for agents outside a
+    /// Demi workspace (shared mode): `cache/repo`.
+    pub fn repo_caches(&self) -> PathBuf {
+        self.cache.join("repo")
     }
 }

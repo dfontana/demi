@@ -260,6 +260,15 @@ async fn pause(st: &Shared, wake: &Notify, ms: u64) -> bool {
 }
 
 fn next_turn(st: &mut State, prompt: &str) -> Turn {
+    // `fake-env:NAME` replies with the harness's own value of NAME, so tests
+    // can check the environment Demi launched it with.
+    if let Some(name) = prompt.strip_prefix("fake-env:") {
+        let value = std::env::var(name.trim()).unwrap_or_else(|_| "<unset>".into());
+        return Turn {
+            reply: Some(format!("env {}={value}", name.trim())),
+            ..Turn::default()
+        };
+    }
     if let Some(inline) = prompt.strip_prefix("fake:") {
         return serde_json::from_str(inline).unwrap_or_else(|e| Turn {
             error: Some(format!("bad fake directive: {e}")),

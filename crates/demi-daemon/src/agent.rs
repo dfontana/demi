@@ -1052,7 +1052,8 @@ impl Actor {
 
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
-        let env: Vec<_> = attach::env(cfg, &rec, true).into_iter().collect();
+        let places = crate::cache::places(&self.d, &rec)?;
+        let env: Vec<_> = attach::env(cfg, &rec, true, &places).into_iter().collect();
         let manifest = json!({
             "argv": argv,
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -1457,7 +1458,10 @@ impl Actor {
                     return;
                 }
                 self.set_lifecycle(Lifecycle::Attached);
-                let created = attach::create(&self.d.cfg, &rec, &l).await;
+                let created = match crate::cache::places(&self.d, &rec) {
+                    Ok(places) => attach::create(&self.d.cfg, &rec, &l, &places).await,
+                    Err(e) => Err(e),
+                };
                 if let Err(e) = created {
                     match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
                         Ok(false) => {

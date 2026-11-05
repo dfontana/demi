@@ -1053,3 +1053,112 @@ fn forgetting_a_stale_workspace_reports_its_kept_edits() {
     assert!(!ls.contains("(demi-old@)"), "{ls}");
     assert_eq!(world.row("old").get("jjWorkspace"), None);
 }
+
+/// The value of `name` the fake harness reports in `agent`'s environment.
+fn agent_env(world: &World, agent: &str, name: &str) -> String {
+    world.ok(&["send", agent, &format!("fake-env:{name}")]);
+    let want = format!("env {name}=");
+    let show = show_until(world, agent, &want);
+    show.rsplit(&want)
+        .next()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// Every agent in a Demi workspace gets that workspace's `DEMI_CACHE_DIR`
+/// outside its working copy; shared agents get a per-repo one; configured
+/// `[launch.env]` templates expand against them; forget keeps the cache and
+/// `--delete-dir` deletes it, never another directory.
+#[test]
+fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
+    let world = World::new();
+    let repo = world.repo("cachey");
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWS_DIR = '{{workspace}}'\n\n[repos.\"{}\".env]\nREPO_ONLY = 'yes {{repo}}'\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    dispatch_isolated(&world, &repo, "w");
+    let workspace = PathBuf::from(world.row("w")["cwd"].as_str().unwrap());
+    let ws_id = world.row("w")["workspaceId"].as_str().unwrap().to_owned();
+    let caches = world.path("home/.cache/demi");
+    let cache = caches.join("ws").join(&ws_id);
+    assert_eq!(
+        agent_env(&world, "w", "DEMI_CACHE_DIR"),
+        cache.display().to_string()
+    );
+    assert!(cache.is_dir() && !cache.starts_with(&workspace));
+    assert_eq!(
+        agent_env(&world, "w", "CARGO_TARGET_DIR"),
+        cache.join("target").display().to_string()
+    );
+    assert_eq!(
+        agent_env(&world, "w", "WS_DIR"),
+        workspace.display().to_string()
+    );
+    assert_eq!(
+        agent_env(&world, "w", "REPO_ONLY"),
+        format!("yes {}", fs::canonicalize(&repo).unwrap().display())
+    );
+
+    // A shared dispatch whose cwd is inside the workspace shares its cache.
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--name",
+        "inside",
+        "task",
+    ]);
+    world.idle("inside");
+    assert_eq!(
+        agent_env(&world, "inside", "DEMI_CACHE_DIR"),
+        cache.display().to_string()
+    );
+
+    // Shared mode in the owner's checkout: a per-repository cache, and no
+    // `{workspace}` to expand.
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--name",
+        "shared",
+        "task",
+    ]);
+    world.idle("shared");
+    let shared = agent_env(&world, "shared", "DEMI_CACHE_DIR");
+    assert!(
+        shared.starts_with(&caches.join("repo/cachey-").display().to_string()),
+        "{shared}"
+    );
+    assert_eq!(agent_env(&world, "shared", "WS_DIR"), "<unset>");
+    assert_eq!(
+        agent_env(&world, "shared", "CARGO_TARGET_DIR"),
+        format!("{shared}/target")
+    );
+
+    // Forget keeps the cache; --delete-dir deletes it and nothing else.
+    let unrelated = caches.join("ws/not-a-demi-workspace");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(cache.join("artifact"), "built").unwrap();
+    world.ok(&["stop", "w", "inside", "--kill"]);
+    assert!(world.ok(&["forget", "w"]).contains("directory kept"));
+    assert!(cache.join("artifact").exists());
+    assert!(
+        world
+            .ok(&["forget", "w", "--delete-dir"])
+            .contains("directory deleted")
+    );
+    assert!(!cache.exists() && !workspace.exists());
+    assert!(unrelated.exists() && PathBuf::from(&shared).exists());
+}

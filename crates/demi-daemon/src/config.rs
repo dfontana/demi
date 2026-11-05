@@ -1,6 +1,7 @@
 //! The currently supported subset of config.toml. Other sections are left
 //! for their owning tickets; malformed TOML or supported values fail startup.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use demi_protocol::agent::{HarnessId, McpSel};
@@ -106,6 +107,7 @@ pub struct Settings {
     pub parking: Parking,
     pub notify: NotificationSettings,
     pub defaults: Defaults,
+    pub launch_env: LaunchEnv,
 }
 
 #[derive(Default, Deserialize)]
@@ -139,6 +141,10 @@ struct FileConfig {
     notify: NotificationSettings,
     #[serde(default)]
     defaults: RawDefaults,
+    #[serde(default)]
+    launch: RawLaunch,
+    #[serde(default)]
+    repos: BTreeMap<String, RawRepo>,
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -169,6 +175,8 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         .map_err(|e| format!("config {}: {e}", path.display()))?;
     let defaults =
         parse_defaults(parsed.defaults).map_err(|e| format!("config {}: {e}", path.display()))?;
+    let launch_env = parse_launch_env(parsed.launch, parsed.repos)
+        .map_err(|e| format!("config {}: {e}", path.display()))?;
     Ok(Settings {
         logs: parsed.logs,
         limits: parsed.limits,
@@ -176,6 +184,7 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         parking: parsed.park,
         notify: parsed.notify,
         defaults,
+        launch_env,
     })
 }
 
@@ -239,6 +248,194 @@ fn parse_harness(value: &str) -> Result<HarnessId> {
             "invalid harness `{value}` (expected pi, claude, or acp:<id>)"
         )),
     }
+}
+
+/// `[launch] env` and `[repos."<abs path>"] env`: extra environment for
+/// every agent launch, as templates over the launch's places (DESIGN §10).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchEnv {
+    pub global: BTreeMap<String, EnvTemplate>,
+    /// Keyed by the configured absolute repository path.
+    pub repos: Vec<(PathBuf, BTreeMap<String, EnvTemplate>)>,
+}
+
+/// One `NAME = "template"` value: literal text with `{cache}`,
+/// `{workspace}` and `{repo}` placeholders; `{{` and `}}` are literal braces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvTemplate(Vec<EnvPart>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvPart {
+    Text(String),
+    Cache,
+    Workspace,
+    Repo,
+}
+
+/// What a launch's templates expand against. A missing place omits every
+/// variable whose template uses it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Places {
+    /// `DEMI_CACHE_DIR`.
+    pub cache: Option<PathBuf>,
+    /// The Demi workspace directory, when the agent runs in one.
+    pub workspace: Option<PathBuf>,
+    /// The repository (jj workspace) root the agent works in.
+    pub repo: Option<PathBuf>,
+}
+
+/// Variables `[launch] env` may not set: Demi's own and those Demi sets for
+/// correctness on every launch.
+fn reserved_env(name: &str) -> bool {
+    name.starts_with("DEMI_")
+        || matches!(
+            name,
+            "PI_CODING_AGENT_DIR" | "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT"
+        )
+}
+
+impl EnvTemplate {
+    pub fn parse(text: &str) -> Result<EnvTemplate> {
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if let Some(after) = rest.strip_prefix("{{") {
+                literal.push('{');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("}}") {
+                literal.push('}');
+                rest = after;
+            } else if c == '{' {
+                let end = rest
+                    .find('}')
+                    .ok_or_else(|| format!("unclosed `{{` in `{text}`"))?;
+                let part = match &rest[1..end] {
+                    "cache" => EnvPart::Cache,
+                    "workspace" => EnvPart::Workspace,
+                    "repo" => EnvPart::Repo,
+                    other => {
+                        return Err(format!(
+                            "unknown placeholder `{{{other}}}` in `{text}` (expected {{cache}}, {{workspace}} or {{repo}}; write {{{{ for a literal brace)"
+                        ));
+                    }
+                };
+                if !literal.is_empty() {
+                    parts.push(EnvPart::Text(std::mem::take(&mut literal)));
+                }
+                parts.push(part);
+                rest = &rest[end + 1..];
+            } else if c == '}' {
+                return Err(format!(
+                    "unmatched `}}` in `{text}` (write }}}} for a literal brace)"
+                ));
+            } else {
+                literal.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        if !literal.is_empty() {
+            parts.push(EnvPart::Text(literal));
+        }
+        Ok(EnvTemplate(parts))
+    }
+
+    /// The expanded value, or `None` when a place it uses is missing.
+    pub fn expand(&self, places: &Places) -> Option<String> {
+        let mut out = String::new();
+        for part in &self.0 {
+            let place = match part {
+                EnvPart::Text(text) => {
+                    out.push_str(text);
+                    continue;
+                }
+                EnvPart::Cache => places.cache.as_deref(),
+                EnvPart::Workspace => places.workspace.as_deref(),
+                EnvPart::Repo => places.repo.as_deref(),
+            };
+            out.push_str(&place?.to_string_lossy());
+        }
+        Some(out)
+    }
+}
+
+impl LaunchEnv {
+    /// The variables to set for a launch: `[launch] env`, then the matching
+    /// `[repos."<path>"] env` (a repo entry wins by name). A repo entry
+    /// matches when its path and `places.repo` canonicalize to the same
+    /// directory. Variables whose templates use a missing place are omitted.
+    pub fn resolve(&self, places: &Places) -> BTreeMap<String, String> {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let repo = places.repo.as_deref().map(canonical);
+        let mut templates: BTreeMap<&str, &EnvTemplate> = self
+            .global
+            .iter()
+            .map(|(name, template)| (name.as_str(), template))
+            .collect();
+        if let Some(repo) = &repo {
+            for (path, env) in &self.repos {
+                if &canonical(path) == repo {
+                    templates.extend(env.iter().map(|(name, t)| (name.as_str(), t)));
+                }
+            }
+        }
+        templates
+            .into_iter()
+            .filter_map(|(name, template)| Some((name.to_owned(), template.expand(places)?)))
+            .collect()
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLaunch {
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRepo {
+    env: BTreeMap<String, String>,
+}
+
+fn parse_env_table(
+    table: &str,
+    raw: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, EnvTemplate>> {
+    raw.into_iter()
+        .map(|(name, value)| {
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return Err(format!("{table}: invalid variable name `{name}`"));
+            }
+            if reserved_env(&name) {
+                return Err(format!(
+                    "{table}: `{name}` is set by Demi and can't be configured"
+                ));
+            }
+            if value.contains('\0') {
+                return Err(format!("{table}.{name}: value contains a NUL byte"));
+            }
+            let template =
+                EnvTemplate::parse(&value).map_err(|e| format!("{table}.{name}: {e}"))?;
+            Ok((name, template))
+        })
+        .collect()
+}
+
+fn parse_launch_env(launch: RawLaunch, repos: BTreeMap<String, RawRepo>) -> Result<LaunchEnv> {
+    let global = parse_env_table("launch.env", launch.env)?;
+    let repos = repos
+        .into_iter()
+        .map(|(path, repo)| {
+            let table = format!("repos.\"{path}\".env");
+            let path = PathBuf::from(&path);
+            if !path.is_absolute() {
+                return Err(format!("{table}: repository path must be absolute"));
+            }
+            Ok((path, parse_env_table(&table, repo.env)?))
+        })
+        .collect::<Result<_>>()?;
+    Ok(LaunchEnv { global, repos })
 }
 
 #[cfg(test)]
@@ -340,6 +537,86 @@ mod tests {
             "[notify]\ndesktop = 'yes'",
             "[notify]\nunknown = true",
             "not toml",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = read_settings(&path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+    }
+
+    #[test]
+    fn launch_env_templates_expand_per_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(
+            read_settings(&path).unwrap().launch_env,
+            LaunchEnv::default()
+        );
+        let repo = dir.path().join("repo");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        // The repo entry names the repo through a `..` alias: matching is by
+        // canonical path.
+        let alias = dir.path().join("other/../repo");
+        std::fs::write(
+            &path,
+            format!(
+                "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWHERE = 'ws={{workspace}}'\nPLAIN = 'a{{{{b}}}}c'\n\n[repos.\"{}\".env]\nCARGO_TARGET_DIR = '{{cache}}/repo-target'\nREPO_ONLY = '{{repo}}'\n",
+                alias.display()
+            ),
+        )
+        .unwrap();
+        let env = read_settings(&path).unwrap().launch_env;
+        let cache = dir.path().join("cache/ws/w1");
+        let places = Places {
+            cache: Some(cache.clone()),
+            workspace: Some(dir.path().join("ws")),
+            repo: Some(repo.clone()),
+        };
+        let resolved = env.resolve(&places);
+        assert_eq!(
+            resolved["CARGO_TARGET_DIR"],
+            format!("{}/repo-target", cache.display())
+        );
+        assert_eq!(resolved["REPO_ONLY"], repo.display().to_string());
+        assert_eq!(
+            resolved["WHERE"],
+            format!("ws={}", dir.path().join("ws").display())
+        );
+        assert_eq!(resolved["PLAIN"], "a{b}c");
+
+        // Another repo gets only the global table; missing places omit.
+        let resolved = env.resolve(&Places {
+            cache: Some(cache.clone()),
+            workspace: None,
+            repo: Some(other.clone()),
+        });
+        assert_eq!(
+            resolved.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["CARGO_TARGET_DIR", "PLAIN"]
+        );
+        assert_eq!(
+            resolved["CARGO_TARGET_DIR"],
+            format!("{}/target", cache.display())
+        );
+        let resolved = env.resolve(&Places::default());
+        assert_eq!(
+            resolved.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["PLAIN"]
+        );
+
+        for text in [
+            "[launch.env]\nX = '{cach}'",
+            "[launch.env]\nX = '{cache'",
+            "[launch.env]\nX = 'a}b'",
+            "[launch.env]\nDEMI_CACHE_DIR = '/x'",
+            "[launch.env]\nPI_CODING_AGENT_DIR = '/x'",
+            "[launch.env]\n'A=B' = '/x'",
+            "[launch.env]\nX = 1",
+            "[launch]\nunknown = 1",
+            "[repos.'relative/path'.env]\nX = 'y'",
+            "[repos.'/abs'.envs]\nX = 'y'",
         ] {
             std::fs::write(&path, text).unwrap();
             let error = read_settings(&path).unwrap_err();

@@ -546,6 +546,7 @@ mod tests {
             runtime: tmp.path().join("runtime"),
             state: tmp.path().join("state"),
             data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
         }
     }
 

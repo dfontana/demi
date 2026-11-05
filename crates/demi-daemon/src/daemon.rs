@@ -77,6 +77,8 @@ pub struct Config {
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
+    /// `[launch] env` and `[repos."<path>"] env` (DESIGN §10).
+    pub launch_env: crate::config::LaunchEnv,
     pub max_running: u32,
     pub writers_per_repo: u32,
     pub idle_park_minutes: u32,
@@ -121,6 +123,7 @@ impl Config {
             desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             defaults: settings.defaults,
+            launch_env: settings.launch_env,
             max_running: settings.limits.max_running.get(),
             writers_per_repo: settings.limits.writers_per_repo.get(),
             idle_park_minutes,
@@ -240,7 +243,8 @@ impl Daemon {
     /// Refuses while another agent uses the workspace; `Jj::forget`
     /// snapshots first and deletes only a Demi-owned directory under the
     /// workspaces root. A forgotten workspace's leftover directory may still
-    /// be deleted.
+    /// be deleted. Deleting the directory also deletes the workspace's cache
+    /// directory (`cache/ws/<id>`); without `delete_dir` both are kept.
     pub async fn forget_workspace(
         &self,
         ws: &WorkspaceRecord,
@@ -265,14 +269,20 @@ impl Daemon {
             base: ws.base.clone(),
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
+        let (caches, ws_id) = (self.cfg.paths.workspace_caches(), ws.id.0.clone());
         // A stale workspace's forget may run update-stale.
         let _repo_lock = self.repo_lock(&ws.repo_root).await;
         let kept = tokio::task::spawn_blocking(move || {
-            if forgotten {
+            let kept = if forgotten {
                 crate::workspace::remove_dir(&root, &plan, owned).map(|()| None)
             } else {
                 jj.forget(&root, &plan, owned, delete_dir)
+            }?;
+            // The workspace's cache directory goes with its directory.
+            if delete_dir {
+                crate::workspace::remove_cache_dir(&caches, &ws_id, owned)?;
             }
+            Ok::<_, crate::workspace::Error>(kept)
         })
         .await
         .map_err(ctx("jj forget task"))?
@@ -983,6 +993,7 @@ mod history_tests {
             runtime: dir.join("runtime"),
             state: dir.join("state"),
             data: dir.join("data"),
+            cache: dir.join("cache"),
         };
         Arc::new(Daemon {
             reg: Registry::open(&paths.db()).unwrap(),
@@ -1001,6 +1012,7 @@ mod history_tests {
                 desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 defaults: crate::config::Defaults::default(),
+                launch_env: crate::config::LaunchEnv::default(),
                 max_running: 8,
                 writers_per_repo: 3,
                 idle_park_minutes: 20,
@@ -1045,6 +1057,40 @@ mod history_tests {
             spec,
             created_at: now(),
         }
+    }
+
+    #[test]
+    fn launch_env_sets_the_cache_and_templates_but_never_demis_own_variables() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nFROM_DISPATCH = 'config'\nPLAIN = 'x'\n",
+        )
+        .unwrap();
+        let mut cfg = daemon(temp.path()).cfg.clone();
+        cfg.launch_env = crate::config::read_settings(&config).unwrap().launch_env;
+        let mut rec = record(AgentId("A1".into()));
+        rec.spec.env = std::collections::BTreeMap::from([
+            ("FROM_DISPATCH".into(), "dispatch".into()),
+            ("DEMI_CACHE_DIR".into(), "/stale".into()),
+            ("DEMI_AGENT_ID".into(), "spoof".into()),
+        ]);
+        let places = crate::config::Places {
+            cache: Some("/c/ws/w1".into()),
+            ..Default::default()
+        };
+        let env = crate::attach::env(&cfg, &rec, true, &places);
+        assert_eq!(env["DEMI_CACHE_DIR"], "/c/ws/w1");
+        assert_eq!(env["CARGO_TARGET_DIR"], "/c/ws/w1/target");
+        assert_eq!(env["FROM_DISPATCH"], "config");
+        assert_eq!(env["DEMI_AGENT_ID"], "A1");
+        // No cache: no DEMI_CACHE_DIR (the shim removes an inherited one) and
+        // no variable that needs it.
+        let env = crate::attach::env(&cfg, &rec, true, &Default::default());
+        assert!(!env.contains_key("DEMI_CACHE_DIR"));
+        assert!(!env.contains_key("CARGO_TARGET_DIR"));
+        assert_eq!(env["PLAIN"], "x");
     }
 
     #[tokio::test]
