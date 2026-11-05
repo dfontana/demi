@@ -86,7 +86,7 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
 }
 
 #[test]
-fn inherited_isolated_mode_freezes_parent_without_inheriting_its_base() {
+fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_base() {
     let mut w = World::new();
     let repo = w.repo("nested-base-repo");
     w.jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
@@ -123,13 +123,30 @@ fn inherited_isolated_mode_freezes_parent_without_inheriting_its_base() {
     assert_ne!(parent_snapshot, main, "parent edit must be snapshotted");
     assert_eq!(jj_revision(&w, &parent_path, "@-"), main);
 
-    // Omitting workspace/base inherits isolated mode, not the parent's
-    // dispatch-specific `main` base, so the nested checkpoint includes edits.
+    // Omitting workspace/base joins the parent's workspace (owner, Round 11).
     let mut nested_dispatch = w.agent_client(&parent_id);
-    let nested_id = nested_dispatch.ok(
+    let joined_id = nested_dispatch.ok(
         "agents.spawn",
         json!({
             "role":"worker", "cwd":parent_path, "task":"default nested child"
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let joined = owner.idle(&joined_id);
+    assert_eq!(joined["parentId"], parent_id);
+    assert_eq!(joined["workspaceId"], parent["workspaceId"]);
+    assert_eq!(joined["cwd"], parent["cwd"]);
+    assert_eq!(jj_revision(&w, &parent_path, "@"), parent_snapshot);
+
+    // Isolated without a base does not take the parent's dispatch-specific
+    // `main` base: the nested checkpoint includes the parent's edits.
+    let nested_id = nested_dispatch.ok(
+        "agents.spawn",
+        json!({
+            "role":"worker", "cwd":parent_path, "task":"isolated nested child",
+            "workspace":{"kind":"isolated"}
         }),
     )["id"]
         .as_str()

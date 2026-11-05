@@ -26,8 +26,9 @@ impl Default for Logs {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Maximum worker depth. A parentless worker is depth 1; the director is 0.
-    pub max_depth: u8,
+    /// Maximum worker depth, unlimited when unset (owner, Round 11). A
+    /// parentless worker is depth 1; the director is 0.
+    pub max_depth: Option<u8>,
     pub max_running: std::num::NonZeroU32,
     pub writers_per_repo: std::num::NonZeroU32,
 }
@@ -35,7 +36,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_depth: 2,
+            max_depth: None,
             max_running: std::num::NonZeroU32::new(50).unwrap(),
             writers_per_repo: std::num::NonZeroU32::new(50).unwrap(),
         }
@@ -251,7 +252,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let defaults = read_settings(&path).unwrap();
         assert_eq!(defaults.logs.retention_days, 30);
-        assert_eq!(defaults.limits.max_depth, 2);
+        assert_eq!(defaults.limits.max_depth, None, "no default depth limit");
         assert_eq!(
             defaults.rate_limit.patterns,
             ["429", "rate limit", "usage limit", "quota"]
@@ -265,11 +266,12 @@ mod tests {
         assert_eq!(defaults.limits.writers_per_repo.get(), 50);
         assert_eq!(defaults.parking.idle_minutes.get(), 20);
         for (text, days, depth) in [
-            ("", 30, 2),
-            ("[logs]\nretention_days = 0", 0, 2),
-            ("[logs]\nretention_days = 7", 7, 2),
-            ("[limits]\nmax_depth = 0", 30, 0),
-            ("[limits]\nmax_depth = 4", 30, 4),
+            ("", 30, None),
+            ("[logs]\nretention_days = 0", 0, None),
+            ("[logs]\nretention_days = 7", 7, None),
+            ("[limits]\nmax_depth = 0", 30, Some(0)),
+            ("[limits]\nmax_depth = 4", 30, Some(4)),
+            ("[limits]\nmax_depth = 255", 30, Some(255)),
         ] {
             std::fs::write(&path, text).unwrap();
             let settings = read_settings(&path).unwrap();

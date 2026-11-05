@@ -284,7 +284,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }, () => {}, fakeTypebox()),
   ]);
   assert.ok(extensionClients.every(Boolean));
-  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "result", "send", "stop", "wait"]);
+  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "remove", "result", "send", "stop", "wait"]);
   directors.emit("session_start");
   children.emit("session_start");
   grandchildren.emit("session_start");
@@ -491,4 +491,39 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
     await closeServer(server, sockets);
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("native remove resolves the agent, keeps or forgets its workspace and reports refusals", async () => {
+  const rows = [
+    { id: "01DONE", name: "done", role: "worker", lifecycle: { state: "stopped", reason: "killed" } },
+    { id: "01LIVE", name: "live", role: "worker", lifecycle: { state: "running" } },
+  ];
+  const calls: { method: string; params?: Record<string, unknown> }[] = [];
+  const client = {
+    call: async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params });
+      if (method === "agents.list") return rows;
+      if (method !== "agents.remove") throw new Error(`unexpected ${method}`);
+      if (params?.id === "01LIVE") throw new Error("the agent has a live shim or active lease; stop it before removal");
+      return params?.workspace === "forget"
+        ? { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: true,
+            keptEdits: { commit: "abc123", files: ["a.rs"] } }
+        : { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: false };
+    },
+  } as unknown as BridgeClient;
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+
+  const kept = await invoke(pi, "remove", { agent_id: "done" });
+  assert.equal(text(kept), "done: removed\nworkspace kept: demi-done@ in /ws/demi-done");
+  assert.deepEqual(calls.at(-1), { method: "agents.remove", params: { id: "01DONE", workspace: "keep" } });
+
+  const forgotten = await invoke(pi, "remove", { agent_id: "01DO", forget_workspace: true });
+  assert.equal(
+    text(forgotten),
+    "done: removed\nworkspace forgotten (/ws/demi-done)\nunsaved edits kept in commit abc123 (a.rs)",
+  );
+  assert.deepEqual(calls.at(-1), { method: "agents.remove", params: { id: "01DONE", workspace: "forget" } });
+
+  await assert.rejects(invoke(pi, "remove", { agent_id: "live" }), /stop it before removal/);
 });

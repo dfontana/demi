@@ -11,6 +11,8 @@ import type {
   WaitResult,
   InteractionRequest,
   InteractionResponse,
+  RemoveResult,
+  RemoveWorkspace,
 } from "./protocol.ts";
 import type { BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
@@ -282,6 +284,42 @@ export function registerDemiTools(
       };
     },
   });
+
+  pi.registerTool({
+    name: "remove",
+    label: "Remove",
+    description:
+      "Remove a stopped, parked, exited or failed Demi agent from the tree and delete its Demi logs; stop it first. The director can remove any worker, other agents only their own descendants. Its workspace is kept by default; forget_workspace also forgets it and deletes its Demi-created directory (refused while another active agent uses it). Only forget a workspace whose changes are integrated or that the owner said to discard.",
+    promptSnippet: "Remove a stopped Demi agent, optionally forgetting its workspace.",
+    parameters: TypeBox.Object({
+      agent_id: TypeBox.String({ description: "Agent name or id" }),
+      forget_workspace: TypeBox.Optional(
+        TypeBox.Boolean({ description: "Also forget the agent's workspace and delete its directory" }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const agent = await resolveAgent(client, params.agent_id);
+      const workspace: RemoveWorkspace = params.forget_workspace ? "forget" : "keep";
+      const removed = await client.call<RemoveResult>("agents.remove", { id: agent.id, workspace });
+      return {
+        content: [{ type: "text", text: formatRemoval(agent.name, removed) }],
+        details: { agentId: agent.id, name: agent.name, ...removed },
+      };
+    },
+  });
+}
+
+function formatRemoval(name: string, removed: RemoveResult): string {
+  const lines = [`${name}: removed`];
+  if (removed.workspaceForgotten) {
+    lines.push(`workspace forgotten${removed.workspacePath ? ` (${removed.workspacePath})` : ""}`);
+  } else if (removed.jjWorkspace) {
+    lines.push(`workspace kept: ${removed.jjWorkspace}@ in ${removed.workspacePath ?? "?"}`);
+  }
+  if (removed.keptEdits) {
+    lines.push(`unsaved edits kept in commit ${removed.keptEdits.commit} (${removed.keptEdits.files.join(", ")})`);
+  }
+  return lines.join("\n");
 }
 
 function formatRequestsForTool(requests: InteractionRequest[]): string {

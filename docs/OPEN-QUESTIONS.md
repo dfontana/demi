@@ -14,6 +14,10 @@ None.
 
 - An agent never lands work on its own initiative, but the owner's explicit request ("integrate it") is the permission: the director then integrates the named worker changes itself with jj (Q14/Q37 refined) → §9, director prompt.
 - Alt+↑ takes back only the owner's queued messages; messages agents, the director or Demi queued stay queued, and the queue display folds them into one count line.
+- No default depth limit: `[limits] max_depth` stays configurable but is unset by default (replaces Default E's 2) → §10, §11.
+- A child dispatched by a worker shares its parent's workspace (joins it) unless the dispatch chooses; director- and owner-dispatched agents keep `[defaults]` → §9, §10.
+- The director's base stays `@` (no change): it keeps basing isolated workers on the owner's `@`, so they see integrated mainline changes (including unlanded owner edits there); the `trunk()` default is unchanged → §9.
+- Workers get a role prompt (do the task yourself, in-process subagents for short help, no status pings); the director dispatches promptly and can `remove` stopped agents → §10, §11.
 
 ### Round 10 (2026-11-03: after the M2-14 run)
 

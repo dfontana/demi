@@ -71,7 +71,8 @@ pub struct Config {
     pub jj: Jj,
     pub resume_message: String,
     pub logs: crate::config::Logs,
-    pub max_depth: u8,
+    /// `None`: no depth limit (the default).
+    pub max_depth: Option<u8>,
     pub rate_limit: crate::config::RateLimit,
     pub notify: demi_protocol::daemon::NotificationSettings,
     pub desktop_notify_command: Vec<String>,
@@ -532,10 +533,11 @@ impl Daemon {
         } else {
             1
         };
-        if depth > self.cfg.max_depth {
+        if let Some(max_depth) = self.cfg.max_depth
+            && depth > max_depth
+        {
             return Err(format!(
-                "maximum dispatch depth {} exceeded (requested depth {depth})",
-                self.cfg.max_depth
+                "maximum dispatch depth {max_depth} exceeded (requested depth {depth})"
             ));
         }
         let id = id.unwrap_or_else(|| AgentId(ulid()));
@@ -734,23 +736,20 @@ fn resolve_launch_fields(
             .or_else(|| config.harness.clone());
     }
     if spec.workspace.is_none() {
-        // The director's shared data directory is not a workspace to
-        // inherit: its children fall through to the config default.
-        spec.workspace = parent
-            .filter(|record| record.role != Role::Director)
-            .and_then(|record| record.spec.workspace.as_ref())
-            // A base belongs to the dispatch that selected it. Keep
-            // inheriting isolated mode, but let a default nested child
-            // reach the parent-checkpoint path in create_workspace.
-            .map(|workspace| match workspace {
-                WorkspaceReq::Isolated { .. } => WorkspaceReq::Isolated { base: None },
-                workspace => workspace.clone(),
-            })
-            .or_else(|| {
-                config
-                    .workspace
-                    .map(|workspace| workspace_request(workspace, parent))
-            });
+        spec.workspace = match parent {
+            // A worker's child shares its parent's workspace: it joins the
+            // parent's workspace, or runs shared when the parent has none
+            // (owner, Round 11). An explicit dispatch still chooses.
+            Some(record) if record.role != Role::Director => Some(workspace_request(
+                crate::config::DefaultWorkspace::Inherit,
+                Some(record),
+            )),
+            // The director's shared data directory is not a workspace to
+            // inherit: its children (and the owner's) take the config default.
+            _ => config
+                .workspace
+                .map(|workspace| workspace_request(workspace, parent)),
+        };
     }
     if spec.mcp.is_none() {
         spec.mcp = parent
@@ -1140,8 +1139,14 @@ mod history_tests {
         worker_parent.role = Role::Worker;
         let mut from_worker: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(&mut from_worker, Some(&worker_parent), &Defaults::default());
-        assert_eq!(from_worker.workspace, Some(WorkspaceReq::Shared));
+        resolve_launch_fields(&mut from_worker, Some(&worker_parent), &config);
+        assert_eq!(
+            from_worker.workspace,
+            Some(WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
+            }),
+            "a worker's child joins its parent's workspace, over config"
+        );
 
         let isolated_default = Defaults {
             workspace: Some(DefaultWorkspace::Isolated),
@@ -1203,77 +1208,97 @@ mod history_tests {
     }
 
     #[test]
-    fn inherited_workspace_keeps_mode_but_not_parent_base() {
+    fn worker_children_share_the_parent_workspace_unless_dispatched_otherwise() {
+        use crate::config::{DefaultWorkspace, Defaults};
+        let isolated_default = Defaults {
+            workspace: Some(DefaultWorkspace::Isolated),
+            ..Defaults::default()
+        };
         let mut parent = record(AgentId("PARENT".into()));
         parent.spec.workspace = Some(WorkspaceReq::Isolated {
             base: Some("main".into()),
         });
+        parent.workspace_id = Some(WorkspaceId("parent-ws".into()));
+        let child = |parent: &AgentRecord, dispatch: serde_json::Value, config: &Defaults| {
+            let mut spec: SpawnSpec = serde_json::from_value(dispatch).unwrap();
+            resolve_launch_fields(&mut spec, Some(parent), config);
+            spec.workspace
+        };
+        let plain = json!({"role":"worker", "cwd":"/repo"});
 
-        let mut inherited: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(
-            &mut inherited,
-            Some(&parent),
-            &crate::config::Defaults::default(),
+        // An isolated worker's default child joins its workspace, whatever
+        // the parent's dispatch base or the configured default.
+        for config in [&Defaults::default(), &isolated_default] {
+            assert_eq!(
+                child(&parent, plain.clone(), config),
+                Some(WorkspaceReq::Join {
+                    workspace_id: WorkspaceId("parent-ws".into())
+                })
+            );
+        }
+        // An explicit dispatch still chooses: isolated without a base takes
+        // the nested parent-checkpoint path, and a child base stays explicit.
+        assert_eq!(
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"isolated"}}),
+                &Defaults::default()
+            ),
+            Some(WorkspaceReq::Isolated { base: None })
         );
         assert_eq!(
-            inherited.workspace,
-            Some(WorkspaceReq::Isolated { base: None }),
-            "inherit isolated mode, not the parent's dispatch-specific base"
-        );
-
-        let mut explicit: SpawnSpec = serde_json::from_value(json!({
-            "role":"worker", "cwd":"/repo",
-            "workspace":{"kind":"isolated", "base":"main"}
-        }))
-        .unwrap();
-        resolve_launch_fields(
-            &mut explicit,
-            Some(&parent),
-            &crate::config::Defaults::default(),
-        );
-        assert_eq!(
-            explicit.workspace,
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"isolated", "base":"main"}}),
+                &Defaults::default()
+            ),
             Some(WorkspaceReq::Isolated {
                 base: Some("main".into())
             }),
             "a child-supplied base remains explicit"
         );
+        assert_eq!(
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"shared"}}),
+                &isolated_default
+            ),
+            Some(WorkspaceReq::Shared)
+        );
 
+        // A shared worker has no workspace: its child runs shared too.
+        let mut shared = parent.clone();
+        shared.spec.workspace = Some(WorkspaceReq::Shared);
+        shared.workspace_id = None;
+        assert_eq!(
+            child(&shared, plain.clone(), &isolated_default),
+            Some(WorkspaceReq::Shared)
+        );
+        // A worker that joined another workspace passes that one on.
+        let mut joined = parent.clone();
+        joined.spec.workspace = Some(WorkspaceReq::Join {
+            workspace_id: WorkspaceId("joined-ws".into()),
+        });
+        joined.workspace_id = Some(WorkspaceId("joined-ws".into()));
+        assert_eq!(
+            child(&joined, plain.clone(), &Defaults::default()),
+            Some(WorkspaceReq::Join {
+                workspace_id: WorkspaceId("joined-ws".into())
+            })
+        );
+
+        // Director and owner dispatches keep the config default.
         let mut director = parent.clone();
         director.role = Role::Director;
-        let mut configured: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(
-            &mut configured,
-            Some(&director),
-            &crate::config::Defaults {
-                workspace: Some(crate::config::DefaultWorkspace::Isolated),
-                ..crate::config::Defaults::default()
-            },
-        );
         assert_eq!(
-            configured.workspace,
+            child(&director, plain.clone(), &isolated_default),
             Some(WorkspaceReq::Isolated { base: None }),
             "config-selected isolated mode keeps its ordinary default base"
         );
-
-        for workspace in [
-            WorkspaceReq::Shared,
-            WorkspaceReq::Join {
-                workspace_id: demi_protocol::ids::WorkspaceId("joined-ws".into()),
-            },
-        ] {
-            parent.spec.workspace = Some(workspace.clone());
-            let mut child: SpawnSpec =
-                serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-            resolve_launch_fields(
-                &mut child,
-                Some(&parent),
-                &crate::config::Defaults::default(),
-            );
-            assert_eq!(child.workspace, Some(workspace));
-        }
+        assert_eq!(child(&director, plain.clone(), &Defaults::default()), None);
+        let mut owner: SpawnSpec = serde_json::from_value(plain).unwrap();
+        resolve_launch_fields(&mut owner, None, &isolated_default);
+        assert_eq!(owner.workspace, Some(WorkspaceReq::Isolated { base: None }));
     }
 
     #[tokio::test]

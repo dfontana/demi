@@ -698,6 +698,17 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         "agents.remove" => {
             let p: RemoveParams = params(p)?;
+            // The native `remove` tool: the director may remove any stopped
+            // worker, another agent only its own descendants.
+            if let Some(caller) = caller_id.as_ref()
+                && caller_origin(d, Some(caller))? != Origin::Director
+                && !is_in_subtree(d, caller, &p.id, false)?
+            {
+                return Err(refused(format!(
+                    "agent {} is not in your subtree; only the director or an ancestor can remove it",
+                    p.id
+                )));
+            }
             ok(ask(d, &p.id, |reply| Cmd::Remove {
                 workspace: p.workspace,
                 reply,

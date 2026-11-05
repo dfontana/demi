@@ -351,21 +351,29 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert_eq!(nested_row["parentId"], parent_id);
     assert_eq!(nested_row["depth"], 2);
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
-    let too_deep = world
+    // No default depth limit, and a worker's child with no workspace choice
+    // joins its parent's workspace (owner, Round 11).
+    let deeper = world
         .cmd(BIN)
         .current_dir(&child_path)
         .env("DEMI_AGENT_ID", &nested_id)
         .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--name", "too-deep", "third-level task"])
+        .args(["dispatch", "--name", "deeper", "third-level task"])
         .output()
         .unwrap();
-    assert!(!too_deep.status.success());
     assert!(
-        String::from_utf8_lossy(&too_deep.stderr).contains("maximum dispatch depth 2"),
+        deeper.status.success(),
         "{}",
-        String::from_utf8_lossy(&too_deep.stderr)
+        String::from_utf8_lossy(&deeper.stderr)
     );
-    assert!(world.rows().iter().all(|row| row["name"] != "too-deep"));
+    let deeper_row = world.idle("deeper");
+    assert_eq!(deeper_row["parentId"], nested_id);
+    assert_eq!(deeper_row["depth"], 3);
+    assert!(nested_row["workspaceId"].is_string(), "{nested_row}");
+    assert_eq!(deeper_row["workspaceId"], nested_row["workspaceId"]);
+    assert_eq!(deeper_row["cwd"], nested_row["cwd"]);
+    // Parked, it no longer holds one of the three writer slots below.
+    world.ok(&["stop", "deeper"]);
     assert!(child_path.starts_with(world.path("home/data/demi/workspaces")));
     assert_eq!(child_path.parent(), parent_path.parent());
     assert_eq!(

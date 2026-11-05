@@ -949,7 +949,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -972,7 +972,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -1127,7 +1127,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
                 ("--thinking", "high"),
                 (
                     "--tools",
-                    "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer",
+                    "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer",
                 ),
             ] {
                 assert!(
@@ -1620,25 +1620,27 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agent"
     );
 
+    // No default depth limit (owner, Round 11); `[limits] max_depth`
+    // refusals are covered by configured_max_depth_is_enforced_….
     let mut from_grandchild = world.agent_client(&grandchild);
-    let refused = from_grandchild.call(
+    let third = from_grandchild.ok(
         "agents.spawn",
-        json!({"role": "worker", "cwd": world.path("work"), "task": "third level"}),
-    );
-    let error = refused.unwrap_err();
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("maximum dispatch depth 2"),
-        "{error}"
-    );
+        json!({"role": "worker", "cwd": world.path("work"),
+               "task": fake(json!({"reply": "third level"})), "name": "third-level"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third_row = human.idle(&third);
+    assert_eq!(third_row["parentId"], grandchild);
+    assert_eq!(third_row["depth"], 3);
+    // Its result goes to the grandchild; let that turn settle first.
+    assert!(wait(|| human.messages(&grandchild).iter().any(
+        |(kind, text)| kind == "agent_message_chunk" && text.contains("third level")
+    )));
+    human.idle(&grandchild);
     let tree = human.ok("agents.list", json!({}));
-    assert_eq!(
-        tree.as_array().unwrap().len(),
-        4,
-        "refused child was not recorded"
-    );
+    assert_eq!(tree.as_array().unwrap().len(), 5);
     let before = human.transcript(&grandchild)["entries"].clone();
     world.kill_daemon();
     world.start();
@@ -1716,6 +1718,56 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         transcript["entries"],
         "disk replay agrees"
     );
+}
+
+#[test]
+fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
+    let mut w = World::new();
+    w.start();
+    let mut human = w.client();
+    let director = spawn_director(&mut human, &w, "director");
+    let parent = human.spawn(&w.path("work"), &fake(json!({"reply": "parent"})));
+    let sibling = human.spawn(&w.path("work"), &fake(json!({"reply": "sibling"})));
+    let mut from_parent = w.agent_client(&parent);
+    let child = from_parent.spawn(&w.path("work"), &fake(json!({"reply": "child"})));
+    for id in [&parent, &sibling, &child] {
+        human.idle(id);
+        human.ok("agents.stop", json!({"id": id, "mode": "kill"}));
+        human.until(id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    }
+
+    let error = from_parent
+        .call("agents.remove", json!({"id": sibling}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not in your subtree"),
+        "{error}"
+    );
+    let error = from_parent
+        .call("agents.remove", json!({"id": director}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not in your subtree"),
+        "{error}"
+    );
+    from_parent.ok("agents.remove", json!({"id": child, "workspace": "keep"}));
+    let mut from_director = w.agent_client(&director);
+    from_director.ok("agents.remove", json!({"id": sibling}));
+    let left: Vec<String> = human
+        .ok("agents.list", json!({}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(left.contains(&parent) && left.contains(&director));
+    assert!(!left.contains(&child) && !left.contains(&sibling));
 }
 
 #[test]
