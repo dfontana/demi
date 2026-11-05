@@ -36,8 +36,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_depth: 2,
-            max_running: std::num::NonZeroU32::new(8).unwrap(),
-            writers_per_repo: std::num::NonZeroU32::new(3).unwrap(),
+            max_running: std::num::NonZeroU32::new(50).unwrap(),
+            writers_per_repo: std::num::NonZeroU32::new(50).unwrap(),
         }
     }
 }
@@ -261,8 +261,8 @@ mod tests {
             "no [defaults] by default"
         );
         assert_eq!(defaults.notify, NotificationSettings::default());
-        assert_eq!(defaults.limits.max_running.get(), 8);
-        assert_eq!(defaults.limits.writers_per_repo.get(), 3);
+        assert_eq!(defaults.limits.max_running.get(), 50);
+        assert_eq!(defaults.limits.writers_per_repo.get(), 50);
         assert_eq!(defaults.parking.idle_minutes.get(), 20);
         for (text, days, depth) in [
             ("", 30, 2),
