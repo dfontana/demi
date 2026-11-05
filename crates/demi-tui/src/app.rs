@@ -4112,7 +4112,13 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
         above.push(Line::styled(format!("{kind}: {text}"), MUTED));
     }
-    let count = |origin| agent.queued.iter().filter(|q| q.origin == Some(origin)).count();
+    let count = |origin| {
+        agent
+            .queued
+            .iter()
+            .filter(|q| q.origin == Some(origin))
+            .count()
+    };
     let others: Vec<String> = [
         (Origin::Agent, "agents"),
         (Origin::Director, "director"),

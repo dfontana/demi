@@ -342,7 +342,9 @@ export function formatAgentRow(row: AgentRow): string {
   const context = usage?.context?.percent;
   if (context != null) fields.push(`ctx ${context.toFixed(0)}%`);
   if (usage?.costUsd != null) fields.push(`$${usage.costUsd.toFixed(2)}`);
-  if (row.workspaceId) fields.push(`ws ${row.workspaceId}`);
+  if (row.jjWorkspace) fields.push(`jj ${row.jjWorkspace}@ in ${row.cwd}`);
+  else if (row.workspaceId) fields.push(`ws ${row.workspaceId}`);
+  if (row.workspaceStale) fields.push("stale");
   if (row.diffstat && row.diffstat.files > 0) {
     fields.push(`Δ ${row.diffstat.files} +${row.diffstat.added}/-${row.diffstat.removed}`);
   }

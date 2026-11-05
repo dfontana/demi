@@ -126,7 +126,7 @@ fn logged_origins_reach_normalized_users_in_delivery_order_and_replay() {
 fn refused_handled_and_cleared_prompts_cannot_attribute_a_later_identical_user() {
     for disposition in ["refused", "handled", "cleared"] {
         let mut c = codec();
-        c.decode_input(br#"{"type":"prompt","id":"d1","message":"same","_meta":{"demi":{"origin":"director"}}}"#, Timestamp(1));
+        c.decode_input(br#"{"type":"prompt","id":"d1","message":"same","streamingBehavior":"followUp","_meta":{"demi":{"origin":"director"}}}"#, Timestamp(1));
         feed(
             &mut c,
             &[

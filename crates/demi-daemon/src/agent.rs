@@ -2562,8 +2562,16 @@ impl Actor {
                                 requeue.extend(others);
                             } else {
                                 // An interrupt stops the turn: everything that was
-                                // waiting returns to the owner to resend or drop.
-                                texts.extend(others.into_iter().map(|m| m.text));
+                                // waiting returns to the owner to resend or drop,
+                                // labelled so another sender's text isn't taken
+                                // for the owner's own.
+                                texts.extend(others.into_iter().map(|m| {
+                                    let from = match m.origin {
+                                        Origin::Director => "the director",
+                                        _ => "an agent",
+                                    };
+                                    format!("[queued by {from}] {}", m.text)
+                                }));
                             }
                             if let Some(r) = clearing.reply {
                                 let _ = r.send(Ok(texts));

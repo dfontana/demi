@@ -299,6 +299,13 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
 #[test]
 fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden() {
     let world = World::new();
+    // Three writers fill this repo's capacity, so the root-base job queues.
+    fs::create_dir_all(world.path("home/config/demi")).unwrap();
+    fs::write(
+        world.path("home/config/demi/config.toml"),
+        "[limits]\nwriters_per_repo = 3\n",
+    )
+    .unwrap();
     let repo = world.repo("nested");
     fs::write(
         repo.join("owner-unsnapshotted.txt"),
@@ -434,7 +441,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         "must fail",
     ]);
     assert!(root_out.contains("root-base"));
-    // Three live writers own the default per-repo capacity. Even an invalid
+    // Three live writers own the configured per-repo capacity. Even an invalid
     // base is not prepared until admission; retire the completed explicit job.
     world.until("root-base", "queue behind the three writers", |row| {
         row["lifecycle"]["state"] == "queued"

@@ -52,6 +52,7 @@ pub enum Decoded {
         id: String,
         text: String,
         origin: Option<Origin>,
+        follow_up: bool,
     },
 }
 
@@ -111,6 +112,8 @@ struct PromptAttribution {
     text: String,
     origin: Option<Origin>,
     queued: bool,
+    /// Sent as a follow-up (`streamingBehavior: "followUp"`), not a steer.
+    follow_up: bool,
 }
 
 pub struct PiCodec {
@@ -398,6 +401,7 @@ impl PiCodec {
                     text: text.to_owned(),
                     origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
                     queued: false,
+                    follow_up: r["streamingBehavior"] == "followUp",
                 });
             }
         }
@@ -630,19 +634,22 @@ impl PiCodec {
                 if r["command"] == "clear_queue" && r["success"] == true {
                     // The response names exactly the cancelled texts, unlike
                     // queue_update (which also fires when work is consumed).
-                    for key in ["steering", "followUp"] {
+                    for (key, follow_up) in [("steering", false), ("followUp", true)] {
                         if let Some(texts) = r["data"][key].as_array() {
                             for text in texts {
-                                if let Some(i) = self
-                                    .prompt_origins
-                                    .iter()
-                                    .position(|p| p.queued && text.as_str() == Some(&p.text))
-                                {
+                                // Match the queue it was in too: the owner and an
+                                // agent can queue the same text in different modes.
+                                if let Some(i) = self.prompt_origins.iter().position(|p| {
+                                    p.queued
+                                        && p.follow_up == follow_up
+                                        && text.as_str() == Some(&p.text)
+                                }) {
                                     let p = self.prompt_origins.remove(i);
                                     out.push(Decoded::Cleared {
                                         id: p.id,
                                         text: p.text,
                                         origin: p.origin,
+                                        follow_up,
                                     });
                                 }
                             }

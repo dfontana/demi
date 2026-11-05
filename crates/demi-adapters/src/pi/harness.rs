@@ -177,19 +177,27 @@ impl Driver for PiDriver {
         // clear_queue removed: they go back to pending, not to the owner.
         let mut internal: Vec<String> = Vec::new();
         // Texts other agents or the director sent: never the owner's draft.
-        let mut sent: Vec<(String, Origin)> = Vec::new();
+        let mut sent: Vec<ClearedMessage> = Vec::new();
         for d in self.codec.decode(line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
                 // A queued prompt is accepted only once Pi consumes it.
                 Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
-                Decoded::Cleared { id, text, origin } => {
+                Decoded::Cleared {
+                    id,
+                    text,
+                    origin,
+                    follow_up,
+                } => {
                     match origin {
                         Some(Origin::Demi) => internal.push(text),
-                        Some(o @ (Origin::Agent | Origin::Director | Origin::Harness)) => {
-                            sent.push((text, o))
-                        }
+                        Some(origin @ (Origin::Agent | Origin::Director | Origin::Harness)) => sent
+                            .push(ClearedMessage {
+                                text,
+                                follow_up,
+                                origin,
+                            }),
                         Some(Origin::Human) | None => {}
                     }
                     out.push(Output::Accepted {
@@ -248,13 +256,11 @@ impl Driver for PiDriver {
                             let Some(text) = v.as_str() else { continue };
                             if let Some(i) = internal.iter().position(|t| t == text) {
                                 internal.remove(i);
-                            } else if let Some(i) = sent.iter().position(|(t, _)| t == text) {
-                                let (text, origin) = sent.remove(i);
-                                others.push(ClearedMessage {
-                                    text,
-                                    follow_up,
-                                    origin,
-                                });
+                            } else if let Some(i) = sent
+                                .iter()
+                                .position(|m| m.text == text && m.follow_up == follow_up)
+                            {
+                                others.push(sent.remove(i));
                             } else {
                                 owner.push(text.to_owned());
                             }
@@ -728,12 +734,19 @@ mod tests {
             }]
         );
 
-        // What an agent or the director queued never goes to the owner.
-        for (text, origin) in [("from w", Origin::Agent), ("mine", Origin::Human)] {
+        // What an agent or the director queued never goes to the owner; the
+        // same text in the other queue stays the owner's.
+        use demi_protocol::daemon::SendMode;
+        for (text, origin, mode) in [
+            ("from w", Origin::Agent, SendMode::FollowUp),
+            ("same", Origin::Agent, SendMode::FollowUp),
+            ("same", Origin::Human, SendMode::Steer),
+            ("mine", Origin::Human, SendMode::FollowUp),
+        ] {
             let send = d
                 .encode(&AgentCommand::Send {
                     text: text.into(),
-                    mode: demi_protocol::daemon::SendMode::FollowUp,
+                    mode,
                     origin,
                 })
                 .unwrap();
@@ -742,16 +755,23 @@ mod tests {
             let queued = serde_json::json!({"type":"response","id":id,"command":"prompt","success":true,"data":{"disposition":"queued"}});
             d.decode(queued.to_string().as_bytes(), Timestamp(2));
         }
-        let cleared = r#"{"type":"response","id":"d10","command":"clear_queue","success":true,"data":{"steering":[],"followUp":["from w","mine"]}}"#;
+        let cleared = r#"{"type":"response","id":"d10","command":"clear_queue","success":true,"data":{"steering":["same"],"followUp":["from w","same","mine"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)).last(),
             Some(&Output::QueueCleared {
-                owner: vec!["mine".into()],
-                others: vec![ClearedMessage {
-                    text: "from w".into(),
-                    follow_up: true,
-                    origin: Origin::Agent,
-                }],
+                owner: vec!["same".into(), "mine".into()],
+                others: vec![
+                    ClearedMessage {
+                        text: "from w".into(),
+                        follow_up: true,
+                        origin: Origin::Agent,
+                    },
+                    ClearedMessage {
+                        text: "same".into(),
+                        follow_up: true,
+                        origin: Origin::Agent,
+                    },
+                ],
             })
         );
 

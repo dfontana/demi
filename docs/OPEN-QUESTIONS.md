@@ -78,7 +78,7 @@ None.
 
 - Q35 · The director answers what it knows and escalates the rest, guided by its prompt → §11.
 - Q36 · `rpiv-ask-user-question`: no upstream PR; it works as is (sequential select/input dialogs), only the UX is degraded.
-- Q37 · No landing in Demi; the owner merges with jj → §9.
+- Q37 · No landing in Demi; the owner merges with jj → §9. (Refined in Round 11: the director integrates when the owner explicitly asks.)
 - Q13 · Notifications: desktop + bell + kitty badge is enough (§12); phone push to be revisited later.
 - Q32 · Highlighting: pure-Rust `fancy` → §1.
 - Q33 · Markdown: accept `tui-markdown`, one implementation only → §1.
