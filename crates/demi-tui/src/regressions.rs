@@ -65,6 +65,186 @@ fn queued_agents_are_visible_as_queued_in_the_tree() {
 }
 
 #[test]
+fn spinner_tracks_only_selected_live_work_and_excludes_queued_or_settled_rows() {
+    let mut app = app();
+    for status in [
+        RunStatus::Starting,
+        RunStatus::Thinking,
+        RunStatus::Tool,
+        RunStatus::Compacting,
+        RunStatus::Retrying,
+    ] {
+        let mut active = row("agent-a");
+        active.status = status;
+        app.notify(Notification::Row(active));
+        assert!(app.spinner_active(), "active {status:?} should spin");
+    }
+    let mut starting = row("agent-a");
+    starting.lifecycle = Lifecycle::Starting;
+    starting.status = RunStatus::Starting;
+    app.notify(Notification::Row(starting));
+    assert!(app.spinner_active(), "starting lifecycle should spin");
+
+    for status in [
+        RunStatus::Idle,
+        RunStatus::WaitingInput,
+        RunStatus::Error,
+        RunStatus::RateLimited,
+    ] {
+        let mut settled = row("agent-a");
+        settled.status = status;
+        app.notify(Notification::Row(settled));
+        assert!(!app.spinner_active(), "settled {status:?} must not spin");
+    }
+
+    let mut queued = row("agent-a");
+    queued.lifecycle = Lifecycle::Queued;
+    queued.status = RunStatus::Starting;
+    app.notify(Notification::Row(queued));
+    assert!(!app.spinner_active(), "capacity-queued rows must not spin");
+
+    for lifecycle in [
+        Lifecycle::Parked { auto: None },
+        Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
+        Lifecycle::Exited,
+        Lifecycle::Interrupted { reason: None },
+        Lifecycle::Failed {
+            message: "failed".into(),
+        },
+        Lifecycle::Attached,
+    ] {
+        let mut terminal = row("agent-a");
+        terminal.lifecycle = lifecycle;
+        terminal.status = RunStatus::Thinking;
+        app.notify(Notification::Row(terminal));
+        assert!(!app.spinner_active(), "non-running lifecycle must not spin");
+    }
+
+    let mut busy_other = row("agent-b");
+    busy_other.status = RunStatus::Thinking;
+    app.notify(Notification::Row(busy_other));
+    assert!(!app.spinner_active(), "unfocused busy rows must not spin");
+    app.selected = Some("agent-b".into());
+    assert!(app.spinner_active(), "switching focus follows the active row");
+}
+
+#[test]
+fn spinner_covers_pending_send_then_active_status_until_settled() {
+    let mut app = app();
+    app.submit_input(
+        "agent-a".into(),
+        "work for the director".into(),
+        SendMode::Auto,
+        0,
+    );
+    assert!(matches!(app.pending, Some(Work::Send { .. })));
+    assert!(app.spinner_active(), "pending Work::Send should animate");
+    let footer = screen(&mut app, 160, 35)
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned();
+    assert!(footer.starts_with("⠋ "), "{footer}");
+    assert!(footer.contains("Action pending; draft retained"), "{footer}");
+
+    let mut thinking = row("agent-a");
+    thinking.status = RunStatus::Thinking;
+    app.notify(Notification::Row(thinking));
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Ok(()),
+    });
+    assert!(app.spinner_active(), "the acknowledgment is not turn completion");
+    let footer = screen(&mut app, 160, 35)
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned();
+    assert!(SPINNER_FRAMES.iter().any(|frame| footer.starts_with(frame)));
+    assert!(footer.contains("Message accepted"), "{footer}");
+
+    app.notify(Notification::Row(row("agent-a")));
+    assert!(!app.spinner_active(), "Idle settles the active turn");
+}
+
+#[test]
+fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
+    let mut app = app();
+    app.editor.set_text("keep this draft");
+    app.submit_input(
+        "agent-a".into(),
+        "keep this draft".into(),
+        SendMode::Auto,
+        0,
+    );
+    assert!(app.spinner_active());
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Err("send failed".into()),
+    });
+    assert!(!app.spinner_active());
+    assert!(app.status.starts_with("Error: send failed"), "{}", app.status);
+    assert!(app.editor.text().contains("keep this draft"));
+
+    let mut busy = row("agent-a");
+    busy.status = RunStatus::Thinking;
+    app.notify(Notification::Row(busy));
+    assert!(app.spinner_active());
+    app.lost("Disconnected: test; reconnecting…".into());
+    assert!(!app.spinner_active(), "stale busy rows stop on connection loss");
+}
+
+#[test]
+fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
+    let start = Instant::now();
+    let mut app = app();
+    app.dirty = false;
+    assert!(!app.tick_spinner(start));
+    assert!(!app.dirty, "an idle tick must not request redraw");
+
+    app.agents[0].status = RunStatus::Thinking;
+    assert!(app.spinner_active());
+    assert!(!app.tick_spinner(start));
+    assert_eq!(app.spinner_glyph(), Some("⠋"));
+    assert!(!app.tick_spinner(start + Duration::from_millis(99)));
+    assert!(app.tick_spinner(start + Duration::from_millis(100)));
+    assert_eq!(app.spinner_glyph(), Some("⠙"));
+
+    app.lists_due = true;
+    assert!(!app.spinner_active(), "a reconnect waits for its new list");
+    app.lists_due = false;
+    app.snapshot_inflight = true;
+    assert!(!app.spinner_active(), "old active rows are stale in flight");
+    app.snapshot_inflight = false;
+    assert!(app.spinner_active());
+}
+
+#[test]
+fn disconnected_host_reply_clears_busy_pending_and_spinner_state() {
+    let mut app = app();
+    app.agents[0].status = RunStatus::Thinking;
+    app.busy = true;
+    app.mutation_pending = true;
+    app.mutation_target = Some("agent-a".into());
+    assert!(app.spinner_active());
+
+    let (commands, command_rx) = mpsc::sync_channel(1);
+    drop(command_rx);
+    let (reply_tx, replies) = mpsc::sync_channel(1);
+    drop(reply_tx);
+    let worker = Worker { commands, replies };
+    app.pump(&worker);
+
+    assert!(!app.busy);
+    assert!(!app.mutation_pending);
+    assert!(!app.connected);
+    assert!(!app.spinner_active());
+    assert!(app.status.contains("host worker stopped"), "{}", app.status);
+}
+
+#[test]
 fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
     let mut app = app();
     let a = text_request("A", "agent-a");

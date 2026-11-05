@@ -41,6 +41,8 @@ use crate::worker::{
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
+const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How soon a lost subscription is retried.
 const RECONNECT: Duration = Duration::from_millis(500);
 /// Notifications applied per loop turn, so keys stay responsive in a burst.
@@ -285,6 +287,9 @@ struct App {
     pending: Option<Work>,
     busy: bool,
     mutation_pending: bool,
+    mutation_target: Option<AgentId>,
+    spinner_frame: usize,
+    spinner_next_tick: Option<Instant>,
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
     dirty: bool,
@@ -375,6 +380,9 @@ impl Default for App {
             pending: None,
             busy: false,
             mutation_pending: false,
+            mutation_target: None,
+            spinner_frame: 0,
+            spinner_next_tick: None,
             action: None,
             interrupt_during_attach: false,
             dirty: true,
@@ -483,6 +491,64 @@ impl App {
         self.bell_enabled && self.visible && self.selected.as_ref() != Some(agent)
     }
 
+    /// Activity for the selected agent comes only from the normalized row. A
+    /// pending TUI mutation is scoped to the agent it targets; disconnected or
+    /// not-yet-snapshotted rows are never treated as live activity.
+    fn spinner_active(&self) -> bool {
+        if !self.connected || self.lists_due || self.snapshot_inflight {
+            return false;
+        }
+        let Some(id) = self.selected.as_ref() else {
+            return false;
+        };
+        let Some(row) = self.agents.iter().find(|row| &row.id == id) else {
+            return false;
+        };
+        if matches!(&row.lifecycle, Lifecycle::Queued) {
+            return false;
+        }
+        let row_active = matches!(&row.lifecycle, Lifecycle::Starting | Lifecycle::Running)
+            && matches!(
+                row.status,
+                RunStatus::Starting
+                    | RunStatus::Thinking
+                    | RunStatus::Tool
+                    | RunStatus::Compacting
+                    | RunStatus::Retrying
+            );
+        let mutation_active = self.mutation_pending && self.mutation_target.as_ref() == Some(id);
+        let action_active = self
+            .action
+            .as_ref()
+            .is_some_and(|action| &action.agent == id && !action.ready);
+        row_active || mutation_active || action_active
+    }
+
+    /// Advance the compact footer spinner from a supplied monotonic instant.
+    /// Returns true only when a visible frame changed; idle calls are inert.
+    fn tick_spinner(&mut self, now: Instant) -> bool {
+        if !self.spinner_active() {
+            self.spinner_next_tick = None;
+            self.spinner_frame = 0;
+            return false;
+        }
+        let Some(next) = self.spinner_next_tick else {
+            self.spinner_next_tick = Some(now + SPINNER_INTERVAL);
+            return false;
+        };
+        if now < next {
+            return false;
+        }
+        self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
+        self.spinner_next_tick = Some(now + SPINNER_INTERVAL);
+        true
+    }
+
+    fn spinner_glyph(&self) -> Option<&'static str> {
+        self.spinner_active()
+            .then(|| SPINNER_FRAMES[self.spinner_frame])
+    }
+
     fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -516,6 +582,7 @@ impl App {
                 self.transcript.sync(self.model.entries());
                 self.dirty = true;
             }
+            self.dirty |= self.tick_spinner(Instant::now());
             if self.dirty {
                 terminal
                     .draw(|frame| self.draw(frame))
@@ -948,10 +1015,41 @@ impl App {
             self.status = "Action pending; not sent again. Draft retained.".into();
             return false;
         }
+        self.mutation_target = self.target_for_work(&work);
         self.pending = Some(work);
         self.mutation_pending = true;
         self.status = "Action pending; draft retained until confirmed".into();
         true
+    }
+
+    fn target_for_work(&self, work: &Work) -> Option<AgentId> {
+        match work {
+            Work::Send { id, .. }
+            | Work::Interrupt(id)
+            | Work::Dequeue(id)
+            | Work::Stop { id, .. }
+            | Work::Compact { id, .. }
+            | Work::Configure { id, .. }
+            | Work::Models { id, .. }
+            | Work::Control { id, .. }
+            | Work::Commands(id) => Some(id.clone()),
+            Work::Resume(ids) => self
+                .selected
+                .as_ref()
+                .filter(|selected| ids.contains(*selected))
+                .cloned()
+                .or_else(|| ids.first().cloned()),
+            Work::Respond { id, .. } => self
+                .requests
+                .iter()
+                .find(|request| &request.id == id)
+                .map(|request| request.agent_id.clone()),
+            Work::Action(HostAction::Attach(id)) => Some(id.clone()),
+            Work::Subscribe(_)
+            | Work::Snapshot
+            | Work::Hydrate { .. }
+            | Work::Presence(_) => None,
+        }
     }
 
     fn queue_lifecycle(&mut self, work: Work, status: String) {
@@ -968,10 +1066,22 @@ impl App {
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
-        if let Ok(reply) = worker.replies.try_recv() {
-            self.busy = false;
-            self.dirty = true;
-            self.complete(reply);
+        match worker.replies.try_recv() {
+            Ok(reply) => {
+                self.busy = false;
+                self.dirty = true;
+                self.complete(reply);
+            }
+            Err(TryRecvError::Disconnected) if self.busy => {
+                self.busy = false;
+                self.mutation_pending = false;
+                self.mutation_target = None;
+                self.action = None;
+                self.snapshot_inflight = false;
+                self.snapshot_notifications.clear();
+                self.lost("Disconnected: host worker stopped; reconnecting…".into());
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
         if self.transcript_agent != self.selected {
             self.reset_transcript();
@@ -1025,6 +1135,7 @@ impl App {
                 }
                 Err(error) => {
                     self.mutation_pending = false;
+                    self.mutation_target = None;
                     let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
                     if matches!(work, Work::Action(_)) {
                         self.action = None;
@@ -2916,7 +3027,9 @@ impl App {
             self.draw_tree(frame, tree_area);
         }
         self.draw_agent(frame, right_area);
-        let mut footer_line = self.status.clone();
+        let mut footer_line = self
+            .spinner_glyph()
+            .map_or_else(|| self.status.clone(), |glyph| format!("{glyph} {}", self.status));
         if self.connected {
             footer_line += &format!("  ·  {}", self.focus_label());
         }

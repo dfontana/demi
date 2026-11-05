@@ -127,12 +127,17 @@ listener.settimeout(.1)
 done, release, interrupted = threading.Event(), threading.Event(), threading.Event()
 sent, responses, interrupts, calls, connections = [], [], [], [], []
 begins, ends, subscribers = [], [], []
+controls, writes = [], []
+interrupt_release = threading.Event()
+control_releases = [threading.Event(), threading.Event()]
 wire = threading.RLock()
 seq = 0
 entries = []
 requests = []
 def send(c, value):
-    with wire: c.sendall((json.dumps({'jsonrpc':'2.0', **value})+'\n').encode())
+    with wire:
+        c.sendall((json.dumps({'jsonrpc':'2.0', **value})+'\n').encode())
+        writes.append(value)
 def push(method, params):
     for c in list(subscribers):
         try: send(c, {'method':method, 'params':params})
@@ -185,14 +190,26 @@ def connection(c):
                     open_request(text_request('R','w2'))
                     time.sleep(.5) # let the TUI drain pushes before this snapshot completes
             elif m == 'transcript.get': result = {'entries':list(entries), 'cursor':{'launch':1,'seq':seq,'idx':0} if seq else None, 'before':None, 'unavailableLaunches':[]}
-            elif m == 'agents.commands': result = []
+            elif m == 'agents.commands':
+                result = [{'name':'name','source':'builtin','action':'name'}] if mode == 'spinner' else []
             elif m == 'agents.send':
                 sent.append(req['params'])
-                if mode == 'pending': release.wait(10)
+                if mode in ('pending','spinner'): release.wait(10)
                 result = None
+            elif m == 'agents.control' and mode == 'spinner':
+                controls.append(req['params'])
+                index = len(controls)-1
+                control_releases[index].wait(10)
+                if index == 1:
+                    send(c, {'id':req['id'],'error':{'code':-32000,'message':'spinner control refused'}})
+                    continue
+                result = {'kind':'session_name','data':{'name':'Spinner journey'}}
             elif m == 'agents.interrupt':
                 interrupts.append(req['params'])
                 interrupted.set()
+                if mode == 'spinner':
+                    interrupt_release.wait(10)
+                    push('row', rows()[0])
                 result = {'cleared':[]}
             elif m == 'attach.begin':
                 # Like demid's default wait: the turn settles after an interrupt.
@@ -281,6 +298,7 @@ def key(data, delay=.05):
 # The TUI enables kitty keyboard flags, so Escape is the unambiguous CSI u
 # form: a raw ESC followed by another key could parse as Alt+key.
 ESC = b'\x1b[27u'
+SPINNER_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 def paste(data): key(b'\x1b[200~'+data+b'\x1b[201~')
 def quiet(period):
     before = len(buf)
@@ -353,6 +371,80 @@ try:
             key(b'\r')
             wait_for(lambda: len(sent)==2)
             assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
+            quit_ui()
+        elif mode == 'spinner':
+            # Inspect the actual footer, not old bytes or the tree's activity
+            # glyph. No daemon reply/push is allowed during these samples.
+            def footer(): return ''.join(screen.grid[-1]).rstrip()
+            def spinning(): return footer().startswith(tuple(SPINNER_FRAMES))
+            def animates(message):
+                wait_for(lambda: spinning() and message in footer())
+                before_writes, frames = len(writes), set()
+                end = time.monotonic()+.45
+                while time.monotonic()<end:
+                    collect(.03)
+                    line = footer()
+                    assert spinning() and message in line, (message,line)
+                    frames.add(line[0])
+                assert len(frames)>=2, ('spinner did not advance without daemon output',frames,footer())
+                assert len(writes)==before_writes, ('daemon output during animation sample',writes[before_writes:])
+            def stopped(message):
+                wait_for(lambda: message in footer() and not spinning())
+                collect(.15)
+                assert not spinning() and message in footer(), footer()
+                assert quiet(.35), ('idle footer kept redrawing',footer())
+            wait_for(lambda: 'agents.commands' in calls)
+            key(b'ioriginal\r')
+            wait_for(lambda: len(sent)==1)
+            animates('Action pending; draft retained until confirmed')
+            key(b' edited while waiting')
+            wait_for(lambda: shown('original edited while waiting'))
+            assert len(sent)==1, sent
+            # The send acknowledgement is not the end of a turn. Silence
+            # after the pushed active row must still show progress.
+            busy = rows()[0]
+            busy['status'] = 'thinking'
+            push('row', busy)
+            wait_for(lambda: shown('thinking'))
+            release.set()
+            wait_for(lambda: 'Message accepted' in footer())
+            animates('Message accepted')
+            assert shown('original edited while waiting'), screen.text()
+            # Ctrl+C is the existing interrupt action, not a local spinner
+            # cancellation. It stops only after the daemon confirms idle.
+            key(b'\x03')
+            wait_for(lambda: len(interrupts)==1)
+            assert interrupts[0]['id']=='w1', interrupts
+            animates('Action pending; draft retained until confirmed')
+            interrupt_release.set()
+            stopped('Interrupt confirmed for w1')
+            assert shown('original edited while waiting'), screen.text()
+            other = rows()[1]
+            other['status'] = 'thinking'
+            push('row', other)
+            wait_for(lambda: shown('thinking'))
+            stopped('Interrupt confirmed for w1') # background activity is not focused work
+            # A slow control has the same liveness feedback and preserves its
+            # useful status text; success clears the pending indicator.
+            key(ESC+b'%di/name Spinner journey\r')
+            wait_for(lambda: len(controls)==1)
+            assert controls[0]['action']=={'kind':'set_session_name','data':{'name':'Spinner journey'}}, controls
+            animates("Updating w1's session name")
+            control_releases[0].set()
+            stopped("Updated w1's session name to Spinner journey")
+            key(b'/name Rejected\r')
+            wait_for(lambda: len(controls)==2)
+            animates("Updating w1's session name")
+            control_releases[1].set()
+            stopped('spinner control refused')
+            assert shown('/name Rejected'), screen.text()
+            # Arming and cancelling a kill is not external work and must not
+            # start an animation or accidentally dispatch a stop request.
+            key(ESC+ESC+b' x')
+            stopped('Kill w1?')
+            key(b'n')
+            stopped('Kill w1 cancelled')
+            assert 'agents.stop' not in calls and len(sent)==1 and len(controls)==2, calls
             quit_ui()
         elif mode == 'inbox':
             key(b'r')
@@ -483,7 +575,8 @@ try:
             assert 'restarts first, it keeps waiting' in notice, notice
             assert 'parked' not in notice and 'demi resume' not in notice, notice
 finally:
-    release.set(); done.set()
+    release.set(); interrupt_release.set(); done.set()
+    for gate in control_releases: gate.set()
     if status is None:
         try: os.kill(pid,signal.SIGKILL)
         except ProcessLookupError: pass
@@ -562,6 +655,10 @@ fn hung_daemon_still_allows_q_and_restores_raw_mode() {
 #[test]
 fn pending_send_keeps_new_draft_and_never_duplicates() {
     adversarial_pty("pending");
+}
+#[test]
+fn footer_spinner_animates_silent_requests_and_active_turns_then_clears() {
+    adversarial_pty("spinner");
 }
 #[test]
 fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
