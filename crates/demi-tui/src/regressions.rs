@@ -304,6 +304,26 @@ fn input_navigation_uses_the_rendered_width_and_cursor_row() {
 }
 
 #[test]
+fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("sent");
+    app.editor_revision += 1;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+    app.mutation_pending = false;
+    app.editor = Editor::new("abcdefghij");
+    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "abcdefghij", "a draft is not replaced");
+    assert_eq!(app.editor.cursor_offset(), 1);
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.editor.cursor_offset(), 10);
+}
+
+#[test]
 fn inbox_text_navigation_uses_the_rendered_modal_editor_width() {
     let mut app = app();
     app.requests = vec![text_request("A", "agent-a")];
