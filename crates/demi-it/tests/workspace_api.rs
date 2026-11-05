@@ -299,7 +299,8 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
 #[test]
 fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden() {
     let world = World::new();
-    // Three writers fill this repo's capacity, so the root-base job queues.
+    // Idle writers hold no capacity slot (§11 Limits), so the root-base job
+    // is admitted beside them and fails at workspace preparation.
     fs::create_dir_all(world.path("home/config/demi")).unwrap();
     fs::write(
         world.path("home/config/demi/config.toml"),
@@ -441,12 +442,6 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         "must fail",
     ]);
     assert!(root_out.contains("root-base"));
-    // Three live writers own the configured per-repo capacity. Even an invalid
-    // base is not prepared until admission; retire the completed explicit job.
-    world.until("root-base", "queue behind the three writers", |row| {
-        row["lifecycle"]["state"] == "queued"
-    });
-    world.ok(&["stop", "explicit"]);
     let failed = world.until("root-base", "reject the root base", |row| {
         row["lifecycle"]["state"] == "failed"
     });

@@ -118,6 +118,8 @@ pub enum Output {
     },
     /// The answer to an idle probe arrived.
     Probed,
+    /// One model turn ended mid-run: a cheap point to refresh usage/context.
+    TurnEnded,
     /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
     Hydrated(Result<Hydration, String>),
     /// What a queue clear (interrupt or dequeue) took out of the harness's

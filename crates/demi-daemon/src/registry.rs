@@ -641,6 +641,21 @@ impl Registry {
         })
     }
 
+    /// Rewrite a still-queued intent. False if it was admitted or cancelled.
+    pub(crate) fn set_queued_intent(
+        &self,
+        id: &AgentId,
+        intent: &crate::admission::LaunchIntent,
+    ) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE admissions SET intent = ?1 WHERE agent_id = ?2 AND intent IS NOT NULL",
+                params![to_json(intent), id.0],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;

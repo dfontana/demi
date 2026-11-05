@@ -42,6 +42,66 @@ impl Default for Limits {
     }
 }
 
+/// `[limits]` as demid currently applies them. They are re-read from
+/// config.toml when the file's modification time or length changes, checked
+/// on every admission decision and by demid's periodic queue drain, so an
+/// edit applies without a restart. An unreadable or invalid file keeps the
+/// last good values and is reported once per change in demid.log.
+#[derive(Debug)]
+pub struct LiveLimits {
+    path: Option<PathBuf>,
+    state: std::sync::Mutex<LiveState>,
+}
+
+#[derive(Debug)]
+struct LiveState {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    limits: Limits,
+}
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl LiveLimits {
+    /// Limits loaded at startup from `path`; later edits are picked up.
+    pub fn watching(path: PathBuf, limits: Limits) -> Self {
+        let stamp = stamp(&path);
+        Self {
+            path: Some(path),
+            state: std::sync::Mutex::new(LiveState { stamp, limits }),
+        }
+    }
+
+    /// Never reloaded (tests).
+    pub fn fixed(limits: Limits) -> Self {
+        Self {
+            path: None,
+            state: std::sync::Mutex::new(LiveState {
+                stamp: None,
+                limits,
+            }),
+        }
+    }
+
+    /// The current limits, re-reading config.toml if it changed.
+    pub fn current(&self) -> Limits {
+        let mut state = self.state.lock().unwrap();
+        if let Some(path) = &self.path {
+            let now = stamp(path);
+            if now != state.stamp {
+                state.stamp = now;
+                match read_settings(path) {
+                    Ok(settings) => state.limits = settings.limits,
+                    Err(e) => eprintln!("demid: config reload kept the previous [limits]: {e}"),
+                }
+            }
+        }
+        state.limits.clone()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimit {
@@ -141,7 +201,7 @@ struct FileConfig {
     defaults: RawDefaults,
 }
 
-fn config_path() -> Result<PathBuf> {
+pub fn config_path() -> Result<PathBuf> {
     let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
     Ok(xdg.config_dir().join("demi/config.toml"))
 }
@@ -345,6 +405,36 @@ mod tests {
             let error = read_settings(&path).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
+    }
+
+    #[test]
+    fn live_limits_follow_config_edits_and_keep_the_last_good_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let live = LiveLimits::watching(path.clone(), read_settings(&path).unwrap().limits);
+        assert_eq!(live.current().max_running.get(), 50);
+        std::fs::write(&path, "[limits]\nmax_running = 2\nwriters_per_repo = 1\n").unwrap();
+        let limits = live.current();
+        assert_eq!(limits.max_running.get(), 2);
+        assert_eq!(limits.writers_per_repo.get(), 1);
+        std::fs::write(&path, "[limits]\nmax_running = 0\n").unwrap();
+        assert_eq!(
+            live.current().max_running.get(),
+            2,
+            "invalid edit keeps old"
+        );
+        std::fs::write(&path, "[limits]\nmax_running = 7\nmax_depth = 4\n").unwrap();
+        let limits = live.current();
+        assert_eq!(limits.max_running.get(), 7);
+        assert_eq!(limits.max_depth, 4);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            live.current().max_running.get(),
+            50,
+            "no file means defaults"
+        );
+        let fixed = LiveLimits::fixed(Limits::default());
+        assert_eq!(fixed.current().max_running.get(), 50);
     }
 
     #[test]

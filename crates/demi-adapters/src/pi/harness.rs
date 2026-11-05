@@ -182,6 +182,7 @@ impl Driver for PiDriver {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
+                Decoded::TurnEnded => out.push(Output::TurnEnded),
                 // A queued prompt is accepted only once Pi consumes it.
                 Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
                 Decoded::Cleared {

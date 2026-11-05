@@ -28,6 +28,9 @@ use crate::shim;
 use crate::util::{Result, ctx, now, ulid};
 use crate::workspace::Jj;
 
+/// How often demid re-checks the admission queue on its own.
+const QUEUE_RECHECK: Duration = Duration::from_secs(2);
+
 /// DESIGN §4 Resume; `{reason}` and `{time}` are filled in.
 pub const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({reason}, {time}); \
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
@@ -71,14 +74,13 @@ pub struct Config {
     pub jj: Jj,
     pub resume_message: String,
     pub logs: crate::config::Logs,
-    pub max_depth: u8,
+    /// `[limits]`, reloaded from config.toml when it changes (§11 Limits).
+    pub limits: Arc<crate::config::LiveLimits>,
     pub rate_limit: crate::config::RateLimit,
     pub notify: demi_protocol::daemon::NotificationSettings,
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
-    pub max_running: u32,
-    pub writers_per_repo: u32,
     pub idle_park_minutes: u32,
     pub idle_park_after: Duration,
     pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
@@ -102,6 +104,10 @@ impl Config {
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         let settings = crate::config::settings_from_env()?;
+        let limits = Arc::new(crate::config::LiveLimits::watching(
+            crate::config::config_path()?,
+            settings.limits.clone(),
+        ));
         let idle_park_minutes = settings.parking.idle_minutes.get();
         let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
         let idle_park_after = configured_idle_park_after;
@@ -115,14 +121,12 @@ impl Config {
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
             logs: settings.logs,
-            max_depth: settings.limits.max_depth,
+            limits,
             rate_limit: settings.rate_limit,
             notify: settings.notify,
             desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             defaults: settings.defaults,
-            max_running: settings.limits.max_running.get(),
-            writers_per_repo: settings.limits.writers_per_repo.get(),
             idle_park_minutes,
             idle_park_after,
             pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
@@ -532,10 +536,10 @@ impl Daemon {
         } else {
             1
         };
-        if depth > self.cfg.max_depth {
+        let max_depth = self.cfg.limits.current().max_depth;
+        if depth > max_depth {
             return Err(format!(
-                "maximum dispatch depth {} exceeded (requested depth {depth})",
-                self.cfg.max_depth
+                "maximum dispatch depth {max_depth} exceeded (requested depth {depth})"
             ));
         }
         let id = id.unwrap_or_else(|| AgentId(ulid()));
@@ -571,6 +575,7 @@ impl Daemon {
                 mode: demi_protocol::daemon::SendMode::Auto,
                 origin,
             }),
+            followups: Vec::new(),
         };
         let _gate = self.admission.lock().unwrap();
         // The director is exempt from `max_running` and never queues.
@@ -883,6 +888,15 @@ pub fn run(cfg: Config) -> Result<()> {
         d.reconcile().await?;
         // Queued intents are explicit pending requests, not interrupted turns.
         d.drain_queue();
+        // A periodic drain admits queued work after a [limits] edit (the
+        // drain re-reads config.toml) or any slot release no event reported.
+        let drainer = d.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(QUEUE_RECHECK).await;
+                drainer.drain_queue();
+            }
+        });
         crate::delivery::start(d.clone());
         // Retention is metadata-driven and never reads finished logs. Sweep
         // once on startup, then hourly; protect every live shim/active lease.
@@ -995,14 +1009,16 @@ mod history_tests {
                 jj: Jj::default(),
                 resume_message: RESUME_MESSAGE.into(),
                 logs: crate::config::Logs::default(),
-                max_depth: crate::config::Limits::default().max_depth,
+                limits: Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+                    max_running: std::num::NonZeroU32::new(8).unwrap(),
+                    writers_per_repo: std::num::NonZeroU32::new(3).unwrap(),
+                    ..crate::config::Limits::default()
+                })),
                 rate_limit: crate::config::RateLimit::default(),
                 notify: demi_protocol::daemon::NotificationSettings::default(),
                 desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 defaults: crate::config::Defaults::default(),
-                max_running: 8,
-                writers_per_repo: 3,
                 idle_park_minutes: 20,
                 idle_park_after: Duration::from_secs(20 * 60),
                 pending_delivery_guard: Arc::new(RegistryPendingDeliveries),

@@ -54,6 +54,13 @@ fn pushed(d: &Daemon, parent: &AgentId, accepted: bool) {
     s.backoff
         .insert(parent.clone(), (tokio::time::Instant::now() + delay, delay));
 }
+impl Router {
+    /// `agent` is blocked in a native `wait` (capacity: §11 Limits).
+    pub(crate) fn waiting(&self, agent: &AgentId) -> bool {
+        let s = self.state.lock().unwrap();
+        s.waits.values().any(|w| w.caller.as_ref() == Some(agent))
+    }
+}
 struct Scope {
     caller: Option<AgentId>,
     ids: Option<Vec<AgentId>>,

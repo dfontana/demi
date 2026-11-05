@@ -22,9 +22,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
 #[test]
-fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
+fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     let mut w = World::new();
-    // The director is exempt from max_running; one worker fills the cap.
+    // The director is exempt from max_running, and idle workers hold no slot.
     w.limits(1, 1);
     w.one_minute_auto_park();
     w.start();
@@ -36,10 +36,8 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         .unwrap()
         .to_owned();
     c.idle(&director);
-    let queued = c.spawn(&w.path("work"), "queued behind idle worker");
-    c.until(&queued, "queued admission", |row| {
-        row["lifecycle"]["state"] == "queued"
-    });
+    let beside = c.spawn(&w.path("work"), "admitted beside idle worker");
+    c.idle(&beside);
 
     // The elapsed baseline is intentionally not persisted. After a restart,
     // this worker must get a fresh full minute before it is parked.
@@ -48,7 +46,6 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
     w.start();
     let mut c = w.client();
     assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
-    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     std::thread::sleep(Duration::from_secs(50));
     assert_eq!(
         c.row(&worker)["lifecycle"]["state"],
@@ -67,17 +64,17 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         parked["lastActivity"]["summary"],
         "Auto-parked after 1m idle"
     );
-    c.idle(&queued);
-    assert!(w.agent_dir(&queued).join("launch.1.json").is_file());
     assert!(
-        c.messages(&queued)
+        c.messages(&beside)
             .iter()
-            .any(|(_, text)| { text == "ok: queued behind idle worker" })
+            .any(|(_, text)| { text == "ok: admitted beside idle worker" })
     );
     assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
     assert_eq!(c.row(&director)["status"], "idle");
 
     // A send to a parked worker still goes through the shared admission gate.
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
     assert_eq!(
         c.ok(
             "agents.send",
@@ -85,7 +82,7 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         ),
         "queued"
     );
-    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    c.ok("agents.stop", json!({"id":holder,"mode":"park"}));
     c.idle(&worker);
     assert!(w.agent_dir(&worker).join("launch.2.json").is_file());
     let worker_messages = c.messages(&worker);
@@ -111,11 +108,12 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     w.limits(2, 3);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    let b = c.spawn(&w.path("work"), "second");
-    c.idle(&a);
-    c.idle(&b);
-    let third = c.spawn(&w.path("work"), "third");
+    // Only workers mid-turn hold slots.
+    let a = c.spawn(&w.path("work"), &busy());
+    let b = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
+    c.working(&b);
+    let third = c.spawn(&w.path("work"), &busy());
     let fourth = c.spawn(&w.path("work"), "fourth");
     for id in [&third, &fourth] {
         assert_eq!(c.row(id)["lifecycle"]["state"], "queued");
@@ -124,10 +122,11 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
             "no shim, manifest or launch before admission"
         );
     }
-    let send = c
-        .call("agents.send", json!({"id":third,"text":"jump queue"}))
-        .unwrap_err();
-    assert!(send["message"].as_str().unwrap().contains("queued"));
+    // A send to a queued agent is held for its admission, not refused.
+    assert_eq!(
+        c.ok("agents.send", json!({"id":fourth,"text":"jump queue"})),
+        "queued"
+    );
     assert!(c.call("agents.resume", json!({"id":third})).is_err());
     assert!(c.call("attach.begin", json!({"id":third})).is_err());
     let mut cli = Command::new(BIN);
@@ -141,24 +140,15 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     let mut c = w.client();
     assert_eq!(c.row(&third)["lifecycle"]["state"], "queued");
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    c.idle(&third);
+    c.working(&third);
     assert_eq!(
         c.row(&fourth)["lifecycle"]["state"],
         "queued",
         "strict FIFO"
     );
-    assert!(
-        c.messages(&third)
-            .iter()
-            .any(|(_, text)| text == "ok: third")
-    );
     c.ok("agents.stop", json!({"id":b,"mode":"kill"}));
     c.idle(&fourth);
-    assert!(
-        c.messages(&fourth)
-            .iter()
-            .any(|(_, text)| text == "ok: fourth")
-    );
+    assert!(wait(|| c.user_texts(&fourth) == ["fourth", "jump queue"]));
 }
 
 #[test]
@@ -167,8 +157,8 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    c.idle(&a);
+    let a = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
     let err = c
         .call(
             "agents.spawn",
@@ -212,8 +202,8 @@ fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
     let a = c.spawn(&w.path("work"), "first");
     c.idle(&a);
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    let b = c.spawn(&w.path("work"), "second");
-    c.idle(&b);
+    let b = c.spawn(&w.path("work"), &busy());
+    c.working(&b);
     assert_eq!(
         c.ok("agents.send", json!({"id":a,"text":"saved prompt"})),
         "queued"
@@ -246,8 +236,8 @@ fn limits_restart_admits_queued_intent_but_not_an_interrupted_turn() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let crashed = c.spawn(&w.path("work"), "crashes while daemon is gone");
-    c.idle(&crashed);
+    let crashed = c.spawn(&w.path("work"), &busy());
+    c.working(&crashed);
     let queued = c.spawn(&w.path("work"), "pending explicit dispatch");
     w.kill_daemon();
     kill(Pid::from_raw(harness_pid(&crashed)), Signal::SIGKILL).unwrap();
@@ -265,8 +255,8 @@ fn limits_a_failed_admission_releases_its_slot_for_the_next_intent() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    c.idle(&a);
+    let a = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
     let bad = c.ok(
         "agents.spawn",
         json!({"role":"worker","cwd":w.path("work"), "workspace":{"kind":"isolated"}}),
@@ -289,9 +279,25 @@ fn limits_resume_all_queues_excess_and_never_auto_resumes_interrupted() {
     w.limits(4, 3);
     w.start();
     let mut c = w.client();
-    let ids: Vec<_> = (0..4).map(|_| c.spawn(&w.path("work"), "hello")).collect();
+    // Every launch's first turn (the task, then the resume message) stays
+    // busy, so resumed workers keep their slots.
+    let script = w.path("busy.jsonl");
+    let turn = json!({"reply":"busy","chunks":1,"delay_ms":600_000});
+    fs::write(&script, format!("{turn}\n{turn}\n")).unwrap();
+    let ids: Vec<_> = (0..4)
+        .map(|n| {
+            c.ok(
+                "agents.spawn",
+                json!({"role":"worker","name":format!("w{n}"),"cwd":w.path("work"),
+                    "task":"hello","env":{"DEMI_FAKE_SCRIPT":script}}),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
     for id in &ids {
-        c.idle(id);
+        c.working(id);
         kill(Pid::from_raw(harness_pid(id)), Signal::SIGKILL).unwrap();
         c.until(id, "interrupted", |r| {
             r["lifecycle"]["state"] == "interrupted"
@@ -355,14 +361,14 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     w.start();
     let mut c = w.client();
     let spawn_writer = |c: &mut Client, cwd: &Path| {
-        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":"write", "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
+        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":busy(), "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
     };
     let a = spawn_writer(&mut c, &repo);
-    let first = c.idle(&a);
-    let reader = c.spawn(&repo, "read only");
-    c.idle(&reader);
+    let first = c.working(&a);
+    let reader = c.spawn(&repo, &busy());
+    c.working(&reader);
     let other_writer = spawn_writer(&mut c, &other_repo);
-    c.idle(&other_writer); // a different repo has its own writer allowance
+    c.working(&other_writer); // a different repo has its own writer allowance
     let b = spawn_writer(&mut c, &alias);
     let join = c.ok("agents.spawn", json!({"role":"worker","cwd":repo,"task":"joined", "workspace":{"kind":"join","workspace_id":first["workspaceId"]}}))["id"].as_str().unwrap().to_owned();
     for id in [&b, &join] {
@@ -372,7 +378,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
         assert!(!w.agent_dir(id).exists());
     }
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    c.idle(&b);
+    c.working(&b);
     assert_eq!(c.row(&join)["lifecycle"]["state"], "queued");
     let refused = c
         .call("workspaces.forget", json!({"id":a,"deleteDir":true}))
@@ -448,8 +454,8 @@ fn limits_directors_are_exempt_from_capacity_and_never_park() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
-    c.idle(&worker);
+    let worker = c.spawn(&w.path("work"), &busy());
+    c.working(&worker);
     // Capacity is full, yet the director is admitted and takes no slot.
     let d = c.ok("director.ensure", json!({}))["id"]
         .as_str()
@@ -488,9 +494,9 @@ fn director_new_at_full_capacity_runs_and_leaves_the_queue_alone() {
         .to_owned();
     c.idle(&old);
     let mut director = w.agent_client(&old);
-    let running = director.spawn(&w.path("work"), "running child");
+    let running = director.spawn(&w.path("work"), &busy());
+    c.working(&running);
     let queued = director.spawn(&w.path("work"), "queued child");
-    c.idle(&running);
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     let fresh = c.ok("director.new", json!({}))["id"]
         .as_str()
@@ -517,8 +523,8 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
         .unwrap()
         .to_owned();
     c.idle(&d);
-    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
-    c.idle(&worker);
+    let worker = c.spawn(&w.path("work"), &busy());
+    c.working(&worker);
     let queued = c.spawn(&w.path("work"), "queued behind the worker");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     c.ok(
@@ -543,6 +549,8 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
 }
 
+#[path = "capacity/mod.rs"]
+mod capacity_cases;
 #[path = "delivery/mod.rs"]
 mod delivery_cases;
 #[path = "integration/mod.rs"]
@@ -833,6 +841,22 @@ impl Client {
         })
     }
 
+    /// Live and mid-turn: the state that holds a capacity slot.
+    fn working(&mut self, id: &str) -> Value {
+        self.until(id, "mid-turn", |r| {
+            r["lifecycle"]["state"] == "running"
+                && !matches!(r["status"].as_str(), Some("idle" | "starting"))
+        })
+    }
+
+    fn user_texts(&mut self, id: &str) -> Vec<String> {
+        self.messages(id)
+            .into_iter()
+            .filter(|(kind, _)| kind == "user_message_chunk")
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     fn spawn(&mut self, cwd: &Path, task: &str) -> String {
         let r = self.ok(
             "agents.spawn",
@@ -863,6 +887,11 @@ impl Client {
 
 fn fake(turn: Value) -> String {
     format!("fake:{turn}")
+}
+
+/// A turn that stays busy (holding a capacity slot) until stopped.
+fn busy() -> String {
+    slow("busy", 1, 600_000)
 }
 
 /// A reply streamed in `chunks` pieces, `ms` apart.
@@ -1033,8 +1062,8 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         fs::write(&script, "{\"error\":\"CUSTOM WINDOW reached\"}\n").unwrap();
         w.start();
         let mut c = w.client();
-        let blocker = c.spawn(&repo, "block capacity");
-        c.idle(&blocker);
+        let blocker = c.spawn(&repo, &busy());
+        c.working(&blocker);
         let spec = json!({"role":"worker", "cwd":repo, "task":"original task",
             "model":"provider/dispatch-model", "thinking":"high", "tools":"read,edit",
             "workspace":{"kind":"isolated","base":"@-"}, "env":{"DEMI_FAKE_SCRIPT":script}});
@@ -1050,7 +1079,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             .as_str()
             .unwrap()
             .to_owned();
-        let tail = c.spawn(&repo, "FIFO tail");
+        let tail = c.spawn(&repo, &busy());
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).exists());
         assert!(c.row(&limited)["workspaceId"].is_null());
@@ -1058,7 +1087,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         c.until(&limited, "rate-limited stop", |r| {
             r["lifecycle"]["state"] == "stopped" && r["lifecycle"]["reason"] == "rate_limited"
         });
-        c.idle(&tail); // Rate-limit exit releases its capacity, not an auto-resume.
+        c.working(&tail); // Rate-limit exit releases its capacity, not an auto-resume.
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "stopped");
         let original = c.transcript(&limited);
         let user = original["entries"]

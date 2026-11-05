@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{Lifecycle, Role, StopReason, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
 use demi_protocol::daemon::{SendMode, StopMode};
 use demi_protocol::ids::AgentId;
 use demi_protocol::meta::Origin;
@@ -26,6 +26,10 @@ pub struct Prompt {
 pub struct LaunchIntent {
     pub prepare: bool,
     pub prompt: Option<Prompt>,
+    /// Messages sent while the agent was queued, delivered in order after
+    /// `prompt` once it is admitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<Prompt>,
 }
 
 impl Daemon {
@@ -66,26 +70,32 @@ impl Daemon {
         Ok(Some(root))
     }
 
-    /// Called only with the admission mutex held. Attached/releasing agents
-    /// retain their slot throughout handoff, including the process-free gap.
-    /// The global director is exempt from `max_running`: it never counts
-    /// toward the cap, so retiring or stopping it frees no worker slot.
+    /// Called only with the admission mutex held. A slot is held by a worker
+    /// that is starting, attached (or handing an attach lease back, including
+    /// the process-free gap), or whose live harness is mid-turn. An idle or
+    /// settled worker holds none, and neither does one whose turn is blocked
+    /// in a native `wait`, so parents waiting on their children never starve
+    /// them. The global director is exempt from `max_running`: it never
+    /// counts toward the cap, so retiring or stopping it frees no slot.
     pub(crate) fn capacity(&self, repo: Option<&Path>) -> Result<bool> {
+        let limits = self.cfg.limits.current();
         let mut running = 0;
         let mut writers = 0;
         for a in self.reg.agents()? {
             if a.role == Role::Director {
                 continue;
             }
-            let active = matches!(
-                a.lifecycle,
-                Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
-            ) || self.reg.lease(&a.id)?.is_some_and(|l| l.active())
-                || (crate::shim::alive(&self.cfg.paths.agent_dir(&a.id))
-                    && self
-                        .reg
-                        .latest_launch(&a.id)?
-                        .is_none_or(|l| l.exit.is_none()));
+            let active = matches!(a.lifecycle, Lifecycle::Starting | Lifecycle::Attached)
+                || self.reg.lease(&a.id)?.is_some_and(|l| l.active())
+                || (mid_turn(a.run_status)
+                    && !self.deliveries.waiting(&a.id)
+                    && (a.lifecycle == Lifecycle::Running
+                        || (a.lifecycle != Lifecycle::Queued
+                            && crate::shim::alive(&self.cfg.paths.agent_dir(&a.id))
+                            && self
+                                .reg
+                                .latest_launch(&a.id)?
+                                .is_none_or(|l| l.exit.is_none()))));
             if active {
                 running += 1;
                 if repo.is_some() && self.reg.admission_repo(&a.id)?.as_deref() == repo {
@@ -93,8 +103,24 @@ impl Daemon {
                 }
             }
         }
-        Ok(running < self.cfg.max_running as usize
-            && (repo.is_none() || writers < self.cfg.writers_per_repo as usize))
+        Ok(running < limits.max_running.get() as usize
+            && (repo.is_none() || writers < limits.writers_per_repo.get() as usize))
+    }
+
+    /// Hold a message for a queued agent in its durable intent. False if
+    /// the agent is no longer queued (admitted or cancelled meanwhile).
+    pub(crate) fn add_queued_prompt(&self, id: &AgentId, prompt: Prompt) -> Result<bool> {
+        let _gate = self.admission.lock().unwrap();
+        let Some((_, _, mut intent)) = self.reg.queue()?.into_iter().find(|(q, _, _)| q == id)
+        else {
+            return Ok(false);
+        };
+        if intent.prompt.is_none() {
+            intent.prompt = Some(prompt);
+        } else {
+            intent.followups.push(prompt);
+        }
+        self.reg.set_queued_intent(id, &intent)
     }
 
     fn is_director(&self, id: &AgentId) -> Result<bool> {
@@ -179,4 +205,13 @@ impl Daemon {
         }
         self.reg.schedule(id, repo, None)
     }
+}
+
+/// A live harness working on a turn (including a dialog awaiting an answer).
+/// Idle and settled states (`idle`, `error`, `rate_limited`) hold no slot.
+pub(crate) fn mid_turn(status: RunStatus) -> bool {
+    !matches!(
+        status,
+        RunStatus::Idle | RunStatus::Error | RunStatus::RateLimited
+    )
 }

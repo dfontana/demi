@@ -47,6 +47,9 @@ pub enum Decoded {
     /// A submitted prompt reached the session as a user message (a queued
     /// follow-up is consumed only here, not at its `queued` response).
     Consumed(String),
+    /// One model turn (an assistant message and its tool results) ended;
+    /// the run may continue. The daemon may refresh session stats here.
+    TurnEnded,
     /// `clear_queue` removed this queued prompt before Pi consumed it.
     Cleared {
         id: String,
@@ -685,8 +688,8 @@ impl PiCodec {
                 Self::event(out, AgentEvent::Queue(queued));
             }
             // Known records with nothing to show: run/turn edges, config changes.
+            "turn_end" => out.push(Decoded::TurnEnded),
             "turn_start"
-            | "turn_end"
             | "agent_end"
             | "thinking_level_changed"
             | "entry_appended"
