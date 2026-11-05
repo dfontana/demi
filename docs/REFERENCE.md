@@ -352,6 +352,13 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 - edtui and ratatui-textarea: Vim model, no Helix;
 - TS options: pi-tui with Pi components (Pi coupling, about 1 s and 130 MB import), OpenTUI (needs Bun or Node ≥26.4 FFI, pre-1.0), Ink (no markdown, diff or editor; poor at streaming).
 
+## Editor/terminal input check (2026-11-04, Linux)
+
+Local source checks and disposable PTYs only; these are **not** live Pi/mobile/macOS observations.
+
+- `crossterm` **0.29.0**, `event/sys/unix/parse.rs`: legacy `0x08` decodes as `Char('h') + CONTROL`, `0x7f` as Backspace; Kitty CSI-u 127 decodes as Backspace with Press/Repeat/Release kinds. Before the fix, a real Demi fake-socket PTY submitted `KEEPxyz` unchanged after three ASCII BS bytes, versus `KEEP` after three DEL bytes. CSI-u Press + two Repeat events + Release already deleted exactly three graphemes. Raw-mode ICANON/ECHO were disabled and restored on exit; Repeat filtering or raw flags were not the reproduced defect. No capture establishes what the owner's iOS SSH client sends when held; a client emitting no repeat input cannot be repaired by key normalization.
+- The installed **Helix 25.07.1 (`a05c151b`)** was exercised in an isolated-HOME scratch-file PTY with LSP disabled. `gw` forward/backward/mid-buffer candidates, Normal whole-word selection and Select extension agreed with Demi's public-API probe. Static comparison with `~/code/pi-extensions/extensions/helix-mode/{editor.ts,label-overlay.ts,__tests__/helix-editor.blackbox.test.ts}` confirms Pi's different current-word/proximity/move-only behavior; it is not Demi's spec (Q24). Demi's `gw` was reachable and painted labels before this fix. The reproduced missing-prefix dead end at exact alphabet-group boundaries is inherited from pinned `helix-term/src/commands.rs` (`outer > labels.len()`); Demi now rejects a prefix unless a candidate exists. See the external regressions in `crates/demi-editor/tests/gw.rs`, the TUI PTY tests, and [DIVERGENCES](../crates/demi-editor/DIVERGENCES.md).
+
 ## Portability (S2b; Linux build, Apple targets type-checked)
 
 | Need | Portable API/crate | `cfg(target_os)` in Demi? | Residual risk |

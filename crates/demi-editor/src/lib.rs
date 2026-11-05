@@ -1212,7 +1212,9 @@ impl Editor {
                 let a = label_alphabet();
                 let idx = c.and_then(|c| a.iter().position(|&x| x == c));
                 match (first, idx) {
-                    (None, Some(i)) if i * a.len() <= self.labels.len() => {
+                    // A prefix must name an actual target, not an empty group
+                    // just beyond the last label (e.g. `b` for 26 targets).
+                    (None, Some(i)) if i * a.len() < self.labels.len() => {
                         self.pending = Pending::Label { first: Some(i) };
                     }
                     (Some(outer), Some(inner)) => self.jump_to_label(outer * a.len() + inner),

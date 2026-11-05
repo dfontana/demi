@@ -116,7 +116,7 @@ impl Drop for World {
 // These adversarial PTYs use only a disposable Unix socket, never a real
 // daemon/harness. The peer deliberately accepts requests without replying.
 const ADVERSARIAL_PTY: &str = r#"
-import codecs, fcntl, json, os, pathlib, pty, re, select, signal, socket, struct, sys, termios, threading, time
+import codecs, fcntl, json, os, pathlib, pty, re, select, shlex, signal, socket, struct, sys, termios, threading, time
 binary, mode = os.environ['DEMI_BIN'], os.environ['PTY_CASE']
 root = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
 root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -217,6 +217,12 @@ def serve():
         connections.append(c)
         threading.Thread(target=connection,args=(c,),daemon=True).start()
 threading.Thread(target=serve,daemon=True).start()
+if mode == 'backspace':
+    editor = root/'editor-state.py'
+    editor.write_text("import json, os, pathlib, termios\n"
+        "attrs = termios.tcgetattr(0)\n"
+        "pathlib.Path(os.environ['DEMI_RUNTIME_DIR'], 'editor-state.json').write_text(json.dumps({'canonical': bool(attrs[3] & termios.ICANON), 'echo': bool(attrs[3] & termios.ECHO)}))\n")
+    os.environ['EDITOR'] = 'python3 '+shlex.quote(str(editor))
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
@@ -326,6 +332,57 @@ try:
             key(b'r')
             wait_for(lambda: shown('Compose reply R') and shown('default-R'))
             assert calls.count('agents.list') == 1 and calls.count('requests.list') == 1, calls
+            quit_ui()
+        elif mode == 'backspace':
+            key(b'i')
+            cases = [
+                ('legacy DEL burst', [b'\x7f'*3], 'KEEP'),
+                ('legacy BS burst', [b'\x08'*3], 'KEEP'),
+                ('legacy BS paced', [b'\x08']*3, 'KEEP'),
+                ('CSI-u Backspace', [b'\x1b[127u'*3], 'KEEP'),
+                ('kitty Press/Repeat/Release', [b'\x1b[127;1:1u'+b'\x1b[127;1:2u'*2+b'\x1b[127;1:3u'], 'KEEP'),
+                ('mixed legacy/protocol', [b'\x08\x7f\x1b[127;1:2u'], 'KEEP'),
+                ('release only', [b'\x1b[127;1:3u'*3], 'KEEPxyz'),
+            ]
+            for phase in ('initial', 'resumed'):
+                if phase == 'resumed':
+                    key(b'\x07') # suspended $EDITOR records its terminal mode
+                    wait_for(lambda: (root/'editor-state.json').exists() and buf.count(b'\x1b[>7u') == 2)
+                    assert json.loads((root/'editor-state.json').read_text()) == {'canonical': True, 'echo': True}
+                    assert buf.count(b'\x1b[<1u') == 1, 'keyboard flags not popped for editor'
+                attrs = termios.tcgetattr(fd)
+                assert not attrs[3] & (termios.ICANON | termios.ECHO), (phase, attrs)
+                assert not attrs[0] & (termios.ICRNL | termios.IXON), (phase, attrs)
+                for label, chunks, expected in cases:
+                    n = len(sent)
+                    paste(b'KEEPxyz')
+                    wait_for(lambda: shown('KEEPxyz'))
+                    for chunk in chunks: key(chunk, .02)
+                    key(b'\r')
+                    wait_for(lambda: len(sent) == n+1)
+                    assert sent[-1]['text'] == expected, (phase, label, sent[-1])
+                    wait_for(lambda: shown('Message accepted') and not shown('KEEP'))
+            # The inbox editor uses the same terminal-event normalization.
+            open_request(text_request('BS', 'w1'))
+            key(ESC+ESC+b'r')
+            wait_for(lambda: shown('default-BS'))
+            key(b'\x08'*2+b'\x1b[127;1:2u\x1b[127;1:3u\r')
+            wait_for(lambda: len(responses) == 1)
+            assert responses[0]['response']['response']['content']['answer'] == 'default', responses
+            wait_for(lambda: shown('Inbox response accepted'))
+            quit_ui()
+        elif mode == 'gw':
+            key(b'ithe dog goes')
+            wait_for(lambda: shown('the dog goes'))
+            key(ESC+b'gw')
+            # From freshly typed EOF: aa=goes, ab=dog, ac=the.
+            wait_for(lambda: shown('ace abg aaes'))
+            key(b'aa')
+            wait_for(lambda: shown('the dog goes') and shown('NORMAL'))
+            key(b'creplacement\r')
+            wait_for(lambda: len(sent) == 1)
+            assert sent[0]['text'] == 'the dog replacement', sent
+            wait_for(lambda: shown('Message accepted'))
             quit_ui()
         elif mode == 'paste':
             key(b'iPRIVATE DRAFT'+ESC)
@@ -477,6 +534,8 @@ try:
             wait_for(lambda: len(begins)==1)
             key(b'q')
         wait_exit()
+        if mode == 'backspace':
+            assert buf.count(b'\x1b[>7u') == buf.count(b'\x1b[<1u') == 2, 'keyboard flag stack not restored'
         if mode == 'attach-quit':
             notice = bytes(buf).decode('utf-8','replace')
             assert 'lease `releasing`' in notice and '`demi attach w1`' in notice, notice
@@ -549,6 +608,16 @@ fn kitty_title_tracks_open_requests_and_is_cleared_on_exit() {
 #[test]
 fn snapshot_race_keeps_rows_and_inbox_pushes_that_arrive_during_the_list_fetch() {
     adversarial_pty("snapshot-race");
+}
+
+#[test]
+fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_suspend() {
+    adversarial_pty("backspace");
+}
+
+#[test]
+fn freshly_typed_gw_selects_a_whole_word_and_changes_it_before_send() {
+    adversarial_pty("gw");
 }
 
 #[test]

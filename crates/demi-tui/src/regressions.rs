@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -50,6 +51,69 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() {
+    for inbox in [false, true] {
+        for (code, modifiers) in [
+            (CrosstermKeyCode::Backspace, KeyModifiers::NONE),
+            (CrosstermKeyCode::Char('h'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = app();
+            if inbox {
+                app.requests = vec![text_request("A", "agent-a")];
+                app.open_inbox();
+                app.inbox_editor.set_text("abcdef");
+            } else {
+                app.focus = Focus::Input;
+                app.editor.set_text("abcdef");
+            }
+            let revision = if inbox {
+                app.inbox_revision
+            } else {
+                app.editor_revision
+            };
+            for (kind, expected) in [
+                (KeyEventKind::Press, "abcde"),
+                (KeyEventKind::Repeat, "abcd"),
+                (KeyEventKind::Repeat, "abc"),
+                (KeyEventKind::Release, "abc"),
+            ] {
+                app.key(KeyEvent::new_with_kind(code, modifiers, kind));
+                let text = if inbox {
+                    app.inbox_editor.text()
+                } else {
+                    app.editor.text()
+                };
+                assert_eq!(text, expected, "inbox={inbox}, {code:?}, {kind:?}");
+                assert!(app.pending.is_none());
+            }
+            assert_eq!(
+                if inbox {
+                    app.inbox_revision
+                } else {
+                    app.editor_revision
+                },
+                revision + 3,
+                "only Press/Repeat mutate the draft"
+            );
+        }
+    }
+}
+
+#[test]
+fn release_events_do_not_reach_shortcuts_or_change_focus() {
+    let mut app = app();
+    for event in [key('q'), key('i'), ctrl('c')] {
+        app.key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..event
+        });
+        assert!(!app.quit);
+        assert!(app.focus == Focus::Tree);
+        assert!(app.pending.is_none());
+    }
 }
 
 #[test]

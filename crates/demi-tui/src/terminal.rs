@@ -6,8 +6,9 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -16,6 +17,21 @@ use crossterm::terminal::{
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
+
+/// Accept each delivered press/repeat once, never a key release. Crossterm
+/// decodes legacy ASCII BS (0x08) as Ctrl+H, whereas DEL (0x7f) and kitty's
+/// encoded Backspace are already `Backspace`. At this boundary an explicit
+/// Ctrl+H is indistinguishable from ASCII BS; treat that exact chord alike.
+pub(crate) fn input_key(mut event: KeyEvent) -> Option<KeyEvent> {
+    if !matches!(event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return None;
+    }
+    if event.code == KeyCode::Char('h') && event.modifiers == KeyModifiers::CONTROL {
+        event.code = KeyCode::Backspace;
+        event.modifiers.remove(KeyModifiers::CONTROL);
+    }
+    Some(event)
+}
 
 fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
@@ -109,4 +125,42 @@ pub fn with_terminal_suspended<T>(f: impl FnOnce() -> T) -> io::Result<T> {
     initialize_terminal()?;
     std::mem::forget(resume);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventState;
+
+    #[test]
+    fn ascii_bs_normalization_preserves_kind_and_state_but_not_extra_modifiers() {
+        for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+            let event = KeyEvent::new_with_kind_and_state(
+                KeyCode::Char('h'),
+                KeyModifiers::CONTROL,
+                kind,
+                KeyEventState::CAPS_LOCK,
+            );
+            let normalized = input_key(event).unwrap();
+            assert_eq!(normalized.code, KeyCode::Backspace);
+            assert!(normalized.modifiers.is_empty());
+            assert_eq!(normalized.kind, kind);
+            assert_eq!(normalized.state, event.state);
+        }
+        for modifiers in [
+            KeyModifiers::NONE,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            let event = KeyEvent::new(KeyCode::Char('h'), modifiers);
+            assert_eq!(input_key(event), Some(event));
+        }
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        assert_eq!(input_key(release), None);
+    }
 }

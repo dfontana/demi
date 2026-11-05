@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
 use crossterm::event::{
-    self, Event, KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, Event, KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers, MouseEventKind,
 };
 use demi_editor::widget::EditorView;
 use demi_editor::{Editor, Key, KeyCode, Outcome, SubmitKind};
@@ -35,7 +35,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
 use crate::files::{self, AtToken, Entry, Query, Source};
-use crate::terminal::{TerminalGuard, with_terminal_suspended};
+use crate::terminal::{TerminalGuard, input_key, with_terminal_suspended};
 use crate::worker::{
     ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
 };
@@ -529,9 +529,7 @@ impl App {
             let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
             self.dirty = true;
             match event {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
+                Event::Key(key) => {
                     if let Some(action) = self.key_with_worker(key, Some(worker)) {
                         self.start_action(action);
                     }
@@ -1509,6 +1507,7 @@ impl App {
     }
 
     fn key_with_worker(&mut self, key: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
+        let key = input_key(key)?;
         self.sync_editor_agent();
         if self.kill_armed() {
             if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {

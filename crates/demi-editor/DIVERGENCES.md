@@ -92,11 +92,24 @@ is involved.
   snippets, LSP or syntax-aware indentation. Indent is two spaces, tab width
   four; `o`/`O` and newlines use Helix's plain-text fallback indent level.
 - `gw` candidates cover the whole input, not a terminal viewport. Label
-  ordering/word selection follow Helix; wrapping and painting belong to the
-  independent layout/widget implementation. The widget returns only the
-  primary terminal cursor; secondary block cursors are painted black on cyan
-  in all modes, across wide grapheme/tab cells and virtual EOL/EOF cells.
+  ordering/word selection follow Helix, not Pi helix-mode's proximity order
+  and move-only jump. For freshly typed `the dog goes`, Escape then `gw`
+  already works at EOF: `aa` labels `goes`, `ab` labels `dog`, `ac` labels
+  `the`; `aa` selects all of `goes`. After `gg`, the current word is skipped:
+  `aa` labels `dog`, `ab` labels `goes`. Select mode extends the existing
+  selection through the target, keeping Helix's forward/backward direction.
+  Nonmatching labels are hidden after a prefix. One deliberate correction
+  to upstream 25.07.1: a prefix must have an actual target. With exactly 26
+  targets, `b` cancels immediately instead of hiding every label while waiting
+  for another key (upstream's `outer > labels.len()` accepts the empty group
+  at equality; likewise `c` with 52 targets). The next key is dispatched
+  normally. Wrapping and painting belong to the independent layout/widget
+  implementation. The widget returns only the primary terminal cursor;
+  secondary block cursors are painted black on cyan in all modes, across wide
+  grapheme/tab cells and virtual EOL/EOF cells.
 - The implemented key subset is explicit in `normal_key`/`insert_key`. Counts,
-  macros, arbitrary registers, repeat, search UI/history, configurable keymaps
-  and other Helix commands are not implemented. Unknown keys fall through to
-  the host; this is not a terminal backend, harness or TUI application.
+  macros, arbitrary registers, Helix's repeat command, search UI/history,
+  configurable keymaps and other Helix commands are not implemented. Terminal
+  key auto-repeat is a host event-adaptation concern, not that repeat command.
+  Unknown keys fall through to the host; this is not a terminal backend,
+  harness or TUI application.
