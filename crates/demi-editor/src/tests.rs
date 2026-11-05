@@ -1016,6 +1016,220 @@ fn vertical_motion_remembers_display_column_on_short_lines() {
 }
 
 #[test]
+fn vertical_motion_follows_word_and_hard_wrapped_visual_rows() {
+    let mut word_wrapped = Editor::new("one two three");
+    word_wrapped.set_viewport_width(5);
+    assert_eq!(
+        crate::layout::rows(&word_wrapped, 5)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["one ", "two ", "three"]
+    );
+    // The desired column remains five while short wrapped rows clamp to their
+    // last grapheme, so the next move visits the adjacent visual row.
+    press(&mut word_wrapped, "<up><up><down><down>");
+    assert_eq!(word_wrapped.cursor_offset(), 13);
+    press(&mut word_wrapped, "<up><up>");
+    assert_eq!(word_wrapped.cursor_offset(), 3);
+    press(&mut word_wrapped, "<up>");
+    assert_eq!(word_wrapped.cursor_offset(), 3, "the top row is a no-op");
+
+    let mut hard_wrapped = Editor::new("abcdefghij");
+    hard_wrapped.set_viewport_width(4);
+    assert_eq!(
+        crate::layout::rows(&hard_wrapped, 4)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["abcd", "efgh", "ij"]
+    );
+    press(&mut hard_wrapped, "<up><up>");
+    assert_eq!(hard_wrapped.cursor_offset(), 2);
+    press(&mut hard_wrapped, "<down><down>");
+    assert_eq!(hard_wrapped.cursor_offset(), 10);
+}
+
+#[test]
+fn vertical_motion_uses_tab_stops_and_grapheme_display_widths() {
+    let mut tabbed = Editor::new("a\tbc\nx\n界a");
+    tabbed.set_viewport_width(6);
+    press(&mut tabbed, "<up><up>");
+    assert_eq!(
+        tabbed.cursor_offset(),
+        1,
+        "column three lies inside the tab"
+    );
+    press(&mut tabbed, "<down><down>");
+    assert_eq!(tabbed.cursor_offset(), 9);
+
+    let mut wide = Editor::new("界ab\nx\na");
+    wide.set_viewport_width(6);
+    press(&mut wide, "<up><up>");
+    assert_eq!(
+        wide.cursor_offset(),
+        0,
+        "column one lies inside the wide grapheme"
+    );
+    press(&mut wide, "<down><down>");
+    assert_eq!(wide.cursor_offset(), 7);
+}
+
+#[test]
+fn vertical_motion_walks_empty_trailing_and_crlf_rows_without_crossing_the_sentinel() {
+    let mut ed = Editor::new("abcdef\nx\n\nuvwxyz\n");
+    ed.set_viewport_width(4);
+    for want in [14, 10, 9, 7, 4, 0] {
+        press(&mut ed, "<up>");
+        assert_eq!(ed.cursor_offset(), want);
+    }
+    assert_eq!(ed.text(), "abcdef\nx\n\nuvwxyz\n");
+
+    let mut crlf = Editor::new("ab\r\nx\r\n");
+    crlf.set_viewport_width(4);
+    press(&mut crlf, "<up><up>");
+    assert_eq!(crlf.cursor_offset(), 0);
+    assert_eq!(crlf.text(), "ab\r\nx\r\n");
+    press(&mut crlf, "<down><down>");
+    assert_eq!(crlf.cursor_offset(), 7);
+    assert_eq!(crlf.doc.slice(crlf.input_end()..), super::SENTINEL);
+}
+
+#[test]
+fn vertical_motion_keeps_a_nonzero_column_across_wrapped_and_blank_lines() {
+    let mut ed = Editor::new("abcd\n\nwxyz");
+    ed.set_viewport_width(2);
+    for want in [7, 5, 4, 1] {
+        press(&mut ed, "<up>");
+        assert_eq!(ed.cursor_offset(), want);
+    }
+    for want in [4, 5, 7, 10] {
+        press(&mut ed, "<down>");
+        assert_eq!(ed.cursor_offset(), want);
+    }
+
+    let mut combining = Editor::new("a\u{301}b\nx\nc\u{301}d");
+    combining.set_viewport_width(1);
+    for want in [6, 5, 3, 0] {
+        press(&mut combining, "<up>");
+        assert_eq!(combining.cursor_offset(), want);
+    }
+    for want in [3, 5, 6, 9] {
+        press(&mut combining, "<down>");
+        assert_eq!(combining.cursor_offset(), want);
+    }
+}
+
+#[test]
+fn vertical_motion_preserves_multicursors_and_normal_j_k_match_arrows() {
+    use helix_core::{Range, Selection};
+
+    let mut multiple = Editor::new("abcd\nwxyz\nqrst");
+    multiple.set_viewport_width(4);
+    multiple.mode = Mode::Insert;
+    multiple.set_sel(Selection::new(
+        vec![Range::point(1), Range::point(7)].into(),
+        0,
+    ));
+    press(&mut multiple, "<up>");
+    assert_eq!(multiple.selection().len(), 2);
+    assert_eq!(
+        multiple
+            .selection()
+            .iter()
+            .map(|range| range.cursor)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+
+    let mut selecting = Editor::new("abcd\nx\nuvwxyz");
+    selecting.set_viewport_width(4);
+    selecting.mode = Mode::Select;
+    selecting.set_sel(Selection::new(vec![Range::new(0, 3)].into(), 0));
+    press(&mut selecting, "<down>");
+    assert_eq!(selecting.selection().len(), 1);
+    assert_eq!(selecting.selection()[0].anchor, 0);
+
+    let mut arrow = Editor::new("abcdefghij");
+    arrow.set_viewport_width(4);
+    press(&mut arrow, "<esc>");
+    let mut key_motion = Editor::new("abcdefghij");
+    key_motion.set_viewport_width(4);
+    press(&mut key_motion, "<esc>");
+    arrow.handle_key(Key::new(KeyCode::Up));
+    key_motion.handle_key(Key::char('k'));
+    assert_eq!(arrow.selection(), key_motion.selection());
+    arrow.handle_key(Key::new(KeyCode::Down));
+    key_motion.handle_key(Key::char('j'));
+    assert_eq!(arrow.selection(), key_motion.selection());
+}
+
+#[test]
+fn visual_column_goals_follow_cursors_when_vertical_movement_reorders_them() {
+    for insert in [false, true] {
+        let mut ed = Editor::new("abcde\nfghij\nklmno");
+        ed.set_viewport_width(8);
+        press(&mut ed, "<esc>%se|f<enter>");
+        if insert {
+            press(&mut ed, "i");
+        }
+        assert_eq!(ed.cursor_offset(), 4);
+        press(&mut ed, "<up>");
+        assert_eq!(ed.cursor_offset(), 4);
+        assert_eq!(
+            ed.selection()
+                .iter()
+                .map(|range| range.cursor)
+                .collect::<Vec<_>>(),
+            [0, 4]
+        );
+        press(&mut ed, "<down>");
+        assert_eq!(ed.cursor_offset(), 10);
+        press(&mut ed, "<down>");
+        assert_eq!(ed.cursor_offset(), 16);
+    }
+}
+
+#[test]
+fn viewport_resize_resets_the_column_but_repeated_draws_do_not() {
+    for (width, want) in [(8, 6), (7, 1)] {
+        let mut ed = Editor::new("abcdef\nx\nuvwxyz");
+        ed.set_viewport_width(8);
+        press(&mut ed, "<up>");
+        assert_eq!(ed.cursor_offset(), 8);
+        ed.set_viewport_width(width);
+        press(&mut ed, "<up>");
+        assert_eq!(ed.cursor_offset(), want);
+    }
+}
+
+#[test]
+fn horizontal_motion_and_edits_reset_the_visual_sticky_column() {
+    let mut horizontal = Editor::new("abcdef\nx\nuvwxyz");
+    horizontal.set_viewport_width(4);
+    press(&mut horizontal, "<up><up>");
+    assert_eq!(horizontal.cursor_offset(), 8);
+    press(&mut horizontal, "<down>");
+    assert_eq!(
+        horizontal.cursor_offset(),
+        11,
+        "sticky column returns after a short line"
+    );
+    press(&mut horizontal, "<up>");
+    assert_eq!(horizontal.cursor_offset(), 8);
+    press(&mut horizontal, "<right><down>");
+    assert_eq!(horizontal.cursor_offset(), 13);
+
+    let mut edited = Editor::new("abcdef\nx\nuvwxyz");
+    edited.set_viewport_width(4);
+    press(&mut edited, "<up><up>");
+    assert_eq!(edited.cursor_offset(), 8);
+    press(&mut edited, "<bs><down>");
+    assert_eq!(edited.text(), "abcdef\n\nuvwxyz");
+    assert_eq!(edited.cursor_offset(), 8);
+}
+
+#[test]
 fn select_regex_only_matches_inside_existing_ranges_and_keeps_mode() {
     let ed = check(
         "a1 b2 c3",

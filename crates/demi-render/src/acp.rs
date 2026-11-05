@@ -80,6 +80,12 @@ fn tool(t: &ToolCall) -> Tool {
                         text: s,
                         exit_code: None,
                     }
+                } else if matches!(kind, ToolKind::Delegate | ToolKind::Fetch) && name != "dispatch"
+                    || matches!(name.as_str(), "wait" | "result")
+                {
+                    // Prose-producing normalized tools, not arbitrary file/terminal data.
+                    // Native dispatch's expanded compact row remains verbatim.
+                    ToolOut::Markdown(s)
                 } else {
                     ToolOut::Text(s)
                 })
@@ -87,13 +93,17 @@ fn tool(t: &ToolCall) -> Tool {
             _ => None,
         })
         .collect();
+    // A dispatch completes once the worker is accepted, not when its task finishes; the
+    // adapter-normalized title already carries the launch metadata worth showing.
+    let summary = (name == "dispatch" && !params.is_empty() && status != ToolStatus::Failed)
+        .then(String::new);
     Tool {
         name,
         kind,
         params,
         status,
         output,
-        summary: None,
+        summary,
     }
 }
 

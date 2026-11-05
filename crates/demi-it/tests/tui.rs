@@ -116,7 +116,7 @@ impl Drop for World {
 // These adversarial PTYs use only a disposable Unix socket, never a real
 // daemon/harness. The peer deliberately accepts requests without replying.
 const ADVERSARIAL_PTY: &str = r#"
-import codecs, fcntl, json, os, pathlib, pty, re, select, signal, socket, struct, sys, termios, threading, time
+import codecs, fcntl, json, os, pathlib, pty, re, select, shlex, signal, socket, struct, sys, termios, threading, time
 binary, mode = os.environ['DEMI_BIN'], os.environ['PTY_CASE']
 root = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
 root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -127,12 +127,17 @@ listener.settimeout(.1)
 done, release, interrupted = threading.Event(), threading.Event(), threading.Event()
 sent, responses, interrupts, calls, connections = [], [], [], [], []
 begins, ends, subscribers = [], [], []
+controls, writes = [], []
+interrupt_release = threading.Event()
+control_releases = [threading.Event(), threading.Event()]
 wire = threading.RLock()
 seq = 0
 entries = []
 requests = []
 def send(c, value):
-    with wire: c.sendall((json.dumps({'jsonrpc':'2.0', **value})+'\n').encode())
+    with wire:
+        c.sendall((json.dumps({'jsonrpc':'2.0', **value})+'\n').encode())
+        writes.append(value)
 def push(method, params):
     for c in list(subscribers):
         try: send(c, {'method':method, 'params':params})
@@ -185,14 +190,26 @@ def connection(c):
                     open_request(text_request('R','w2'))
                     time.sleep(.5) # let the TUI drain pushes before this snapshot completes
             elif m == 'transcript.get': result = {'entries':list(entries), 'cursor':{'launch':1,'seq':seq,'idx':0} if seq else None, 'before':None, 'unavailableLaunches':[]}
-            elif m == 'agents.commands': result = []
+            elif m == 'agents.commands':
+                result = [{'name':'name','source':'builtin','action':'name'}] if mode == 'spinner' else []
             elif m == 'agents.send':
                 sent.append(req['params'])
-                if mode == 'pending': release.wait(10)
+                if mode in ('pending','spinner'): release.wait(10)
                 result = None
+            elif m == 'agents.control' and mode == 'spinner':
+                controls.append(req['params'])
+                index = len(controls)-1
+                control_releases[index].wait(10)
+                if index == 1:
+                    send(c, {'id':req['id'],'error':{'code':-32000,'message':'spinner control refused'}})
+                    continue
+                result = {'kind':'session_name','data':{'name':'Spinner journey'}}
             elif m == 'agents.interrupt':
                 interrupts.append(req['params'])
                 interrupted.set()
+                if mode == 'spinner':
+                    interrupt_release.wait(10)
+                    push('row', rows()[0])
                 result = {'cleared':[]}
             elif m == 'attach.begin':
                 # Like demid's default wait: the turn settles after an interrupt.
@@ -217,6 +234,12 @@ def serve():
         connections.append(c)
         threading.Thread(target=connection,args=(c,),daemon=True).start()
 threading.Thread(target=serve,daemon=True).start()
+if mode == 'backspace':
+    editor = root/'editor-state.py'
+    editor.write_text("import json, os, pathlib, termios\n"
+        "attrs = termios.tcgetattr(0)\n"
+        "pathlib.Path(os.environ['DEMI_RUNTIME_DIR'], 'editor-state.json').write_text(json.dumps({'canonical': bool(attrs[3] & termios.ICANON), 'echo': bool(attrs[3] & termios.ECHO)}))\n")
+    os.environ['EDITOR'] = 'python3 '+shlex.quote(str(editor))
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
@@ -281,6 +304,7 @@ def key(data, delay=.05):
 # The TUI enables kitty keyboard flags, so Escape is the unambiguous CSI u
 # form: a raw ESC followed by another key could parse as Alt+key.
 ESC = b'\x1b[27u'
+SPINNER_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 def paste(data): key(b'\x1b[200~'+data+b'\x1b[201~')
 def quiet(period):
     before = len(buf)
@@ -327,6 +351,57 @@ try:
             wait_for(lambda: shown('Compose reply R') and shown('default-R'))
             assert calls.count('agents.list') == 1 and calls.count('requests.list') == 1, calls
             quit_ui()
+        elif mode == 'backspace':
+            key(b'i')
+            cases = [
+                ('legacy DEL burst', [b'\x7f'*3], 'KEEP'),
+                ('legacy BS burst', [b'\x08'*3], 'KEEP'),
+                ('legacy BS paced', [b'\x08']*3, 'KEEP'),
+                ('CSI-u Backspace', [b'\x1b[127u'*3], 'KEEP'),
+                ('kitty Press/Repeat/Release', [b'\x1b[127;1:1u'+b'\x1b[127;1:2u'*2+b'\x1b[127;1:3u'], 'KEEP'),
+                ('mixed legacy/protocol', [b'\x08\x7f\x1b[127;1:2u'], 'KEEP'),
+                ('release only', [b'\x1b[127;1:3u'*3], 'KEEPxyz'),
+            ]
+            for phase in ('initial', 'resumed'):
+                if phase == 'resumed':
+                    key(b'\x07') # suspended $EDITOR records its terminal mode
+                    wait_for(lambda: (root/'editor-state.json').exists() and buf.count(b'\x1b[>7u') == 2)
+                    assert json.loads((root/'editor-state.json').read_text()) == {'canonical': True, 'echo': True}
+                    assert buf.count(b'\x1b[<1u') == 1, 'keyboard flags not popped for editor'
+                attrs = termios.tcgetattr(fd)
+                assert not attrs[3] & (termios.ICANON | termios.ECHO), (phase, attrs)
+                assert not attrs[0] & (termios.ICRNL | termios.IXON), (phase, attrs)
+                for label, chunks, expected in cases:
+                    n = len(sent)
+                    paste(b'KEEPxyz')
+                    wait_for(lambda: shown('KEEPxyz'))
+                    for chunk in chunks: key(chunk, .02)
+                    key(b'\r')
+                    wait_for(lambda: len(sent) == n+1)
+                    assert sent[-1]['text'] == expected, (phase, label, sent[-1])
+                    wait_for(lambda: shown('Message accepted') and not shown('KEEP'))
+            # The inbox editor uses the same terminal-event normalization.
+            open_request(text_request('BS', 'w1'))
+            key(ESC+ESC+b'r')
+            wait_for(lambda: shown('default-BS'))
+            key(b'\x08'*2+b'\x1b[127;1:2u\x1b[127;1:3u\r')
+            wait_for(lambda: len(responses) == 1)
+            assert responses[0]['response']['response']['content']['answer'] == 'default', responses
+            wait_for(lambda: shown('Inbox response accepted'))
+            quit_ui()
+        elif mode == 'gw':
+            key(b'ithe dog goes')
+            wait_for(lambda: shown('the dog goes'))
+            key(ESC+b'gw')
+            # From freshly typed EOF: aa=goes, ab=dog, ac=the.
+            wait_for(lambda: shown('ace abg aaes'))
+            key(b'aa')
+            wait_for(lambda: shown('the dog goes') and shown('NORMAL'))
+            key(b'creplacement\r')
+            wait_for(lambda: len(sent) == 1)
+            assert sent[0]['text'] == 'the dog replacement', sent
+            wait_for(lambda: shown('Message accepted'))
+            quit_ui()
         elif mode == 'paste':
             key(b'iPRIVATE DRAFT'+ESC)
             paste(b'%diINJECTED\r\nq')
@@ -353,6 +428,80 @@ try:
             key(b'\r')
             wait_for(lambda: len(sent)==2)
             assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
+            quit_ui()
+        elif mode == 'spinner':
+            # Inspect the actual footer, not old bytes or the tree's activity
+            # glyph. No daemon reply/push is allowed during these samples.
+            def footer(): return ''.join(screen.grid[-1]).rstrip()
+            def spinning(): return footer().startswith(tuple(SPINNER_FRAMES))
+            def animates(message):
+                wait_for(lambda: spinning() and message in footer())
+                before_writes, frames = len(writes), set()
+                end = time.monotonic()+.45
+                while time.monotonic()<end:
+                    collect(.03)
+                    line = footer()
+                    assert spinning() and message in line, (message,line)
+                    frames.add(line[0])
+                assert len(frames)>=2, ('spinner did not advance without daemon output',frames,footer())
+                assert len(writes)==before_writes, ('daemon output during animation sample',writes[before_writes:])
+            def stopped(message):
+                wait_for(lambda: message in footer() and not spinning())
+                collect(.15)
+                assert not spinning() and message in footer(), footer()
+                assert quiet(.35), ('idle footer kept redrawing',footer())
+            wait_for(lambda: 'agents.commands' in calls)
+            key(b'ioriginal\r')
+            wait_for(lambda: len(sent)==1)
+            animates('Action pending; draft retained until confirmed')
+            key(b' edited while waiting')
+            wait_for(lambda: shown('original edited while waiting'))
+            assert len(sent)==1, sent
+            # The send acknowledgement is not the end of a turn. Silence
+            # after the pushed active row must still show progress.
+            busy = rows()[0]
+            busy['status'] = 'thinking'
+            push('row', busy)
+            wait_for(lambda: shown('thinking'))
+            release.set()
+            wait_for(lambda: 'Message accepted' in footer())
+            animates('Message accepted')
+            assert shown('original edited while waiting'), screen.text()
+            # Ctrl+C is the existing interrupt action, not a local spinner
+            # cancellation. It stops only after the daemon confirms idle.
+            key(b'\x03')
+            wait_for(lambda: len(interrupts)==1)
+            assert interrupts[0]['id']=='w1', interrupts
+            animates('Action pending; draft retained until confirmed')
+            interrupt_release.set()
+            stopped('Interrupt confirmed for w1')
+            assert shown('original edited while waiting'), screen.text()
+            other = rows()[1]
+            other['status'] = 'thinking'
+            push('row', other)
+            wait_for(lambda: shown('thinking'))
+            stopped('Interrupt confirmed for w1') # background activity is not focused work
+            # A slow control has the same liveness feedback and preserves its
+            # useful status text; success clears the pending indicator.
+            key(ESC+b'%di/name Spinner journey\r')
+            wait_for(lambda: len(controls)==1)
+            assert controls[0]['action']=={'kind':'set_session_name','data':{'name':'Spinner journey'}}, controls
+            animates("Updating w1's session name")
+            control_releases[0].set()
+            stopped("Updated w1's session name to Spinner journey")
+            key(b'/name Rejected\r')
+            wait_for(lambda: len(controls)==2)
+            animates("Updating w1's session name")
+            control_releases[1].set()
+            stopped('spinner control refused')
+            assert shown('/name Rejected'), screen.text()
+            # Arming and cancelling a kill is not external work and must not
+            # start an animation or accidentally dispatch a stop request.
+            key(ESC+ESC+b' x')
+            stopped('Kill w1?')
+            key(b'n')
+            stopped('Kill w1 cancelled')
+            assert 'agents.stop' not in calls and len(sent)==1 and len(controls)==2, calls
             quit_ui()
         elif mode == 'inbox':
             key(b'r')
@@ -477,13 +626,16 @@ try:
             wait_for(lambda: len(begins)==1)
             key(b'q')
         wait_exit()
+        if mode == 'backspace':
+            assert buf.count(b'\x1b[>7u') == buf.count(b'\x1b[<1u') == 2, 'keyboard flag stack not restored'
         if mode == 'attach-quit':
             notice = bytes(buf).decode('utf-8','replace')
             assert 'lease `releasing`' in notice and '`demi attach w1`' in notice, notice
             assert 'restarts first, it keeps waiting' in notice, notice
             assert 'parked' not in notice and 'demi resume' not in notice, notice
 finally:
-    release.set(); done.set()
+    release.set(); interrupt_release.set(); done.set()
+    for gate in control_releases: gate.set()
     if status is None:
         try: os.kill(pid,signal.SIGKILL)
         except ProcessLookupError: pass
@@ -552,6 +704,16 @@ fn snapshot_race_keeps_rows_and_inbox_pushes_that_arrive_during_the_list_fetch()
 }
 
 #[test]
+fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_suspend() {
+    adversarial_pty("backspace");
+}
+
+#[test]
+fn freshly_typed_gw_selects_a_whole_word_and_changes_it_before_send() {
+    adversarial_pty("gw");
+}
+
+#[test]
 fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() {
     adversarial_pty("paste");
 }
@@ -562,6 +724,10 @@ fn hung_daemon_still_allows_q_and_restores_raw_mode() {
 #[test]
 fn pending_send_keeps_new_draft_and_never_duplicates() {
     adversarial_pty("pending");
+}
+#[test]
+fn footer_spinner_animates_silent_requests_and_active_turns_then_clears() {
+    adversarial_pty("spinner");
 }
 #[test]
 fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {

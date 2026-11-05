@@ -180,6 +180,9 @@ pub struct Editor {
     group: Option<(State, Transaction)>,
     /// Entered Insert with `a`: leaving it steps the cursor back (Helix).
     restore_cursor: bool,
+    /// Available wrapped-row width from the host's rendered input viewport.
+    /// Before the first draw, vertical movement retains Helix's logical fallback.
+    viewport_width: Option<usize>,
 }
 
 impl Default for Editor {
@@ -211,6 +214,7 @@ impl Editor {
             history: History::default(),
             group: None,
             restore_cursor: false,
+            viewport_width: None,
         };
         ed.set_sel(Selection::point(end));
         ed
@@ -227,8 +231,19 @@ impl Editor {
         self.mode
     }
 
+    /// Sets the rendered text width available to soft-wrap rows, after the
+    /// host accounts for the editor border and reserved cursor column.
+    /// Until set, vertical movement falls back to Helix's logical lines.
+    pub fn set_viewport_width(&mut self, content_width: usize) {
+        if self.viewport_width != Some(content_width) {
+            self.viewport_width = Some(content_width);
+            self.reset_vertical_goal();
+        }
+    }
+
     /// Replaces all text (external editor result, history recall); undoable.
     pub fn set_text(&mut self, text: &str) {
+        self.reset_vertical_goal();
         self.cancel_pending();
         self.restore_cursor = false;
         self.commit();
@@ -244,6 +259,7 @@ impl Editor {
     /// Replaces the chars `from..to` of the input with `text` and puts the
     /// cursor `cursor` chars into it (a completion); undoable.
     pub fn replace(&mut self, from: usize, to: usize, text: &str, cursor: usize) {
+        self.reset_vertical_goal();
         self.cancel_pending();
         self.restore_cursor = false;
         self.commit();
@@ -266,6 +282,7 @@ impl Editor {
     /// No characters are dispatched as keys, and one paste is one undo group,
     /// isolated from typing before and after it.
     pub fn paste(&mut self, text: &str) {
+        self.reset_vertical_goal();
         self.cancel_pending();
         self.restore_cursor = false;
         self.commit();
@@ -466,6 +483,7 @@ impl Editor {
             }
             return;
         }
+        self.reset_vertical_goal();
         let before = State {
             doc: self.doc.clone(),
             selection: self.sel.clone(),
@@ -475,6 +493,7 @@ impl Editor {
             return;
         }
         self.set_sel(selection.unwrap_or_else(|| old.map(tx.changes())));
+        self.reset_vertical_goal();
         self.group = Some(match self.group.take() {
             Some((st, acc)) => (st, acc.compose(tx)),
             None => (before, tx),
@@ -508,6 +527,7 @@ impl Editor {
                 .cloned()
                 .unwrap_or_else(|| self.sel.clone().map(tx.changes()));
             self.set_sel(sel);
+            self.reset_vertical_goal();
         }
     }
 
@@ -517,9 +537,58 @@ impl Editor {
         self.set_sel(sel);
     }
 
+    /// Clear visual goals without changing the pre-viewport logical fallback.
+    fn reset_vertical_goal(&mut self) {
+        if self.viewport_width.is_some() {
+            self.sel = self.sel.clone().transform(|mut range| {
+                range.old_visual_position = None;
+                range
+            });
+        }
+    }
+
     /// `move_char_*`, `move_visual_line_*` / their `extend_` variants.
     fn move_by(&mut self, vertical: bool, dir: Direction) {
         let behaviour = self.movement();
+        if vertical && let Some(width) = self.viewport_width {
+            let visual_rows = layout::rows(self, width);
+            let text = self.doc.slice(..);
+            let mut ranges = SmallVec::with_capacity(self.sel.len());
+            for range in self.sel.iter() {
+                let cursor = range.cursor(text);
+                let goal = range.old_visual_position.map_or_else(
+                    || {
+                        layout::cursor_location(self, &visual_rows, cursor)
+                            .map_or(0, |(_, column)| column)
+                    },
+                    |(_, column)| column as usize,
+                );
+                let target = layout::cursor_location(self, &visual_rows, cursor)
+                    .and_then(|(row, _)| {
+                        let target_row = match dir {
+                            Direction::Backward => row.saturating_sub(1),
+                            Direction::Forward => row.saturating_add(1).min(visual_rows.len() - 1),
+                        };
+                        if target_row == row {
+                            Some(cursor)
+                        } else {
+                            layout::position_at_column(&visual_rows, target_row, goal)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        let mut ann = TextAnnotations::default();
+                        movement::move_vertically(text, *range, dir, 1, behaviour, &fmt(), &mut ann)
+                            .cursor(text)
+                    });
+                let mut moved = range.put_cursor(text, target, self.mode == Mode::Select);
+                // Keep the goal on its range: normalization may sort or merge
+                // cursors, so parallel index-based goals would be misassigned.
+                moved.old_visual_position = Some((0, goal.min(u32::MAX as usize) as u32));
+                ranges.push(moved);
+            }
+            self.set_sel(Selection::new(ranges, self.sel.primary_index()));
+            return;
+        }
         self.transform(|text, r| {
             let mut ann = TextAnnotations::default();
             if vertical {
@@ -1139,6 +1208,20 @@ impl Editor {
     // ── Keys ────────────────────────────────────────────────────────────
 
     pub fn handle_key(&mut self, key: Key) -> Outcome {
+        let vertical = matches!(&self.pending, Pending::None)
+            && match self.mode {
+                Mode::Insert => matches!(key.code, KeyCode::Up | KeyCode::Down),
+                Mode::Normal | Mode::Select => {
+                    key.plain()
+                        && matches!(
+                            key.code,
+                            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
+                        )
+                }
+            };
+        if !vertical {
+            self.reset_vertical_goal();
+        }
         if key.ctrl && key.code == KeyCode::Char('g') {
             self.cancel_pending();
             return Outcome::ExternalEditor;
@@ -1212,7 +1295,9 @@ impl Editor {
                 let a = label_alphabet();
                 let idx = c.and_then(|c| a.iter().position(|&x| x == c));
                 match (first, idx) {
-                    (None, Some(i)) if i * a.len() <= self.labels.len() => {
+                    // A prefix must name an actual target, not an empty group
+                    // just beyond the last label (e.g. `b` for 26 targets).
+                    (None, Some(i)) if i * a.len() < self.labels.len() => {
                         self.pending = Pending::Label { first: Some(i) };
                     }
                     (Some(outer), Some(inner)) => self.jump_to_label(outer * a.len() + inner),

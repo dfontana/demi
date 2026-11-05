@@ -31,6 +31,7 @@ const PI_TOOLS: &[(&str, Class)] = &[
     ("web_fetch", Class::Fetch),
     ("web_search", Class::Fetch),
     ("subagent", Class::Delegate),
+    ("dispatch", Class::Delegate),
     ("todo", Class::Todo),
     ("mcp", Class::Mcp),
     ("ask_user_question", Class::Question),
@@ -73,6 +74,40 @@ fn absolute(path: &str, cwd: &Path) -> PathBuf {
     } else {
         cwd.join(p)
     }
+}
+
+/// Dispatch metadata is display-only: absent fields stay absent, never guessed as inherited.
+fn dispatch_title(name: Option<&str>, model: Option<&str>, thinking: Option<&str>) -> String {
+    let fields: Vec<_> = [
+        name,
+        model.map(|m| m.rsplit('/').next().unwrap_or(m)),
+        thinking,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+    .map(one_line)
+    .collect();
+    if fields.is_empty() {
+        "dispatch".into()
+    } else {
+        format!("dispatch {}", fields.join(" · "))
+    }
+}
+
+/// Only the adapter knows the native Pi bridge's result shape. Normalize the returned
+/// row's resolved selection into the title; keep the original result/content untouched.
+pub(crate) fn pi_dispatch_result_title(result: &Value) -> Option<String> {
+    let row: demi_protocol::agent::AgentRow =
+        serde_json::from_value(result.get("details")?.get("row")?.clone()).ok()?;
+    if row.name.trim().is_empty() {
+        return None;
+    }
+    Some(dispatch_title(
+        Some(&row.name),
+        row.model.as_deref(),
+        row.thinking.as_deref(),
+    ))
 }
 
 /// Describes a Pi tool call from its name and (possibly partial) arguments.
@@ -126,6 +161,12 @@ pub fn describe_pi(name: &str, args: &Value, cwd: &Path) -> ToolDesc {
                 Vec::new(),
             )
         }
+        Some(Class::Delegate) if name == "dispatch" => (
+            ToolKind::Other,
+            Some(ExtraToolKind::Delegate),
+            dispatch_title(s("name"), s("model"), s("thinking")),
+            Vec::new(),
+        ),
         Some(Class::Delegate) => {
             let who = s("agent").map(str::to_owned);
             let task = s("task").map(one_line);

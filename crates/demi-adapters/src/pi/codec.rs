@@ -27,7 +27,7 @@ use demi_protocol::meta::{DemiMeta, Origin};
 use serde_json::{Value, json};
 
 use crate::command::{AgentCommand, SendMode};
-use crate::tools::describe_pi;
+use crate::tools::{describe_pi, pi_dispatch_result_title};
 
 /// The form property that carries a dialog's answer.
 pub const ANSWER: &str = "answer";
@@ -929,10 +929,20 @@ impl PiCodec {
         } else {
             ToolCallStatus::Completed
         };
-        let fields = ToolCallUpdateFields::new()
+        let mut fields = ToolCallUpdateFields::new()
             .status(status)
             .content(content)
             .raw_output(result.clone());
+        if !failed
+            && tool
+                .as_ref()
+                .map(|t| t.name.as_str())
+                .or_else(|| r["toolName"].as_str())
+                == Some("dispatch")
+            && let Some(title) = pi_dispatch_result_title(result)
+        {
+            fields = fields.title(title);
+        }
         Self::update(
             out,
             SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),

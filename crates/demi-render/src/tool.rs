@@ -11,8 +11,8 @@ const BODY_CAP: usize = 40; // full detail lives in the harness TUI (attach)
 fn glyph(s: ToolStatus) -> Span<'static> {
     match s {
         ToolStatus::Pending => "○".dim(),
-        ToolStatus::Running => "◐".cyan(),
-        ToolStatus::Done => "✓".green(),
+        ToolStatus::Running => "◐".cyan().dim(),
+        ToolStatus::Done => "✓".green().dim(),
         ToolStatus::Failed => "✗".red(),
         ToolStatus::Cancelled => "⊘".dim(),
     }
@@ -53,13 +53,18 @@ pub fn summary(t: &Tool) -> String {
             }
             ToolOut::Text(s) if t.kind == ToolKind::Read => format!("{} lines", n(s)),
             ToolOut::Text(s) if t.kind == ToolKind::Search => format!("{} matches", n(s)),
-            ToolOut::Text(s) | ToolOut::Markdown(s) => {
+            ToolOut::Text(s) => {
                 if n(s) <= 1 {
                     s.trim().to_string()
                 } else {
                     format!("{} · {} lines", s.lines().next().unwrap_or("").trim(), n(s))
                 }
             }
+            ToolOut::Markdown(s) => crate::markdown::gist(s)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect(),
         })
         .unwrap_or_else(|| {
             if t.status == ToolStatus::Running {
@@ -78,9 +83,11 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
     let params_room = width
         .saturating_sub(fixed + sum_w)
         .max(12.min(t.params.width()));
-    let params = truncate(Line::from(t.params.clone()), params_room);
+    let params = truncate(Line::from(t.params.clone().dim()), params_room);
+    // Tool rows are secondary to the agent's own text: dimmed foreground throughout,
+    // except a failure's marker and summary.
     let mut spans = vec![
-        Span::from(t.name.clone()).bold(),
+        Span::from(t.name.clone()).dim(),
         " ".into(),
         glyph(t.status),
         " ".into(),
@@ -156,7 +163,16 @@ pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
                     .collect(),
                 false,
             ),
-            ToolOut::Markdown(m) => cap(crate::markdown(m, w), false),
+            ToolOut::Markdown(m) => cap(
+                crate::markdown(m, w)
+                    .into_iter()
+                    .map(|l| {
+                        let style = l.style.dim();
+                        l.style(style)
+                    })
+                    .collect(),
+                false,
+            ),
         };
         out.extend(lines.into_iter().map(|mut l| {
             l.spans.insert(0, Span::raw(" ".repeat(indent)));
@@ -179,15 +195,12 @@ pub fn thinking_lines(
         return Vec::new();
     }
     let text = if redacted { "(redacted)" } else { text };
-    let gist = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut head = truncate(
-        Line::from(vec![
-            Span::from("thinking").bold().italic(),
-            " ".into(),
-            Span::from(gist).dim().italic(),
-        ]),
-        width,
-    );
+    let mut spans = vec![Span::from("thinking").dim().italic(), " ".into()];
+    spans.extend(crate::markdown::gist(text).spans.into_iter().map(|mut s| {
+        s.style = s.style.dim().italic();
+        s
+    }));
+    let mut head = truncate(Line::from(spans), width);
     if focused {
         head = head.style(Style::new().reversed());
     }
@@ -195,9 +208,10 @@ pub fn thinking_lines(
     if expanded {
         let indent = width.saturating_sub(1).min(2);
         v.extend(
-            text.lines()
-                .flat_map(|l| wrap_line(Line::from(l.to_string()).dim().italic(), width - indent))
+            crate::markdown(text, width - indent)
+                .into_iter()
                 .map(|mut l| {
+                    l.style = l.style.dim().italic();
                     l.spans.insert(0, Span::raw(" ".repeat(indent)));
                     l
                 }),

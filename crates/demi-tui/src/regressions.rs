@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -65,6 +66,69 @@ fn header_stats(agent: &AgentRow) -> String {
 }
 
 #[test]
+fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() {
+    for inbox in [false, true] {
+        for (code, modifiers) in [
+            (CrosstermKeyCode::Backspace, KeyModifiers::NONE),
+            (CrosstermKeyCode::Char('h'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = app();
+            if inbox {
+                app.requests = vec![text_request("A", "agent-a")];
+                app.open_inbox();
+                app.inbox_editor.set_text("abcdef");
+            } else {
+                app.focus = Focus::Input;
+                app.editor.set_text("abcdef");
+            }
+            let revision = if inbox {
+                app.inbox_revision
+            } else {
+                app.editor_revision
+            };
+            for (kind, expected) in [
+                (KeyEventKind::Press, "abcde"),
+                (KeyEventKind::Repeat, "abcd"),
+                (KeyEventKind::Repeat, "abc"),
+                (KeyEventKind::Release, "abc"),
+            ] {
+                app.key(KeyEvent::new_with_kind(code, modifiers, kind));
+                let text = if inbox {
+                    app.inbox_editor.text()
+                } else {
+                    app.editor.text()
+                };
+                assert_eq!(text, expected, "inbox={inbox}, {code:?}, {kind:?}");
+                assert!(app.pending.is_none());
+            }
+            assert_eq!(
+                if inbox {
+                    app.inbox_revision
+                } else {
+                    app.editor_revision
+                },
+                revision + 3,
+                "only Press/Repeat mutate the draft"
+            );
+        }
+    }
+}
+
+#[test]
+fn release_events_do_not_reach_shortcuts_or_change_focus() {
+    let mut app = app();
+    for event in [key('q'), key('i'), ctrl('c')] {
+        app.key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..event
+        });
+        assert!(!app.quit);
+        assert!(app.focus == Focus::Tree);
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
 fn queued_agents_are_visible_as_queued_in_the_tree() {
     let mut app = app();
     app.agents[0].lifecycle = Lifecycle::Queued;
@@ -74,6 +138,203 @@ fn queued_agents_are_visible_as_queued_in_the_tree() {
         .lines()
         .find(|line| line.contains("agent-a") && line.contains("queued"));
     assert!(tree.is_some(), "{rendered}");
+}
+
+#[test]
+fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows() {
+    let mut app = app();
+    for status in [
+        RunStatus::Starting,
+        RunStatus::Thinking,
+        RunStatus::Tool,
+        RunStatus::Compacting,
+        RunStatus::Retrying,
+    ] {
+        let mut active = row("agent-a");
+        active.status = status;
+        app.notify(Notification::Row(active));
+        assert!(app.spinner_active(), "active {status:?} should spin");
+    }
+    let mut starting = row("agent-a");
+    starting.lifecycle = Lifecycle::Starting;
+    starting.status = RunStatus::Starting;
+    app.notify(Notification::Row(starting));
+    assert!(app.spinner_active(), "starting lifecycle should spin");
+
+    for status in [
+        RunStatus::Idle,
+        RunStatus::WaitingInput,
+        RunStatus::Error,
+        RunStatus::RateLimited,
+    ] {
+        let mut settled = row("agent-a");
+        settled.status = status;
+        app.notify(Notification::Row(settled));
+        assert!(!app.spinner_active(), "settled {status:?} must not spin");
+    }
+
+    let mut queued = row("agent-a");
+    queued.lifecycle = Lifecycle::Queued;
+    queued.status = RunStatus::Starting;
+    app.notify(Notification::Row(queued));
+    assert!(!app.spinner_active(), "capacity-queued rows must not spin");
+
+    for lifecycle in [
+        Lifecycle::Parked { auto: None },
+        Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
+        Lifecycle::Exited,
+        Lifecycle::Interrupted { reason: None },
+        Lifecycle::Failed {
+            message: "failed".into(),
+        },
+        Lifecycle::Attached,
+    ] {
+        let mut terminal = row("agent-a");
+        terminal.lifecycle = lifecycle;
+        terminal.status = RunStatus::Thinking;
+        app.notify(Notification::Row(terminal));
+        assert!(!app.spinner_active(), "non-running lifecycle must not spin");
+    }
+
+    let mut busy_other = row("agent-b");
+    busy_other.status = RunStatus::Thinking;
+    app.notify(Notification::Row(busy_other));
+    assert!(!app.spinner_active(), "unfocused busy rows must not spin");
+    app.selected = Some("agent-b".into());
+    assert!(
+        app.spinner_active(),
+        "switching focus follows the active row"
+    );
+
+    // The director's work shows whichever agent is focused.
+    let mut director = row("agent-a");
+    director.role = Role::Director;
+    director.status = RunStatus::Tool;
+    app.notify(Notification::Row(director));
+    app.notify(Notification::Row(row("agent-b")));
+    assert!(
+        app.spinner_active(),
+        "a working director spins while unfocused"
+    );
+}
+
+#[test]
+fn spinner_glyph_leads_the_footer_on_a_narrow_terminal() {
+    let mut app = app();
+    app.agents[0].status = RunStatus::Thinking;
+    app.status = "Message accepted".into();
+    let footer = screen(&mut app, 40, 12)
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned();
+    assert!(footer.starts_with("⠋ Message accepted"), "{footer}");
+}
+
+#[test]
+fn spinner_covers_pending_send_then_active_status_until_settled() {
+    let mut app = app();
+    app.submit_input(
+        "agent-a".into(),
+        "work for the director".into(),
+        SendMode::Auto,
+        0,
+    );
+    assert!(matches!(app.pending, Some(Work::Send { .. })));
+    assert!(app.spinner_active(), "pending Work::Send should animate");
+    let footer = screen(&mut app, 160, 35)
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned();
+    assert!(footer.starts_with("⠋ "), "{footer}");
+    assert!(
+        footer.contains("Action pending; draft retained"),
+        "{footer}"
+    );
+
+    let mut thinking = row("agent-a");
+    thinking.status = RunStatus::Thinking;
+    app.notify(Notification::Row(thinking));
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Ok(()),
+    });
+    assert!(
+        app.spinner_active(),
+        "the acknowledgment is not turn completion"
+    );
+    let footer = screen(&mut app, 160, 35)
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned();
+    assert!(SPINNER_FRAMES.iter().any(|frame| footer.starts_with(frame)));
+    assert!(footer.contains("Message accepted"), "{footer}");
+
+    app.notify(Notification::Row(row("agent-a")));
+    assert!(!app.spinner_active(), "Idle settles the active turn");
+}
+
+#[test]
+fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
+    let mut app = app();
+    app.editor.set_text("keep this draft");
+    app.submit_input(
+        "agent-a".into(),
+        "keep this draft".into(),
+        SendMode::Auto,
+        0,
+    );
+    assert!(app.spinner_active());
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Err("send failed".into()),
+    });
+    assert!(!app.spinner_active());
+    assert!(
+        app.status.starts_with("Error: send failed"),
+        "{}",
+        app.status
+    );
+    assert!(app.editor.text().contains("keep this draft"));
+
+    let mut busy = row("agent-a");
+    busy.status = RunStatus::Thinking;
+    app.notify(Notification::Row(busy));
+    assert!(app.spinner_active());
+    app.lost("Disconnected: test; reconnecting…".into());
+    assert!(
+        !app.spinner_active(),
+        "stale busy rows stop on connection loss"
+    );
+}
+
+#[test]
+fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
+    let start = Instant::now();
+    let mut app = app();
+    app.dirty = false;
+    assert!(!app.tick_spinner(start));
+    assert!(!app.dirty, "an idle tick must not request redraw");
+
+    app.agents[0].status = RunStatus::Thinking;
+    assert!(app.spinner_active());
+    assert!(!app.tick_spinner(start));
+    assert_eq!(app.spinner_glyph(), Some("⠋"));
+    assert!(!app.tick_spinner(start + Duration::from_millis(99)));
+    assert!(app.tick_spinner(start + Duration::from_millis(100)));
+    assert_eq!(app.spinner_glyph(), Some("⠙"));
+
+    app.lists_due = true;
+    assert!(!app.spinner_active(), "a reconnect waits for its new list");
+    app.lists_due = false;
+    app.snapshot_inflight = true;
+    assert!(!app.spinner_active(), "old active rows are stale in flight");
+    app.snapshot_inflight = false;
+    assert!(app.spinner_active());
 }
 
 #[test]
@@ -297,6 +558,58 @@ fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
 }
 
 #[test]
+fn input_navigation_uses_the_rendered_width_and_cursor_row() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor = Editor::new("abcdefghij");
+    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+
+    // Draw installs the actual text width (12 outer columns minus two borders
+    // and the cursor-reserved column) before the next key is routed.
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.cursor_offset(), 1);
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!(cursor.x, app.input_rect.x + 2);
+    assert_eq!(cursor.y, app.input_rect.y + 1);
+}
+
+#[test]
+fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("sent");
+    app.editor_revision += 1;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+    app.mutation_pending = false;
+    app.editor = Editor::new("abcdefghij");
+    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.text(), "abcdefghij", "a draft is not replaced");
+    assert_eq!(app.editor.cursor_offset(), 1);
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.editor.cursor_offset(), 10);
+}
+
+#[test]
+fn inbox_text_navigation_uses_the_rendered_modal_editor_width() {
+    let mut app = app();
+    app.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    app.inbox_editor = Editor::new("abcdefghijklmnopqrst");
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.inbox_editor.cursor_offset(), 1);
+}
+
+#[test]
 fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
     for normal in [false, true] {
         let mut app = app();
@@ -419,6 +732,301 @@ fn tree_page_moves_selection_and_narrow_switcher_shows_it() {
         0,
     );
     assert_eq!(app.selected, Some("agent-03".into()));
+}
+
+fn nested_app() -> App {
+    let mut director = row("director");
+    director.role = Role::Director;
+    let mut worker = row("worker-1");
+    worker.parent_id = Some("director".into());
+    worker.depth = 1;
+    worker.open_requests = 2;
+    let mut sub = row("sub-1");
+    sub.parent_id = Some("worker-1".into());
+    sub.depth = 2;
+    App {
+        agents: vec![director, worker, sub, row("solo")],
+        selected: Some("director".into()),
+        editor_agent: Some("director".into()),
+        connected: true,
+        ..App::default()
+    }
+}
+
+/// The column where `name` starts on the first tree row (a `│` row) naming it.
+fn tree_column(rendered: &str, name: &str) -> (usize, usize) {
+    rendered
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with('│'))
+        .find_map(|(y, l)| l.find(name).map(|byte| (y, l[..byte].chars().count())))
+        .unwrap_or_else(|| panic!("{name}: {rendered}"))
+}
+
+#[test]
+fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
+    for (width, height) in [(60, 30), (40, 20)] {
+        let mut app = nested_app();
+        app.focus = Focus::Tree;
+        let tree = screen(&mut app, width, height);
+        assert!(tree.lines().next().unwrap().contains("demi"), "{tree}");
+        assert!(tree.contains("Agents"), "{width}x{height}: {tree}");
+        assert!(!tree.contains("Transcript"), "{width}x{height}: {tree}");
+        let (_, director) = tree_column(&tree, "director");
+        let (_, worker) = tree_column(&tree, "worker-1");
+        let (_, sub) = tree_column(&tree, "sub-1");
+        let (_, solo) = tree_column(&tree, "solo");
+        assert!(worker > director && sub > worker, "{tree}");
+        assert_eq!(solo, director, "top-level rows line up: {tree}");
+        assert!(tree.contains("?2"), "{tree}");
+        assert!(app.input_rect.height >= 3, "the input stays below the tree");
+        assert!(app.tree_rect.height > 3, "{:?}", app.tree_rect);
+
+        app.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(app.focus, Focus::Transcript);
+        let transcript = screen(&mut app, width, height);
+        assert!(transcript.contains("Transcript"), "{transcript}");
+        assert!(!transcript.contains("Agents"), "{transcript}");
+        assert_eq!(
+            app.tree_rect,
+            Rect::default(),
+            "no hidden tree takes clicks"
+        );
+
+        app.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(app.focus, Focus::Input);
+        let input = screen(&mut app, width, height);
+        assert!(input.contains("Transcript"), "{input}");
+        // Insert mode keeps Tab for the editor; Esc enters Normal mode,
+        // where Tab cycles on to the tree.
+        app.key(code(CrosstermKeyCode::Esc));
+        app.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(app.focus, Focus::Tree);
+        assert!(screen(&mut app, width, height).contains("Agents"));
+    }
+}
+
+#[test]
+fn narrow_tree_selects_folds_and_opens_the_transcript() {
+    let mut app = nested_app();
+    app.focus = Focus::Tree;
+    screen(&mut app, 40, 20);
+    // h/l (and ←/→) fold and unfold; Enter never folds on a narrow screen.
+    app.key(key('h'));
+    let folded = screen(&mut app, 40, 20);
+    assert!(!folded.contains("worker-1"), "{folded}");
+    app.key(code(CrosstermKeyCode::Right));
+    assert!(screen(&mut app, 40, 20).contains("sub-1"));
+    app.key(key('j'));
+    assert_eq!(app.selected, Some("worker-1".into()));
+    app.key(code(CrosstermKeyCode::Left));
+    assert!(!screen(&mut app, 40, 20).contains("sub-1"));
+    app.key(key('l'));
+    assert!(screen(&mut app, 40, 20).contains("sub-1"));
+    // Enter opens the selected agent's transcript, parent or not.
+    app.key(key('k'));
+    assert_eq!(app.selected, Some("director".into()));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.focus, Focus::Transcript);
+    let shown = screen(&mut app, 40, 20);
+    assert!(shown.contains("Transcript"), "{shown}");
+    assert!(
+        shown.contains("worker-1"),
+        "the switcher, not folded: {shown}"
+    );
+    // Esc goes back to the tree.
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, Focus::Tree);
+    assert!(screen(&mut app, 40, 20).contains("Agents"));
+}
+
+#[test]
+fn wide_enter_still_folds_and_esc_keeps_the_transcript() {
+    let mut app = nested_app();
+    app.focus = Focus::Tree;
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.focus, Focus::Tree);
+    assert!(app.collapsed.contains(&AgentId::from("director")));
+    app.key(key('l'));
+    assert!(app.collapsed.is_empty());
+    app.focus = Focus::Transcript;
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, Focus::Transcript);
+}
+
+#[test]
+fn narrow_clicks_hit_the_rows_drawn() {
+    let mut app = nested_app();
+    app.focus = Focus::Tree;
+    let rendered = screen(&mut app, 60, 30);
+    let (y, x) = tree_column(&rendered, "sub-1");
+    // A tap on a row opens that agent's transcript.
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        x as u16,
+        y as u16,
+    );
+    assert_eq!(app.selected, Some("sub-1".into()));
+    assert_eq!(app.focus, Focus::Transcript);
+    let rendered = screen(&mut app, 60, 30);
+    assert!(rendered.contains("Transcript"), "{rendered}");
+    assert_eq!(app.tree_rect, Rect::default());
+    app.key(code(CrosstermKeyCode::Esc));
+    let rendered = screen(&mut app, 60, 30);
+    let (y, x) = tree_column(&rendered, "solo");
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        x as u16,
+        y as u16,
+    );
+    assert_eq!(app.selected, Some("solo".into()));
+    assert_eq!(app.focus, Focus::Transcript);
+    screen(&mut app, 60, 30);
+    // Where tree rows were drawn a click now reaches the transcript.
+    let transcript = app.transcript_inner;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        transcript.x + 1,
+        transcript.y + 1,
+    );
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(app.selected, Some("solo".into()));
+    // A click on the input focuses it; the transcript stays.
+    let input = app.input_rect;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        input.x + 2,
+        input.y + 1,
+    );
+    assert_eq!(app.focus, Focus::Input);
+    let rendered = screen(&mut app, 60, 30);
+    assert!(rendered.contains("Transcript"), "{rendered}");
+    // The switcher row still picks an agent without changing the pane.
+    let line = rendered.lines().next().unwrap().to_owned();
+    let column = line[..line.find("director").unwrap()].chars().count() as u16;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column,
+        0,
+    );
+    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.focus, Focus::Input);
+}
+
+#[test]
+fn the_wheel_scrolls_the_tree_in_both_layouts() {
+    for (width, height) in [(40, 14), (120, 14)] {
+        let mut app = app();
+        app.agents = (0..30).map(|n| row(&format!("agent-{n:02}"))).collect();
+        app.selected = Some("agent-00".into());
+        app.focus = Focus::Tree;
+        screen(&mut app, width, height);
+        let tree = app.tree_rect;
+        app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
+        app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
+        let rendered = screen(&mut app, width, height);
+        assert_eq!(app.tree_scroll, 6, "{width}: {rendered}");
+        assert!(rendered.contains("agent-06"), "{rendered}");
+        assert!(!rendered.contains("│· agent-00"), "{rendered}");
+        assert_eq!(
+            app.selected,
+            Some("agent-00".into()),
+            "the wheel only scrolls"
+        );
+        // A tap on a scrolled row picks the row drawn there.
+        let (y, x) = tree_column(&rendered, "agent-07");
+        app.mouse(
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x as u16,
+            y as u16,
+        );
+        assert_eq!(app.selected, Some("agent-07".into()), "{width}");
+        app.focus = Focus::Tree;
+        app.mouse(MouseEventKind::ScrollUp, tree.x + 2, tree.y + 2);
+        screen(&mut app, width, height);
+        assert_eq!(app.tree_scroll, 3, "{width}");
+        // A key brings the selection back into view.
+        for _ in 0..3 {
+            app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
+        }
+        let rendered = screen(&mut app, width, height);
+        let in_tree =
+            |r: &str, name: &str| r.lines().any(|l| l.starts_with('│') && l.contains(name));
+        assert!(!in_tree(&rendered, "agent-07"), "{width}: {rendered}");
+        app.key(key('j'));
+        let rendered = screen(&mut app, width, height);
+        assert!(in_tree(&rendered, "agent-08"), "{width}: {rendered}");
+    }
+}
+
+#[test]
+fn narrow_help_is_one_column_that_scrolls() {
+    let mut app = nested_app();
+    app.help = true;
+    let rendered = screen(&mut app, 40, 20);
+    assert!(rendered.contains("Keys"), "{rendered}");
+    assert!(rendered.contains("next pane / focus pane"), "{rendered}");
+    assert!(!rendered.contains("decline"), "{rendered}");
+    for _ in 0..60 {
+        app.key(key('j'));
+        screen(&mut app, 40, 20);
+    }
+    let rendered = screen(&mut app, 40, 20);
+    assert!(app.help_scroll > 0);
+    assert!(
+        rendered.contains("decline"),
+        "scrolled to the inbox keys: {rendered}"
+    );
+    assert!(!rendered.contains("next pane / focus pane"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help);
+    assert_eq!(app.help_scroll, 0);
+    // Wide terminals keep the two-column overlay.
+    app.help = true;
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("fold/unfold subagents"), "{rendered}");
+    assert!(rendered.contains("back to agents (narrow)"), "{rendered}");
+}
+
+#[test]
+fn a_short_narrow_terminal_keeps_tree_rows_and_the_input() {
+    let mut app = nested_app();
+    app.focus = Focus::Tree;
+    app.editor.set_text("DRAFT-TEXT");
+    let rendered = screen(&mut app, 60, 12);
+    assert!(rendered.contains("director"), "{rendered}");
+    assert!(rendered.contains("DRAFT-TEXT"), "{rendered}");
+    assert!(app.input_rect.height >= 3, "{:?}", app.input_rect);
+    // Moving past the visible rows scrolls the tree.
+    for _ in 0..3 {
+        app.key(key('j'));
+    }
+    let rendered = screen(&mut app, 60, 12);
+    assert!(rendered.contains("solo"), "{rendered}");
+}
+
+#[test]
+fn narrow_overlays_and_popups_still_draw() {
+    let mut app = nested_app();
+    app.focus = Focus::Tree;
+    app.help = true;
+    let rendered = screen(&mut app, 40, 20);
+    assert!(rendered.contains("Keys"), "{rendered}");
+    app.help = false;
+    app.requests = vec![text_request("A", "director")];
+    app.open_inbox();
+    let rendered = screen(&mut app, 40, 20);
+    assert!(rendered.contains("question-A"), "{rendered}");
+    app.focus = Focus::Input;
+    app.key(key('/'));
+    let rendered = screen(&mut app, 40, 20);
+    assert!(
+        rendered.contains("Loading slash commands"),
+        "the popup sits over the transcript: {rendered}"
+    );
+    assert!(app.slash_popup.is_some());
 }
 
 struct FakeHost {

@@ -177,6 +177,39 @@ pub(crate) fn cursor_location(ed: &Editor, rows: &[Row], offset: usize) -> Optio
     Some((row_index, display_col))
 }
 
+/// Map a display column within one visual row to a document character offset.
+/// A wide grapheme or tab is indivisible, so a column inside it maps to its
+/// start. At the end of a soft-wrapped row, clamp to its last grapheme: the
+/// boundary itself belongs to the following row, and using it would skip the
+/// row on the next vertical move. A logical line end remains a valid target
+/// (including an explicit newline or the input EOF before the sentinel).
+pub(crate) fn position_at_column(rows: &[Row], row_index: usize, column: usize) -> Option<usize> {
+    let row = rows.get(row_index)?;
+    let soft_wrap_follows = rows
+        .get(row_index + 1)
+        .is_some_and(|next| next.line == row.line);
+    let mut chars = 0usize;
+    let mut display_col = 0usize;
+    let mut logical_col = row.visual_start;
+    let mut last_grapheme_start = None;
+
+    for grapheme in row.text.graphemes(true) {
+        let width = grapheme_width(grapheme, logical_col);
+        if column < display_col.saturating_add(width) {
+            return Some(row.doc_start + chars);
+        }
+        last_grapheme_start = Some(row.doc_start + chars);
+        chars += grapheme.chars().count();
+        display_col = display_col.saturating_add(width);
+        logical_col = logical_col.saturating_add(width);
+    }
+
+    if soft_wrap_follows && column >= display_col {
+        return Some(last_grapheme_start.unwrap_or(row.doc_start));
+    }
+    Some(row.doc_start + chars)
+}
+
 /// Active labels mapped to the first two grapheme starts of each target word.
 /// A typed prefix hides labels that do not begin with that prefix.
 pub(crate) fn label_overlays(ed: &Editor, rows: &[Row]) -> HashMap<usize, char> {

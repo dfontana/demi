@@ -168,6 +168,22 @@ fn vertical_scrolling_keeps_the_cursor_visible() {
 }
 
 #[test]
+fn vertical_navigation_and_rendered_cursor_share_the_viewport_width() {
+    let mut editor = Editor::new("abcdefghij");
+    // The widget's area is seven columns: two borders and the reserved cursor
+    // column leave the same four text columns used by navigation.
+    editor.set_viewport_width(4);
+    key(&mut editor, KeyCode::Up);
+    assert_eq!(editor.cursor_offset(), 6);
+
+    let area = Rect::new(0, 0, 7, 5);
+    let (buffer, cursor) = render(&editor, area);
+    assert_eq!(buffer[(1, 1)].symbol(), "a");
+    assert_eq!(buffer[(1, 2)].symbol(), "e");
+    assert_eq!(cursor, Some(Position::new(3, 2)));
+}
+
+#[test]
 fn cursor_on_a_newline_and_after_it_uses_the_expected_visual_line() {
     let mut editor = Editor::new("ab\ncd");
     key(&mut editor, KeyCode::Left);

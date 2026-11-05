@@ -91,12 +91,29 @@ is involved.
 - Plain text only: no syntax services, auto-pairs, comments, completion,
   snippets, LSP or syntax-aware indentation. Indent is two spaces, tab width
   four; `o`/`O` and newlines use Helix's plain-text fallback indent level.
+- ↑/↓ and Normal/Select `k`/`j` use the widget's word-soft-wrapped rows,
+  preserving each cursor's intended display column across short rows and
+  explicit newlines. A wrap boundary belongs to the next row, so movement to
+  the end of a nonfinal wrapped row clamps to its last grapheme instead.
+  Logical line ends (including empty lines and EOF) remain valid targets.
+  Horizontal moves, edits and viewport-width changes reset the column goal.
+  The host supplies the text width after borders and the reserved cursor cell;
+  before that, vertical movement uses Helix's logical-line fallback. Home/End
+  and `gh`/`gl` stay logical-line commands.
 - `gw` candidates cover the whole input, not a terminal viewport. Label
-  ordering/word selection follow Helix; wrapping and painting belong to the
-  independent layout/widget implementation. The widget returns only the
-  primary terminal cursor; secondary block cursors are painted black on cyan
-  in all modes, across wide grapheme/tab cells and virtual EOL/EOF cells.
+  ordering/word selection follow Helix (not Pi helix-mode's proximity order
+  and move-only jump). One deliberate correction to upstream 25.07.1: a
+  label prefix must have an actual target. With exactly 26 targets, `b`
+  cancels immediately instead of hiding every label and swallowing the next
+  key (upstream's `outer > labels.len()` accepts the empty group at equality;
+  likewise `c` with 52 targets). After the cancel, keys are dispatched
+  normally. Wrapping and painting belong to the independent layout/widget
+  implementation. The widget returns only the primary terminal cursor;
+  secondary block cursors are painted black on cyan in all modes, across wide
+  grapheme/tab cells and virtual EOL/EOF cells.
 - The implemented key subset is explicit in `normal_key`/`insert_key`. Counts,
-  macros, arbitrary registers, repeat, search UI/history, configurable keymaps
-  and other Helix commands are not implemented. Unknown keys fall through to
-  the host; this is not a terminal backend, harness or TUI application.
+  macros, arbitrary registers, Helix's repeat command, search UI/history,
+  configurable keymaps and other Helix commands are not implemented. Terminal
+  key auto-repeat is a host event-adaptation concern, not that repeat command.
+  Unknown keys fall through to the host; this is not a terminal backend,
+  harness or TUI application.
