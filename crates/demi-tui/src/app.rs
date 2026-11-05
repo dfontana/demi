@@ -3073,12 +3073,11 @@ impl App {
             self.slash_popup = None;
             return;
         };
-        let width = area.width.saturating_sub(2);
         let editor_height = EditorView {
             editor: &self.editor,
             border: input_border(self.focus, &self.editor),
         }
-        .desired_height(width, 5)
+        .desired_height(area.width, 5)
         .min(area.height.saturating_sub(4).max(3));
         let (above, below) = around_input(&agent);
         // Header, a minimal transcript and the input come first; the extras
@@ -3105,6 +3104,8 @@ impl App {
         frame.render_widget(Paragraph::new(below), parts[4]);
         let parts = [parts[0], parts[1], parts[3]];
         self.input_rect = parts[2];
+        self.editor
+            .set_viewport_width(parts[2].width.saturating_sub(3) as usize);
         let view = EditorView {
             editor: &self.editor,
             border: input_border(self.focus, &self.editor),
@@ -3475,6 +3476,8 @@ impl App {
         );
         frame.render_widget(Paragraph::new(self.status.clone()).style(MUTED), content[1]);
         if form.is_text {
+            self.inbox_editor
+                .set_viewport_width(content[2].width.saturating_sub(3) as usize);
             let editor = EditorView {
                 editor: &self.inbox_editor,
                 border: Color::Yellow,

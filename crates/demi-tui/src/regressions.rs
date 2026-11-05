@@ -285,6 +285,38 @@ fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
 }
 
 #[test]
+fn input_navigation_uses_the_rendered_width_and_cursor_row() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor = Editor::new("abcdefghij");
+    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+
+    // Draw installs the actual text width (12 outer columns minus two borders
+    // and the cursor-reserved column) before the next key is routed.
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.editor.cursor_offset(), 1);
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!(cursor.x, app.input_rect.x + 2);
+    assert_eq!(cursor.y, app.input_rect.y + 1);
+}
+
+#[test]
+fn inbox_text_navigation_uses_the_rendered_modal_editor_width() {
+    let mut app = app();
+    app.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    app.inbox_editor = Editor::new("abcdefghijklmnopqrst");
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.inbox_editor.cursor_offset(), 1);
+}
+
+#[test]
 fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
     for normal in [false, true] {
         let mut app = app();

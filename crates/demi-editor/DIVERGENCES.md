@@ -91,6 +91,15 @@ is involved.
 - Plain text only: no syntax services, auto-pairs, comments, completion,
   snippets, LSP or syntax-aware indentation. Indent is two spaces, tab width
   four; `o`/`O` and newlines use Helix's plain-text fallback indent level.
+- ↑/↓ and Normal/Select `k`/`j` use the widget's word-soft-wrapped rows,
+  preserving each cursor's intended display column across short rows and
+  explicit newlines. A wrap boundary belongs to the next row, so movement to
+  the end of a nonfinal wrapped row clamps to its last grapheme instead.
+  Logical line ends (including empty lines and EOF) remain valid targets.
+  Horizontal moves, edits and viewport-width changes reset the column goal.
+  The host supplies the text width after borders and the reserved cursor cell;
+  before that, vertical movement uses Helix's logical-line fallback. Home/End
+  and `gh`/`gl` stay logical-line commands.
 - `gw` candidates cover the whole input, not a terminal viewport. Label
   ordering/word selection follow Helix; wrapping and painting belong to the
   independent layout/widget implementation. The widget returns only the
