@@ -11,6 +11,7 @@ use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelIn
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::{AgentId, Timestamp};
+use demi_protocol::meta::Origin;
 
 use crate::command::AgentCommand;
 
@@ -119,13 +120,27 @@ pub enum Output {
     Probed,
     /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
     Hydrated(Result<Hydration, String>),
-    /// The texts an interrupt took out of the harness's queue, in order.
-    QueueCleared(Vec<String>),
+    /// What a queue clear (interrupt or dequeue) took out of the harness's
+    /// queue, in order: the owner's texts, and messages other agents sent
+    /// (Demi's own pushes are left to their pending deliveries).
+    QueueCleared {
+        owner: Vec<String>,
+        others: Vec<ClearedMessage>,
+    },
     /// A correlated, normalized reply to a control operation or `prompt`.
     Control {
         request_id: String,
         result: Result<ControlResponse, String>,
     },
+}
+
+/// A queued message another agent (or the director) sent, taken out by a
+/// queue clear; it is not the owner's to edit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClearedMessage {
+    pub text: String,
+    pub follow_up: bool,
+    pub origin: Origin,
 }
 
 #[derive(Debug, Clone, PartialEq)]

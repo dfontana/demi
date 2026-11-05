@@ -15,7 +15,8 @@ use demi_protocol::meta::Origin;
 use super::{Decoded, PiCodec, commands, entry_tail, hydrate_entries};
 use crate::command::AgentCommand;
 use crate::driver::{
-    ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output, PromptDisposition,
+    ClearedMessage, ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output,
+    PromptDisposition,
 };
 
 /// Native tools registered by the embedded Demi Pi extension.
@@ -175,6 +176,8 @@ impl Driver for PiDriver {
         // Texts Demi itself queued (result/request pushes) that this record's
         // clear_queue removed: they go back to pending, not to the owner.
         let mut internal: Vec<String> = Vec::new();
+        // Texts other agents or the director sent: never the owner's draft.
+        let mut sent: Vec<(String, Origin)> = Vec::new();
         for d in self.codec.decode(line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
@@ -182,8 +185,12 @@ impl Driver for PiDriver {
                 // A queued prompt is accepted only once Pi consumes it.
                 Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
                 Decoded::Cleared { id, text, origin } => {
-                    if origin == Some(Origin::Demi) {
-                        internal.push(text);
+                    match origin {
+                        Some(Origin::Demi) => internal.push(text),
+                        Some(o @ (Origin::Agent | Origin::Director | Origin::Harness)) => {
+                            sent.push((text, o))
+                        }
+                        Some(Origin::Human) | None => {}
                     }
                     out.push(Output::Accepted {
                         id,
@@ -235,16 +242,25 @@ impl Driver for PiDriver {
                 }
                 Decoded::Response(r) if r.command == "clear_queue" => {
                     // Pi answers `{steering:[…], followUp:[…]}`; steers were due first.
-                    let texts = ["steering", "followUp"]
-                        .iter()
-                        .flat_map(|k| r.data[*k].as_array().cloned().unwrap_or_default())
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .filter(|text| {
-                            let i = internal.iter().position(|t| t == text);
-                            i.map(|i| internal.remove(i)).is_none()
-                        })
-                        .collect();
-                    out.push(Output::QueueCleared(texts));
+                    let (mut owner, mut others) = (Vec::new(), Vec::new());
+                    for (key, follow_up) in [("steering", false), ("followUp", true)] {
+                        for v in r.data[key].as_array().into_iter().flatten() {
+                            let Some(text) = v.as_str() else { continue };
+                            if let Some(i) = internal.iter().position(|t| t == text) {
+                                internal.remove(i);
+                            } else if let Some(i) = sent.iter().position(|(t, _)| t == text) {
+                                let (text, origin) = sent.remove(i);
+                                others.push(ClearedMessage {
+                                    text,
+                                    follow_up,
+                                    origin,
+                                });
+                            } else {
+                                owner.push(text.to_owned());
+                            }
+                        }
+                    }
+                    out.push(Output::QueueCleared { owner, others });
                 }
                 Decoded::Response(r) => {
                     if let Some(response) = control_response(&r) {
@@ -706,11 +722,37 @@ mod tests {
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)),
-            [Output::QueueCleared(vec![
-                "s1".into(),
-                "f1".into(),
-                "f2".into()
-            ])]
+            [Output::QueueCleared {
+                owner: vec!["s1".into(), "f1".into(), "f2".into()],
+                others: Vec::new(),
+            }]
+        );
+
+        // What an agent or the director queued never goes to the owner.
+        for (text, origin) in [("from w", Origin::Agent), ("mine", Origin::Human)] {
+            let send = d
+                .encode(&AgentCommand::Send {
+                    text: text.into(),
+                    mode: demi_protocol::daemon::SendMode::FollowUp,
+                    origin,
+                })
+                .unwrap();
+            d.decode_input(send.lines[0].as_bytes(), Timestamp(2));
+            let id = serde_json::from_str::<Value>(&send.lines[0]).unwrap()["id"].clone();
+            let queued = serde_json::json!({"type":"response","id":id,"command":"prompt","success":true,"data":{"disposition":"queued"}});
+            d.decode(queued.to_string().as_bytes(), Timestamp(2));
+        }
+        let cleared = r#"{"type":"response","id":"d10","command":"clear_queue","success":true,"data":{"steering":[],"followUp":["from w","mine"]}}"#;
+        assert_eq!(
+            d.decode(cleared.as_bytes(), Timestamp(2)).last(),
+            Some(&Output::QueueCleared {
+                owner: vec!["mine".into()],
+                others: vec![ClearedMessage {
+                    text: "from w".into(),
+                    follow_up: true,
+                    origin: Origin::Agent,
+                }],
+            })
         );
 
         let request = d.encode(&AgentCommand::Hydrate { since: None }).unwrap();

@@ -3145,9 +3145,25 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     });
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     assert_eq!(row["queued"][0]["origin"], "human", "{row}");
+    // Another agent's message in the same queue is not the owner's to edit.
+    let peer = c.spawn(&w.path("work"), "peer");
+    c.idle(&peer);
+    w.agent_client(&peer).ok(
+        "agents.send",
+        json!({"id": id, "text": "peer note", "mode": "follow_up"}),
+    );
+    c.until(&id, "peer note queued", |row| {
+        row["queued"][1]["text"] == "peer note" && row["queued"][1]["origin"] == "agent"
+    });
 
     let cleared = c.ok("agents.dequeue", json!({"id": id}));
     assert_eq!(cleared["cleared"], json!(["owner afterthought"]));
+    let row = c.until(&id, "only the peer note requeued", |row| {
+        row["queued"].as_array().is_some_and(|q| q.len() == 1)
+    });
+    assert_eq!(row["queued"][0]["text"], "peer note", "{row}");
+    assert_eq!(row["queued"][0]["origin"], "agent", "{row}");
+    assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     c.until(&id, "queue emptied", |row| row.get("queued").is_none());
     let row = c.idle(&id);
     assert_eq!(
@@ -3166,6 +3182,10 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
             .iter()
             .any(|(_, text)| text.contains("owner afterthought")),
         "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|(_, text)| text.contains("peer note")),
+        "the requeued follow-up still runs: {messages:?}"
     );
 
     c.ok("agents.stop", json!({"id": id, "mode": "park"}));

@@ -19,7 +19,7 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
 };
-use demi_protocol::event::{AgentEvent, EventEnvelope, WidgetPlacement};
+use demi_protocol::event::{AgentEvent, EventEnvelope, QueuedMessage, WidgetPlacement};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
@@ -1531,9 +1531,9 @@ impl App {
             && key.code == CrosstermKeyCode::Up
             && self.focus != Focus::Inbox
         {
-            let owners = |a: &&AgentRow| a.queued.iter().any(|q| q.origin != Some(Origin::Demi));
+            let owners = |a: &&AgentRow| a.queued.iter().any(owner_queued);
             match self.selected.clone() {
-                // Only Demi's own pushes queued: clearing would just re-send them.
+                // Nothing of the owner's queued: clearing would only requeue the rest.
                 Some(id)
                     if !self
                         .agents
@@ -4084,6 +4084,12 @@ pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
     rows.into_iter().map(|r| r.id.clone()).collect()
 }
 
+/// A queued message the owner sent (or one Demi can't attribute), which
+/// alt+↑ gives back; what agents and Demi queued stays queued.
+fn owner_queued(queued: &QueuedMessage) -> bool {
+    matches!(queued.origin, None | Some(Origin::Human))
+}
+
 /// Extension widgets, the queue and extension status entries, as Pi draws
 /// them around its input: (lines above, lines below).
 fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
@@ -4095,23 +4101,37 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             .flat_map(|w| w.lines.iter().map(|l| Line::from(plain_text(l))))
     };
     let mut above: Vec<Line<'static>> = widget_lines(WidgetPlacement::AboveEditor).collect();
-    for queued in &agent.queued {
+    // The owner's own queued messages, one line each as in Pi; what agents,
+    // the director or Demi queued folds into one count line.
+    for queued in agent.queued.iter().filter(|q| owner_queued(q)) {
         let kind = if queued.follow_up {
             "Follow-up"
         } else {
             "Steering"
         };
-        let by = match queued.origin {
-            Some(Origin::Demi) => " (Demi)",
-            Some(Origin::Director) => " (director)",
-            Some(Origin::Agent) => " (agent)",
-            _ => "",
-        };
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
-        above.push(Line::styled(format!("{kind}{by}: {text}"), MUTED));
+        above.push(Line::styled(format!("{kind}: {text}"), MUTED));
     }
-    if agent.queued.iter().any(|q| q.origin != Some(Origin::Demi)) {
-        above.push(Line::styled("↳ alt+↑ to edit all queued messages", MUTED));
+    let count = |origin| agent.queued.iter().filter(|q| q.origin == Some(origin)).count();
+    let others: Vec<String> = [
+        (Origin::Agent, "agents"),
+        (Origin::Director, "director"),
+        (Origin::Demi, "Demi"),
+    ]
+    .into_iter()
+    .filter_map(|(origin, label)| match count(origin) {
+        0 => None,
+        n => Some(format!("{n} from {label}")),
+    })
+    .collect();
+    if !others.is_empty() {
+        above.push(Line::styled(
+            format!("Also queued: {}", others.join(", ")),
+            MUTED,
+        ));
+    }
+    if agent.queued.iter().any(owner_queued) {
+        above.push(Line::styled("↳ alt+↑ to edit your queued messages", MUTED));
     }
     // The status line first, so a tall lower widget can't push it out.
     let mut below = Vec::new();

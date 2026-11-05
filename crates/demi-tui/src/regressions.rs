@@ -2145,8 +2145,10 @@ fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
         "extensionStatus":{"mcp":"\u{1b}[32m2 servers\u{1b}[0m","todo":"3 open"},
         "widgets":[{"key":"plan","lines":["PLAN-ABOVE"],"placement":"above_editor"},
                    {"key":"tips","lines":["TIP-BELOW"],"placement":"below_editor"}],
-        "queued":[{"text":"steer me","followUp":false,"origin":"human"},
-                  {"text":"result text\nsecond line","followUp":true,"origin":"demi"}]}))
+        "queued":[{"text":"steer me\nsecond line","followUp":false,"origin":"human"},
+                  {"text":"result text","followUp":true,"origin":"demi"},
+                  {"text":"worker one","followUp":false,"origin":"agent"},
+                  {"text":"worker two","followUp":false,"origin":"agent"}]}))
     .unwrap();
     let rendered = screen(&mut app, 120, 30);
     let row = |needle: &str| {
@@ -2156,12 +2158,16 @@ fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
             .unwrap_or_else(|| panic!("{needle}: {rendered}"))
     };
     assert!(row("PLAN-ABOVE") < row("Steering: steer me"));
-    assert!(row("Steering: steer me") < row("Follow-up (Demi): result text"));
+    assert!(row("Steering: steer me") < row("Also queued: 2 from agents, 1 from Demi"));
     assert!(
         !rendered.contains("second line"),
         "one line per queued message"
     );
-    assert!(row("alt+↑ to edit all queued messages") < row("TIP-BELOW"));
+    assert!(
+        !rendered.contains("worker one") && !rendered.contains("result text"),
+        "messages others queued fold into a count: {rendered}"
+    );
+    assert!(row("alt+↑ to edit your queued messages") < row("TIP-BELOW"));
     assert!(
         row("2 servers · 3 open") < row("TIP-BELOW"),
         "status first: {rendered}"
@@ -2204,10 +2210,12 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         app.status
     );
 
-    // Only Demi's own pushes queued: no clear_queue round trip that would
-    // just re-send them.
+    // Only Demi's pushes and agents' messages queued: no clear_queue round
+    // trip that would just requeue them.
     app.agents[0].queued = vec![
         serde_json::from_value(json!({"text":"worker result","followUp":true,"origin":"demi"}))
+            .unwrap(),
+        serde_json::from_value(json!({"text":"capacity?","followUp":false,"origin":"agent"}))
             .unwrap(),
     ];
     app.status.clear();

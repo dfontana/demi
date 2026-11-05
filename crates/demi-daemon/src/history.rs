@@ -109,7 +109,7 @@ fn walk(
                         Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),
                         Output::Hydrated(Err(_))
                         | Output::Probed
-                        | Output::QueueCleared(_)
+                        | Output::QueueCleared { .. }
                         | Output::Settled(_)
                         | Output::Accepted { .. }
                         | Output::Control { .. } => {}

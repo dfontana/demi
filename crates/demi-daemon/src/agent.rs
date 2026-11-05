@@ -380,6 +380,13 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
     Handle { tx, ring }
 }
 
+/// A queue clear in flight: its caller, and whether other agents' messages
+/// go back into the queue (dequeue) or to the caller (interrupt).
+struct Clearing {
+    reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+    requeue: bool,
+}
+
 struct AnswerReceipt {
     request_id: demi_protocol::ids::RequestId,
     reply: oneshot::Sender<Result<()>>,
@@ -449,7 +456,7 @@ struct Actor {
     stale_note: Option<String>,
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
-    clearing: VecDeque<Option<oneshot::Sender<Result<Vec<String>>>>>,
+    clearing: VecDeque<Clearing>,
     /// RPC ids awaiting one of the control/prompt replies. Kept out of the
     /// persisted event stream; after a daemon restart no caller is waiting.
     pending_controls: HashMap<String, PendingControl>,
@@ -1700,7 +1707,10 @@ impl Actor {
                 }
             }
             Cmd::Dequeue { reply } => match self.write_cmd(AgentCommand::Dequeue).await {
-                Ok(()) => self.clearing.push_back(Some(reply)),
+                Ok(()) => self.clearing.push_back(Clearing {
+                    reply: Some(reply),
+                    requeue: true,
+                }),
                 Err(e) => {
                     let _ = reply.send(Err(e));
                 }
@@ -1821,7 +1831,10 @@ impl Actor {
     ) -> Result<()> {
         match self.write_cmd(AgentCommand::Interrupt).await {
             Ok(()) => {
-                self.clearing.push_back(reply);
+                self.clearing.push_back(Clearing {
+                    reply,
+                    requeue: false,
+                });
                 Ok(())
             }
             Err(e) => {
@@ -2478,6 +2491,7 @@ impl Actor {
         let Some(codec) = self.codec.as_mut() else {
             return;
         };
+        let mut requeue = Vec::new();
         let live = r.seq > self.replay_until;
         let events: Vec<AgentEvent> = match r.dir {
             Dir::Out | Dir::Oversized { .. } => {
@@ -2534,8 +2548,24 @@ impl Actor {
                             self.attach_failed(e);
                             self.d.publish_row(&self.id);
                         }
-                        Output::QueueCleared(texts) => {
-                            if live && let Some(Some(r)) = self.clearing.pop_front() {
+                        Output::QueueCleared { owner, others } => {
+                            if !live {
+                                continue;
+                            }
+                            let Some(clearing) = self.clearing.pop_front() else {
+                                continue;
+                            };
+                            let mut texts = owner;
+                            if clearing.requeue {
+                                // A dequeue takes back only the owner's messages;
+                                // what other agents sent goes straight back in.
+                                requeue.extend(others);
+                            } else {
+                                // An interrupt stops the turn: everything that was
+                                // waiting returns to the owner to resend or drop.
+                                texts.extend(others.into_iter().map(|m| m.text));
+                            }
+                            if let Some(r) = clearing.reply {
                                 let _ = r.send(Ok(texts));
                             }
                         }
@@ -2592,6 +2622,21 @@ impl Actor {
         self.last_at = Some(r.at);
         if live && let Err(e) = self.d.reg.set_last_seq(&self.id, self.launch, r.seq) {
             eprintln!("demid: {}: {e}", self.id);
+        }
+        for m in requeue {
+            let mode = if m.follow_up {
+                SendMode::FollowUp
+            } else {
+                SendMode::Steer
+            };
+            let send = AgentCommand::Send {
+                text: m.text,
+                mode,
+                origin: m.origin,
+            };
+            if let Err(e) = self.write_cmd(send).await {
+                eprintln!("demid: {}: requeue after dequeue: {e}", self.id);
+            }
         }
         if live {
             self.after_record().await;
@@ -3123,7 +3168,7 @@ impl Actor {
                 .reply
                 .send(Err("agent exited before answer receipt".into()));
         }
-        for r in self.clearing.drain(..).flatten() {
+        for r in self.clearing.drain(..).filter_map(|c| c.reply) {
             let _ = r.send(Ok(Vec::new()));
         }
         if let Some(mut codec) = self.codec.take() {
