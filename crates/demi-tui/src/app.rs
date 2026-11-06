@@ -45,6 +45,7 @@ const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
 const LEADER_HINT: &str =
     "Leader: a attach · r inbox · s park · x kill · R resume · ctrl+r resume all · ? help";
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How soon a lost subscription is retried.
 const RECONNECT: Duration = Duration::from_millis(500);
@@ -283,6 +284,7 @@ struct App {
     inbox_scroll: usize,
     /// The wheel moved the inbox list without changing its selection.
     inbox_free_scroll: bool,
+    inbox_detail_open: bool,
     prompt_scroll: u16,
     choice_index: usize,
     choice_scroll: usize,
@@ -294,6 +296,8 @@ struct App {
     mutation_pending: bool,
     spinner_frame: usize,
     spinner_next_tick: Option<Instant>,
+    mail_pulse_frame: bool,
+    mail_pulse_next_tick: Option<Instant>,
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
     dirty: bool,
@@ -392,6 +396,7 @@ impl Default for App {
             inbox_request: None,
             inbox_scroll: 0,
             inbox_free_scroll: false,
+            inbox_detail_open: false,
             prompt_scroll: 0,
             choice_index: 0,
             choice_scroll: 0,
@@ -403,6 +408,8 @@ impl Default for App {
             mutation_pending: false,
             spinner_frame: 0,
             spinner_next_tick: None,
+            mail_pulse_frame: false,
+            mail_pulse_next_tick: None,
             action: None,
             interrupt_during_attach: false,
             dirty: true,
@@ -557,6 +564,46 @@ impl App {
             .then(|| SPINNER_FRAMES[self.spinner_frame])
     }
 
+    fn mail_pulse_active(&self) -> bool {
+        self.narrow
+            && !self.requests.is_empty()
+            && self.link == Link::Up
+            && self.connected
+            && !self.lists_due
+            && !self.snapshot_inflight
+    }
+
+    /// Pulse the inbox glyph independently of the work throbber. Requests only
+    /// animate after a fresh snapshot, so disconnected/stale rows do not imply
+    /// that the saved request state is current.
+    fn tick_mail_pulse(&mut self, now: Instant) -> bool {
+        if !self.mail_pulse_active() {
+            self.mail_pulse_next_tick = None;
+            let changed = std::mem::replace(&mut self.mail_pulse_frame, false);
+            return changed;
+        }
+        let Some(next) = self.mail_pulse_next_tick else {
+            self.mail_pulse_next_tick = Some(now + MAIL_PULSE_INTERVAL);
+            return false;
+        };
+        if now < next {
+            return false;
+        }
+        self.mail_pulse_frame = !self.mail_pulse_frame;
+        self.mail_pulse_next_tick = Some(now + MAIL_PULSE_INTERVAL);
+        true
+    }
+
+    fn mail_style(&self) -> Style {
+        if self.requests.is_empty() {
+            MUTED
+        } else if self.mail_pulse_frame {
+            Style::default().fg(Color::Magenta).bold()
+        } else {
+            Style::default().fg(Color::Yellow).bold()
+        }
+    }
+
     fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -593,6 +640,7 @@ impl App {
             let now = Instant::now();
             self.dirty |= self.expire_leader(now);
             self.dirty |= self.tick_spinner(now);
+            self.dirty |= self.tick_mail_pulse(now);
             if self.dirty {
                 terminal
                     .draw(|frame| self.draw(frame))
@@ -2307,7 +2355,10 @@ impl App {
         if self.focus == Focus::Input {
             self.editor.paste(text);
             self.editor_revision += 1;
-        } else if self.focus == Focus::Inbox && self.inbox_editor_active() {
+        } else if self.focus == Focus::Inbox
+            && self.inbox_editor_active()
+            && (!self.narrow || self.inbox_detail_open)
+        {
             self.inbox_editor.paste(text);
             self.inbox_revision += 1;
         }
@@ -2778,6 +2829,7 @@ impl App {
     fn open_inbox(&mut self) {
         self.prior_focus = self.focus;
         self.focus = Focus::Inbox;
+        self.inbox_detail_open = false;
         self.clamp_inbox();
     }
 
@@ -2826,6 +2878,45 @@ impl App {
     }
 
     fn inbox_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+        if matches!(key.code, CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab)
+            && self.shared_key(key)
+        {
+            return;
+        }
+        if self.narrow && !self.inbox_detail_open {
+            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Left)
+                || key.code == CrosstermKeyCode::Char('k')
+                || key.code == CrosstermKeyCode::Up
+            {
+                self.change_request(-1);
+                return;
+            }
+            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Right)
+                || key.code == CrosstermKeyCode::Char('j')
+                || key.code == CrosstermKeyCode::Down
+            {
+                self.change_request(1);
+                return;
+            }
+            match key.code {
+                CrosstermKeyCode::Enter if !self.requests.is_empty() => {
+                    self.inbox_detail_open = true;
+                }
+                CrosstermKeyCode::Esc => self.focus = self.prior_focus,
+                CrosstermKeyCode::Char('?') => self.help = true,
+                _ => {}
+            }
+            return;
+        }
+        if self.narrow
+            && self.inbox_detail_open
+            && key.code == CrosstermKeyCode::Esc
+            && (!self.inbox_editor_active()
+                || self.inbox_editor.mode() != demi_editor::Mode::Insert)
+        {
+            self.inbox_detail_open = false;
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x')
         {
             self.answer_inbox(true);
@@ -2875,7 +2966,13 @@ impl App {
             }
             match outcome {
                 Outcome::Submit(_) => self.answer_inbox(false),
-                Outcome::Escape => self.focus = self.prior_focus,
+                Outcome::Escape => {
+                    if self.narrow && self.inbox_detail_open {
+                        self.inbox_detail_open = false;
+                    } else {
+                        self.focus = self.prior_focus;
+                    }
+                }
                 Outcome::ExternalEditor => {
                     self.redraw_after_external = true;
                     let original = self.inbox_editor.text();
@@ -2900,6 +2997,9 @@ impl App {
         }
 
         match key.code {
+            CrosstermKeyCode::Esc if self.narrow && self.inbox_detail_open => {
+                self.inbox_detail_open = false;
+            }
             CrosstermKeyCode::Esc => self.focus = self.prior_focus,
             CrosstermKeyCode::Char('x') => self.answer_inbox(true),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
@@ -3092,12 +3192,12 @@ impl App {
         self.inbox_detail_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
             (
-                Rect::new(area.x, area.y, area.width, 1),
+                Rect::new(area.x, area.y, area.width, 2),
                 Rect::new(
                     area.x,
-                    area.y.saturating_add(1),
+                    area.y.saturating_add(2),
                     area.width,
-                    body.height.saturating_sub(1),
+                    body.height.saturating_sub(2),
                 ),
             )
         } else {
@@ -3109,19 +3209,22 @@ impl App {
             (cols[0], cols[1])
         };
         if narrow {
-            // One main pane at a time below the switcher: the agent tree or
-            // inbox while focused, otherwise the transcript (draw_agent).
-            self.switcher_rect = tree_area;
-            self.draw_switcher(frame, tree_area);
+            // Two compact identity/model rows precede the focused main pane.
+            self.switcher_rect = Rect::default();
+            self.draw_narrow_header(frame, tree_area);
         } else {
             self.tree_rect = tree_area;
             self.draw_tree(frame, tree_area);
         }
         self.draw_agent(frame, right_area);
-        let mut footer_line = self.spinner_glyph().map_or_else(
-            || self.status.clone(),
-            |glyph| format!("{glyph} {}", self.status),
-        );
+        let mut footer_line = if narrow {
+            self.status.clone()
+        } else {
+            self.spinner_glyph().map_or_else(
+                || self.status.clone(),
+                |glyph| format!("{glyph} {}", self.status),
+            )
+        };
         if self.connected || self.focus == Focus::Transcript {
             footer_line += &format!("  ·  {}", self.focus_label());
         }
@@ -3156,47 +3259,52 @@ impl App {
         }
     }
 
-    fn draw_switcher(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let visible: Vec<_> = self.visible_agents().into_iter().cloned().collect();
-        let labels: Vec<_> = visible.iter().map(switcher_label).collect();
-        let widths: Vec<_> = labels
-            .iter()
-            .map(|l| Span::raw(l.as_str()).width())
-            .collect();
-        let suffix = format!("  inbox:{}", self.requests.len());
-        let room = (area.width as usize).saturating_sub(SWITCHER_PREFIX.len() + suffix.len());
-        let selected = self
+    fn draw_narrow_header(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let agent = self
             .selected
             .as_ref()
-            .and_then(|id| visible.iter().position(|a| &a.id == id))
-            .unwrap_or(0);
-        // Scroll horizontally only as far as needed to keep the selection shown.
-        let mut start = self.switcher_start.min(selected);
-        while start < selected && widths[start..=selected].iter().sum::<usize>() > room {
-            start += 1;
-        }
-        self.switcher_start = start;
-        let mut spans = vec![Span::styled(
-            SWITCHER_PREFIX,
-            Style::default().fg(Color::Cyan).bold(),
-        )];
-        let mut used = 0;
-        for (index, label) in labels.into_iter().enumerate().skip(start) {
-            if index != start && used + widths[index] > room {
-                break;
-            }
-            used += widths[index];
-            let style = if index == selected && self.selected.is_some() {
+            .and_then(|id| self.agents.iter().find(|a| &a.id == id));
+        let name = agent.map_or("—", |agent| agent.name.as_str());
+        let reserved = 16 + usize::from(self.spinner_glyph().is_some());
+        let visible_name: String = name
+            .chars()
+            .take((area.width as usize).saturating_sub(reserved).max(1))
+            .collect();
+        let mut first = vec![
+            Span::styled("demi · ", Style::default().fg(Color::Cyan).bold()),
+            Span::styled(
+                visible_name,
                 Style::default()
                     .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(label, style));
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ),
+        ];
+        if let Some(throbber) = self.spinner_glyph() {
+            first.push(Span::styled(
+                format!(" {throbber}"),
+                Style::default().fg(Color::Cyan),
+            ));
         }
-        spans.push(Span::raw(suffix));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        first.push(Span::raw(" · "));
+        first.push(Span::styled("✉", self.mail_style()));
+        let first = Line::from(first);
+        let second = agent.map_or_else(
+            || Line::from("—").dim(),
+            |agent| {
+                let harness = match &agent.harness {
+                    HarnessId::Pi => "Pi".to_owned(),
+                    HarnessId::Claude => "Claude".to_owned(),
+                    HarnessId::Acp(name) => format!("ACP:{name}"),
+                };
+                Line::from(format!(
+                    "{harness} · {} · {}",
+                    agent.model.as_deref().unwrap_or("—"),
+                    agent.thinking.as_deref().unwrap_or("—")
+                ))
+                .dim()
+            },
+        );
+        frame.render_widget(Paragraph::new(vec![first, second]), area);
     }
 
     fn draw_tree(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -3599,21 +3707,45 @@ impl App {
     }
 
     fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let title = format!(
-            " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc back ",
-            self.inbox_index.saturating_add(1).min(self.requests.len()),
-            self.requests.len()
-        );
+        let title = if self.narrow && !self.inbox_detail_open {
+            format!(
+                " Inbox {}/{} · j/k select · Enter open · Esc back ",
+                self.inbox_index.saturating_add(1).min(self.requests.len()),
+                self.requests.len()
+            )
+        } else if self.narrow {
+            let cancel = if self.inbox_editor_active() {
+                "ctrl+x cancel"
+            } else {
+                "x cancel"
+            };
+            format!(
+                " Request {}/{} · Enter answer · {cancel} · Esc list ",
+                self.inbox_index.saturating_add(1).min(self.requests.len()),
+                self.requests.len()
+            )
+        } else {
+            format!(
+                " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc back ",
+                self.inbox_index.saturating_add(1).min(self.requests.len()),
+                self.requests.len()
+            )
+        };
         let outer = Block::default()
             .title(title)
             .borders(Borders::ALL)
             .border_style(Color::Yellow);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
-        let parts = if self.narrow {
+        let parts = if self.narrow && self.inbox_detail_open {
             Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+                .constraints([Constraint::Length(0), Constraint::Min(1)])
+                .split(inner)
+        } else if self.narrow {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(0)])
                 .split(inner)
         } else {
             Layout::default()
@@ -3621,12 +3753,36 @@ impl App {
                 .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
                 .split(inner)
         };
-        let list_block = Block::bordered().title(" Requests ");
-        self.inbox_list_rect = list_block.inner(parts[0]);
-        let detail_block = Block::bordered().title(" Request ");
-        let detail = detail_block.inner(parts[1]);
-        self.inbox_detail_rect = detail;
-        frame.render_widget(detail_block, parts[1]);
+        let list_block = if self.narrow {
+            Block::default()
+        } else {
+            Block::bordered().title(" Requests ")
+        };
+        self.inbox_list_rect = if self.narrow && self.inbox_detail_open {
+            Rect::default()
+        } else if self.narrow {
+            inner
+        } else {
+            list_block.inner(parts[0])
+        };
+        let detail_block = if self.narrow {
+            Block::default()
+        } else {
+            Block::bordered().title(" Request ")
+        };
+        let detail = if self.narrow {
+            parts[1]
+        } else {
+            detail_block.inner(parts[1])
+        };
+        self.inbox_detail_rect = if self.narrow && !self.inbox_detail_open {
+            inner
+        } else {
+            detail
+        };
+        if !self.narrow {
+            frame.render_widget(detail_block, parts[1]);
+        }
 
         let list_height = self.inbox_list_rect.height as usize;
         let max_scroll = self.requests.len().saturating_sub(list_height);
@@ -3665,7 +3821,12 @@ impl App {
                 ListItem::new(line.style(style))
             })
             .collect::<Vec<_>>();
-        frame.render_widget(List::new(list_items).block(list_block), parts[0]);
+        if !self.narrow || !self.inbox_detail_open {
+            frame.render_widget(List::new(list_items).block(list_block), parts[0]);
+        }
+        if self.narrow && !self.inbox_detail_open {
+            return;
+        }
         let Some(form) = self.selected_form() else {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
@@ -3678,11 +3839,24 @@ impl App {
                 Constraint::Min(3),
             ])
             .split(detail);
-        let mut detail_lines: Vec<_> = form
-            .message
-            .lines()
-            .map(|l| Line::from(l.to_owned()).bold())
-            .collect();
+        let mut detail_lines: Vec<_> = Vec::new();
+        if self.narrow && self.inbox_detail_open {
+            let asker = self
+                .requests
+                .get(self.inbox_index)
+                .and_then(|request| {
+                    self.agents
+                        .iter()
+                        .find(|agent| agent.id == request.agent_id)
+                })
+                .map_or("?", |agent| agent.name.as_str());
+            detail_lines.push(Line::from(format!("From {asker}")).dim());
+        }
+        detail_lines.extend(
+            form.message
+                .lines()
+                .map(|l| Line::from(l.to_owned()).bold()),
+        );
         if let Some(hint) = &form.hint {
             detail_lines.extend(hint.lines().map(|l| Line::from(l.to_owned()).dim()));
         }
@@ -3718,8 +3892,7 @@ impl App {
                 frame.set_cursor_position(cursor);
             }
         } else {
-            let block = Block::bordered().title(" j/k choose · Enter submit · x cancel ");
-            let choices_area = block.inner(content[2]);
+            let choices_area = content[2];
             let mut lines = Vec::new();
             let mut selected_row = 0;
             for (i, choice) in form.choices.iter().enumerate() {
@@ -3734,7 +3907,7 @@ impl App {
                 };
                 let mark = if selected { "›" } else { " " };
                 lines.extend(demi_render::wrap::wrap_line(
-                    Line::styled(format!("{mark} {}", choice.label), style),
+                    Line::styled(format!("{mark} {}. {}", i + 1, choice.label), style),
                     choices_area.width as usize,
                 ));
                 if let Some(description) = &choice.description {
@@ -3751,7 +3924,6 @@ impl App {
             if selected_row >= self.choice_scroll.saturating_add(height) {
                 self.choice_scroll = selected_row.saturating_add(1).saturating_sub(height);
             }
-            frame.render_widget(block, content[2]);
             frame.render_widget(
                 Paragraph::new(
                     lines
