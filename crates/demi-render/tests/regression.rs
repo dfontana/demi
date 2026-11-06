@@ -618,7 +618,7 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
         .collect::<Vec<_>>();
     assert_eq!(
         rows[1],
-        "thinking The user mentions an off-by-one. I should read the…"
+        "The user mentions an off-by-one. I should read the file fir…"
     );
     assert_eq!(rows[2], "Let me look at the file first.");
     assert_eq!(v.hit(1), Some(Hit::Tool(2)));

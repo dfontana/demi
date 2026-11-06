@@ -84,15 +84,36 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     let mut view = TranscriptView::from_entries(&entries);
     let collapsed = view.layout(80).to_vec();
     assert_eq!(collapsed.len(), 1);
-    assert!(plain(&collapsed).contains("thinking Plan for 界👩‍💻"));
+    let header = plain(&collapsed);
+    assert!(!header.contains("thinking"), "{header:?}");
+    assert!(header.contains("Plan for 界👩‍💻"), "{header:?}");
     assert!(!plain(&collapsed).contains("**"));
     assert!(bold(&collapsed, "Plan"));
+    let gray_spans = collapsed[0]
+        .spans
+        .iter()
+        .filter(|span| span.style.fg == Some(Color::Gray))
+        .collect::<Vec<_>>();
+    assert!(!gray_spans.is_empty(), "{:?}", collapsed[0]);
+    for span in gray_spans {
+        let style = collapsed[0].style.patch(span.style);
+        assert!(style.add_modifier.contains(Modifier::DIM), "{style:?}");
+        assert!(style.add_modifier.contains(Modifier::ITALIC), "{style:?}");
+    }
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
     assert!(view.click(0));
     let expanded = view.layout(80).to_vec();
     assert!(!plain(&expanded).contains("**"));
     assert!(bold(&expanded[1..], "Plan"));
     assert!(plain(&expanded).contains("inspect"));
+    for span in expanded.iter().skip(1).flat_map(|row| &row.spans) {
+        if !span.content.trim().is_empty() {
+            let style = span.style;
+            assert_eq!(style.fg, Some(Color::Gray), "{style:?}");
+            assert!(style.add_modifier.contains(Modifier::DIM), "{style:?}");
+            assert!(style.add_modifier.contains(Modifier::ITALIC), "{style:?}");
+        }
+    }
     for row in 0..expanded.len() {
         assert_eq!(view.hit(row), Some(Hit::Tool(0)));
     }
@@ -127,7 +148,7 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
         ))]);
     let thinking = thinking_view.layout(180).to_vec();
     let header = plain(&thinking);
-    assert!(header.contains("thinking"), "{header:?}");
+    assert!(!header.contains("thinking"), "{header:?}");
     assert!(header.contains("Agent"), "{header:?}");
     assert!(header.contains("Status"), "{header:?}");
     assert!(!header.contains('┌'), "{header:?}");
@@ -423,7 +444,8 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
     let mut thinking = TranscriptView::from_entries(&[entry(SessionUpdate::AgentThoughtChunk(
         ContentChunk::new(ContentBlock::Text(TextContent::new(long.as_str()))),
     ))]);
-    assert_eq!(plain(thinking.layout(200)), "thinking Done with the change");
+    let header = plain(thinking.layout(200));
+    assert_eq!(header, "Done with the change");
     let elapsed = started.elapsed();
     assert!(elapsed.as_millis() < 300, "{elapsed:?}");
 }
@@ -466,7 +488,12 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
         .position(|r| plain(std::slice::from_ref(r)).contains("Answer"))
         .unwrap();
     assert!(
-        rows[answer].spans.iter().all(|s| !dim(&rows[answer], s)),
+        rows[answer].spans.iter().all(|s| {
+            let style = rows[answer].style.patch(s.style);
+            !dim(&rows[answer], s)
+                && !style.add_modifier.contains(Modifier::ITALIC)
+                && style.fg != Some(Color::Gray)
+        }),
         "{:?}",
         rows[answer]
     );
@@ -476,7 +503,7 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
         .unwrap();
     let thinking_row = rows
         .iter()
-        .position(|r| plain(std::slice::from_ref(r)).starts_with("thinking"))
+        .position(|r| plain(std::slice::from_ref(r)).contains("Plan"))
         .unwrap();
     assert!(tool_row < thinking_row, "{text}");
     // The title is an accented scan target, while the rest of the header,

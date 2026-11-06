@@ -2,7 +2,7 @@
 //! width (params shrink first). Expanded: the row plus a kind-specific body indented 2 columns.
 use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
 use crate::wrap::{truncate, wrap_line};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -182,8 +182,7 @@ pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// A thinking block as a tool-style row: `thinking <first words…>`, with the full text as its
-/// expanded body.
+/// A thinking block as a tool-style row with a compact first-words header and full expanded body.
 pub fn thinking_lines(
     text: &str,
     redacted: bool,
@@ -195,11 +194,14 @@ pub fn thinking_lines(
         return Vec::new();
     }
     let text = if redacted { "(redacted)" } else { text };
-    let mut spans = vec![Span::from("thinking").dim().italic(), " ".into()];
-    spans.extend(crate::markdown::gist(text).spans.into_iter().map(|mut s| {
-        s.style = s.style.dim().italic();
-        s
-    }));
+    let spans = crate::markdown::gist(text)
+        .spans
+        .into_iter()
+        .map(|mut s| {
+            s.style = s.style.dim().italic().fg(Color::Gray);
+            s
+        })
+        .collect::<Vec<_>>();
     let mut head = truncate(Line::from(spans), width);
     if focused {
         head = head.style(Style::new().reversed());
@@ -211,7 +213,10 @@ pub fn thinking_lines(
             crate::markdown(text, width - indent)
                 .into_iter()
                 .map(|mut l| {
-                    l.style = l.style.dim().italic();
+                    l.style = l.style.dim().italic().fg(Color::Gray);
+                    for span in &mut l.spans {
+                        span.style = span.style.dim().italic().fg(Color::Gray);
+                    }
                     l.spans.insert(0, Span::raw(" ".repeat(indent)));
                     l
                 }),
