@@ -984,6 +984,12 @@
           "items": {
             "$ref": "#/$defs/QueuedMessage"
           }
+        },
+        "held": {
+          "description": "Messages a stop took out of the capacity queue that senders were told\nare queued: Demi delivers them with the agent's next send or resume.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [

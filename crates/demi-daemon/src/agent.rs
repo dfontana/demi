@@ -1810,7 +1810,13 @@ impl Actor {
             }
             Cmd::Commands { reply } => {
                 if self.conn.is_none() {
-                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
+                    // A stopped agent's last discovered list (the one a send
+                    // would validate against), else the harness built-ins.
+                    let commands = self
+                        .commands
+                        .clone()
+                        .unwrap_or_else(|| self.d.cfg.harness.builtin_commands());
+                    let _ = reply.send(Ok(commands));
                 } else if let Err(e) = self
                     .write_control(AgentCommand::GetCommands, PendingControl::Commands(reply))
                     .await
@@ -2012,6 +2018,7 @@ impl Actor {
         origin: Origin,
         reply: oneshot::Sender<Result<Disposition>>,
     ) {
+        let mut held = Vec::new();
         let result = async {
             if self.stopping.is_some() {
                 return Err("the agent is stopping".into());
@@ -2045,18 +2052,37 @@ impl Actor {
                     Lifecycle::Starting => return Err("the agent is still starting".into()),
                     _ => {}
                 }
+                // A cancelled, never-launched dispatch still owes its
+                // original task: it goes first (as `resume` would send it),
+                // then any held messages (`merge_held`), then this text.
+                let task = (self.launch == 0)
+                    .then(|| rec.spec.task.clone())
+                    .flatten()
+                    .filter(|_| self.resume_text(&rec).is_none());
                 if let Some(resume) = self.resume_text(&rec) {
                     text = format!("{resume}\n\n{text}");
                 }
+                let own = Prompt {
+                    text: text.clone(),
+                    mode,
+                    origin,
+                };
                 let repo = self.d.writer_repo(&rec).await?;
-                let mut intent = LaunchIntent {
-                    prepare: self.launch == 0 && rec.workspace_id.is_none(),
-                    prompt: Some(Prompt {
-                        text: text.clone(),
-                        mode,
-                        origin,
-                    }),
-                    followups: Vec::new(),
+                let mut intent = match task {
+                    Some(task) => LaunchIntent {
+                        prepare: rec.workspace_id.is_none(),
+                        prompt: Some(Prompt {
+                            text: task,
+                            mode: SendMode::Auto,
+                            origin: Origin::Demi,
+                        }),
+                        followups: vec![own],
+                    },
+                    None => LaunchIntent {
+                        prepare: self.launch == 0 && rec.workspace_id.is_none(),
+                        prompt: Some(own),
+                        followups: Vec::new(),
+                    },
                 };
                 if !self.d.submit(&self.id, repo.as_deref(), &mut intent)? {
                     return Ok(Disposition::Queued);
@@ -2075,9 +2101,14 @@ impl Actor {
                     return Err(error);
                 }
                 disposition = Disposition::Relaunched;
-            } else if self.settled() {
-                // This send starts a new turn: never update mid-turn.
-                self.refresh_stale_workspace().await?;
+            } else {
+                if self.settled() {
+                    // This send starts a new turn: never update mid-turn.
+                    self.refresh_stale_workspace().await?;
+                }
+                // Messages a queued stop held (an attach since then launched
+                // without them) go ahead of this one, in their own modes.
+                held = self.d.take_held_prompts(&self.id)?;
             }
             Ok::<_, String>(disposition)
         }
@@ -2090,6 +2121,11 @@ impl Actor {
                 let _ = reply.send(Ok(Disposition::Queued));
             }
             Ok(disposition) => {
+                for Prompt { text, mode, origin } in held {
+                    let (reply, _) = oneshot::channel();
+                    self.send_running(text, mode, origin, Disposition::Sent, reply)
+                        .await;
+                }
                 self.send_running(text, mode, origin, disposition, reply)
                     .await
             }

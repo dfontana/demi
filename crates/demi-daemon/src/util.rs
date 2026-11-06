@@ -62,6 +62,27 @@ pub fn ulid() -> String {
         .collect()
 }
 
+/// `path` with `.` and `..` components resolved as written (no symlink
+/// lookups); `..` at the root stays at the root.
+pub fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(c),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// `path`'s position inside `root` (empty for `root` itself), comparing as
 /// written and then canonically (symlinks, `..`); `None` when outside.
 pub fn relative_within(
@@ -90,6 +111,23 @@ pub fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexical_normalize_resolves_dots_as_written() {
+        use std::path::Path;
+        for (input, want) in [
+            ("/repo/sub/../..", "/"),
+            ("/repo/./sub/../x", "/repo/x"),
+            ("/..", "/"),
+            ("/repo/sub/", "/repo/sub"),
+        ] {
+            assert_eq!(
+                lexical_normalize(Path::new(input)),
+                Path::new(want),
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn formats_utc_times() {

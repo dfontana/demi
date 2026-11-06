@@ -148,6 +148,17 @@ impl Daemon {
         self.reg.set_queued_intent(id, &intent)
     }
 
+    /// Takes the messages a queued stop held (see [`Self::cancel_queued`]).
+    pub(crate) fn take_held_prompts(&self, id: &AgentId) -> Result<Vec<Prompt>> {
+        let _gate = self.admission.lock().unwrap();
+        let held = self.reg.held_prompts(id)?;
+        if !held.is_empty() {
+            self.reg.set_held_prompts(id, &[])?;
+            self.publish_row(id);
+        }
+        Ok(held)
+    }
+
     fn is_director(&self, id: &AgentId) -> Result<bool> {
         Ok(self
             .reg

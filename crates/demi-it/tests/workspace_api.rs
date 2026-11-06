@@ -1241,10 +1241,11 @@ fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
     assert!(!list.contains("demi-stuck"), "{list}");
 }
 
-/// A worker's child joins the parent's workspace only when its cwd is inside
-/// it, keeping a subdirectory cwd; a cwd in another repository runs there.
+/// A worker's child joins the parent's workspace when its cwd is in the same
+/// repository (inside the parent's workspace or in the main checkout),
+/// keeping a subdirectory cwd; a cwd in another repository runs there.
 #[test]
-fn a_worker_child_joins_the_parent_workspace_only_for_a_cwd_inside_it() {
+fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
     let world = World::new();
     let repo = world.repo("parentrepo");
     let other = world.repo("otherrepo");
@@ -1285,6 +1286,27 @@ fn a_worker_child_joins_the_parent_workspace_only_for_a_cwd_inside_it() {
     let elsewhere = child("elsewhere", &other);
     assert!(elsewhere["workspaceId"].is_null(), "{elsewhere}");
     assert_eq!(elsewhere["cwd"], other.display().to_string());
+
+    // The repository's main checkout is the same repository: the child
+    // joins the parent's workspace, never the owner's working copy.
+    let main = child("main", &repo);
+    assert_eq!(main["workspaceId"], ws_id.as_str(), "{main}");
+    assert_eq!(main["cwd"], workspace.display().to_string());
+    fs::create_dir_all(repo.join("sub/dir")).unwrap();
+    let mainsub = child("mainsub", &repo.join("sub/dir"));
+    assert_eq!(mainsub["workspaceId"], ws_id.as_str(), "{mainsub}");
+    assert_eq!(
+        mainsub["cwd"],
+        workspace.join("sub/dir").display().to_string()
+    );
+    // A subdirectory the parent's workspace lacks starts at its root.
+    fs::create_dir_all(repo.join("only-main")).unwrap();
+    let missing = child("missing", &repo.join("only-main"));
+    assert_eq!(missing["workspaceId"], ws_id.as_str(), "{missing}");
+    assert_eq!(missing["cwd"], workspace.display().to_string());
+    // A non-canonical cwd is stored normalized.
+    let dotted = child("dotted", &workspace.join("sub/dir/../.."));
+    assert_eq!(dotted["cwd"], workspace.display().to_string());
 }
 
 /// A `[launch.env]` template skipped for want of a place is unset, never
@@ -1321,4 +1343,35 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
         assert_eq!(agent_env(&world, "plain", name), "<unset>", "{name}");
     }
     assert_eq!(agent_env(&world, "plain", "UNRELATED"), "kept");
+}
+
+/// `demi remove lead kid` removes leaf first, whatever the order given; the
+/// child that shared its parent's workspace gets no advice to forget it,
+/// the workspace's owner (its last user) does.
+#[test]
+fn remove_takes_children_first_and_advises_forget_only_for_the_last_user() {
+    let world = World::new();
+    let repo = world.repo("removerepo");
+    dispatch_isolated(&world, &repo, "lead");
+    let workspace = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
+    let lead_id = world.row("lead")["id"].as_str().unwrap().to_owned();
+    let out = world
+        .cmd(BIN)
+        .current_dir(&workspace)
+        .env("DEMI_AGENT_ID", &lead_id)
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args(["dispatch", "--name", "kid", "task"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let kid = world.idle("kid");
+    assert_eq!(kid["workspaceId"], world.row("lead")["workspaceId"]);
+    world.ok(&["stop", "lead", "kid", "--kill"]);
+    let out = world.ok(&["remove", "lead", "kid"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "kid: removed", "{out}");
+    assert_eq!(lines[1], "lead: removed", "{out}");
+    assert!(lines[2].starts_with("Workspace kept at "), "{out}");
+    assert!(lines[2].contains("`demi forget lead`"), "{out}");
+    assert_eq!(lines.len(), 3, "{out}");
 }

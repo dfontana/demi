@@ -47,7 +47,7 @@ export function workerPrompt(identity: WorkerIdentity): string {
     : "- Your final answer is the result Demi delivers to your parent: make it self-contained (what you did, evidence, open issues).";
   return `${head}
 - Do the task yourself. Delegation and review rules in repository instructions (AGENTS.md and similar) are for the owner's top-level session, not for you.
-- For short, bounded help (a review, a check, a lookup) use your in-process \`subagent\` tool if you have one, not Demi agents. Dispatch Demi agents only for long-running or parallel work that warrants its own agent; they share your workspace unless you pass workspace or base.
+- For short, bounded help (a review, a check, a lookup) use your in-process \`subagent\` tool if you have one, not Demi agents. Dispatch Demi agents only for long-running or parallel work that warrants its own agent; one whose cwd is in your repository (any checkout of it) shares your workspace unless you pass workspace or base; one in another repository gets Demi's default workspace mode there.
 ${asking}
 ${result}
 - When $DEMI_CACHE_DIR is set, keep build outputs and caches under it, never inside the working copy.`;

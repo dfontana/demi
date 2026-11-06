@@ -503,6 +503,39 @@ impl Daemon {
             .await
     }
 
+    /// `cwd`'s place in workspace `ws` when `cwd` lies in `ws` or in another
+    /// workspace of the same jj repository: the same relative path under
+    /// `ws.path`, or `ws.path` itself when that subdirectory does not exist
+    /// there. `None` for a cwd in another repository or in none.
+    async fn same_repo_place(&self, cwd: &Path, ws: &WorkspaceRecord) -> Option<PathBuf> {
+        if crate::util::path_within(cwd, &ws.path) {
+            return Some(cwd.to_owned());
+        }
+        let (jj, cwd, ws_path, ws_repo) = (
+            self.cfg.jj.clone(),
+            cwd.to_owned(),
+            ws.path.clone(),
+            ws.repo_root.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mine = jj.canonical_repo_root(&cwd).ok()?;
+            let theirs = jj
+                .canonical_repo_root(&ws_path)
+                .or_else(|_| jj.canonical_repo_root(&ws_repo))
+                .ok()?;
+            if mine != theirs {
+                return None;
+            }
+            let root = jj.repo_root(&cwd).ok()?;
+            let mapped = crate::util::relative_within(&cwd, &root)
+                .map_or_else(|| ws_path.clone(), |rel| ws_path.join(rel));
+            Some(if mapped.is_dir() { mapped } else { ws_path })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub async fn spawn(
@@ -555,21 +588,29 @@ impl Daemon {
         spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
 
-        // A worker's child joins the parent's workspace only when its cwd
-        // lies inside it; a cwd elsewhere (another repository) takes the
+        // Stored as written but without `.`/`..` noise (`…/sub/../..`).
+        spec.cwd = crate::util::lexical_normalize(&spec.cwd);
+        // A worker's child joins the parent's workspace when its cwd is in
+        // the same jj repository (any of its workspaces, the main checkout
+        // included): the cwd's place inside its own workspace maps onto the
+        // parent's. A cwd in another repository, or in none, takes the
         // ordinary default instead of silently running in the parent's.
         if spec.workspace.is_none()
             && let Some(p) = parent.as_ref().filter(|p| p.role != Role::Director)
             && let Some(ws_id) = &p.workspace_id
             && let Some(ws) = self.reg.workspace(ws_id)?
-            && !crate::util::path_within(&spec.cwd, &ws.path)
         {
-            spec.workspace = Some(
-                self.cfg
-                    .defaults
-                    .workspace
-                    .map_or(WorkspaceReq::Shared, |w| workspace_request(w, None)),
-            );
+            match self.same_repo_place(&spec.cwd, &ws).await {
+                Some(cwd) => spec.cwd = cwd,
+                None => {
+                    spec.workspace = Some(
+                        self.cfg
+                            .defaults
+                            .workspace
+                            .map_or(WorkspaceReq::Shared, |w| workspace_request(w, None)),
+                    );
+                }
+            }
         }
         resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref()

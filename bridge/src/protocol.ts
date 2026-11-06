@@ -218,6 +218,11 @@ export interface AgentRow {
    * is a preview (first line, capped), not the full message.
    */
   queued?: QueuedMessage[];
+  /**
+   * Messages a stop took out of the capacity queue that senders were told
+   * are queued: Demi delivers them with the agent's next send or resume.
+   */
+  held?: number;
 }
 
 /** Process-level state, owned by demid. */

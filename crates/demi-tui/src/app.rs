@@ -4343,6 +4343,14 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     if agent.queued.iter().any(owner_queued) {
         above.push(Line::styled("↳ alt+↑ to edit your queued messages", MUTED));
     }
+    // Messages a stop took out of the capacity queue: delivered with the
+    // next send or resume.
+    if agent.held > 0 {
+        above.push(Line::styled(
+            format!("Held: {} until the next send or resume", agent.held),
+            MUTED,
+        ));
+    }
     // The status line first, so a tall lower widget can't push it out.
     let mut below = Vec::new();
     if !agent.extension_status.is_empty() {

@@ -3639,12 +3639,46 @@ fn agent_messages_wrap_slash_paths_and_unknown_targets_are_unknown() {
         c.messages(&kid)
     );
     c.idle(&kid);
+    // A built-in name is never runnable through a send: wrapped too.
+    let builtin = "/name the branch feat-x";
+    from_lead.ok("agents.send", json!({"id": kid, "text": builtin}));
+    let wrapped = agent_msg("lead", &lead, builtin);
+    assert!(
+        wait(|| c
+            .messages(&kid)
+            .iter()
+            .any(|(kind, text)| kind == "user_message_chunk" && *text == wrapped)),
+        "{:?}",
+        c.messages(&kid)
+    );
+    c.idle(&kid);
     from_lead.ok("agents.send", json!({"id": kid, "text": "/handled-run"}));
     assert!(
         wait(|| c
             .messages(&kid)
             .iter()
             .any(|(_, text)| text == "ok: independent extension work")),
+        "{:?}",
+        c.messages(&kid)
+    );
+    c.idle(&kid);
+    // Stopped, the recipient's last discovered list still names the
+    // extension command: it relaunches and runs, unwrapped.
+    c.ok("agents.stop", json!({"id": kid, "mode": "park"}));
+    c.until(&kid, "parked", |r| r["lifecycle"]["state"] == "parked");
+    let before = c
+        .messages(&kid)
+        .iter()
+        .filter(|(_, text)| text == "ok: independent extension work")
+        .count();
+    from_lead.ok("agents.send", json!({"id": kid, "text": "/handled-run"}));
+    assert!(
+        wait(|| c
+            .messages(&kid)
+            .iter()
+            .filter(|(_, text)| text == "ok: independent extension work")
+            .count()
+            > before),
         "{:?}",
         c.messages(&kid)
     );
@@ -3717,4 +3751,68 @@ fn removing_an_agent_with_children_is_refused_until_they_are_removed() {
     assert_eq!(c.row(&kid)["parentId"], lead.as_str());
     c.ok("agents.remove", json!({"id": kid}));
     c.ok("agents.remove", json!({"id": lead}));
+}
+
+/// A never-launched queued agent that was stopped and is then relaunched by
+/// `send` (not `resume`) still gets its original task first, then the
+/// messages it held, then the new text.
+#[test]
+fn a_send_relaunch_of_a_stopped_never_launched_agent_keeps_its_task() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
+    let q = c.spawn(&w.path("work"), "the original task");
+    assert_eq!(c.row(&q)["lifecycle"]["state"], "queued");
+    assert_eq!(
+        c.ok("agents.send", json!({"id": q, "text": "held note"})),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id": q, "mode": "park"}));
+    assert_eq!(c.row(&q)["lifecycle"]["state"], "parked");
+    // The held message is visible as a count on the row.
+    assert_eq!(c.row(&q)["held"], 1, "{}", c.row(&q));
+    let q2 = c.spawn(&w.path("work"), "second task");
+    assert_eq!(
+        c.ok("agents.send", json!({"id": q2, "text": "held two"})),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id": q2, "mode": "park"}));
+
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(
+        c.ok("agents.send", json!({"id": q, "text": "new text"})),
+        "queued"
+    );
+    assert!(c.row(&q)["held"].is_null(), "{}", c.row(&q));
+    c.ok("agents.stop", json!({"id": holder, "mode": "kill"}));
+    c.idle(&q);
+    let texts: Vec<String> = c
+        .messages(&q)
+        .into_iter()
+        .filter(|(kind, _)| kind == "user_message_chunk")
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        texts,
+        ["the original task", "held note", "new text"],
+        "{texts:?}"
+    );
+    // A free slot: the send relaunches at once, in the same order.
+    assert_eq!(
+        c.ok("agents.send", json!({"id": q2, "text": "now"})),
+        "relaunched"
+    );
+    c.idle(&q2);
+    let texts: Vec<String> = c
+        .messages(&q2)
+        .into_iter()
+        .filter(|(kind, _)| kind == "user_message_chunk")
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(texts, ["second task", "held two", "now"], "{texts:?}");
 }

@@ -283,6 +283,14 @@ pub struct AgentRow {
     /// is a preview (first line, capped), not the full message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
+    /// Messages a stop took out of the capacity queue that senders were told
+    /// are queued: Demi delivers them with the agent's next send or resume.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

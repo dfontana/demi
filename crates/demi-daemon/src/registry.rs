@@ -1332,6 +1332,7 @@ impl Registry {
             extension_status: live.status,
             widgets: live.widgets.into_values().collect(),
             queued: live.queued,
+            held: self.held_prompts(&a.id)?.len() as u32,
         })
     }
 }

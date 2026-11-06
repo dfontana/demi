@@ -704,6 +704,17 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 if let Some(notice) = &r.workspace_notice {
                     notices.push((r.name.clone(), notice.clone()));
                 }
+                if r.held > 0 {
+                    let n = r.held;
+                    notices.push((
+                        r.name.clone(),
+                        format!(
+                            "{n} held message{} wait{} for its next send or resume",
+                            if n == 1 { "" } else { "s" },
+                            if n == 1 { "s" } else { "" }
+                        ),
+                    ));
+                }
                 match &r.lifecycle {
                     Lifecycle::Interrupted {
                         reason: Some(reason),
@@ -930,28 +941,38 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Remove {
-            agents,
+            mut agents,
             forget_workspace,
-        } => each_agent(c, agents, "removed", |c, a| {
-            let r = c.call(
+        } => {
+            // Leaf first: a parent is refused while its children remain, so
+            // `demi remove lead kid` removes `kid` before `lead`.
+            let all = rows(c)?;
+            agents
+                .sort_by_key(|who| std::cmp::Reverse(resolve_in(&all, who).map_or(0, |r| r.depth)));
+            each_agent(c, agents, "removed", |c, a| {
+                let r = c.call(
                 "agents.remove",
                 json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
             )?;
-            outln!("{}: removed", a.name);
-            kept_edits_line(&a.name, &r["keptEdits"]);
-            cache_warning_line(&a.name, &r["cacheWarning"]);
-            if r["workspaceForgotten"] != true
-                && let Some(path) = r["workspacePath"].as_str()
-            {
-                // The agent is gone, so `demi forget <agent>` can no longer find it.
-                outln!(
-                    "Workspace kept at {path}; forget it from its repo with `jj workspace forget {}`. Next time, run `demi forget {}` before `demi remove`.",
-                    r["jjWorkspace"].as_str().unwrap_or("demi-<id>"),
-                    a.name
-                );
-            }
-            Ok(())
-        })?,
+                outln!("{}: removed", a.name);
+                kept_edits_line(&a.name, &r["keptEdits"]);
+                cache_warning_line(&a.name, &r["cacheWarning"]);
+                // Another agent (the owner, or a sibling that joined) still uses
+                // the workspace: it isn't this removal's to forget.
+                if r["workspaceForgotten"] != true
+                    && let Some(path) = r["workspacePath"].as_str()
+                    && !workspace_in_use(c, r["workspaceId"].as_str())?
+                {
+                    // The agent is gone, so `demi forget <agent>` can no longer find it.
+                    outln!(
+                        "Workspace kept at {path}; forget it from its repo with `jj workspace forget {}`. Next time, run `demi forget {}` before `demi remove`.",
+                        r["jjWorkspace"].as_str().unwrap_or("demi-<id>"),
+                        a.name
+                    );
+                }
+                Ok(())
+            })?
+        }
         Cmd::Show { agent } => {
             let a = resolve(c, &agent)?;
             let mut entries = Vec::new();
@@ -1092,6 +1113,16 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
 /// can't make a later prefix match another agent; an agent named twice runs
 /// once. A single agent's error is returned as is; with several, each
 /// failure is printed and the command fails with a count.
+/// Some agent row still uses workspace `ws_id`.
+fn workspace_in_use(c: &mut Client, ws_id: Option<&str>) -> Result<bool> {
+    let Some(ws_id) = ws_id else {
+        return Ok(false);
+    };
+    Ok(rows(c)?
+        .iter()
+        .any(|o| o.workspace_id.as_ref().is_some_and(|w| w.0 == ws_id)))
+}
+
 fn each_agent(
     c: &mut Client,
     agents: Vec<String>,

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
-use demi_protocol::control::{AgentControlParams, CompactParams, ConfigureParams};
+use demi_protocol::control::{
+    AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
+};
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult,
     Notification, RequestsListParams, RespondParams, RpcError, RpcRequest, RpcResponse, SendParams,
@@ -609,9 +611,10 @@ fn authorize_wait(
 
 /// The text another agent's message shows its recipient, attributed like a
 /// result (`<agent-result …>`). Human sends stay plain. Agent text stays a
-/// command only when its first word names one of the recipient's commands
-/// (`agents.commands`: the live list, or the harness built-ins when it is not
-/// running); any other text, such as a path like `/tmp/x`, is wrapped.
+/// command only when its first word names one of the recipient's runnable
+/// non-built-in commands (`agents.commands`: the live list, or the last one
+/// discovered when it is not running). Built-ins are never runnable through
+/// a send, so `/name the branch` is wrapped like a path such as `/tmp/x`.
 async fn attribute_message(
     d: &Arc<Daemon>,
     caller_id: Option<&AgentId>,
@@ -626,7 +629,11 @@ async fn attribute_message(
         .strip_prefix('/')
         .and_then(|body| body.split_ascii_whitespace().next())
         && let Ok(commands) = ask(d, target, |reply| Cmd::Commands { reply }).await
-        && commands.iter().any(|c| c.name == name)
+        && commands.iter().any(|c| {
+            c.name == name
+                && c.source != CommandSource::Builtin
+                && c.action != CommandAction::AttachOnly
+        })
     {
         return Ok(text);
     }
