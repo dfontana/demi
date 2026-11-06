@@ -667,8 +667,10 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
 fn leader_expires_and_the_next_key_is_routed_normally() {
     let mut app = app();
     let status = app.status.clone();
+    let started = Instant::now();
     app.key(key(' '));
     let deadline = app.leader_deadline.expect("leader starts a timer");
+    assert!(deadline.duration_since(started) >= Duration::from_secs(15));
     assert!(app.expire_leader(deadline));
     assert!(app.leader_deadline.is_none());
     assert_eq!(app.status, status, "expiry preserves unrelated status");
@@ -676,6 +678,27 @@ fn leader_expires_and_the_next_key_is_routed_normally() {
 
     app.key(key('i'));
     assert_eq!(app.focus, Focus::Input);
+}
+
+#[test]
+fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
+    {
+        let mut app = app();
+        app.key(key(' '));
+        assert!(screen(&mut app, 80, 24).contains("Leader"));
+        app.key(key('r'));
+        assert!(app.leader_deadline.is_none());
+        assert!(!screen(&mut app, 80, 24).contains("Leader"));
+        assert_eq!(app.focus, Focus::Inbox);
+    }
+
+    let mut invalid_app = app();
+    invalid_app.key(key(' '));
+    assert!(screen(&mut invalid_app, 80, 24).contains("Leader"));
+    invalid_app.key(key('z'));
+    assert!(invalid_app.leader_deadline.is_none());
+    assert!(!screen(&mut invalid_app, 80, 24).contains("Leader"));
+    assert_eq!(invalid_app.status, "Unknown leader key");
 }
 
 #[test]

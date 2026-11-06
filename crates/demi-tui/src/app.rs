@@ -41,7 +41,7 @@ use crate::worker::{
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
-const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

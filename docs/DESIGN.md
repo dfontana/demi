@@ -593,7 +593,7 @@ The current Pi surface is `dispatch(task,name?,cwd?,workspace?,base?,model?,thin
 | `i` | focus the input ready to type (an input left in Normal mode returns to Insert); `enter` sends (`auto`), `alt+enter` as follow-up |
 | `r` | focus inbox (narrow: `j`/`k` select, Enter opens detail, Esc returns; wide: `j`/`k` choose, Enter answers; `ctrl+x` cancels) |
 | `g` | jump to the director |
-| `space` | leader: a floating which-key pane lists `a` attach, `r` inbox, `s` park, `x` kill (`y` confirms; on a parked agent, marks it stopped), `R` resume, `ctrl+r` Resume all, `?` help; the pending prefix expires after 1 second, and Esc cancels it while still reaching the focused pane normally |
+| `space` | leader: a floating which-key pane lists `a` attach, `r` inbox, `s` park, `x` kill (`y` confirms; on a parked agent, marks it stopped), `R` resume, `ctrl+r` Resume all, `?` help; the pending prefix expires after 15 seconds, and any next key closes the overlay immediately (valid and invalid keys alike); Esc cancels it while still reaching the focused pane normally |
 | `ctrl+c` | interrupt the selected agent (§6 Interrupt) |
 | `ctrl+g` | edit the input in `$EDITOR` |
 | `?` / `q` | help overlay / quit from the agents pane (agents keep running) |
