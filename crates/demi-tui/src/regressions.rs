@@ -66,6 +66,16 @@ fn header_stats(agent: &AgentRow) -> String {
 }
 
 #[test]
+fn terminal_dispatch_leader_key_is_unbound() {
+    let mut app = app();
+    app.key(key(' '));
+    let action = app.key(key('d'));
+
+    assert_eq!(app.status, "Unknown leader key");
+    assert!(action.is_none());
+}
+
+#[test]
 fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() {
     for inbox in [false, true] {
         for (code, modifiers) in [
@@ -639,9 +649,54 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key(' '));
-    assert!(app.leader);
+    assert!(app.leader_deadline.is_some());
     app.key(key('r'));
     assert_eq!(app.focus, Focus::Inbox);
+}
+
+#[test]
+fn leader_expires_and_the_next_key_is_routed_normally() {
+    let mut app = app();
+    app.key(key(' '));
+    let deadline = app.leader_deadline.expect("leader starts a timer");
+    assert!(app.expire_leader(deadline));
+    assert!(app.leader_deadline.is_none());
+    assert!(app.status.is_empty(), "expired hint: {}", app.status);
+
+    app.key(key('i'));
+    assert_eq!(app.focus, Focus::Input);
+}
+
+#[test]
+fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
+    let mut app = app();
+    app.focus = Focus::Transcript;
+    app.narrow = true;
+    app.key(key(' '));
+    assert!(app.leader_deadline.is_some());
+
+    app.key(code(CrosstermKeyCode::Esc));
+
+    assert!(app.leader_deadline.is_none());
+    assert!(app.status.is_empty(), "cancelled hint: {}", app.status);
+    assert_eq!(
+        app.focus,
+        Focus::Tree,
+        "Escape still reaches transcript handler"
+    );
+}
+
+#[test]
+fn leader_sequence_succeeds_before_its_deadline() {
+    let mut app = app();
+    app.key(key(' '));
+    assert!(app.leader_deadline.is_some());
+
+    assert_eq!(
+        app.key(key('a')),
+        Some(HostAction::Attach("agent-a".into()))
+    );
+    assert!(app.leader_deadline.is_none());
 }
 
 #[test]

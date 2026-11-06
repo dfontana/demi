@@ -41,6 +41,9 @@ use crate::worker::{
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
+const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+const LEADER_HINT: &str =
+    "Leader: a attach · r inbox · s park · x kill · R resume · ctrl+r resume all · ? help";
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How soon a lost subscription is retried.
@@ -292,7 +295,7 @@ struct App {
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
     dirty: bool,
-    leader: bool,
+    leader_deadline: Option<Instant>,
     /// A kill waiting for `y`, and the prompt asking for it. Any other key,
     /// a click, a paste, or another status message cancels it.
     confirm_kill: Option<(AgentId, String)>,
@@ -398,7 +401,7 @@ impl Default for App {
             action: None,
             interrupt_during_attach: false,
             dirty: true,
-            leader: false,
+            leader_deadline: None,
             confirm_kill: None,
             help: false,
             help_scroll: 0,
@@ -580,7 +583,9 @@ impl App {
                 self.transcript.sync(self.model.entries());
                 self.dirty = true;
             }
-            self.dirty |= self.tick_spinner(Instant::now());
+            let now = Instant::now();
+            self.dirty |= self.expire_leader(now);
+            self.dirty |= self.tick_spinner(now);
             if self.dirty {
                 terminal
                     .draw(|frame| self.draw(frame))
@@ -1575,6 +1580,11 @@ impl App {
         let key = input_key(key)?;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
+        // Cancel the prefix before modal/focus routing, but let Esc continue to
+        // the same handler it would have reached without a pending leader.
+        if key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some() {
+            self.clear_leader();
+        }
         if self.kill_armed() {
             if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
                 let (id, _) = self.confirm_kill.take().expect("armed");
@@ -1662,8 +1672,8 @@ impl App {
             return None;
         }
 
-        if self.leader {
-            self.leader = false;
+        if self.leader_deadline.is_some() && !self.expire_leader(Instant::now()) {
+            self.clear_leader();
             return self.leader_key(key);
         }
 
@@ -1746,10 +1756,8 @@ impl App {
             CrosstermKeyCode::Tab => self.cycle_focus(),
             CrosstermKeyCode::BackTab => self.cycle_thinking(),
             CrosstermKeyCode::Char(' ') => {
-                self.leader = true;
-                self.status =
-                    "Leader: a attach · r inbox · s park · x kill · R resume · ctrl+r resume all · ? help"
-                        .into();
+                self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
+                self.status = LEADER_HINT.into();
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
@@ -1758,6 +1766,24 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn clear_leader(&mut self) {
+        self.leader_deadline = None;
+        if self.status == LEADER_HINT {
+            self.status.clear();
+        }
+    }
+
+    /// Expire a pending leader prefix. The event loop calls this while idle,
+    /// and key handling checks it too so the first post-timeout key is normal.
+    fn expire_leader(&mut self, now: Instant) -> bool {
+        if self.leader_deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear_leader();
+            true
+        } else {
+            false
+        }
     }
 
     fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
@@ -1807,15 +1833,10 @@ impl App {
                 self.open_inbox();
                 None
             }
-            CrosstermKeyCode::Char('d') => {
-                self.status = "Dispatch from the terminal: `demi dispatch`".into();
-                None
-            }
             CrosstermKeyCode::Char('?') => {
                 self.help = true;
                 None
             }
-            CrosstermKeyCode::Esc => None,
             _ => {
                 self.status = "Unknown leader key".into();
                 None
@@ -4157,7 +4178,6 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("ctrl+c", "interrupt agent"),
             ("space a", "attach to own TUI"),
             ("space r", "inbox"),
-            ("space d", "dispatch from terminal"),
             ("space s", "park agent"),
             ("space x", "kill agent (confirms)"),
             ("space R", "resume agent"),

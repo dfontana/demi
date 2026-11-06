@@ -593,7 +593,7 @@ The current Pi surface is `dispatch(task,name?,cwd?,workspace?,base?,model?,thin
 | `i` | focus the input; `enter` sends (`auto`), `alt+enter` as follow-up |
 | `r` | inbox (`j`/`k` choose, `enter` answers, `ctrl+x` cancels) |
 | `g` | jump to the director |
-| `space` | leader: `a` attach, `r` inbox, `d` (points to `demi dispatch`), `s` park, `x` kill (`y` confirms; on a parked agent, marks it stopped), `R` resume, `ctrl+r` Resume all, `?` help; the status line reports each result or refusal |
+| `space` | leader: `a` attach, `r` inbox, `s` park, `x` kill (`y` confirms; on a parked agent, marks it stopped), `R` resume, `ctrl+r` Resume all, `?` help; the pending prefix expires after 1 second, and Esc cancels it while still reaching the focused pane normally |
 | `ctrl+c` | interrupt the selected agent (§6 Interrupt) |
 | `ctrl+g` | edit the input in `$EDITOR` |
 | `?` / `q` | help overlay / quit from the agents pane (agents keep running) |
