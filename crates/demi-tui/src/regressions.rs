@@ -819,6 +819,51 @@ fn tree_column(rendered: &str, name: &str) -> (usize, usize) {
 }
 
 #[test]
+fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layouts() {
+    for (width, height) in [(120, 30), (60, 30)] {
+        let narrow = width < 92;
+        let mut app = app();
+        app.focus = Focus::Transcript;
+        app.connected = false;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        let pane_x = if narrow { 0 } else { (width / 3).clamp(25, 42) };
+        let pane_width = if narrow { width } else { width - pane_x };
+        let switcher_rows = if narrow { 1 } else { 0 };
+        let pane_y = switcher_rows;
+        let pane_height = height - 1 - switcher_rows;
+        let transcript_y = pane_y + 2;
+        let transcript_height = pane_height - 5; // header, input content and its two borders
+        assert_eq!(
+            app.transcript_inner,
+            Rect::new(pane_x + 1, transcript_y, pane_width - 2, transcript_height,),
+            "one-column side insets, with no top/bottom border rows ({width}x{height})"
+        );
+        assert_eq!(
+            app.input_rect.y,
+            app.transcript_inner.y + app.transcript_inner.height,
+            "no empty row between transcript and input"
+        );
+        assert_eq!(app.input_rect.height, 3, "the input frame remains");
+
+        let buffer = terminal.backend().buffer();
+        for y in app.transcript_inner.y..app.input_rect.y {
+            assert_eq!(buffer[(pane_x, y)].symbol(), " ", "left frame at row {y}");
+            assert_eq!(
+                buffer[(pane_x + pane_width - 1, y)].symbol(),
+                " ",
+                "right frame at row {y}"
+            );
+        }
+        let footer = (0..width)
+            .map(|x| buffer[(x, height - 1)].symbol())
+            .collect::<String>();
+        assert!(footer.contains("TRANSCRIPT"), "focus cue: {footer}");
+    }
+}
+
+#[test]
 fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
     for (width, height) in [(60, 30), (40, 20)] {
         let mut app = nested_app();
@@ -826,7 +871,7 @@ fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
         let tree = screen(&mut app, width, height);
         assert!(tree.lines().next().unwrap().contains("demi"), "{tree}");
         assert!(tree.contains("Agents"), "{width}x{height}: {tree}");
-        assert!(!tree.contains("Transcript"), "{width}x{height}: {tree}");
+        assert!(!tree.contains("TRANSCRIPT"), "{width}x{height}: {tree}");
         let (_, director) = tree_column(&tree, "director");
         let (_, worker) = tree_column(&tree, "worker-1");
         let (_, sub) = tree_column(&tree, "sub-1");
@@ -840,7 +885,7 @@ fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Transcript);
         let transcript = screen(&mut app, width, height);
-        assert!(transcript.contains("Transcript"), "{transcript}");
+        assert!(transcript.contains("TRANSCRIPT"), "{transcript}");
         assert!(!transcript.contains("Agents"), "{transcript}");
         assert_eq!(
             app.tree_rect,
@@ -851,13 +896,67 @@ fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Input);
         let input = screen(&mut app, width, height);
-        assert!(input.contains("Transcript"), "{input}");
+        assert!(input.contains("INPUT"), "focus cue: {input}");
+        assert!(
+            app.transcript_inner.height > 0,
+            "the transcript stays visible"
+        );
         // Insert mode keeps Tab for the editor; Esc enters Normal mode,
         // where Tab cycles on to the tree.
         app.key(code(CrosstermKeyCode::Esc));
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Tree);
         assert!(screen(&mut app, width, height).contains("Agents"));
+    }
+}
+
+#[test]
+fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
+    use demi_render::model::{Item, ItemBody, Tool, ToolKind, ToolStatus};
+
+    for (width, height) in [(120, 16), (60, 16)] {
+        let mut app = app();
+        app.focus = Focus::Transcript;
+        app.transcript = TranscriptView::new(
+            (0..40)
+                .map(|id| Item {
+                    id,
+                    rev: 0,
+                    body: ItemBody::Tool(Tool {
+                        name: "bash".into(),
+                        kind: ToolKind::Execute,
+                        params: format!("command-{id}"),
+                        status: ToolStatus::Done,
+                        output: vec![],
+                        summary: Some(format!("done-{id}")),
+                    }),
+                })
+                .collect(),
+        );
+        screen(&mut app, width, height);
+        let bottom = app.previous_transcript_max;
+        assert!(bottom > 3, "fixture should scroll at {width}x{height}");
+        let top = app.transcript_inner.y;
+        let gutter_x = app.transcript_inner.x - 1;
+        let content_x = app.transcript_inner.x;
+        app.mouse(MouseEventKind::ScrollUp, gutter_x, top);
+        assert_eq!(app.transcript.scroll, bottom, "gutter is not the viewport");
+        app.mouse(MouseEventKind::ScrollUp, content_x, top);
+        assert_eq!(app.transcript.scroll, bottom - 3, "content wheel scrolls");
+
+        let first_visible = app.transcript.scroll as u64;
+        app.mouse(
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            content_x,
+            top,
+        );
+        assert_eq!(app.focus, Focus::Transcript);
+        assert_eq!(app.transcript.focused, Some(first_visible));
+        assert!(app.transcript.expanded.contains(&first_visible));
+        app.key(key('.'));
+        assert_eq!(app.transcript.focused, Some(first_visible + 1));
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(app.transcript.expanded.contains(&(first_visible + 1)));
     }
 }
 
@@ -884,7 +983,7 @@ fn narrow_tree_selects_folds_and_opens_the_transcript() {
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.focus, Focus::Transcript);
     let shown = screen(&mut app, 40, 20);
-    assert!(shown.contains("Transcript"), "{shown}");
+    assert!(shown.contains("TRANSCRIPT"), "focus cue: {shown}");
     assert!(
         shown.contains("worker-1"),
         "the switcher, not folded: {shown}"
@@ -926,7 +1025,7 @@ fn narrow_clicks_hit_the_rows_drawn() {
     assert_eq!(app.selected, Some("sub-1".into()));
     assert_eq!(app.focus, Focus::Transcript);
     let rendered = screen(&mut app, 60, 30);
-    assert!(rendered.contains("Transcript"), "{rendered}");
+    assert!(rendered.contains("TRANSCRIPT"), "focus cue: {rendered}");
     assert_eq!(app.tree_rect, Rect::default());
     app.key(code(CrosstermKeyCode::Esc));
     let rendered = screen(&mut app, 60, 30);
@@ -957,7 +1056,11 @@ fn narrow_clicks_hit_the_rows_drawn() {
     );
     assert_eq!(app.focus, Focus::Input);
     let rendered = screen(&mut app, 60, 30);
-    assert!(rendered.contains("Transcript"), "{rendered}");
+    assert!(rendered.contains("INPUT"), "focus cue: {rendered}");
+    assert!(
+        app.transcript_inner.height > 0,
+        "the transcript stays visible"
+    );
     // The switcher row still picks an agent without changing the pane.
     let line = rendered.lines().next().unwrap().to_owned();
     let column = line[..line.find("director").unwrap()].chars().count() as u16;
@@ -1060,6 +1163,37 @@ fn a_short_narrow_terminal_keeps_tree_rows_and_the_input() {
     }
     let rendered = screen(&mut app, 60, 12);
     assert!(rendered.contains("solo"), "{rendered}");
+}
+
+#[test]
+fn slash_popup_stays_between_the_transcript_and_input_in_both_layouts() {
+    let many = commands(&[
+        ("compact", "compact"),
+        ("copy", "copy"),
+        ("model", "model"),
+        ("thinking", "thinking"),
+        ("session", "session"),
+        ("export", "export"),
+        ("name", "name"),
+        ("write", "prompt"),
+    ]);
+    for (width, height) in [(120, 12), (60, 12)] {
+        let mut app = slash_app();
+        app.commands.insert("agent-a".into(), many.clone());
+        app.key(key('/'));
+        screen(&mut app, width, height);
+        let (popup, _) = app.slash_popup.expect("slash popup drawn");
+        assert!(
+            popup.y >= app.transcript_inner.y,
+            "popup must not cover the agent header: {popup:?}, transcript {:?}",
+            app.transcript_inner
+        );
+        assert_eq!(
+            popup.y + popup.height,
+            app.input_rect.y,
+            "popup ends at the input boundary"
+        );
+    }
 }
 
 #[test]

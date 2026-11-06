@@ -3074,7 +3074,7 @@ impl App {
             || self.status.clone(),
             |glyph| format!("{glyph} {}", self.status),
         );
-        if self.connected {
+        if self.connected || self.focus == Focus::Transcript {
             footer_line += &format!("  ·  {}", self.focus_label());
         }
         let typing = match self.focus {
@@ -3374,9 +3374,7 @@ impl App {
             }
         };
         // Cover only the transcript, never the agent header above it.
-        let room = input
-            .y
-            .saturating_sub(self.transcript_inner.y.saturating_sub(1));
+        let room = input.y.saturating_sub(self.transcript_inner.y);
         let height = (lines.len() as u16 + 2).min(room);
         if height < 3 {
             return;
@@ -3474,16 +3472,13 @@ impl App {
     }
 
     fn draw_transcript(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let focused = self.focus == Focus::Transcript;
-        let block = Block::default()
-            .title(" Transcript · ,/. row · enter expand ")
-            .borders(Borders::ALL)
-            .border_style(if focused {
-                Style::default().fg(Color::Cyan)
-            } else {
-                MUTED
-            });
-        let inner = block.inner(area);
+        // Keep a one-cell gutter on either side without spending rows on a frame.
+        let inner = Rect::new(
+            area.x.saturating_add(1),
+            area.y,
+            area.width.saturating_sub(2),
+            area.height,
+        );
         self.transcript_inner = inner;
         let height = inner.height as usize;
         let was_at_bottom = self.transcript.scroll >= self.previous_transcript_max;
@@ -3496,7 +3491,7 @@ impl App {
         }
         self.previous_transcript_max = max_scroll;
         let visible = self.transcript.visible(height).to_vec();
-        frame.render_widget(Paragraph::new(Text::from(visible)).block(block), area);
+        frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     }
 
     fn draw_picker(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
