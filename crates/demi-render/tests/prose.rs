@@ -99,9 +99,11 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     assert!(view.click(0));
     let expanded = view.layout(80).to_vec();
     assert!(!plain(&expanded).contains("**"));
-    assert!(bold(&expanded[1..], "Plan"));
+    // Expanded, the body replaces the one-row gist: its opening shows once.
+    assert_eq!(plain(&expanded).matches("Plan for").count(), 1);
+    assert!(bold(&expanded, "Plan"));
     assert!(plain(&expanded).contains("inspect"));
-    for span in expanded.iter().skip(1).flat_map(|row| &row.spans) {
+    for span in expanded.iter().flat_map(|row| &row.spans) {
         if !span.content.trim().is_empty() {
             let style = span.style;
             assert_eq!(style.fg, Some(Color::Indexed(248)), "{style:?}");

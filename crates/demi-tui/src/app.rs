@@ -31,7 +31,7 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde_json::{Value, json};
 
 use crate::files::{self, AtToken, Entry, Query, Source};
@@ -1246,6 +1246,15 @@ impl App {
                     self.inbox_editor.clear();
                     self.inbox_revision += 1;
                 }
+                // Answering the last open request returns to where the owner
+                // came from rather than leaving them on an empty inbox.
+                if result.is_ok()
+                    && self.focus == Focus::Inbox
+                    && self.requests.iter().all(|r| r.id == id)
+                {
+                    self.focus = self.prior_focus;
+                    self.inbox_detail_open = false;
+                }
                 self.report(result.map(|()| "Inbox response accepted".into()));
             }
             Completion::Dequeued { id, result } => {
@@ -1720,14 +1729,16 @@ impl App {
             return None;
         }
 
-        if self.focus == Focus::Inbox {
-            self.inbox_key(key, worker);
-            return None;
-        }
-
+        // A pending leader takes the next key in every pane, the inbox
+        // included, so `space x` can never reach an inbox form as `x`.
         if self.leader_deadline.is_some() && !self.expire_leader(Instant::now()) {
             self.clear_leader();
             return self.leader_key(key);
+        }
+
+        if self.focus == Focus::Inbox {
+            self.inbox_key(key, worker);
+            return None;
         }
 
         if self.focus != Focus::Input && self.shared_key(key) {
@@ -1812,7 +1823,7 @@ impl App {
                 self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
             }
             CrosstermKeyCode::Char('?') => self.help = true,
-            CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
+            CrosstermKeyCode::Char('i') => self.focus_input(),
             CrosstermKeyCode::Char('r') if self.focus != Focus::Inbox => self.open_inbox(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
             _ => return false,
@@ -1981,7 +1992,7 @@ impl App {
                 self.transcript.focus_step(false, h);
             }
             CrosstermKeyCode::Enter => self.transcript.toggle_focused(),
-            CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
+            CrosstermKeyCode::Char('i') => self.focus_input(),
             // Narrow terminals hide the tree behind the transcript.
             CrosstermKeyCode::Esc if self.narrow => self.focus = Focus::Tree,
             _ => {}
@@ -2488,13 +2499,35 @@ impl App {
         self.transcript.scroll = self.transcript.scroll.saturating_sub(rows);
     }
 
+    /// Tab: tree → transcript → inbox → input. The inbox is skipped while it
+    /// has no requests; entering it remembers the pane Esc returns to.
     fn cycle_focus(&mut self) {
         self.focus = match self.focus {
             Focus::Tree => Focus::Transcript,
-            Focus::Transcript => Focus::Inbox,
+            Focus::Transcript if self.requests.is_empty() => Focus::Input,
+            Focus::Transcript => {
+                self.prior_focus = Focus::Transcript;
+                self.inbox_detail_open = false;
+                self.clamp_inbox();
+                Focus::Inbox
+            }
             Focus::Inbox => Focus::Input,
             Focus::Input => Focus::Tree,
         };
+    }
+
+    /// Focus the input ready to type, as `i` promises: an input left in
+    /// Normal or Select mode is put back in Insert, as Helix's `i` would.
+    fn focus_input(&mut self) {
+        self.focus = Focus::Input;
+        if self.editor.mode() != demi_editor::Mode::Insert
+            && let Some(key) = editor_key(KeyEvent::new(
+                CrosstermKeyCode::Char('i'),
+                KeyModifiers::NONE,
+            ))
+        {
+            self.editor.handle_key(key);
+        }
     }
 
     /// Up on an empty input recalls the last message sent to this agent;
@@ -3227,11 +3260,20 @@ impl App {
             }
             _ => false,
         };
+        // Hints follow the status; with no status they lead, without a
+        // dangling separator.
+        let mut hints = Vec::new();
         if !typing {
-            footer_line += "  ·  ? help";
+            hints.push("? help");
         }
         if self.focus == Focus::Tree {
-            footer_line += " · q quit";
+            hints.push("q quit");
+        }
+        if !hints.is_empty() {
+            if !footer_line.trim().is_empty() {
+                footer_line += "  ·  ";
+            }
+            footer_line += &hints.join(" · ");
         }
         frame.render_widget(Paragraph::new(footer_line).style(MUTED), footer);
         if self.help {
@@ -3281,12 +3323,7 @@ impl App {
                     HarnessId::Claude => "Claude".to_owned(),
                     HarnessId::Acp(name) => format!("ACP:{name}"),
                 };
-                Line::from(format!(
-                    "{harness} · {} · {}",
-                    agent.model.as_deref().unwrap_or("—"),
-                    agent.thinking.as_deref().unwrap_or("—")
-                ))
-                .dim()
+                Line::from(format!("{harness} · {}", model_label(agent))).dim()
             },
         );
         frame.render_widget(Paragraph::new(vec![first, second]), area);
@@ -3566,8 +3603,7 @@ impl App {
             HarnessId::Claude => "Claude".to_owned(),
             HarnessId::Acp(name) => format!("ACP:{name}"),
         };
-        let model = agent.model.as_deref().unwrap_or("model —");
-        let thinking = agent.thinking.as_deref().unwrap_or("—");
+        let model = model_label(agent);
         let workspace = match (&agent.workspace_id, &agent.jj_workspace) {
             (Some(_), Some(jj)) => format!("ws:{jj}@"),
             (Some(w), None) => format!("ws:{w}"),
@@ -3589,7 +3625,7 @@ impl App {
                 format!("{} ", agent.name),
                 Style::default().fg(Color::Cyan).bold(),
             ),
-            Span::raw(format!("{harness} · {model} · {thinking}{place}")),
+            Span::raw(format!("{harness} · {model}{place}")),
         ]);
         // Cache counters remain in usage telemetry; omit them here so the
         // worker's diff and workspace warnings are not crowded off this row.
@@ -3699,13 +3735,8 @@ impl App {
                 self.requests.len()
             )
         } else if self.narrow {
-            let cancel = if self.inbox_editor_active() {
-                "ctrl+x cancel"
-            } else {
-                "x cancel"
-            };
             format!(
-                " Request {}/{} · Enter answer · {cancel} · Esc list ",
+                " Request {}/{} · Esc list ",
                 self.inbox_index.saturating_add(1).min(self.requests.len()),
                 self.requests.len()
             )
@@ -3845,7 +3876,7 @@ impl App {
         if let Some(hint) = &form.hint {
             detail_lines.extend(hint.lines().map(|l| Line::from(l.to_owned()).dim()));
         }
-        detail_lines.push(Line::from("PgUp/PgDn scroll prompt · ctrl+x cancel").dim());
+        detail_lines.push(Line::from("PgUp/PgDn scroll prompt").dim());
         let prompt_rows: Vec<_> = detail_lines
             .into_iter()
             .flat_map(|line| demi_render::wrap::wrap_line(line, content[0].width as usize))
@@ -3865,7 +3896,14 @@ impl App {
             ),
             content[0],
         );
-        frame.render_widget(Paragraph::new(self.status.clone()).style(MUTED), content[1]);
+        // How to answer this form; ctrl+x cancels every kind (the status
+        // stays in the footer).
+        let hint = if form.is_text {
+            "enter submit · ctrl+x cancel"
+        } else {
+            "j/k choose · enter answer · ctrl+x cancel"
+        };
+        frame.render_widget(Paragraph::new(hint).style(MUTED), content[1]);
         if form.is_text {
             self.inbox_editor
                 .set_viewport_width(content[2].width.saturating_sub(3) as usize);
@@ -3920,6 +3958,16 @@ impl App {
                 choices_area,
             );
         }
+    }
+}
+
+/// The model and thinking level in Pi's own `--model` notation,
+/// `provider/id:<thinking>`, so a bare level never reads as something else.
+fn model_label(agent: &AgentRow) -> String {
+    let model = agent.model.as_deref().unwrap_or("default model");
+    match agent.thinking.as_deref() {
+        Some(thinking) => format!("{model}:{thinking}"),
+        None => model.to_owned(),
     }
 }
 
@@ -4484,10 +4532,42 @@ fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
 /// Draws the help overlay and returns the scroll it used: two columns when
 /// they fit, otherwise one column that j/k scroll.
 fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
-    let height = 24.min(area.height);
-    let width = 90.min(area.width);
-    if width < 70 {
-        let modal = Rect::new(area.x, area.y, width, area.height);
+    // Two columns sized to their entries when they fit the terminal;
+    // otherwise one scrolling column, so no entry is ever clipped.
+    let mut lines = [Vec::new(), Vec::new()];
+    for (i, (section, keys)) in HELP.iter().enumerate() {
+        // Anywhere, Agents and Transcript left; Message and Inbox right.
+        let column = usize::from(i >= 3);
+        lines[column].push(Line::from(*section).bold());
+        for (key, what) in *keys {
+            lines[column].push(Line::from(vec![
+                Span::styled(format!("  {key}  "), Style::default().fg(Color::Cyan)),
+                Span::raw(*what),
+            ]));
+        }
+    }
+    let column_width = |lines: &[Line<'_>]| lines.iter().map(Line::width).max().unwrap_or(0);
+    let mut widths = [column_width(&lines[0]), column_width(&lines[1])];
+    // Borders plus one column of gap between the two columns. When the
+    // columns don't fit side by side, each takes half and wraps.
+    if widths[0] + widths[1] + 3 > area.width as usize {
+        let half = (area.width as usize).saturating_sub(3) / 2;
+        widths = [half, half];
+        for (column, width) in lines.iter_mut().zip(widths) {
+            *column = std::mem::take(column)
+                .into_iter()
+                .flat_map(|line| {
+                    // A wrapped description continues under itself.
+                    let indent = (line.spans.len() > 1).then(|| line.spans[0].width());
+                    demi_render::wrap::wrap_line_indent(line, width.max(1), indent)
+                })
+                .collect();
+        }
+    }
+    let width = widths[0] + widths[1] + 3;
+    let height = lines[0].len().max(lines[1].len()) + 2;
+    if width > area.width as usize || height > area.height as usize {
+        let modal = Rect::new(area.x, area.y, area.width, area.height);
         let block = Block::bordered().title(" Keys · j/k scroll · esc closes ");
         let inner = block.inner(modal);
         let mut lines = Vec::new();
@@ -4507,11 +4587,15 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
         let scroll = scroll.min((lines.len() as u16).saturating_sub(inner.height));
         frame.render_widget(Clear, modal);
         frame.render_widget(
-            Paragraph::new(lines).block(block).scroll((scroll, 0)),
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
             modal,
         );
         return scroll;
     }
+    let (width, height) = (width as u16, height as u16);
     let modal = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -4524,19 +4608,11 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
     frame.render_widget(block, modal);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([
+            Constraint::Length(widths[0] as u16 + 1),
+            Constraint::Length(widths[1] as u16),
+        ])
         .split(inner);
-    let mut lines = [Vec::new(), Vec::new()];
-    for (i, (section, keys)) in HELP.iter().enumerate() {
-        let column = usize::from(i >= 2);
-        lines[column].push(Line::from(*section).bold());
-        for (key, what) in *keys {
-            lines[column].push(Line::from(vec![
-                Span::styled(format!("  {key}  "), Style::default().fg(Color::Cyan)),
-                Span::raw(*what),
-            ]));
-        }
-    }
     for (area, lines) in columns.iter().zip(lines) {
         frame.render_widget(Paragraph::new(lines), *area);
     }

@@ -634,7 +634,9 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
         rows.contains("\n  first, then edit the loop bound."),
         "{rows}"
     );
-    assert_eq!(v.hit(3), Some(Hit::Tool(2)));
+    // The body replaces the one-row gist, so the opening shows once.
+    assert_eq!(rows.matches("The user mentions").count(), 1, "{rows}");
+    assert_eq!(v.hit(2), Some(Hit::Tool(2)));
     assert!(v.click(1));
     assert!(!v.expanded.contains(&2));
     let redacted = demi_render::tool::thinking_lines("secret", true, 30, true, false);

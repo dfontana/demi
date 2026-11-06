@@ -279,15 +279,43 @@ fn parse_director(raw: RawDirector) -> Result<Director> {
                 "director.exclude_tools: invalid tool name `{name}`"
             ));
         }
-        if demi_adapters::pi::DEMI_BRIDGE_TOOL_NAMES.contains(&name.as_str()) {
-            return Err(format!(
-                "director.exclude_tools: `{name}` is one of Demi's own tools"
-            ));
+        // Pi treats `*` as a wildcard, so a pattern is refused when it would
+        // remove one of Demi's own tools.
+        if let Some(tool) = demi_adapters::pi::DEMI_BRIDGE_TOOL_NAMES
+            .iter()
+            .find(|tool| tool_pattern_matches(name, tool))
+        {
+            return Err(if name == tool {
+                format!("director.exclude_tools: `{name}` is one of Demi's own tools")
+            } else {
+                format!("director.exclude_tools: `{name}` would also remove Demi's `{tool}` tool")
+            });
         }
     }
     Ok(Director {
         exclude_tools: raw.exclude_tools,
     })
+}
+
+/// Pi's `--exclude-tools` matching: an exact name, or a pattern in which
+/// each `*` matches any run of characters (Pi 1.4.0 `toolPatternRegExp`).
+fn tool_pattern_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
 }
 
 pub fn read_logs(path: &Path) -> Result<Logs> {
@@ -712,10 +740,31 @@ mod tests {
             "[director]\nexclude_tools = ['a,b']\n",
             "[director]\nexclude_tools = ['']\n",
             "[director]\ntools = 'read'\n",
+            // Pi wildcards that would also remove Demi's tools.
+            "[director]\nexclude_tools = ['*']\n",
+            "[director]\nexclude_tools = ['d*']\n",
+            "[director]\nexclude_tools = ['*swe*']\n",
         ] {
             std::fs::write(&path, bad).unwrap();
             assert!(read_settings(&path).is_err(), "{bad}");
         }
+        std::fs::write(&path, "[director]\nexclude_tools = ['sub*', 'mcp__*']\n").unwrap();
+        assert_eq!(
+            read_settings(&path).unwrap().director.exclude_tools,
+            ["sub*", "mcp__*"]
+        );
+    }
+
+    #[test]
+    fn tool_patterns_match_as_pi_does() {
+        assert!(tool_pattern_matches("dispatch", "dispatch"));
+        assert!(!tool_pattern_matches("dispatch", "dispatcher"));
+        assert!(tool_pattern_matches("*", "wait"));
+        assert!(tool_pattern_matches("d*", "dispatch"));
+        assert!(tool_pattern_matches("*ch", "dispatch"));
+        assert!(tool_pattern_matches("d*s*h", "dispatch"));
+        assert!(!tool_pattern_matches("a*a", "a"));
+        assert!(!tool_pattern_matches("sub*", "dispatch"));
     }
 
     #[test]

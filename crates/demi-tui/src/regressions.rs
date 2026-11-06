@@ -874,6 +874,8 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
     for (width, height) in [(60, 30), (40, 20)] {
         let mut app = nested_app();
+        // Tab visits the inbox only while it has requests.
+        app.requests = vec![request("A", "worker-1", json!({"type":"boolean"}))];
         app.focus = Focus::Tree;
         let tree = screen(&mut app, width, height);
         assert!(tree.lines().next().unwrap().contains("demi"), "{tree}");
@@ -1128,7 +1130,7 @@ fn narrow_header_has_two_compact_rows_and_a_count_free_mail_indicator() {
         "{empty}"
     );
     assert!(
-        empty.lines().nth(1).unwrap().contains("Pi · — · —"),
+        empty.lines().nth(1).unwrap().contains("Pi · default model"),
         "{empty}"
     );
     assert!(!empty.lines().nth(1).unwrap().contains("idle"), "{empty}");
@@ -1259,8 +1261,108 @@ fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
     app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(
         app.focus,
-        Focus::Tree,
-        "Esc returns to the pane that opened it"
+        Focus::Transcript,
+        "Esc returns to the pane Tab entered it from, not where `r` was last pressed"
+    );
+}
+
+#[test]
+fn tab_skips_an_empty_inbox() {
+    let mut app = app();
+    app.focus = Focus::Transcript;
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Input, "no requests: transcript → input");
+    app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.focus = Focus::Transcript;
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Inbox);
+}
+
+#[test]
+fn answering_the_last_request_returns_to_the_prior_pane() {
+    let mut app = app();
+    app.requests = vec![
+        request("A", "agent-a", json!({"type":"boolean"})),
+        request("B", "agent-b", json!({"type":"boolean"})),
+    ];
+    app.focus = Focus::Transcript;
+    app.key(key('r'));
+    let revision = app.inbox_revision;
+    app.complete(Completion::Responded {
+        id: "A".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert_eq!(app.focus, Focus::Inbox, "another request is still open");
+    app.requests.retain(|r| r.id != "A".into());
+    app.complete(Completion::Responded {
+        id: "B".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert_eq!(app.focus, Focus::Transcript);
+}
+
+#[test]
+fn space_x_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
+    let mut app = app();
+    app.requests = vec![request(
+        "A",
+        "agent-a",
+        json!({"type":"string","enum":["red","blue"]}),
+    )];
+    app.key(key('r'));
+    app.key(key(' '));
+    assert!(app.leader_deadline.is_some(), "space starts the leader");
+    app.key(key('x'));
+    assert!(app.pending.is_none(), "x must not decline the request");
+    assert!(
+        app.confirm_kill.is_some(),
+        "space x arms the kill confirmation"
+    );
+}
+
+#[test]
+fn i_puts_an_input_left_in_normal_mode_back_in_insert() {
+    let mut app = app();
+    app.key(key('i'));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+    app.focus = Focus::Tree;
+    app.key(key('i'));
+    assert_eq!(app.focus, Focus::Input);
+    for c in "abc".chars() {
+        app.key(key(c));
+    }
+    assert_eq!(
+        app.editor.text(),
+        "abc",
+        "no character is taken as a command"
+    );
+}
+
+#[test]
+fn footer_has_no_leading_separator_without_a_status() {
+    let mut app = app();
+    app.focus = Focus::Tree;
+    app.status.clear();
+    let rendered = screen(&mut app, 100, 20);
+    let footer = rendered.lines().last().unwrap().trim_start();
+    assert!(footer.starts_with("? help · q quit"), "{footer:?}");
+}
+
+#[test]
+fn wide_help_shows_every_entry_whole() {
+    let mut app = app();
+    app.help = true;
+    let rendered = screen(&mut app, 160, 40);
+    assert!(
+        rendered.contains("slash commands: ↑/↓ choose, tab complete"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("tab/enter insert, esc close"),
+        "{rendered}"
     );
 }
 
@@ -2684,7 +2786,11 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
                 .draw(|frame| app.draw_transcript(frame, frame.area()))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            assert!(buffer.content().iter().any(|cell| cell.symbol() == "…"));
+            // Collapsed, the clipped gist ends in an ellipsis; expanded, the
+            // body wraps instead.
+            if !expanded {
+                assert!(buffer.content().iter().any(|cell| cell.symbol() == "…"));
+            }
             for cell in buffer
                 .content()
                 .iter()
@@ -3052,7 +3158,7 @@ fn agent_header_shows_the_thinking_level_without_a_label() {
         agent.role = role;
         let first = &header_lines(&agent, 120)[0];
         assert!(
-            first.contains("scout Pi · openai-codex/gpt-6-luna · xhigh"),
+            first.contains("scout Pi · openai-codex/gpt-6-luna:xhigh"),
             "{first}"
         );
         assert!(!first.contains("thinking"), "{first}");
@@ -3062,7 +3168,7 @@ fn agent_header_shows_the_thinking_level_without_a_label() {
         );
     }
     agent.thinking = None;
-    assert!(header_lines(&agent, 120)[0].ends_with("gpt-6-luna · —"));
+    assert!(header_lines(&agent, 120)[0].ends_with("gpt-6-luna"));
 }
 
 #[test]
@@ -3119,7 +3225,7 @@ fn director_header_omits_cwd_workspace_and_diff() {
     app.agents[0].model = Some("anthropic/claude-x".into());
     app.agents[0].thinking = Some("high".into());
     let rendered = screen(&mut app, 160, 30);
-    assert!(rendered.contains("anthropic/claude-x · high"), "{rendered}");
+    assert!(rendered.contains("anthropic/claude-x:high"), "{rendered}");
     assert!(!rendered.contains("share/demi/director"), "{rendered}");
     assert!(!rendered.contains("diff"), "{rendered}");
     assert!(!rendered.contains("shared ·"), "{rendered}");

@@ -398,6 +398,9 @@ fn start(paths: &Paths) -> Result<Client> {
         .mode(0o600)
         .open(&log_path)
         .map_err(ctx("demid.log"))?;
+    // A startup failure reports only what this daemon wrote, not the
+    // errors of earlier failed starts above it in the same log.
+    let log_start = log.metadata().map_or(0, |m| m.len());
     let exe = std::env::current_exe().map_err(ctx("current exe"))?;
     let mut child = Command::new(exe)
         .arg("daemon")
@@ -406,7 +409,7 @@ fn start(paths: &Paths) -> Result<Client> {
         .stderr(log)
         .spawn()
         .map_err(ctx("start demid"))?;
-    wait_for_daemon(paths, &mut child, &log_path, START_WAIT)
+    wait_for_daemon(paths, &mut child, &log_path, log_start, START_WAIT)
 }
 
 fn acquire_start_lock(paths: &Paths, mut file: File, timeout: Duration) -> Result<StartLock> {
@@ -442,6 +445,7 @@ fn wait_for_daemon(
     paths: &Paths,
     child: &mut Child,
     log_path: &std::path::Path,
+    log_start: u64,
     timeout: Duration,
 ) -> Result<Client> {
     let deadline = Instant::now() + timeout;
@@ -469,7 +473,7 @@ fn wait_for_daemon(
             if let Ok(client) = Client::open(paths) {
                 return Ok(client);
             }
-            return Err(startup_exit_error(status, log_path));
+            return Err(startup_exit_error(status, log_path, log_start));
         }
 
         if Instant::now() >= deadline {
@@ -520,8 +524,16 @@ fn stop_child(child: &mut Child) {
     }
 }
 
-fn startup_exit_error(status: std::process::ExitStatus, log_path: &std::path::Path) -> String {
-    let tail = fs::read_to_string(log_path).unwrap_or_default();
+fn startup_exit_error(
+    status: std::process::ExitStatus,
+    log_path: &std::path::Path,
+    log_start: u64,
+) -> String {
+    let log = fs::read(log_path).unwrap_or_default();
+    let start = usize::try_from(log_start)
+        .unwrap_or(usize::MAX)
+        .min(log.len());
+    let tail = String::from_utf8_lossy(&log[start..]);
     let tail: Vec<&str> = tail.lines().rev().take(5).collect();
     format!(
         "demid exited ({status}): {}",
@@ -780,6 +792,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_error_shows_only_this_start_s_log_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("demid.log");
+        fs::write(&log, "error: an older bad config\n").unwrap();
+        let start = fs::metadata(&log).unwrap().len();
+        fs::write(
+            &log,
+            "error: an older bad config\nerror: `result` is one of Demi's own tools\n",
+        )
+        .unwrap();
+        let status = Command::new("sh").args(["-c", "exit 1"]).status().unwrap();
+        let error = startup_exit_error(status, &log, start);
+        assert!(
+            error.contains("`result` is one of Demi's own tools"),
+            "{error}"
+        );
+        assert!(!error.contains("older bad config"), "{error}");
+    }
+
+    #[test]
     fn timed_out_startup_kills_and_reaps_its_child() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = paths(&tmp);
@@ -796,6 +828,7 @@ mod tests {
             &paths,
             &mut child,
             &tmp.path().join("demid.log"),
+            0,
             TEST_TIMEOUT,
         ) {
             Ok(_) => panic!("unexpected daemon startup"),
@@ -827,8 +860,14 @@ mod tests {
             .spawn()
             .unwrap();
 
-        let client =
-            wait_for_daemon(&paths, &mut child, &PathBuf::from("unused"), TEST_TIMEOUT).unwrap();
+        let client = wait_for_daemon(
+            &paths,
+            &mut child,
+            &PathBuf::from("unused"),
+            0,
+            TEST_TIMEOUT,
+        )
+        .unwrap();
         drop(client);
         accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         daemon.join().unwrap();

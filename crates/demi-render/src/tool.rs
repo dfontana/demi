@@ -185,7 +185,7 @@ pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// A thinking block as a tool-style row with a compact first-words header and full expanded body.
+/// A thinking block: collapsed, one compact first-words row; expanded, the full body.
 pub fn thinking_lines(
     text: &str,
     redacted: bool,
@@ -206,28 +206,34 @@ pub fn thinking_lines(
             s
         })
         .collect::<Vec<_>>();
+    if expanded {
+        // The whole body replaces the one-row gist, so its opening isn't
+        // shown twice; its first row is the row to focus and click.
+        let indent = width.saturating_sub(1).min(2);
+        let mut body: Vec<Line<'static>> = crate::markdown(text, width - indent)
+            .into_iter()
+            .map(|mut l| {
+                l.style = l.style.patch(style);
+                for span in &mut l.spans {
+                    span.style = span.style.patch(style);
+                }
+                l.spans.insert(0, Span::raw(" ".repeat(indent)));
+                l
+            })
+            .collect();
+        if let Some(first) = body.first_mut() {
+            if focused {
+                first.style = first.style.reversed();
+            }
+            return body;
+        }
+    }
     // Style the line too, so a truncation ellipsis inherits the thinking treatment.
     let mut head = truncate(Line::from(spans), width).style(style);
     if focused {
         head.style = head.style.reversed();
     }
-    let mut v = vec![head];
-    if expanded {
-        let indent = width.saturating_sub(1).min(2);
-        v.extend(
-            crate::markdown(text, width - indent)
-                .into_iter()
-                .map(|mut l| {
-                    l.style = l.style.patch(style);
-                    for span in &mut l.spans {
-                        span.style = span.style.patch(style);
-                    }
-                    l.spans.insert(0, Span::raw(" ".repeat(indent)));
-                    l
-                }),
-        );
-    }
-    v
+    vec![head]
 }
 
 pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
