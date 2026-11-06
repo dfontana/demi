@@ -2361,18 +2361,20 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let worker = header_stats(&app.agents[0]);
     assert!(
-        worker.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · cache r500 w0 hit4%"),
+        worker.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · r500 w0 hit4%"),
         "{worker}"
     );
+    assert!(!worker.contains("cache"), "{worker}");
     assert!(!worker.contains("ctx "), "{worker}");
     assert!(!worker.contains("cost "), "{worker}");
 
     app.agents[0].role = Role::Director;
     let director = header_stats(&app.agents[0]);
     assert!(
-        director.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · cache r500 w0 hit4%"),
+        director.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · r500 w0 hit4%"),
         "{director}"
     );
+    assert!(!director.contains("cache"), "{director}");
     assert!(!director.contains("diff"), "{director}");
 
     app.agents[0].usage = serde_json::from_value(json!({
@@ -2381,7 +2383,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let missing_context_and_cost = header_stats(&app.agents[0]);
     assert!(
-        missing_context_and_cost.contains("idle · — · — · ↓0 ↑0 · cache r0 w0 hit—"),
+        missing_context_and_cost.contains("idle · — · — · ↓0 ↑0 · r0 w0 hit—"),
         "{missing_context_and_cost}"
     );
     assert!(
@@ -2396,9 +2398,10 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].usage = None;
     let missing_usage = header_stats(&app.agents[0]);
     assert!(
-        missing_usage.contains("idle · — · — · tokens — · cache —"),
+        missing_usage.contains("idle · — · — · tokens — · —"),
         "{missing_usage}"
     );
+    assert!(!missing_usage.contains("cache"), "{missing_usage}");
 }
 
 #[test]

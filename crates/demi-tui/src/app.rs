@@ -3384,10 +3384,10 @@ impl App {
             |u| format!("↓{} ↑{}", compact(u.input), compact(u.output)),
         );
         let cache = usage.map_or_else(
-            || "cache —".into(),
+            || "—".into(),
             |u| {
                 format!(
-                    "cache r{} w{} hit{}",
+                    "r{} w{} hit{}",
                     compact(u.cache_read),
                     compact(u.cache_write),
                     u.cache_hit_ratio()

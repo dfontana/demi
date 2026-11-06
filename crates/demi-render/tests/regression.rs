@@ -1,7 +1,7 @@
 use demi_render::model::*;
 use demi_render::{Hit, StreamingMarkdown, TranscriptView, markdown};
 use ratatui::backend::TestBackend;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -481,6 +481,114 @@ fn every_collapsed_tool_is_one_row_and_long_body_notices_fit() {
                 physical(&rows, width);
                 physical(&demi_render::tool::body(&tool, width), width);
             }
+        }
+    }
+}
+
+#[test]
+fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
+    let items = fixtures::items(vec![
+        ItemBody::Assistant("Agent reply stays readable.".into()),
+        ItemBody::Tool(Tool {
+            name: "bash".into(),
+            kind: ToolKind::Execute,
+            params: "$ npm test".into(),
+            status: ToolStatus::Done,
+            output: vec![ToolOut::Text("build output".into())],
+            summary: Some("build passed".into()),
+        }),
+    ]);
+    let mut view = TranscriptView::new(items);
+    let rows = view.layout(100).to_vec();
+    assert!(
+        rows[0]
+            .spans
+            .iter()
+            .all(|span| !span.style.add_modifier.contains(Modifier::DIM))
+    );
+
+    let title: Vec<_> = rows[1]
+        .spans
+        .iter()
+        .filter(|span| span.style.fg == Some(Color::Magenta))
+        .collect();
+    assert_eq!(
+        title
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>(),
+        "bash"
+    );
+    assert!(title.iter().all(|span| {
+        span.style.add_modifier.contains(Modifier::BOLD)
+            && !span.style.add_modifier.contains(Modifier::DIM)
+    }));
+    assert!(
+        rows[1]
+            .spans
+            .iter()
+            .filter(|span| !span.content.trim().is_empty() && span.style.fg != Some(Color::Magenta))
+            .all(|span| span.style.add_modifier.contains(Modifier::DIM))
+    );
+    let output = demi_render::tool::body(
+        match &view.items[1].body {
+            ItemBody::Tool(tool) => tool,
+            _ => unreachable!(),
+        },
+        100,
+    );
+    assert!(output.iter().any(|line| {
+        plain(std::slice::from_ref(line)).contains("build output")
+            && line.style.add_modifier.contains(Modifier::DIM)
+    }));
+
+    for (status, icon, color, dimmed) in [
+        (ToolStatus::Pending, "○", None, true),
+        (ToolStatus::Running, "◐", Some(Color::Cyan), true),
+        (ToolStatus::Done, "✓", Some(Color::Green), true),
+        (ToolStatus::Failed, "✗", Some(Color::Red), false),
+        (ToolStatus::Cancelled, "⊘", None, true),
+    ] {
+        let tool = Tool {
+            name: "bash".into(),
+            kind: ToolKind::Execute,
+            params: "$ npm test".into(),
+            status,
+            output: vec![],
+            summary: Some("failure detail".into()),
+        };
+        let row = demi_render::tool::header(&tool, 100, false);
+        let marker = row.spans.iter().find(|span| span.content == icon).unwrap();
+        assert_eq!(marker.style.fg, color, "status {status:?}");
+        assert_eq!(
+            marker.style.add_modifier.contains(Modifier::DIM),
+            dimmed,
+            "status {status:?}"
+        );
+        if status == ToolStatus::Failed {
+            let error_spans: Vec<_> = row
+                .spans
+                .iter()
+                .filter(|span| span.style.fg == Some(Color::Red) && span.content != icon)
+                .collect();
+            let error_summary: String = error_spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(error_summary, "failure detail", "{row:?}");
+            assert!(
+                error_spans
+                    .iter()
+                    .all(|span| !span.style.add_modifier.contains(Modifier::DIM))
+            );
+        } else {
+            assert!(
+                row.spans
+                    .iter()
+                    .filter(|span| !span.content.trim().is_empty()
+                        && span.style.fg != Some(Color::Magenta))
+                    .all(|span| span.style.add_modifier.contains(Modifier::DIM))
+            );
         }
     }
 }

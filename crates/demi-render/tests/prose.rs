@@ -12,7 +12,10 @@ use demi_render::{
     Hit, TranscriptView, markdown,
     model::{ItemBody, ToolOut},
 };
-use ratatui::{style::Modifier, text::Line};
+use ratatui::{
+    style::{Color, Modifier},
+    text::Line,
+};
 use serde_json::json;
 
 fn plain(rows: &[Line<'_>]) -> String {
@@ -426,7 +429,7 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
 }
 
 #[test]
-fn tool_and_thinking_rows_are_dimmed_so_assistant_text_stands_out_but_failures_do_not() {
+fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_prominent() {
     let dim = |row: &Line<'_>, span: &ratatui::text::Span<'_>| {
         row.style
             .patch(span.style)
@@ -476,8 +479,30 @@ fn tool_and_thinking_rows_are_dimmed_so_assistant_text_stands_out_but_failures_d
         .position(|r| plain(std::slice::from_ref(r)).starts_with("thinking"))
         .unwrap();
     assert!(tool_row < thinking_row, "{text}");
-    // Collapsed header, expanded Markdown body and thinking row are all secondary.
-    assert!(all_dim(&rows[tool_row..=thinking_row]), "{rows:?}");
+    // The title is an accented scan target, while the rest of the header,
+    // expanded body and thinking row stay secondary.
+    let title: String = rows[tool_row]
+        .spans
+        .iter()
+        .filter(|s| s.style.fg == Some(Color::Magenta))
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(title, "wait", "{:?}", rows[tool_row]);
+    assert!(
+        rows[tool_row]
+            .spans
+            .iter()
+            .filter(|s| s.style.fg == Some(Color::Magenta))
+            .all(|s| { s.style.add_modifier.contains(Modifier::BOLD) && !dim(&rows[tool_row], s) })
+    );
+    assert!(
+        rows[tool_row]
+            .spans
+            .iter()
+            .filter(|s| !s.content.trim().is_empty() && s.style.fg != Some(Color::Magenta))
+            .all(|s| dim(&rows[tool_row], s))
+    );
+    assert!(all_dim(&rows[tool_row + 1..=thinking_row]), "{rows:?}");
 
     let mut failed = tool("bash", "bash: false", ToolKind::Execute, "boom");
     failed.status = ToolCallStatus::Failed;
@@ -493,7 +518,13 @@ fn tool_and_thinking_rows_are_dimmed_so_assistant_text_stands_out_but_failures_d
         undimmed.contains('✗') && undimmed.contains("boom"),
         "{row:?}"
     );
-    assert!(!undimmed.contains("bash"), "{row:?}");
+    let title: String = row
+        .spans
+        .iter()
+        .filter(|s| s.style.fg == Some(Color::Magenta))
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(title, "bash", "{row:?}");
 }
 
 fn env(name: &str, body: &str) -> String {

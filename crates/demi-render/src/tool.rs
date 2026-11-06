@@ -84,10 +84,10 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
         .saturating_sub(fixed + sum_w)
         .max(12.min(t.params.width()));
     let params = truncate(Line::from(t.params.clone().dim()), params_room);
-    // Tool rows are secondary to the agent's own text: dimmed foreground throughout,
-    // except a failure's marker and summary.
+    // Keep tool details secondary to agent prose, but make the tool title easy to scan.
+    // Status glyphs and failure summaries retain their semantic colors.
     let mut spans = vec![
-        Span::from(t.name.clone()).dim(),
+        Span::from(t.name.clone()).magenta().bold(),
         " ".into(),
         glyph(t.status),
         " ".into(),
