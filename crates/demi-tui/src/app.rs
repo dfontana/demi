@@ -281,6 +281,8 @@ struct App {
     inbox_index: usize,
     inbox_request: Option<RequestId>,
     inbox_scroll: usize,
+    /// The wheel moved the inbox list without changing its selection.
+    inbox_free_scroll: bool,
     prompt_scroll: u16,
     choice_index: usize,
     choice_scroll: usize,
@@ -318,12 +320,14 @@ struct App {
     status: String,
     previous_transcript_max: usize,
     tree_rect: Rect,
+    inbox_list_rect: Rect,
+    inbox_detail_rect: Rect,
     /// The one-line agent switcher of the narrow layout (empty when wide).
     switcher_rect: Rect,
     /// The last draw used the narrow layout, where one main pane shows at a
-    /// time: the agent tree while it is focused, otherwise the transcript.
+    /// time: the agent tree or inbox when focused, otherwise the transcript.
     narrow: bool,
-    /// The last draw hid the transcript behind the narrow tree pane, so
+    /// The last draw hid the transcript behind another narrow pane, so
     /// `transcript_inner` is stale and must not take clicks.
     transcript_hidden: bool,
     transcript_inner: Rect,
@@ -387,6 +391,7 @@ impl Default for App {
             inbox_index: 0,
             inbox_request: None,
             inbox_scroll: 0,
+            inbox_free_scroll: false,
             prompt_scroll: 0,
             choice_index: 0,
             choice_scroll: 0,
@@ -416,6 +421,8 @@ impl Default for App {
             status: "Connecting to demid…".into(),
             previous_transcript_max: 0,
             tree_rect: Rect::default(),
+            inbox_list_rect: Rect::default(),
+            inbox_detail_rect: Rect::default(),
             switcher_rect: Rect::default(),
             narrow: false,
             transcript_hidden: false,
@@ -1761,7 +1768,7 @@ impl App {
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
-            CrosstermKeyCode::Char('r') => self.open_inbox(),
+            CrosstermKeyCode::Char('r') if self.focus != Focus::Inbox => self.open_inbox(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
             _ => return false,
         }
@@ -1830,7 +1837,9 @@ impl App {
                 })
             }
             CrosstermKeyCode::Char('r') => {
-                self.open_inbox();
+                if self.focus != Focus::Inbox {
+                    self.open_inbox();
+                }
                 None
             }
             CrosstermKeyCode::Char('?') => {
@@ -2310,7 +2319,41 @@ impl App {
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
-        if self.help || self.focus == Focus::Inbox || self.picker.is_some() {
+        if self.help || self.picker.is_some() {
+            return;
+        }
+        if self.focus == Focus::Inbox
+            && let MouseEventKind::Down(crossterm::event::MouseButton::Left) = kind
+            && self.inbox_list_rect.contains(Position::new(x, y))
+        {
+            let index = self.inbox_scroll + y.saturating_sub(self.inbox_list_rect.y) as usize;
+            if index < self.requests.len() {
+                if index != self.inbox_index {
+                    self.inbox_index = index;
+                    self.reset_inbox_editor();
+                } else {
+                    self.inbox_free_scroll = false;
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.focus == Focus::Inbox
+            && kind == MouseEventKind::ScrollDown
+            && self.inbox_list_rect.contains(Position::new(x, y))
+        {
+            self.inbox_scroll = self.inbox_scroll.saturating_add(3);
+            self.inbox_free_scroll = true;
+            self.dirty = true;
+            return;
+        }
+        if self.focus == Focus::Inbox
+            && kind == MouseEventKind::ScrollUp
+            && self.inbox_list_rect.contains(Position::new(x, y))
+        {
+            self.inbox_scroll = self.inbox_scroll.saturating_sub(3);
+            self.inbox_free_scroll = true;
+            self.dirty = true;
             return;
         }
         if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = kind
@@ -2402,8 +2445,9 @@ impl App {
     fn cycle_focus(&mut self) {
         self.focus = match self.focus {
             Focus::Tree => Focus::Transcript,
-            Focus::Transcript => Focus::Input,
-            Focus::Input | Focus::Inbox => Focus::Tree,
+            Focus::Transcript => Focus::Inbox,
+            Focus::Inbox => Focus::Input,
+            Focus::Input => Focus::Tree,
         };
     }
 
@@ -2768,6 +2812,7 @@ impl App {
 
     fn reset_inbox_editor(&mut self) {
         self.inbox_request = self.requests.get(self.inbox_index).map(|r| r.id.clone());
+        self.inbox_free_scroll = false;
         self.inbox_revision += 1;
         self.choice_index = 0;
         self.choice_scroll = 0;
@@ -2807,6 +2852,9 @@ impl App {
             self.change_request(1);
             return;
         }
+        if !text_form && self.shared_key(key) {
+            return;
+        }
         let Some(form) = self.selected_form() else {
             match key.code {
                 CrosstermKeyCode::Esc => self.focus = self.prior_focus,
@@ -2844,11 +2892,9 @@ impl App {
                     Err(error) => self.status = format!("Clipboard unavailable: {error}"),
                 },
                 Outcome::Handled => {}
-                Outcome::Ignored if key.code == CrosstermKeyCode::Char('?') => self.help = true,
-                Outcome::Ignored if key.code == CrosstermKeyCode::Tab => {
-                    self.focus = self.prior_focus
+                Outcome::Ignored => {
+                    self.shared_key(key);
                 }
-                Outcome::Ignored => {}
             }
             return;
         }
@@ -3042,6 +3088,8 @@ impl App {
         self.transcript_hidden = false;
         self.tree_rect = Rect::default();
         self.switcher_rect = Rect::default();
+        self.inbox_list_rect = Rect::default();
+        self.inbox_detail_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
             (
                 Rect::new(area.x, area.y, area.width, 1),
@@ -3061,8 +3109,8 @@ impl App {
             (cols[0], cols[1])
         };
         if narrow {
-            // One main pane at a time below the switcher: the agent tree
-            // while it is focused, otherwise the transcript (draw_agent).
+            // One main pane at a time below the switcher: the agent tree or
+            // inbox while focused, otherwise the transcript (draw_agent).
             self.switcher_rect = tree_area;
             self.draw_switcher(frame, tree_area);
         } else {
@@ -3091,9 +3139,6 @@ impl App {
             footer_line += " · q quit";
         }
         frame.render_widget(Paragraph::new(footer_line).style(MUTED), footer);
-        if self.focus == Focus::Inbox {
-            self.draw_inbox(frame, area);
-        }
         if self.help {
             self.help_scroll = draw_help(frame, area, self.help_scroll);
         }
@@ -3221,6 +3266,14 @@ impl App {
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
+            if self.focus == Focus::Inbox {
+                self.transcript_hidden = true;
+                self.transcript_inner = Rect::default();
+                self.input_rect = Rect::default();
+                self.slash_popup = None;
+                self.draw_inbox(frame, area);
+                return;
+            }
             if self.narrow && self.focus == Focus::Tree && !self.agents.is_empty() {
                 self.tree_rect = area;
                 self.transcript_hidden = true;
@@ -3261,7 +3314,14 @@ impl App {
                 Constraint::Length(below_height),
             ])
             .split(area);
-        if self.narrow && self.focus == Focus::Tree {
+        if self.focus == Focus::Inbox {
+            // The inbox takes the main panel; the agent input remains visible
+            // below it as another independently focusable pane.
+            self.transcript_hidden = true;
+            self.transcript_inner = Rect::default();
+            self.slash_popup = None;
+            self.draw_inbox(frame, parts[0].union(parts[1]).union(parts[2]));
+        } else if self.narrow && self.focus == Focus::Tree {
             // The tree takes the header's and the transcript's rows; the
             // input stays below it.
             let main = parts[0].union(parts[1]);
@@ -3272,11 +3332,13 @@ impl App {
             self.draw_agent_header(frame, parts[0], &agent);
             self.draw_transcript(frame, parts[1]);
         }
-        // Like Pi: widgets and the queue sit above the input, the newest
-        // queued message nearest it; status entries and lower widgets below.
-        let skip = above.len().saturating_sub(above_height as usize);
-        frame.render_widget(Paragraph::new(above[skip..].to_vec()), parts[2]);
-        frame.render_widget(Paragraph::new(below), parts[4]);
+        if self.focus != Focus::Inbox {
+            // Like Pi: widgets and the queue sit above the input, the newest
+            // queued message nearest it; status entries and lower widgets below.
+            let skip = above.len().saturating_sub(above_height as usize);
+            frame.render_widget(Paragraph::new(above[skip..].to_vec()), parts[2]);
+            frame.render_widget(Paragraph::new(below), parts[4]);
+        }
         let parts = [parts[0], parts[1], parts[3]];
         self.input_rect = parts[2];
         self.editor
@@ -3290,7 +3352,11 @@ impl App {
         {
             frame.set_cursor_position(cursor);
         }
-        self.draw_slash_popup(frame, parts[2]);
+        if self.focus == Focus::Input {
+            self.draw_slash_popup(frame, parts[2]);
+        } else {
+            self.slash_popup = None;
+        }
     }
 
     /// Commands matching a `/prefix` draft, or paths matching an `@` query,
@@ -3550,10 +3616,8 @@ impl App {
     }
 
     fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let modal = centered_rect(88, 84, area);
-        frame.render_widget(Clear, modal);
         let title = format!(
-            " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc close ",
+            " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc back ",
             self.inbox_index.saturating_add(1).min(self.requests.len()),
             self.requests.len()
         );
@@ -3561,19 +3625,38 @@ impl App {
             .title(title)
             .borders(Borders::ALL)
             .border_style(Color::Yellow);
-        let inner = outer.inner(modal);
-        frame.render_widget(outer, modal);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-            .split(inner);
-        let list_height = cols[0].height.saturating_sub(2) as usize;
-        self.inbox_scroll = self.inbox_scroll.min(self.inbox_index);
-        if self.inbox_index >= self.inbox_scroll.saturating_add(list_height) {
-            self.inbox_scroll = self
-                .inbox_index
-                .saturating_add(1)
-                .saturating_sub(list_height);
+        let inner = outer.inner(area);
+        frame.render_widget(outer, area);
+        let parts = if self.narrow {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+                .split(inner)
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+                .split(inner)
+        };
+        let list_block = Block::bordered().title(" Requests ");
+        self.inbox_list_rect = list_block.inner(parts[0]);
+        let detail_block = Block::bordered().title(" Request ");
+        let detail = detail_block.inner(parts[1]);
+        self.inbox_detail_rect = detail;
+        frame.render_widget(detail_block, parts[1]);
+
+        let list_height = self.inbox_list_rect.height as usize;
+        let max_scroll = self.requests.len().saturating_sub(list_height);
+        self.inbox_scroll = self.inbox_scroll.min(max_scroll);
+        if !self.inbox_free_scroll && list_height > 0 {
+            if self.inbox_index < self.inbox_scroll {
+                self.inbox_scroll = self.inbox_index;
+            } else if self.inbox_index >= self.inbox_scroll.saturating_add(list_height) {
+                self.inbox_scroll = self
+                    .inbox_index
+                    .saturating_add(1)
+                    .saturating_sub(list_height);
+            }
         }
         let list_items = self
             .requests
@@ -3599,11 +3682,7 @@ impl App {
                 ListItem::new(line.style(style))
             })
             .collect::<Vec<_>>();
-        frame.render_widget(
-            List::new(list_items).block(Block::bordered().title(" Requests ")),
-            cols[0],
-        );
-        let detail = Rect::new(cols[1].x, cols[1].y, cols[1].width, cols[1].height);
+        frame.render_widget(List::new(list_items).block(list_block), parts[0]);
         let Some(form) = self.selected_form() else {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
@@ -4168,7 +4247,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("tab, click", "next pane / focus pane"),
             ("shift+tab", "cycle thinking level"),
             ("i", "type a message"),
-            ("r", "inbox"),
+            ("r", "focus inbox pane"),
             ("?", "this help"),
             ("ctrl+c", "interrupt agent"),
             ("space a", "attach to own TUI"),
@@ -4220,7 +4299,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("y/n", "yes/no"),
             ("x, ctrl+x", "decline"),
             ("alt+←/→", "prev/next request"),
-            ("esc", "close"),
+            ("wheel/click", "scroll/select request"),
+            ("esc", "return to previous pane"),
         ],
     ),
 ];

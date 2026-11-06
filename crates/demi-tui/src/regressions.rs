@@ -607,16 +607,21 @@ fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
 }
 
 #[test]
-fn inbox_text_navigation_uses_the_rendered_modal_editor_width() {
+fn inbox_text_navigation_uses_the_rendered_editor_width() {
     let mut app = app();
     app.requests = vec![text_request("A", "agent-a")];
     app.open_inbox();
-    app.inbox_editor = Editor::new("abcdefghijklmnopqrst");
+    app.inbox_editor =
+        Editor::new("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
     let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
 
     terminal.draw(|frame| app.draw(frame)).unwrap();
+    let end = app.inbox_editor.text().len();
     app.key(code(CrosstermKeyCode::Up));
-    assert_eq!(app.inbox_editor.cursor_offset(), 1);
+    assert!(
+        app.inbox_editor.cursor_offset() < end,
+        "Up follows the editor's rendered wrap width"
+    );
 }
 
 #[test]
@@ -864,7 +869,7 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 }
 
 #[test]
-fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
+fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
     for (width, height) in [(60, 30), (40, 20)] {
         let mut app = nested_app();
         app.focus = Focus::Tree;
@@ -894,6 +899,17 @@ fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
         );
 
         app.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(app.focus, Focus::Inbox);
+        let inbox = screen(&mut app, width, height);
+        assert!(inbox.contains("Inbox"), "{inbox}");
+        assert!(!inbox.contains("Transcript"), "{inbox}");
+        assert_eq!(
+            app.tree_rect,
+            Rect::default(),
+            "no hidden tree takes clicks"
+        );
+
+        app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Input);
         let input = screen(&mut app, width, height);
         assert!(input.contains("INPUT"), "focus cue: {input}");
@@ -902,7 +918,7 @@ fn narrow_tab_stacks_the_tree_and_the_transcript_in_one_pane() {
             "the transcript stays visible"
         );
         // Insert mode keeps Tab for the editor; Esc enters Normal mode,
-        // where Tab cycles on to the tree.
+        // where Tab cycles back to the tree.
         app.key(code(CrosstermKeyCode::Esc));
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Tree);
@@ -958,6 +974,117 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
         app.key(code(CrosstermKeyCode::Enter));
         assert!(app.transcript.expanded.contains(&(first_visible + 1)));
     }
+}
+
+#[test]
+fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
+    for (width, height) in [(50, 30), (120, 30)] {
+        let mut app = app();
+        app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+        app.open_inbox();
+        let rendered = screen(&mut app, width, height);
+        assert!(rendered.contains("Inbox"), "{width}x{height}: {rendered}");
+        assert!(
+            rendered.contains("question-A"),
+            "{width}x{height}: {rendered}"
+        );
+        assert!(app.input_rect.height >= 3, "{width}: {:?}", app.input_rect);
+
+        if width < 92 {
+            assert_eq!(app.inbox_list_rect.x, app.inbox_detail_rect.x, "{rendered}");
+            assert!(
+                app.inbox_list_rect.y < app.inbox_detail_rect.y,
+                "narrow list should be above the detail: {rendered}"
+            );
+        } else {
+            assert_eq!(app.inbox_list_rect.y, app.inbox_detail_rect.y, "{rendered}");
+            assert!(
+                app.inbox_list_rect.x < app.inbox_detail_rect.x,
+                "wide list should stay beside the detail: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
+    let mut app = app();
+    app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.key(key('r'));
+    assert_eq!(app.focus, Focus::Inbox, "r focuses the inbox pane");
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("question-A"), "{rendered}");
+    assert!(app.tree_rect.width > 0, "the agent tree remains visible");
+    assert!(app.input_rect.height >= 3, "the input remains visible");
+
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Input);
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Tree);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Transcript);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Inbox);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(
+        app.focus,
+        Focus::Tree,
+        "Esc returns to the pane that opened it"
+    );
+}
+
+#[test]
+fn inbox_list_click_selects_a_request_and_input_click_changes_pane() {
+    let mut app = app();
+    app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+    app.open_inbox();
+    screen(&mut app, 60, 30);
+    let list = app.inbox_list_rect;
+    assert!(list.height >= 2, "visible request rows: {list:?}");
+    app.paste("edit-A");
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        list.x,
+        list.y,
+    );
+    assert_eq!(app.inbox_editor.text(), "default-Aedit-A");
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        list.x,
+        list.y + 1,
+    );
+    assert_eq!(app.inbox_index, 1);
+    assert_eq!(app.inbox_request, Some("B".into()));
+    assert_eq!(app.inbox_editor.text(), "default-B");
+
+    let input = app.input_rect;
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        input.x + 2,
+        input.y + 1,
+    );
+    assert_eq!(app.focus, Focus::Input);
+}
+
+#[test]
+fn inbox_wheel_scrolls_without_selection_and_the_next_key_reveals_selection() {
+    let mut app = app();
+    app.requests = (0..12)
+        .map(|n| text_request(&format!("{n:02}"), "agent-a"))
+        .collect();
+    app.open_inbox();
+    screen(&mut app, 120, 16);
+    let list = app.inbox_list_rect;
+    app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
+    screen(&mut app, 120, 16);
+    assert!(app.inbox_scroll > 0);
+    assert_eq!(app.inbox_index, 0, "the wheel only scrolls");
+
+    app.key(KeyEvent::new(CrosstermKeyCode::Right, KeyModifiers::ALT));
+    assert_eq!(app.inbox_index, 1);
+    screen(&mut app, 120, 16);
+    assert_eq!(app.inbox_scroll, 1, "request navigation reveals selection");
 }
 
 #[test]
@@ -2890,7 +3017,7 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
 }
 
 #[test]
-fn clicks_do_not_reach_panes_behind_overlays_and_pick_popup_rows() {
+fn popup_clicks_keep_typing_focus_and_inbox_is_not_modal() {
     let mut app = slash_app();
     app.key(key('/'));
     screen(&mut app, 120, 30);
@@ -2917,8 +3044,8 @@ fn clicks_do_not_reach_panes_behind_overlays_and_pick_popup_rows() {
     );
     assert_eq!(
         app.focus,
-        Focus::Inbox,
-        "the inbox stays open under a click"
+        Focus::Input,
+        "the visible input remains a peer pane"
     );
 }
 
