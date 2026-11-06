@@ -2,19 +2,21 @@
 
 Current state only; keep it short. History, per-ticket evidence and review reports are in jj history (this file was rewritten in jj change `pplnkzzl`; `jj file show -r pplnkzzl- STATUS.md` has the long form). Milestones and backlog: [ROADMAP](docs/ROADMAP.md).
 
-## Now (2026-11-05)
+## Now (2026-11-06)
 
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; hunk, kitty tab attach and workspace shell/editor are not started.
 - **Installed**: `~/.cargo/bin/demi` built from mainline on 2026-11-05 (through `qsxyqwtz`, "TUI: refine thinking and header density"); the owner's demid runs it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
-- **In flight**: the director's worker `inbox-detail-flow` (a TUI inbox change) in its own workspace.
+- **Integrated**: narrow inbox list→detail navigation, a compact two-row identity header, and an independent count-free waiting-mail pulse. Sol 6.1 xhigh review is closed; focused TUI tests pass. Full workspace suite and live visual acceptance remain pending.
 - No CI. macOS is untested (real-Mac check deferred, Q42).
 
 ## Validation
 
 Latest full run, mainline `qsxyqwtz`, 2026-11-05 (Rust 1.96.1, offline/locked, temporary HOME): fmt and clippy `-D warnings` clean; `cargo test --workspace` **630 passed, 3 failed**; bridge Node tests 17/17; strict tsc clean.
 
-- **Regression:** PTY test `tui_sends_from_editor_and_restores_the_terminal` fails every run from `pvtnqxnu` (inbox as a pane) on; it passes on its parent `qqmlxull`. The test answers the inbox, then sends `Esc j Tab Tab <text>` expecting focus to reach the input, which the new tree → transcript → inbox → input cycle changed. Fix the test or the focus after answering; the in-flight `inbox-detail-flow` worker touches the same area.
+Focused post-integration validation, 2026-11-06 (Rust 1.96.1, offline/locked, reduced debug info, incremental off): fmt clean; focused `demi-tui`/`demi-it` clippy (`-D warnings`) clean; `demi-tui` **111 passed**; the focused `tui_sends_from_editor_and_restores_the_terminal` PTY test **passed**. Full workspace suite and interactive visual acceptance not run.
+
+- The previous PTY sequence assumed `Esc j Tab Tab` reached the input after answering the inbox. It now returns to the tree, selects `w1`, and uses `i` to focus the input; the focused terminal-restoration test passes.
 - `schema_snapshot_is_current` and `typescript_snapshot_is_current` failed once in the full run and pass on rerun (nothing since `sztmrwyp` touches the protocol); transient.
 
 Tests use the fake Pi and a Python fake zmx under a temporary HOME, plus disposable jj repos. Live behaviour is evidenced only by the owner's runs ([DOGFOOD log](docs/DOGFOOD.md#log)) and daily use.
@@ -25,10 +27,11 @@ AGENTS.md asks for an independent adversarial and a user-journey review per tick
 
 - `vwspyuxq` `[director] exclude_tools` and no tools inheritance from the director.
 - The director-integrated TUI changes: `uvnrkypl` compact header and tool rows, `synzxlsl` leader timeout, `qqmlxull` frameless transcript, `pvtnqxnu` inbox pane, `uuwlmzzq` thinking blocks, `qsxyqwtz` thinking color and header density.
+- The narrow inbox list/detail and mail-pulse follow-up received Sol 6.1 xhigh review; final re-review found no remaining findings. User-journey and live-terminal acceptance remain.
 
 ## Owner next
 
-1. Visual acceptance in your terminal(s) of the TUI changes above: thinking text in 256-color gray 248 (your Rosé Pine Dawn maps ANSI gray to purple, REFERENCE › Thinking color), the denser header without cache stats, the inbox pane on narrow and wide terminals.
+1. Visual acceptance in your terminal(s) of the TUI changes above: thinking text in 256-color gray 248 (your Rosé Pine Dawn maps ANSI gray to purple, REFERENCE › Thinking color), the denser header without cache stats, the inbox list/detail flow on narrow and wide terminals, and the waiting-mail pulse in a narrow terminal. The current installed binary predates the latest TUI commits.
 2. [DOGFOOD try-outs](docs/DOGFOOD.md#owner-try-outs): `@` completion, stale workspaces, extension UI and alt+↑ (now that Termius uses `linux` emulation), desktop notification.
 3. Decide Q45 (M2 exit) and pick the next work from the [roadmap](docs/ROADMAP.md).
 4. Optional, in your Pi settings: `steeringMode: "all"` delivers every queued steer at once (Demi doesn't set it: Pi's RPC would persist it globally).

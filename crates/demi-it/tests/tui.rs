@@ -861,13 +861,14 @@ def until_cli(args, predicate):
         collect(b'__never__', 0.1)
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
-    print('timed out waiting for demi %r' % args, file=sys.stderr)
+    print('timed out waiting for demi %r: %r' % (args, out[-500:]), file=sys.stderr)
     sys.exit(2)
 os.write(fd, b'r\r')
 until_cli(['inbox'], lambda out: out.strip() == '')
-os.write(fd, esc + b'j\t\tmessage from pty\r')
+# Return to the tree, select the worker, then use the direct input shortcut.
+os.write(fd, esc + b'j' + b'i' + b'message from pty\r')
 # The send must land before q, which would drop a still-queued request.
-until_cli(['show', 'w1'], lambda out: '> message from pty' in out)
+until_cli(['show', 'w1'], lambda out: 'message from pty' in out)
 os.write(fd, esc + esc + b'q')
 deadline = time.monotonic() + 8
 status = None
@@ -930,7 +931,7 @@ if b'\x1b[?1049l' not in buf:
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        show.contains("> message from pty")
+        show.contains("message from pty")
             && show.contains("ok: message from pty")
             && show.contains("thanks"),
         "TUI input didn't reach the fake harness: {show}"

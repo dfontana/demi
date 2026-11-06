@@ -234,16 +234,15 @@ fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows(
 }
 
 #[test]
-fn spinner_glyph_leads_the_footer_on_a_narrow_terminal() {
+fn spinner_throbber_moves_into_the_narrow_identity_header() {
     let mut app = app();
     app.agents[0].status = RunStatus::Thinking;
     app.status = "Message accepted".into();
-    let footer = screen(&mut app, 40, 12)
-        .lines()
-        .last()
-        .expect("footer")
-        .to_owned();
-    assert!(footer.starts_with("⠋ Message accepted"), "{footer}");
+    let rendered = screen(&mut app, 40, 12);
+    let header = rendered.lines().next().expect("header");
+    let footer = rendered.lines().last().expect("footer");
+    assert!(header.contains("agent-a ⠋ · ✉"), "{header}");
+    assert!(footer.starts_with("Message accepted"), "{footer}");
 }
 
 #[test]
@@ -667,11 +666,12 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
 #[test]
 fn leader_expires_and_the_next_key_is_routed_normally() {
     let mut app = app();
+    let status = app.status.clone();
     app.key(key(' '));
     let deadline = app.leader_deadline.expect("leader starts a timer");
     assert!(app.expire_leader(deadline));
     assert!(app.leader_deadline.is_none());
-    assert!(app.status.is_empty(), "expired hint: {}", app.status);
+    assert_eq!(app.status, status, "expiry preserves unrelated status");
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
 
     app.key(key('i'));
@@ -681,6 +681,7 @@ fn leader_expires_and_the_next_key_is_routed_normally() {
 #[test]
 fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     let mut app = app();
+    let status = app.status.clone();
     app.focus = Focus::Transcript;
     app.narrow = true;
     app.key(key(' '));
@@ -691,7 +692,10 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
 
     assert!(app.leader_deadline.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
-    assert!(app.status.is_empty(), "cancelled hint: {}", app.status);
+    assert_eq!(
+        app.status, status,
+        "cancellation preserves unrelated status"
+    );
     assert_eq!(
         app.focus,
         Focus::Tree,
@@ -740,12 +744,12 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
         app.key(key('j'));
     }
     let text = screen(&mut app, 110, 28);
-    assert!(text.contains("› option-40"), "{text}");
+    assert!(text.contains("› 41. option-40"), "{text}");
     assert!(text.contains("prompt-00"));
     app.key(code(CrosstermKeyCode::PageDown));
     let text = screen(&mut app, 110, 28);
     assert!(text.contains("prompt-03"), "{text}");
-    assert!(text.contains("› option-40"));
+    assert!(text.contains("› 41. option-40"));
     app.key(code(CrosstermKeyCode::Enter));
     let Some(Work::Respond { response, .. }) = app.pending.take() else {
         panic!()
@@ -764,7 +768,7 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
 }
 
 #[test]
-fn tree_page_moves_selection_and_narrow_switcher_shows_it() {
+fn tree_page_moves_selection_and_narrow_tree_remains_the_agent_browser() {
     let mut app = app();
     app.agents = (0..40).map(|n| row(&format!("agent-{n:02}"))).collect();
     app.selected = Some("agent-00".into());
@@ -773,40 +777,23 @@ fn tree_page_moves_selection_and_narrow_switcher_shows_it() {
     let text = screen(&mut app, 110, 10);
     assert!(text.contains("agent-10"));
     assert!(app.tree_scroll > 0);
-    let text = screen(&mut app, 35, 16);
-    assert!(text.lines().next().unwrap().contains("agent-10"), "{text}");
     app.key(code(CrosstermKeyCode::PageUp));
     assert_eq!(app.selected, Some("agent-00".into()));
-    // Room for three labels: the strip scrolls only when the selection leaves it.
-    let first = |app: &mut App| screen(app, 60, 16).lines().next().unwrap().to_owned();
-    assert!(first(&mut app).contains("inbox:0"));
-    app.key(key('j'));
-    app.key(key('j'));
-    let line = first(&mut app);
+    app.focus = Focus::Tree;
+    let text = screen(&mut app, 60, 16);
     assert!(
-        line.contains("agent-00") && line.contains("agent-02"),
-        "{line}"
+        text.lines().next().unwrap().contains("demi · agent-00"),
+        "{text}"
+    );
+    assert!(text.contains("Agents"), "tree remains inventory: {text}");
+    assert!(
+        !text.contains("inbox:0"),
+        "header mail glyph has no count: {text}"
     );
     app.key(key('j'));
-    let line = first(&mut app);
-    assert!(
-        !line.contains("agent-00") && line.contains("agent-03"),
-        "{line}"
-    );
-    assert!(line.contains("inbox:0"), "{line}");
-    app.key(key('k'));
-    let line = first(&mut app);
-    assert!(
-        line.contains("agent-01") && line.contains("agent-03"),
-        "{line}"
-    );
-    let column = line.find("agent-03").unwrap() as u16;
-    app.mouse(
-        MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column,
-        0,
-    );
-    assert_eq!(app.selected, Some("agent-03".into()));
+    assert_eq!(app.selected, Some("agent-01".into()));
+    let text = screen(&mut app, 60, 16);
+    assert!(text.contains("agent-01"), "tree selection: {text}");
 }
 
 fn nested_app() -> App {
@@ -850,7 +837,7 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 
         let pane_x = if narrow { 0 } else { (width / 3).clamp(25, 42) };
         let pane_width = if narrow { width } else { width - pane_x };
-        let switcher_rows = if narrow { 1 } else { 0 };
+        let switcher_rows = if narrow { 2 } else { 0 };
         let pane_y = switcher_rows;
         let pane_height = height - 1 - switcher_rows;
         let transcript_y = pane_y + 2;
@@ -905,7 +892,10 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Transcript);
         let transcript = screen(&mut app, width, height);
-        assert!(transcript.contains("TRANSCRIPT"), "{transcript}");
+        assert!(
+            !transcript.contains("TRANSCRIPT"),
+            "footer omits active-pane names: {transcript}"
+        );
         assert!(!transcript.contains("Agents"), "{transcript}");
         assert_eq!(
             app.tree_rect,
@@ -1010,9 +1000,17 @@ fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
 
         if width < 92 {
             assert_eq!(app.inbox_list_rect.x, app.inbox_detail_rect.x, "{rendered}");
+            assert_eq!(app.inbox_list_rect.y, app.inbox_detail_rect.y, "{rendered}");
             assert!(
-                app.inbox_list_rect.y < app.inbox_detail_rect.y,
-                "narrow list should be above the detail: {rendered}"
+                app.inbox_list_rect.height > 10,
+                "list should use the pane: {rendered}"
+            );
+            app.key(code(CrosstermKeyCode::Enter));
+            let detail = screen(&mut app, width, height);
+            assert!(detail.contains("question-A"), "{detail}");
+            assert!(
+                app.inbox_detail_rect.height > 10,
+                "detail should use the pane: {detail}"
             );
         } else {
             assert_eq!(app.inbox_list_rect.y, app.inbox_detail_rect.y, "{rendered}");
@@ -1022,6 +1020,220 @@ fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
             );
         }
     }
+}
+
+#[test]
+fn narrow_inbox_list_opens_readable_full_pane_detail_and_esc_returns_in_steps() {
+    let mut app = app();
+    let mut select = request(
+        "long",
+        "agent-b",
+        json!({
+            "type":"string",
+            "enum":[
+                "Alpha — first option has a long explanatory description that stays readable in detail",
+                "Beta — second option has another long description for navigation coverage"
+            ]
+        }),
+    );
+    if let RequestBody::Elicitation(ref mut elicitation) = select.body {
+        let mut wire = serde_json::to_value(&*elicitation).unwrap();
+        wire["message"] = json!(
+            "A deliberately long question that wraps across the available narrow inbox pane and remains readable without nested boxes or constrained columns."
+        );
+        *elicitation = serde_json::from_value(wire).unwrap();
+    }
+    app.requests = vec![text_request("other", "agent-b"), select];
+    app.open_inbox();
+    let list = screen(&mut app, 46, 22);
+    assert!(list.contains("question-other"), "{list}");
+    app.key(key('j'));
+    assert_eq!(app.inbox_index, 1);
+    app.key(code(CrosstermKeyCode::Enter));
+    let detail = screen(&mut app, 46, 22);
+    assert!(detail.contains("deliberately long question"), "{detail}");
+    assert!(
+        detail.contains("From agent-b"),
+        "request owner is identified: {detail}"
+    );
+    assert!(detail.contains("1. Alpha"), "{detail}");
+    assert!(detail.contains("Alpha — first option"), "{detail}");
+    assert!(
+        detail.contains("description that stays readable"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains(" Requests "),
+        "no nested list box: {detail}"
+    );
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.inbox_detail_open);
+    assert_eq!(app.focus, Focus::Inbox);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, app.prior_focus);
+}
+
+#[test]
+fn narrow_permission_details_keep_long_option_names_visible() {
+    let mut app = app();
+    app.requests = vec![serde_json::from_value(json!({
+        "id":"permission", "agentId":"agent-b", "createdAt":1, "nativeId":"native",
+        "body":{"kind":"permission","request":{
+            "sessionId":"s", "toolCall":{"toolCallId":"tool","title":"bash"},
+            "options":[{"optionId":"allow","name":"Allow this operation after reviewing its long explanation","kind":"allow_once"}]
+        }}
+    })).unwrap()];
+    app.open_inbox();
+    screen(&mut app, 44, 20);
+    app.key(code(CrosstermKeyCode::Enter));
+    let detail = screen(&mut app, 44, 20);
+    assert!(detail.contains("From agent-b"), "{detail}");
+    assert!(detail.contains("Allow this operation"), "{detail}");
+    assert!(detail.contains("long explanation"), "{detail}");
+    assert!(detail.contains("allow once"), "{detail}");
+}
+
+#[test]
+fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode() {
+    let mut app = app();
+    app.requests = vec![text_request("text", "agent-a")];
+    app.open_inbox();
+    screen(&mut app, 60, 18);
+    let draft = app.inbox_editor.text().to_owned();
+    app.paste("PRIVATE CLIPBOARD");
+    assert_eq!(
+        app.inbox_editor.text(),
+        draft,
+        "list view has no hidden editing"
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    app.paste("answer");
+    assert_eq!(app.inbox_editor.text(), format!("{draft}answer"));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(
+        app.inbox_detail_open,
+        "first Esc retains Helix Insert→Normal"
+    );
+    assert_eq!(app.inbox_editor.mode(), demi_editor::Mode::Normal);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.inbox_detail_open, "second Esc returns to the list");
+}
+
+#[test]
+fn narrow_header_has_two_compact_rows_and_a_count_free_mail_indicator() {
+    let mut app = app();
+    let empty = screen(&mut app, 60, 18);
+    assert!(
+        empty.lines().next().unwrap().contains("demi · agent-a · ✉"),
+        "{empty}"
+    );
+    assert!(
+        empty.lines().nth(1).unwrap().contains("Pi · — · —"),
+        "{empty}"
+    );
+    assert!(!empty.lines().nth(1).unwrap().contains("idle"), "{empty}");
+    app.requests = vec![text_request("waiting", "agent-a")];
+    let waiting = screen(&mut app, 60, 18);
+    assert!(waiting.lines().next().unwrap().contains("✉"), "{waiting}");
+    assert!(
+        !waiting.lines().next().unwrap().contains("inbox:1"),
+        "{waiting}"
+    );
+    assert_eq!(
+        app.switcher_rect,
+        Rect::default(),
+        "the row is no longer a tab strip"
+    );
+    assert!(app.tree_rect.height > 0, "agent browsing stays in the tree");
+    app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
+    let long_name = screen(&mut app, 40, 18);
+    assert!(
+        long_name.lines().next().unwrap().contains("✉"),
+        "reserved glyph: {long_name}"
+    );
+}
+
+#[test]
+fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
+    let mut app = app();
+    screen(&mut app, 60, 18);
+    assert_eq!(app.mail_style(), MUTED, "empty inbox uses muted gray");
+    assert!(!app.spinner_active());
+    assert_eq!(app.spinner_glyph(), None);
+
+    app.requests = vec![text_request("waiting", "agent-a")];
+    app.agents
+        .iter_mut()
+        .for_each(|row| row.status = RunStatus::Idle);
+    app.narrow = true;
+    app.link = Link::Up;
+    let start = Instant::now();
+    assert!(
+        !app.tick_mail_pulse(start),
+        "initial tick only arms the timer"
+    );
+    assert_eq!(app.mail_style().fg, Some(Color::Yellow));
+    assert!(
+        !app.spinner_active(),
+        "waiting requests do not spin the footer"
+    );
+    assert_eq!(app.spinner_glyph(), None);
+    assert!(!app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL - Duration::from_millis(1)));
+    assert!(app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL));
+    assert_eq!(app.mail_style().fg, Some(Color::Magenta));
+    assert!(!app.spinner_active());
+    assert!(app.tick_mail_pulse(start + 2 * MAIL_PULSE_INTERVAL));
+    assert_eq!(app.mail_style().fg, Some(Color::Yellow));
+
+    // Start stale while visibly in the magenta phase: stale gating must both
+    // stop the pulse and reset its frame/timer independently.
+    app.mail_pulse_frame = true;
+    app.mail_pulse_next_tick = Some(start + 3 * MAIL_PULSE_INTERVAL);
+    app.snapshot_inflight = true;
+    assert!(
+        app.tick_mail_pulse(start + 3 * MAIL_PULSE_INTERVAL),
+        "phase reset requests redraw"
+    );
+    assert!(!app.mail_pulse_frame, "stale snapshot resets the phase");
+    assert_eq!(app.mail_pulse_next_tick, None, "stale timer is cleared");
+
+    // A lagged feed drops the subscription and freezes mail animation until
+    // the resubscription establishes a current snapshot.
+    app.snapshot_inflight = false;
+    app.mail_pulse_frame = true;
+    app.link = Link::Up;
+    let (tx, rx) = mpsc::channel();
+    app.feed = Some(rx);
+    tx.send(Feed::Note(Notification::Lagged)).unwrap();
+    app.drain_feed();
+    assert!(matches!(app.link, Link::Down(_)));
+    assert!(
+        app.tick_mail_pulse(start + 4 * MAIL_PULSE_INTERVAL),
+        "lagged phase reset redraws"
+    );
+    assert!(!app.mail_pulse_frame);
+
+    // The disconnected gate is independent of the stale-snapshot gate.
+    app.link = Link::Up;
+    app.mail_pulse_frame = true;
+    app.mail_pulse_next_tick = Some(start + 5 * MAIL_PULSE_INTERVAL);
+    app.connected = false;
+    assert!(app.tick_mail_pulse(start + 5 * MAIL_PULSE_INTERVAL));
+    assert!(
+        !app.mail_pulse_frame,
+        "disconnection freezes at the reset phase"
+    );
+    assert_eq!(app.mail_pulse_next_tick, None);
+    assert!(
+        !app.spinner_active(),
+        "disconnection does not start work animation"
+    );
+
+    // Reconnect re-arms a fresh interval rather than immediately toggling.
+    app.connected = true;
+    assert!(!app.tick_mail_pulse(start + 6 * MAIL_PULSE_INTERVAL));
+    assert!(app.tick_mail_pulse(start + 7 * MAIL_PULSE_INTERVAL));
+    assert_eq!(app.mail_style().fg, Some(Color::Magenta));
 }
 
 #[test]
@@ -1060,13 +1272,12 @@ fn inbox_list_click_selects_a_request_and_input_click_changes_pane() {
     screen(&mut app, 60, 30);
     let list = app.inbox_list_rect;
     assert!(list.height >= 2, "visible request rows: {list:?}");
-    app.paste("edit-A");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         list.x,
         list.y,
     );
-    assert_eq!(app.inbox_editor.text(), "default-Aedit-A");
+    assert_eq!(app.inbox_editor.text(), "default-A");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         list.x,
@@ -1075,6 +1286,10 @@ fn inbox_list_click_selects_a_request_and_input_click_changes_pane() {
     assert_eq!(app.inbox_index, 1);
     assert_eq!(app.inbox_request, Some("B".into()));
     assert_eq!(app.inbox_editor.text(), "default-B");
+    app.key(code(CrosstermKeyCode::Enter));
+    screen(&mut app, 60, 30);
+    app.paste("edit-B");
+    assert_eq!(app.inbox_editor.text(), "default-Bedit-B");
 
     let input = app.input_rect;
     app.mouse(
@@ -1133,8 +1348,8 @@ fn narrow_tree_selects_folds_and_opens_the_transcript() {
         "footer: {shown}"
     );
     assert!(
-        shown.contains("worker-1"),
-        "the switcher, not folded: {shown}"
+        shown.contains("director"),
+        "the selected agent remains identified: {shown}"
     );
     // Esc goes back to the tree.
     app.key(code(CrosstermKeyCode::Esc));
@@ -1215,15 +1430,13 @@ fn narrow_clicks_hit_the_rows_drawn() {
         app.transcript_inner.height > 0,
         "the transcript stays visible"
     );
-    // The switcher row still picks an agent without changing the pane.
-    let line = rendered.lines().next().unwrap().to_owned();
-    let column = line[..line.find("director").unwrap()].chars().count() as u16;
+    // Header rows identify the selection but no longer act as agent tabs.
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column,
+        12,
         0,
     );
-    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.selected, Some("solo".into()));
     assert_eq!(app.focus, Focus::Input);
 }
 
