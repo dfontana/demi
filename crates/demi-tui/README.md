@@ -83,8 +83,9 @@ it is attached`), or how many of a Resume all were refused and why.
   queue-cancel-via-second-Ctrl+C, and automatic director creation remain deferred.
   M2-10 capacity admission is in the daemon: the tree shows `queued`, and Resume
   all queues excess requests without bypassing global or per-repo limits.
-  `?` opens the in-product help overlay outside the input; the footer shows
-  `q quit` only while the agents pane is focused.
+  `?` opens the in-product help overlay outside the input; a floating which-key
+  pane lists leader actions while the space prefix is pending. The footer shows
+  `q quit` only while the agents pane is focused and never names the active pane.
 - `$EDITOR` is parsed as an argv command and run as a child while the terminal
   is suspended. Clipboard yanks use `arboard`; failures are shown in the UI.
   Terminal state (raw mode, alternate screen, mouse capture, and kitty keyboard

@@ -42,8 +42,6 @@ use crate::worker::{
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
-const LEADER_HINT: &str =
-    "Leader: a attach · r inbox · s park · x kill · R resume · ctrl+r resume all · ? help";
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How soon a lost subscription is retried.
@@ -1764,7 +1762,6 @@ impl App {
             CrosstermKeyCode::BackTab => self.cycle_thinking(),
             CrosstermKeyCode::Char(' ') => {
                 self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
-                self.status = LEADER_HINT.into();
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus = Focus::Input,
@@ -1777,9 +1774,7 @@ impl App {
 
     fn clear_leader(&mut self) {
         self.leader_deadline = None;
-        if self.status == LEADER_HINT {
-            self.status.clear();
-        }
+        self.dirty = true;
     }
 
     /// Expire a pending leader prefix. The event loop calls this while idle,
@@ -3122,9 +3117,6 @@ impl App {
             || self.status.clone(),
             |glyph| format!("{glyph} {}", self.status),
         );
-        if self.connected || self.focus == Focus::Transcript {
-            footer_line += &format!("  ·  {}", self.focus_label());
-        }
         let typing = match self.focus {
             Focus::Input => self.editor.mode() == demi_editor::Mode::Insert,
             Focus::Inbox => {
@@ -3144,15 +3136,8 @@ impl App {
         }
         if self.picker.is_some() {
             self.draw_picker(frame, area);
-        }
-    }
-
-    fn focus_label(&self) -> &'static str {
-        match self.focus {
-            Focus::Tree => "TREE",
-            Focus::Transcript => "TRANSCRIPT",
-            Focus::Input => "INPUT",
-            Focus::Inbox => "INBOX",
+        } else if self.leader_deadline.is_some() && !self.help {
+            draw_leader(frame, area);
         }
     }
 
@@ -4233,12 +4218,6 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("r", "focus inbox pane"),
             ("?", "this help"),
             ("ctrl+c", "interrupt agent"),
-            ("space a", "attach to own TUI"),
-            ("space r", "inbox"),
-            ("space s", "park agent"),
-            ("space x", "kill agent (confirms)"),
-            ("space R", "resume agent"),
-            ("space ctrl+r", "resume all interrupted"),
             ("q", "quit (agents pane)"),
         ],
     ),
@@ -4287,6 +4266,48 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
 ];
+
+/// Draws the pending space leader's available actions in a floating pane.
+fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
+    let width = 62.min(area.width);
+    let height = 7.min(area.height);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + area.height.saturating_sub(height + 1),
+        width,
+        height,
+    );
+    let block = Block::bordered().title(" Leader ");
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" a ", Style::default().fg(Color::Cyan)),
+            Span::raw("attach   "),
+            Span::styled(" r ", Style::default().fg(Color::Cyan)),
+            Span::raw("inbox"),
+        ]),
+        Line::from(vec![
+            Span::styled(" s ", Style::default().fg(Color::Cyan)),
+            Span::raw("park     "),
+            Span::styled(" x ", Style::default().fg(Color::Cyan)),
+            Span::raw("kill"),
+        ]),
+        Line::from(vec![
+            Span::styled(" R ", Style::default().fg(Color::Cyan)),
+            Span::raw("resume   "),
+            Span::styled("ctrl+r", Style::default().fg(Color::Cyan)),
+            Span::raw(" resume all"),
+        ]),
+        Line::from(vec![
+            Span::styled(" ? ", Style::default().fg(Color::Cyan)),
+            Span::raw("help"),
+        ]),
+    ];
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block).style(MUTED), popup);
+}
 
 /// Draws the help overlay and returns the scroll it used: two columns when
 /// they fit, otherwise one column that j/k scroll.

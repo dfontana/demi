@@ -672,6 +672,7 @@ fn leader_expires_and_the_next_key_is_routed_normally() {
     assert!(app.expire_leader(deadline));
     assert!(app.leader_deadline.is_none());
     assert!(app.status.is_empty(), "expired hint: {}", app.status);
+    assert!(!screen(&mut app, 80, 24).contains("Leader"));
 
     app.key(key('i'));
     assert_eq!(app.focus, Focus::Input);
@@ -685,9 +686,11 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     app.key(key(' '));
     assert!(app.leader_deadline.is_some());
 
+    assert!(screen(&mut app, 80, 24).contains("Leader"));
     app.key(code(CrosstermKeyCode::Esc));
 
     assert!(app.leader_deadline.is_none());
+    assert!(!screen(&mut app, 80, 24).contains("Leader"));
     assert!(app.status.is_empty(), "cancelled hint: {}", app.status);
     assert_eq!(
         app.focus,
@@ -702,11 +705,18 @@ fn leader_sequence_succeeds_before_its_deadline() {
     app.key(key(' '));
     assert!(app.leader_deadline.is_some());
 
+    let popup = screen(&mut app, 80, 24);
+    for pair in ["attach", "inbox", "park", "kill", "resume all"] {
+        assert!(popup.contains(pair), "missing {pair}: {popup}");
+    }
+    assert!(!popup.lines().last().unwrap().contains("Leader"), "{popup}");
+
     assert_eq!(
         app.key(key('a')),
         Some(HostAction::Attach("agent-a".into()))
     );
     assert!(app.leader_deadline.is_none());
+    assert!(!screen(&mut app, 80, 24).contains("Leader"));
 }
 
 #[test]
@@ -869,7 +879,7 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
         let footer = (0..width)
             .map(|x| buffer[(x, height - 1)].symbol())
             .collect::<String>();
-        assert!(footer.contains("TRANSCRIPT"), "focus cue: {footer}");
+        assert!(!footer.contains("TRANSCRIPT"), "focus label: {footer}");
     }
 }
 
@@ -917,7 +927,10 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Input);
         let input = screen(&mut app, width, height);
-        assert!(input.contains("INPUT"), "focus cue: {input}");
+        assert!(
+            !input.lines().last().unwrap().contains("INPUT"),
+            "footer: {input}"
+        );
         assert!(
             app.transcript_inner.height > 0,
             "the transcript stays visible"
@@ -1115,7 +1128,10 @@ fn narrow_tree_selects_folds_and_opens_the_transcript() {
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.focus, Focus::Transcript);
     let shown = screen(&mut app, 40, 20);
-    assert!(shown.contains("TRANSCRIPT"), "focus cue: {shown}");
+    assert!(
+        !shown.lines().last().unwrap().contains("TRANSCRIPT"),
+        "footer: {shown}"
+    );
     assert!(
         shown.contains("worker-1"),
         "the switcher, not folded: {shown}"
@@ -1157,7 +1173,10 @@ fn narrow_clicks_hit_the_rows_drawn() {
     assert_eq!(app.selected, Some("sub-1".into()));
     assert_eq!(app.focus, Focus::Transcript);
     let rendered = screen(&mut app, 60, 30);
-    assert!(rendered.contains("TRANSCRIPT"), "focus cue: {rendered}");
+    assert!(
+        !rendered.lines().last().unwrap().contains("TRANSCRIPT"),
+        "footer: {rendered}"
+    );
     assert_eq!(app.tree_rect, Rect::default());
     app.key(code(CrosstermKeyCode::Esc));
     let rendered = screen(&mut app, 60, 30);
@@ -1188,7 +1207,10 @@ fn narrow_clicks_hit_the_rows_drawn() {
     );
     assert_eq!(app.focus, Focus::Input);
     let rendered = screen(&mut app, 60, 30);
-    assert!(rendered.contains("INPUT"), "focus cue: {rendered}");
+    assert!(
+        !rendered.lines().last().unwrap().contains("INPUT"),
+        "footer: {rendered}"
+    );
     assert!(
         app.transcript_inner.height > 0,
         "the transcript stays visible"
@@ -2353,6 +2375,22 @@ fn a_new_open_question_rings_once() {
 }
 
 #[test]
+fn footer_omits_the_active_pane_name() {
+    let mut app = app();
+    for focus in [Focus::Tree, Focus::Transcript, Focus::Input, Focus::Inbox] {
+        app.focus = focus;
+        let text = screen(&mut app, 100, 30);
+        let footer = text.lines().last().expect("footer");
+        for pane in ["TREE", "TRANSCRIPT", "INPUT", "INBOX"] {
+            assert!(
+                !footer.contains(pane),
+                "{focus:?} footer contains {pane}: {footer}"
+            );
+        }
+    }
+}
+
+#[test]
 fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     let mut app = app();
     let text = screen(&mut app, 100, 30);
@@ -2375,6 +2413,14 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
+    assert!(
+        !text.contains("space a"),
+        "leader actions belong in the popup: {text}"
+    );
+    assert!(
+        !text.contains("space ctrl+r"),
+        "leader actions belong in the popup: {text}"
+    );
     // Pane-local keys are swallowed until the overlay closes.
     app.key(key('i'));
     assert!(app.help && app.focus == Focus::Transcript);
