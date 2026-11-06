@@ -512,6 +512,33 @@ pub fn remove_dir(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()
     Ok(())
 }
 
+/// A workspace's cache directory, `<cache root>/<workspace id>`, or `None`
+/// when the id is not one plain path component.
+pub fn cache_dir(cache_root: &Path, workspace_id: &str) -> Option<PathBuf> {
+    let mut components = Path::new(workspace_id).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) if name == workspace_id => {
+            Some(cache_root.join(name))
+        }
+        _ => None,
+    }
+}
+
+/// Deletes a Demi-owned workspace's cache directory, which Demi created at
+/// `<cache root>/<workspace id>`. Never follows a symlink out of the root.
+pub fn remove_cache_dir(cache_root: &Path, workspace_id: &str, owned: bool) -> Result<()> {
+    let Some(dir) = cache_dir(cache_root, workspace_id).filter(|_| owned) else {
+        return Err(Error::NotOwned(cache_root.join(workspace_id)));
+    };
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dir)?,
+        Ok(_) => std::fs::remove_file(&dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 /// FNV-1a: a stable, dependency-free short hash for directory names.
 fn fnv1a(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
@@ -645,6 +672,39 @@ mod tests {
         assert_ne!(a, repo_slug(Path::new("/home/u/other/demi")));
         assert!(repo_slug(Path::new("/x/my repo!")).starts_with("my_repo_-"));
         assert!(repo_slug(Path::new("/")).starts_with("root-"));
+    }
+
+    #[test]
+    fn cache_dirs_are_one_component_under_the_root_and_only_owned_ones_go() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache/ws");
+        assert_eq!(cache_dir(&root, "w1"), Some(root.join("w1")));
+        for bad in ["", ".", "..", "a/b", "/abs", "../x"] {
+            assert_eq!(cache_dir(&root, bad), None, "{bad}");
+        }
+        let dir = root.join("w1");
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/x"), "x").unwrap();
+        // Not owned, or not one component: refused, nothing deleted.
+        let outside = temp.path().join("precious");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(matches!(
+            remove_cache_dir(&root, "w1", false),
+            Err(Error::NotOwned(_))
+        ));
+        assert!(matches!(
+            remove_cache_dir(&root, "../../precious", true),
+            Err(Error::NotOwned(_))
+        ));
+        assert!(dir.exists() && outside.exists());
+        // A symlink in the root is removed, not followed.
+        std::os::unix::fs::symlink(&outside, root.join("w2")).unwrap();
+        remove_cache_dir(&root, "w2", true).unwrap();
+        assert!(!root.join("w2").exists() && outside.exists());
+        remove_cache_dir(&root, "w1", true).unwrap();
+        assert!(!dir.exists() && root.exists());
+        // Already gone is fine.
+        remove_cache_dir(&root, "w1", true).unwrap();
     }
 
     #[test]

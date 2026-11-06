@@ -51,6 +51,9 @@ const RECONNECT: Duration = Duration::from_secs(5);
 /// Idle state and delivery blockers are rechecked at a low rate while a
 /// worker is otherwise idle; the timer itself remains a monotonic deadline.
 const AUTO_PARK_RECHECK: Duration = Duration::from_secs(5);
+/// Mid-run usage/context refreshes (at Pi `turn_end`) are at most this
+/// frequent; the settle-time refresh always runs.
+const TURN_STATS_EVERY: Duration = Duration::from_secs(10);
 
 pub enum Cmd {
     Admitted(LaunchIntent),
@@ -358,6 +361,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         stopping: None,
         answer_receipts: HashMap::new(),
         want_stats: false,
+        stats_at: None,
         pending: VecDeque::new(),
         tick_for: None,
         lease: None,
@@ -433,6 +437,8 @@ struct Actor {
     /// when that correlated write is accepted.
     answer_receipts: HashMap<String, AnswerReceipt>,
     want_stats: bool,
+    /// When session stats were last requested (throttles turn-end refreshes).
+    stats_at: Option<Instant>,
     /// One entry per shim request awaiting its reply, in order: the native
     /// id for an answer's write, so a refused write un-answers it.
     pending: VecDeque<Option<String>>,
@@ -880,6 +886,7 @@ impl Actor {
         self.d
             .reg
             .set_last_status_before_interrupt(&self.id, None)?;
+        let followups = intent.followups;
         if let Some(Prompt { text, mode, origin }) = intent.prompt {
             // Delayed admission must do the same dynamic slash preflight as
             // an immediate send; attach-only commands never become model text.
@@ -893,6 +900,13 @@ impl Actor {
             let (reply, _) = oneshot::channel();
             self.send_running(text, mode, origin, Disposition::Sent, reply)
                 .await;
+            // Messages sent while queued follow in order, with their senders'
+            // modes, as if they had arrived just after the launch prompt.
+            for Prompt { text, mode, origin } in followups {
+                let (reply, _) = oneshot::channel();
+                self.send_running(text, mode, origin, Disposition::Sent, reply)
+                    .await;
+            }
         } else {
             self.status = RunStatus::Idle;
             self.d.reg.set_status(&self.id, RunStatus::Idle)?;
@@ -907,6 +921,7 @@ impl Actor {
         let intent = LaunchIntent {
             prepare: self.d.reg.latest_launch(&self.id)?.is_none() && rec.workspace_id.is_none(),
             prompt,
+            followups: Vec::new(),
         };
         let admitted = self.d.submit(&self.id, repo.as_deref(), &intent)?;
         if admitted && let Err(e) = self.execute_launch(intent).await {
@@ -1052,7 +1067,8 @@ impl Actor {
 
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
-        let env: Vec<_> = attach::env(cfg, &rec, true).into_iter().collect();
+        let places = crate::cache::places(&self.d, &rec)?;
+        let env: Vec<_> = attach::env(cfg, &rec, true, &places).into_iter().collect();
         let manifest = json!({
             "argv": argv,
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -1457,7 +1473,10 @@ impl Actor {
                     return;
                 }
                 self.set_lifecycle(Lifecycle::Attached);
-                let created = attach::create(&self.d.cfg, &rec, &l).await;
+                let created = match crate::cache::places(&self.d, &rec) {
+                    Ok(places) => attach::create(&self.d.cfg, &rec, &l, &places).await,
+                    Err(e) => Err(e),
+                };
                 if let Err(e) = created {
                     match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
                         Ok(false) => {
@@ -1999,7 +2018,20 @@ impl Actor {
                 match rec.lifecycle {
                     Lifecycle::Attached => return Err("the agent is attached".into()),
                     Lifecycle::Queued => {
-                        return Err("the agent is queued; wait for admission or stop it".into());
+                        // Held in the durable intent and delivered after
+                        // admission; the sender is told it queued.
+                        let prompt = Prompt {
+                            text: text.clone(),
+                            mode,
+                            origin,
+                        };
+                        if self.d.add_queued_prompt(&self.id, prompt)? {
+                            return Ok(Disposition::Queued);
+                        }
+                        return Err(
+                            "the agent left the queue while the message was sent; send it again"
+                                .into(),
+                        );
                     }
                     Lifecycle::Starting => return Err("the agent is still starting".into()),
                     _ => {}
@@ -2015,6 +2047,7 @@ impl Actor {
                         mode,
                         origin,
                     }),
+                    followups: Vec::new(),
                 };
                 if !self.d.submit(&self.id, repo.as_deref(), &intent)? {
                     return Ok(Disposition::Queued);
@@ -2507,6 +2540,15 @@ impl Actor {
                     match d {
                         Output::Event(e) => events.push(e),
                         Output::Probed => self.checking_idle = false,
+                        Output::TurnEnded => {
+                            if live
+                                && self
+                                    .stats_at
+                                    .is_none_or(|at| at.elapsed() >= TURN_STATS_EVERY)
+                            {
+                                self.want_stats = true;
+                            }
+                        }
                         Output::Accepted { id, result } => {
                             if let Some(reply) = self.delivery_receipts.remove(&id) {
                                 let _ = reply.send(result);
@@ -3058,6 +3100,7 @@ impl Actor {
     /// Follow-up actions once a live record is in.
     async fn after_record(&mut self) {
         if std::mem::take(&mut self.want_stats) {
+            self.stats_at = Some(Instant::now());
             let _ = self.write_cmd(AgentCommand::GetStats).await;
         }
         let settled = matches!(self.status, RunStatus::Idle | RunStatus::RateLimited)
@@ -3120,7 +3163,12 @@ impl Actor {
                 }
                 self.status = *status;
                 row = true;
-                reg.set_status(&self.id, *status)
+                let r = reg.set_status(&self.id, *status);
+                // A worker leaving its turn frees its capacity slot (§11).
+                if live && previous_status != *status && !crate::admission::mid_turn(*status) {
+                    self.d.drain_queue();
+                }
+                r
             }
             AgentEvent::Usage(u) => {
                 row = true;

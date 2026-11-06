@@ -5,6 +5,7 @@
 mod admission;
 mod agent;
 mod attach;
+mod cache;
 pub mod config;
 mod daemon;
 mod delivery;

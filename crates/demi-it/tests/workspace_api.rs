@@ -299,7 +299,8 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
 #[test]
 fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden() {
     let world = World::new();
-    // Three writers fill this repo's capacity, so the root-base job queues.
+    // Idle writers hold no capacity slot (§11 Limits), so the root-base job
+    // is admitted beside them and fails at workspace preparation.
     fs::create_dir_all(world.path("home/config/demi")).unwrap();
     fs::write(
         world.path("home/config/demi/config.toml"),
@@ -351,21 +352,29 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert_eq!(nested_row["parentId"], parent_id);
     assert_eq!(nested_row["depth"], 2);
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
-    let too_deep = world
+    // No default depth limit, and a worker's child with no workspace choice
+    // joins its parent's workspace (owner, Round 11).
+    let deeper = world
         .cmd(BIN)
         .current_dir(&child_path)
         .env("DEMI_AGENT_ID", &nested_id)
         .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--name", "too-deep", "third-level task"])
+        .args(["dispatch", "--name", "deeper", "third-level task"])
         .output()
         .unwrap();
-    assert!(!too_deep.status.success());
     assert!(
-        String::from_utf8_lossy(&too_deep.stderr).contains("maximum dispatch depth 2"),
+        deeper.status.success(),
         "{}",
-        String::from_utf8_lossy(&too_deep.stderr)
+        String::from_utf8_lossy(&deeper.stderr)
     );
-    assert!(world.rows().iter().all(|row| row["name"] != "too-deep"));
+    let deeper_row = world.idle("deeper");
+    assert_eq!(deeper_row["parentId"], nested_id);
+    assert_eq!(deeper_row["depth"], 3);
+    assert!(nested_row["workspaceId"].is_string(), "{nested_row}");
+    assert_eq!(deeper_row["workspaceId"], nested_row["workspaceId"]);
+    assert_eq!(deeper_row["cwd"], nested_row["cwd"]);
+    // Parked, it no longer holds one of the three writer slots below.
+    world.ok(&["stop", "deeper"]);
     assert!(child_path.starts_with(world.path("home/data/demi/workspaces")));
     assert_eq!(child_path.parent(), parent_path.parent());
     assert_eq!(
@@ -441,12 +450,6 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         "must fail",
     ]);
     assert!(root_out.contains("root-base"));
-    // Three live writers own the configured per-repo capacity. Even an invalid
-    // base is not prepared until admission; retire the completed explicit job.
-    world.until("root-base", "queue behind the three writers", |row| {
-        row["lifecycle"]["state"] == "queued"
-    });
-    world.ok(&["stop", "explicit"]);
     let failed = world.until("root-base", "reject the root base", |row| {
         row["lifecycle"]["state"] == "failed"
     });
@@ -1052,4 +1055,136 @@ fn forgetting_a_stale_workspace_reports_its_kept_edits() {
     let ls = world.ok(&["ls"]);
     assert!(!ls.contains("(demi-old@)"), "{ls}");
     assert_eq!(world.row("old").get("jjWorkspace"), None);
+}
+
+/// The value of `name` the fake harness reports in `agent`'s environment.
+fn agent_env(world: &World, agent: &str, name: &str) -> String {
+    world.ok(&["send", agent, &format!("fake-env:{name}")]);
+    let want = format!("env {name}=");
+    let show = show_until(world, agent, &want);
+    show.rsplit(&want)
+        .next()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// Every agent in a Demi workspace gets that workspace's `DEMI_CACHE_DIR`
+/// outside its working copy; shared agents get a per-repo one; configured
+/// `[launch.env]` templates expand against them; forget keeps the cache and
+/// `--delete-dir` deletes it, never another directory.
+#[test]
+fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
+    let world = World::new();
+    let repo = world.repo("cachey");
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWS_DIR = '{{workspace}}'\n\n[repos.\"{}\".env]\nREPO_ONLY = 'yes {{repo}}'\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    dispatch_isolated(&world, &repo, "w");
+    let workspace = PathBuf::from(world.row("w")["cwd"].as_str().unwrap());
+    let ws_id = world.row("w")["workspaceId"].as_str().unwrap().to_owned();
+    let caches = world.path("home/.cache/demi");
+    let cache = caches.join("ws").join(&ws_id);
+    assert_eq!(
+        agent_env(&world, "w", "DEMI_CACHE_DIR"),
+        cache.display().to_string()
+    );
+    assert!(cache.is_dir() && !cache.starts_with(&workspace));
+    assert_eq!(
+        agent_env(&world, "w", "CARGO_TARGET_DIR"),
+        cache.join("target").display().to_string()
+    );
+    assert_eq!(
+        agent_env(&world, "w", "WS_DIR"),
+        workspace.display().to_string()
+    );
+    assert_eq!(
+        agent_env(&world, "w", "REPO_ONLY"),
+        format!("yes {}", fs::canonicalize(&repo).unwrap().display())
+    );
+
+    // A shared dispatch whose cwd is inside the workspace shares its cache.
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--name",
+        "inside",
+        "task",
+    ]);
+    world.idle("inside");
+    assert_eq!(
+        agent_env(&world, "inside", "DEMI_CACHE_DIR"),
+        cache.display().to_string()
+    );
+
+    // A worker's child that names no workspace joins its parent's workspace
+    // (owner, Round 11), and so shares its cache directory.
+    let w_id = world.row("w")["id"].as_str().unwrap().to_owned();
+    let joined = world
+        .cmd(BIN)
+        .current_dir(&workspace)
+        .env("DEMI_AGENT_ID", &w_id)
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args(["dispatch", "--name", "joined", "task"])
+        .output()
+        .unwrap();
+    assert!(
+        joined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let joined_row = world.idle("joined");
+    assert_eq!(joined_row["workspaceId"], ws_id.as_str());
+    assert_eq!(
+        agent_env(&world, "joined", "DEMI_CACHE_DIR"),
+        cache.display().to_string()
+    );
+
+    // Shared mode in the owner's checkout: a per-repository cache, and no
+    // `{workspace}` to expand.
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--name",
+        "shared",
+        "task",
+    ]);
+    world.idle("shared");
+    let shared = agent_env(&world, "shared", "DEMI_CACHE_DIR");
+    assert!(
+        shared.starts_with(&caches.join("repo/cachey-").display().to_string()),
+        "{shared}"
+    );
+    assert_eq!(agent_env(&world, "shared", "WS_DIR"), "<unset>");
+    assert_eq!(
+        agent_env(&world, "shared", "CARGO_TARGET_DIR"),
+        format!("{shared}/target")
+    );
+
+    // Forget keeps the cache; --delete-dir deletes it and nothing else.
+    let unrelated = caches.join("ws/not-a-demi-workspace");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(cache.join("artifact"), "built").unwrap();
+    world.ok(&["stop", "w", "inside", "joined", "--kill"]);
+    assert!(world.ok(&["forget", "w"]).contains("directory kept"));
+    assert!(cache.join("artifact").exists());
+    assert!(
+        world
+            .ok(&["forget", "w", "--delete-dir"])
+            .contains("directory deleted")
+    );
+    assert!(!cache.exists() && !workspace.exists());
+    assert!(unrelated.exists() && PathBuf::from(&shared).exists());
 }

@@ -20,8 +20,8 @@ use crate::driver::{
 };
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 8] = [
-    "dispatch", "send", "agents", "stop", "wait", "result", "inbox", "answer",
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 9] = [
+    "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer",
 ];
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
@@ -182,6 +182,7 @@ impl Driver for PiDriver {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
+                Decoded::TurnEnded => out.push(Output::TurnEnded),
                 // A queued prompt is accepted only once Pi consumes it.
                 Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
                 Decoded::Cleared {
@@ -499,7 +500,7 @@ mod tests {
         assert!(argv.windows(2).any(|pair| {
             pair == [
                 "--tools",
-                "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer",
+                "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer",
             ]
         }));
         assert!(
@@ -534,7 +535,7 @@ mod tests {
         assert!(attached_allowlist.windows(2).any(|pair| {
             pair == [
                 "--tools",
-                "read,dispatch,send,agents,stop,wait,result,inbox,answer",
+                "read,dispatch,send,agents,stop,remove,wait,result,inbox,answer",
             ]
         }));
         let inherited = McpSel::Inherit;
@@ -556,7 +557,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
+            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");

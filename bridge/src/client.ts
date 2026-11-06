@@ -19,7 +19,8 @@ export interface BridgeClient {
    * Run one call on its own identity-bound connection, closed when the reply
    * arrives. Aborting `signal` rejects at once and closes that connection, so
    * demid drops whatever the call held (a pending wait's coverage and any
-   * unwritten claim). Never retried.
+   * unwritten claim). Never retried here; a transport failure rejects with
+   * `BridgeDisconnectedError` so a caller (the `wait` tool) may retry.
    */
   callIsolated<T = unknown>(
     method: string,
@@ -45,6 +46,15 @@ export class BridgeRpcError extends Error {
     super(message);
     this.name = "BridgeRpcError";
     this.code = code;
+  }
+}
+
+/** The daemon connection closed (or never opened) before a reply arrived:
+ * a transport failure such as a daemon restart, not a refusal. */
+export class BridgeDisconnectedError extends Error {
+  constructor(message = "Demi daemon connection closed before the reply arrived") {
+    super(message);
+    this.name = "BridgeDisconnectedError";
   }
 }
 
@@ -196,7 +206,7 @@ class JsonRpcBridgeClient implements BridgeClient {
         }
       });
       socket.on("error", (error) => this.log(`socket error: ${error.message}`));
-      socket.on("close", () => finish(new Error("Demi daemon connection closed before the reply arrived")));
+      socket.on("close", () => finish(new BridgeDisconnectedError()));
     });
   }
 
@@ -356,7 +366,7 @@ class JsonRpcBridgeClient implements BridgeClient {
     this.connecting = false;
     this.helloId = undefined;
     this.input = "";
-    const error = new Error("Demi daemon connection closed before the reply arrived");
+    const error = new BridgeDisconnectedError();
     for (const call of this.inFlight.values()) call.reject(error);
     this.inFlight.clear();
     if (this.active) this.reconnect();

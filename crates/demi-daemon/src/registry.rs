@@ -17,6 +17,7 @@ use demi_protocol::event::{AgentEvent, QueuedMessage};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
+use demi_protocol::meta::Origin;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -641,6 +642,21 @@ impl Registry {
         })
     }
 
+    /// Rewrite a still-queued intent. False if it was admitted or cancelled.
+    pub(crate) fn set_queued_intent(
+        &self,
+        id: &AgentId,
+        intent: &crate::admission::LaunchIntent,
+    ) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE admissions SET intent = ?1 WHERE agent_id = ?2 AND intent IS NOT NULL",
+                params![to_json(intent), id.0],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
@@ -787,6 +803,16 @@ impl Registry {
         let mut map = self.stale.lock().unwrap();
         let entry = map.entry(id.clone()).or_default();
         std::mem::replace(&mut entry.notice, notice.clone()) != notice
+    }
+
+    /// Whether the owner's (human) steering message waits in the agent's
+    /// harness queue, i.e. arrives once its current tool call returns.
+    pub fn owner_steer_queued(&self, id: &AgentId) -> bool {
+        self.live.lock().unwrap().get(id).is_some_and(|live| {
+            live.queued
+                .iter()
+                .any(|q| !q.follow_up && q.origin == Some(Origin::Human))
+        })
     }
 
     /// A new launch reports afresh.

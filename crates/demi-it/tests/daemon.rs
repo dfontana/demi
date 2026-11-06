@@ -22,9 +22,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 const WAIT: Duration = Duration::from_secs(15);
 
 #[test]
-fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
+fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     let mut w = World::new();
-    // The director is exempt from max_running; one worker fills the cap.
+    // The director is exempt from max_running, and idle workers hold no slot.
     w.limits(1, 1);
     w.one_minute_auto_park();
     w.start();
@@ -36,10 +36,8 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         .unwrap()
         .to_owned();
     c.idle(&director);
-    let queued = c.spawn(&w.path("work"), "queued behind idle worker");
-    c.until(&queued, "queued admission", |row| {
-        row["lifecycle"]["state"] == "queued"
-    });
+    let beside = c.spawn(&w.path("work"), "admitted beside idle worker");
+    c.idle(&beside);
 
     // The elapsed baseline is intentionally not persisted. After a restart,
     // this worker must get a fresh full minute before it is parked.
@@ -48,7 +46,6 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
     w.start();
     let mut c = w.client();
     assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
-    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     std::thread::sleep(Duration::from_secs(50));
     assert_eq!(
         c.row(&worker)["lifecycle"]["state"],
@@ -67,17 +64,17 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         parked["lastActivity"]["summary"],
         "Auto-parked after 1m idle"
     );
-    c.idle(&queued);
-    assert!(w.agent_dir(&queued).join("launch.1.json").is_file());
     assert!(
-        c.messages(&queued)
+        c.messages(&beside)
             .iter()
-            .any(|(_, text)| { text == "ok: queued behind idle worker" })
+            .any(|(_, text)| { text == "ok: admitted beside idle worker" })
     );
     assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
     assert_eq!(c.row(&director)["status"], "idle");
 
     // A send to a parked worker still goes through the shared admission gate.
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
     assert_eq!(
         c.ok(
             "agents.send",
@@ -85,7 +82,7 @@ fn idle_auto_park_drains_fifo_and_send_relaunches_workers_but_not_directors() {
         ),
         "queued"
     );
-    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    c.ok("agents.stop", json!({"id":holder,"mode":"park"}));
     c.idle(&worker);
     assert!(w.agent_dir(&worker).join("launch.2.json").is_file());
     let worker_messages = c.messages(&worker);
@@ -111,11 +108,12 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     w.limits(2, 3);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    let b = c.spawn(&w.path("work"), "second");
-    c.idle(&a);
-    c.idle(&b);
-    let third = c.spawn(&w.path("work"), "third");
+    // Only workers mid-turn hold slots.
+    let a = c.spawn(&w.path("work"), &busy());
+    let b = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
+    c.working(&b);
+    let third = c.spawn(&w.path("work"), &busy());
     let fourth = c.spawn(&w.path("work"), "fourth");
     for id in [&third, &fourth] {
         assert_eq!(c.row(id)["lifecycle"]["state"], "queued");
@@ -124,10 +122,11 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
             "no shim, manifest or launch before admission"
         );
     }
-    let send = c
-        .call("agents.send", json!({"id":third,"text":"jump queue"}))
-        .unwrap_err();
-    assert!(send["message"].as_str().unwrap().contains("queued"));
+    // A send to a queued agent is held for its admission, not refused.
+    assert_eq!(
+        c.ok("agents.send", json!({"id":fourth,"text":"jump queue"})),
+        "queued"
+    );
     assert!(c.call("agents.resume", json!({"id":third})).is_err());
     assert!(c.call("attach.begin", json!({"id":third})).is_err());
     let mut cli = Command::new(BIN);
@@ -141,24 +140,15 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     let mut c = w.client();
     assert_eq!(c.row(&third)["lifecycle"]["state"], "queued");
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    c.idle(&third);
+    c.working(&third);
     assert_eq!(
         c.row(&fourth)["lifecycle"]["state"],
         "queued",
         "strict FIFO"
     );
-    assert!(
-        c.messages(&third)
-            .iter()
-            .any(|(_, text)| text == "ok: third")
-    );
     c.ok("agents.stop", json!({"id":b,"mode":"kill"}));
     c.idle(&fourth);
-    assert!(
-        c.messages(&fourth)
-            .iter()
-            .any(|(_, text)| text == "ok: fourth")
-    );
+    assert!(wait(|| c.user_texts(&fourth) == ["fourth", "jump queue"]));
 }
 
 #[test]
@@ -167,8 +157,8 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    c.idle(&a);
+    let a = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
     let err = c
         .call(
             "agents.spawn",
@@ -212,8 +202,8 @@ fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
     let a = c.spawn(&w.path("work"), "first");
     c.idle(&a);
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    let b = c.spawn(&w.path("work"), "second");
-    c.idle(&b);
+    let b = c.spawn(&w.path("work"), &busy());
+    c.working(&b);
     assert_eq!(
         c.ok("agents.send", json!({"id":a,"text":"saved prompt"})),
         "queued"
@@ -246,8 +236,8 @@ fn limits_restart_admits_queued_intent_but_not_an_interrupted_turn() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let crashed = c.spawn(&w.path("work"), "crashes while daemon is gone");
-    c.idle(&crashed);
+    let crashed = c.spawn(&w.path("work"), &busy());
+    c.working(&crashed);
     let queued = c.spawn(&w.path("work"), "pending explicit dispatch");
     w.kill_daemon();
     kill(Pid::from_raw(harness_pid(&crashed)), Signal::SIGKILL).unwrap();
@@ -265,8 +255,8 @@ fn limits_a_failed_admission_releases_its_slot_for_the_next_intent() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let a = c.spawn(&w.path("work"), "first");
-    c.idle(&a);
+    let a = c.spawn(&w.path("work"), &busy());
+    c.working(&a);
     let bad = c.ok(
         "agents.spawn",
         json!({"role":"worker","cwd":w.path("work"), "workspace":{"kind":"isolated"}}),
@@ -289,9 +279,25 @@ fn limits_resume_all_queues_excess_and_never_auto_resumes_interrupted() {
     w.limits(4, 3);
     w.start();
     let mut c = w.client();
-    let ids: Vec<_> = (0..4).map(|_| c.spawn(&w.path("work"), "hello")).collect();
+    // Every launch's first turn (the task, then the resume message) stays
+    // busy, so resumed workers keep their slots.
+    let script = w.path("busy.jsonl");
+    let turn = json!({"reply":"busy","chunks":1,"delay_ms":600_000});
+    fs::write(&script, format!("{turn}\n{turn}\n")).unwrap();
+    let ids: Vec<_> = (0..4)
+        .map(|n| {
+            c.ok(
+                "agents.spawn",
+                json!({"role":"worker","name":format!("w{n}"),"cwd":w.path("work"),
+                    "task":"hello","env":{"DEMI_FAKE_SCRIPT":script}}),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
     for id in &ids {
-        c.idle(id);
+        c.working(id);
         kill(Pid::from_raw(harness_pid(id)), Signal::SIGKILL).unwrap();
         c.until(id, "interrupted", |r| {
             r["lifecycle"]["state"] == "interrupted"
@@ -355,14 +361,14 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     w.start();
     let mut c = w.client();
     let spawn_writer = |c: &mut Client, cwd: &Path| {
-        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":"write", "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
+        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":busy(), "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
     };
     let a = spawn_writer(&mut c, &repo);
-    let first = c.idle(&a);
-    let reader = c.spawn(&repo, "read only");
-    c.idle(&reader);
+    let first = c.working(&a);
+    let reader = c.spawn(&repo, &busy());
+    c.working(&reader);
     let other_writer = spawn_writer(&mut c, &other_repo);
-    c.idle(&other_writer); // a different repo has its own writer allowance
+    c.working(&other_writer); // a different repo has its own writer allowance
     let b = spawn_writer(&mut c, &alias);
     let join = c.ok("agents.spawn", json!({"role":"worker","cwd":repo,"task":"joined", "workspace":{"kind":"join","workspace_id":first["workspaceId"]}}))["id"].as_str().unwrap().to_owned();
     for id in [&b, &join] {
@@ -372,7 +378,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
         assert!(!w.agent_dir(id).exists());
     }
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
-    c.idle(&b);
+    c.working(&b);
     assert_eq!(c.row(&join)["lifecycle"]["state"], "queued");
     let refused = c
         .call("workspaces.forget", json!({"id":a,"deleteDir":true}))
@@ -448,8 +454,8 @@ fn limits_directors_are_exempt_from_capacity_and_never_park() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
-    c.idle(&worker);
+    let worker = c.spawn(&w.path("work"), &busy());
+    c.working(&worker);
     // Capacity is full, yet the director is admitted and takes no slot.
     let d = c.ok("director.ensure", json!({}))["id"]
         .as_str()
@@ -488,9 +494,9 @@ fn director_new_at_full_capacity_runs_and_leaves_the_queue_alone() {
         .to_owned();
     c.idle(&old);
     let mut director = w.agent_client(&old);
-    let running = director.spawn(&w.path("work"), "running child");
+    let running = director.spawn(&w.path("work"), &busy());
+    c.working(&running);
     let queued = director.spawn(&w.path("work"), "queued child");
-    c.idle(&running);
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     let fresh = c.ok("director.new", json!({}))["id"]
         .as_str()
@@ -517,8 +523,8 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
         .unwrap()
         .to_owned();
     c.idle(&d);
-    let worker = c.spawn(&w.path("work"), "holds the only worker slot");
-    c.idle(&worker);
+    let worker = c.spawn(&w.path("work"), &busy());
+    c.working(&worker);
     let queued = c.spawn(&w.path("work"), "queued behind the worker");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     c.ok(
@@ -543,6 +549,8 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
 }
 
+#[path = "capacity/mod.rs"]
+mod capacity_cases;
 #[path = "delivery/mod.rs"]
 mod delivery_cases;
 #[path = "integration/mod.rs"]
@@ -731,6 +739,11 @@ impl Drop for World {
     }
 }
 
+/// What a recipient sees of another agent's send (DESIGN §5).
+fn agent_msg(name: &str, id: &str, text: &str) -> String {
+    format!("<agent-message from=\"{name}\" id=\"{id}\">\n{text}\n</agent-message>")
+}
+
 fn wait(f: impl FnMut() -> bool) -> bool {
     wait_for(WAIT, f)
 }
@@ -833,6 +846,22 @@ impl Client {
         })
     }
 
+    /// Live and mid-turn: the state that holds a capacity slot.
+    fn working(&mut self, id: &str) -> Value {
+        self.until(id, "mid-turn", |r| {
+            r["lifecycle"]["state"] == "running"
+                && !matches!(r["status"].as_str(), Some("idle" | "starting"))
+        })
+    }
+
+    fn user_texts(&mut self, id: &str) -> Vec<String> {
+        self.messages(id)
+            .into_iter()
+            .filter(|(kind, _)| kind == "user_message_chunk")
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     fn spawn(&mut self, cwd: &Path, task: &str) -> String {
         let r = self.ok(
             "agents.spawn",
@@ -863,6 +892,11 @@ impl Client {
 
 fn fake(turn: Value) -> String {
     format!("fake:{turn}")
+}
+
+/// A turn that stays busy (holding a capacity slot) until stopped.
+fn busy() -> String {
+    slow("busy", 1, 600_000)
 }
 
 /// A reply streamed in `chunks` pieces, `ms` apart.
@@ -949,7 +983,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -972,7 +1006,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -1033,8 +1067,8 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         fs::write(&script, "{\"error\":\"CUSTOM WINDOW reached\"}\n").unwrap();
         w.start();
         let mut c = w.client();
-        let blocker = c.spawn(&repo, "block capacity");
-        c.idle(&blocker);
+        let blocker = c.spawn(&repo, &busy());
+        c.working(&blocker);
         let spec = json!({"role":"worker", "cwd":repo, "task":"original task",
             "model":"provider/dispatch-model", "thinking":"high", "tools":"read,edit",
             "workspace":{"kind":"isolated","base":"@-"}, "env":{"DEMI_FAKE_SCRIPT":script}});
@@ -1050,7 +1084,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             .as_str()
             .unwrap()
             .to_owned();
-        let tail = c.spawn(&repo, "FIFO tail");
+        let tail = c.spawn(&repo, &busy());
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).exists());
         assert!(c.row(&limited)["workspaceId"].is_null());
@@ -1058,7 +1092,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         c.until(&limited, "rate-limited stop", |r| {
             r["lifecycle"]["state"] == "stopped" && r["lifecycle"]["reason"] == "rate_limited"
         });
-        c.idle(&tail); // Rate-limit exit releases its capacity, not an auto-resume.
+        c.working(&tail); // Rate-limit exit releases its capacity, not an auto-resume.
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "stopped");
         let original = c.transcript(&limited);
         let user = original["entries"]
@@ -1072,7 +1106,13 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         if action == "resume" {
             c.ok("agents.resume", json!({"id":limited}));
         } else {
-            let mut caller = w.agent_client(&tail);
+            // The director reaches any agent; a worker only its parent and
+            // descendants.
+            let director = c.ok("director.ensure", json!({}))["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut caller = w.agent_client(&director);
             assert_eq!(
                 caller.ok(
                     "agents.send",
@@ -1106,14 +1146,18 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         );
         assert_eq!(
             continued["_meta"]["demi"]["origin"],
-            if action == "resume" { "demi" } else { "agent" }
+            if action == "resume" {
+                "demi"
+            } else {
+                "director"
+            }
         );
         if action == "send" {
             assert!(
                 continued["content"]["text"]
                     .as_str()
                     .unwrap()
-                    .ends_with("continue after limit")
+                    .ends_with("continue after limit\n</agent-message>")
             );
         }
         for n in [1, 2] {
@@ -1127,7 +1171,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
                 ("--thinking", "high"),
                 (
                     "--tools",
-                    "read,edit,dispatch,send,agents,stop,wait,result,inbox,answer",
+                    "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer",
                 ),
             ] {
                 assert!(
@@ -1561,12 +1605,17 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agents.send",
         json!({"id": root, "text": "director send", "origin": "human"}),
     );
+    let director_send = agent_msg(
+        director_row["name"].as_str().unwrap(),
+        &director,
+        "director send",
+    );
     assert!(wait(|| human
         .messages(&root)
         .iter()
-        .any(|(_, text)| text == "ok: director send")));
+        .any(|(_, text)| *text == format!("ok: {director_send}"))));
     assert_eq!(
-        prompt(&root, "director send")["_meta"]["demi"]["origin"],
+        prompt(&root, &director_send)["_meta"]["demi"]["origin"],
         "director"
     );
     let child = from_director.ok(
@@ -1611,34 +1660,37 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agents.send",
         json!({"id": grandchild, "text": "worker send", "origin": "director"}),
     );
+    let worker_send = agent_msg("director-child", &child, "worker send");
     assert!(wait(|| human
         .messages(&grandchild)
         .iter()
-        .any(|(_, text)| text == "ok: worker send")));
+        .any(|(_, text)| *text == format!("ok: {worker_send}"))));
     assert_eq!(
-        prompt(&grandchild, "worker send")["_meta"]["demi"]["origin"],
+        prompt(&grandchild, &worker_send)["_meta"]["demi"]["origin"],
         "agent"
     );
 
+    // No default depth limit (owner, Round 11); `[limits] max_depth`
+    // refusals are covered by configured_max_depth_is_enforced_….
     let mut from_grandchild = world.agent_client(&grandchild);
-    let refused = from_grandchild.call(
+    let third = from_grandchild.ok(
         "agents.spawn",
-        json!({"role": "worker", "cwd": world.path("work"), "task": "third level"}),
-    );
-    let error = refused.unwrap_err();
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("maximum dispatch depth 2"),
-        "{error}"
-    );
+        json!({"role": "worker", "cwd": world.path("work"),
+               "task": fake(json!({"reply": "third level"})), "name": "third-level"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third_row = human.idle(&third);
+    assert_eq!(third_row["parentId"], grandchild);
+    assert_eq!(third_row["depth"], 3);
+    // Its result goes to the grandchild; let that turn settle first.
+    assert!(wait(|| human.messages(&grandchild).iter().any(
+        |(kind, text)| kind == "agent_message_chunk" && text.contains("third level")
+    )));
+    human.idle(&grandchild);
     let tree = human.ok("agents.list", json!({}));
-    assert_eq!(
-        tree.as_array().unwrap().len(),
-        4,
-        "refused child was not recorded"
-    );
+    assert_eq!(tree.as_array().unwrap().len(), 5);
     let before = human.transcript(&grandchild)["entries"].clone();
     world.kill_daemon();
     world.start();
@@ -1667,9 +1719,21 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         .to_owned();
     let worker = c.spawn(&w.path("work"), "worker caller");
     c.idle(&worker);
-    let target = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 250));
-    c.until(&target, "busy target", |r| r["status"] == "thinking");
+    // A worker may message only its parent and descendants: the target is
+    // its child.
     let mut from_worker = w.agent_client(&worker);
+    let target = from_worker.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":slow("a b c d e f g h", 8, 250)}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.until(&target, "busy target", |r| r["status"] == "thinking");
+    let worker_name = c.row(&worker)["name"].as_str().unwrap().to_owned();
+    let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    let worker_text = agent_msg(&worker_name, &worker, "queued worker follow-up");
+    let director_text = agent_msg(&director_name, &director, "queued director steer");
     from_worker.ok(
         "agents.send",
         json!({"id":target,"text":"queued worker follow-up","mode":"follow_up","origin":"human"}),
@@ -1686,10 +1750,10 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         let messages = c.messages(&target);
         messages
             .iter()
-            .any(|(_, text)| text == "ok: queued worker follow-up")
+            .any(|(_, text)| *text == format!("ok: {worker_text}"))
             && messages
                 .iter()
-                .any(|(_, text)| text == "ok: queued director steer")
+                .any(|(_, text)| *text == format!("ok: {director_text}"))
     }));
     c.idle(&target);
     let transcript = c.transcript(&target);
@@ -1705,10 +1769,11 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         3,
         "no original prompt or queued work is replayed"
     );
-    assert_eq!(users[0]["_meta"]["demi"]["origin"], "human");
-    assert_eq!(users[1]["content"]["text"], "queued director steer");
+    // The worker dispatched the target, so its task is the worker's.
+    assert_eq!(users[0]["_meta"]["demi"]["origin"], "agent");
+    assert_eq!(users[1]["content"]["text"], director_text.as_str());
     assert_eq!(users[1]["_meta"]["demi"]["origin"], "director");
-    assert_eq!(users[2]["content"]["text"], "queued worker follow-up");
+    assert_eq!(users[2]["content"]["text"], worker_text.as_str());
     assert_eq!(users[2]["_meta"]["demi"]["origin"], "agent");
     c.ok("agents.stop", json!({"id":target,"mode":"park"}));
     assert_eq!(
@@ -1716,6 +1781,56 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         transcript["entries"],
         "disk replay agrees"
     );
+}
+
+#[test]
+fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
+    let mut w = World::new();
+    w.start();
+    let mut human = w.client();
+    let director = spawn_director(&mut human, &w, "director");
+    let parent = human.spawn(&w.path("work"), &fake(json!({"reply": "parent"})));
+    let sibling = human.spawn(&w.path("work"), &fake(json!({"reply": "sibling"})));
+    let mut from_parent = w.agent_client(&parent);
+    let child = from_parent.spawn(&w.path("work"), &fake(json!({"reply": "child"})));
+    for id in [&parent, &sibling, &child] {
+        human.idle(id);
+        human.ok("agents.stop", json!({"id": id, "mode": "kill"}));
+        human.until(id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    }
+
+    let error = from_parent
+        .call("agents.remove", json!({"id": sibling}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not in your subtree"),
+        "{error}"
+    );
+    let error = from_parent
+        .call("agents.remove", json!({"id": director}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not in your subtree"),
+        "{error}"
+    );
+    from_parent.ok("agents.remove", json!({"id": child, "workspace": "keep"}));
+    let mut from_director = w.agent_client(&director);
+    from_director.ok("agents.remove", json!({"id": sibling}));
+    let left: Vec<String> = human
+        .ok("agents.list", json!({}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(left.contains(&parent) && left.contains(&director));
+    assert!(!left.contains(&child) && !left.contains(&sibling));
 }
 
 #[test]
@@ -3129,7 +3244,23 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
             {"method":"setWidget","widgetKey":"todo","widgetLines":["- a","- b"],"widgetPlacement":"belowEditor"}
         ]})
     );
-    let id = c.spawn(&w.path("work"), &task);
+    // A worker reaches its descendants: the peer that messages this agent
+    // below is its parent.
+    let peer = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"peer","name":"peer"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&peer);
+    let id = w.agent_client(&peer).ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":task}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let row = c.until(&id, "extension ui on the row", |row| {
         row["extensionStatus"]["mcp"] == "2 servers" && row["widgets"][0]["key"] == "todo"
     });
@@ -3146,14 +3277,14 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     assert_eq!(row["queued"][0]["origin"], "human", "{row}");
     // Another agent's message in the same queue is not the owner's to edit.
-    let peer = c.spawn(&w.path("work"), "peer");
-    c.idle(&peer);
     w.agent_client(&peer).ok(
         "agents.send",
         json!({"id": id, "text": "peer note", "mode": "follow_up"}),
     );
+    // A row carries each queued message's first line: the attribution tag.
+    let peer_tag = format!("<agent-message from=\"peer\" id=\"{peer}\">");
     c.until(&id, "peer note queued", |row| {
-        row["queued"][1]["text"] == "peer note" && row["queued"][1]["origin"] == "agent"
+        row["queued"][1]["text"] == peer_tag.as_str() && row["queued"][1]["origin"] == "agent"
     });
 
     let cleared = c.ok("agents.dequeue", json!({"id": id}));
@@ -3161,7 +3292,7 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     let row = c.until(&id, "only the peer note requeued", |row| {
         row["queued"].as_array().is_some_and(|q| q.len() == 1)
     });
-    assert_eq!(row["queued"][0]["text"], "peer note", "{row}");
+    assert_eq!(row["queued"][0]["text"], peer_tag.as_str(), "{row}");
     assert_eq!(row["queued"][0]["origin"], "agent", "{row}");
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     c.until(&id, "queue emptied", |row| row.get("queued").is_none());
@@ -3192,4 +3323,187 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     let row = c.until(&id, "parked", |row| row["lifecycle"]["state"] == "parked");
     assert!(row.get("extensionStatus").is_none(), "{row}");
     assert!(row.get("widgets").is_none(), "{row}");
+}
+
+#[test]
+fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = spawn_director(&mut c, &w, "director");
+    let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    let mut from_director = w.agent_client(&director);
+    let spawn = |client: &mut Client, name: &str| {
+        client.ok(
+            "agents.spawn",
+            json!({"role":"worker","cwd":w.path("work"),"task":"hello","name":name}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let worker = spawn(&mut from_director, "impl");
+    let sibling = spawn(&mut from_director, "sibling");
+    let mut from_worker = w.agent_client(&worker);
+    let child = spawn(&mut from_worker, "impl-child");
+    for id in [&worker, &sibling, &child] {
+        c.idle(id);
+    }
+    c.idle(&director);
+    let refusal = |client: &mut Client, method: &str, params: Value| -> String {
+        client.call(method, params).unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Never itself: send, wait, stop and interrupt all refuse, the director too.
+    for (method, params) in [
+        ("agents.send", json!({"id": worker, "text": "me?"})),
+        ("agents.wait", json!({"ids": [worker], "timeoutMs": 0})),
+        ("agents.stop", json!({"id": worker, "mode": "kill"})),
+        ("agents.interrupt", json!({"id": worker})),
+    ] {
+        let message = refusal(&mut from_worker, method, params);
+        assert!(message.contains("itself"), "{method}: {message}");
+    }
+    let message = refusal(
+        &mut from_director,
+        "agents.send",
+        json!({"id": director, "text": "me?"}),
+    );
+    assert!(message.contains("itself"), "{message}");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+
+    // Outside the worker's parent and subtree: refused, but result is readable.
+    for (method, params) in [
+        ("agents.send", json!({"id": sibling, "text": "hi"})),
+        ("agents.wait", json!({"ids": [sibling], "timeoutMs": 0})),
+        ("agents.stop", json!({"id": sibling, "mode": "park"})),
+        ("agents.interrupt", json!({"id": sibling})),
+    ] {
+        let message = refusal(&mut from_worker, method, params);
+        assert!(
+            message.contains("outside your reach"),
+            "{method}: {message}"
+        );
+    }
+    let message = refusal(
+        &mut from_worker,
+        "agents.wait",
+        json!({"ids": [director], "timeoutMs": 0}),
+    );
+    assert!(message.contains("outside your reach"), "{message}");
+    assert_eq!(
+        from_worker.ok("agents.result", json!({"id": sibling}))["text"],
+        "ok: hello"
+    );
+    assert_eq!(c.row(&sibling)["lifecycle"]["state"], "running");
+
+    // A worker messages its parent and its child; the recipient sees who sent it.
+    from_worker.ok(
+        "agents.send",
+        json!({"id": director, "text": "Architecture note: use one renderer."}),
+    );
+    let to_director = agent_msg("impl", &worker, "Architecture note: use one renderer.");
+    assert!(
+        wait(|| c
+            .messages(&director)
+            .iter()
+            .any(|(kind, text)| kind == "user_message_chunk" && *text == to_director)),
+        "{:?}",
+        c.messages(&director)
+    );
+    from_worker.ok("agents.send", json!({"id": child, "text": "next step"}));
+    let to_child = agent_msg("impl", &worker, "next step");
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| *text == format!("ok: {to_child}"))));
+    from_worker.ok("agents.wait", json!({"ids": [child], "timeoutMs": 0}));
+
+    // The director reaches any other agent; the owner's sends stay plain.
+    from_director.ok("agents.send", json!({"id": child, "text": "from above"}));
+    let from_above = agent_msg(&director_name, &director, "from above");
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| *text == format!("ok: {from_above}"))));
+    c.ok("agents.send", json!({"id": child, "text": "owner words"}));
+    assert!(wait(|| c
+        .messages(&child)
+        .iter()
+        .any(|(_, text)| text == "ok: owner words")));
+
+    // The child may message its parent but never stop or interrupt it
+    // (owner, 2026-11-05); the worker may stop its child.
+    let mut from_child = w.agent_client(&child);
+    for (method, params) in [
+        ("agents.stop", json!({"id": worker, "mode": "park"})),
+        ("agents.interrupt", json!({"id": worker})),
+    ] {
+        let message = refusal(&mut from_child, method, params);
+        assert!(
+            message.contains("outside your reach") && message.contains("only its own descendants"),
+            "{method}: {message}"
+        );
+    }
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+    from_worker.ok("agents.stop", json!({"id": child, "mode": "park"}));
+    c.until(&child, "parked", |r| r["lifecycle"]["state"] == "parked");
+}
+
+#[test]
+fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = spawn_director(&mut c, &w, "director");
+    // The director is mid-turn (as in a tool call); its wait covers its
+    // descendants, of which none settles.
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": slow("a b c d e f g h i j", 40, 250)}),
+    );
+    c.until(&director, "busy director", |r| r["status"] == "thinking");
+    let waiter = {
+        let mut from_director = w.agent_client(&director);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = from_director.ok("agents.wait", json!({"timeoutMs": 12000}));
+            (result, started.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = Instant::now();
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": "owner: stop and look at this", "mode": "steer"}),
+    );
+    let (result, elapsed) = waiter.join().unwrap();
+    assert_eq!(result, json!({"deliveries": [], "ownerMessage": true}));
+    assert!(
+        sent.elapsed() < Duration::from_secs(8) && elapsed < Duration::from_secs(10),
+        "returned after {elapsed:?}"
+    );
+    // A message the owner queued as a follow-up does not end a wait: it
+    // arrives only after the whole run, not after this tool call.
+    c.idle(&director);
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": slow("a b c d e f g h i j", 40, 250)}),
+    );
+    c.until(&director, "busy again", |r| r["status"] == "thinking");
+    c.ok(
+        "agents.send",
+        json!({"id": director, "text": "owner: later", "mode": "follow_up"}),
+    );
+    c.until(&director, "follow-up queued", |r| {
+        r["queued"][0]["origin"] == "human" && r["queued"][0]["followUp"] == true
+    });
+    let mut from_director = w.agent_client(&director);
+    let started = Instant::now();
+    let result = from_director.ok("agents.wait", json!({"timeoutMs": 1000}));
+    assert_eq!(result, json!({"deliveries": []}));
+    assert!(started.elapsed() >= Duration::from_millis(900));
 }

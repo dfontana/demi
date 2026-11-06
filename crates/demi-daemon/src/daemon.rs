@@ -28,6 +28,9 @@ use crate::shim;
 use crate::util::{Result, ctx, now, ulid};
 use crate::workspace::Jj;
 
+/// How often demid re-checks the admission queue on its own.
+const QUEUE_RECHECK: Duration = Duration::from_secs(2);
+
 /// DESIGN §4 Resume; `{reason}` and `{time}` are filled in.
 pub const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({reason}, {time}); \
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
@@ -71,14 +74,17 @@ pub struct Config {
     pub jj: Jj,
     pub resume_message: String,
     pub logs: crate::config::Logs,
-    pub max_depth: u8,
+    /// `[limits]`, reloaded from config.toml when it changes (§11 Limits).
+    /// `max_depth: None` means no depth limit (the default).
+    pub limits: Arc<crate::config::LiveLimits>,
     pub rate_limit: crate::config::RateLimit,
     pub notify: demi_protocol::daemon::NotificationSettings,
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
-    pub max_running: u32,
-    pub writers_per_repo: u32,
+    /// `[launch] env` and `[repos."<path>"] env` (DESIGN §10). Read at
+    /// start; not reloaded like `limits`.
+    pub launch_env: crate::config::LaunchEnv,
     pub idle_park_minutes: u32,
     pub idle_park_after: Duration,
     pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
@@ -102,6 +108,10 @@ impl Config {
         let paths = Paths::from_env()?;
         let harness = demi_adapters::driver::from_env(&HarnessId::Pi, &paths.data)?;
         let settings = crate::config::settings_from_env()?;
+        let limits = Arc::new(crate::config::LiveLimits::watching(
+            crate::config::config_path()?,
+            settings.limits.clone(),
+        ));
         let idle_park_minutes = settings.parking.idle_minutes.get();
         let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
         let idle_park_after = configured_idle_park_after;
@@ -115,14 +125,13 @@ impl Config {
             jj: Jj::default(),
             resume_message: RESUME_MESSAGE.into(),
             logs: settings.logs,
-            max_depth: settings.limits.max_depth,
+            limits,
             rate_limit: settings.rate_limit,
             notify: settings.notify,
             desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             defaults: settings.defaults,
-            max_running: settings.limits.max_running.get(),
-            writers_per_repo: settings.limits.writers_per_repo.get(),
+            launch_env: settings.launch_env,
             idle_park_minutes,
             idle_park_after,
             pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
@@ -240,7 +249,8 @@ impl Daemon {
     /// Refuses while another agent uses the workspace; `Jj::forget`
     /// snapshots first and deletes only a Demi-owned directory under the
     /// workspaces root. A forgotten workspace's leftover directory may still
-    /// be deleted.
+    /// be deleted. Deleting the directory also deletes the workspace's cache
+    /// directory (`cache/ws/<id>`); without `delete_dir` both are kept.
     pub async fn forget_workspace(
         &self,
         ws: &WorkspaceRecord,
@@ -265,14 +275,20 @@ impl Daemon {
             base: ws.base.clone(),
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
+        let (caches, ws_id) = (self.cfg.paths.workspace_caches(), ws.id.0.clone());
         // A stale workspace's forget may run update-stale.
         let _repo_lock = self.repo_lock(&ws.repo_root).await;
         let kept = tokio::task::spawn_blocking(move || {
-            if forgotten {
+            let kept = if forgotten {
                 crate::workspace::remove_dir(&root, &plan, owned).map(|()| None)
             } else {
                 jj.forget(&root, &plan, owned, delete_dir)
+            }?;
+            // The workspace's cache directory goes with its directory.
+            if delete_dir {
+                crate::workspace::remove_cache_dir(&caches, &ws_id, owned)?;
             }
+            Ok::<_, crate::workspace::Error>(kept)
         })
         .await
         .map_err(ctx("jj forget task"))?
@@ -532,10 +548,11 @@ impl Daemon {
         } else {
             1
         };
-        if depth > self.cfg.max_depth {
+        if let Some(max_depth) = self.cfg.limits.current().max_depth
+            && depth > max_depth
+        {
             return Err(format!(
-                "maximum dispatch depth {} exceeded (requested depth {depth})",
-                self.cfg.max_depth
+                "maximum dispatch depth {max_depth} exceeded (requested depth {depth})"
             ));
         }
         let id = id.unwrap_or_else(|| AgentId(ulid()));
@@ -571,6 +588,7 @@ impl Daemon {
                 mode: demi_protocol::daemon::SendMode::Auto,
                 origin,
             }),
+            followups: Vec::new(),
         };
         let _gate = self.admission.lock().unwrap();
         // The director is exempt from `max_running` and never queues.
@@ -734,23 +752,20 @@ fn resolve_launch_fields(
             .or_else(|| config.harness.clone());
     }
     if spec.workspace.is_none() {
-        // The director's shared data directory is not a workspace to
-        // inherit: its children fall through to the config default.
-        spec.workspace = parent
-            .filter(|record| record.role != Role::Director)
-            .and_then(|record| record.spec.workspace.as_ref())
-            // A base belongs to the dispatch that selected it. Keep
-            // inheriting isolated mode, but let a default nested child
-            // reach the parent-checkpoint path in create_workspace.
-            .map(|workspace| match workspace {
-                WorkspaceReq::Isolated { .. } => WorkspaceReq::Isolated { base: None },
-                workspace => workspace.clone(),
-            })
-            .or_else(|| {
-                config
-                    .workspace
-                    .map(|workspace| workspace_request(workspace, parent))
-            });
+        spec.workspace = match parent {
+            // A worker's child shares its parent's workspace: it joins the
+            // parent's workspace, or runs shared when the parent has none
+            // (owner, Round 11). An explicit dispatch still chooses.
+            Some(record) if record.role != Role::Director => Some(workspace_request(
+                crate::config::DefaultWorkspace::Inherit,
+                Some(record),
+            )),
+            // The director's shared data directory is not a workspace to
+            // inherit: its children (and the owner's) take the config default.
+            _ => config
+                .workspace
+                .map(|workspace| workspace_request(workspace, parent)),
+        };
     }
     if spec.mcp.is_none() {
         spec.mcp = parent
@@ -883,6 +898,15 @@ pub fn run(cfg: Config) -> Result<()> {
         d.reconcile().await?;
         // Queued intents are explicit pending requests, not interrupted turns.
         d.drain_queue();
+        // A periodic drain admits queued work after a [limits] edit (the
+        // drain re-reads config.toml) or any slot release no event reported.
+        let drainer = d.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(QUEUE_RECHECK).await;
+                drainer.drain_queue();
+            }
+        });
         crate::delivery::start(d.clone());
         // Retention is metadata-driven and never reads finished logs. Sweep
         // once on startup, then hourly; protect every live shim/active lease.
@@ -983,6 +1007,7 @@ mod history_tests {
             runtime: dir.join("runtime"),
             state: dir.join("state"),
             data: dir.join("data"),
+            cache: dir.join("cache"),
         };
         Arc::new(Daemon {
             reg: Registry::open(&paths.db()).unwrap(),
@@ -995,14 +1020,17 @@ mod history_tests {
                 jj: Jj::default(),
                 resume_message: RESUME_MESSAGE.into(),
                 logs: crate::config::Logs::default(),
-                max_depth: crate::config::Limits::default().max_depth,
+                limits: Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+                    max_running: std::num::NonZeroU32::new(8).unwrap(),
+                    writers_per_repo: std::num::NonZeroU32::new(3).unwrap(),
+                    ..crate::config::Limits::default()
+                })),
                 rate_limit: crate::config::RateLimit::default(),
                 notify: demi_protocol::daemon::NotificationSettings::default(),
                 desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 defaults: crate::config::Defaults::default(),
-                max_running: 8,
-                writers_per_repo: 3,
+                launch_env: crate::config::LaunchEnv::default(),
                 idle_park_minutes: 20,
                 idle_park_after: Duration::from_secs(20 * 60),
                 pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
@@ -1045,6 +1073,40 @@ mod history_tests {
             spec,
             created_at: now(),
         }
+    }
+
+    #[test]
+    fn launch_env_sets_the_cache_and_templates_but_never_demis_own_variables() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nFROM_DISPATCH = 'config'\nPLAIN = 'x'\n",
+        )
+        .unwrap();
+        let mut cfg = daemon(temp.path()).cfg.clone();
+        cfg.launch_env = crate::config::read_settings(&config).unwrap().launch_env;
+        let mut rec = record(AgentId("A1".into()));
+        rec.spec.env = std::collections::BTreeMap::from([
+            ("FROM_DISPATCH".into(), "dispatch".into()),
+            ("DEMI_CACHE_DIR".into(), "/stale".into()),
+            ("DEMI_AGENT_ID".into(), "spoof".into()),
+        ]);
+        let places = crate::config::Places {
+            cache: Some("/c/ws/w1".into()),
+            ..Default::default()
+        };
+        let env = crate::attach::env(&cfg, &rec, true, &places);
+        assert_eq!(env["DEMI_CACHE_DIR"], "/c/ws/w1");
+        assert_eq!(env["CARGO_TARGET_DIR"], "/c/ws/w1/target");
+        assert_eq!(env["FROM_DISPATCH"], "config");
+        assert_eq!(env["DEMI_AGENT_ID"], "A1");
+        // No cache: no DEMI_CACHE_DIR (the shim removes an inherited one) and
+        // no variable that needs it.
+        let env = crate::attach::env(&cfg, &rec, true, &Default::default());
+        assert!(!env.contains_key("DEMI_CACHE_DIR"));
+        assert!(!env.contains_key("CARGO_TARGET_DIR"));
+        assert_eq!(env["PLAIN"], "x");
     }
 
     #[tokio::test]
@@ -1140,8 +1202,14 @@ mod history_tests {
         worker_parent.role = Role::Worker;
         let mut from_worker: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(&mut from_worker, Some(&worker_parent), &Defaults::default());
-        assert_eq!(from_worker.workspace, Some(WorkspaceReq::Shared));
+        resolve_launch_fields(&mut from_worker, Some(&worker_parent), &config);
+        assert_eq!(
+            from_worker.workspace,
+            Some(WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
+            }),
+            "a worker's child joins its parent's workspace, over config"
+        );
 
         let isolated_default = Defaults {
             workspace: Some(DefaultWorkspace::Isolated),
@@ -1203,77 +1271,97 @@ mod history_tests {
     }
 
     #[test]
-    fn inherited_workspace_keeps_mode_but_not_parent_base() {
+    fn worker_children_share_the_parent_workspace_unless_dispatched_otherwise() {
+        use crate::config::{DefaultWorkspace, Defaults};
+        let isolated_default = Defaults {
+            workspace: Some(DefaultWorkspace::Isolated),
+            ..Defaults::default()
+        };
         let mut parent = record(AgentId("PARENT".into()));
         parent.spec.workspace = Some(WorkspaceReq::Isolated {
             base: Some("main".into()),
         });
+        parent.workspace_id = Some(WorkspaceId("parent-ws".into()));
+        let child = |parent: &AgentRecord, dispatch: serde_json::Value, config: &Defaults| {
+            let mut spec: SpawnSpec = serde_json::from_value(dispatch).unwrap();
+            resolve_launch_fields(&mut spec, Some(parent), config);
+            spec.workspace
+        };
+        let plain = json!({"role":"worker", "cwd":"/repo"});
 
-        let mut inherited: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(
-            &mut inherited,
-            Some(&parent),
-            &crate::config::Defaults::default(),
+        // An isolated worker's default child joins its workspace, whatever
+        // the parent's dispatch base or the configured default.
+        for config in [&Defaults::default(), &isolated_default] {
+            assert_eq!(
+                child(&parent, plain.clone(), config),
+                Some(WorkspaceReq::Join {
+                    workspace_id: WorkspaceId("parent-ws".into())
+                })
+            );
+        }
+        // An explicit dispatch still chooses: isolated without a base takes
+        // the nested parent-checkpoint path, and a child base stays explicit.
+        assert_eq!(
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"isolated"}}),
+                &Defaults::default()
+            ),
+            Some(WorkspaceReq::Isolated { base: None })
         );
         assert_eq!(
-            inherited.workspace,
-            Some(WorkspaceReq::Isolated { base: None }),
-            "inherit isolated mode, not the parent's dispatch-specific base"
-        );
-
-        let mut explicit: SpawnSpec = serde_json::from_value(json!({
-            "role":"worker", "cwd":"/repo",
-            "workspace":{"kind":"isolated", "base":"main"}
-        }))
-        .unwrap();
-        resolve_launch_fields(
-            &mut explicit,
-            Some(&parent),
-            &crate::config::Defaults::default(),
-        );
-        assert_eq!(
-            explicit.workspace,
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"isolated", "base":"main"}}),
+                &Defaults::default()
+            ),
             Some(WorkspaceReq::Isolated {
                 base: Some("main".into())
             }),
             "a child-supplied base remains explicit"
         );
+        assert_eq!(
+            child(
+                &parent,
+                json!({"role":"worker", "cwd":"/repo", "workspace":{"kind":"shared"}}),
+                &isolated_default
+            ),
+            Some(WorkspaceReq::Shared)
+        );
 
+        // A shared worker has no workspace: its child runs shared too.
+        let mut shared = parent.clone();
+        shared.spec.workspace = Some(WorkspaceReq::Shared);
+        shared.workspace_id = None;
+        assert_eq!(
+            child(&shared, plain.clone(), &isolated_default),
+            Some(WorkspaceReq::Shared)
+        );
+        // A worker that joined another workspace passes that one on.
+        let mut joined = parent.clone();
+        joined.spec.workspace = Some(WorkspaceReq::Join {
+            workspace_id: WorkspaceId("joined-ws".into()),
+        });
+        joined.workspace_id = Some(WorkspaceId("joined-ws".into()));
+        assert_eq!(
+            child(&joined, plain.clone(), &Defaults::default()),
+            Some(WorkspaceReq::Join {
+                workspace_id: WorkspaceId("joined-ws".into())
+            })
+        );
+
+        // Director and owner dispatches keep the config default.
         let mut director = parent.clone();
         director.role = Role::Director;
-        let mut configured: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-        resolve_launch_fields(
-            &mut configured,
-            Some(&director),
-            &crate::config::Defaults {
-                workspace: Some(crate::config::DefaultWorkspace::Isolated),
-                ..crate::config::Defaults::default()
-            },
-        );
         assert_eq!(
-            configured.workspace,
+            child(&director, plain.clone(), &isolated_default),
             Some(WorkspaceReq::Isolated { base: None }),
             "config-selected isolated mode keeps its ordinary default base"
         );
-
-        for workspace in [
-            WorkspaceReq::Shared,
-            WorkspaceReq::Join {
-                workspace_id: demi_protocol::ids::WorkspaceId("joined-ws".into()),
-            },
-        ] {
-            parent.spec.workspace = Some(workspace.clone());
-            let mut child: SpawnSpec =
-                serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
-            resolve_launch_fields(
-                &mut child,
-                Some(&parent),
-                &crate::config::Defaults::default(),
-            );
-            assert_eq!(child.workspace, Some(workspace));
-        }
+        assert_eq!(child(&director, plain.clone(), &Defaults::default()), None);
+        let mut owner: SpawnSpec = serde_json::from_value(plain).unwrap();
+        resolve_launch_fields(&mut owner, None, &isolated_default);
+        assert_eq!(owner.workspace, Some(WorkspaceReq::Isolated { base: None }));
     }
 
     #[tokio::test]

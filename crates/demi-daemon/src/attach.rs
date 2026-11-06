@@ -76,8 +76,22 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
 }
 
 /// Demi's identity env for EVERY harness launch, including hydration.
-pub(crate) fn env(cfg: &Config, rec: &AgentRecord, headless: bool) -> BTreeMap<String, String> {
+/// `places` (see `cache::places`) supplies `DEMI_CACHE_DIR` and the
+/// expansions of `[launch] env`, which win over the dispatch environment but
+/// never over Demi's own variables.
+pub(crate) fn env(
+    cfg: &Config,
+    rec: &AgentRecord,
+    headless: bool,
+    places: &crate::config::Places,
+) -> BTreeMap<String, String> {
     let mut env = rec.spec.env.clone();
+    env.extend(cfg.launch_env.resolve(places));
+    // Unset when there is none: the shim and zmx remove an inherited value.
+    env.remove(CACHE_ENV);
+    if let Some(cache) = &places.cache {
+        env.insert(CACHE_ENV.into(), cache.to_string_lossy().into_owned());
+    }
     // A provider snapshot is captured by the bridge at dispatch and persisted
     // in this agent's spec. Never inherit a stale value from demid's startup
     // environment when dispatch had no Pi parent snapshot.
@@ -157,9 +171,18 @@ pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
         .any(|l| l.split_whitespace().any(|t| t == format!("name={name}"))))
 }
 
-pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Result<()> {
+/// The agent's cache directory (DESIGN §4). A launch without one removes
+/// any value inherited from demid's own environment.
+pub(crate) const CACHE_ENV: &str = "DEMI_CACHE_DIR";
+
+pub(crate) async fn create(
+    cfg: &Config,
+    rec: &AgentRecord,
+    lease: &Lease,
+    places: &crate::config::Places,
+) -> Result<()> {
     demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
-    let env = env(cfg, rec, false);
+    let env = env(cfg, rec, false, places);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let mut helper = cfg.exec.clone();
     helper.extend([
@@ -176,6 +199,7 @@ pub(crate) async fn create(cfg: &Config, rec: &AgentRecord, lease: &Lease) -> Re
     helper.extend(argv(cfg, rec, false)?);
     let mut c = zmx(cfg)?;
     c.current_dir(&rec.cwd)
+        .env_remove(CACHE_ENV)
         .envs(env)
         .env_remove("DEMI_HEADLESS")
         .arg("attach")
