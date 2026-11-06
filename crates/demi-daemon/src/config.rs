@@ -171,6 +171,22 @@ pub struct Settings {
     pub notify: NotificationSettings,
     pub defaults: Defaults,
     pub launch_env: LaunchEnv,
+    pub director: Director,
+}
+
+/// `[director]`: settings for the director alone, never inherited by the
+/// agents it dispatches (DESIGN §10).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Director {
+    /// Pi tools the director runs without (`--exclude-tools`), e.g. an
+    /// in-process subagent tool so it delegates only through Demi.
+    pub exclude_tools: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDirector {
+    exclude_tools: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -208,6 +224,8 @@ struct FileConfig {
     launch: RawLaunch,
     #[serde(default)]
     repos: BTreeMap<String, RawRepo>,
+    #[serde(default)]
+    director: RawDirector,
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -240,6 +258,8 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         parse_defaults(parsed.defaults).map_err(|e| format!("config {}: {e}", path.display()))?;
     let launch_env = parse_launch_env(parsed.launch, parsed.repos)
         .map_err(|e| format!("config {}: {e}", path.display()))?;
+    let director =
+        parse_director(parsed.director).map_err(|e| format!("config {}: {e}", path.display()))?;
     Ok(Settings {
         logs: parsed.logs,
         limits: parsed.limits,
@@ -248,6 +268,25 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         notify: parsed.notify,
         defaults,
         launch_env,
+        director,
+    })
+}
+
+fn parse_director(raw: RawDirector) -> Result<Director> {
+    for name in &raw.exclude_tools {
+        if name.is_empty() || name.contains(',') || name.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "director.exclude_tools: invalid tool name `{name}`"
+            ));
+        }
+        if demi_adapters::pi::DEMI_BRIDGE_TOOL_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "director.exclude_tools: `{name}` is one of Demi's own tools"
+            ));
+        }
+    }
+    Ok(Director {
+        exclude_tools: raw.exclude_tools,
     })
 }
 
@@ -656,6 +695,27 @@ mod tests {
         );
         let fixed = LiveLimits::fixed(Limits::default());
         assert_eq!(fixed.current().max_running.get(), 50);
+    }
+
+    #[test]
+    fn director_exclude_tools_parse_and_refuse_demi_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(read_settings(&path).unwrap().director, Director::default());
+        std::fs::write(&path, "[director]\nexclude_tools = ['subagent']\n").unwrap();
+        assert_eq!(
+            read_settings(&path).unwrap().director.exclude_tools,
+            ["subagent"]
+        );
+        for bad in [
+            "[director]\nexclude_tools = ['dispatch']\n",
+            "[director]\nexclude_tools = ['a,b']\n",
+            "[director]\nexclude_tools = ['']\n",
+            "[director]\ntools = 'read'\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(read_settings(&path).is_err(), "{bad}");
+        }
     }
 
     #[test]

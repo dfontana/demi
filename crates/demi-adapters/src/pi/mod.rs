@@ -9,4 +9,4 @@ pub use hydrate::{entry_tail, hydrate_entries};
 
 pub use codec::{ANSWER, DEFAULT_RATE_LIMIT_PATTERNS, Decoded, EncodeError, PiCodec, PiResponse};
 pub use commands::{builtin_commands, validate_prompt};
-pub use harness::{PiDriver, PiHarness};
+pub use harness::{DEMI_BRIDGE_TOOL_NAMES, PiDriver, PiHarness};

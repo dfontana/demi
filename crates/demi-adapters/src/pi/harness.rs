@@ -116,6 +116,11 @@ impl Harness for PiHarness {
         if let Some(tools) = l.tools {
             argv.extend(["--tools".into(), tools_with_bridge(tools)]);
         }
+        // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
+        // also removes extension tools (Pi 1.4.0, REFERENCE).
+        if !l.exclude_tools.is_empty() {
+            argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
+        }
         match l.mcp {
             Some(McpSel::Names(names)) => argv.extend(["--mcp".into(), names.join(",")]),
             Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
@@ -471,6 +476,32 @@ mod tests {
     }
 
     #[test]
+    fn exclude_tools_become_one_pi_flag_only_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        let agent = AgentId::from("a");
+        let session = h.new_session(&agent);
+        let excluded = ["subagent".to_owned(), "other".to_owned()];
+        let launch = |exclude_tools| Launch {
+            agent: &agent,
+            session: &session,
+            model: None,
+            thinking: None,
+            tools: None,
+            exclude_tools,
+            mcp: None,
+            headless: true,
+        };
+        let argv = h.argv(&launch(&excluded)).unwrap();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--exclude-tools", "subagent,other"])
+        );
+        let argv = h.argv(&launch(&[])).unwrap();
+        assert!(!argv.iter().any(|arg| arg == "--exclude-tools"));
+    }
+
+    #[test]
     fn argv_keeps_the_session_and_launch_options_on_every_launch() {
         let dir = tempfile::tempdir().unwrap();
         let h = harness(dir.path());
@@ -482,6 +513,7 @@ mod tests {
             model: Some("provider/model"),
             thinking: Some("high"),
             tools,
+            exclude_tools: &[],
             mcp,
             headless,
         };

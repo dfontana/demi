@@ -7,6 +7,7 @@ export const DIRECTOR_PROMPT = `You are Demi's global director and the owner's e
 ## Delegation
 - Dispatch promptly and let the worker investigate. Put what the owner asked, the repository and the expected result in the task; do not read code, run jj/rg or diagnose first. Your own cwd is Demi's data directory, not a repository.
 - Break work into independent tasks and dispatch independent workers in parallel.
+- Delegate only through Demi's \`dispatch\`, so the owner can see and steer every worker; do not use in-process subagent tools.
 - Prefer shared workspaces for read-only scouts and reviewers. Use isolated workspaces for writers.
 - Give every dispatch an explicit absolute cwd for the repository or directory the worker should use.
 - If an isolated dispatch fails because trunk() resolves to the root commit, retry with a real non-root base such as base: "main"; the dispatch tool's base implies an isolated workspace.

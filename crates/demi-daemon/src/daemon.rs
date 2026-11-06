@@ -94,6 +94,8 @@ pub struct Config {
     /// `[launch] env` and `[repos."<path>"] env` (DESIGN §10). Read at
     /// start; not reloaded like `limits`.
     pub launch_env: crate::config::LaunchEnv,
+    /// `[director]` (DESIGN §10). Read at start, like `launch_env`.
+    pub director: crate::config::Director,
     pub idle_park_minutes: u32,
     pub idle_park_after: Duration,
     pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
@@ -141,6 +143,7 @@ impl Config {
             pi_agent_dir,
             defaults: settings.defaults,
             launch_env: settings.launch_env,
+            director: settings.director,
             idle_park_minutes,
             idle_park_after,
             pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
@@ -835,7 +838,9 @@ fn resolve_launch_fields(
             .or_else(|| config.thinking.clone());
     }
     if spec.tools.is_none() {
+        // Like its workspace, the director's tool selection is its own.
         spec.tools = parent
+            .filter(|record| record.role != Role::Director)
             .and_then(|record| record.spec.tools.clone())
             .or_else(|| config.tools.as_ref().map(|tools| tools.join(",")));
     }
@@ -1130,6 +1135,7 @@ mod history_tests {
                 pi_agent_dir: dir.join("pi-agent"),
                 defaults: crate::config::Defaults::default(),
                 launch_env: crate::config::LaunchEnv::default(),
+                director: crate::config::Director::default(),
                 idle_park_minutes: 20,
                 idle_park_after: Duration::from_secs(20 * 60),
                 pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
@@ -1270,7 +1276,8 @@ mod history_tests {
         resolve_launch_fields(&mut inherited, Some(&parent), &Defaults::default());
         assert_eq!(inherited.model.as_deref(), Some("provider/director-model"));
         assert_eq!(inherited.thinking.as_deref(), Some("medium"));
-        assert_eq!(inherited.tools.as_deref(), Some("read,bash"));
+        // A director parent's tool selection is never inherited.
+        assert_eq!(inherited.tools, None);
         assert_eq!(inherited.harness, Some(HarnessId::Pi));
         // A director parent's shared placement is never inherited (P2-C):
         // with no config workspace the spawn runs shared by default.

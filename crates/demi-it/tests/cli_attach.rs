@@ -347,6 +347,50 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
 }
 
 #[test]
+fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
+    let world = World::new();
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[director]\nexclude_tools = ['subagent', 'other_tool']\n",
+    )
+    .unwrap();
+    let cwd = world.path("work/agent-cwd");
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "fake:{\"reply\":\"ready\"}",
+    ]);
+    world.idle("w1");
+    world.ok(&["director", "new"]);
+    world.idle("director");
+    let launches = world.wait_for_pi_launches(2);
+    let exclude = |args: &[String]| {
+        args.windows(2)
+            .find(|pair| pair[0] == "--exclude-tools")
+            .map(|pair| pair[1].clone())
+    };
+    let worker = launches.iter().find(|args| exclude(args).is_none());
+    assert!(
+        worker.is_some(),
+        "the worker launches without exclusions: {launches:?}"
+    );
+    let director: Vec<_> = launches.iter().filter_map(|args| exclude(args)).collect();
+    assert_eq!(director, ["subagent,other_tool"], "{launches:?}");
+
+    // The interactive (attached) director launch excludes them too.
+    let attached = world.ok(&["attach", "director"]);
+    assert!(attached.contains("lease retained"), "{attached}");
+    let launches = world.wait_for_pi_launches(3);
+    assert_eq!(
+        exclude(&launches[2]).as_deref(),
+        Some("subagent,other_tool")
+    );
+}
+
+#[test]
 fn replacing_an_attached_director_is_refused_without_creating_a_second() {
     let world = World::new();
     world.ok(&["director", "new"]);

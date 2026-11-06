@@ -70,6 +70,13 @@ pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Ve
         model: rec.model.as_deref(),
         thinking: rec.spec.thinking.as_deref(),
         tools: rec.spec.tools.as_deref(),
+        // Director only, read from config at each launch; never persisted on
+        // the spec, so its children never inherit it.
+        exclude_tools: if rec.role == demi_protocol::agent::Role::Director {
+            &cfg.director.exclude_tools
+        } else {
+            &[]
+        },
         mcp: rec.spec.mcp.as_ref(),
         headless,
     })

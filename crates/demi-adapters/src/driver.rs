@@ -88,6 +88,8 @@ pub struct Launch<'a> {
     pub thinking: Option<&'a str>,
     /// Optional Pi `--tools` selection resolved at dispatch.
     pub tools: Option<&'a str>,
+    /// Pi `--exclude-tools` names (the director's `[director] exclude_tools`).
+    pub exclude_tools: &'a [String],
     /// MCP selection resolved at dispatch (M2-09).
     pub mcp: Option<&'a McpSel>,
     /// Driven over stdio (true) or the interactive TUI.
