@@ -866,7 +866,12 @@ impl Actor {
                 if ws.state != "active" {
                     return Err(format!("workspace is {}", ws.state));
                 }
-                self.d.reg.set_cwd(&self.id, &ws.path, Some(workspace_id))?;
+                // A cwd inside the workspace keeps its place (a subdirectory);
+                // any other cwd starts at the workspace root.
+                let cwd = crate::util::relative_within(&rec.cwd, &ws.path)
+                    .filter(|rel| !rel.as_os_str().is_empty())
+                    .map_or_else(|| ws.path.clone(), |rel| ws.path.join(rel));
+                self.d.reg.set_cwd(&self.id, &cwd, Some(workspace_id))?;
             }
             Some(WorkspaceReq::Shared) | None => {}
         }
@@ -900,17 +905,18 @@ impl Actor {
             let (reply, _) = oneshot::channel();
             self.send_running(text, mode, origin, Disposition::Sent, reply)
                 .await;
-            // Messages sent while queued follow in order, with their senders'
-            // modes, as if they had arrived just after the launch prompt.
-            for Prompt { text, mode, origin } in followups {
-                let (reply, _) = oneshot::channel();
-                self.send_running(text, mode, origin, Disposition::Sent, reply)
-                    .await;
-            }
         } else {
             self.status = RunStatus::Idle;
             self.d.reg.set_status(&self.id, RunStatus::Idle)?;
             self.d.publish_row(&self.id);
+        }
+        // Messages sent while queued (or held by a queued stop) follow in
+        // order, with their senders' modes, as if they had arrived just
+        // after the launch prompt.
+        for Prompt { text, mode, origin } in followups {
+            let (reply, _) = oneshot::channel();
+            self.send_running(text, mode, origin, Disposition::Sent, reply)
+                .await;
         }
         Ok(())
     }
@@ -918,12 +924,12 @@ impl Actor {
     async fn relaunch(&mut self, prompt: Option<Prompt>) -> Result<bool> {
         let rec = self.record()?;
         let repo = self.d.writer_repo(&rec).await?;
-        let intent = LaunchIntent {
+        let mut intent = LaunchIntent {
             prepare: self.d.reg.latest_launch(&self.id)?.is_none() && rec.workspace_id.is_none(),
             prompt,
             followups: Vec::new(),
         };
-        let admitted = self.d.submit(&self.id, repo.as_deref(), &intent)?;
+        let admitted = self.d.submit(&self.id, repo.as_deref(), &mut intent)?;
         if admitted && let Err(e) = self.execute_launch(intent).await {
             self.fail(e.clone());
             return Err(e);
@@ -1068,7 +1074,9 @@ impl Actor {
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
         let places = crate::cache::places(&self.d, &rec)?;
-        let env: Vec<_> = attach::env(cfg, &rec, true, &places).into_iter().collect();
+        let env = attach::env(cfg, &rec, true, &places);
+        let unset = attach::unset(cfg, &places, &env);
+        let env: Vec<_> = env.into_iter().collect();
         let manifest = json!({
             "argv": argv,
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -1118,6 +1126,7 @@ impl Actor {
                 cwd: &cwd,
                 argv: &argv,
                 env: &env,
+                unset: &unset,
             })
         })
         .await
@@ -2049,12 +2058,18 @@ impl Actor {
                     }),
                     followups: Vec::new(),
                 };
-                if !self.d.submit(&self.id, repo.as_deref(), &intent)? {
+                if !self.d.submit(&self.id, repo.as_deref(), &mut intent)? {
                     return Ok(Disposition::Queued);
                 }
                 // Immediate sends retain their caller until Pi's receipt. A
                 // queued send is durable and runs through execute_launch later.
-                intent.prompt = None;
+                // Held messages merged ahead of this one (`merge_held`) are
+                // delivered by the launch; this send's own text came last.
+                if intent.followups.is_empty() {
+                    intent.prompt = None;
+                } else {
+                    intent.followups.pop();
+                }
                 if let Err(error) = self.execute_launch(intent).await {
                     self.fail(error.clone());
                     return Err(error);
@@ -2608,6 +2623,11 @@ impl Actor {
                                 // labelled so another sender's text isn't taken
                                 // for the owner's own.
                                 texts.extend(others.into_iter().map(|m| {
+                                    if let Some((name, body)) =
+                                        crate::delivery::parse_agent_message(&m.text)
+                                    {
+                                        return format!("[queued by {name}] {body}");
+                                    }
                                     let from = match m.origin {
                                         Origin::Director => "the director",
                                         _ => "an agent",

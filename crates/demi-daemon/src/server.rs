@@ -563,6 +563,9 @@ fn authorize_target(
     let Some(caller_id) = caller_id else {
         return Ok(());
     };
+    if d.reg.agent(target).map_err(refused)?.is_none() {
+        return Err(refused(format!("unknown agent {target}")));
+    }
     if caller_id == target {
         return Err(refused(format!(
             "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
@@ -605,17 +608,26 @@ fn authorize_wait(
 }
 
 /// The text another agent's message shows its recipient, attributed like a
-/// result (`<agent-result …>`). Human sends stay plain; a slash command stays
-/// a command.
-fn attribute_message(
-    d: &Daemon,
+/// result (`<agent-result …>`). Human sends stay plain. Agent text stays a
+/// command only when its first word names one of the recipient's commands
+/// (`agents.commands`: the live list, or the harness built-ins when it is not
+/// running); any other text, such as a path like `/tmp/x`, is wrapped.
+async fn attribute_message(
+    d: &Arc<Daemon>,
     caller_id: Option<&AgentId>,
+    target: &AgentId,
     text: String,
 ) -> std::result::Result<String, RpcError> {
     let Some(caller_id) = caller_id else {
         return Ok(text);
     };
-    if text.trim_start().starts_with('/') {
+    if let Some(name) = text
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|body| body.split_ascii_whitespace().next())
+        && let Ok(commands) = ask(d, target, |reply| Cmd::Commands { reply }).await
+        && commands.iter().any(|c| c.name == name)
+    {
         return Ok(text);
     }
     let caller = d
@@ -712,7 +724,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         "agents.send" => {
             let p: SendParams = params(p)?;
             authorize_target(d, caller_id.as_ref(), &p.id, "send to", true)?;
-            let text = attribute_message(d, caller_id.as_ref(), p.text)?;
+            let text = attribute_message(d, caller_id.as_ref(), &p.id, p.text).await?;
             let mode = p.mode;
             let origin = caller_origin(d, caller_id.as_ref())?;
             ok(ask(d, &p.id, |reply| Cmd::Send {
@@ -870,14 +882,15 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .workspace(&workspace_id)
                 .map_err(refused)?
                 .ok_or_else(|| refused(format!("unknown workspace {workspace_id}")))?;
-            let kept = d
+            let forgot = d
                 .forget_workspace(&workspace, p.delete_dir, None)
                 .await
                 .map_err(refused)?;
             Ok(json!({
                 "path": workspace.path,
                 "directoryDeleted": p.delete_dir,
-                "keptEdits": kept,
+                "keptEdits": forgot.kept_edits,
+                "cacheWarning": forgot.cache_warning,
             }))
         }
         "attach.begin" => {

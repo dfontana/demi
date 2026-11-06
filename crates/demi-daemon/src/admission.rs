@@ -32,6 +32,31 @@ pub struct LaunchIntent {
     pub followups: Vec<Prompt>,
 }
 
+impl LaunchIntent {
+    /// Puts messages held by an earlier stop (`cancel_queued`) back in
+    /// arrival order: after Demi's own launch prompt (the resume message or
+    /// the original task), before a sender's message, which arrived later.
+    pub(crate) fn merge_held(&mut self, mut held: Vec<Prompt>) {
+        if held.is_empty() {
+            return;
+        }
+        match self.prompt.take() {
+            Some(p) if p.origin == Origin::Demi => {
+                held.append(&mut self.followups);
+                self.prompt = Some(p);
+                self.followups = held;
+            }
+            own => {
+                let mut rest = held.split_off(1);
+                rest.extend(own);
+                rest.append(&mut self.followups);
+                self.prompt = held.pop();
+                self.followups = rest;
+            }
+        }
+    }
+}
+
 impl Daemon {
     /// Shared work is assumed read-only (not enforced). Isolated and join
     /// agents are writers. Store their canonical owning root before creation,
@@ -133,16 +158,22 @@ impl Daemon {
     /// Reserve immediately or persist a queue intent. Directors are always
     /// reserved immediately. The caller executes an immediate reservation
     /// itself; the drain sends queued ones to the actor.
+    ///
+    /// Messages held by an earlier queued stop join `intent` here (see
+    /// [`LaunchIntent::merge_held`]); a queued intent keeps them durably.
     pub(crate) fn submit(
         &self,
         id: &AgentId,
         repo: Option<&Path>,
-        intent: &LaunchIntent,
+        intent: &mut LaunchIntent,
     ) -> Result<bool> {
         let _gate = self.admission.lock().unwrap();
+        intent.merge_held(self.reg.held_prompts(id)?);
         let admitted =
             self.is_director(id)? || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
-        self.reg.schedule(id, repo, (!admitted).then_some(intent))?;
+        self.reg
+            .schedule(id, repo, (!admitted).then_some(&*intent))?;
+        self.reg.set_held_prompts(id, &[])?;
         self.publish_row(id);
         Ok(admitted)
     }
@@ -185,6 +216,20 @@ impl Daemon {
         } else {
             Lifecycle::Parked { auto: None }
         };
+        // Messages senders were told are queued stay held for the next
+        // send or resume. The launch prompt is not held when the resume
+        // re-derives it: Demi's own message, or a never-launched agent's task.
+        if let Some((_, _, intent)) = self.reg.queue()?.into_iter().find(|(q, _, _)| q == id) {
+            let launched = self.reg.latest_launch(id)?.is_some();
+            let rederived = |p: &Prompt| {
+                p.origin == Origin::Demi
+                    || (!launched && rec.spec.task.as_deref() == Some(p.text.as_str()))
+            };
+            let mut held = self.reg.held_prompts(id)?;
+            held.extend(intent.prompt.filter(|p| !rederived(p)));
+            held.extend(intent.followups);
+            self.reg.set_held_prompts(id, &held)?;
+        }
         self.reg.clear_admission(id, &lifecycle)?;
         self.publish_row(id);
         Ok(true)

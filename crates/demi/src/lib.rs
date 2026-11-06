@@ -573,6 +573,13 @@ fn parse_mcp_selection(value: &str) -> McpSel {
 }
 
 /// After forgetting a stale workspace: where jj kept its unsaved edits.
+/// The forget stood, but the workspace's cache directory is still on disk.
+fn cache_warning_line(name: &str, warning: &Value) {
+    if let Some(w) = warning.as_str() {
+        eprintln!("{name}: warning: {w}; delete it by hand if you want the space back");
+    }
+}
+
 fn kept_edits_line(name: &str, kept: &Value) {
     let Some(commit) = kept["commit"].as_str() else {
         return;
@@ -932,6 +939,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             )?;
             outln!("{}: removed", a.name);
             kept_edits_line(&a.name, &r["keptEdits"]);
+            cache_warning_line(&a.name, &r["cacheWarning"]);
             if r["workspaceForgotten"] != true
                 && let Some(path) = r["workspacePath"].as_str()
             {
@@ -1014,6 +1022,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
                 );
             }
             kept_edits_line(&a.name, &result["keptEdits"]);
+            cache_warning_line(&a.name, &result["cacheWarning"]);
             Ok(())
         })?,
         Cmd::Inbox => {

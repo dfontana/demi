@@ -2315,6 +2315,11 @@ export interface RemoveResult {
   workspaceForgotten: boolean;
   /** The forgotten workspace was stale and its unsaved edits were kept. */
   keptEdits?: KeptEdits | null;
+  /**
+   * The workspace's cache directory could not be deleted, and why (the
+   * removal and forget still happened).
+   */
+  cacheWarning?: string | null;
 }
 
 /**

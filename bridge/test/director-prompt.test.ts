@@ -105,7 +105,8 @@ test("worker prompt covers owner dispatches, director parents and unreachable da
     return { update, section: event.systemPromptOptions.sections.demi_worker! };
   };
   const owned = await run({ DEMI_AGENT_ID: "W2", DEMI_PARENT_ID: "" }, async () => agentDetail("W2", "solo", "worker"));
-  assert.match(owned.section, /You are a Demi worker: solo \(id W2\)\. Your parent is the owner, who dispatched you directly\./);
+  assert.match(owned.section, /You are a Demi worker: solo \(id W2\)\. The owner dispatched you directly: you have no parent agent to message/);
+  assert.doesNotMatch(owned.section, /Your parent|Message your parent|delivers to your parent/);
 
   const directed = await run({ DEMI_AGENT_ID: "W3" }, async (id) =>
     id === "W3" ? agentDetail("W3", "scout", "worker", "D1") : agentDetail("D1", "director", "director"));

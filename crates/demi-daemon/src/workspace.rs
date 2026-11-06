@@ -526,17 +526,55 @@ pub fn cache_dir(cache_root: &Path, workspace_id: &str) -> Option<PathBuf> {
 
 /// Deletes a Demi-owned workspace's cache directory, which Demi created at
 /// `<cache root>/<workspace id>`. Never follows a symlink out of the root.
+/// Tools leave read-only directories in caches (Go's module cache is
+/// `0555`), so a refused delete makes the cache's own directories
+/// owner-writable and tries once more. An I/O error names the path.
 pub fn remove_cache_dir(cache_root: &Path, workspace_id: &str, owned: bool) -> Result<()> {
     let Some(dir) = cache_dir(cache_root, workspace_id).filter(|_| owned) else {
         return Err(Error::NotOwned(cache_root.join(workspace_id)));
     };
+    let at = |e: std::io::Error| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", dir.display()),
+        ))
+    };
     match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dir)?,
-        Ok(_) => std::fs::remove_file(&dir)?,
+        Ok(meta) if meta.is_dir() => {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::PermissionDenied {
+                    return Err(at(e));
+                }
+                make_dirs_writable(&dir);
+                std::fs::remove_dir_all(&dir).map_err(at)?;
+            }
+        }
+        Ok(_) => std::fs::remove_file(&dir).map_err(at)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(at(e)),
     }
     Ok(())
+}
+
+/// Adds owner `rwx` to `dir` and every directory below it, without
+/// following symlinks. Best effort: errors surface in the retried delete.
+fn make_dirs_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            make_dirs_writable(&entry.path());
+        }
+    }
 }
 
 /// FNV-1a: a stable, dependency-free short hash for directory names.
@@ -705,6 +743,16 @@ mod tests {
         assert!(!dir.exists() && root.exists());
         // Already gone is fine.
         remove_cache_dir(&root, "w1", true).unwrap();
+        // Read-only directories inside (Go's module cache) are deleted too.
+        use std::os::unix::fs::PermissionsExt;
+        let ro = root.join("w3/go/pkg/mod/x@v1");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("f.go"), "x").unwrap();
+        for d in [ro.as_path(), ro.parent().unwrap()] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_cache_dir(&root, "w3", true).unwrap();
+        assert!(!root.join("w3").exists());
     }
 
     #[test]

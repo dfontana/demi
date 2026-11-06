@@ -5647,6 +5647,13 @@
               "type": "null"
             }
           ]
+        },
+        "cacheWarning": {
+          "description": "The workspace's cache directory could not be deleted, and why (the\nremoval and forget still happened).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

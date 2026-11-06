@@ -69,4 +69,8 @@ pub struct RemoveResult {
     /// The forgotten workspace was stale and its unsaved edits were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_edits: Option<crate::workspace::KeptEdits>,
+    /// The workspace's cache directory could not be deleted, and why (the
+    /// removal and forget still happened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warning: Option<String>,
 }

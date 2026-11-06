@@ -428,8 +428,26 @@ impl LaunchEnv {
     /// The variables to set for a launch: `[launch] env`, then the matching
     /// `[repos."<path>"] env` (a repo entry wins by name). A repo entry
     /// matches when its path and `places.repo` canonicalize to the same
-    /// directory. Variables whose templates use a missing place are omitted.
+    /// directory. Variables whose templates use a missing place are omitted
+    /// (see [`LaunchEnv::skipped`]).
     pub fn resolve(&self, places: &Places) -> BTreeMap<String, String> {
+        self.resolve_all(places)
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect()
+    }
+
+    /// Variables whose templates use a place this launch lacks. A launch
+    /// unsets them rather than inheriting demid's value, which may be
+    /// another agent's (`CARGO_TARGET_DIR` when demid was started inside one).
+    pub fn skipped(&self, places: &Places) -> Vec<String> {
+        self.resolve_all(places)
+            .into_iter()
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect()
+    }
+
+    fn resolve_all(&self, places: &Places) -> BTreeMap<String, Option<String>> {
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
         let repo = places.repo.as_deref().map(canonical);
         let mut templates: BTreeMap<&str, &EnvTemplate> = self
@@ -446,7 +464,7 @@ impl LaunchEnv {
         }
         templates
             .into_iter()
-            .filter_map(|(name, template)| Some((name.to_owned(), template.expand(places)?)))
+            .map(|(name, template)| (name.to_owned(), template.expand(places)))
             .collect()
     }
 }

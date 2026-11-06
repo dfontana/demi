@@ -59,6 +59,15 @@ impl PendingDeliveryGuard for RegistryPendingDeliveries {
     }
 }
 
+/// What a workspace forget did beyond forgetting it.
+#[derive(Debug, Default)]
+pub struct Forgot {
+    /// A stale workspace's unsaved edits, kept in a separate commit.
+    pub kept_edits: Option<demi_protocol::workspace::KeptEdits>,
+    /// Why the cache directory could not be deleted (the forget stands).
+    pub cache_warning: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
@@ -214,6 +223,20 @@ impl Daemon {
         {
             return Err("the agent has a live shim or active lease; stop it before removal".into());
         }
+        // Its children report to it: removing it would orphan them.
+        let children: Vec<String> = self
+            .reg
+            .agents()?
+            .into_iter()
+            .filter(|a| a.parent_id.as_ref() == Some(id))
+            .map(|a| a.name)
+            .collect();
+        if !children.is_empty() {
+            return Err(format!(
+                "the agent still has children ({}); remove them first",
+                children.join(", ")
+            ));
+        }
         let ws = match &rec.workspace_id {
             Some(ws_id) => self.reg.workspace(ws_id)?,
             None => None,
@@ -224,10 +247,10 @@ impl Daemon {
             .as_ref()
             .is_some_and(|w| w.state == "failed" && std::fs::symlink_metadata(&w.path).is_err());
         let ws = ws.filter(|_| !never_created);
-        let mut kept_edits = None;
+        let mut forgot = Forgot::default();
         if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
-            kept_edits = self.forget_workspace(ws, true, Some(id)).await?;
+            forgot = self.forget_workspace(ws, true, Some(id)).await?;
         }
         for launch in self.reg.launches(id)? {
             crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
@@ -241,11 +264,14 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| workspace == RemoveWorkspace::Forget || w.state == "forgotten"),
             jj_workspace: ws.map(|w| w.jj_name),
-            kept_edits,
+            kept_edits: forgot.kept_edits,
+            cache_warning: forgot.cache_warning,
         })
     }
 
     /// The one workspace forget (`workspaces.forget`, `agents.remove`).
+    /// The cache directory's delete is best effort: a failure is logged and
+    /// returned as `cache_warning`, never failing the forget.
     /// Refuses while another agent uses the workspace; `Jj::forget`
     /// snapshots first and deletes only a Demi-owned directory under the
     /// workspaces root. A forgotten workspace's leftover directory may still
@@ -256,7 +282,7 @@ impl Daemon {
         ws: &WorkspaceRecord,
         delete_dir: bool,
         except: Option<&AgentId>,
-    ) -> Result<Option<demi_protocol::workspace::KeptEdits>> {
+    ) -> Result<Forgot> {
         let forgotten = ws.state == "forgotten";
         if ws.state != "active" && !(forgotten && delete_dir) {
             return Err(format!("workspace is {}", ws.state));
@@ -279,22 +305,38 @@ impl Daemon {
         // A stale workspace's forget may run update-stale.
         let _repo_lock = self.repo_lock(&ws.repo_root).await;
         let kept = tokio::task::spawn_blocking(move || {
-            let kept = if forgotten {
+            if forgotten {
                 crate::workspace::remove_dir(&root, &plan, owned).map(|()| None)
             } else {
                 jj.forget(&root, &plan, owned, delete_dir)
-            }?;
-            // The workspace's cache directory goes with its directory.
-            if delete_dir {
-                crate::workspace::remove_cache_dir(&caches, &ws_id, owned)?;
             }
-            Ok::<_, crate::workspace::Error>(kept)
         })
         .await
         .map_err(ctx("jj forget task"))?
         .map_err(|e| e.to_string())?;
+        // jj has forgotten it: record that before the best-effort cache
+        // delete, so a cache failure can't leave the workspace shown active.
         self.reg.forget_workspace(&ws.id)?;
-        Ok(kept.map(Into::into))
+        // The workspace's cache directory goes with its directory.
+        let cache_warning = if delete_dir {
+            tokio::task::spawn_blocking(move || {
+                crate::workspace::remove_cache_dir(&caches, &ws_id, owned)
+            })
+            .await
+            .map_err(ctx("cache delete task"))?
+            .err()
+            .map(|e| {
+                let msg = format!("cache directory not deleted: {e}");
+                eprintln!("demid: workspace {}: {msg}", ws.id);
+                msg
+            })
+        } else {
+            None
+        };
+        Ok(Forgot {
+            kept_edits: kept.map(Into::into),
+            cache_warning,
+        })
     }
 
     /// Agents that run in the workspace now or after a restart: members by
@@ -513,6 +555,22 @@ impl Daemon {
         spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
 
+        // A worker's child joins the parent's workspace only when its cwd
+        // lies inside it; a cwd elsewhere (another repository) takes the
+        // ordinary default instead of silently running in the parent's.
+        if spec.workspace.is_none()
+            && let Some(p) = parent.as_ref().filter(|p| p.role != Role::Director)
+            && let Some(ws_id) = &p.workspace_id
+            && let Some(ws) = self.reg.workspace(ws_id)?
+            && !crate::util::path_within(&spec.cwd, &ws.path)
+        {
+            spec.workspace = Some(
+                self.cfg
+                    .defaults
+                    .workspace
+                    .map_or(WorkspaceReq::Shared, |w| workspace_request(w, None)),
+            );
+        }
         resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref()
             && !matches!(

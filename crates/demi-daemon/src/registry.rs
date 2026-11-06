@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS launches(
   agent_id TEXT NOT NULL, n INTEGER NOT NULL, shim_sock TEXT, shim_pid INTEGER,
   child_pid INTEGER, started_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
   exit TEXT, PRIMARY KEY(agent_id, n));
+CREATE TABLE IF NOT EXISTS held_prompts(
+  agent_id TEXT PRIMARY KEY, prompts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspaces(
   id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, path TEXT NOT NULL, vcs TEXT NOT NULL,
   owned INTEGER NOT NULL, jj_name TEXT NOT NULL, base TEXT NOT NULL, base_commit TEXT,
@@ -657,6 +659,38 @@ impl Registry {
         })
     }
 
+    /// Messages a stopped queued agent still holds (`cancel_queued`).
+    pub(crate) fn held_prompts(&self, id: &AgentId) -> Result<Vec<crate::admission::Prompt>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT prompts FROM held_prompts WHERE agent_id = ?1",
+                [&id.0],
+                |r| from_json(&r.get::<_, String>(0)?),
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+        })
+    }
+
+    /// Replace the held messages; an empty list deletes the row.
+    pub(crate) fn set_held_prompts(
+        &self,
+        id: &AgentId,
+        prompts: &[crate::admission::Prompt],
+    ) -> Result<()> {
+        self.with(|c| {
+            if prompts.is_empty() {
+                c.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])
+            } else {
+                c.execute(
+                    "INSERT OR REPLACE INTO held_prompts(agent_id, prompts) VALUES (?1, ?2)",
+                    params![id.0, to_json(&prompts)],
+                )
+            }
+            .map(drop)
+        })
+    }
+
     pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
@@ -772,8 +806,9 @@ impl Registry {
                 let queued: Vec<_> = queued
                     .iter()
                     .map(|q| QueuedMessage {
-                        text: q
-                            .text
+                        // An agent's message previews as `from <name>: <body>`,
+                        // not its envelope's opening tag.
+                        text: crate::delivery::queued_text(&q.text)
                             .lines()
                             .next()
                             .unwrap_or_default()
@@ -961,7 +996,13 @@ impl Registry {
                  (SELECT id FROM requests WHERE agent_id = ?1)",
                 [&id.0],
             )?;
-            for table in ["requests", "attach_leases", "launches", "admissions"] {
+            for table in [
+                "requests",
+                "attach_leases",
+                "launches",
+                "admissions",
+                "held_prompts",
+            ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
             tx.execute("DELETE FROM deliveries WHERE worker_id = ?1", [&id.0])?;

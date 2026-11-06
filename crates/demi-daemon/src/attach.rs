@@ -143,6 +143,20 @@ pub(crate) fn env(
     env
 }
 
+/// Variables a launch removes from the environment it inherits from demid:
+/// `DEMI_CACHE_DIR` and every `[launch] env`/repo template skipped for want
+/// of a place, unless `env` (dispatch's own value) sets them.
+pub(crate) fn unset(
+    cfg: &Config,
+    places: &crate::config::Places,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    std::iter::once(CACHE_ENV.to_owned())
+        .chain(cfg.launch_env.skipped(places))
+        .filter(|name| !env.contains_key(name))
+        .collect()
+}
+
 fn zmx(cfg: &Config) -> Result<Command> {
     let (bin, args) = cfg.zmx.split_first().ok_or("empty zmx command")?;
     let mut c = Command::new(bin);
@@ -183,6 +197,7 @@ pub(crate) async fn create(
 ) -> Result<()> {
     demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
     let env = env(cfg, rec, false, places);
+    let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let mut helper = cfg.exec.clone();
     helper.extend([
@@ -198,8 +213,10 @@ pub(crate) async fn create(
     ]);
     helper.extend(argv(cfg, rec, false)?);
     let mut c = zmx(cfg)?;
+    for name in &unset {
+        c.env_remove(name);
+    }
     c.current_dir(&rec.cwd)
-        .env_remove(CACHE_ENV)
         .envs(env)
         .env_remove("DEMI_HEADLESS")
         .arg("attach")

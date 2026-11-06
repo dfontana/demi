@@ -1188,3 +1188,137 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     assert!(!cache.exists() && !workspace.exists());
     assert!(unrelated.exists() && PathBuf::from(&shared).exists());
 }
+
+/// A cache directory that can't be deleted never undoes the forget: the
+/// workspace is recorded forgotten first, and the failure is reported with
+/// its path. Read-only directories inside the cache (Go's module cache) are
+/// made writable and deleted.
+#[test]
+fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let repo = world.repo("cachefail");
+    dispatch_isolated(&world, &repo, "ro");
+    dispatch_isolated(&world, &repo, "stuck");
+    let caches = world.path("home/.cache/demi/ws");
+    let cache_of = |name: &str| caches.join(world.row(name)["workspaceId"].as_str().unwrap());
+    let (ro_cache, stuck_cache) = (cache_of("ro"), cache_of("stuck"));
+    world.ok(&["stop", "ro", "stuck", "--kill"]);
+
+    // `chmod 555` directories inside the cache are deleted with it.
+    let module = ro_cache.join("go/pkg/mod/x@v1");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("x.go"), "package x\n").unwrap();
+    for dir in [module.as_path(), module.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let out = world.demi(&["forget", "ro", "--delete-dir"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).is_empty(), "{out:?}");
+    assert!(!ro_cache.exists());
+
+    // The cache root itself read-only: the cache can't go, the forget stands.
+    fs::set_permissions(&caches, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = world.demi(&["forget", "stuck", "--delete-dir"]);
+    fs::set_permissions(&caches, fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("forgotten; directory deleted"),
+        "{out:?}"
+    );
+    assert!(
+        stderr.contains("warning: cache directory not deleted")
+            && stderr.contains(&stuck_cache.display().to_string()),
+        "{stderr}"
+    );
+    assert!(stuck_cache.exists());
+    assert!(
+        world.row("stuck")["jjWorkspace"].is_null(),
+        "recorded forgotten"
+    );
+    let list = world.jj(&repo, &["workspace", "list"]);
+    assert!(!list.contains("demi-stuck"), "{list}");
+}
+
+/// A worker's child joins the parent's workspace only when its cwd is inside
+/// it, keeping a subdirectory cwd; a cwd in another repository runs there.
+#[test]
+fn a_worker_child_joins_the_parent_workspace_only_for_a_cwd_inside_it() {
+    let world = World::new();
+    let repo = world.repo("parentrepo");
+    let other = world.repo("otherrepo");
+    dispatch_isolated(&world, &repo, "lead");
+    let workspace = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
+    let ws_id = world.row("lead")["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::create_dir_all(workspace.join("sub/dir")).unwrap();
+    let lead_id = world.row("lead")["id"].as_str().unwrap().to_owned();
+    let child = |name: &str, cwd: &Path| {
+        let out = world
+            .cmd(BIN)
+            .current_dir(&workspace)
+            .env("DEMI_AGENT_ID", &lead_id)
+            .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+            .args([
+                "dispatch",
+                "--cwd",
+                cwd.to_str().unwrap(),
+                "--name",
+                name,
+                "task",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        world.idle(name)
+    };
+    let sub = child("sub", &workspace.join("sub/dir"));
+    assert_eq!(sub["workspaceId"], ws_id.as_str());
+    assert_eq!(sub["cwd"], workspace.join("sub/dir").display().to_string());
+    let elsewhere = child("elsewhere", &other);
+    assert!(elsewhere["workspaceId"].is_null(), "{elsewhere}");
+    assert_eq!(elsewhere["cwd"], other.display().to_string());
+}
+
+/// A `[launch.env]` template skipped for want of a place is unset, never
+/// inherited from demid's own environment (which may hold another agent's
+/// per-workspace value when demid was started from inside one).
+#[test]
+fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
+    let world = World::new();
+    let config = world.path("home/config/demi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nWS_DIR = '{workspace}'\n",
+    )
+    .unwrap();
+    // The first command starts demid with this environment.
+    let out = world
+        .cmd(BIN)
+        .env("CARGO_TARGET_DIR", "/another/agents/target")
+        .env("WS_DIR", "/another/agents/workspace")
+        .env("DEMI_CACHE_DIR", "/another/agents/cache")
+        .env("UNRELATED", "kept")
+        .args(["dispatch", "--name", "plain", "task"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    world.idle("plain");
+    // `work` is no repository: no cache and no workspace for this agent.
+    for name in ["CARGO_TARGET_DIR", "WS_DIR", "DEMI_CACHE_DIR"] {
+        assert_eq!(agent_env(&world, "plain", name), "<unset>", "{name}");
+    }
+    assert_eq!(agent_env(&world, "plain", "UNRELATED"), "kept");
+}

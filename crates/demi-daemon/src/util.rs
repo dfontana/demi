@@ -62,6 +62,31 @@ pub fn ulid() -> String {
         .collect()
 }
 
+/// `path`'s position inside `root` (empty for `root` itself), comparing as
+/// written and then canonically (symlinks, `..`); `None` when outside.
+pub fn relative_within(
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root)
+        && !rel
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Some(rel.to_owned());
+    }
+    let (path, root) = (
+        std::fs::canonicalize(path).ok()?,
+        std::fs::canonicalize(root).ok()?,
+    );
+    path.strip_prefix(&root).ok().map(std::path::Path::to_owned)
+}
+
+/// `path` is `root` or lies below it (see [`relative_within`]).
+pub fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    relative_within(path, root).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

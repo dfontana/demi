@@ -119,20 +119,25 @@ pub struct Launch<'a> {
     pub cwd: &'a Path,
     pub argv: &'a [String],
     pub env: &'a [(String, String)],
+    /// Variables removed from the inherited environment before `env`.
+    pub unset: &'a [String],
 }
 
 /// Starts a shim and waits for its readiness line (blocking).
 pub fn spawn(l: &Launch) -> Result<Ready> {
     let (prog, pre) = l.shim.split_first().ok_or("empty shim command")?;
-    let out = Command::new(prog)
+    let mut cmd = Command::new(prog);
+    // Never inherit demid's own value for these; `env` sets what the agent has.
+    for name in l.unset {
+        cmd.env_remove(name);
+    }
+    let out = cmd
         .args(pre)
         .args(["--dir"])
         .arg(l.agent_dir)
         .args(["--id", l.id, "--launch", &l.n.to_string(), "--"])
         .args(l.argv)
         .current_dir(l.cwd)
-        // Never inherit demid's own value; `env` sets it when the agent has one.
-        .env_remove(crate::attach::CACHE_ENV)
         .envs(l.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())

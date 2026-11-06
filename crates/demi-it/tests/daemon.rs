@@ -3114,7 +3114,22 @@ fn interrupt_returns_the_cleared_queue() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 500));
+    let parent = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"parent","name":"lead"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&parent);
+    let mut from_parent = w.agent_client(&parent);
+    let id = from_parent.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":slow("a b c d e f g h", 8, 500)}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     c.until(&id, "thinking", |r| r["status"] == "thinking");
     for text in ["later one", "later two"] {
         c.ok(
@@ -3122,13 +3137,25 @@ fn interrupt_returns_the_cleared_queue() {
             json!({"id": id, "text": text, "mode": "follow_up"}),
         );
     }
+    // An agent's queued message comes back as its sender and body, not
+    // its multi-line envelope.
+    from_parent.ok(
+        "agents.send",
+        json!({"id": id, "text": "check X\nthen Y", "mode": "follow_up"}),
+    );
+    c.until(&id, "three queued", |r| {
+        r["queued"].as_array().is_some_and(|q| q.len() == 3)
+    });
     // The merged interrupt API must not disturb pushed event cursors: the
     // clear_queue receipt is driver output, not an indexed AgentEvent.
     let since = c.transcript(&id)["cursor"].clone();
     let sock = w.runtime().join("demid.sock");
     let (mut sub, mut live) = Client::replay(&sock, &id, since.clone());
     let r = c.ok("agents.interrupt", json!({"id": id}));
-    assert_eq!(r, json!({"cleared": ["later one", "later two"]}));
+    assert_eq!(
+        r,
+        json!({"cleared": ["later one", "later two", "[queued by lead] check X\nthen Y"]})
+    );
     c.idle(&id);
     assert_eq!(
         c.ok("agents.interrupt", json!({"id": id})),
@@ -3281,10 +3308,11 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
         "agents.send",
         json!({"id": id, "text": "peer note", "mode": "follow_up"}),
     );
-    // A row carries each queued message's first line: the attribution tag.
-    let peer_tag = format!("<agent-message from=\"peer\" id=\"{peer}\">");
+    // A row carries each queued message's first line; an agent's message
+    // previews as its sender and body, not the envelope's opening tag.
+    let peer_tag = "from peer: peer note";
     c.until(&id, "peer note queued", |row| {
-        row["queued"][1]["text"] == peer_tag.as_str() && row["queued"][1]["origin"] == "agent"
+        row["queued"][1]["text"] == peer_tag && row["queued"][1]["origin"] == "agent"
     });
 
     let cleared = c.ok("agents.dequeue", json!({"id": id}));
@@ -3292,7 +3320,7 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     let row = c.until(&id, "only the peer note requeued", |row| {
         row["queued"].as_array().is_some_and(|q| q.len() == 1)
     });
-    assert_eq!(row["queued"][0]["text"], peer_tag.as_str(), "{row}");
+    assert_eq!(row["queued"][0]["text"], peer_tag, "{row}");
     assert_eq!(row["queued"][0]["origin"], "agent", "{row}");
     assert_eq!(row["queued"][0]["followUp"], true, "{row}");
     c.until(&id, "queue emptied", |row| row.get("queued").is_none());
@@ -3506,4 +3534,187 @@ fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
     let result = from_director.ok("agents.wait", json!({"timeoutMs": 1000}));
     assert_eq!(result, json!({"deliveries": []}));
     assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+/// Messages a queued agent held survive `stop`: a later resume (after a
+/// daemon restart, too) delivers them after the task, and a later send
+/// delivers them ahead of its own text.
+#[test]
+fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let launched = c.spawn(&w.path("work"), "launched task");
+    c.idle(&launched);
+    c.ok("agents.stop", json!({"id": launched, "mode": "park"}));
+    c.until(&launched, "parked", |r| r["lifecycle"]["state"] == "parked");
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
+
+    // Never launched: dispatched, queued, sent to, stopped, resumed.
+    let q1 = c.spawn(&w.path("work"), "q1 task");
+    assert_eq!(c.row(&q1)["lifecycle"]["state"], "queued");
+    assert_eq!(
+        c.ok("agents.send", json!({"id": q1, "text": "held for q1"})),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id": q1, "mode": "park"}));
+    assert_eq!(c.row(&q1)["lifecycle"]["state"], "parked");
+    // Launched before: a send relaunch queues, is stopped, then sent again.
+    assert_eq!(
+        c.ok("agents.send", json!({"id": launched, "text": "first"})),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id": launched, "mode": "kill"}));
+    assert_eq!(c.row(&launched)["lifecycle"]["state"], "stopped");
+
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    c.ok("agents.resume", json!({"id": q1}));
+    assert_eq!(c.row(&q1)["lifecycle"]["state"], "queued");
+    assert_eq!(
+        c.ok("agents.send", json!({"id": launched, "text": "second"})),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id": holder, "mode": "kill"}));
+    c.idle(&q1);
+    let q1_texts: Vec<String> = c
+        .messages(&q1)
+        .into_iter()
+        .filter(|(kind, _)| kind == "user_message_chunk")
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(q1_texts, ["q1 task", "held for q1"], "{q1_texts:?}");
+    c.idle(&launched);
+    let launched_texts: Vec<String> = c
+        .messages(&launched)
+        .into_iter()
+        .filter(|(kind, _)| kind == "user_message_chunk")
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        launched_texts,
+        ["launched task", "first", "second"],
+        "{launched_texts:?}"
+    );
+}
+
+/// Agent text starting with `/` stays a command only when it names one of
+/// the recipient's commands; a path is wrapped like any message. A target
+/// that doesn't exist is unknown, not out of reach.
+#[test]
+fn agent_messages_wrap_slash_paths_and_unknown_targets_are_unknown() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let lead = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"lead","name":"lead"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&lead);
+    let mut from_lead = w.agent_client(&lead);
+    let kid = from_lead.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"kid","name":"kid"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&kid);
+
+    let path = "/tmp/x does not build";
+    from_lead.ok("agents.send", json!({"id": kid, "text": path}));
+    let wrapped = agent_msg("lead", &lead, path);
+    assert!(
+        wait(|| c
+            .messages(&kid)
+            .iter()
+            .any(|(kind, text)| kind == "user_message_chunk" && *text == wrapped)),
+        "{:?}",
+        c.messages(&kid)
+    );
+    c.idle(&kid);
+    from_lead.ok("agents.send", json!({"id": kid, "text": "/handled-run"}));
+    assert!(
+        wait(|| c
+            .messages(&kid)
+            .iter()
+            .any(|(_, text)| text == "ok: independent extension work")),
+        "{:?}",
+        c.messages(&kid)
+    );
+    c.idle(&kid);
+    let mut from_kid = w.agent_client(&kid);
+    from_kid.ok(
+        "agents.send",
+        json!({"id": lead, "text": "/etc/y is missing"}),
+    );
+    let up = agent_msg("kid", &kid, "/etc/y is missing");
+    assert!(wait(|| {
+        c.messages(&lead)
+            .iter()
+            .any(|(kind, text)| kind == "user_message_chunk" && *text == up)
+    }));
+
+    for (method, params) in [
+        ("agents.send", json!({"id": "01NOSUCHAGENT", "text": "hi"})),
+        (
+            "agents.stop",
+            json!({"id": "01NOSUCHAGENT", "mode": "park"}),
+        ),
+        ("agents.interrupt", json!({"id": "01NOSUCHAGENT"})),
+        (
+            "agents.wait",
+            json!({"ids": ["01NOSUCHAGENT"], "timeoutMs": 0}),
+        ),
+    ] {
+        let error = from_kid.call(method, params).unwrap_err();
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("unknown agent") && !message.contains("reach"),
+            "{method}: {message}"
+        );
+    }
+}
+
+/// A worker with children can't be removed: they would be orphaned.
+#[test]
+fn removing_an_agent_with_children_is_refused_until_they_are_removed() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let lead = c.ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"lead","name":"lead"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&lead);
+    let kid = w.agent_client(&lead).ok(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work"),"task":"kid","name":"kid"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&kid);
+    c.ok("agents.stop", json!({"id": lead, "mode": "kill"}));
+    c.ok("agents.stop", json!({"id": kid, "mode": "park"}));
+    c.until(&lead, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    c.until(&kid, "parked", |r| r["lifecycle"]["state"] == "parked");
+    let error = c.call("agents.remove", json!({"id": lead})).unwrap_err();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("children (kid)") && message.contains("remove them first"),
+        "{message}"
+    );
+    assert_eq!(c.row(&kid)["parentId"], lead.as_str());
+    c.ok("agents.remove", json!({"id": kid}));
+    c.ok("agents.remove", json!({"id": lead}));
 }
