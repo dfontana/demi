@@ -6,7 +6,7 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; hunk, kitty tab attach and workspace shell/editor are not started.
-- **Installed**: `~/.cargo/bin/demi` built from mainline on 2026-11-05 (through `qsxyqwtz`, "TUI: refine thinking and header density"); the owner's demid runs it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
+- **Installed**: `~/.cargo/bin/demi` built from mainline `mzlqpmkm` on 2026-11-06; the owner's demid was restarted on it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
 - **Integrated**: narrow inbox list→detail navigation, a compact two-row identity header, a count-free waiting-mail pulse, and the review fixes below (`mzlqpmkm`).
 - No CI. macOS is untested (real-Mac check deferred, Q42).
 
@@ -34,7 +34,7 @@ The PTY test regression (`tui_sends_from_editor_and_restores_the_terminal`) was 
 
 ## Owner next
 
-1. Install the current mainline (the installed binary is from `qsxyqwtz` and predates the inbox redesign and these fixes), then visual acceptance in your terminal(s): thinking text in gray 248, the header (`model:level`, no cache stats), the inbox list/detail flow on narrow and wide terminals, and the waiting-mail pulse.
+1. Visual acceptance in your terminal(s) of the installed build: thinking text in gray 248, the header (`model:level`, no cache stats), the inbox list/detail flow on narrow and wide terminals, and the waiting-mail pulse.
 2. [DOGFOOD try-outs](docs/DOGFOOD.md#owner-try-outs): `@` completion, stale workspaces, extension UI and alt+↑ (now that Termius uses `linux` emulation), desktop notification.
 3. Decide Q45 (M2 exit) and pick the next work from the [roadmap](docs/ROADMAP.md).
 4. Optional, in your Pi settings: `steeringMode: "all"` delivers every queued steer at once (Demi doesn't set it: Pi's RPC would persist it globally).
