@@ -6,9 +6,9 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; hunk, kitty tab attach and workspace shell/editor are not started.
-- **Installed**: `~/.cargo/bin/demi` built from mainline `mzlqpmkm` on 2026-11-06; the owner's demid was restarted on it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
+- **Installed**: `~/.cargo/bin/demi` built from mainline `nznvvouq` on 2026-11-06; the owner's demid was restarted on it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
 - **Integrated**: narrow inbox list→detail navigation, a compact two-row identity header, a count-free waiting-mail pulse, and the review fixes below (`mzlqpmkm`).
-- **Not installed yet**: `agents.compact` waits up to 10 minutes for its reply (it used the 30 s default, so a 47 s director compaction reported a timeout although Pi succeeded). Methods with long replies are now listed in one table, `LONG_REPLIES` in `crates/demi/src/client.rs`.
+- `agents.compact` waits up to 10 minutes for its reply (it used the 30 s default, so a 47 s director compaction reported a timeout although Pi succeeded). Methods with long replies are now listed in one table, `LONG_REPLIES` in `crates/demi/src/client.rs`.
 - No CI. macOS is untested (real-Mac check deferred, Q42).
 
 ## Validation
