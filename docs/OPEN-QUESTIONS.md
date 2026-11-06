@@ -1,14 +1,18 @@
 # Open questions and owner decisions
 
-Only decisions that are the owner's to make go here: preference, policy, authorization or scope. Reply by number ("Q39: a") inline or in chat; answers get folded into [DESIGN.md](DESIGN.md). Engineering choices are the implementer's; the owner can object to any of them.
-
-Only the explicit answers below and the accepted Defaults are owner decisions; other detailed design is the implementer's proposal. Each decision has one line so that citations elsewhere (Q-numbers, Default letters, Round 6/7 items) resolve; "→ §n" names the DESIGN section that states it in full. The original question texts and long-form answers are in jj history (last in jj change `rsxmxkny`, commit `6e03f31d`).
+Decisions that are the owner's to make: preference, policy, authorization or scope. Engineering choices are the implementer's, and the owner can object to any of them. Reply by number ("Q45: yes"). Each decision is one line so citations elsewhere resolve; "→ §n" names the DESIGN section that states it. Original question texts are in jj history (jj change `rsxmxkny`).
 
 ## Open
 
-None.
+- Q45 · **M2 exit.** M2 exits when you adopt the director workflow for daily work (Round 10). You have been working through a director on Demi itself since 2026-11-04. Call M2 done, or name what's missing? M2-14 step 8 (desktop notification) was never run.
 
 ## Decisions
+
+### Round 12 (2026-11-05: dogfooding, continued)
+
+- A worker may `send` to its parent and its descendants, but `stop`/`interrupt`/`wait` reach only its descendants; no agent targets itself → §5 Agent reach.
+- The director should delegate only through Demi: `[director] exclude_tools` (set to `["subagent"]` in the owner's config) removes tools from director launches, and the director's tool selection is not inherited by the agents it dispatches → §10.
+- Default limits `max_running` and `writers_per_repo` are 50 (2026-11-04) → §11 Limits.
 
 ### Round 11 (2026-11-04: dogfooding while changing Demi)
 
@@ -37,8 +41,8 @@ None.
 - Q39 · The global director runs in a dedicated directory, `~/.local/share/demi/director/`, shared mode, no workspace; it dispatches with explicit `cwd` → §11.
 - Q40 · MCP: the owner uses their own `mcp` extension, not Pi's built-in MCP; keep the design, and M2-09 may open the `--mcp <names>` flag change in `~/code/pi-extensions` → §10.
 - Q41 · Bridge live check authorized: one-off probes of real `pi --mode rpc --extension <bridge>` in an isolated HOME (no `~/.pi`, no credentials), never sending a prompt; results recorded in REFERENCE; not a standing test.
-- Start planning M2 ([M2.md](M2.md)).
-- Multi-agent `stop`/`interrupt`/`resume`/`remove`/`forget` → §5. Agent names in jj workspace names: backlog, owner to mull over → §13.
+- Start planning M2 (done; [ROADMAP](ROADMAP.md)).
+- Multi-agent `stop`/`interrupt`/`resume`/`remove`/`forget` → §5. Agent names in jj workspace names (built in M3-03) → §9.
 
 ### Round 7 (2026-10-25: pre-run scope, M1 tickets 21–25)
 
@@ -100,8 +104,8 @@ None.
 - Q25 · No vendored code; pinned crates; prefer `merman`; only markdown and diff rendering are needed; ~90% of tool calls one-line, expandable by mouse/Enter, with full detail by attaching → §1, §12.
 - Q26 · Fixtures: keep the 5 Pi and 13 Claude scrubbed recordings only if paths and user are fake and no real environment values or secrets remain. The scrub check was not proof that every payload is secret-free (the Claude recordings still name claude.ai connectors and MCP servers); after that review the owner approved them for commit on 2026-10-24 (`fixtures/*/README.md`).
 - Q27 · S4 leftovers (a trust entry, disposable transcripts): leave them.
-- Q28 · Real-Mac run required, last, before M1 exit; remind the owner → §13.
-- Q29 · Capacity: ≥24 GB RAM; 8 global, 4 per Claude account, 3 writers per repo; idle workers park after 20 min → §4, §11.
+- Q28 · Real-Mac run required, last, before M1 exit (replaced by Q42: deferred, independent of milestones).
+- Q29 · Capacity: ≥24 GB RAM; 8 global (now 50, Round 12), 4 per Claude account, 3 writers per repo (now 50); idle workers park after 20 min → §4, §11.
 - Q30 · Claude trust: convey the prompt; manual trust and a warning before attaching in untrusted dirs accepted → §8.
 - Q31 · Inherited Claude plugins, user hooks and CLAUDE.md in workers are intended → §10.
 
@@ -124,9 +128,9 @@ All accepted as written except D, F, J and R, which the owner changed.
 - B · Daemon auto-spawned by the first `demi`; no service units → §4.
 - C · Limits queue new dispatches (rate limits stop instead); idle workers park, directors never → §4, §11.
 - D (changed) · One global director; any agent may spawn subagents, whose results and requests go to that parent; a full director starts a fresh session → §11.
-- E · `maxDepth` 2; in-harness subagents aren't Demi agents → §11.
+- E · ~~`maxDepth` 2~~ (replaced in Round 11: no default limit); in-harness subagents aren't Demi agents → §11.
 - F (changed) · Central, colocated workspaces at `~/.local/share/demi/workspaces/<repo>/<id>`, configurable → §9.
-- G · Build caches: per-repo opt-in env (the original example was a shared `CARGO_TARGET_DIR`), none by default → §9. Engineering note: a `target` dir shared across jj workspaces of one repo gave wrong builds (REFERENCE › Crates and libraries), so that example is unsafe as stated.
+- G · Build caches: opt-in env, none by default → §4, §10. Built as a per-workspace `DEMI_CACHE_DIR` plus `[launch.env]` templates (2026-11-05); the original shared-`CARGO_TARGET_DIR` example is unsafe (a `target` shared across jj workspaces gave wrong builds, REFERENCE › Crates and libraries).
 - H · Read-only work runs `shared` → §9.
 - I · Forget is offered, never automatic; delete only directories Demi created → §9.
 - J (changed) · Worker MCP defaults to `inherit`; a dispatch selection overrides → §10.

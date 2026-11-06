@@ -1,21 +1,51 @@
 # Demi
 
-**One terminal to direct many coding agents.** Demi is a personal, terminal-native dispatcher and supervisor for existing agent harnesses: [Pi](https://github.com/earendil-works/pi) first, Claude Code second, ACP agents later.
+**One terminal to direct many coding agents.** Demi is a personal, terminal-native dispatcher and supervisor for existing agent harnesses: [Pi](https://github.com/earendil-works/pi) today, Claude Code next (M4), ACP agents later. It is not a harness: it never runs model loops, calls providers, implements tools or manages context. It is one Rust binary plus a thin TypeScript Pi extension (`bridge/`) that gives Pi agents Demi's dispatch, result and question tools. Linux and macOS only (macOS not yet tested).
 
-- A director agent dispatches workers into any repo, each in its own **jj workspace** (a git worktree fallback for git-only repos is planned for M3, not built).
-- Agents run under a background daemon and **keep running when you close the terminal**.
-- One TUI shows every agent's live transcript, context %, cache hits and cost, and gathers their **questions into one inbox**.
-- **Steer** any agent without stopping it, or **attach** to its real Pi or Claude Code TUI (via zmx) and hand it back.
+- You talk to one **director** agent; it dispatches workers into any repo, each in its own **jj workspace** (`demi-<name>@`) or shared in a checkout for read-only work.
+- Agents run under a background daemon and **keep running when you close the terminal**; idle workers park themselves.
+- Workers' results and questions are **pushed to the director**; questions also land in your **inbox**.
+- One TUI shows every agent's live transcript, context %, cost and diffstat. **Steer** any agent without stopping it, or **attach** to its real Pi TUI (via zmx) and hand it back.
 
-History is loaded lazily from Demi's launch logs; `transcript.get` pages it with `before`/`limit` (latest 200 entries by default), and the TUI prepends older pages when you scroll above the loaded top. Finished logs expire after 30 days, configurable as `[logs] retention_days = 30` in `~/.config/demi/config.toml` (XDG config respected). `demi remove <agent>` frees a stopped agent's name and logs; run `demi forget <agent>` first, or pass `--forget-workspace` to forget and delete its owned workspace in the same step, after you've checked/merged it. Harness session files are never deleted; expired-log history has no automatic session-file fallback.
+Status: M1 and M2 are built and in daily use; M3 is in progress. See [STATUS.md](STATUS.md).
 
-Every agent gets `DEMI_CACHE_DIR`, a cache directory outside its working copy: one per Demi workspace (`~/.cache/demi/ws/<id>`, deleted by `demi forget --delete-dir`), one per checkout for shared agents, none for the director. Put tool caches there with `[launch.env]` in `config.toml`, globally or per repo under `[repos."/abs/path".env]`; templates expand `{cache}`, `{workspace}` and `{repo}`, e.g. `CARGO_TARGET_DIR = "{cache}/target"`.
+## Install
 
-Demi is not an agent harness: it never runs model loops, calls providers, implements tools or manages context. It is a Rust core (one binary); plus a thin TypeScript Pi extension (`bridge/`) that gives Pi agents Demi's dispatch, result and question tools. It targets Linux and macOS only.
+```sh
+RUSTUP_TOOLCHAIN=1.96.1 cargo install --locked --path crates/demi
+demi daemon restart   # after an upgrade; agents keep running across it
+```
 
-**Status:** M1 passed the owner's Linux dogfood on 2026-10-30. M2 directors are built and integrated; final review findings are closed, with 487 Rust tests, 12 bridge tests and independent native/PTY fake journeys passing (see STATUS for evidence and limits). Q43/Q44 are confirmed; M2-14 still needs the owner's live run. The reviewed MCP flag is deployed in `~/code/pi-extensions` (`uprqvysv`, local `master`, not pushed). macOS remains separately owner-deferred (Q42) and untested; Claude Code support is M4. Read, in order:
-1. [STATUS.md](STATUS.md)
-2. [docs/M1.md](docs/M1.md)
-3. [docs/DESIGN.md](docs/DESIGN.md)
-4. [docs/REFERENCE.md](docs/REFERENCE.md)
-5. [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md)
+Needs Pi 1.4.0, `zmx` and `jj` on `PATH`.
+
+## Use
+
+`demi` opens the TUI on the director. Tab cycles tree → transcript → inbox → input; `?` shows the keys; `space a` attaches; `q` quits from the tree (agents keep running). `demi --help` lists the CLI (`dispatch`, `ls`, `send`, `inbox`/`answer`, `attach`, `diff`, `stop`/`resume`, `forget`, `remove`, …); most take several agents.
+
+**Landing work is yours.** Review with `demi diff <agent>` or `jj diff -r demi-<name>@`, then land it with jj however you like, or ask the director to integrate it (it never does on its own). Squashing out of a settled agent is fine: Demi updates its stale workspace before its next turn. Don't rewrite an agent's commit mid-turn, and don't point a bookmark at a live agent's `@`. A parent that dispatched nested children has the range `<base>..demi-<name>@` to land.
+
+**Cleaning up.** `demi forget <agent>` snapshots and forgets its workspace (edits survive as a visible commit); add `--delete-dir` once it's landed or unwanted. `demi remove <agent>` frees the name and Demi's logs (`--forget-workspace` does both). Harness session files are never deleted.
+
+**Config** is `~/.config/demi/config.toml` (DESIGN §5 Config). Useful keys:
+
+```toml
+[launch.env]                      # every agent gets DEMI_CACHE_DIR outside its working copy
+CARGO_TARGET_DIR = "{cache}/target"
+
+[director]
+exclude_tools = ["subagent"]      # the director delegates only through Demi
+
+[limits]                          # reloads live
+max_running = 50
+writers_per_repo = 50
+```
+
+## Docs
+
+- [STATUS.md](STATUS.md): current state, what needs review, the owner's next steps, known limits.
+- [docs/ROADMAP.md](docs/ROADMAP.md): milestones and backlog.
+- [docs/DESIGN.md](docs/DESIGN.md): the design, as built.
+- [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md): owner decisions.
+- [docs/REFERENCE.md](docs/REFERENCE.md): external facts with evidence.
+- [docs/DOGFOOD.md](docs/DOGFOOD.md): owner try-outs, the real-Mac check, and the live-run log.
+- [AGENTS.md](AGENTS.md): how agents work on this repo.

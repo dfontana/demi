@@ -8,7 +8,7 @@ Additional direction for this invocation: ${@:-Follow the documented next action
 
 ## Pick up the work
 
-- Follow `AGENTS.md`. Read `STATUS.md`, the roadmap and gaps in `docs/DESIGN.md` (§13–14), the active ticket if any, and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
+- Follow `AGENTS.md`. Read `STATUS.md`, `docs/ROADMAP.md`, the gaps in `docs/DESIGN.md` (§14), the active ticket if any, and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
 - Read the relevant `docs/DESIGN.md` sections before changing a boundary. Check external facts in `docs/REFERENCE.md` and unresolved owner decisions in `docs/OPEN-QUESTIONS.md`.
 - Use jj, not git. Inspect `jj diff -r @` before edits. Preserve existing work; continue the revision only for the same task, otherwise create and describe a new revision. Never discard unrelated changes.
 - Run the appropriate baseline tests before implementation. Distinguish pre-existing failures from regressions. Choose a bounded acceptance increment within the active ticket; state the target briefly and track its steps with the todo tool.
@@ -31,6 +31,6 @@ Additional direction for this invocation: ${@:-Follow the documented next action
 
 - Run focused tests while iterating. Before declaring an increment complete, run the repository's required validation from `AGENTS.md`. Documentation-only changes need proportionate checks.
 - Obtain a focused independent Sol xhigh review for substantive code changes, using the available review workflow and its model-selection rules. Scope review precisely when the revision includes earlier work. Address verified findings, rerun affected checks and re-review within the workflow's bounded loop. Report any unresolved findings or unavailable review honestly.
-- Update `STATUS.md`, the ticket and the DESIGN roadmap together with observed evidence, remaining limitations and an explicit next action. Update `docs/DESIGN.md` when behavior or a boundary changes. Mark only fully completed tasks done; keep partial tickets open. Leave a self-contained handoff that does not depend on this conversation.
+- Update `STATUS.md` (short, current) and `docs/ROADMAP.md` together with observed evidence, remaining limitations and an explicit next action. Update `docs/DESIGN.md` when behavior or a boundary changes. Mark only fully completed tasks done; keep partial tickets open. Leave a self-contained handoff that does not depend on this conversation.
 - After a validated increment, proceed to the next dependency-ready increment while session budget permits; don't stop merely to ask whether to continue. Stop at a coherent checkpoint when blocked by a required owner decision, unavailable prerequisite, or insufficient context/time for another safe increment. Never rush or bypass a gate to avoid stopping.
 - Keep progress reports concise. At the checkpoint, summarize what changed, checks actually run, review outcome, blockers and the next backlog item. Separate current evidence from historical results and unverified claims.
