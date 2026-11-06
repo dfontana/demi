@@ -52,17 +52,22 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn header_stats(agent: &AgentRow) -> String {
+fn header_lines(agent: &AgentRow, width: u16) -> [String; 2] {
     let app = App::default();
-    let mut terminal = Terminal::new(TestBackend::new(160, 2)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
     terminal
         .draw(|frame| app.draw_agent_header(frame, frame.area(), agent))
         .unwrap();
-    (0..160)
-        .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    std::array::from_fn(|y| {
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, y as u16)].symbol())
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    })
+}
+fn header_stats(agent: &AgentRow) -> String {
+    header_lines(agent, 160)[1].clone()
 }
 
 #[test]
@@ -2394,6 +2399,62 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     assert!(app.help);
 }
 
+#[test]
+fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
+    use demi_render::model::{Item, ItemBody};
+
+    for expanded in [false, true] {
+        for focused in [false, true] {
+            let mut app = App {
+                transcript: TranscriptView::new(vec![Item {
+                    id: 0,
+                    rev: 0,
+                    body: ItemBody::Thinking {
+                        text: "A long **plan** with `code`".into(),
+                        redacted: false,
+                    },
+                }]),
+                ..App::default()
+            };
+            if expanded {
+                app.transcript.expanded.insert(0);
+            }
+            app.transcript.focused = focused.then_some(0);
+            let mut terminal = Terminal::new(TestBackend::new(12, 10)).unwrap();
+            terminal
+                .draw(|frame| app.draw_transcript(frame, frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(buffer.content().iter().any(|cell| cell.symbol() == "…"));
+            for cell in buffer
+                .content()
+                .iter()
+                .filter(|cell| !cell.symbol().trim().is_empty())
+            {
+                assert_eq!(cell.fg, Color::Indexed(248), "{cell:?}");
+                assert_eq!(cell.bg, Color::Reset, "{cell:?}");
+                for modifier in [Modifier::DIM, Modifier::ITALIC] {
+                    assert!(cell.modifier.contains(modifier), "{cell:?}");
+                }
+            }
+            let first = &buffer[(1, 0)];
+            assert_eq!(first.modifier.contains(Modifier::REVERSED), focused);
+            // Exercise the production backend too, without accessing a real terminal.
+            let mut ansi = Vec::new();
+            CrosstermBackend::new(&mut ansi)
+                .draw(std::iter::once((0, 0, first)))
+                .unwrap();
+            let ansi = String::from_utf8(ansi).unwrap();
+            assert!(ansi.contains("\x1b[38;5;248;49m"), "{ansi:?}");
+            assert!(!ansi.contains("\x1b[38;5;7;"), "{ansi:?}");
+            assert!(
+                ansi.contains("\x1b[2m") && ansi.contains("\x1b[3m"),
+                "{ansi:?}"
+            );
+        }
+    }
+}
+
 /// A light-terminal check: the whole screen, with every kind of transcript
 /// row and the tree, keeps the terminal's own background. Set
 /// `DEMI_SCREEN_DUMP=1` to print it.
@@ -2495,7 +2556,7 @@ fn full_screen_uses_the_terminal_background_and_palette() {
     }
     for want in [
         "› Fix the off-by-one",
-        "thinking The user mentions",
+        "The user mentions",
         "edit ✓ src/range.rs → +1 -1",
         "- ",
         "+ ",
@@ -2677,7 +2738,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let worker = header_stats(&app.agents[0]);
     assert!(
-        worker.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · r500 w0 hit4%"),
+        worker == "idle · 36% · $1.2346 · ↓12.3k ↑2.0m · diff —",
         "{worker}"
     );
     assert!(!worker.contains("cache"), "{worker}");
@@ -2687,7 +2748,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].role = Role::Director;
     let director = header_stats(&app.agents[0]);
     assert!(
-        director.contains("idle · 36% · $1.2346 · ↓12.3k ↑2.0m · r500 w0 hit4%"),
+        director == "idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
         "{director}"
     );
     assert!(!director.contains("cache"), "{director}");
@@ -2699,7 +2760,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let missing_context_and_cost = header_stats(&app.agents[0]);
     assert!(
-        missing_context_and_cost.contains("idle · — · — · ↓0 ↑0 · r0 w0 hit—"),
+        missing_context_and_cost == "idle · — · — · ↓0 ↑0",
         "{missing_context_and_cost}"
     );
     assert!(
@@ -2714,10 +2775,81 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].usage = None;
     let missing_usage = header_stats(&app.agents[0]);
     assert!(
-        missing_usage.contains("idle · — · — · tokens — · —"),
+        missing_usage == "idle · — · — · tokens —",
         "{missing_usage}"
     );
     assert!(!missing_usage.contains("cache"), "{missing_usage}");
+}
+
+#[test]
+fn agent_header_shows_the_thinking_level_without_a_label() {
+    let mut agent = row("scout");
+    agent.model = Some("openai-codex/gpt-6-luna".into());
+    agent.thinking = Some("xhigh".into());
+    agent.workspace_id = Some("workspace-id".into());
+    agent.jj_workspace = Some("demi-scout".into());
+    agent.cwd = "/tmp/project".into();
+    for role in [Role::Worker, Role::Director] {
+        agent.role = role;
+        let first = &header_lines(&agent, 120)[0];
+        assert!(
+            first.contains("scout Pi · openai-codex/gpt-6-luna · xhigh"),
+            "{first}"
+        );
+        assert!(!first.contains("thinking"), "{first}");
+        assert_eq!(
+            first.contains("ws:demi-scout@ · /tmp/project"),
+            role == Role::Worker
+        );
+    }
+    agent.thinking = None;
+    assert!(header_lines(&agent, 120)[0].ends_with("gpt-6-luna · —"));
+}
+
+#[test]
+fn agent_header_omits_cache_to_keep_diff_and_workspace_warnings_visible() {
+    let mut agent = row("scout");
+    agent.usage = serde_json::from_value(json!({
+        "input":12345,"output":2000000,"cacheRead":9876543,"cacheWrite":123456789,
+        "costUsd":1.23456,"at":1,"context":{"window":200000,"percent":36.4}
+    }))
+    .unwrap();
+    agent.diffstat = Some(demi_protocol::agent::Diffstat {
+        files: 2,
+        added: 42,
+        removed: 7,
+    });
+    agent.workspace_stale = true;
+    agent.workspace_notice = Some("kept edits".into());
+    // The old cache segment consumed the space now used by this entire diff.
+    let compact = &header_lines(&agent, 60)[1];
+    assert!(compact.contains("diff 2 files +42 -7"), "{compact}");
+    let wide = &header_lines(&agent, 80)[1];
+    assert!(
+        wide.ends_with("diff 2 files +42 -7 · stale · kept edits"),
+        "{wide}"
+    );
+    for line in [compact, wide] {
+        assert!(
+            !line.contains("hit") && !line.contains("r9.9m") && !line.contains("w123m"),
+            "{line}"
+        );
+    }
+    // Omitting the display does not remove the collected cache counters.
+    let usage = agent.usage.as_ref().unwrap();
+    assert_eq!((usage.cache_read, usage.cache_write), (9876543, 123456789));
+    let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+    terminal
+        .draw(|frame| App::default().draw_agent_header(frame, frame.area(), &agent))
+        .unwrap();
+    let warning_start = wide[..wide.find("stale").unwrap()].chars().count();
+    for (x, c) in wide.chars().enumerate() {
+        if x >= warning_start && !c.is_whitespace() {
+            let cell = &terminal.backend().buffer()[(x as u16, 1)];
+            assert_eq!(cell.fg, Color::Yellow, "{cell:?}");
+            assert!(!cell.modifier.contains(Modifier::DIM), "{cell:?}");
+        }
+    }
 }
 
 #[test]
@@ -2728,10 +2860,7 @@ fn director_header_omits_cwd_workspace_and_diff() {
     app.agents[0].model = Some("anthropic/claude-x".into());
     app.agents[0].thinking = Some("high".into());
     let rendered = screen(&mut app, 160, 30);
-    assert!(
-        rendered.contains("anthropic/claude-x · thinking high"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("anthropic/claude-x · high"), "{rendered}");
     assert!(!rendered.contains("share/demi/director"), "{rendered}");
     assert!(!rendered.contains("diff"), "{rendered}");
     assert!(!rendered.contains("shared ·"), "{rendered}");

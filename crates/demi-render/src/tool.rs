@@ -7,6 +7,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 const BODY_CAP: usize = 40; // full detail lives in the harness TUI (attach)
+// Use the 256-color neutral gray ramp (#a8a8a8), not ANSI slot 7 (Color::Gray):
+// themes can map that named slot to a chromatic foreground (e.g. Rosé Pine Dawn).
+const THINKING_GRAY: Color = Color::Indexed(248);
 
 fn glyph(s: ToolStatus) -> Span<'static> {
     match s {
@@ -194,17 +197,19 @@ pub fn thinking_lines(
         return Vec::new();
     }
     let text = if redacted { "(redacted)" } else { text };
+    let style = Style::new().dim().italic().fg(THINKING_GRAY);
     let spans = crate::markdown::gist(text)
         .spans
         .into_iter()
         .map(|mut s| {
-            s.style = s.style.dim().italic().fg(Color::Gray);
+            s.style = s.style.patch(style);
             s
         })
         .collect::<Vec<_>>();
-    let mut head = truncate(Line::from(spans), width);
+    // Style the line too, so a truncation ellipsis inherits the thinking treatment.
+    let mut head = truncate(Line::from(spans), width).style(style);
     if focused {
-        head = head.style(Style::new().reversed());
+        head.style = head.style.reversed();
     }
     let mut v = vec![head];
     if expanded {
@@ -213,9 +218,9 @@ pub fn thinking_lines(
             crate::markdown(text, width - indent)
                 .into_iter()
                 .map(|mut l| {
-                    l.style = l.style.dim().italic().fg(Color::Gray);
+                    l.style = l.style.patch(style);
                     for span in &mut l.spans {
-                        span.style = span.style.dim().italic().fg(Color::Gray);
+                        span.style = span.style.patch(style);
                     }
                     l.spans.insert(0, Span::raw(" ".repeat(indent)));
                     l

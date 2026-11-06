@@ -352,6 +352,13 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 - edtui and ratatui-textarea: Vim model, no Helix;
 - TS options: pi-tui with Pi components (Pi coupling, about 1 s and 130 MB import), OpenTUI (needs Bun or Node ≥26.4 FFI, pre-1.0), Ink (no markdown, diff or editor; poor at streaming).
 
+## Thinking color (2026-11-05, static local inspection)
+
+- The thinking style path is `demi-render::tool::thinking_lines` → `TranscriptView::layout` → the TUI's unstyled transcript `Paragraph` → ratatui's crossterm backend. No Demi theme/palette is applied in between. In pinned `ratatui-crossterm` **0.1.2** (`src/lib.rs`, `From<Color>`), `Color::Gray` becomes crossterm `Grey`; **crossterm 0.29.0** (`src/style/types/colored.rs`) emits foreground `38;5;7`. `Gray` names ANSI palette slot 7, not a guaranteed neutral RGB gray.
+- Read-only inspection of the owner's `~/.config/kitty/kitty.conf` shows `theme.conf`, `${KITTY_OS}.conf`, then `current-theme.conf`. The selected theme is **Rosé Pine Dawn**: `foreground`, `color7` and `color15` are all **`#575279`**, a purple hue, on `#faf4ed`; `theme.conf` sets `dim_opacity 0.75`. Thus the configured terminal ANSI palette explains purple thinking even when the Rust style is `Color::Gray`; using `Reset` would also retain that purple foreground. `~/.config/demi/config.toml` contains only launch-env/director settings, no color override (Demi theme configuration remains planned). No user configuration was edited.
+- Thinking now requests `Indexed(248)` (`38;5;248`), the standard neutral light-gray ramp entry **`#a8a8a8`**, retaining DIM/ITALIC; no inspected Kitty config overrides this entry. Tool accents and semantic failure/status colors keep their existing ANSI slots. A focused rendering regression checks final cells and production-backend escape output without accessing a terminal.
+- This is a **configuration/source finding, not live visual acceptance**: `TERM=xterm-kitty` and `COLORTERM=truecolor` are inherited, but the active terminal palette was not queried, and runtime palette overrides, DIM blending, SSH clients and macOS appearance remain unverified. The owner should visually confirm the gray with the new build.
+
 ## Editor/terminal input check (2026-11-04, Linux)
 
 Local source checks and disposable PTYs only; these are **not** live Pi/mobile/macOS observations.

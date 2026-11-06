@@ -3468,18 +3468,6 @@ impl App {
             || "tokens —".into(),
             |u| format!("↓{} ↑{}", compact(u.input), compact(u.output)),
         );
-        let cache = usage.map_or_else(
-            || "—".into(),
-            |u| {
-                format!(
-                    "r{} w{} hit{}",
-                    compact(u.cache_read),
-                    compact(u.cache_write),
-                    u.cache_hit_ratio()
-                        .map_or_else(|| "—".into(), |r| format!("{:.0}%", r * 100.0))
-                )
-            },
-        );
         let harness = match &agent.harness {
             HarnessId::Pi => "Pi".to_owned(),
             HarnessId::Claude => "Claude".to_owned(),
@@ -3508,17 +3496,12 @@ impl App {
                 format!("{} ", agent.name),
                 Style::default().fg(Color::Cyan).bold(),
             ),
-            Span::raw(format!("{harness} · {model} · thinking {thinking}{place}")),
+            Span::raw(format!("{harness} · {model} · {thinking}{place}")),
         ]);
+        // Cache counters remain in usage telemetry; omit them here so the
+        // worker's diff and workspace warnings are not crowded off this row.
         let mut second = vec![Span::styled(
-            format!(
-                "{} · {} · {} · {} · {}",
-                status_label(agent),
-                percent,
-                cost,
-                tokens,
-                cache
-            ),
+            format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
             MUTED,
         )];
         if !director {

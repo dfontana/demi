@@ -89,14 +89,9 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     assert!(header.contains("Plan for 界👩‍💻"), "{header:?}");
     assert!(!plain(&collapsed).contains("**"));
     assert!(bold(&collapsed, "Plan"));
-    let gray_spans = collapsed[0]
-        .spans
-        .iter()
-        .filter(|span| span.style.fg == Some(Color::Gray))
-        .collect::<Vec<_>>();
-    assert!(!gray_spans.is_empty(), "{:?}", collapsed[0]);
-    for span in gray_spans {
+    for span in &collapsed[0].spans {
         let style = collapsed[0].style.patch(span.style);
+        assert_eq!(style.fg, Some(Color::Indexed(248)), "{style:?}");
         assert!(style.add_modifier.contains(Modifier::DIM), "{style:?}");
         assert!(style.add_modifier.contains(Modifier::ITALIC), "{style:?}");
     }
@@ -109,7 +104,7 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     for span in expanded.iter().skip(1).flat_map(|row| &row.spans) {
         if !span.content.trim().is_empty() {
             let style = span.style;
-            assert_eq!(style.fg, Some(Color::Gray), "{style:?}");
+            assert_eq!(style.fg, Some(Color::Indexed(248)), "{style:?}");
             assert!(style.add_modifier.contains(Modifier::DIM), "{style:?}");
             assert!(style.add_modifier.contains(Modifier::ITALIC), "{style:?}");
         }
@@ -123,6 +118,38 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     for width in 0..=12 {
         view.expanded.insert(0);
         assert!(view.layout(width).iter().all(|r| r.width() <= width));
+    }
+}
+
+#[test]
+fn thinking_neutral_gray_overrides_markdown_accents_and_styles_clipping() {
+    let text = "**Plan** with `code` and [links](https://example.test)\n\n\
+                ```rs\nlet value = 1; // highlighted\n```\n\n\
+                | Heading |\n| --- |\n| cell |";
+    for width in [1, 8, 80] {
+        for focused in [false, true] {
+            for redacted in [false, true] {
+                for expanded in [false, true] {
+                    let rows =
+                        demi_render::tool::thinking_lines(text, redacted, width, expanded, focused);
+                    assert!(rows.iter().all(|row| row.width() <= width));
+                    for row in &rows {
+                        for span in &row.spans {
+                            let style = row.style.patch(span.style);
+                            assert_eq!(style.fg, Some(Color::Indexed(248)), "{row:?}");
+                            for modifier in [Modifier::DIM, Modifier::ITALIC] {
+                                assert!(style.add_modifier.contains(modifier), "{row:?}");
+                            }
+                            assert!(style.bg.is_none(), "{row:?}");
+                        }
+                    }
+                    assert_eq!(
+                        rows[0].style.add_modifier.contains(Modifier::REVERSED),
+                        focused
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -492,7 +519,7 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
             let style = rows[answer].style.patch(s.style);
             !dim(&rows[answer], s)
                 && !style.add_modifier.contains(Modifier::ITALIC)
-                && style.fg != Some(Color::Gray)
+                && style.fg != Some(Color::Indexed(248))
         }),
         "{:?}",
         rows[answer]
