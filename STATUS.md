@@ -8,11 +8,12 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; hunk, kitty tab attach and workspace shell/editor are not started.
 - **Installed**: `~/.cargo/bin/demi` built from mainline `mzlqpmkm` on 2026-11-06; the owner's demid was restarted on it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
 - **Integrated**: narrow inbox list→detail navigation, a compact two-row identity header, a count-free waiting-mail pulse, and the review fixes below (`mzlqpmkm`).
+- **Not installed yet**: `agents.compact` waits up to 10 minutes for its reply (it used the 30 s default, so a 47 s director compaction reported a timeout although Pi succeeded). Methods with long replies are now listed in one table, `LONG_REPLIES` in `crates/demi/src/client.rs`.
 - No CI. macOS is untested (real-Mac check deferred, Q42).
 
 ## Validation
 
-Latest full run, `mzlqpmkm` on mainline `yvltvsyk`, 2026-11-06 (Rust 1.96.1, offline/locked, temporary HOME): fmt and clippy `-D warnings` clean; `cargo test --workspace` **647 passed, 0 failed**; bridge Node tests 17/17; strict tsc clean.
+Latest full run, the compaction-timeout fix on `wnskuunz`, 2026-11-06 (Rust 1.96.1, offline/locked, temporary HOME): fmt and clippy `-D warnings` clean; `cargo test --workspace` **649 passed, 0 failed**. Bridge Node tests (17/17) and strict tsc were last run on `mzlqpmkm`; the bridge is unchanged since.
 
 - `schema_snapshot_is_current` / `typescript_snapshot_is_current` failed in two earlier full runs and in a stretch of `cargo test --workspace --test protocol` runs, then passed after a rebuild with no source change; the schema generated under `-p` and `--workspace` was byte-identical to the committed file throughout. Cause not found (a stale test artifact is the best guess); rerun before suspecting the protocol.
 

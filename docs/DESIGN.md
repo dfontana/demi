@@ -203,7 +203,7 @@ attach.release(id) -> status
 workspaces.diff(agentId) -> String        workspaces.forget(agentId, deleteDir: bool)
 ```
 
-Attach semantics are in §8 and workspace semantics in §9. Launch fields and MCP selection resolve in §10; M2-09 serves `mcp.catalog` and applies each persisted MCP selection to launch, relaunch and attach. Spawn `limits` budgets remain rejected (M2-10 implements capacity, not budgets). `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s).
+Attach semantics are in §8 and workspace semantics in §9. Launch fields and MCP selection resolve in §10; M2-09 serves `mcp.catalog` and applies each persisted MCP selection to launch, relaunch and attach. Spawn `limits` budgets remain rejected (M2-10 implements capacity, not budgets). `harness` must be Pi. A spawn with no `workspace` runs `shared` in its `cwd`; the CLI asks for `isolated` only with `--isolated`. Environment overrides: `DEMI_PI_COMMAND`, `DEMI_SHIM_COMMAND`, `DEMI_ZMX_COMMAND` (JSON argv arrays), `DEMI_RUNTIME_DIR`, `DEMI_RPC_TIMEOUT_MS` (client deadline, default 30 s; methods listed in `LONG_REPLIES` in `crates/demi/src/client.rs` wait longer for their reply: `attach.begin` up to a day, `agents.compact` up to 10 minutes).
 
 Director, delivery and control calls (protocol 4; ticket tags name where each was built):
 ```

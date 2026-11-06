@@ -27,18 +27,37 @@ const CHILD_CLEANUP_WAIT: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Overrides the ordinary call deadline in milliseconds (tests, diagnosis).
 const CALL_TIMEOUT_ENV: &str = "DEMI_RPC_TIMEOUT_MS";
-// attach.begin waits for the worker to settle by design, so its reply gets a
-// long ceiling rather than the ordinary limit; sending the request does not.
-// The daemon commits the lease intent before waiting, and a repeated
-// attach.begin returns that lease or reports the handoff in progress, so an
-// expired wait leaves the intent in place and never starts a second writer.
-const ATTACH_BEGIN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Methods whose reply may legitimately outlast [`CALL_TIMEOUT`] because the
+/// daemon waits on an agent or the harness before answering. The request is
+/// still sent under the ordinary deadline; only the wait for the reply is
+/// longer. Add a method here when it is expected to block.
+const LONG_REPLIES: &[(&str, Duration)] = &[
+    // attach.begin waits for the worker to settle by design. The daemon
+    // commits the lease intent before waiting, and a repeated attach.begin
+    // returns that lease or reports the handoff in progress, so an expired
+    // wait leaves the intent in place and never starts a second writer.
+    ("attach.begin", Duration::from_secs(24 * 60 * 60)),
+    // Pi compaction is a model call over the whole session; a long session
+    // can take minutes.
+    ("agents.compact", Duration::from_secs(10 * 60)),
+];
 const TIMEOUT_PREFIX: &str = "demid RPC timeout";
 
 #[derive(Clone, Copy)]
 struct RpcTimeouts {
     call: Duration,
-    attach_begin: Duration,
+    long_replies: &'static [(&'static str, Duration)],
+}
+
+impl RpcTimeouts {
+    /// The reply deadline for `method`: its [`LONG_REPLIES`] entry, never
+    /// shorter than the ordinary deadline.
+    fn reply(&self, method: &str) -> Duration {
+        self.long_replies
+            .iter()
+            .find(|(name, _)| *name == method)
+            .map_or(self.call, |(_, timeout)| (*timeout).max(self.call))
+    }
 }
 
 impl Default for RpcTimeouts {
@@ -49,7 +68,7 @@ impl Default for RpcTimeouts {
                 .and_then(|ms| ms.parse().ok())
                 .filter(|ms| *ms > 0)
                 .map_or(CALL_TIMEOUT, Duration::from_millis),
-            attach_begin: ATTACH_BEGIN_TIMEOUT,
+            long_replies: LONG_REPLIES,
         }
     }
 }
@@ -159,19 +178,12 @@ impl Client {
         error.starts_with(TIMEOUT_PREFIX)
     }
 
-    /// The request is sent under the ordinary deadline, but the reply may
-    /// take up to a day: the daemon persists the lease intent and then waits
-    /// for an active turn to settle. A timeout closes the connection without
-    /// retrying; the intent stays with the daemon, and a later attach.begin
-    /// reuses that lease instead of starting another writer.
+    /// The reply may take up to a day (see [`LONG_REPLIES`]). A timeout
+    /// closes the connection without retrying; the intent stays with the
+    /// daemon, and a later attach.begin reuses that lease instead of starting
+    /// another writer.
     pub fn attach_begin(&mut self, id: &AgentId, force: bool) -> Result<Value> {
-        let (send, reply) = (self.timeouts.call, self.timeouts.attach_begin);
-        self.call_with_timeout(
-            "attach.begin",
-            json!({"id": id, "force": force}),
-            send,
-            reply,
-        )
+        self.call("attach.begin", json!({"id": id, "force": force}))
     }
 
     pub fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> Result<Value> {
@@ -179,8 +191,8 @@ impl Client {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let timeout = self.timeouts.call;
-        self.call_with_timeout(method, params, timeout, timeout)
+        let (send, reply) = (self.timeouts.call, self.timeouts.reply(method));
+        self.call_with_timeout(method, params, send, reply)
     }
 
     fn call_with_timeout(
@@ -552,6 +564,8 @@ mod tests {
     use tempfile::TempDir;
 
     const TEST_TIMEOUT: Duration = Duration::from_millis(100);
+    const SLOW_ATTACH: &[(&str, Duration)] = &[("attach.begin", Duration::from_secs(60))];
+    const QUICK_ATTACH: &[(&str, Duration)] = &[("attach.begin", TEST_TIMEOUT)];
 
     fn paths(tmp: &TempDir) -> Paths {
         Paths {
@@ -565,7 +579,7 @@ mod tests {
     fn deadlines() -> RpcTimeouts {
         RpcTimeouts {
             call: TEST_TIMEOUT,
-            attach_begin: Duration::from_secs(60),
+            long_replies: SLOW_ATTACH,
         }
     }
 
@@ -642,6 +656,30 @@ mod tests {
         daemon.join().unwrap();
     }
 
+    #[test]
+    fn a_slow_compaction_outlasts_the_ordinary_deadline() {
+        let (client_stream, mut daemon_stream) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || {
+            read_request(&mut daemon_stream).unwrap();
+            thread::sleep(TEST_TIMEOUT * 3);
+            daemon_stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tokensBefore\":9}}\n")
+                .unwrap();
+        });
+        let timeouts = RpcTimeouts {
+            call: TEST_TIMEOUT,
+            long_replies: LONG_REPLIES,
+        };
+        assert_eq!(timeouts.reply("agents.list"), TEST_TIMEOUT);
+        let mut client = Client::from_stream(client_stream, timeouts).unwrap();
+        let result = client
+            .call("agents.compact", json!({"id": "agent"}))
+            .unwrap();
+        assert_eq!(result["tokensBefore"], 9);
+        assert!(!client.poisoned);
+        daemon.join().unwrap();
+    }
+
     fn read_request(stream: &mut UnixStream) -> Option<Vec<u8>> {
         let mut request = Vec::new();
         let mut byte = [0];
@@ -695,8 +733,8 @@ mod tests {
         let mut client = Client::from_stream(
             client_stream,
             RpcTimeouts {
-                call: Duration::from_secs(60),
-                attach_begin: TEST_TIMEOUT,
+                call: TEST_TIMEOUT,
+                long_replies: QUICK_ATTACH,
             },
         )
         .unwrap();
