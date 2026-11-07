@@ -14,7 +14,7 @@ What is built, what is next, and the backlog. Behaviour is specified in [DESIGN.
 
 ## M3 · Review (in progress)
 
-Make reviewing and landing agent work comfortable from Demi. Conflict surfacing and git-only repos moved to Later (Round 10).
+Make reviewing and landing agent work comfortable from Demi. Conflict surfacing moved to Later (Round 10).
 
 | Ticket | State |
 |---|---|
@@ -27,14 +27,13 @@ Make reviewing and landing agent work comfortable from Demi. Conflict surfacing 
 
 ## Backlog (unscheduled; owner to pick)
 
-- **Dispatch from the TUI** (Pi-UX scoping pass, 2026-11-01): a leader key to type a task and optional model/tools/MCP. Today only the CLI and the director dispatch.
 - **TUI leader actions**: `w` workspace diff/forget, `c` compact, `m` model; `gd`/`gp`/`gi`/`gw` chords outside the input.
 - **Config files**: one TOML keymap (Default N), Demi's theme file with optional Pi theme import (Default O).
 - **Clipboard**: OSC 52 copy (arboard can lose the clipboard on Linux without a manager).
-- **Smaller Pi-UX items**: expand-all tools / global thinking toggle, JSONL export, a `cycle_model` key, extension `set_editor_text` prefill, jump between prompts, input history kept across TUI restarts. Unverified: terminal text selection while Demi captures the mouse.
+- **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Unverified: terminal text selection while Demi captures the mouse.
 - **Engineering debt**: `nonzero_exit_across_restart…` is flaky (resume races the old shim's lock; about 3 in 10 isolated runs fail); a few PTY and daemon tests fail under heavy load (STATUS › Known limits).
 
-Not wanted (owner): readline keys in the input; `!` shell commands; session switching while attached; adopting sessions Demi didn't start (Q19).
+Not wanted (owner): readline keys in the input; `!` shell commands; session switching while attached; adopting sessions Demi didn't start (Q19); dispatch from the TUI (the director dispatches); git-only repos (Q15 withdrawn); expand-all tool rows and a global thinking toggle; a model-cycling key; input history kept across TUI restarts (Round 13).
 
 ## M4 · Claude Code
 
@@ -46,7 +45,7 @@ Right after M4 (Q18). Each machine keeps its own daemon and state; the local TUI
 
 ## Later
 
-The ACP adapter once the owner uses an ACP agent (Q20); conflict surfacing; git-only repos (`jj git init --colocate` offer, else git worktrees; DESIGN §9); transcript search; budgets (spawn `limits`); images; Mermaid polish; a session-file fallback for expired launch logs; phone push (Q13).
+The ACP adapter once the owner uses an ACP agent (Q20); conflict surfacing; transcript search; budgets (spawn `limits`); images; Mermaid polish; a session-file fallback for expired launch logs; phone push (Q13).
 
 ## Owner checks outside milestones
 

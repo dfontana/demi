@@ -8,6 +8,10 @@ Decisions that are the owner's to make: preference, policy, authorization or sco
 
 ## Decisions
 
+### Round 13 (2026-11-07: backlog pruning)
+
+- Out of scope: dispatch from the TUI (the director dispatches), git-only repos (withdraws Q15), expand-all tool rows, a global thinking toggle, a model-cycling key, and input history kept across TUI restarts → §9, §12.
+
 ### Round 12 (2026-11-05: dogfooding, continued)
 
 - A worker may `send` to its parent and its descendants, but `stop`/`interrupt`/`wait` reach only its descendants; no agent targets itself → §5 Agent reach.
@@ -73,7 +77,7 @@ Decisions that are the owner's to make: preference, policy, authorization or sco
 ### Round 5 (2026-10-24)
 
 - Q38 · Subagent base: the spawning workspace (refined by Round 6 A), else `trunk()`; an explicit base wins → §9.
-- Q15 · Git-only repos: offer `jj git init --colocate` (never without a yes), else a git worktree (M3) → §9.
+- Q15 · ~~Git-only repos: offer `jj git init --colocate` (never without a yes), else a git worktree (M3)~~ (withdrawn in Round 13: out of scope) → §9.
 - Q16 · Integrations: kitty only, behind a terminal strategy → §12.
 - Q18 · Remote hosts in M5, right after M4; one daemon per host → §13.
 - Q19 · Never adopt sessions Demi didn't start → §2, §13.

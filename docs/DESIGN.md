@@ -12,7 +12,7 @@ The single implementation design. External facts and evidence: [REFERENCE.md](RE
 
 **Decision.**
 1. Demi never runs an agent loop, calls a model provider, implements tools, or manages context or compaction. The harnesses do: Pi first, Claude Code second, ACP agents later.
-2. Demi is a per-user daemon `demid` that supervises harness children through per-agent shims (agents survive daemon and UI restarts), a registry, adapters that normalize each harness into one ACP-shaped vocabulary, jj-first workspaces with a git fallback, dispatch tools for director agents (the Pi extension `demi-bridge` and the MCP server `demi mcp`), and a TUI.
+2. Demi is a per-user daemon `demid` that supervises harness children through per-agent shims (agents survive daemon and UI restarts), a registry, adapters that normalize each harness into one ACP-shaped vocabulary, jj workspaces (git-only repos are out of scope, Round 13), dispatch tools for director agents (the Pi extension `demi-bridge` and the MCP server `demi mcp`), and a TUI.
 3. Attach is a single-writer lease handoff to the harness's own TUI under zmx; there is no live co-attach (§8).
 4. Harness session files are the source of truth. Demi never replays work; an interrupted turn resumes only when someone asks (§4).
 5. **Stack:** one Rust multicall binary (tokio, ratatui, rusqlite, nix) plus a thin TypeScript `demi-bridge`, TS because Pi extensions must be, with types generated from the Rust protocol's JSON Schema. **No vendored code** (owner): `demi-render` uses the exact-pinned crates chosen in S5b ([REFERENCE › Crates and libraries](REFERENCE.md#crates-and-libraries)); highlighting is pure-Rust `fancy` (Q32); `tui-markdown` is the only markdown renderer (Q33), to be replaced by an own pulldown-cmark renderer only if it proves inadequate, never run alongside it. The input editor is built on `helix-core`.
@@ -50,8 +50,8 @@ The single implementation design. External facts and evidence: [REFERENCE.md](RE
 |---|---|---|---|
 | Harnesses | Pi RPC | Claude Code stream-json (M4) | ACP (Codex, OpenCode, Cursor, Gemini) |
 | Persistence | daemon + shims; survives UI and daemon restarts; park/resume; idle auto-park | — | — (no adopting sessions Demi didn't start, Q19) |
-| Dispatch | `demi dispatch` CLI; directors via `demi-bridge`; result push; `wait`; limits and FIFO queue | `demi mcp` for Claude directors (M4); dispatch from the TUI (backlog) | budgets |
-| Workspaces | jj create, diff, forget; shared and join; settled diffstat; frozen-parent nesting; stale handling; agent-named | — | git-only repos (Q15); conflict surfacing |
+| Dispatch | `demi dispatch` CLI; directors via `demi-bridge`; result push; `wait`; limits and FIFO queue | `demi mcp` for Claude directors (M4) | budgets |
+| Workspaces | jj create, diff, forget; shared and join; settled diffstat; frozen-parent nesting; stale handling; agent-named | — | conflict surfacing |
 | Visibility | tree, live transcript, context/cost, diffstat, extension widgets and status lines | rate-limit meter (M4) | transcript search |
 | Interaction | inbox (select/confirm/input/editor); director-first routing and inbox tools (Q10); notifications | Claude permissions and questionnaires (M4) | phone push |
 | Control | send (steer/follow-up), interrupt, dequeue, park, kill, resume, Resume all, compact, model/thinking, slash commands | — | — |
@@ -482,7 +482,7 @@ The dispatcher or human chooses per dispatch. A worker's child that names no wor
 
 Not built: the not-a-repo badge and a configurable workspaces root.
 
-**git-only repos (Later, Q15;** today an isolated dispatch there goes `failed`**):** before the first isolated dispatch into a repo without jj, ask whether to run `jj git init --colocate` (never without a yes); on yes everything above applies. On no: create `git worktree add -b demi/<id> <path> <base>`, observe `base..demi/<id>`, land by the owner, forget with `git worktree remove`.
+**git-only repos are out of scope** (owner, Round 13, withdrawing Q15): an isolated dispatch into a repo without jj goes `failed`.
 
 Claude is started *in* Demi's workspace; Demi never uses `claude -w` and doesn't route Claude's `WorktreeCreate` hooks to jj (Default M). Build caches are an opt-in env (Default G): `[launch] env` globally or per repo over the agent's `DEMI_CACHE_DIR` (§4, §10). Don't share one Cargo `target` dir across jj workspaces of the same repo: Cargo then reused another workspace's compiled crate when the local source was older, giving wrong builds and tests (REFERENCE › Crates and libraries); each workspace builds into its own `target/`.
 
