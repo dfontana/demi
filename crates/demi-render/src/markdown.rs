@@ -1,5 +1,6 @@
 //! Assistant markdown: top-level fenced code blocks are split out (highlighted by two-face /
 //! routed to merman); everything else goes through tui-markdown, then gets wrapped to width.
+use crate::graphics::Gfx;
 use crate::highlight::highlight;
 use crate::wrap::wrap_line;
 use pulldown_cmark::{CodeBlockKind, Event, Options as P, Parser, Tag, TagEnd};
@@ -51,13 +52,32 @@ pub(crate) fn parse_opts() -> P {
 
 enum Seg<'a> {
     Md(&'a str),
-    Code { lang: String, body: String },
+    Code {
+        lang: String,
+        body: String,
+        /// The closing fence has arrived (a streaming block is still open).
+        closed: bool,
+    },
+}
+
+/// Whether a fenced block's source ends with its closing fence.
+fn fence_closed(block: &str) -> bool {
+    let mut lines = block.trim_end().lines();
+    let Some(open) = lines.next().map(str::trim_start) else {
+        return false;
+    };
+    let mark = open.chars().next().unwrap_or('`');
+    let len = open.chars().take_while(|&c| c == mark).count();
+    lines.next_back().is_some_and(|last| {
+        let last = last.trim();
+        last.len() >= len && last.chars().all(|c| c == mark)
+    })
 }
 
 fn segments(src: &str) -> Vec<Seg<'_>> {
     let mut segs = Vec::new();
     let (mut depth, mut last) = (0usize, 0usize);
-    let mut code: Option<(String, String, usize)> = None;
+    let mut code: Option<(String, String, usize, bool)> = None;
     for (ev, r) in Parser::new_ext(src, parse_opts()).into_offset_iter() {
         match ev {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if depth == 0 => {
@@ -68,13 +88,14 @@ fn segments(src: &str) -> Vec<Seg<'_>> {
                     lang.split_whitespace().next().unwrap_or("").to_string(),
                     String::new(),
                     r.end,
+                    fence_closed(&src[r.clone()]),
                 ));
                 depth += 1;
             }
             Event::Text(t) if code.is_some() => code.as_mut().unwrap().1.push_str(&t),
             Event::End(TagEnd::CodeBlock) if depth == 1 && code.is_some() => {
-                let (lang, body, end) = code.take().unwrap();
-                segs.push(Seg::Code { lang, body });
+                let (lang, body, end, closed) = code.take().unwrap();
+                segs.push(Seg::Code { lang, body, closed });
                 last = end;
                 depth -= 1;
             }
@@ -107,7 +128,20 @@ pub fn code_block(body: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn mermaid(body: &str, width: usize) -> Vec<Line<'static>> {
+/// A diagram: an image when the terminal has kitty graphics and the block is
+/// complete, else merman's ASCII, else a notice and the source.
+fn mermaid(
+    body: &str,
+    width: usize,
+    closed: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
+    if let Some(gfx) = gfx
+        && closed
+        && let Ok(png) = crate::mermaid::raster(body)
+    {
+        return crate::graphics::place(png, width, gfx);
+    }
     let r = crate::mermaid::render(body, width);
     match r {
         Ok(t) => t.lines().map(|l| Line::from(l.to_string())).collect(),
@@ -154,11 +188,20 @@ fn reference_definitions(src: &str) -> String {
 /// Markdown as wrapped lines. Text that consists of Demi envelopes (pushed results,
 /// agent messages) renders as a heading per envelope over its Markdown body.
 pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_gfx(src, width, None)
+}
+
+/// [`markdown`], drawing Mermaid as images when `gfx` is given.
+pub(crate) fn markdown_gfx(
+    src: &str,
+    width: usize,
+    mut gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
     let Some(envelopes) = crate::markup::envelopes(src) else {
-        return document(src, width);
+        return document(src, width, gfx);
     };
     let mut out = Vec::new();
     for e in envelopes {
@@ -166,12 +209,12 @@ pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
             out.push(Line::default());
         }
         out.extend(wrap_line(e.heading(true), width));
-        out.extend(document(e.body, width));
+        out.extend(document(e.body, width, gfx.as_deref_mut()));
     }
     out
 }
 
-fn document(src: &str, width: usize) -> Vec<Line<'static>> {
+fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Line<'static>> {
     let readable = crate::markup::readable(src);
     let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
@@ -191,8 +234,10 @@ fn document(src: &str, width: usize) -> Vec<Line<'static>> {
                     .flat_map(|l| wrap_line(owned(l), width))
                     .collect()
             }
-            Seg::Code { lang, body } if lang == "mermaid" => mermaid(&body, width),
-            Seg::Code { lang, body } => code_block(&body, &lang, width),
+            Seg::Code { lang, body, closed } if lang == "mermaid" => {
+                mermaid(&body, width, closed, gfx.as_deref_mut())
+            }
+            Seg::Code { lang, body, .. } => code_block(&body, &lang, width),
         };
         while lines.first().is_some_and(|l| l.width() == 0) {
             lines.remove(0);

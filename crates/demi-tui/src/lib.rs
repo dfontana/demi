@@ -4,6 +4,7 @@
 
 mod app;
 mod files;
+mod graphics;
 mod terminal;
 mod worker;
 

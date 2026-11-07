@@ -1,0 +1,11 @@
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"What is in this screenshot?"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==","mimeType":"image/png"}],"timestamp":1762500000000}}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"What is in this screenshot?"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==","mimeType":"image/png"}],"timestamp":1762500000000}}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"openai-codex","model":"gpt-6-luna"}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":"call_img","toolName":"read"}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"type":"toolCall","id":"call_img","name":"read","arguments":{"path":"shot.png"}}}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_img","name":"read","arguments":{"path":"shot.png"}}],"provider":"openai-codex","model":"gpt-6-luna","stopReason":"toolUse"}}
+{"type":"tool_execution_start","toolCallId":"call_img","toolName":"read","args":{"path":"shot.png"}}
+{"type":"tool_execution_end","toolCallId":"call_img","toolName":"read","result":{"content":[{"type":"text","text":"Read image file [image/png]"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==","mimeType":"image/png"}],"details":{}},"isError":false}
+{"type":"agent_end","messages":[]}
+{"type":"agent_settled","aborted":false}

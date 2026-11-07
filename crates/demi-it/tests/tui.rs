@@ -136,6 +136,14 @@ class Screen:
             ch = t[i]
             if ch == '\x1b':
                 m = CSI.match(t, i)
+                if t.startswith('\x1b_', i):
+                    # APC (kitty graphics): not text.
+                    end = t.find('\x1b\\', i)
+                    if end < 0:
+                        s.tail = t[i:]
+                        break
+                    i = end + 2
+                    continue
                 if m:
                     p, final = m.group(1), m.group(3)
                     if final == 'H' and not p.startswith('?'):
@@ -209,6 +217,14 @@ def text_request(id, agent):
     return {'id':id, 'agentId':agent, 'createdAt':1, 'nativeId':id, 'body':{'kind':'elicitation','request':{'mode':'form','sessionId':'s','message':'Compose reply '+id,'requestedSchema':{'type':'object','properties':{'answer':{'type':'string','default':'default-'+id}}}}}}
 if mode == 'inbox': requests = [text_request('A','w1'), text_request('B','w2')]
 if mode in ('cancel','inbox-help'): requests = [text_request('B','w2')]
+PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+if mode.startswith('graphics'):
+    os.environ['TERM'] = 'xterm-kitty'
+    entries = [
+        {'at':1,'update':{'sessionUpdate':'user_message_chunk','messageId':'u1','content':{'type':'text','text':'look at this'}}},
+        {'at':1,'update':{'sessionUpdate':'user_message_chunk','messageId':'u1','content':{'type':'image','data':PNG_1X1,'mimeType':'image/png'}}},
+        {'at':2,'update':{'sessionUpdate':'agent_message_chunk','messageId':'m1','content':{'type':'text','text':'Diagram:\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n'}}},
+    ]
 def connection(c):
     try:
         for line in c.makefile('rb'):
@@ -292,7 +308,7 @@ if mode == 'backspace':
     os.environ['EDITOR'] = 'python3 '+shlex.quote(str(editor))
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
-fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
+fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,1100 if mode.startswith('graphics') else 0,560 if mode.startswith('graphics') else 0))
 "#,
     pty_screen!(),
     r#"screen = Screen()
@@ -346,6 +362,18 @@ def wait_exit():
     raise AssertionError(('q did not exit promptly', mode, screen.text(), calls))
 try:
     wait_for(lambda: b'\x1b[?2004h' in buf)
+    QUERY = b'\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c'
+    if mode.startswith('graphics'):
+        # A fake terminal: answers kitty's graphics query, DA1 only, or nothing.
+        wait_for(lambda: QUERY in buf)
+        if mode == 'graphics': os.write(fd, b'\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c')
+        elif mode == 'graphics-da1': os.write(fd, b'\x1b[?62;22c')
+        elif mode in ('graphics-split-late', 'graphics-abandoned-apc'): os.write(fd, b'\x1b_Gi=31;O')
+        elif mode in ('graphics-split-da1', 'graphics-abandoned-da1'):
+            os.write(fd, b'\x1b_Gi=31;OK\x1b\\\x1b[?62;')
+    else:
+        collect(.1)
+        assert b'\x1b_G' not in buf, 'graphics query sent to a terminal that is not kitty'
     if mode == 'hung':
         wait_for(lambda: 'hello' in calls)
         key(b'q',.05)
@@ -639,6 +667,39 @@ try:
             assert calls.count('agents.list') == 3 and calls.count('requests.list') == 3, calls
             assert calls.count('transcript.get') == 5, calls
             quit_ui()
+        elif mode.startswith('graphics'):
+            text = lambda: bytes(buf).decode('utf-8','replace')
+            if mode == 'graphics':
+                # The image and the diagram are transmitted, then drawn as placeholders.
+                wait_for(lambda: buf.count(b'\x1b_Ga=T,U=1,f=100,') >= 2, 30)
+                wait_for(lambda: '\U0010EEEE' in text())
+                assert b'\x1b_Ga=T,U=1,f=100,t=d,i=' in buf and b',q=2,' in buf
+            else:
+                wait_for(lambda: shown('[image: image/png 1×1]') and shown('Start'), 30)
+                assert b'\x1b_Ga=' not in buf and '\U0010EEEE' not in text(), 'graphics without confirmation'
+            # Replies after the timeout must not become editor input, but
+            # genuine keys on both sides (even reply-like text) must survive.
+            expected = 'plain'
+            if mode == 'graphics-late':
+                key(b'ibefore=31;OK')
+                key(b'\x1b_Gi=31;', .05)
+                key(b'OK\x1b\\after\r')
+                expected = 'before=31;OKafter'
+            elif mode == 'graphics-split-late':
+                key(b'K\x1b\\iplain\r')
+            elif mode == 'graphics-split-da1':
+                key(b'22;', .02)
+                key(b'52ciplain\r')
+            elif mode == 'graphics-abandoned-apc':
+                key(b'iplain123', .35)
+                key(b'\r')
+                expected = 'plain123'
+            else:
+                key(b'iplain\r')
+            wait_for(lambda: len(sent) == 1)
+            assert sent[0]['text'] == expected, sent
+            wait_for(lambda: shown('Message accepted'))
+            quit_ui()
         elif mode == 'attach-quit':
             key(b' a')
             wait_for(lambda: len(begins)==1)
@@ -775,6 +836,39 @@ fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
 fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     adversarial_pty("attach");
 }
+#[test]
+fn kitty_graphics_answered_places_images_and_diagrams() {
+    adversarial_pty("graphics");
+}
+#[test]
+fn kitty_graphics_da1_only_keeps_text_placeholders() {
+    adversarial_pty("graphics-da1");
+}
+#[test]
+fn kitty_graphics_silent_terminal_keeps_text_placeholders() {
+    adversarial_pty("graphics-silent");
+}
+#[test]
+fn kitty_graphics_late_reply_preserves_real_editor_input() {
+    adversarial_pty("graphics-late");
+}
+#[test]
+fn kitty_graphics_reply_split_across_timeout_does_not_leak() {
+    adversarial_pty("graphics-split-late");
+}
+#[test]
+fn kitty_graphics_split_da1_is_consumed_without_interleaved_keys() {
+    adversarial_pty("graphics-split-da1");
+}
+#[test]
+fn kitty_graphics_abandoned_da1_preserves_owner_input() {
+    adversarial_pty("graphics-abandoned-da1");
+}
+#[test]
+fn kitty_graphics_abandoned_apc_replays_owner_input_while_idle() {
+    adversarial_pty("graphics-abandoned-apc");
+}
+
 #[test]
 fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     adversarial_pty("attach-quit");

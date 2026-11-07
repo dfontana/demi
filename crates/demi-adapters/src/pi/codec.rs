@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use demi_protocol::acp::{
     BooleanPropertySchema, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk,
     CreateElicitationRequest, Diff, ElicitationAction, ElicitationFormMode, ElicitationSchema,
-    ElicitationSessionScope, MessageId, Notice, NoticeSeverity, SessionInfoUpdate, SessionUpdate,
-    StringPropertySchema, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields,
+    ElicitationSessionScope, ImageContent, MessageId, Notice, NoticeSeverity, SessionInfoUpdate,
+    SessionUpdate, StringPropertySchema, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
 use demi_protocol::agent::{ContextUsage, RunStatus, UsageSnapshot};
 use demi_protocol::event::{AgentEvent, QueuedMessage, WidgetPlacement};
@@ -160,6 +160,46 @@ fn text_of(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Base64 image payloads above this are dropped (the block stays, with empty
+/// data, so the transcript still says an image was there). Pi caps the images
+/// it processes at 4.5 MB of base64.
+pub const MAX_IMAGE_BASE64: usize = 6 << 20;
+
+/// Pi `{type:"image", data, mimeType}` blocks, in order.
+fn images_of(content: &Value) -> Vec<ContentBlock> {
+    let Value::Array(blocks) = content else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .map(|b| {
+            let data = b["data"].as_str().unwrap_or_default();
+            let data = if data.len() > MAX_IMAGE_BASE64 {
+                ""
+            } else {
+                data
+            };
+            let mime = b["mimeType"].as_str().unwrap_or("image");
+            ContentBlock::Image(ImageContent::new(data, mime))
+        })
+        .collect()
+}
+
+/// The raw tool result without image payloads: the normalized content
+/// already carries them once.
+fn without_image_data(result: &Value) -> Value {
+    let mut result = result.clone();
+    if let Some(blocks) = result.get_mut("content").and_then(Value::as_array_mut) {
+        for b in blocks.iter_mut().filter(|b| b["type"] == "image") {
+            let bytes = b["data"].as_str().map_or(0, str::len);
+            b["data"] = json!("");
+            b["omittedBytes"] = json!(bytes);
+        }
+    }
+    result
 }
 
 fn text_block(s: impl Into<String>) -> ContentBlock {
@@ -734,6 +774,14 @@ impl PiCodec {
                         ..Default::default()
                     }));
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
+                // Attached images follow the text as their own entries.
+                for image in images_of(&m["content"]) {
+                    let chunk = ContentChunk::new(image).message_id(MessageId::new(format!(
+                        "L{}u{}",
+                        self.launch, self.messages
+                    )));
+                    Self::update(out, SessionUpdate::UserMessageChunk(chunk));
+                }
             }
             Some("assistant") => {
                 self.final_text = text_of(&m["content"]);
@@ -921,11 +969,17 @@ impl PiCodec {
             diffs
         } else {
             let text = text_of(&result["content"]);
-            if text.is_empty() {
+            let mut content = if text.is_empty() {
                 Vec::new()
             } else {
                 vec![text_content(text)]
-            }
+            };
+            content.extend(
+                images_of(&result["content"])
+                    .into_iter()
+                    .map(|i| ToolCallContent::Content(Content::new(i))),
+            );
+            content
         };
         let status = if failed {
             ToolCallStatus::Failed
@@ -935,7 +989,7 @@ impl PiCodec {
         let mut fields = ToolCallUpdateFields::new()
             .status(status)
             .content(content)
-            .raw_output(result.clone());
+            .raw_output(without_image_data(result));
         if !failed
             && tool
                 .as_ref()

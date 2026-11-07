@@ -1,0 +1,244 @@
+//! Images and Mermaid diagrams through kitty Unicode placeholders, and the
+//! text fallbacks when graphics are off or rendering fails.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use demi_render::TranscriptView;
+use demi_render::graphics::{Kitty, is_image_row};
+use demi_render::model::{Image, Item, ItemBody, Tool, ToolKind, ToolOut, ToolStatus};
+use ratatui::text::Line;
+
+const KITTY: Kitty = Kitty {
+    cell_width: 10,
+    cell_height: 20,
+};
+const FLOW: &str = "flowchart LR\n  A[Start] --> B{Ok?}\n  B -->|yes| C[Done]\n";
+
+fn view(bodies: Vec<ItemBody>) -> TranscriptView {
+    TranscriptView::new(
+        bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Item {
+                id: i as u64,
+                rev: 0,
+                body,
+            })
+            .collect(),
+    )
+}
+
+fn plain(lines: &[Line<'_>]) -> String {
+    lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn png(w: u32, h: u32) -> Image {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([0, 120, 200]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    Image {
+        mime: "image/png".into(),
+        data: STANDARD.encode(out),
+    }
+}
+
+/// The (row, column) encoded by a placeholder cell's diacritics, as indexes
+/// into kitty's table (only the first few entries are needed here).
+fn cell_row(line: &Line<'_>) -> usize {
+    const FIRST: [char; 8] = [
+        '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}',
+        '\u{033F}',
+    ];
+    let mark = line.spans[0].content.chars().nth(1).unwrap();
+    FIRST.iter().position(|&c| c == mark).unwrap()
+}
+
+#[test]
+fn mermaid_renders_as_an_image_only_with_graphics_and_a_closed_fence() {
+    let md = format!("Flow:\n\n```mermaid\n{FLOW}```\n\nafter");
+
+    let mut off = view(vec![ItemBody::Assistant(md.clone())]);
+    let text = plain(off.layout(80));
+    assert!(text.contains("Start"), "{text}");
+    assert!(off.visible_images(100).is_empty());
+    assert!(!off.layout(80).iter().any(is_image_row));
+
+    let mut on = view(vec![ItemBody::Assistant(md)]);
+    on.graphics = Some(KITTY);
+    let rows = on.layout(80).to_vec();
+    let image_rows: Vec<_> = rows.iter().filter(|l| is_image_row(l)).collect();
+    assert!(!image_rows.is_empty());
+    assert!(plain(&rows).starts_with("Flow:"));
+    assert!(plain(&rows).ends_with("after"));
+    let images = on.visible_images(rows.len());
+    assert_eq!(images.len(), 1);
+    let p = &images[0];
+    assert_eq!(usize::from(p.rows), image_rows.len());
+    assert!(usize::from(p.cols) <= 80);
+    assert_eq!(
+        image_rows[0].spans[0].style.fg,
+        Some(ratatui::style::Color::Indexed((p.id & 0xff) as u8))
+    );
+    assert_eq!(on.image_ids(), [p.id].into());
+    let bytes = demi_render::graphics::transmit(p);
+    let payload = String::from_utf8(bytes).unwrap();
+    assert!(payload.starts_with(&format!(
+        "\x1b_Ga=T,U=1,f=100,t=d,i={},c={},r={},q=2,m=",
+        p.id, p.cols, p.rows
+    )));
+    let first = payload.split(';').nth(1).unwrap();
+    let head = STANDARD
+        .decode(&first[..first.find('\x1b').unwrap()][..12])
+        .unwrap();
+    assert!(head.starts_with(b"\x89PNG"), "{head:?}");
+
+    // A still-streaming block (no closing fence) stays ASCII until it closes.
+    let mut open = view(vec![ItemBody::Assistant(format!("```mermaid\n{FLOW}"))]);
+    open.graphics = Some(KITTY);
+    assert!(!open.layout(80).iter().any(is_image_row));
+    assert!(open.visible_images(100).is_empty());
+}
+
+#[test]
+fn unrenderable_mermaid_falls_back_to_ascii_or_source_with_graphics_on() {
+    let mut v = view(vec![ItemBody::Assistant(
+        "```mermaid\npie\n  title Unsupported\n```".into(),
+    )]);
+    v.graphics = Some(KITTY);
+    let text = plain(v.layout(100));
+    assert!(text.contains("showing source"), "{text}");
+    assert!(v.visible_images(100).is_empty());
+}
+
+#[test]
+fn images_show_a_label_without_graphics_and_placeholders_with_them() {
+    let img = png(40, 20);
+    let mut off = view(vec![ItemBody::Image(img.clone())]);
+    assert_eq!(plain(off.layout(80)), "[image: image/png 40×20]");
+
+    let mut on = view(vec![ItemBody::Image(img.clone())]);
+    on.graphics = Some(KITTY);
+    let rows = on.layout(80).to_vec();
+    // 40×20 px at 10×20 px cells: four columns, one row.
+    assert_eq!(rows.len(), 1);
+    assert!(is_image_row(&rows[0]));
+    assert_eq!(rows[0].width(), 4);
+
+    // A read tool: one row with the image size; expanded, the image.
+    let tool = Tool {
+        name: "read".into(),
+        kind: ToolKind::Read,
+        params: "shot.png".into(),
+        status: ToolStatus::Done,
+        output: vec![
+            ToolOut::Text("Read image file [image/png]".into()),
+            ToolOut::Image(img),
+        ],
+        summary: None,
+    };
+    let mut t = view(vec![ItemBody::Tool(tool)]);
+    t.graphics = Some(KITTY);
+    let collapsed = t.layout(80).to_vec();
+    assert_eq!(collapsed.len(), 1);
+    assert!(plain(&collapsed).contains("→ image/png 40×20"));
+    assert!(t.visible_images(10).is_empty());
+    t.toggle(0);
+    let expanded = t.layout(80).to_vec();
+    assert!(expanded.iter().any(is_image_row));
+    assert_eq!(t.visible_images(10).len(), 1);
+}
+
+#[test]
+fn placeholder_rows_clip_when_scrolled_and_leave_the_viewport() {
+    // 100×100 px: ten columns, five rows.
+    let mut v = view(vec![
+        ItemBody::Assistant("above".into()),
+        ItemBody::Image(png(100, 100)),
+        ItemBody::Assistant("below\n\nmore\n\nend".into()),
+    ]);
+    v.graphics = Some(KITTY);
+    let total = v.layout(40).len();
+    assert_eq!(total, 1 + 5 + 5);
+    let id = v.visible_images(3)[0].id;
+
+    // Scrolled so that rows 2..5 of the image are at the top: those rows,
+    // with their own row numbers, are what the viewport draws.
+    v.scroll = 3;
+    let visible = v.visible(3).to_vec();
+    assert!(visible.iter().all(is_image_row));
+    assert_eq!(
+        visible.iter().map(cell_row).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert_eq!(v.visible_images(3).len(), 1);
+
+    // Scrolled past it: nothing to place, though the layout still has it.
+    v.scroll = 6;
+    assert!(!v.visible(5).iter().any(is_image_row));
+    assert!(v.visible_images(5).is_empty());
+    assert_eq!(v.image_ids(), [id].into());
+
+    // A narrower pane re-fits the image under a new id; the old one is gone.
+    v.layout(6);
+    let ids = v.image_ids();
+    assert_eq!(ids.len(), 1);
+    assert!(!ids.contains(&id));
+    // Same size again: the id is stable, so it is not re-sent.
+    v.layout(40);
+    assert_eq!(v.image_ids(), [id].into());
+    // Graphics off: no image rows, no ids.
+    v.graphics = None;
+    v.layout(40);
+    assert!(v.image_ids().is_empty());
+}
+
+#[test]
+fn normalized_image_blocks_render_from_entries() {
+    use demi_protocol::acp::{
+        Content, ContentBlock, ContentChunk, ImageContent, SessionUpdate, TextContent, ToolCall,
+        ToolCallContent, ToolCallStatus, ToolKind as AcpKind,
+    };
+    use demi_protocol::event::TranscriptEntry;
+    use demi_protocol::ids::Timestamp;
+
+    // The same 1×1 PNG as the adapter's crafted Pi 1.5.0 fixture.
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let image = || ContentBlock::Image(ImageContent::new(PNG_1X1, "image/png"));
+    let entry = |update| TranscriptEntry {
+        at: Timestamp(1),
+        update,
+    };
+    let entries = vec![
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("look")),
+        ))),
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(image()))),
+        entry(SessionUpdate::ToolCall(
+            ToolCall::new("t1", "read shot.png")
+                .kind(AcpKind::Read)
+                .status(ToolCallStatus::Completed)
+                .content(vec![
+                    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+                        "Read image file [image/png]",
+                    )))),
+                    ToolCallContent::Content(Content::new(image())),
+                ]),
+        )),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.toggle(2);
+    let text = plain(v.layout(80));
+    assert_eq!(
+        text,
+        "› look\n[image: image/png 1×1]\nread ✓ shot.png → image/png 1×1\n  Read image file [image/png]\n  [image: image/png 1×1]"
+    );
+    v.graphics = Some(KITTY);
+    let rows = v.layout(80).to_vec();
+    assert_eq!(rows.iter().filter(|l| is_image_row(l)).count(), 2);
+    assert_eq!(v.visible_images(10).len(), 2);
+}

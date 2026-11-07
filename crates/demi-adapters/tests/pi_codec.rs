@@ -1362,3 +1362,132 @@ fn dequeue_clears_the_queue_without_aborting() {
     let sent: Value = serde_json::from_str(&lines[0]).unwrap();
     assert_eq!(sent["type"], "clear_queue");
 }
+
+#[test]
+fn crafted_pi_1_5_images_decode_in_user_messages_and_tool_results() {
+    use demi_protocol::acp::ContentBlock;
+    use demi_protocol::transcript::Transcript;
+
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let mut c = codec();
+    let mut events = Vec::new();
+    for line in include_str!("fixtures/pi-1.5.0-crafted-images.jsonl").lines() {
+        for d in c.decode(line.as_bytes(), Timestamp(7)) {
+            match d {
+                Decoded::Event(AgentEvent::Raw(raw)) => panic!("unknown record: {raw}"),
+                Decoded::Event(e) => events.push(e),
+                _ => {}
+            }
+        }
+    }
+    let updates: Vec<&SessionUpdate> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Update(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+
+    // The user's text, then its image as a chunk of the same message.
+    let users: Vec<_> = updates
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::UserMessageChunk(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(
+        matches!(&users[0].content, ContentBlock::Text(t) if t.text == "What is in this screenshot?")
+    );
+    assert!(matches!(&users[1].content,
+        ContentBlock::Image(i) if i.mime_type == "image/png" && i.data == PNG_1X1));
+    assert_eq!(users[0].message_id, users[1].message_id);
+
+    // The read result keeps its note and its image; the raw copy drops the payload.
+    let mut transcript = Transcript::default();
+    for u in &updates {
+        transcript.apply(Timestamp(7), u);
+    }
+    let entries = transcript.entries();
+    assert!(matches!(&entries[1].update,
+        SessionUpdate::UserMessageChunk(c) if matches!(c.content, ContentBlock::Image(_))));
+    let call = entries
+        .iter()
+        .find_map(|e| match &e.update {
+            SessionUpdate::ToolCall(t) => Some(t),
+            _ => None,
+        })
+        .expect("read call");
+    assert_eq!(call.status, ToolCallStatus::Completed);
+    assert_eq!(call.content.len(), 2);
+    assert!(matches!(&call.content[0],
+        ToolCallContent::Content(c) if matches!(&c.content, ContentBlock::Text(t) if t.text == "Read image file [image/png]")));
+    assert!(matches!(&call.content[1],
+        ToolCallContent::Content(c) if matches!(&c.content, ContentBlock::Image(i) if i.data == PNG_1X1)));
+    let raw = call.raw_output.as_ref().unwrap();
+    assert_eq!(raw["content"][1]["data"], "");
+    assert_eq!(raw["content"][1]["omittedBytes"], PNG_1X1.len());
+    assert_eq!(raw["content"][1]["mimeType"], "image/png");
+}
+
+#[test]
+fn malformed_tool_result_shapes_do_not_panic_or_change_raw_data() {
+    for result in [
+        json!("a plain result"),
+        json!(["array", {"type":"image", "data":"kept outside content"}]),
+        json!(null),
+        json!(42),
+        json!(true),
+        json!({"content":"not an array"}),
+        json!({"content":{"type":"image", "data":"not an array"}}),
+        json!({"content":[null, "text", [], {"type":"text", "text":"ok"}]}),
+    ] {
+        let mut c = codec();
+        let events = feed(
+            &mut c,
+            &[
+                json!({"type":"tool_execution_start", "toolCallId":"t1", "toolName":"read", "args":{"path":"shot.png"}}),
+                json!({"type":"tool_execution_end", "toolCallId":"t1", "toolName":"read", "result":result, "isError":false}),
+            ],
+        );
+        let raw = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Update(SessionUpdate::ToolCallUpdate(u)) => {
+                    u.fields.raw_output.as_ref()
+                }
+                _ => None,
+            })
+            .expect("tool completion keeps raw output");
+        assert_eq!(raw, &result);
+    }
+}
+
+#[test]
+fn oversized_image_payloads_are_dropped_but_still_marked() {
+    use demi_adapters::pi::MAX_IMAGE_BASE64;
+    use demi_protocol::acp::ContentBlock;
+
+    let mut c = codec();
+    let big = "A".repeat(MAX_IMAGE_BASE64 + 4);
+    let events = feed(
+        &mut c,
+        &[
+            json!({"type":"message_end","message":{"role":"user","content":[
+            {"type":"image","data":big,"mimeType":"image/jpeg"}]}}),
+        ],
+    );
+    let image = events.iter().find_map(|e| match e {
+        AgentEvent::Update(SessionUpdate::UserMessageChunk(c)) => match &c.content {
+            ContentBlock::Image(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    });
+    let image = image.expect("image chunk");
+    assert_eq!(
+        (image.data.as_str(), image.mime_type.as_str()),
+        ("", "image/jpeg")
+    );
+}

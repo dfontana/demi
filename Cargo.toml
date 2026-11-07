@@ -32,7 +32,10 @@ two-face = { version = "=0.5.2", default-features = false, features = ["syntect-
 similar = { version = "=3.2.0", default-features = false, features = ["std", "text"] }
 unicode-width = "=0.2.2"
 unicode-segmentation = "=1.13.3"
-merman = { version = "=0.9.2", default-features = false, features = ["ascii", "diagram-flowchart", "diagram-sequence"] }
+merman = { version = "=0.9.2", default-features = false, features = ["ascii", "diagram-flowchart", "diagram-sequence", "png"] }
+# Inline images (kitty graphics): decoding non-PNG transcript images, base64 payloads.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+base64 = "=0.22.1"
 
 # Editor primitives; the command/keymap layer is Demi's, not helix-term.
 helix-core = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }

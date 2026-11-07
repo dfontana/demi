@@ -2,6 +2,8 @@
 //! builds these from normalized ACP entries.
 use std::path::PathBuf;
 
+pub use crate::graphics::Image;
+
 pub type ItemId = u64;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolKind {
@@ -36,6 +38,7 @@ pub enum ToolOut {
         text: String,
         exit_code: Option<i32>,
     },
+    Image(Image),
 }
 pub struct Tool {
     pub name: String, // harness tool name, MCP unwrapped ("linear.get_issue")
@@ -55,6 +58,8 @@ pub enum ItemBody {
     User(String),
     /// Markdown.
     Assistant(String),
+    /// An image in a user or agent message.
+    Image(Image),
     /// Collapsed to one tool-style row; expands like a tool.
     Thinking {
         text: String,

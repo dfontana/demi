@@ -9,13 +9,23 @@ use demi_protocol::acp::{
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::meta::{DemiMeta, ExtraToolKind};
 
-use crate::model::{Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
+use crate::model::{Image, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
 
 fn text(b: &ContentBlock) -> String {
     match b {
         ContentBlock::Text(t) => t.text.clone(),
         ContentBlock::Image(_) => "[image]".into(),
         _ => "[content]".into(),
+    }
+}
+
+fn image(b: &ContentBlock) -> Option<Image> {
+    match b {
+        ContentBlock::Image(i) => Some(Image {
+            mime: i.mime_type.clone(),
+            data: i.data.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -74,6 +84,9 @@ fn tool(t: &ToolCall) -> Tool {
                 new: d.new_text.clone(),
             }),
             ToolCallContent::Content(c) => {
+                if let Some(img) = image(&c.content) {
+                    return Some(ToolOut::Image(img));
+                }
                 let s = text(&c.content);
                 Some(if kind == ToolKind::Execute {
                     ToolOut::Terminal {
@@ -106,6 +119,11 @@ fn tool(t: &ToolCall) -> Tool {
 }
 
 fn body(u: &SessionUpdate) -> ItemBody {
+    if let SessionUpdate::UserMessageChunk(c) | SessionUpdate::AgentMessageChunk(c) = u
+        && let Some(img) = image(&c.content)
+    {
+        return ItemBody::Image(img);
+    }
     match u {
         SessionUpdate::UserMessageChunk(c) => ItemBody::User(text(&c.content)),
         SessionUpdate::AgentMessageChunk(c) => ItemBody::Assistant(text(&c.content)),

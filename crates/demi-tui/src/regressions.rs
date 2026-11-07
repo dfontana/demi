@@ -3998,3 +3998,138 @@ fn path_hints_clear_and_completion_mid_text_keeps_one_space() {
     assert_eq!(app.editor.text(), "@src/main.rs rest");
     assert_eq!(app.editor.cursor_offset(), 13, "after the one space");
 }
+
+fn png_image(width: u32, height: u32) -> demi_render::model::Image {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb([30, 140, 60]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    demi_render::model::Image {
+        mime: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(out),
+    }
+}
+
+fn image_app(kitty: Option<Kitty>) -> App {
+    use demi_render::model::{Item, ItemBody};
+    let mut bodies = vec![ItemBody::Assistant("before".into())];
+    bodies.push(ItemBody::Image(png_image(100, 100)));
+    bodies.extend((0..40).map(|i| ItemBody::Assistant(format!("after {i}"))));
+    App {
+        kitty,
+        transcript: TranscriptView::new(
+            bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| Item {
+                    id: i as u64,
+                    rev: 0,
+                    body,
+                })
+                .collect(),
+        ),
+        ..app()
+    }
+}
+
+/// Draws a frame and returns the bytes the TUI would write for images.
+fn draw_images(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<u8> {
+    let mut out = Vec::new();
+    terminal
+        .draw(|f| {
+            app.draw(f);
+            app.flush_images(&mut out).unwrap();
+        })
+        .unwrap();
+    out
+}
+
+fn placeholder_cells(terminal: &Terminal<TestBackend>) -> Vec<(u16, u16, Color)> {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let mut cells = Vec::new();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let cell = &buffer[(x, y)];
+            if cell.symbol().starts_with('\u{10EEEE}') {
+                assert_eq!(cell.bg, Color::Reset);
+                cells.push((x, y, cell.fg));
+            }
+        }
+    }
+    cells
+}
+
+#[test]
+fn images_are_placed_while_visible_and_cleared_when_scrolled_or_resized() {
+    let kitty = Kitty {
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let mut app = image_app(Some(kitty));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    // Scrolled to the top (not following the bottom): the image is visible.
+    app.previous_transcript_max = usize::MAX;
+    let sent = draw_images(&mut app, &mut terminal);
+    let first = String::from_utf8(sent).unwrap();
+    assert!(first.starts_with("\x1b_Ga=T,U=1,f=100,t=d,i="), "{first:?}");
+    assert!(first.contains(",c=10,r=5,q=2,"), "{first:?}");
+    let id: u32 = first["\x1b_Ga=T,U=1,f=100,t=d,i=".len()..]
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cells = placeholder_cells(&terminal);
+    assert_eq!(cells.len(), 50);
+    assert!(
+        cells
+            .iter()
+            .all(|c| c.2 == Color::Indexed((id & 0xff) as u8))
+    );
+
+    // Unchanged frame: nothing is sent again.
+    app.dirty = true;
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+
+    // Scrolled so only the image's lower rows show: they are drawn, and the
+    // image isn't re-sent.
+    app.transcript.scroll = 3;
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+    assert_eq!(placeholder_cells(&terminal).len(), 30);
+
+    // Scrolled past: no placeholder cells remain, and nothing is deleted
+    // (the layout still has it, so scrolling back needs no resend).
+    app.transcript.scroll = 6;
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+    assert!(placeholder_cells(&terminal).is_empty());
+
+    // A narrow pane re-fits the image: the new size is sent, the old deleted.
+    app.transcript.scroll = 0;
+    app.focus = Focus::Transcript;
+    let mut narrow = Terminal::new(TestBackend::new(9, 30)).unwrap();
+    let resent = String::from_utf8(draw_images(&mut app, &mut narrow)).unwrap();
+    assert!(
+        resent.starts_with(&format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")),
+        "{resent:?}"
+    );
+    assert!(resent.contains("\x1b_Ga=T,U=1,f=100,"));
+
+    // After an attach or $EDITOR the screen was re-entered: sent again.
+    app.images.forget();
+    let again = String::from_utf8(draw_images(&mut app, &mut narrow)).unwrap();
+    assert!(again.starts_with("\x1b_Ga=d,d=I,i="), "{again:?}");
+    assert!(again.contains("\x1b_Ga=T,U=1,"), "{again:?}");
+}
+
+#[test]
+fn without_confirmed_graphics_images_are_text_and_no_escapes_are_written() {
+    let mut app = image_app(None);
+    app.previous_transcript_max = usize::MAX;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+    assert!(placeholder_cells(&terminal).is_empty());
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("[image: image/png 100×100]"), "{text}");
+}

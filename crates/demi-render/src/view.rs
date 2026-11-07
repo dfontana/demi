@@ -1,11 +1,13 @@
 //! Transcript layout with per-item line cache, expand/collapse state and row hit-testing.
 //! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
+use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::wrap::{wrap_line, wrap_line_indent};
 use demi_protocol::event::TranscriptEntry;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -20,7 +22,14 @@ struct Placed {
     len: usize,
     tool: bool,
 }
-type Key = (u64, usize, bool, bool); // rev, width, expanded, focused
+type Key = (u64, usize, bool, bool, Option<Kitty>); // rev, width, expanded, focused, graphics
+
+struct Rendered {
+    key: Key,
+    lines: Vec<Line<'static>>,
+    /// Images the lines draw (kitty placeholders).
+    images: Vec<Arc<Placement>>,
+}
 
 #[derive(Default)]
 pub struct TranscriptView {
@@ -28,7 +37,10 @@ pub struct TranscriptView {
     pub expanded: HashSet<ItemId>,
     pub focused: Option<ItemId>,
     pub scroll: usize,
-    cache: HashMap<ItemId, (Key, Vec<Line<'static>>)>,
+    /// Set when the terminal confirmed kitty graphics: images and complete
+    /// Mermaid blocks draw as images. `None` keeps text placeholders.
+    pub graphics: Option<Kitty>,
+    cache: HashMap<ItemId, Rendered>,
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
@@ -40,17 +52,24 @@ pub struct TranscriptView {
 #[derive(PartialEq)]
 struct Stamp {
     width: usize,
+    graphics: Option<Kitty>,
     focused: Option<ItemId>,
     expanded: HashSet<ItemId>,
     items: Vec<(ItemId, u64)>,
 }
 
-fn render_item(item: &Item, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
+fn render_item(
+    item: &Item,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
     match &item.body {
         // Pushed results and agent messages arrive as user prompts: render Demi's
         // envelopes; the owner's own text stays verbatim.
         ItemBody::User(text) if width > 2 && crate::markup::envelopes(text).is_some() => {
-            crate::markdown(text, width - 2)
+            crate::markdown::markdown_gfx(text, width - 2, gfx)
                 .into_iter()
                 .enumerate()
                 .map(|(i, mut l)| {
@@ -65,11 +84,12 @@ fn render_item(item: &Item, width: usize, expanded: bool, focused: bool) -> Vec<
             width,
             Some(2),
         ),
-        ItemBody::Assistant(md) => crate::markdown(md, width),
+        ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
+        ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
         ItemBody::Thinking { text, redacted } => {
             crate::tool::thinking_lines(text, *redacted, width, expanded, focused)
         }
-        ItemBody::Tool(t) => crate::tool::tool_lines(t, width, expanded, focused),
+        ItemBody::Tool(t) => crate::tool::tool_lines_gfx(t, width, expanded, focused, gfx),
         ItemBody::Notice { level, text } => {
             let style = match level {
                 Level::Info => Style::new().dim(),
@@ -129,6 +149,7 @@ impl TranscriptView {
     pub fn layout(&mut self, width: usize) -> &[Line<'static>] {
         if self.stamp.as_ref().is_some_and(|stamp| {
             stamp.width == width
+                && stamp.graphics == self.graphics
                 && stamp.focused == self.focused
                 && stamp.expanded == self.expanded
                 && stamp.items.len() == self.items.len()
@@ -142,6 +163,7 @@ impl TranscriptView {
         }
         self.stamp = Some(Stamp {
             width,
+            graphics: self.graphics,
             focused: self.focused,
             expanded: self.expanded.clone(),
             items: self.items.iter().map(|item| (item.id, item.rev)).collect(),
@@ -160,21 +182,29 @@ impl TranscriptView {
                 width,
                 self.expanded.contains(&item.id),
                 self.focused == Some(item.id),
+                self.graphics,
             );
-            let entry = self
-                .cache
-                .entry(item.id)
-                .or_insert_with(|| (key, Vec::new()));
-            if entry.0 != key || entry.1.is_empty() {
-                *entry = (key, render_item(item, width, key.2, key.3));
+            let entry = self.cache.entry(item.id).or_insert_with(|| Rendered {
+                key,
+                lines: Vec::new(),
+                images: Vec::new(),
+            });
+            if entry.key != key || entry.lines.is_empty() {
+                let mut images = Vec::new();
+                let mut gfx = self.graphics.map(|kitty| Gfx {
+                    kitty,
+                    placed: &mut images,
+                });
+                let lines = render_item(item, width, key.2, key.3, gfx.as_mut());
+                *entry = Rendered { key, lines, images };
             }
             self.placed.push(Placed {
                 id: item.id,
                 start: self.rows.len(),
-                len: entry.1.len(),
+                len: entry.lines.len(),
                 tool,
             });
-            self.rows.extend(entry.1.iter().cloned());
+            self.rows.extend(entry.lines.iter().cloned());
         }
         &self.rows
     }
@@ -182,6 +212,28 @@ impl TranscriptView {
     pub fn visible(&self, height: usize) -> &[Line<'static>] {
         let s = self.scroll.min(self.rows.len());
         &self.rows[s..s.saturating_add(height).min(self.rows.len())]
+    }
+
+    /// Images drawn by items that overlap the viewport (as last laid out):
+    /// the host transmits these before the rows reach the terminal.
+    pub fn visible_images(&self, height: usize) -> Vec<Arc<Placement>> {
+        let (top, bottom) = (self.scroll, self.scroll.saturating_add(height));
+        self.placed
+            .iter()
+            .filter(|p| p.start < bottom && p.start + p.len > top)
+            .filter_map(|p| self.cache.get(&p.id))
+            .flat_map(|r| r.images.iter().cloned())
+            .collect()
+    }
+
+    /// Ids of every image the current layout draws, visible or not; the host
+    /// deletes transmitted images that are no longer among them.
+    pub fn image_ids(&self) -> HashSet<u32> {
+        self.placed
+            .iter()
+            .filter_map(|p| self.cache.get(&p.id))
+            .flat_map(|r| r.images.iter().map(|i| i.id))
+            .collect()
     }
 
     pub fn max_scroll(&self, height: usize) -> usize {

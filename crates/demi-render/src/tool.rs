@@ -1,5 +1,6 @@
 //! Tool rows. Collapsed: exactly one row, `name <state> <params…> → <summary>`, truncated to
 //! width (params shrink first). Expanded: the row plus a kind-specific body indented 2 columns.
+use crate::graphics::Gfx;
 use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
 use crate::wrap::{truncate, wrap_line};
 use ratatui::style::{Color, Style, Stylize};
@@ -24,6 +25,13 @@ fn glyph(s: ToolStatus) -> Span<'static> {
 pub fn summary(t: &Tool) -> String {
     if let Some(s) = &t.summary {
         return s.clone();
+    }
+    // A read image's text is only "Read image file"; its size says more.
+    if let Some(img) = t.output.iter().find_map(|o| match o {
+        ToolOut::Image(img) => Some(img),
+        _ => None,
+    }) {
+        return crate::graphics::describe(img);
     }
     let n = |s: &str| s.lines().count();
     t.output
@@ -68,6 +76,7 @@ pub fn summary(t: &Tool) -> String {
                 .iter()
                 .map(|s| s.content.as_ref())
                 .collect(),
+            ToolOut::Image(img) => crate::graphics::describe(img),
         })
         .unwrap_or_else(|| {
             if t.status == ToolStatus::Running {
@@ -129,6 +138,15 @@ fn cap(mut v: Vec<Line<'static>>, from_end: bool) -> Vec<Line<'static>> {
 }
 
 pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
+    body_gfx(t, width, None)
+}
+
+/// [`body`], drawing images (and Mermaid in prose) when `gfx` is given.
+pub(crate) fn body_gfx(
+    t: &Tool,
+    width: usize,
+    mut gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
@@ -167,15 +185,19 @@ pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
                 false,
             ),
             ToolOut::Markdown(m) => cap(
-                crate::markdown(m, w)
+                crate::markdown::markdown_gfx(m, w, gfx.as_deref_mut())
                     .into_iter()
                     .map(|l| {
+                        if crate::graphics::is_image_row(&l) {
+                            return l;
+                        }
                         let style = l.style.dim();
                         l.style(style)
                     })
                     .collect(),
                 false,
             ),
+            ToolOut::Image(img) => crate::graphics::lines(img, w, gfx.as_deref_mut()),
         };
         out.extend(lines.into_iter().map(|mut l| {
             l.spans.insert(0, Span::raw(" ".repeat(indent)));
@@ -237,12 +259,22 @@ pub fn thinking_lines(
 }
 
 pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
+    tool_lines_gfx(t, width, expanded, focused, None)
+}
+
+pub(crate) fn tool_lines_gfx(
+    t: &Tool,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
     let mut v = vec![header(t, width, focused)];
     if expanded {
-        v.extend(body(t, width));
+        v.extend(body_gfx(t, width, gfx));
     }
     v
 }

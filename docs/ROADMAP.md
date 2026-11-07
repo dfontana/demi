@@ -12,6 +12,8 @@ What is built, what is next, and the backlog. Behaviour is specified in [DESIGN.
 
 **Dogfood batch (2026-11-04/05)**, from the owner driving a director and workers on Demi itself: agent messages wrapped as `<agent-message>`, agent reach rules, a waiting parent frees its slot, held sends to queued agents, live-reloaded limits, worker role prompt, director `remove`, per-workspace `DEMI_CACHE_DIR` with `[launch.env]` templates, workers' children join the parent's workspace, `[director] exclude_tools`, and TUI work (narrow stacked layout, inbox as a pane, frameless transcript, compact header, tool-row and thinking styling, leader timeout, Backspace over SSH).
 
+**Images and Mermaid diagrams** (built 2026-11-07, display only; moved out of Later): kitty graphics detection that fails closed, Pi image blocks in tool results and user messages, and complete Mermaid blocks as images, drawn with kitty Unicode placeholders; text and ASCII fallbacks otherwise (DESIGN §12). Live terminal behaviour is an owner check (STATUS).
+
 ## M3 · Review (in progress)
 
 Make reviewing and landing agent work comfortable from Demi. Conflict surfacing moved to Later (owner).
@@ -45,9 +47,9 @@ Right after M4 (owner). Each machine keeps its own daemon and state; the local T
 
 ## Later
 
-The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); images; Mermaid polish; a session-file fallback for expired launch logs; phone push (owner).
+The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); a session-file fallback for expired launch logs; phone push (owner).
 
 ## Owner checks outside milestones
 
 - **Real-Mac check** (owner): whenever the Mac is available; checklist in [DOGFOOD.md](DOGFOOD.md#real-mac-check).
-- **Unrun live checks**: desktop notification (M2-14 step 8); sleep/wake with a busy agent; kitty graphics after reattach.
+- **Unrun live checks**: desktop notification (M2-14 step 8); sleep/wake with a busy agent; images and Mermaid in kitty, across attach, inside zmx and over SSH (STATUS › Owner next).

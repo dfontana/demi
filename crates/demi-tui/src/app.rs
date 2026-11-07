@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,8 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
-use demi_render::TranscriptView;
+use demi_render::graphics::Placement;
+use demi_render::{Kitty, TranscriptView};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -35,6 +37,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde_json::{Value, json};
 
 use crate::files::{self, AtToken, Entry, Query, Source};
+use crate::graphics::{self, Images};
 use crate::terminal::{TerminalGuard, input_key, with_terminal_suspended};
 use crate::worker::{
     ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
@@ -357,6 +360,15 @@ struct App {
     at_dismissed: Option<(Option<AgentId>, u64)>,
     quit: bool,
     redraw_after_external: bool,
+    /// The terminal confirmed kitty graphics at startup; `None` keeps every
+    /// image and diagram as text, and nothing graphical is written.
+    kitty: Option<Kitty>,
+    /// Images the terminal holds, and what the last frame needs: the
+    /// transcript's visible images and every id its layout uses (`None` when
+    /// the transcript wasn't drawn).
+    images: Images,
+    frame_images: Vec<Arc<Placement>>,
+    frame_live: Option<HashSet<u32>>,
 }
 
 impl Default for App {
@@ -446,6 +458,10 @@ impl Default for App {
             at_dismissed: None,
             quit: false,
             redraw_after_external: false,
+            kitty: None,
+            images: Images::default(),
+            frame_images: Vec::new(),
+            frame_live: None,
         }
     }
 }
@@ -456,11 +472,18 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
     let notice = {
         let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup: {e}"))?;
+        let (kitty, late_reply) = graphics::startup();
+        if kitty.is_some() {
+            std::thread::spawn(demi_render::mermaid::prewarm);
+        }
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
             .map_err(|e| format!("terminal backend: {e}"))?;
         let worker = Worker::start(host)?;
-        let mut app = App::default();
-        app.event_loop(&mut terminal, &worker)?;
+        let mut app = App {
+            kitty,
+            ..App::default()
+        };
+        app.event_loop(&mut terminal, &worker, late_reply)?;
         app.exit_notice()
     };
     if let Some(notice) = notice {
@@ -502,7 +525,19 @@ impl App {
         let result = external_edit(text);
         self.visible = true;
         self.reported_presence = None;
+        self.images.forget();
         result
+    }
+
+    /// Writes the image transmissions and deletions the last drawn frame
+    /// needs; a no-op unless the terminal confirmed kitty graphics.
+    fn flush_images(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let visible = std::mem::take(&mut self.frame_images);
+        let live = self.frame_live.take();
+        if self.kitty.is_none() {
+            return Ok(());
+        }
+        self.images.sync(&visible, live.as_ref(), out)
     }
 
     fn update_title(&mut self, backend: &mut CrosstermBackend<io::Stdout>) -> Result<(), String> {
@@ -606,6 +641,7 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         worker: &Worker,
+        mut late_reply: graphics::LateReply,
     ) -> Result<(), String> {
         loop {
             if let Some(foreground) = self.pump(worker) {
@@ -615,6 +651,7 @@ impl App {
                 let result = with_terminal_suspended(foreground.action)
                     .map_err(|e| format!("suspend terminal: {e}"))?;
                 let _ = foreground.done.send(result);
+                self.images.forget();
                 self.visible = true;
                 self.reported_presence = None;
                 self.title_request_count = None;
@@ -640,36 +677,56 @@ impl App {
             self.dirty |= self.tick_spinner(now);
             self.dirty |= self.tick_mail_pulse(now);
             if self.dirty {
+                // Images go out inside the draw, before ratatui flushes the
+                // rows that show them (same stdout, so in order).
+                let mut images = Ok(());
                 terminal
-                    .draw(|frame| self.draw(frame))
+                    .draw(|frame| {
+                        self.draw(frame);
+                        images = self.flush_images(&mut io::stdout());
+                    })
                     .map_err(|e| format!("draw TUI: {e}"))?;
+                images.map_err(|e| format!("draw images: {e}"))?;
                 self.dirty = false;
             }
 
-            if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
-                continue;
-            }
-            let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
-            self.dirty = true;
-            match event {
-                Event::Key(key) => {
-                    if let Some(action) = self.key_with_worker(key, Some(worker)) {
-                        self.start_action(action);
-                    }
-                    if self.quit {
-                        self.visible = false;
-                        self.send_presence_now(worker);
-                        return Ok(());
-                    } else if self.redraw_after_external {
-                        self.redraw_after_external = false;
-                        repaint_all(terminal)
-                            .map_err(|e| format!("redraw after external command: {e}"))?;
-                    }
+            let mut events = late_reply.expire(Instant::now());
+            if events.is_empty() {
+                if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
+                    continue;
                 }
-                Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
-                Event::Paste(text) => self.paste(&text),
-                Event::Resize(_, _) => {}
-                _ => {}
+                let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
+                events = late_reply.feed(event);
+            }
+            for event in events {
+                self.dirty = true;
+                match event {
+                    Event::Key(key) => {
+                        if let Some(action) = self.key_with_worker(key, Some(worker)) {
+                            self.start_action(action);
+                        }
+                        if self.quit {
+                            self.visible = false;
+                            self.send_presence_now(worker);
+                            return Ok(());
+                        } else if self.redraw_after_external {
+                            self.redraw_after_external = false;
+                            repaint_all(terminal)
+                                .map_err(|e| format!("redraw after external command: {e}"))?;
+                        }
+                    }
+                    Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
+                    Event::Paste(text) => self.paste(&text),
+                    // A font-size change resizes the cells: re-fit the images.
+                    // ratatui clears the screen on resize (`ESC[2J`, which kitty
+                    // says clears images), so the visible ones are sent again.
+                    Event::Resize(_, _) if self.kitty.is_some() => {
+                        self.kitty = Some(graphics::kitty_cells());
+                        self.images.forget();
+                    }
+                    Event::Resize(_, _) => {}
+                    _ => {}
+                }
             }
         }
     }
@@ -844,6 +901,7 @@ impl App {
 
     fn reset_transcript(&mut self) {
         self.transcript = TranscriptView::default();
+        self.transcript.graphics = self.kitty;
         self.transcript_agent = None;
         self.model = Transcript::default();
         self.model_changed = false;
@@ -3214,6 +3272,8 @@ impl App {
         let narrow = area.width < 92;
         self.narrow = narrow;
         self.transcript_hidden = false;
+        self.frame_images.clear();
+        self.frame_live = None;
         self.tree_rect = Rect::default();
         self.switcher_rect = Rect::default();
         self.inbox_list_rect = Rect::default();
@@ -3659,6 +3719,7 @@ impl App {
         );
         self.transcript_inner = inner;
         let height = inner.height as usize;
+        self.transcript.graphics = self.kitty;
         let was_at_bottom = self.transcript.scroll >= self.previous_transcript_max;
         let _lines = self.transcript.layout(inner.width as usize);
         let max_scroll = self.transcript.max_scroll(height);
@@ -3668,6 +3729,10 @@ impl App {
             self.transcript.scroll = self.transcript.scroll.min(max_scroll);
         }
         self.previous_transcript_max = max_scroll;
+        if self.kitty.is_some() {
+            self.frame_images = self.transcript.visible_images(height);
+            self.frame_live = Some(self.transcript.image_ids());
+        }
         let visible = self.transcript.visible(height).to_vec();
         frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     }

@@ -14,11 +14,17 @@ demi-editor = { path = "../demi-editor" }
 demi-protocol = { path = "../demi-protocol" }
 demi-render = { path = "../demi-render" }
 ignore = "=0.4.33"
+nix = { workspace = true, features = ["poll"] }
 nucleo-matcher = "=0.3.1"
 ratatui = { workspace = true, features = ["crossterm"] }
 serde_json.workspace = true
 shlex = "=2.0.1"
 tempfile.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+image.workspace = true
+nix = { workspace = true, features = ["poll", "term"] }
 
 [lints]
 workspace = true
