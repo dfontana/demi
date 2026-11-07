@@ -15,17 +15,18 @@ function mockPi() {
   return { api, handlers };
 }
 
-test("director prompt is appended as a structured system-prompt section only for directors", () => {
+test("director prompt is appended as a structured system-prompt section only for directors", async () => {
+  const unused = async () => { throw new Error("unused"); };
   const worker = mockPi();
-  registerDirectorPrompt(worker.api, "worker");
+  registerDirectorPrompt(worker.api, { DEMI_ROLE: "worker" }, unused);
   assert.equal(worker.handlers.size, 0);
 
   const director = mockPi();
-  registerDirectorPrompt(director.api, "director");
+  registerDirectorPrompt(director.api, { DEMI_ROLE: "director" }, unused);
   const update = director.handlers.get("before_agent_start");
   assert.ok(update);
   const event = { systemPromptOptions: { sections: { existing: "preserved" } } };
-  update(event);
+  await update(event);
   assert.deepEqual(event.systemPromptOptions.sections, {
     existing: "preserved",
     demi_director: DIRECTOR_PROMPT,
@@ -45,6 +46,48 @@ test("director prompt dispatches promptly, removes agents and never takes agent 
 function agentDetail(id: string, name: string, role: "director" | "worker", parentId?: string) {
   return { row: { id, name, role, ...(parentId ? { parentId } : {}) }, requests: [] } as unknown as AgentDetail;
 }
+
+test("director name follows the persisted row across restart, retries lookup and never names workers", async () => {
+  const director = mockPi();
+  let name = "director";
+  let available = false;
+  let hung = false;
+  registerDirectorPrompt(director.api, { DEMI_ROLE: "director", DEMI_AGENT_ID: "D1" }, async (id) => {
+    assert.equal(id, "D1");
+    if (hung) return new Promise(() => {});
+    if (!available) throw new Error("daemon restarting");
+    return agentDetail(id, name, "director");
+  }, 20);
+  const update = director.handlers.get("before_agent_start") as (event: unknown) => Promise<void>;
+  const turn = async () => {
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    await update(event);
+    return event.systemPromptOptions.sections;
+  };
+  assert.equal((await turn()).demi_director, DIRECTOR_PROMPT, "generic while unreachable");
+  available = true;
+  assert.match((await turn()).demi_director!, /^Your name is "director" \(agent id D1\)\./);
+  name = "Demi";
+  const sections = await turn();
+  assert.match(sections.demi_director!, /^Your name is "Demi" \(agent id D1\)\./);
+  assert.equal(sections.demi_worker, undefined);
+  hung = true;
+  assert.deepEqual(await turn(), sections, "bounded lookup keeps last good identity");
+
+  const worker = mockPi();
+  registerDirectorPrompt(worker.api, { DEMI_ROLE: "worker", DEMI_AGENT_ID: "W1" }, async () => {
+    throw new Error("workers never look up director identity here");
+  });
+  assert.equal(worker.handlers.size, 0);
+  registerWorkerPrompt(worker.api, { DEMI_ROLE: "worker", DEMI_AGENT_ID: "W1" }, async (id) =>
+    id === "W1" ? agentDetail(id, "scout", "worker", "D1") : agentDetail(id, "Demi", "director"));
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  await worker.handlers.get("before_agent_start")!(event);
+  assert.equal(event.systemPromptOptions.sections.demi_director, undefined);
+  assert.match(event.systemPromptOptions.sections.demi_worker!, /You are a Demi worker: scout/);
+  assert.match(event.systemPromptOptions.sections.demi_worker!, /Your parent is the director, Demi/);
+  assert.doesNotMatch(event.systemPromptOptions.sections.demi_worker!, /Your name is/);
+});
 
 test("worker prompt names the worker and its parent from the daemon and stays stable", async () => {
   const director = mockPi();

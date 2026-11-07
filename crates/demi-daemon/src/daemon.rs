@@ -457,6 +457,9 @@ impl Daemon {
         match directors.as_slice() {
             [] => self.spawn_director(None).await,
             [director] => {
+                // Check before stopping the old session: an occupied name
+                // must not interrupt a usable director.
+                self.check_director_name(Some(&director.id))?;
                 self.retire_director(&director.id).await?;
                 let spawned = self.spawn_director(Some(&director.id)).await?;
                 for agent in self.reg.agents()? {
@@ -482,12 +485,36 @@ impl Daemon {
         result.await.map_err(|_| "director task ended".to_owned())?
     }
 
+    fn check_director_name(&self, replacing: Option<&AgentId>) -> Result<()> {
+        let name = self.cfg.director.name.as_deref().unwrap_or("director");
+        if let Some(other) = self
+            .reg
+            .agents()?
+            .into_iter()
+            .find(|a| a.name == name && Some(&a.id) != replacing)
+        {
+            return Err(format!(
+                "director name {name:?} is already used by agent {}; choose another [director].name or remove that agent first",
+                other.id,
+            ));
+        }
+        Ok(())
+    }
+
     async fn spawn_director(self: &Arc<Self>, replacing: Option<&AgentId>) -> Result<SpawnResult> {
+        self.check_director_name(replacing)?;
         let cwd = self.cfg.paths.data.join("director");
         private_dirs(&cwd)?;
         let spec = SpawnSpec {
             task: None,
-            name: Some("director".into()),
+            name: Some(
+                self.cfg
+                    .director
+                    .name
+                    .as_deref()
+                    .unwrap_or("director")
+                    .into(),
+            ),
             role: Role::Director,
             parent_id: None,
             origin: None,
@@ -983,6 +1010,7 @@ pub fn run(cfg: Config) -> Result<()> {
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(ctx("chmod demid.sock"))?;
         let reg = Registry::open(&cfg.paths.db())?;
+        reg.configure_director_name(cfg.director.name.as_deref())?;
         let notifications = crate::notifications::NotificationService::new(
             cfg.notify,
             cfg.desktop_notify_command.clone(),

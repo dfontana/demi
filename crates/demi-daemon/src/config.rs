@@ -178,6 +178,9 @@ pub struct Settings {
 /// agents it dispatches (DESIGN §10).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Director {
+    /// Explicit global director name. Unset preserves an existing director's
+    /// identity; a new director defaults to `director`.
+    pub name: Option<String>,
     /// Pi tools the director runs without (`--exclude-tools`), e.g. an
     /// in-process subagent tool so it delegates only through Demi.
     pub exclude_tools: Vec<String>,
@@ -186,6 +189,7 @@ pub struct Director {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawDirector {
+    name: Option<String>,
     exclude_tools: Vec<String>,
 }
 
@@ -273,6 +277,11 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
 }
 
 fn parse_director(raw: RawDirector) -> Result<Director> {
+    if let Some(name) = &raw.name
+        && (name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control))
+    {
+        return Err("director.name: use a non-empty name without surrounding whitespace or control characters".into());
+    }
     for name in &raw.exclude_tools {
         if name.is_empty() || name.contains(',') || name.chars().any(char::is_whitespace) {
             return Err(format!(
@@ -293,6 +302,7 @@ fn parse_director(raw: RawDirector) -> Result<Director> {
         }
     }
     Ok(Director {
+        name: raw.name,
         exclude_tools: raw.exclude_tools,
     })
 }
@@ -723,6 +733,34 @@ mod tests {
         );
         let fixed = LiveLimits::fixed(Limits::default());
         assert_eq!(fixed.current().max_running.get(), 50);
+    }
+
+    #[test]
+    fn director_names_are_optional_and_preserve_case_and_internal_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(read_settings(&path).unwrap().director.name, None);
+        for name in ["Demi", "Demi the director", "Деми", "director"] {
+            std::fs::write(&path, format!("[director]\nname = '{name}'\n")).unwrap();
+            assert_eq!(
+                read_settings(&path).unwrap().director.name.as_deref(),
+                Some(name)
+            );
+        }
+        for name in [
+            "\"\"",
+            "'  '",
+            "' Demi'",
+            "'Demi '",
+            "\"Demi\\nworker\"",
+            "\"Demi\\u001b\"",
+            "17",
+        ] {
+            std::fs::write(&path, format!("[director]\nname = {name}\n")).unwrap();
+            let error = read_settings(&path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("name"), "{error}");
+        }
     }
 
     #[test]

@@ -54,18 +54,33 @@ ${result}
 - When $DEMI_CACHE_DIR is set, keep build outputs and caches under it, never inside the working copy.`;
 }
 
-/** Add the director guidance as a structured Pi system-prompt section. */
+type AgentLookup = (id: string) => Promise<AgentDetail>;
+
+/**
+ * Director-only guidance and identity. Read the current row each turn so a
+ * daemon restart can rename an existing session without replaying it. A
+ * failed/slow lookup keeps the last good section (generic before first success).
+ * No director name travels in the launch environment or worker spawn spec.
+ */
 export function registerDirectorPrompt(
   pi: Pick<ExtensionAPI, "on">,
-  role: string | undefined,
+  environment: { DEMI_AGENT_ID?: string; DEMI_ROLE?: string },
+  lookup: AgentLookup,
+  timeoutMs = 2000,
 ): void {
-  if (role !== "director") return;
-  pi.on("before_agent_start", (event) => {
-    event.systemPromptOptions.sections.demi_director = DIRECTOR_PROMPT;
+  if (environment.DEMI_ROLE !== "director") return;
+  const id = environment.DEMI_AGENT_ID?.trim();
+  let resolved = DIRECTOR_PROMPT;
+  pi.on("before_agent_start", async (event) => {
+    if (id) {
+      const row = (await withTimeout(lookup(id), timeoutMs).catch(() => undefined))?.row;
+      if (row?.role === "director") {
+        resolved = `Your name is ${JSON.stringify(row.name)} (agent id ${id}).\n\n${DIRECTOR_PROMPT}`;
+      }
+    }
+    event.systemPromptOptions.sections.demi_director = resolved;
   });
 }
-
-type AgentLookup = (id: string) => Promise<AgentDetail>;
 
 /**
  * Add the worker guidance for every non-director Demi agent. Names come from

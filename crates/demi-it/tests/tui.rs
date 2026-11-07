@@ -1075,7 +1075,17 @@ if b'\x1b[?1049l' not in buf:
 
 #[test]
 fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_history() {
+    global_director_journey("director");
+    global_director_journey("Demi");
+}
+
+fn global_director_journey(director_name: &str) {
     let world = World::new();
+    if director_name != "director" {
+        let config = world.path("home/config/demi/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(config, "[director]\nname = 'Demi'\n").unwrap();
+    }
     let driver = concat!(
         r#"
 import codecs, fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
@@ -1088,6 +1098,7 @@ fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 140, 0, 0))
         pty_screen!(),
         r#"
 screen = Screen(28, 140)
+director_name = os.environ['DEMI_TEST_DIRECTOR_NAME']
 output = bytearray()
 ansi = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
 def plain(): return ansi.sub(b'', bytes(output))
@@ -1112,13 +1123,13 @@ def wait_director(timeout=12):
         rows = subprocess.run([binary, 'ls', '--json'], capture_output=True, text=True)
         try: idle = any(r['role'] == 'director' and r['status'] == 'idle' for r in json.loads(rows.stdout))
         except Exception: idle = False
-        if b'D director' in plain() and idle: return
+        if ('D ' + director_name).encode() in plain() and idle: return
     fail('TUI did not show an idle director with its mark/name')
 def wait_reply(timeout=12):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         pump(.1)
-        show = subprocess.run([binary, 'show', 'director'], capture_output=True, text=True)
+        show = subprocess.run([binary, 'show', director_name], capture_output=True, text=True)
         if any(line.strip() == 'director reply' for line in show.stdout.splitlines()): return
     fail('the director did not send a reply')
 wait_director()
@@ -1157,11 +1168,12 @@ fail('TUI did not exit after q')
         .arg("-c")
         .arg(driver)
         .env("DEMI_BIN", BIN)
+        .env("DEMI_TEST_DIRECTOR_NAME", director_name)
         .output()
         .expect("python3 with stdlib pty is required for this test");
     assert!(
         out.status.success(),
-        "PTY director workflow failed: {}\n{}",
+        "PTY director {director_name} workflow failed: {}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1244,7 +1256,7 @@ fail('TUI did not exit after q')
     );
     let new = directors[0];
     assert_ne!(new["id"], old_id);
-    assert_eq!(new["name"], "director");
+    assert_eq!(new["name"], director_name);
     assert_eq!(new["depth"], 0);
     assert_eq!(new["parentId"], Value::Null);
     assert_eq!(new["workspaceId"], Value::Null);

@@ -71,7 +71,7 @@ export async function registerDemiExtension(
 ): Promise<BridgeClient | undefined> {
   const client = registerDemiBridge(pi, environment, log);
   if (!client) return undefined;
-  registerDirectorPrompt(pi, environment.DEMI_ROLE);
+  registerDirectorPrompt(pi, environment, (id) => client.call<AgentDetail>("agents.get", { id }));
   registerWorkerPrompt(pi, environment, (id) => client.call<AgentDetail>("agents.get", { id }));
   // Pi 1.4 maps this host-provided dependency into extension modules. Let a
   // registration failure reject extension loading instead of hiding missing tools.

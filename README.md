@@ -33,12 +33,15 @@ Needs Pi 1.4.0, `zmx` and `jj` on `PATH`.
 CARGO_TARGET_DIR = "{cache}/target"
 
 [director]
+name = "Demi"                     # optional; new directors default to "director"
 exclude_tools = ["subagent"]      # the director delegates only through Demi
 
 [limits]                          # reloads live
 max_running = 50
 writers_per_repo = 50
 ```
+
+`[director]` changes apply after `demi daemon restart` with a build that supports them. An explicit `name` also renames the existing director without replacing its session or children; use that name (or its unchanged id) in CLI commands. Names are case-sensitive and must be unused by other agents. Unsetting `name` preserves an existing name; set `name = "director"` to reset it. It does not change Pi's separate `/name` session label. A director still running an older bridge needs a harness relaunch for its prompt to learn the name; metadata updates at daemon startup.
 
 ## Docs
 

@@ -423,6 +423,46 @@ impl Registry {
             .map(drop)
     }
 
+    /// Apply an explicit configured name before actors start. Changing the
+    /// display/lookup name never replaces a session, id, or parent link.
+    /// Without an explicit setting, keep the persisted identity unchanged.
+    pub(crate) fn configure_director_name(&self, name: Option<&str>) -> Result<()> {
+        let Some(name) = name else { return Ok(()) };
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let directors = {
+                let mut q = tx.prepare("SELECT * FROM agents WHERE role = ?1")?;
+                q.query_map([to_json(&Role::Director)], AgentRecord::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if directors.len() > 1 {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "director.name: multiple global directors exist; refusing to rename an ambiguous director".into(),
+                ));
+            }
+            let conflicting: Option<String> = tx.query_row(
+                "SELECT id FROM agents WHERE name = ?1", [name], |r| r.get(0),
+            ).optional()?;
+            if let Some(id) = conflicting
+                && !directors.iter().any(|a| a.id.0 == id)
+            {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "director.name {name:?} is already used by agent {id}; choose another name or remove that agent first",
+                )));
+            }
+            if let Some(mut director) = directors.into_iter().next()
+                && director.name != name
+            {
+                director.spec.name = Some(name.to_owned());
+                tx.execute(
+                    "UPDATE agents SET name = ?1, spec = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![name, to_json(&director.spec), now().0 as i64, director.id.0],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     /// Atomically retire the current director, reparent its direct children,
     /// and insert the next global director without deleting either session.
     pub(crate) fn replace_director(
@@ -463,6 +503,7 @@ impl Registry {
             old.parent_id = None;
             old.depth = 1;
             old.spec.role = Role::Worker;
+            old.spec.name = Some(old.name.clone());
             old.spec.parent_id = None;
             tx.execute(
                 "UPDATE agents SET name = ?1, role = ?2, parent_id = NULL, depth = 1,

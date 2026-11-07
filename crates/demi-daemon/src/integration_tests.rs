@@ -21,6 +21,96 @@ fn question(worker: &AgentId) -> InteractionRequest {
 }
 
 #[test]
+fn configured_director_name_changes_only_persisted_name_and_spec() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = daemon(temp.path());
+    let mut director = record("D1".into());
+    director.name = "director".into();
+    director.role = Role::Director;
+    director.depth = 0;
+    director.spec.role = Role::Director;
+    director.spec.name = Some(director.name.clone());
+    d.reg.insert_agent(&director).unwrap();
+    let mut child = record("W1".into());
+    child.parent_id = Some(director.id.clone());
+    child.spec.parent_id = child.parent_id.clone();
+    d.reg.insert_agent(&child).unwrap();
+    d.reg.open_request(&question(&child.id), 1).unwrap();
+
+    d.reg.configure_director_name(Some("Demi")).unwrap();
+    let updated = d.reg.agent(&director.id).unwrap().unwrap();
+    assert_eq!(updated.name, "Demi");
+    assert_eq!(updated.spec.name.as_deref(), Some("Demi"));
+    assert_eq!(updated.session_ref, director.session_ref);
+    assert_eq!(updated.lifecycle, director.lifecycle);
+    assert_eq!(updated.role, Role::Director);
+    assert_eq!(updated.depth, 0);
+    assert_eq!(updated.created_at, director.created_at);
+    assert_eq!(
+        d.reg.agent(&child.id).unwrap().unwrap().parent_id,
+        Some(director.id.clone())
+    );
+    assert_eq!(d.reg.pending_request_routes().unwrap()[0].0, director.id);
+    // Unsetting the optional setting never rewrites an existing identity.
+    d.reg.configure_director_name(None).unwrap();
+    assert_eq!(d.reg.agent(&director.id).unwrap().unwrap().name, "Demi");
+    d.reg.configure_director_name(Some("director")).unwrap();
+    assert_eq!(d.reg.agent(&director.id).unwrap().unwrap().name, "director");
+}
+
+#[test]
+fn configured_director_name_refuses_collisions_and_ambiguous_directors_without_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = daemon(temp.path());
+    let mut director = record("director".into());
+    director.role = Role::Director;
+    director.spec.role = Role::Director;
+    director.depth = 0;
+    d.reg.insert_agent(&director).unwrap();
+    let worker = record("Demi".into());
+    d.reg.insert_agent(&worker).unwrap();
+    let error = d.reg.configure_director_name(Some("Demi")).unwrap_err();
+    assert!(error.contains("already used by agent Demi"), "{error}");
+    assert_eq!(d.reg.agent(&director.id).unwrap().unwrap().name, "director");
+    assert_eq!(d.reg.agent(&worker.id).unwrap().unwrap().role, Role::Worker);
+    d.reg.configure_director_name(Some("demi")).unwrap();
+    assert_eq!(
+        d.reg.agent(&director.id).unwrap().unwrap().name,
+        "demi",
+        "names remain case sensitive"
+    );
+    let mut other = record("other".into());
+    other.role = Role::Director;
+    d.reg.insert_agent(&other).unwrap();
+    let error = d.reg.configure_director_name(Some("third")).unwrap_err();
+    assert!(error.contains("multiple global directors"), "{error}");
+    assert_eq!(d.reg.agent(&director.id).unwrap().unwrap().name, "demi");
+    assert_eq!(d.reg.agent(&other.id).unwrap().unwrap().name, "other");
+}
+
+#[tokio::test]
+async fn replacement_name_collision_is_checked_before_stopping_the_current_director() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = daemon(temp.path());
+    let mut director = record("Demi".into());
+    director.role = Role::Director;
+    director.spec.role = Role::Director;
+    director.depth = 0;
+    d.reg.insert_agent(&director).unwrap();
+    d.reg.insert_agent(&record("director".into())).unwrap();
+    let error = d.new_director().await.unwrap_err();
+    assert!(error.contains("already used by agent director"), "{error}");
+    assert_eq!(
+        d.reg.agent(&director.id).unwrap().unwrap().lifecycle,
+        director.lifecycle
+    );
+    assert_eq!(
+        d.reg.agent(&director.id).unwrap().unwrap().role,
+        Role::Director
+    );
+}
+
+#[test]
 fn actual_pending_results_and_request_routes_block_idle_park_and_follow_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let d = daemon(temp.path());

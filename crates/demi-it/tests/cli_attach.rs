@@ -353,7 +353,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("config.toml"),
-        "[director]\nexclude_tools = ['subagent', 'other_tool']\n",
+        "[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n",
     )
     .unwrap();
     let cwd = world.path("work/agent-cwd");
@@ -365,7 +365,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     ]);
     world.idle("w1");
     world.ok(&["director", "new"]);
-    world.idle("director");
+    world.idle("Demi");
     let launches = world.wait_for_pi_launches(2);
     let exclude = |args: &[String]| {
         args.windows(2)
@@ -381,7 +381,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     assert_eq!(director, ["subagent,other_tool"], "{launches:?}");
 
     // The interactive (attached) director launch excludes them too.
-    let attached = world.ok(&["attach", "director"]);
+    let attached = world.ok(&["attach", "Demi"]);
     assert!(attached.contains("lease retained"), "{attached}");
     let launches = world.wait_for_pi_launches(3);
     assert_eq!(
