@@ -2,14 +2,14 @@
 
 ## Pick up a session
 
-1. Read `STATUS.md`, `docs/ROADMAP.md` (milestones and backlog), `docs/OPEN-QUESTIONS.md`, and the parts of `docs/DESIGN.md` you'll touch (§14 lists the open gaps). Check external facts in `docs/REFERENCE.md`, not from memory.
+1. Read `STATUS.md`, `docs/ROADMAP.md` (milestones and backlog), `docs/SCOPE.md` (what Demi won't do), `docs/OPEN-QUESTIONS.md` (questions waiting on the owner), and the parts of `docs/DESIGN.md` you'll touch (§14 lists the open gaps). Check external facts in `docs/REFERENCE.md`, not from memory.
 2. Use **jj**, not git. Inspect `jj diff -r @` first. Continue a revision only for the same task; otherwise create and describe a new one. Use jj workspaces for parallel work.
-3. Do a bounded piece of work and test it. Keep `STATUS.md` short and current: replace stale entries rather than appending history (jj keeps it), record evidence and limits briefly, and leave an explicit next action. Update DESIGN.md whenever behaviour or a boundary changes.
+3. Do a bounded piece of work and test it. Keep `STATUS.md` short and current: replace stale entries rather than appending history (jj keeps it), record evidence and limits briefly, and leave an explicit next action. Update DESIGN.md whenever behaviour or a boundary changes. When the owner answers a question, take it out of `docs/OPEN-QUESTIONS.md` and record the answer where it applies: DESIGN, SCOPE or ROADMAP.
 
 ## Design constraints
 
 - **Demi is a dispatcher, not a harness.** Never add an agent loop, provider client, tool implementation, prompt/context management or compaction. Those belong in Pi, Claude Code or a harness extension.
-- Linux and macOS are equally first-class; no Windows. You develop on Linux; macOS is verified by the owner's real-Mac check (there is no CI, owner Round 7). Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
+- Linux and macOS are equally first-class; no Windows. You develop on Linux; macOS is verified by the owner's real-Mac check (there is no CI, by the owner's choice). Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
 - Keep to the crate boundaries and dependency rules in DESIGN §3. Only `demi-adapters` knows harness wire formats, and rendering sees only `demi-protocol` types. The Pi bridge (`bridge/`, TypeScript) stays thin, and its types are generated from the Rust schema.
 - Harness session files are the truth. One writer per session (the attach lease). Never replay or auto-resume work. Persist intent before external work, and reconcile on start.
 - Every jj command Demi runs sets `snapshot.auto-update-stale=false`. Never delete a directory Demi didn't create.

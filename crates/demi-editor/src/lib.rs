@@ -1,6 +1,6 @@
 //! `demi-editor`: the Helix-behaviour input box (DESIGN §12).
 //!
-//! The behavioural spec is Helix itself, tag 25.07.1 (owner, Q24). Each key
+//! The behavioural spec is Helix itself, tag 25.07.1 (owner). Each key
 //! mirrors the helix-term command bound to it (named in the comments), built
 //! on the same helix-core functions, with Helix's selection model in every
 //! mode: ranges at least one grapheme wide, grapheme-aligned, the cursor a

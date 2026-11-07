@@ -1670,7 +1670,7 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         "agent"
     );
 
-    // No default depth limit (owner, Round 11); `[limits] max_depth`
+    // No default depth limit (owner); `[limits] max_depth`
     // refusals are covered by configured_max_depth_is_enforced_….
     let mut from_grandchild = world.agent_client(&grandchild);
     let third = from_grandchild.ok(

@@ -255,7 +255,7 @@ export interface AutoPark {
 
 /** Why an agent was stopped (not parked for memory, not crashed). */
 export type StopReason =
-  /** Owner Q9: rate-limited agents stop; they are never queued or switched. */
+  /** Owner decision: rate-limited agents stop; they are never queued or switched. */
   | { resetsAt?: Timestamp | null; reason: "rate_limited" }
   | { reason: "user" };
 
@@ -1380,7 +1380,7 @@ export interface CompactionSummaryChunk {
 /**
  * An open question from an agent. It goes to the agent's parent first and
  * appears in the owner's inbox at the same time; requests never expire on a
- * timer (owner, Q10/Q35).
+ * timer (owner).
  */
 export interface InteractionRequest {
   id: RequestId;

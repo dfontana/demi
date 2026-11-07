@@ -220,7 +220,7 @@ while Pi keeps running (it ignores the terminal signals, so only an explicit
 kill does this), the lock is free while Pi still writes, as with a killed RPC
 shim. Queued messages cleared by `force` are dropped (only `agents.interrupt`
 returns them).
-The attached transcript is paused until exit/rehydration (owner, Round 7: live
+The attached transcript is paused until exit/rehydration (owner: live
 tailing dropped). Images/custom Pi message forms are outside M1 hydration. Work
 done in another session after a switch while attached is not shown
 (unsupported). A hung Pi shutdown retains the lease rather than killing a default-wait

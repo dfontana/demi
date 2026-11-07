@@ -27,7 +27,7 @@ impl Default for Logs {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Maximum worker depth, unlimited when unset (owner, Round 11). A
+    /// Maximum worker depth, unlimited when unset (owner). A
     /// parentless worker is depth 1; the director is 0.
     pub max_depth: Option<u8>,
     pub max_running: std::num::NonZeroU32,

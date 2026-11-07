@@ -2,18 +2,21 @@
 
 Current state only; keep it short. History, per-ticket evidence and review reports are in jj history (this file was rewritten in jj change `pplnkzzl`; `jj file show -r pplnkzzl- STATUS.md` has the long form). Milestones and backlog: [ROADMAP](docs/ROADMAP.md).
 
-## Now (2026-11-06)
+## Now (2026-11-07)
 
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; hunk, kitty tab attach and workspace shell/editor are not started.
 - **Installed**: `~/.cargo/bin/demi` built from mainline `nznvvouq` on 2026-11-06; the owner's demid was restarted on it. Owner config has `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`.
 - **Integrated**: narrow inbox list→detail navigation, a compact two-row identity header, a count-free waiting-mail pulse, and the review fixes below (`mzlqpmkm`).
 - `agents.compact` waits up to 10 minutes for its reply (it used the 30 s default, so a 47 s director compaction reported a timeout although Pi succeeded). Methods with long replies are now listed in one table, `LONG_REPLIES` in `crates/demi/src/client.rs`.
-- No CI. macOS is untested (real-Mac check deferred, Q42).
+- **Release profile** (2026-11-07): symbol stripping, fat LTO, one codegen unit; keep opt-level 3 and unwinding. [Size evidence](docs/REFERENCE.md#release-profile-2026-11-07-linux) favors this combination; runtime performance was not compared. Not installed; next: use it for the next normal owner-approved rebuild/install.
+- No CI. macOS is untested (real-Mac check deferred).
 
 ## Validation
 
 Latest full run, the compaction-timeout fix on `wnskuunz`, 2026-11-06 (Rust 1.96.1, offline/locked, temporary HOME): fmt and clippy `-D warnings` clean; `cargo test --workspace` **649 passed, 0 failed**. Bridge Node tests (17/17) and strict tsc were last run on `mzlqpmkm`; the bridge is unchanged since.
+
+Release-profile check (2026-11-07, Rust 1.96.1, offline/locked, `TMPDIR=/tmp`, debug info off, incremental off, dedicated `release-profile/target`, temporary HOME): fmt, release build of `demi`, release clippy (`demi`/`demi-it`, all targets, `-D warnings`) and two release fake-harness journeys passed: CLI dispatch/send/show and the TUI editor/inbox/terminal-restore PTY smoke. The stripped mainline ELF is 21,523,384 bytes, with no `.debug_*` or `.symtab` sections; `--help`/`--version` pass. The first build hit a 20-minute tool timeout; its warm retry passed. This was focused validation, not a new full-suite run or a runtime benchmark.
 
 - `schema_snapshot_is_current` / `typescript_snapshot_is_current` failed in two earlier full runs and in a stretch of `cargo test --workspace --test protocol` runs, then passed after a rebuild with no source change; the schema generated under `-p` and `--workspace` was byte-identical to the committed file throughout. Cause not found (a stale test artifact is the best guess); rerun before suspecting the protocol.
 

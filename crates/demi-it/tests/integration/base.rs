@@ -123,7 +123,7 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
     assert_ne!(parent_snapshot, main, "parent edit must be snapshotted");
     assert_eq!(jj_revision(&w, &parent_path, "@-"), main);
 
-    // Omitting workspace/base joins the parent's workspace (owner, Round 11).
+    // Omitting workspace/base joins the parent's workspace (owner).
     let mut nested_dispatch = w.agent_client(&parent_id);
     let joined_id = nested_dispatch.ok(
         "agents.spawn",

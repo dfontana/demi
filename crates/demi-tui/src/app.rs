@@ -106,7 +106,7 @@ pub trait Host {
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage, String>;
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
-    /// Returns the queued messages the interrupt cleared (Default V).
+    /// Returns the queued messages the interrupt cleared, so they are not lost.
     fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
     /// Returns the queued messages taken back; the running turn continues.
     fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>, String>;

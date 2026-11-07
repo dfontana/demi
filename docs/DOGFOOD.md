@@ -14,7 +14,7 @@ Setup: Pi 1.4.0, `zmx` and `jj` on `PATH` (`DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND
 
 ## Real-Mac check
 
-Q42: independent of milestones, whenever the Mac is available. Nothing in Demi has run on macOS. Needs the Xcode Command Line Tools (`xcode-select --install`) for the C build of `helix-core`'s `tree-house` and SQLite. Stop at the first failure:
+Independent of milestones (owner), whenever the Mac is available. Nothing in Demi has run on macOS. Needs the Xcode Command Line Tools (`xcode-select --install`) for the C build of `helix-core`'s `tree-house` and SQLite. Stop at the first failure:
 
 1. `cargo test --workspace --locked` (needs Python 3 for the PTY tests); report failures with output.
 2. Dispatch two or three short isolated workers, open the TUI, answer a question, attach to one (`space a`) and return. Quit the terminal application itself (Cmd+Q) while an agent is busy: agents should survive under launchd (unverified, DESIGN §14 gap 23). Watch the socket under `/tmp`, flock, zmx attach and exit watch, terminal restore after attach and `$EDITOR`, kitty keyboard handling.
@@ -31,5 +31,5 @@ Not testable in a short run: whether macOS's periodic `/tmp` cleaning removes a 
 | 2026-10-30 | Linux | M1 7–8 | Pass: landed one agent with `jj bookmark set` after `demi stop`; forget/remove, name reuse, daemon stop/start. Finding: `demi-<ulid>@` names didn't say which agent (fixed by M3-03). |
 | 2026-10-30 | Linux | crash, extras, palette | Pass: SIGKILL of Pi mid-question → `interrupted` with stderr tail, `demi resume` re-asked and finished; daemon restart mid-turn; multi-line paste; `Ctrl+G` with `hx`; light palette by eye. Sleep/wake not run. |
 | 2026-11-01 | Linux, M2 build | M2-14 1–7, 9 | Pass: one director across two TUIs; three workers, third queued until idle park freed a slot; results pushed unprompted; a question routed to the director, owner answered first, the director's late answer refused; tools + MCP loadout; slash commands, `/model` picker, Shift+Tab, busy `/compact` refused; auto-park and relaunch on the same session; `director new` with children moved. UX findings fixed then. Step 8 not run. |
-| 2026-11-03 | — | M2-14 decide | `/vibe` let go; profiles removed; M2-16/17 built (Round 10). |
+| 2026-11-03 | — | M2-14 decide | `/vibe` let go; profiles removed; M2-16/17 built (owner). |
 | 2026-11-04/05 | Linux, over SSH from iOS (Termius) and kitty | daily use on Demi | Director plus up to 23 workers on Demi's own TUI work. Findings fixed in the dogfood batch (ROADMAP). Held Backspace and Alt+↑ failed over SSH with Termius emulating xterm-256color; switching Termius to `linux` emulation fixed Backspace (owner, 2026-11-05). |

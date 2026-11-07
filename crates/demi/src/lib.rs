@@ -879,7 +879,7 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             let r: InterruptResult =
                 serde_json::from_value(c.call("agents.interrupt", json!({"id": a.id}))?)
                     .map_err(|e| e.to_string())?;
-            // Default V: queued messages come back to the owner, not lost.
+            // Queued messages come back to the owner, not lost.
             for text in r.cleared {
                 outln!("{}: cleared from the queue: {text}", a.name);
             }

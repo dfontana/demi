@@ -92,7 +92,7 @@ Baseline: the installed Pi 1.4.0 package (`@earendil-works/pi-coding-agent`; pat
 - Any transport other than stdio.
 - A flag to disable a single extension. `--no-extensions` (which also drops the built-ins `builtin:mcp`, `builtin:llama.cpp`, `builtin:codemode` and `builtin:tool-search`) plus an explicit `--extension` list is the only option; the `extensions` setting can exclude one (`"-builtin:mcp"`).
 
-**Built-in MCP** (record only; Demi uses the owner's `mcp` extension, Q40; `docs/{mcp,cli}.md`). Pi 1.4.0 ships MCP as `builtin:mcp`: servers in `~/.pi/agent/mcp.json` and, for trusted projects, `.pi/mcp.json`; `pi mcp add|remove|list|login|logout`. Per process: `--no-mcp`; `--tools …,'mcp__<server>__*'` (once an entry starts with `mcp__`, `--tools` also filters MCP tools; whether unselected servers still connect wasn't checked); `--exclude-tools 'mcp__*'`; `pi.registerMcpServer()`. An extension that registers `/mcp` replaces built-in MCP (Pi then reads no `mcp.json`); the owner's `mcp` extension registers `/mcp`.
+**Built-in MCP** (record only; Demi uses the owner's `mcp` extension; `docs/{mcp,cli}.md`). Pi 1.4.0 ships MCP as `builtin:mcp`: servers in `~/.pi/agent/mcp.json` and, for trusted projects, `.pi/mcp.json`; `pi mcp add|remove|list|login|logout`. Per process: `--no-mcp`; `--tools …,'mcp__<server>__*'` (once an entry starts with `mcp__`, `--tools` also filters MCP tools; whether unselected servers still connect wasn't checked); `--exclude-tools 'mcp__*'`; `pi.registerMcpServer()`. An extension that registers `/mcp` replaces built-in MCP (Pi then reads no `mcp.json`); the owner's `mcp` extension registers `/mcp`.
 
 ### Pi extension API (1.4.0, static)
 
@@ -146,7 +146,7 @@ What M2's bridge, launch flags and slash commands rely on; from `docs/{extension
 - `prompt` dispatches only extension commands, `/skill:` and templates: a built-in name such as `/compact` reaches the model as text.
 - Interactive-only built-ins (`docs/slash-commands.md`): `/settings`, `/scoped-models`, `/login`, `/logout`, `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/import`, `/share`, `/bug`, `/trust`, `/reload`, `/hotkeys`, `/changelog`, `/quit`, and `/llama` (a built-in extension). RPC equivalents exist for `/model`, `/thinking`, `/name`, `/session`, `/compact`, `/export` (HTML) and `/copy`. M2-15's refusal list lacks `/bug` and `/llama`.
 
-## M2-03 live extension probe (Q41) [L]
+## M2-03 live extension probe (owner) [L]
 
 On 2026-10-30, with Pi 1.4.0 and Node 26.12.1, loaded the exact content-addressed extension installed by the adapter. The command was `pi --mode rpc --session <temporary>/probe.jsonl --session-dir <temporary> --extension <XDG_DATA_HOME>/demi/bridge/<sha256>/index.ts`; stdin contained only `get_state` and `get_commands` RPC records, then EOF. `HOME`, all XDG directories, and `PI_CODING_AGENT_DIR` pointed inside the temporary probe home; `DEMI_SOCKET` pointed to a test Unix socket and `DEMI_AGENT_ID` to a test identity. There were no credentials, prompt, provider call, or real Demi daemon. Pi exited successfully; both RPC commands completed and the socket captured the expected bridge `hello` with client `bridge`, protocol version 4, and the probe agent id. `get_commands` listed no commands, as expected: M2-03 registers no tools or commands. Repeating the RPC invocation with both Demi variables absent made no socket connection. This verifies Pi loads and runs the extension and that it performs its hello transport; it does not exercise daemon RPC methods beyond `hello`, a provider, tools, or owner workflow.
 
@@ -156,12 +156,12 @@ On 2026-10-30, with Pi 1.4.0 and Node 26.12.1, loaded the exact content-addresse
 |---|---|---|
 | **subagent** (`/vibe`) | Works, but nests a second orchestrator | **The prototype.** Tools `subagent`, `subagent_send`, `subagent_wait`, `subagent_list`, `subagent_kill`. Results are pushed to the director, capped at 16 KiB. Cache warming is off for idle workers. No replay on restart. Agent files `~/.pi/agent/agents/*.md` become its subagent definitions. `rpc.ts` hardening: LF-only, an 8 MiB record cap, skip huge `agent_end`, a stderr tail, TERM→KILL. `fake-rpc.ts` is the model for the fake harness. `environment.ts` holds the env-provider registry. |
 | **mcp** | Works. The `/mcp` panel is `custom()`, so it is TUI-only. Emits an empty `setStatus{statusKey:"mcp"}` at startup and after tool calls [L]. The M2-09 `--mcp` selection and child handoff are covered by mocked host/config tests; no live Pi session, server connection, or OAuth flow was used. | One `mcp` proxy tool. Servers are off by default. The string flag `--mcp <names>` selects an exact comma-separated set; empty selects none. Explicit values override saved state and inherited snapshots on `session_start`. Children receive `PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT = {version:1, servers:[{name, identity}]}` (no credentials); child config identity is validated against its own config, including across repositories. `identity = sha256(JSON.stringify([command,args,env,cwd,url,headers,auth]))[:16]`, which depends on key order; porting it would need `serde_json/preserve_order`. Catalog: `~/.pi/agent/mcp.json` plus `<cwd>/.mcp.json` (the project wins). |
-| **helix-mode** | Irrelevant | About 1.9k lines subclassing Pi's `CustomEditor`. Historical UX reference for Normal/Insert/Select, `gw` labels, search and tool-row navigation; real Helix, not this best-effort extension's quirks, is authoritative for `demi-editor` (Q24). |
+| **helix-mode** | Irrelevant | About 1.9k lines subclassing Pi's `CustomEditor`. Historical UX reference for Normal/Insert/Select, `gw` labels, search and tool-row navigation; real Helix, not this best-effort extension's quirks, is authoritative for `demi-editor` (owner). |
 | **rpiv-ask-user-question** (third party) | Works through `rpc-fallback.ts`, as sequential select/input dialogs [L]: select options read `"1. red — Choose red."` plus `"3. Type something."` (which opens an input titled `…\n\nType your answer:`); multi-select becomes an input with numbered options in the title and placeholder `"1,3"`. The tool result's `details.answers[]` holds `kind` option/custom/multi. Lost: previews, real multi-select and tabbed review. Prints one stderr warning about `typebox` peerDependencies (Pi 1.4.0 words it as host-provided packages needing a `"*"` peerDependencies range). Its dialog passes no abort `signal`. | Becomes a sequence of inbox requests. |
 | **builtin-rows**, `shared/tool-row.ts` | Renderers don't run headless | The compact row style: `name <state> <params…> → <summary>`, expanded on demand. |
 | **todo** | The widget arrives as `setWidget` | A widget in the agent view. |
 | **notify** | Skips itself outside the TUI | Superseded by Demi notifications. |
-| **pane-control** | Breaks with no terminal. It reads inherited `KITTY_*` env; in S3 it printed "kitten @ ls did not respond" only in the TUI, and nothing headless [L]. | Left alone (Q12); harmless headless. |
+| **pane-control** | Breaks with no terminal. It reads inherited `KITTY_*` env; in S3 it printed "kitten @ ls did not respond" only in the TUI, and nothing headless [L]. | Left alone (owner); harmless headless. |
 | **plannotator** | Probably opens a browser (unverified) | Surface "opened a browser" as a notice. |
 | **copy-response** | The clipboard is on the daemon host | Copy from the Demi TUI instead. |
 | **claude-marketplace** | Sync works; its panel doesn't | Skills reach both harnesses the same way. |
@@ -334,10 +334,10 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 | Notifications | notify-rust 4.18 | zbus on Linux; `mac-notification-sys` on macOS compiles Objective-C in `build.rs` (needs Xcode CLT; can't be cross-checked from Linux) and borrows a bundle id from a detached CLI. |
 | Clipboard | arboard 3.7 | The TUI owns it; a Wayland clipboard from a headless demid is unreliable. |
 | MCP server | rmcp 3.7 (official) | |
-| ACP | `agent-client-protocol-schema =1.12.0` (types only; default features off, `schemars`) | Demi's vocabulary (Default R), in `demi-protocol`. The `agent-client-protocol` 3.5.0 connection runtime is not used. |
+| ACP | `agent-client-protocol-schema =1.12.0` (types only; default features off, `schemars`) | Demi's vocabulary, in `demi-protocol`. The `agent-client-protocol` 3.5.0 connection runtime is not used. |
 | Schema export | schemars → JSON Schema (`schema/`); TS types for `demi-bridge` are generated from it when the bridge returns (M2) | |
 | Markdown + wrapping | `tui-markdown =0.3.12` (default features off), `pulldown-cmark =0.13.5` (default features off), `ratatui =0.30.2`, `unicode-width =0.2.2`, `unicode-segmentation =1.13.3` | Exact pins from S5b. `tui-markdown` calls itself an experimental PoC; quality limits under S5b. |
-| Highlighting | `syntect =5.3.0` + `two-face =0.5.2+bat-0.26.1`, pure-Rust `fancy` backend (owner, Q32) | Both backends work. Onig is faster on measured first grammar use but requires a C compiler; fancy has documented grammar exclusions. S5b had recommended Onig; the owner chose fancy. |
+| Highlighting | `syntect =5.3.0` + `two-face =0.5.2+bat-0.26.1`, pure-Rust `fancy` backend (owner) | Both backends work. Onig is faster on measured first grammar use but requires a C compiler; fancy has documented grammar exclusions. S5b had recommended Onig; the owner chose fancy. |
 | Diff | `similar =3.2.0`, default features off (`std,text`) | No ratatui coupling; Demi owns the unified-diff gutter. |
 | Mermaid | `merman =0.9.2`, default features off, ASCII flowchart + sequence | Owner preference; `OverflowPolicy::Error` with a notice and source fallback on any failure (`Fallback` produced a ~200-line key/value dump). |
 | Images | none | Later scope; no crate chosen. |
@@ -352,6 +352,22 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 - edtui and ratatui-textarea: Vim model, no Helix;
 - TS options: pi-tui with Pi components (Pi coupling, about 1 s and 130 MB import), OpenTUI (needs Bun or Node ≥26.4 FFI, pre-1.0), Ink (no markdown, diff or editor; poor at streaming).
 
+## Release profile (2026-11-07, Linux)
+
+The interrupted Claude session's five builds used Rust 1.96.1, `TMPDIR=/tmp` and `cargo build --release --locked -p demi` in the separate `demi-media` workspace (images/Mermaid work, not yet integrated here), with a distinct target directory per variant. Retained ELF artifacts match these byte counts; `file` identifies only the default as unstripped. Source evidence: session `53107344-1b55-47c2-8ac5-ad0f17ec3752`, job `sizes.sh` / `sizes.log`.
+
+| Profile (all retain opt-level 3 and unwinding) | Binary bytes | After external strip | Build seconds |
+|---|---:|---:|---:|
+| Cargo defaults | 43,323,160 | 35,787,000 | 1106 |
+| Strip symbols | 35,788,664 | 35,788,408 | 439 |
+| Strip + thin LTO | 35,789,432 | 35,789,176 | 352 |
+| Strip + fat LTO | 31,033,528 | 31,033,272 | 543 |
+| Strip + fat LTO + one codegen unit | 29,417,368 | 29,417,112 | 525 |
+
+Selected the last variant: 32.1% smaller than the unstripped default, 17.8% smaller than the externally stripped default. Thin LTO gave no size benefit in this sample. These are single sequential builds, not a controlled compile-time benchmark; the timings do not prove a speedup or stable build cost. The script piped Cargo output through `tail` without `pipefail`, so its exit status alone was not proof of build success. No runtime throughput, latency or memory comparison was made; no macOS measurement. Sizes are for the media workspace, not this mainline binary.
+
+The [Cargo profile reference](https://doc.rust-lang.org/cargo/reference/profiles.html) documents strip modes, fat/thin LTO, and the defaults (`opt-level = 3`, `panic = "unwind"`, 16 non-incremental codegen units). Keep speed optimization and task-local panic unwinding rather than choosing size-oriented `"s"`/`"z"` or `panic = "abort"`; symbol stripping trades away symbolized release backtraces. The profile changes build settings only, not the unintegrated images/Mermaid feature work.
+
 ## Thinking color (2026-11-05, static local inspection)
 
 - The thinking style path is `demi-render::tool::thinking_lines` → `TranscriptView::layout` → the TUI's unstyled transcript `Paragraph` → ratatui's crossterm backend. No Demi theme/palette is applied in between. In pinned `ratatui-crossterm` **0.1.2** (`src/lib.rs`, `From<Color>`), `Color::Gray` becomes crossterm `Grey`; **crossterm 0.29.0** (`src/style/types/colored.rs`) emits foreground `38;5;7`. `Gray` names ANSI palette slot 7, not a guaranteed neutral RGB gray.
@@ -364,7 +380,7 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 Local source checks and disposable PTYs only; these are **not** live Pi/mobile/macOS observations.
 
 - `crossterm` **0.29.0**, `event/sys/unix/parse.rs`: legacy `0x08` decodes as `Char('h') + CONTROL`, `0x7f` as Backspace; Kitty CSI-u 127 decodes as Backspace with Press/Repeat/Release kinds. Before the fix, a real Demi fake-socket PTY submitted `KEEPxyz` unchanged after three ASCII BS bytes, versus `KEEP` after three DEL bytes. CSI-u Press + two Repeat events + Release already deleted exactly three graphemes. Raw-mode ICANON/ECHO were disabled and restored on exit; Repeat filtering or raw flags were not the reproduced defect. No capture establishes what the owner's iOS SSH client sends when held; a client emitting no repeat input cannot be repaired by key normalization.
-- The installed **Helix 25.07.1 (`a05c151b`)** was exercised in an isolated-HOME scratch-file PTY with LSP disabled. `gw` forward/backward/mid-buffer candidates, Normal whole-word selection and Select extension agreed with Demi's public-API probe. Static comparison with `~/code/pi-extensions/extensions/helix-mode/{editor.ts,label-overlay.ts,__tests__/helix-editor.blackbox.test.ts}` confirms Pi's different current-word/proximity/move-only behavior; it is not Demi's spec (Q24). Demi's `gw` was reachable and painted labels before this fix. The reproduced missing-prefix dead end at exact alphabet-group boundaries is inherited from pinned `helix-term/src/commands.rs` (`outer > labels.len()`); Demi now rejects a prefix unless a candidate exists. See the external regressions in `crates/demi-editor/tests/gw.rs`, the TUI PTY tests, and [DIVERGENCES](../crates/demi-editor/DIVERGENCES.md).
+- The installed **Helix 25.07.1 (`a05c151b`)** was exercised in an isolated-HOME scratch-file PTY with LSP disabled. `gw` forward/backward/mid-buffer candidates, Normal whole-word selection and Select extension agreed with Demi's public-API probe. Static comparison with `~/code/pi-extensions/extensions/helix-mode/{editor.ts,label-overlay.ts,__tests__/helix-editor.blackbox.test.ts}` confirms Pi's different current-word/proximity/move-only behavior; it is not Demi's spec (owner). Demi's `gw` was reachable and painted labels before this fix. The reproduced missing-prefix dead end at exact alphabet-group boundaries is inherited from pinned `helix-term/src/commands.rs` (`outer > labels.len()`); Demi now rejects a prefix unless a candidate exists. See the external regressions in `crates/demi-editor/tests/gw.rs`, the TUI PTY tests, and [DIVERGENCES](../crates/demi-editor/DIVERGENCES.md).
 
 ## Portability (S2b; Linux build, Apple targets type-checked)
 
@@ -379,7 +395,7 @@ Local source checks and disposable PTYs only; these are **not** live Pi/mobile/m
 | Notifications, clipboard, paths | notify-rust, arboard, etcetera | no | see the crates table |
 | kitty tabs | `kitty @ launch --type=tab` via `std::process::Command` | no | needs `allow_remote_control` plus `listen_on` (`KITTY_LISTEN_ON`) |
 | zmx | external binary | no | macOS unverified; its own daemon has the same cgroup exposure as S2c |
-| Surviving a stopped terminal unit | none portable | Linux-only `systemd-run` could escape the unit | Owner accepts the risk; no Linux-only wrapper (Q23). |
+| Surviving a stopped terminal unit | none portable | Linux-only `systemd-run` could escape the unit | Owner accepts the risk; no Linux-only wrapper. |
 
 ## Terminal tools
 
@@ -410,13 +426,13 @@ Short outcomes of the M0 spikes; the facts are folded into the sections above an
 
 **S3: Pi live RPC, extension UI, zmx attach** (Pi 1.2.0, zmx 0.8.1). Facts in "Pi RPC" and "Terminal tools". Handoff RPC → zmx-attached TUI → RPC kept transcript continuity (`get_messages` returned seed + attached turn, and a new headless prompt recalled both). Not exercised: `/resume`, `/fork`, `/tree`; kitty graphics; macOS.
 
-**S4: Claude Code live** (2.1.310, about $0.08 at haiku list price on the subscription). Facts in "Claude Code headless". Side effects on the owner's machine: a trust entry for `/tmp/demi-s4-handoff` in `~/.claude.json`, and disposable transcripts under `~/.claude/projects/-tmp-demi-s4-*`; bg sessions were removed with `claude stop`/`claude rm`. The owner chose to leave the remaining trust entry and transcripts in place (Q27).
+**S4: Claude Code live** (2.1.310, about $0.08 at haiku list price on the subscription). Facts in "Claude Code headless". Side effects on the owner's machine: a trust entry for `/tmp/demi-s4-handoff` in `~/.claude.json`, and disposable transcripts under `~/.claude/projects/-tmp-demi-s4-*`; bg sessions were removed with `claude stop`/`claude rm`. The owner chose to leave the remaining trust entry and transcripts in place (owner).
 
 **S5: Codex render extraction** (rustc 1.99). Historical extraction and visual baseline only: Codex's markdown/wrap/highlight/diff code could be vendored behind a thin Demi layer (about 12.9k lines). The owner rejected vendoring. Its normalized-item fixtures live on in `demi-render`'s tests.
 
 ### S5b: pinned render crates
 
-A standalone research prototype (2026-10-24) that chose the crate stack in "Crates and libraries"; `demi-render` (M1 ticket 09) is its product successor. One syntect backend: the owner chose pure-Rust `fancy` (Q32). S5b found no usable published OpenAI Codex TUI/markdown/Mermaid/diff crate among the names surveyed (not an exhaustive search).
+A standalone research prototype (2026-10-24) that chose the crate stack in "Crates and libraries"; `demi-render` (M1 ticket 09) is its product successor. One syntect backend: the owner chose pure-Rust `fancy`. S5b found no usable published OpenAI Codex TUI/markdown/Mermaid/diff crate among the names surveyed (not an exhaustive search).
 
 - `tui-markdown` calls itself an experimental PoC. At widths 100 and 40: boxed tables differ from S5's lighter rules; narrow tables can grow tall; links show URLs rather than OSC 8; quote continuations and nested fences have styling gaps. Merman flowchart renders at width 100 but falls back to source at width 40; sequence renders at both.
 - Streaming re-renders the **full document** per update and reports only a conservative stable prefix before a top-level blank line; candidates containing `[` are held because later reference links can change earlier spans. Tested 1/9-byte streams kept frozen rows and matched one-shot text/styles; cross-fence footnote numbering remains limited. This is not a universal equality claim.
@@ -431,4 +447,4 @@ A standalone research prototype (2026-10-24) that chose the crate stack in "Crat
 - Size: about 950 library lines; the M1 estimate was 1.2–1.8k owned non-test lines plus tests.
 - Not validated: Mac, kitty or zmx rendering; the spike's final report-only review was still pending when it closed.
 
-**S6: `demi-editor` on helix-core.** 58 cases passed (17 ported owner cases, 33 README behaviours, 8 Helix extras), with five conflicting Pi-spec cases ignored; some Pi-mode quirks were preserved (Normal-mode motions moved rather than selected). The owner chose Helix as the authority (Q24); M1 ticket 10 rewrote those cases to Helix behaviour and records the remaining differences in [`crates/demi-editor/DIVERGENCES.md`](../crates/demi-editor/DIVERGENCES.md).
+**S6: `demi-editor` on helix-core.** 58 cases passed (17 ported owner cases, 33 README behaviours, 8 Helix extras), with five conflicting Pi-spec cases ignored; some Pi-mode quirks were preserved (Normal-mode motions moved rather than selected). The owner chose Helix as the authority; M1 ticket 10 rewrote those cases to Helix behaviour and records the remaining differences in [`crates/demi-editor/DIVERGENCES.md`](../crates/demi-editor/DIVERGENCES.md).

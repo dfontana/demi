@@ -45,7 +45,8 @@ writers_per_repo = 50
 - [STATUS.md](STATUS.md): current state, what needs review, the owner's next steps, known limits.
 - [docs/ROADMAP.md](docs/ROADMAP.md): milestones and backlog.
 - [docs/DESIGN.md](docs/DESIGN.md): the design, as built.
-- [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md): owner decisions.
+- [docs/SCOPE.md](docs/SCOPE.md): what Demi won't do.
+- [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md): questions waiting on the owner.
 - [docs/REFERENCE.md](docs/REFERENCE.md): external facts with evidence.
 - [docs/DOGFOOD.md](docs/DOGFOOD.md): owner try-outs, the real-Mac check, and the live-run log.
 - [AGENTS.md](AGENTS.md): how agents work on this repo.

@@ -1,7 +1,7 @@
 //! `demi-render`: normalized transcript entries to ratatui lines (DESIGN
 //! §12), from pinned crates only (S5b; no vendored code). Markdown:
 //! tui-markdown; highlighting: syntect's pure-Rust `fancy` engine +
-//! two-face (owner Q32); diffs: similar; Mermaid: merman. Everything else
+//! two-face (owner); diffs: similar; Mermaid: merman. Everything else
 //! is Demi glue. No terminal backend and no async runtime.
 //!
 //! Invariant: every returned `Line` already fits `width`, so one `Line` is

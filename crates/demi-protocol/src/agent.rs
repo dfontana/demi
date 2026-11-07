@@ -47,7 +47,7 @@ pub enum SessionRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum StopReason {
-    /// Owner Q9: rate-limited agents stop; they are never queued or switched.
+    /// Owner decision: rate-limited agents stop; they are never queued or switched.
     RateLimited {
         #[serde(default, rename = "resetsAt", skip_serializing_if = "Option::is_none")]
         resets_at: Option<Timestamp>,

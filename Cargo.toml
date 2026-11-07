@@ -23,7 +23,7 @@ rusqlite = { version = "=0.40.2", features = ["bundled"] }
 etcetera = "=0.10.0"
 notify-rust = { version = "=4.18.2", default-features = false, features = ["z"] }
 clap = { version = "=4.6.7", features = ["derive"] }
-# Rendering (S5b, owner Q25/Q32/Q33): pinned crates, no vendored code.
+# Rendering (S5b, owner): pinned crates, no vendored code.
 ratatui = { version = "=0.30.2", default-features = false }
 tui-markdown = { version = "=0.3.12", default-features = false }
 pulldown-cmark = { version = "=0.13.5", default-features = false }
@@ -44,6 +44,13 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+
+# Size-tested release profile; keep opt-level=3 and panic="unwind" defaults.
+# Stripping sacrifices symbolized release backtraces; use dev for diagnostics.
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
 
 [profile.dev]
 debug = "line-tables-only"

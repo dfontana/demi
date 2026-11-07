@@ -353,7 +353,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert_eq!(nested_row["depth"], 2);
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
     // No default depth limit, and a worker's child with no workspace choice
-    // joins its parent's workspace (owner, Round 11).
+    // joins its parent's workspace (owner).
     let deeper = world
         .cmd(BIN)
         .current_dir(&child_path)
@@ -1129,7 +1129,7 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     );
 
     // A worker's child that names no workspace joins its parent's workspace
-    // (owner, Round 11), and so shares its cache directory.
+    // (owner), and so shares its cache directory.
     let w_id = world.row("w")["id"].as_str().unwrap().to_owned();
     let joined = world
         .cmd(BIN)

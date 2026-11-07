@@ -821,7 +821,7 @@ impl Daemon {
 }
 
 /// Fill unset launch fields: explicit dispatch → the caller's persisted
-/// selection → `[defaults]` config → harness default (Q44, DESIGN §10).
+/// selection → `[defaults]` config → harness default (owner, DESIGN §10).
 fn resolve_launch_fields(
     spec: &mut SpawnSpec,
     parent: Option<&AgentRecord>,
@@ -859,7 +859,7 @@ fn resolve_launch_fields(
         spec.workspace = match parent {
             // A worker's child shares its parent's workspace: it joins the
             // parent's workspace, or runs shared when the parent has none
-            // (owner, Round 11). An explicit dispatch still chooses.
+            // (owner). An explicit dispatch still chooses.
             Some(record) if record.role != Role::Director => Some(workspace_request(
                 crate::config::DefaultWorkspace::Inherit,
                 Some(record),
@@ -1270,7 +1270,7 @@ mod history_tests {
         );
         assert_eq!(explicit.mcp, Some(McpSel::Names(vec!["dispatch".into()])));
 
-        // The parent's persisted selection outranks config (Q44).
+        // The parent's persisted selection outranks config (owner).
         let mut inherited: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
         resolve_launch_fields(&mut inherited, Some(&parent), &Defaults::default());

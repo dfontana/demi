@@ -1164,7 +1164,7 @@
       "description": "Why an agent was stopped (not parked for memory, not crashed).",
       "oneOf": [
         {
-          "description": "Owner Q9: rate-limited agents stop; they are never queued or switched.",
+          "description": "Owner decision: rate-limited agents stop; they are never queued or switched.",
           "type": "object",
           "properties": {
             "resetsAt": {
@@ -3551,7 +3551,7 @@
       ]
     },
     "InteractionRequest": {
-      "description": "An open question from an agent. It goes to the agent's parent first and\nappears in the owner's inbox at the same time; requests never expire on a\ntimer (owner, Q10/Q35).",
+      "description": "An open question from an agent. It goes to the agent's parent first and\nappears in the owner's inbox at the same time; requests never expire on a\ntimer (owner).",
       "type": "object",
       "properties": {
         "id": {

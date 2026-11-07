@@ -74,7 +74,7 @@ it is attached`), or how many of a Resume all were refused and why.
   endings to LF. Enter sends with `auto`,
   Alt+Enter queues a follow-up. Ctrl+C invokes the current daemon interrupt,
   which cancels open Pi dialogs and clears the Pi queue before aborting; the
-  cleared messages come back appended to the input box (Default V).
+  cleared messages come back appended to the input box, never lost.
 - The inbox handles ACP's simple single-select string enum, boolean confirm,
   string input/editor, and permission-option forms. Arbitrary multi-property
   forms and multi-select questions are not implemented in this M1 surface.
