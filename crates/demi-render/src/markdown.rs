@@ -186,7 +186,7 @@ fn reference_definitions(src: &str) -> String {
 }
 
 /// Markdown as wrapped lines. Text that consists of Demi envelopes (pushed results,
-/// agent messages) renders as a heading per envelope over its Markdown body.
+/// agent messages, requests) renders as a heading per envelope over its Markdown body.
 pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
     markdown_gfx(src, width, None)
 }
@@ -209,7 +209,7 @@ pub(crate) fn markdown_gfx(
             out.push(Line::default());
         }
         out.extend(wrap_line(e.heading(true), width));
-        out.extend(document(e.body, width, gfx.as_deref_mut()));
+        out.extend(document(&e.markdown(), width, gfx.as_deref_mut()));
     }
     out
 }
@@ -261,8 +261,13 @@ pub(crate) fn gist(src: &str) -> Line<'static> {
     let Some(envelopes) = crate::markup::envelopes(src) else {
         return document_gist(src);
     };
-    let mut line = envelopes[0].heading(false);
-    let body = document_gist(envelopes[0].body);
+    let first = &envelopes[0];
+    let mut line = first.heading(false);
+    let body = match first.gist() {
+        Some(g) if first.failed() => Line::from(g.red()),
+        Some(g) => Line::from(g),
+        None => document_gist(first.body),
+    };
     if !body.spans.is_empty() {
         line.spans.push(" — ".dim());
         line.spans.extend(body.spans);

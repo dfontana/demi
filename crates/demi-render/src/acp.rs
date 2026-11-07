@@ -125,7 +125,14 @@ fn body(u: &SessionUpdate) -> ItemBody {
         return ItemBody::Image(img);
     }
     match u {
-        SessionUpdate::UserMessageChunk(c) => ItemBody::User(text(&c.content)),
+        SessionUpdate::UserMessageChunk(c) => {
+            let t = text(&c.content);
+            if crate::markup::envelopes(&t).is_some() {
+                ItemBody::Mail(t)
+            } else {
+                ItemBody::User(t)
+            }
+        }
         SessionUpdate::AgentMessageChunk(c) => ItemBody::Assistant(text(&c.content)),
         SessionUpdate::AgentThoughtChunk(c) => ItemBody::Thinking {
             text: text(&c.content),

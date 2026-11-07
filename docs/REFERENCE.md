@@ -375,6 +375,12 @@ The [Cargo profile reference](https://doc.rust-lang.org/cargo/reference/profiles
 - Thinking now requests `Indexed(248)` (`38;5;248`), the standard neutral light-gray ramp entry **`#a8a8a8`**, retaining DIM/ITALIC; no inspected Kitty config overrides this entry. Tool accents and semantic failure/status colors keep their existing ANSI slots. A focused rendering regression checks final cells and production-backend escape output without accessing a terminal.
 - This is a **configuration/source finding, not live visual acceptance**: `TERM=xterm-kitty` and `COLORTERM=truecolor` are inherited, but the active terminal palette was not queried, and runtime palette overrides, DIM blending, SSH clients and macOS appearance remain unverified. The owner should visually confirm the gray with the new build.
 
+## Director band (2026-11-07, static local inspection)
+
+- The band is `Style::new().bg(Color::Black).fg(Color::Gray)` (`DIRECTOR_TINT`, `crates/demi-tui/src/app.rs`): through `ratatui-crossterm` 0.1.2 and crossterm 0.29.0 that is ANSI background slot 0 (`48;5;0`) and foreground slot 7 (`38;5;7`), so it follows the terminal palette and sets no RGB.
+- Read-only inspection of the owner's kitty `current-theme.conf` (Rosé Pine Dawn): `background #faf4ed`, `color0 #f2e9e1`, `color7 #575279` (also the foreground). The band is therefore the theme's normal text on a slightly darker shade of its background (luminance contrast against the page about 1.09:1: faint by design, unverified on a phone in bright light).
+- Not inspected: Termius's palette (its slot 0 decides the band there) and macOS Terminal's; a light palette with a pure black slot 0 (the code review cited Terminal.app's Basic profile; not checked here) gives a dark band with slot 7 light text. Owner visual check pending.
+
 ## Editor/terminal input check (2026-11-04, Linux)
 
 Local source checks and disposable PTYs only; these are **not** live Pi/mobile/macOS observations.

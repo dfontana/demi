@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// A tool or thinking row (header or expanded body): these expand.
+    /// A tool, thinking or mail row (header or expanded body): these expand.
     Tool(ItemId),
     Item(ItemId),
 }
@@ -40,6 +40,9 @@ pub struct TranscriptView {
     /// Set when the terminal confirmed kitty graphics: images and complete
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
     pub graphics: Option<Kitty>,
+    /// The band behind the agent's own replies (a director's), so they stand
+    /// apart from the mail it receives (DESIGN §12).
+    tint: Option<Style>,
     cache: HashMap<ItemId, Rendered>,
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
@@ -58,33 +61,45 @@ struct Stamp {
     items: Vec<(ItemId, u64)>,
 }
 
+/// `lines` on a full-width band; a span's or line's own colours win.
+fn tinted(lines: Vec<Line<'static>>, width: usize, band: Style) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|mut l| {
+            let pad = width.saturating_sub(l.width());
+            if pad > 0 {
+                l.spans.push(Span::raw(" ".repeat(pad)));
+            }
+            l.style = band.patch(l.style);
+            l
+        })
+        .collect()
+}
+
 fn render_item(
     item: &Item,
     width: usize,
     expanded: bool,
     focused: bool,
     gfx: Option<&mut Gfx<'_>>,
+    tint: Option<Style>,
 ) -> Vec<Line<'static>> {
     match &item.body {
-        // Pushed results and agent messages arrive as user prompts: render Demi's
-        // envelopes; the owner's own text stays verbatim.
-        ItemBody::User(text) if width > 2 && crate::markup::envelopes(text).is_some() => {
-            crate::markdown::markdown_gfx(text, width - 2, gfx)
-                .into_iter()
-                .enumerate()
-                .map(|(i, mut l)| {
-                    l.spans
-                        .insert(0, Span::raw(if i == 0 { "› " } else { "  " }));
-                    l
-                })
-                .collect()
-        }
+        // Pushed results, agent messages and requests arrive as user prompts:
+        // one collapsed row each; the owner's own text stays verbatim.
+        ItemBody::Mail(text) => crate::tool::mail_lines(text, width, expanded, focused, gfx),
         ItemBody::User(text) => wrap_line_indent(
             Line::from(vec![Span::raw("› "), Span::raw(text.clone())]).bold(),
             width,
             Some(2),
         ),
-        ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
+        ItemBody::Assistant(md) => {
+            let lines = crate::markdown::markdown_gfx(md, width, gfx);
+            match tint {
+                Some(band) => tinted(lines, width, band),
+                None => lines,
+            }
+        }
         ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
         ItemBody::Thinking { text, redacted } => {
             crate::tool::thinking_lines(text, *redacted, width, expanded, focused)
@@ -104,6 +119,15 @@ fn render_item(
 }
 
 impl TranscriptView {
+    /// Sets the replies' background band; a change re-renders every item.
+    pub fn set_tint(&mut self, tint: Option<Style>) {
+        if self.tint != tint {
+            self.tint = tint;
+            self.cache.clear();
+            self.stamp = None;
+        }
+    }
+
     pub fn new(items: Vec<Item>) -> Self {
         Self {
             items,
@@ -176,7 +200,10 @@ impl TranscriptView {
             return &self.rows;
         }
         for item in &self.items {
-            let tool = matches!(item.body, ItemBody::Tool(_) | ItemBody::Thinking { .. });
+            let tool = matches!(
+                item.body,
+                ItemBody::Tool(_) | ItemBody::Thinking { .. } | ItemBody::Mail(_)
+            );
             let key = (
                 item.rev,
                 width,
@@ -195,7 +222,7 @@ impl TranscriptView {
                     kitty,
                     placed: &mut images,
                 });
-                let lines = render_item(item, width, key.2, key.3, gfx.as_mut());
+                let lines = render_item(item, width, key.2, key.3, gfx.as_mut(), self.tint);
                 *entry = Rendered { key, lines, images };
             }
             self.placed.push(Placed {
@@ -258,7 +285,7 @@ impl TranscriptView {
         }
     }
 
-    /// Mouse click: focus + toggle a tool or thinking row. Returns whether anything changed.
+    /// Mouse click: focus + toggle a tool, thinking or mail row. Returns whether anything changed.
     pub fn click(&mut self, y: usize) -> bool {
         match self.hit(y) {
             Some(Hit::Tool(id)) => {
@@ -270,7 +297,7 @@ impl TranscriptView {
         }
     }
 
-    /// `,`/`.`: move focus between tool and thinking rows and keep the header on screen.
+    /// `,`/`.`: move focus between tool, thinking and mail rows and keep the header on screen.
     pub fn focus_step(&mut self, forward: bool, height: usize) {
         if height == 0 {
             return;

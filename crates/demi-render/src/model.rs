@@ -56,6 +56,9 @@ pub enum Level {
 }
 pub enum ItemBody {
     User(String),
+    /// A user turn made only of Demi envelopes (pushed results, agent
+    /// messages): collapsed to one row; expands like a tool.
+    Mail(String),
     /// Markdown.
     Assistant(String),
     /// An image in a user or agent message.

@@ -43,6 +43,14 @@ use crate::worker::{
     ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
 };
 
+/// The director's replies sit on a band of the theme's ANSI black (slot 0) with its
+/// white (slot 7) as text, so they stand apart from the worker mail they answer.
+/// Palettes design those two slots to contrast; on dark themes and the owner's Rosé
+/// Pine Dawn (`#575279` on `#f2e9e1`, REFERENCE › Director band) the band is a shade
+/// of the background, on a light palette with a pure black slot 0 it is a dark band
+/// with light text (DESIGN §12).
+const DIRECTOR_TINT: Style = Style::new().bg(Color::Black).fg(Color::Gray);
+
 const EVENT_POLL: Duration = Duration::from_millis(35);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
@@ -3721,6 +3729,12 @@ impl App {
         let height = inner.height as usize;
         self.transcript.graphics = self.kitty;
         let was_at_bottom = self.transcript.scroll >= self.previous_transcript_max;
+        let director = self
+            .agents
+            .iter()
+            .find(|a| self.transcript_agent.as_ref() == Some(&a.id))
+            .is_some_and(|a| a.role == Role::Director);
+        self.transcript.set_tint(director.then_some(DIRECTOR_TINT));
         let _lines = self.transcript.layout(inner.width as usize);
         let max_scroll = self.transcript.max_scroll(height);
         if was_at_bottom {

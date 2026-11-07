@@ -57,6 +57,8 @@ pub(crate) enum Kind {
     Result,
     /// `<agent-message from id>`: text another agent sent.
     Message,
+    /// `<agent-request id agent>`: a descendant's question, as JSON and an answer hint.
+    Request,
 }
 
 impl Kind {
@@ -64,12 +66,14 @@ impl Kind {
         match self {
             Kind::Result => "agent-result",
             Kind::Message => "agent-message",
+            Kind::Request => "agent-request",
         }
     }
     fn required(self) -> &'static [&'static str] {
         match self {
             Kind::Result => &["id", "turn", "status"],
             Kind::Message => &["from", "id"],
+            Kind::Request => &["id", "agent"],
         }
     }
 }
@@ -89,32 +93,102 @@ impl Envelope<'_> {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `name · status · turn N`, or `from · message`; extra attributes follow, then the
-    /// id (only `with_id`: a collapsed row has no room for a ULID).
+    /// Whether a result reports a turn that didn't finish (`error`, `rate_limited`, …).
+    pub fn failed(&self) -> bool {
+        self.kind == Kind::Result && self.attr("status") != Some("done")
+    }
+
+    /// `name · status · turn N`, `from · message` or `agent · question`; extra attributes
+    /// follow, then the id (only `with_id`: a collapsed row has no room for a ULID). A
+    /// failed result's status is red, as a failed tool's summary is.
     pub fn heading(&self, with_id: bool) -> Line<'static> {
         let id = self.attr("id").unwrap_or_default();
-        let (who, mut rest) = match self.kind {
-            Kind::Result => (
-                self.attr("name").unwrap_or(id),
-                format!(
-                    " · {} · turn {}",
-                    self.attr("status").unwrap_or_default(),
-                    self.attr("turn").unwrap_or_default()
-                ),
-            ),
-            Kind::Message => (self.attr("from").unwrap_or_default(), " · message".into()),
+        let mut spans = Vec::new();
+        let who = match self.kind {
+            Kind::Result => {
+                let status = self.attr("status").unwrap_or_default().to_owned();
+                spans.push(" · ".dim());
+                spans.push(if self.failed() {
+                    status.red()
+                } else {
+                    status.dim()
+                });
+                spans.push(format!(" · turn {}", self.attr("turn").unwrap_or_default()).dim());
+                self.attr("name").unwrap_or(id)
+            }
+            Kind::Message => {
+                spans.push(" · message".dim());
+                self.attr("from").unwrap_or_default()
+            }
+            Kind::Request => {
+                spans.push(" · question".dim());
+                self.attr("agent").unwrap_or_default()
+            }
         };
+        let mut rest = String::new();
         for (key, value) in &self.attrs {
-            if !matches!(*key, "id" | "name" | "from" | "status" | "turn") {
+            if !matches!(*key, "id" | "name" | "from" | "agent" | "status" | "turn") {
                 write!(rest, " · {key}: {value}").unwrap();
             }
         }
         if with_id && who != id {
             write!(rest, " · {id}").unwrap();
         }
-        Line::from(vec![Span::from(who.to_owned()).bold(), rest.dim()])
+        spans.insert(0, Span::from(who.to_owned()).bold());
+        if !rest.is_empty() {
+            spans.push(rest.dim());
+        }
+        Line::from(spans)
+    }
+
+    /// The body as Markdown: a request's JSON as a code block over its answer hint.
+    pub fn markdown(&self) -> std::borrow::Cow<'_, str> {
+        match self.kind {
+            Kind::Request => {
+                let (json, hint) = self.body.rsplit_once('\n').unwrap_or((self.body, ""));
+                format!("```json\n{json}\n```\n\n{}", literal(hint)).into()
+            }
+            _ => self.body.into(),
+        }
+    }
+
+    /// What a collapsed row shows of the body: a request's question, a failed result's
+    /// `error:` line; `None` for the body's first block.
+    pub fn gist(&self) -> Option<String> {
+        match self.kind {
+            Kind::Request => {
+                let (json, _) = self.body.rsplit_once('\n').unwrap_or((self.body, ""));
+                let value: serde_json::Value = serde_json::from_str(json).ok()?;
+                ["message", "title", "question"]
+                    .iter()
+                    .find_map(|key| find_str(&value, key))
+                    .map(|s| s.lines().next().unwrap_or_default().to_owned())
+            }
+            Kind::Result if self.failed() => self
+                .body
+                .lines()
+                .rev()
+                .find(|l| l.starts_with("error: "))
+                .map(str::to_owned),
+            _ => None,
+        }
     }
 }
+
+/// The first string under `key`, searched depth-first.
+fn find_str<'v>(value: &'v serde_json::Value, key: &str) -> Option<&'v str> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| map.values().find_map(|v| find_str(v, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|v| find_str(v, key)),
+        _ => None,
+    }
+}
+
+impl Envelope<'_> {}
 
 /// The bridge's attribute escaping (`&amp; &quot; &lt; &gt;`), plus numeric entities.
 fn unescape(mut src: &str) -> String {
@@ -155,10 +229,12 @@ fn unescape(mut src: &str) -> String {
 /// attributes only, no duplicates, the kind's required attributes present.
 fn opener(token: &str) -> Option<(Kind, Vec<(&str, String)>)> {
     let src = token.strip_prefix('<')?.strip_suffix('>')?;
-    let kind = [Kind::Result, Kind::Message].into_iter().find(|k| {
-        src.strip_prefix(k.tag())
-            .is_some_and(|s| s.starts_with(char::is_whitespace))
-    })?;
+    let kind = [Kind::Result, Kind::Message, Kind::Request]
+        .into_iter()
+        .find(|k| {
+            src.strip_prefix(k.tag())
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+        })?;
     let mut src = &src[kind.tag().len()..];
     let mut attrs: Vec<(&str, String)> = Vec::new();
     while !src.trim().is_empty() {

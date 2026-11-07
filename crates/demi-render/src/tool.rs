@@ -258,6 +258,40 @@ pub fn thinking_lines(
     vec![head]
 }
 
+/// Mail (pushed results, agent messages, requests): collapsed, one
+/// `› sender · … — gist` row; expanded, every envelope's heading over its body.
+/// Too narrow to indent, it stays collapsed.
+pub(crate) fn mail_lines(
+    text: &str,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut v: Vec<Line<'static>> = if expanded && width > 2 {
+        crate::markdown::markdown_gfx(text, width - 2, gfx)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut l)| {
+                l.spans
+                    .insert(0, Span::raw(if i == 0 { "› " } else { "  " }));
+                l
+            })
+            .collect()
+    } else {
+        let mut gist = crate::markdown::gist(text);
+        gist.spans.insert(0, Span::raw("› "));
+        vec![truncate(gist, width)]
+    };
+    if focused && let Some(first) = v.first_mut() {
+        first.style = first.style.reversed();
+    }
+    v
+}
+
 pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
     tool_lines_gfx(t, width, expanded, focused, None)
 }

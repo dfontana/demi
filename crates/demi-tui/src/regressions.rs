@@ -2843,8 +2843,9 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
     }
 }
 
-/// A light-terminal check: the whole screen, with every kind of transcript
-/// row and the tree, keeps the terminal's own background. Set
+/// A light-terminal check: the whole screen of a worker, with every kind of
+/// transcript row and the tree, keeps the terminal's own background (a
+/// director's replies are banded; see the next test). Set
 /// `DEMI_SCREEN_DUMP=1` to print it.
 #[test]
 fn full_screen_uses_the_terminal_background_and_palette() {
@@ -2960,6 +2961,81 @@ fn full_screen_uses_the_terminal_background_and_palette() {
             "RGB on {:?}",
             cell.symbol()
         );
+    }
+}
+
+/// The director's replies sit on the slot 0/7 band; mail and the owner's text
+/// keep the terminal's background, and selecting a worker drops the band.
+#[test]
+fn a_directors_replies_are_banded_and_its_mail_collapses() {
+    use demi_protocol::acp::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
+    use demi_protocol::event::TranscriptEntry;
+    use demi_protocol::ids::Timestamp;
+    use demi_render::acp;
+    let chunk = |s: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(s)));
+    let entries = [
+        SessionUpdate::UserMessageChunk(chunk("Fix the flaky tests.")),
+        SessionUpdate::AgentMessageChunk(chunk("Dispatching **flaky** now.")),
+        SessionUpdate::UserMessageChunk(chunk(
+            "<agent-result id=\"01JW\" name=\"flaky\" turn=\"3\" status=\"done\">\n## Report\n\nFixed the race.\n</agent-result>",
+        )),
+        SessionUpdate::AgentMessageChunk(chunk("flaky fixed the race.")),
+    ];
+    let items = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, update)| {
+            acp::item(
+                i as u64,
+                0,
+                &TranscriptEntry {
+                    at: Timestamp(1),
+                    update,
+                },
+            )
+        })
+        .collect();
+    let running = json!({"state":"running"});
+    let mut app = App {
+        agents: vec![
+            agent(
+                "director",
+                running.clone(),
+                "idle",
+                json!({"role":"director"}),
+            ),
+            agent("w2", running, "idle", json!({})),
+        ],
+        selected: Some("director".into()),
+        transcript_agent: Some("director".into()),
+        connected: true,
+        transcript: TranscriptView::new(items),
+        ..App::default()
+    };
+    let width = 100;
+    let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let text = screen(&mut app, width, 20);
+    let rows: Vec<&str> = text.lines().collect();
+    let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+    let mail = row("› flaky · done · turn 3 — Report");
+    assert!(!text.contains("Fixed the race"), "{text}");
+    let buffer = terminal.backend().buffer().clone();
+    let at = |y: usize, needle: &str| {
+        let x = rows[y][..rows[y].find(needle).unwrap()].chars().count() as u16;
+        buffer[(x, y as u16)].clone()
+    };
+    for reply in ["Dispatching", "flaky fixed"] {
+        let cell = at(row(reply), reply);
+        assert_eq!((cell.bg, cell.fg), (Color::Black, Color::Gray), "{reply}");
+    }
+    assert_eq!(at(row("› Fix"), "Fix").bg, Color::Reset);
+    assert_eq!(at(mail, "flaky").bg, Color::Reset);
+
+    app.transcript_agent = Some("w2".into());
+    terminal.draw(|f| app.draw(f)).unwrap();
+    for cell in terminal.backend().buffer().content() {
+        assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
     }
 }
 

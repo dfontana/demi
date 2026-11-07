@@ -13,7 +13,7 @@ use demi_render::{
     model::{ItemBody, ToolOut},
 };
 use ratatui::{
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
     text::Line,
 };
 use serde_json::json;
@@ -648,6 +648,23 @@ fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
         user(message),
         user("my **own** <b>text</b>"),
     ]);
+    // Mail is one collapsed row each, like a tool; the owner's text is not mail.
+    let rows = view.layout(80).to_vec();
+    assert_eq!(rows.len(), 3, "{}", plain(&rows));
+    let text = plain(&rows);
+    assert!(
+        text.starts_with("› a · done · turn 1 — Done ok. (+1 more)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("› scout & co · message — Please look."),
+        "{text}"
+    );
+    assert!(!text.contains("01JZMSG"), "{text}");
+    assert_eq!(view.hit(0), Some(Hit::Tool(0)));
+    assert_eq!(view.hit(2), Some(Hit::Item(2)));
+    view.toggle(0);
+    view.toggle(1);
     let rows = view.layout(80).to_vec();
     let text = plain(&rows);
     assert!(text.starts_with("› a · done · turn 1"), "{text}");
@@ -671,6 +688,7 @@ fn an_escaped_closing_tag_in_an_agent_message_body_stays_inside_the_envelope() {
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::UserMessageChunk(
         ContentChunk::new(ContentBlock::Text(TextContent::new(message))),
     ))]);
+    view.toggle(0);
     let rows = view.layout(80).to_vec();
     let text = plain(&rows);
     assert!(text.starts_with("› impl · message · 01JZMSG"), "{text}");
@@ -704,4 +722,89 @@ fn an_unclosed_attribute_quote_does_not_swallow_the_following_paragraphs() {
     assert!(text.contains("<div title=\"unclosed>"), "{text}");
     assert!(bold(&rows, "Visible"), "{rows:?}");
     assert!(text.contains("item"), "{text}");
+}
+
+/// A director's replies sit on a full-width band; mail, the owner's text and tool rows
+/// don't, and `,`/`.` step onto mail rows like tool rows.
+#[test]
+fn a_tinted_view_bands_the_agents_replies_only() {
+    let reply = |s: &str| {
+        entry(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(s)),
+        )))
+    };
+    let user = |s: &str| {
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(s)),
+        )))
+    };
+    let mail = "<agent-result id=\"w1\" name=\"scout\" turn=\"2\" status=\"done\">\n**Complete**\n</agent-result>";
+    let mut view = TranscriptView::from_entries(&[
+        user("plain owner text"),
+        user(mail),
+        reply("First **para**.\n\n```rust\nfn x() {}\n```"),
+    ]);
+    view.layout(40);
+    view.set_tint(Some(Style::new().bg(Color::Black).fg(Color::Gray)));
+    let rows = view.layout(40).to_vec();
+    let banded = |l: &Line<'_>| l.style.bg == Some(Color::Black);
+    assert!(!banded(&rows[0]) && !banded(&rows[1]), "{rows:?}");
+    assert!(rows.len() > 3, "{}", plain(&rows));
+    for row in &rows[2..] {
+        assert!(banded(row), "{row:?}");
+        assert_eq!(row.width(), 40, "{row:?}");
+    }
+    view.focus_step(true, 10);
+    assert_eq!(view.focused, Some(1));
+    view.set_tint(None);
+    assert!(!view.layout(40).iter().any(banded));
+}
+
+/// A worker's question and a failed result collapse like other mail: the question's
+/// text, the failure in red with its error line; narrow panes still show the row.
+#[test]
+fn requests_and_failed_results_collapse_to_their_point() {
+    let user = |s: &str| {
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(s)),
+        )))
+    };
+    let request = "<agent-request id=\"01JREQ\" agent=\"asker\">\n{\n  \"elicitation\": {\n    \"message\": \"Which database?\\nPick one.\",\n    \"mode\": \"form\"\n  }\n}\nanswer with: answer {\"request_id\":\"01JREQ\",\"answer\":<value>}\n</agent-request>";
+    let failed = "<agent-result id=\"01JW\" name=\"impl\" turn=\"1\" status=\"rate_limited\">\npartial\n\nerror: rate limit exceeded\n</agent-result>";
+    let mut view = TranscriptView::from_entries(&[user(request), user(failed)]);
+    let rows = view.layout(80).to_vec();
+    let text = plain(&rows);
+    assert_eq!(
+        text,
+        "› asker · question — Which database?\n› impl · rate_limited · turn 1 — error: rate limit exceeded"
+    );
+    let red = |row: &Line<'_>, needle: &str| {
+        row.spans
+            .iter()
+            .filter(|s| s.style.fg == Some(Color::Red))
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+            .contains(needle)
+    };
+    assert!(
+        red(&rows[1], "rate_limited") && red(&rows[1], "error: rate"),
+        "{rows:?}"
+    );
+    assert!(!red(&rows[0], "question"), "{rows:?}");
+
+    view.toggle(0);
+    let text = plain(view.layout(80));
+    assert!(text.contains("› asker · question · 01JREQ"), "{text}");
+    assert!(text.contains("\"message\": \"Which database?"), "{text}");
+    assert!(
+        text.contains("answer with: answer {\"request_id\""),
+        "{text}"
+    );
+    assert!(!text.contains("<agent-request"), "{text}");
+
+    for width in 1..=3 {
+        let rows = view.layout(width).to_vec();
+        assert!(rows.len() >= 2, "width {width}: {rows:?}");
+        assert!(rows.iter().all(|r| r.width() <= width && r.width() > 0));
+    }
 }
