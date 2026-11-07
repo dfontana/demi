@@ -17,6 +17,11 @@ fn director(c: &mut Client, _w: &World) -> String {
         .to_owned();
     c.idle(&id);
     c.ok("agents.send", json!({"id":id, "text":"seed director"}));
+    // The prompt receipt precedes agent_start: idle alone can still describe
+    // the state before the seed turn, racing the next compact/send.
+    assert!(wait(|| c.messages(&id).iter().any(|(kind, text)| {
+        kind == "agent_message_chunk" && text == "ok: seed director"
+    })));
     c.idle(&id);
     id
 }

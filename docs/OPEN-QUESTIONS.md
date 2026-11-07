@@ -7,3 +7,4 @@ Once answered, a question leaves this file. Its answer goes where it applies: be
 ## Open
 
 - **Q45 · M2 exit.** M2 exits when you adopt the director workflow for daily work. You have worked through a director on Demi itself since 2026-11-04. Call M2 done, or name what's missing? M2-14 step 8 (desktop notification) was never run.
+- **Q46 · Running status on a send's receipt.** Today a send to an idle agent returns when Pi accepts the prompt, but the row stays `idle` until Pi's `agent_start` a moment later. The TUI spinner and `demi ls` lag slightly, and about ten tests that wait for an idle row are latently load-sensitive (none fails today). The Pi codec could report `thinking` as soon as Pi's receipt says `started`, which changes the event stream agents and the TUI see. Make that change, or leave it?

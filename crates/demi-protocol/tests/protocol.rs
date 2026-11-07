@@ -20,9 +20,25 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(wire: Value) 
     value
 }
 
+/// A file in this checkout, refusing a test binary built from another one.
+/// Cargo's freshness check is relative to the package and by mtime, so jj
+/// workspaces sharing a `CARGO_TARGET_DIR` can run each other's binaries; the
+/// snapshots would then compare another checkout's files.
+fn checkout_file(relative: &str) -> std::path::PathBuf {
+    let built = env!("CARGO_MANIFEST_DIR");
+    if let Some(running) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        assert!(
+            Path::new(&running) == Path::new(built),
+            "this test binary was built from {built}, not {}: another checkout shares this CARGO_TARGET_DIR; use a separate one",
+            Path::new(&running).display()
+        );
+    }
+    Path::new(built).join(relative)
+}
+
 #[test]
 fn schema_snapshot_is_current() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/demi-protocol.schema.json");
+    let path = checkout_file("../../schema/demi-protocol.schema.json");
     let fresh = schema::json();
     if std::env::var_os("DEMI_UPDATE_SCHEMA").is_some() {
         std::fs::write(&path, &fresh).unwrap();
@@ -37,7 +53,7 @@ fn schema_snapshot_is_current() {
 /// `bridge/src/protocol.ts` is generated from the schema (`demi_protocol::ts`).
 #[test]
 fn typescript_snapshot_is_current() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/src/protocol.ts");
+    let path = checkout_file("../../bridge/src/protocol.ts");
     let fresh = demi_protocol::ts::typescript();
     if std::env::var_os("DEMI_UPDATE_SCHEMA").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

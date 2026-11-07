@@ -48,6 +48,8 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 const RESTORED_STOP: Duration = Duration::from_secs(1);
 /// How long a lost connection to a live shim is retried.
 const RECONNECT: Duration = Duration::from_secs(5);
+/// How long an acknowledged shim gets to exit and release the session lock.
+const SHIM_EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Idle state and delivery blockers are rechecked at a low rate while a
 /// worker is otherwise idle; the timer itself remains a monotonic deadline.
 const AUTO_PARK_RECHECK: Duration = Duration::from_secs(5);
@@ -2324,7 +2326,12 @@ impl Actor {
     /// message (DESIGN §4 Resume); nothing is replayed.
     async fn resume(&mut self) -> Result<()> {
         if self.conn.is_some() {
-            return Err("the agent is running".into());
+            // A rate-limit stop shows `stopped` before Pi has exited.
+            return Err(if self.stopping.is_some() {
+                "the agent is stopping".into()
+            } else {
+                "the agent is running".into()
+            });
         }
         let rec = self.record()?;
         if matches!(
@@ -3305,7 +3312,15 @@ impl Actor {
         if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
             eprintln!("demid: {}: {e}", self.id);
         }
-        self.req(json!({"op": "ack_exit"}), None).await;
+        if self.req(json!({"op": "ack_exit"}), None).await {
+            // The shim exits on the ack. Wait for it to release the session
+            // lock, so an immediate resume or send never finds the old writer.
+            let dir = self.d.cfg.paths.agent_dir(&self.id);
+            let deadline = Instant::now() + SHIM_EXIT_GRACE;
+            while shim::alive(&dir) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         self.conn = None;
         self.pending.clear();
         self.fail_controls("Pi exited before replying");

@@ -421,31 +421,43 @@ fn limits_concurrent_dispatch_and_resume_share_one_admission_gate() {
                 if n == 0 {
                     c.ok("agents.resume", json!({"id":parked}));
                 } else {
-                    c.spawn(&cwd, "concurrent");
+                    c.spawn(&cwd, &busy());
                 }
             });
         }
     });
-    let rows = c.ok("agents.list", json!({}));
-    assert_eq!(
-        rows.as_array()
-            .unwrap()
+    // Only a launch or a turn holds a slot (§11). The spawns stay mid-turn;
+    // the resumed agent has no prompt, so once idle it frees its slot for one
+    // more spawn. Never more than two hold slots, and the gate refills to two.
+    let state = |r: &Value| {
+        r["lifecycle"]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut last = Value::Null;
+    let settled = wait(|| {
+        last = c.ok("agents.list", json!({}));
+        let rows = last.as_array().unwrap();
+        let holders = rows
             .iter()
-            .filter(|r| matches!(
-                r["lifecycle"]["state"].as_str(),
-                Some("starting" | "running")
-            ))
-            .count(),
-        2
-    );
-    assert_eq!(
-        rows.as_array()
-            .unwrap()
+            .filter(|r| {
+                state(r) == "starting"
+                    || state(r) == "running"
+                        && !matches!(
+                            r["status"].as_str(),
+                            Some("idle" | "error" | "rate_limited")
+                        )
+            })
+            .count();
+        assert!(holders <= 2, "over-admitted: {last}");
+        let queued = rows.iter().filter(|r| state(r) == "queued").count();
+        let resumed_idle = rows
             .iter()
-            .filter(|r| r["lifecycle"]["state"] == "queued")
-            .count(),
-        7
-    );
+            .any(|r| r["id"] == parked.as_str() && state(r) == "running" && r["status"] == "idle");
+        holders == 2 && queued == if resumed_idle { 6 } else { 7 }
+    });
+    assert!(settled, "{last}");
 }
 
 #[test]
@@ -1103,8 +1115,25 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             .unwrap();
         assert_eq!(user["update"]["_meta"]["demi"]["origin"], "human");
         fs::write(&script, "{\"reply\":\"continued\"}\n").unwrap();
+        // The row reads `stopped` from the rate limit on, while Pi is still
+        // exiting; until it has, resume and send refuse as "stopping".
+        let after_stop = |client: &mut Client, method: &str, params: Value| {
+            let mut last = Value::Null;
+            let ok = wait(|| match client.call(method, params.clone()) {
+                Ok(v) => {
+                    last = v;
+                    true
+                }
+                Err(e) => {
+                    assert_eq!(e["message"], "the agent is stopping", "{method}");
+                    false
+                }
+            });
+            assert!(ok, "{method} kept refusing");
+            last
+        };
         if action == "resume" {
-            c.ok("agents.resume", json!({"id":limited}));
+            after_stop(&mut c, "agents.resume", json!({"id":limited}));
         } else {
             // The director reaches any agent; a worker only its parent and
             // descendants.
@@ -1114,7 +1143,8 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
                 .to_owned();
             let mut caller = w.agent_client(&director);
             assert_eq!(
-                caller.ok(
+                after_stop(
+                    &mut caller,
                     "agents.send",
                     json!({"id":limited,"text":"continue after limit","origin":"human"})
                 ),
@@ -1288,10 +1318,11 @@ fn a_busy_director_is_not_replaced_or_duplicated() {
         "agents.send",
         json!({"id":director, "text":ask("select", json!({}))}),
     );
-    let waiting = client.until(&director, "director question", |row| {
-        row["openRequests"] == 1
+    // The request and the `waiting_input` status are separate events, so a
+    // row read between them shows the question with the previous status.
+    client.until(&director, "director question", |row| {
+        row["openRequests"] == 1 && row["status"] == "waiting_input"
     });
-    assert_eq!(waiting["status"], "waiting_input");
     let refused = client.call("director.new", json!({})).unwrap_err();
     assert!(
         refused["message"]
@@ -2286,6 +2317,12 @@ fn park_then_send_relaunches_on_the_same_session() {
         c.ok("agents.send", json!({"id": id, "text": "two"})),
         "relaunched"
     );
+    // A send returns at Pi's receipt, before its turn starts; the row is
+    // still idle until then. Wait for the reply, not an idle row.
+    assert!(wait(|| {
+        c.messages(&id)
+            .contains(&("agent_message_chunk".into(), "ok: two".into()))
+    }));
     c.idle(&id);
     let msgs = c.messages(&id);
     for want in ["ok: one", "ok: two"] {

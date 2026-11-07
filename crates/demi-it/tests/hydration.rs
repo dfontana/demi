@@ -228,6 +228,10 @@ impl Client {
     }
     fn send(&mut self, id: &str, text: &str) {
         self.call("agents.send", json!({"id":id,"text":text}));
+        // A send to an idle/relaunched agent returns before agent_start;
+        // wait for this fake's reply before accepting another idle row.
+        let reply = format!("ok: {text}");
+        wait(|| texts(&self.entries(id)).contains(&reply));
         self.idle(id);
     }
 }

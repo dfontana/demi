@@ -31,7 +31,7 @@ Make reviewing and landing agent work comfortable from Demi. Conflict surfacing 
 - **Config files**: one TOML keymap, Demi's theme file with optional Pi theme import.
 - **Clipboard**: OSC 52 copy (arboard can lose the clipboard on Linux without a manager).
 - **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Unverified: terminal text selection while Demi captures the mouse.
-- **Engineering debt**: `nonzero_exit_across_restart…` is flaky (resume races the old shim's lock; about 3 in 10 isolated runs fail); a few PTY and daemon tests fail under heavy load (STATUS › Known limits).
+- **Engineering debt**: tests that send and then wait for an idle row can pass early: a send returns at Pi's receipt and the row stays idle until `agent_start` (STATUS › Known limits; Q46). An attached-restart test's reported ConnectionReset is still unexplained (STATUS › Validation).
 
 What Demi won't do is in [SCOPE](SCOPE.md).
 

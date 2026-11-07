@@ -113,9 +113,59 @@ impl Drop for World {
     }
 }
 
+/// A Python model of the PTY screen for the drivers below: ratatui writes
+/// only changed cells, so a byte search can miss text that is on screen.
+/// It models a 28x110 terminal unless told otherwise, and needs `codecs` and
+/// `re` imported.
+macro_rules! pty_screen {
+    () => {
+        r#"
+# Ratatui writes only changed cells, so text checks need a screen model:
+# cursor moves, clears and the alternate screen; styles are ignored.
+CSI = re.compile(r'\x1b\[([0-?]*)([ -/]*)([@-~])')
+class Screen:
+    def __init__(s, rows=28, cols=110):
+        s.rows, s.cols = rows, cols
+        s.decoder, s.tail = codecs.getincrementaldecoder('utf-8')('replace'), ''
+        s.clear()
+    def clear(s):
+        s.grid, s.r, s.c = [[' ']*s.cols for _ in range(s.rows)], 0, 0
+    def feed(s, data):
+        t, s.tail, i = s.tail + s.decoder.decode(bytes(data)), '', 0
+        while i < len(t):
+            ch = t[i]
+            if ch == '\x1b':
+                m = CSI.match(t, i)
+                if m:
+                    p, final = m.group(1), m.group(3)
+                    if final == 'H' and not p.startswith('?'):
+                        row, col = (p.split(';') + ['', ''])[:2]
+                        s.r, s.c = int(row or 1)-1, int(col or 1)-1
+                    elif (final == 'J' and p in ('2', '3')) or (p == '?1049' and final in 'hl'):
+                        s.clear()
+                    i = m.end()
+                    continue
+                if i+1 == len(t) or t[i+1] == '[':
+                    s.tail = t[i:]
+                    break
+                i += 2
+                continue
+            if ch == '\r': s.c = 0
+            elif ch == '\n': s.r = min(s.r+1, s.rows-1)
+            elif ch >= ' ':
+                if s.r < s.rows and s.c < s.cols: s.grid[s.r][s.c] = ch
+                s.c += 1
+            i += 1
+    def text(s):
+        return '\n'.join(''.join(row) for row in s.grid)
+"#
+    };
+}
+
 // These adversarial PTYs use only a disposable Unix socket, never a real
 // daemon/harness. The peer deliberately accepts requests without replying.
-const ADVERSARIAL_PTY: &str = r#"
+const ADVERSARIAL_PTY: &str = concat!(
+    r#"
 import codecs, fcntl, json, os, pathlib, pty, re, select, shlex, signal, socket, struct, sys, termios, threading, time
 binary, mode = os.environ['DEMI_BIN'], os.environ['PTY_CASE']
 root = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
@@ -243,44 +293,9 @@ if mode == 'backspace':
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,0,0))
-# Ratatui writes only changed cells, so text checks need a screen model:
-# cursor moves, clears and the alternate screen; styles are ignored.
-CSI = re.compile(r'\x1b\[([0-?]*)([ -/]*)([@-~])')
-class Screen:
-    def __init__(s):
-        s.decoder, s.tail = codecs.getincrementaldecoder('utf-8')('replace'), ''
-        s.clear()
-    def clear(s):
-        s.grid, s.r, s.c = [[' ']*110 for _ in range(28)], 0, 0
-    def feed(s, data):
-        t, s.tail, i = s.tail + s.decoder.decode(bytes(data)), '', 0
-        while i < len(t):
-            ch = t[i]
-            if ch == '\x1b':
-                m = CSI.match(t, i)
-                if m:
-                    p, final = m.group(1), m.group(3)
-                    if final == 'H' and not p.startswith('?'):
-                        row, col = (p.split(';') + ['', ''])[:2]
-                        s.r, s.c = int(row or 1)-1, int(col or 1)-1
-                    elif (final == 'J' and p in ('2', '3')) or (p == '?1049' and final in 'hl'):
-                        s.clear()
-                    i = m.end()
-                    continue
-                if i+1 == len(t) or t[i+1] == '[':
-                    s.tail = t[i:]
-                    break
-                i += 2
-                continue
-            if ch == '\r': s.c = 0
-            elif ch == '\n': s.r = min(s.r+1, 27)
-            elif ch >= ' ':
-                if s.r < 28 and s.c < 110: s.grid[s.r][s.c] = ch
-                s.c += 1
-            i += 1
-    def text(s):
-        return '\n'.join(''.join(row) for row in s.grid)
-screen = Screen()
+"#,
+    pty_screen!(),
+    r#"screen = Screen()
 def shown(text): return text in screen.text()
 buf, status = bytearray(), None
 def collect(duration=.15):
@@ -428,6 +443,9 @@ try:
             key(b'\r')
             wait_for(lambda: len(sent)==2)
             assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
+            # The accepted send clears the draft and puts the input back in
+            # Insert; an Esc sent before that completion would be undone.
+            wait_for(lambda: not shown('original new draft'))
             quit_ui()
         elif mode == 'spinner':
             # Inspect the actual footer, not old bytes or the tree's activity
@@ -645,7 +663,8 @@ finally:
         except OSError: pass
         c.close()
     listener.close(); os.close(fd)
-"#;
+"#
+);
 
 fn adversarial_pty(case: &str) {
     let tmp = tempfile::tempdir().unwrap();
@@ -820,13 +839,18 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
         "unexpected baseline: {jj_before}"
     );
 
-    let driver = r#"
-import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+    let driver = concat!(
+        r#"
+import codecs, fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 binary = os.environ['DEMI_BIN']
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(binary, [binary], os.environ.copy())
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 100, 0, 0))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 110, 0, 0))
+"#,
+        pty_screen!(),
+        r#"
+screen = Screen()
 buf = bytearray()
 def collect(until, timeout):
     deadline = time.monotonic() + timeout
@@ -840,6 +864,7 @@ def collect(until, timeout):
             if not data:
                 return False
             buf.extend(data)
+            screen.feed(data)
             if until in buf:
                 return True
     return False
@@ -869,6 +894,16 @@ until_cli(['inbox'], lambda out: out.strip() == '')
 os.write(fd, esc + b'j' + b'i' + b'message from pty\r')
 # The send must land before q, which would drop a still-queued request.
 until_cli(['show', 'w1'], lambda out: 'message from pty' in out)
+# Its completion clears the draft and puts the input back in Insert; an
+# Esc sent before the TUI handled it would be undone.
+deadline = time.monotonic() + 10
+while 'Message accepted' not in screen.text():
+    if time.monotonic() >= deadline:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        print('TUI did not report the send accepted', file=sys.stderr)
+        sys.exit(2)
+    collect(b'__never__', 0.1)
 os.write(fd, esc + esc + b'q')
 deadline = time.monotonic() + 8
 status = None
@@ -901,7 +936,8 @@ if status is None or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
 if b'\x1b[?1049l' not in buf:
     print('alternate screen was not restored', file=sys.stderr)
     sys.exit(5)
-"#;
+"#
+    );
     let out = world
         .cmd("python3")
         .current_dir(&workspace)
@@ -946,13 +982,18 @@ if b'\x1b[?1049l' not in buf:
 #[test]
 fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_history() {
     let world = World::new();
-    let driver = r#"
-import fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+    let driver = concat!(
+        r#"
+import codecs, fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 binary = os.environ['DEMI_BIN']
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(binary, [binary], os.environ.copy())
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 140, 0, 0))
+"#,
+        pty_screen!(),
+        r#"
+screen = Screen(28, 140)
 output = bytearray()
 ansi = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
 def plain(): return ansi.sub(b'', bytes(output))
@@ -963,12 +1004,13 @@ def pump(timeout=.05):
         except OSError: return
         if not data: return
         output.extend(data)
+        screen.feed(data)
 def fail(why):
     try: os.kill(pid, signal.SIGKILL)
     except ProcessLookupError: pass
     try: os.waitpid(pid, 0)
     except ChildProcessError: pass
-    raise AssertionError(why + '\n' + plain().decode('utf-8', 'replace'))
+    raise AssertionError(why + '\n' + screen.text())
 def wait_director(timeout=12):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -990,8 +1032,14 @@ wait_director()
 # must be the global director, not a worker or an empty TUI.
 os.write(fd, b'i' + b'fake:{"reply":"director reply"}' + b'\r')
 wait_reply()
-# Leave the editor and return to the tree before quitting.
-os.write(fd, b'\x1b[27u\x1b[27u\tq')
+# The send's completion clears the draft and puts the input back in Insert;
+# an Esc sent before the TUI handled it would be undone.
+end = time.monotonic() + 10
+while 'Message accepted' not in screen.text():
+    if time.monotonic() >= end: fail('TUI did not report the send accepted')
+    pump(.1)
+# Esc to Normal, Esc to the tree, then quit.
+os.write(fd, b'\x1b[27u\x1b[27uq')
 end = time.monotonic() + 8
 while time.monotonic() < end:
     got, status = os.waitpid(pid, os.WNOHANG)
@@ -1008,7 +1056,8 @@ except ProcessLookupError: pass
 try: os.waitpid(pid, 0)
 except ChildProcessError: pass
 fail('TUI did not exit after q')
-"#;
+"#
+    );
     let out = world
         .cmd("python3")
         .arg("-c")
@@ -1209,10 +1258,13 @@ except Exception:
     os.waitpid(pid, 0)
     raise
 "#;
+    // The draft must reach demid while the second compaction runs; under
+    // load, typing it can outlast the default 500 ms compaction.
     let output = world
         .cmd("python3")
         .args(["-c", driver])
         .env("DEMI_BIN", BIN)
+        .env("DEMI_FAKE_COMPACT_DELAY_MS", "3000")
         .output()
         .expect("Python standard-library PTY required");
     assert!(
