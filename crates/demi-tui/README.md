@@ -56,19 +56,20 @@ it is attached`), or how many of a Resume all were refused and why.
   changes and reconnects reset to the newest page. Paging runs on the worker;
   finished-launch query cost still grows with the size of a launch reduced
   (DESIGN §5), and an in-flight page can delay other worker RPCs.
-- Transcript entries are rendered without extra blank separator rows. Thinking
-  appears as a one-line expandable row alongside tools, and so does mail (a
+- One blank row parts prose (messages, replies, mail) from each run of tool
+  and thinking rows, which sit two columns in; there are no other separator
+  rows. Thinking appears as a one-line expandable row alongside tools, and so
+  does mail (a
   user turn made only of pushed results, agent messages or requests); Enter
   or a click expands any of them. `,`/`.` move between expandable rows. Tree rows show live
   activity (or lifecycle when not live), context percentage and cost when
   available, open-question count, and naturally sorted names. A new open
   question emits terminal BEL once (not suppressed for the selected agent);
   questions present at startup do not ring.
-- Transcript and tree styling leave the terminal background at its default,
-  except a director's own replies, which sit on an ANSI slot 0/7 band. Code
-  highlighting uses ANSI palette colors rather than fixed RGB. Deterministic
-  `TestBackend` regressions check a worker screen for no explicit backgrounds
-  or RGB foregrounds, and the director band; it does not prove contrast with every custom palette or
+- Transcript and tree styling leave the terminal background at its default.
+  Code highlighting uses ANSI palette colors rather than fixed RGB.
+  Deterministic `TestBackend` regressions check worker and director screens
+  for no explicit backgrounds or RGB foregrounds; they do not prove contrast with every custom palette or
   stand in for the real-Mac/light-terminal dogfood check. Desktop notifications
   and kitty title badges are not implemented.
 - The input is the Helix-behaviour `demi-editor`. Bracketed paste is literal

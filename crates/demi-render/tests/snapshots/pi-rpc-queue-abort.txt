@@ -7,13 +7,17 @@ F1
 P2
 › Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one
   word: done.
-bash ✓ sleep 8; echo slept → slept
+
+  bash ✓ sleep 8; echo slept  slept
 · pi rejected prompt: Agent is already processing. Specify streamingBehavior
 ('steer' or 'followUp') to queue the message.
+
 › Reply: X
 X
 › Steer: after the tool finishes, also say S2.
-bash ✓ sleep 8; echo slept → slept
+
+  bash ✓ sleep 8; echo slept  slept
+
 S2
 › Queued follow-up via prompt: reply with exactly: F2
 F2
@@ -21,7 +25,10 @@ F2
 F3
 › Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one
   word: done.
-bash ✗ sleep 8; echo slept → Command aborted
+
+  bash ✗ sleep 8; echo slept  Command aborted
+
 › Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one
   word: done.
-bash ✗ sleep 8; echo slept → Command aborted
+
+  bash ✗ sleep 8; echo slept  Command aborted

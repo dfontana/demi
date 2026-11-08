@@ -13,7 +13,7 @@ use demi_render::{
     model::{ItemBody, ToolOut},
 };
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier},
     text::Line,
 };
 use serde_json::json;
@@ -222,7 +222,7 @@ fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expans
     .raw_output(json!({"details":{"row":{"name":"WRONG","model":"WRONG"}}}));
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(call.clone()))]);
     let collapsed = plain(view.layout(120));
-    assert_eq!(collapsed, "dispatch ✓ scout · gpt-6-luna · max");
+    assert_eq!(collapsed, "  dispatch ✓ scout · gpt-6-luna · max");
     assert!(!collapsed.contains("starting"));
     view.toggle(0);
     assert!(plain(view.layout(120)).contains(raw.lines().last().unwrap()));
@@ -453,15 +453,15 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
     let envelope = "<agent-result id=\"w1\" name=\"scout\" turn=\"2\" status=\"done\">\n**Complete**\n</agent-result>";
     assert_eq!(
         summary("wait", envelope),
-        "wait ✓  → scout · done · turn 2 — Complete"
+        "  wait ✓ scout · done · turn 2 — Complete"
     );
     assert_eq!(
         summary("wait", "\n```rust\n\nfn main() {}\n```\nlater"),
-        "wait ✓  → fn main() {}"
+        "  wait ✓ fn main() {}"
     );
     assert_eq!(
         summary("wait", "---\n\n| a | b |\n|---|---|\n| 1 | 2 |"),
-        "wait ✓  → a b"
+        "  wait ✓ a b"
     );
 
     // A long highlighted tail used to be rendered whole for one collapsed row.
@@ -469,12 +469,12 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
     let long = format!("**Done** with the change\n\n```rust\n{code}```\n");
     assert!(long.len() > 70_000);
     let started = std::time::Instant::now();
-    assert_eq!(summary("result", &long), "result ✓  → Done with the change");
+    assert_eq!(summary("result", &long), "  result ✓ Done with the change");
     let mut thinking = TranscriptView::from_entries(&[entry(SessionUpdate::AgentThoughtChunk(
         ContentChunk::new(ContentBlock::Text(TextContent::new(long.as_str()))),
     ))]);
     let header = plain(thinking.layout(200));
-    assert_eq!(header, "Done with the change");
+    assert_eq!(header, "  Done with the change");
     let elapsed = started.elapsed();
     assert!(elapsed.as_millis() < 300, "{elapsed:?}");
 }
@@ -528,7 +528,7 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
     );
     let tool_row = rows
         .iter()
-        .position(|r| plain(std::slice::from_ref(r)).starts_with("wait"))
+        .position(|r| plain(std::slice::from_ref(r)).starts_with("  wait"))
         .unwrap();
     let thinking_row = rows
         .iter()
@@ -710,9 +710,9 @@ fn collapsed_result_rows_lead_with_name_and_status_not_the_id() {
     )))]);
     assert_eq!(
         plain(view.layout(200)),
-        "wait ✓  → scout · done · turn 1 — Fixed it. (+1 more)"
+        "  wait ✓ scout · done · turn 1 — Fixed it. (+1 more)"
     );
-    assert_eq!(plain(view.layout(24)), "wait ✓  → scout · done …");
+    assert_eq!(plain(view.layout(24)), "  wait ✓ scout · done ·…");
 }
 
 #[test]
@@ -724,17 +724,18 @@ fn an_unclosed_attribute_quote_does_not_swallow_the_following_paragraphs() {
     assert!(text.contains("item"), "{text}");
 }
 
-/// A director's replies sit on a full-width band; mail, the owner's text and tool rows
-/// don't, and `,`/`.` step onto mail rows like tool rows.
+/// Prose (the owner's text, replies, mail) and tool/thinking blocks are parted by one
+/// blank row; blocks sit two columns in, a focused block's indent unhighlighted; `,`/`.`
+/// step onto mail rows like tool rows.
 #[test]
-fn a_tinted_view_bands_the_agents_replies_only() {
-    let reply = |s: &str| {
-        entry(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+fn a_blank_row_parts_prose_from_indented_blocks() {
+    let user = |s: &str| {
+        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(s)),
         )))
     };
-    let user = |s: &str| {
-        entry(SessionUpdate::UserMessageChunk(ContentChunk::new(
+    let reply = |s: &str| {
+        entry(SessionUpdate::AgentMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(s)),
         )))
     };
@@ -742,22 +743,42 @@ fn a_tinted_view_bands_the_agents_replies_only() {
     let mut view = TranscriptView::from_entries(&[
         user("plain owner text"),
         user(mail),
-        reply("First **para**.\n\n```rust\nfn x() {}\n```"),
+        entry(SessionUpdate::ToolCall(tool(
+            "read",
+            "read src/a.rs",
+            ToolKind::Read,
+            "x\ny",
+        ))),
+        entry(SessionUpdate::ToolCall(tool(
+            "read",
+            "read src/b.rs",
+            ToolKind::Read,
+            "z",
+        ))),
+        reply("Done **reading**."),
     ]);
-    view.layout(40);
-    view.set_tint(Some(Style::new().bg(Color::Black).fg(Color::Gray)));
-    let rows = view.layout(40).to_vec();
-    let banded = |l: &Line<'_>| l.style.bg == Some(Color::Black);
-    assert!(!banded(&rows[0]) && !banded(&rows[1]), "{rows:?}");
-    assert!(rows.len() > 3, "{}", plain(&rows));
-    for row in &rows[2..] {
-        assert!(banded(row), "{row:?}");
-        assert_eq!(row.width(), 40, "{row:?}");
-    }
+    let text = plain(view.layout(40));
+    assert_eq!(
+        text,
+        "› plain owner text\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
+    );
+    assert_eq!(view.hit(2), None, "the blank row hits nothing");
+    assert_eq!(view.hit(3), Some(Hit::Tool(2)));
     view.focus_step(true, 10);
     assert_eq!(view.focused, Some(1));
-    view.set_tint(None);
-    assert!(!view.layout(40).iter().any(banded));
+    view.focus_step(true, 10);
+    let rows = view.layout(40).to_vec();
+    assert!(
+        !rows[3].spans[0]
+            .style
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+    assert!(rows[3].style.add_modifier.contains(Modifier::REVERSED));
+    assert!(!text.contains('→'), "{text}");
+    for width in 0..=6 {
+        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+    }
 }
 
 /// A worker's question and a failed result collapse like other mail: the question's

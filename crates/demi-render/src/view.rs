@@ -40,9 +40,6 @@ pub struct TranscriptView {
     /// Set when the terminal confirmed kitty graphics: images and complete
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
     pub graphics: Option<Kitty>,
-    /// The band behind the agent's own replies (a director's), so they stand
-    /// apart from the mail it receives (DESIGN §12).
-    tint: Option<Style>,
     cache: HashMap<ItemId, Rendered>,
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
@@ -61,16 +58,37 @@ struct Stamp {
     items: Vec<(ItemId, u64)>,
 }
 
-/// `lines` on a full-width band; a span's or line's own colours win.
-fn tinted(lines: Vec<Line<'static>>, width: usize, band: Style) -> Vec<Line<'static>> {
+/// Tool and thinking rows sit two columns in, so the conversation leads.
+const BLOCK_INDENT: usize = 2;
+
+/// Where an item sits in the conversation: prose (messages, mail, images) or a
+/// tool/thinking block. A blank row separates the two; notices sit between without one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Prose,
+    Block,
+    Notice,
+}
+
+fn class(body: &ItemBody) -> Class {
+    match body {
+        ItemBody::Tool(_) | ItemBody::Thinking { .. } => Class::Block,
+        ItemBody::Notice { .. } => Class::Notice,
+        _ => Class::Prose,
+    }
+}
+
+/// `lines` (rendered `indent` narrower) moved `indent` columns right; the indent never
+/// takes the line's focus highlight.
+fn indented(lines: Vec<Line<'static>>, indent: usize) -> Vec<Line<'static>> {
+    if indent == 0 {
+        return lines;
+    }
     lines
         .into_iter()
         .map(|mut l| {
-            let pad = width.saturating_sub(l.width());
-            if pad > 0 {
-                l.spans.push(Span::raw(" ".repeat(pad)));
-            }
-            l.style = band.patch(l.style);
+            let pad = Style::new().not_reversed();
+            l.spans.insert(0, Span::styled(" ".repeat(indent), pad));
             l
         })
         .collect()
@@ -82,8 +100,14 @@ fn render_item(
     expanded: bool,
     focused: bool,
     gfx: Option<&mut Gfx<'_>>,
-    tint: Option<Style>,
 ) -> Vec<Line<'static>> {
+    // Blocks render narrower, then shift right (only once there's room to).
+    let indent = if class(&item.body) == Class::Block && width > BLOCK_INDENT + 1 {
+        BLOCK_INDENT
+    } else {
+        0
+    };
+    let inner = width - indent;
     match &item.body {
         // Pushed results, agent messages and requests arrive as user prompts:
         // one collapsed row each; the owner's own text stays verbatim.
@@ -93,18 +117,16 @@ fn render_item(
             width,
             Some(2),
         ),
-        ItemBody::Assistant(md) => {
-            let lines = crate::markdown::markdown_gfx(md, width, gfx);
-            match tint {
-                Some(band) => tinted(lines, width, band),
-                None => lines,
-            }
-        }
+        ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
         ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
-        ItemBody::Thinking { text, redacted } => {
-            crate::tool::thinking_lines(text, *redacted, width, expanded, focused)
-        }
-        ItemBody::Tool(t) => crate::tool::tool_lines_gfx(t, width, expanded, focused, gfx),
+        ItemBody::Thinking { text, redacted } => indented(
+            crate::tool::thinking_lines(text, *redacted, inner, expanded, focused),
+            indent,
+        ),
+        ItemBody::Tool(t) => indented(
+            crate::tool::tool_lines_gfx(t, inner, expanded, focused, gfx),
+            indent,
+        ),
         ItemBody::Notice { level, text } => {
             let style = match level {
                 Level::Info => Style::new().dim(),
@@ -119,15 +141,6 @@ fn render_item(
 }
 
 impl TranscriptView {
-    /// Sets the replies' background band; a change re-renders every item.
-    pub fn set_tint(&mut self, tint: Option<Style>) {
-        if self.tint != tint {
-            self.tint = tint;
-            self.cache.clear();
-            self.stamp = None;
-        }
-    }
-
     pub fn new(items: Vec<Item>) -> Self {
         Self {
             items,
@@ -199,7 +212,16 @@ impl TranscriptView {
         if width == 0 {
             return &self.rows;
         }
+        let mut previous = None;
         for item in &self.items {
+            // A notice between prose and a block doesn't hide the change.
+            let here = class(&item.body);
+            if here != Class::Notice {
+                if previous.is_some_and(|before| before != here) {
+                    self.rows.push(Line::default());
+                }
+                previous = Some(here);
+            }
             let tool = matches!(
                 item.body,
                 ItemBody::Tool(_) | ItemBody::Thinking { .. } | ItemBody::Mail(_)
@@ -222,7 +244,7 @@ impl TranscriptView {
                     kitty,
                     placed: &mut images,
                 });
-                let lines = render_item(item, width, key.2, key.3, gfx.as_mut(), self.tint);
+                let lines = render_item(item, width, key.2, key.3, gfx.as_mut());
                 *entry = Rendered { key, lines, images };
             }
             self.placed.push(Placed {

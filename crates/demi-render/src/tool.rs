@@ -1,4 +1,4 @@
-//! Tool rows. Collapsed: exactly one row, `name <state> <params…> → <summary>`, truncated to
+//! Tool rows. Collapsed: exactly one row, `name <state> <params…>  <summary>`, truncated to
 //! width (params shrink first). Expanded: the row plus a kind-specific body indented 2 columns.
 use crate::graphics::Gfx;
 use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
@@ -90,7 +90,7 @@ pub fn summary(t: &Tool) -> String {
 pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
     let sum = summary(t);
     let fixed = t.name.width() + 3; // "name ✓ "
-    let sum_w = if sum.is_empty() { 0 } else { sum.width() + 3 };
+    let sum_w = if sum.is_empty() { 0 } else { sum.width() + 2 };
     // Params get what's left after name/state/summary, but at least 12 cols when present.
     let params_room = width
         .saturating_sub(fixed + sum_w)
@@ -111,7 +111,10 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
         } else {
             Style::new().dim()
         };
-        spans.push(" → ".dim());
+        // Two spaces part the params from the summary (the glyph's space suffices alone).
+        if !t.params.is_empty() {
+            spans.push("  ".into());
+        }
         spans.push(Span::styled(sum, s));
     }
     let mut l = truncate(Line::from(spans), width);

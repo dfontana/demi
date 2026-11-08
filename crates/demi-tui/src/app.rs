@@ -43,14 +43,6 @@ use crate::worker::{
     ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
 };
 
-/// The director's replies sit on a band of the theme's ANSI black (slot 0) with its
-/// white (slot 7) as text, so they stand apart from the worker mail they answer.
-/// Palettes design those two slots to contrast; on dark themes and the owner's Rosé
-/// Pine Dawn (`#575279` on `#f2e9e1`, REFERENCE › Director band) the band is a shade
-/// of the background, on a light palette with a pure black slot 0 it is a dark band
-/// with light text (DESIGN §12).
-const DIRECTOR_TINT: Style = Style::new().bg(Color::Black).fg(Color::Gray);
-
 const EVENT_POLL: Duration = Duration::from_millis(35);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
@@ -3288,12 +3280,12 @@ impl App {
         self.inbox_detail_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
             (
-                Rect::new(area.x, area.y, area.width, 2),
+                Rect::new(area.x, area.y, area.width, 1),
                 Rect::new(
                     area.x,
-                    area.y.saturating_add(2),
+                    area.y.saturating_add(1),
                     area.width,
-                    body.height.saturating_sub(2),
+                    body.height.saturating_sub(1),
                 ),
             )
         } else {
@@ -3305,7 +3297,8 @@ impl App {
             (cols[0], cols[1])
         };
         if narrow {
-            // Two compact identity/model rows precede the focused main pane.
+            // One identity row precedes the focused main pane; the agent header
+            // below it names the harness and model.
             self.switcher_rect = Rect::default();
             self.draw_narrow_header(frame, tree_area);
         } else {
@@ -3382,19 +3375,7 @@ impl App {
         }
         first.push(Span::raw(" · "));
         first.push(Span::styled("✉", self.mail_style()));
-        let first = Line::from(first);
-        let second = agent.map_or_else(
-            || Line::from("—").dim(),
-            |agent| {
-                let harness = match &agent.harness {
-                    HarnessId::Pi => "Pi".to_owned(),
-                    HarnessId::Claude => "Claude".to_owned(),
-                    HarnessId::Acp(name) => format!("ACP:{name}"),
-                };
-                Line::from(format!("{harness} · {}", model_label(agent))).dim()
-            },
-        );
-        frame.render_widget(Paragraph::new(vec![first, second]), area);
+        frame.render_widget(Paragraph::new(Line::from(first)), area);
     }
 
     fn draw_tree(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -3729,12 +3710,6 @@ impl App {
         let height = inner.height as usize;
         self.transcript.graphics = self.kitty;
         let was_at_bottom = self.transcript.scroll >= self.previous_transcript_max;
-        let director = self
-            .agents
-            .iter()
-            .find(|a| self.transcript_agent.as_ref() == Some(&a.id))
-            .is_some_and(|a| a.role == Role::Director);
-        self.transcript.set_tint(director.then_some(DIRECTOR_TINT));
         let _lines = self.transcript.layout(inner.width as usize);
         let max_scroll = self.transcript.max_scroll(height);
         if was_at_bottom {

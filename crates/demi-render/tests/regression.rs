@@ -154,12 +154,13 @@ fn terminal_buffer_rows_and_hit_map_agree_with_scroll() {
     let mut v = TranscriptView::new(fixtures::dense());
     v.layout(100);
     assert_eq!(v.hit(0), Some(Hit::Item(1)));
-    assert_eq!(v.hit(1), Some(Hit::Tool(2))); // no separator rows
-    assert_eq!(v.hit(4), Some(Hit::Tool(5)));
-    assert!(v.click(4));
+    assert_eq!(v.hit(1), None); // the row parting the prompt from the tools
+    assert_eq!(v.hit(2), Some(Hit::Tool(2)));
+    assert_eq!(v.hit(5), Some(Hit::Tool(5)));
+    assert!(v.click(5));
     v.layout(100);
-    assert_eq!(v.hit(5), Some(Hit::Tool(5))); // body hits its tool too
-    v.scroll = 4;
+    assert_eq!(v.hit(6), Some(Hit::Tool(5))); // body hits its tool too
+    v.scroll = 5;
     let rows = v.visible(4).to_vec();
     let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 4)).unwrap();
     terminal
@@ -507,7 +508,7 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
             .all(|span| !span.style.add_modifier.contains(Modifier::DIM))
     );
 
-    let title: Vec<_> = rows[1]
+    let title: Vec<_> = rows[2]
         .spans
         .iter()
         .filter(|span| span.style.fg == Some(Color::Magenta))
@@ -524,7 +525,7 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
             && !span.style.add_modifier.contains(Modifier::DIM)
     }));
     assert!(
-        rows[1]
+        rows[2]
             .spans
             .iter()
             .filter(|span| !span.content.trim().is_empty() && span.style.fg != Some(Color::Magenta))
@@ -593,20 +594,18 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
     }
 }
 
+/// The only blank rows between items part prose from a run of tool/thinking rows.
 #[test]
-fn items_stack_without_blank_separator_rows() {
+fn a_blank_row_parts_prose_from_blocks_and_nothing_else() {
     let mut v = TranscriptView::new(fixtures::dense());
     let rows = v.layout(100).to_vec();
-    assert!(rows.iter().all(|r| r.width() > 0), "{}", plain(&rows));
+    let gaps: Vec<usize> = (0..rows.len()).filter(|&y| v.hit(y).is_none()).collect();
+    assert_eq!(gaps, [1, 13], "{}", plain(&rows));
     let mut v = TranscriptView::new(fixtures::pi());
-    v.layout(80);
-    let firsts: Vec<usize> = (0..v.layout(80).len())
-        .filter(|&y| y == 0 || v.hit(y) != v.hit(y - 1))
-        .collect();
-    assert_eq!(firsts.len(), v.items.len());
-    for y in firsts.into_iter().skip(1) {
-        assert!(v.layout(80)[y - 1].width() > 0, "blank row before {y}");
-    }
+    let rows = v.layout(80).to_vec();
+    let gaps: Vec<usize> = (0..rows.len()).filter(|&y| v.hit(y).is_none()).collect();
+    assert_eq!(gaps, [1, 3, 5, 7, 9, 13], "{}", plain(&rows));
+    assert!(gaps.iter().all(|&y| rows[y].width() == 0));
 }
 
 #[test]
@@ -617,27 +616,27 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     assert_eq!(
-        rows[1],
-        "The user mentions an off-by-one. I should read the file fir…"
+        rows[2],
+        "  The user mentions an off-by-one. I should read the file f…"
     );
-    assert_eq!(rows[2], "Let me look at the file first.");
-    assert_eq!(v.hit(1), Some(Hit::Tool(2)));
+    assert_eq!(rows[4], "Let me look at the file first.");
+    assert_eq!(v.hit(2), Some(Hit::Tool(2)));
     v.focus_step(true, 30);
     assert_eq!(v.focused, Some(2));
     v.toggle_focused();
     let rows = plain(v.layout(60));
     assert!(
-        rows.contains("\n  The user mentions an off-by-one."),
+        rows.contains("\n    The user mentions an off-by-one."),
         "{rows}"
     );
     assert!(
-        rows.contains("\n  first, then edit the loop bound."),
+        rows.contains("\n    first, then edit the loop bound."),
         "{rows}"
     );
     // The body replaces the one-row gist, so the opening shows once.
     assert_eq!(rows.matches("The user mentions").count(), 1, "{rows}");
     assert_eq!(v.hit(2), Some(Hit::Tool(2)));
-    assert!(v.click(1));
+    assert!(v.click(2));
     assert!(!v.expanded.contains(&2));
     let redacted = demi_render::tool::thinking_lines("secret", true, 30, true, false);
     assert!(!plain(&redacted).contains("secret"));

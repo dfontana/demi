@@ -145,7 +145,7 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     t.graphics = Some(KITTY);
     let collapsed = t.layout(80).to_vec();
     assert_eq!(collapsed.len(), 1);
-    assert!(plain(&collapsed).contains("→ image/png 40×20"));
+    assert!(plain(&collapsed).contains("  image/png 40×20"));
     assert!(t.visible_images(10).is_empty());
     t.toggle(0);
     let expanded = t.layout(80).to_vec();
@@ -235,7 +235,7 @@ fn normalized_image_blocks_render_from_entries() {
     let text = plain(v.layout(80));
     assert_eq!(
         text,
-        "› look\n[image: image/png 1×1]\nread ✓ shot.png → image/png 1×1\n  Read image file [image/png]\n  [image: image/png 1×1]"
+        "› look\n[image: image/png 1×1]\n\n  read ✓ shot.png  image/png 1×1\n    Read image file [image/png]\n    [image: image/png 1×1]"
     );
     v.graphics = Some(KITTY);
     let rows = v.layout(80).to_vec();

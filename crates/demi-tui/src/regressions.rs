@@ -860,7 +860,7 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 
         let pane_x = if narrow { 0 } else { (width / 3).clamp(25, 42) };
         let pane_width = if narrow { width } else { width - pane_x };
-        let switcher_rows = if narrow { 2 } else { 0 };
+        let switcher_rows = if narrow { 1 } else { 0 };
         let pane_y = switcher_rows;
         let pane_height = height - 1 - switcher_rows;
         let transcript_y = pane_y + 2;
@@ -1145,18 +1145,27 @@ fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode
 }
 
 #[test]
-fn narrow_header_has_two_compact_rows_and_a_count_free_mail_indicator() {
+fn narrow_header_is_one_identity_row_over_the_agent_header_and_a_count_free_mail_indicator() {
     let mut app = app();
     let empty = screen(&mut app, 60, 18);
     assert!(
         empty.lines().next().unwrap().contains("demi · agent-a · ✉"),
         "{empty}"
     );
+    // With the transcript shown, the agent header names the harness and model
+    // once, right below.
+    app.focus = Focus::Transcript;
+    let shown = screen(&mut app, 60, 18);
     assert!(
-        empty.lines().nth(1).unwrap().contains("Pi · default model"),
-        "{empty}"
+        shown
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("agent-a Pi · default model"),
+        "{shown}"
     );
-    assert!(!empty.lines().nth(1).unwrap().contains("idle"), "{empty}");
+    assert_eq!(shown.matches("Pi · default model").count(), 1, "{shown}");
+    app.focus = Focus::Tree;
     app.requests = vec![text_request("waiting", "agent-a")];
     let waiting = screen(&mut app, 60, 18);
     assert!(waiting.lines().next().unwrap().contains("✉"), "{waiting}");
@@ -2825,8 +2834,10 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
                     assert!(cell.modifier.contains(modifier), "{cell:?}");
                 }
             }
-            let first = &buffer[(1, 0)];
+            // The gutter column, then the two-column block indent.
+            let first = &buffer[(3, 0)];
             assert_eq!(first.modifier.contains(Modifier::REVERSED), focused);
+            assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
             // Exercise the production backend too, without accessing a real terminal.
             let mut ansi = Vec::new();
             CrosstermBackend::new(&mut ansi)
@@ -2843,9 +2854,8 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
     }
 }
 
-/// A light-terminal check: the whole screen of a worker, with every kind of
-/// transcript row and the tree, keeps the terminal's own background (a
-/// director's replies are banded; see the next test). Set
+/// A light-terminal check: the whole screen, with every kind of transcript
+/// row and the tree, keeps the terminal's own background. Set
 /// `DEMI_SCREEN_DUMP=1` to print it.
 #[test]
 fn full_screen_uses_the_terminal_background_and_palette() {
@@ -2946,7 +2956,7 @@ fn full_screen_uses_the_terminal_background_and_palette() {
     for want in [
         "› Fix the off-by-one",
         "The user mentions",
-        "edit ✓ src/range.rs → +1 -1",
+        "edit ✓ src/range.rs  +1 -1",
         "- ",
         "+ ",
         "w2",
@@ -2964,10 +2974,10 @@ fn full_screen_uses_the_terminal_background_and_palette() {
     }
 }
 
-/// The director's replies sit on the slot 0/7 band; mail and the owner's text
-/// keep the terminal's background, and selecting a worker drops the band.
+/// A director's mail collapses to one row, and its screen keeps the terminal's
+/// background like a worker's.
 #[test]
-fn a_directors_replies_are_banded_and_its_mail_collapses() {
+fn a_directors_mail_collapses_and_its_screen_keeps_the_terminal_background() {
     use demi_protocol::acp::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
     use demi_protocol::event::TranscriptEntry;
     use demi_protocol::ids::Timestamp;
@@ -3020,20 +3030,10 @@ fn a_directors_replies_are_banded_and_its_mail_collapses() {
     let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
     let mail = row("› flaky · done · turn 3 — Report");
     assert!(!text.contains("Fixed the race"), "{text}");
-    let buffer = terminal.backend().buffer().clone();
-    let at = |y: usize, needle: &str| {
-        let x = rows[y][..rows[y].find(needle).unwrap()].chars().count() as u16;
-        buffer[(x, y as u16)].clone()
-    };
-    for reply in ["Dispatching", "flaky fixed"] {
-        let cell = at(row(reply), reply);
-        assert_eq!((cell.bg, cell.fg), (Color::Black, Color::Gray), "{reply}");
-    }
-    assert_eq!(at(row("› Fix"), "Fix").bg, Color::Reset);
-    assert_eq!(at(mail, "flaky").bg, Color::Reset);
-
-    app.transcript_agent = Some("w2".into());
-    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(
+        row("Dispatching") < mail && mail < row("flaky fixed"),
+        "{text}"
+    );
     for cell in terminal.backend().buffer().content() {
         assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
     }
