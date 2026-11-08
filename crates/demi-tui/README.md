@@ -56,8 +56,8 @@ it is attached`), or how many of a Resume all were refused and why.
   changes and reconnects reset to the newest page. Paging runs on the worker;
   finished-launch query cost still grows with the size of a launch reduced
   (DESIGN §5), and an in-flight page can delay other worker RPCs.
-- One blank row parts prose (messages, replies, mail) from each run of tool
-  and thinking rows, which sit two columns in; there are no other separator
+- One blank row parts prose (messages, replies) from each run of tool,
+  thinking and mail rows, which sit two columns in; there are no other separator
   rows. Thinking appears as a one-line expandable row alongside tools, and so
   does mail (a
   user turn made only of pushed results, agent messages or requests); Enter

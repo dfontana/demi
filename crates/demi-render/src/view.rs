@@ -58,11 +58,11 @@ struct Stamp {
     items: Vec<(ItemId, u64)>,
 }
 
-/// Tool and thinking rows sit two columns in, so the conversation leads.
+/// Tool, thinking and mail rows sit two columns in, so the conversation leads.
 const BLOCK_INDENT: usize = 2;
 
-/// Where an item sits in the conversation: prose (messages, mail, images) or a
-/// tool/thinking block. A blank row separates the two, and sits above and below each owner message;
+/// Where an item sits in the conversation: prose (messages, images) or a
+/// tool/thinking/mail block. A blank row separates the two, and sits above and below each owner message;
 /// notices sit between without one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -73,7 +73,7 @@ enum Class {
 
 fn class(body: &ItemBody) -> Class {
     match body {
-        ItemBody::Tool(_) | ItemBody::Thinking { .. } => Class::Block,
+        ItemBody::Tool(_) | ItemBody::Thinking { .. } | ItemBody::Mail(_) => Class::Block,
         ItemBody::Notice { .. } => Class::Notice,
         _ => Class::Prose,
     }
@@ -112,7 +112,10 @@ fn render_item(
     match &item.body {
         // Pushed results, agent messages and requests arrive as user prompts:
         // one collapsed row each; the owner's own text stays verbatim.
-        ItemBody::Mail(text) => crate::tool::mail_lines(text, width, expanded, focused, gfx),
+        ItemBody::Mail(text) => indented(
+            crate::tool::mail_lines(text, inner, expanded, focused, gfx),
+            indent,
+        ),
         // Bold in the agent name's cyan, flush left, so the owner's turns stand out.
         ItemBody::User(text) => {
             wrap_line_indent(Line::from(text.clone()).cyan().bold(), width, Some(0))

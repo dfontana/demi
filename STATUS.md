@@ -4,6 +4,8 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 ## Now (2026-11-07)
 
+- **Inter-agent mail rows** (working revision, not installed): received envelopes now share tool/thinking indentation and have no `›`; sent messages remain ordinary `send` tool rows. Focused render/TUI tests, fmt and scoped clippy pass offline on Rust 1.96.1. Next: independent review and owner visual acceptance.
+
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).
 - **M3**: `@` completion, stale-workspace handling and agent-named workspaces are built and reviewed; owner decisions Q45/Q46 and live acceptance remain (ROADMAP). Hunk, kitty tab attach and workspace shell/editor move to M6, not started.
 - **Installed**: `~/.cargo/bin/demi` is the Rust 1.96.1 release build of `ymxlywqx / 81fab97b7914` (2026-11-07; SHA256 `9b0fdab53a54…`). Owner config keeps `[launch.env] CARGO_TARGET_DIR = "{cache}/target"` and `[director] exclude_tools = ["subagent"]`, and now sets `name = "Demi"`. demid was restarted on it (2026-11-07; the director, still running, now lists as `Demi`). The director's Pi was not relaunched, so its bridge is the older one; a TUI opened before the restart still runs the old display code.

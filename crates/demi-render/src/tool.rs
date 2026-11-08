@@ -262,8 +262,8 @@ pub fn thinking_lines(
 }
 
 /// Mail (pushed results, agent messages, requests): collapsed, one
-/// `› sender · … — gist` row; expanded, every envelope's heading over its body.
-/// Too narrow to indent, it stays collapsed.
+/// `sender · … — gist` row; expanded, every envelope's heading over its body.
+/// Too narrow to show the body, it stays collapsed.
 pub(crate) fn mail_lines(
     text: &str,
     width: usize,
@@ -275,19 +275,9 @@ pub(crate) fn mail_lines(
         return Vec::new();
     }
     let mut v: Vec<Line<'static>> = if expanded && width > 2 {
-        crate::markdown::markdown_gfx(text, width - 2, gfx)
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut l)| {
-                l.spans
-                    .insert(0, Span::raw(if i == 0 { "› " } else { "  " }));
-                l
-            })
-            .collect()
+        crate::markdown::markdown_gfx(text, width, gfx)
     } else {
-        let mut gist = crate::markdown::gist(text);
-        gist.spans.insert(0, Span::raw("› "));
-        vec![truncate(gist, width)]
+        vec![truncate(crate::markdown::gist(text), width)]
     };
     if focused && let Some(first) = v.first_mut() {
         first.style = first.style.reversed();

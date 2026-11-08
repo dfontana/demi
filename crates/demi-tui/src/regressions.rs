@@ -3022,7 +3022,7 @@ fn a_directors_mail_collapses_and_its_screen_keeps_the_terminal_background() {
     let text = screen(&mut app, width, 20);
     let rows: Vec<&str> = text.lines().collect();
     let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
-    let mail = row("› flaky · done · turn 3 — Report");
+    let mail = row("  flaky · done · turn 3 — Report");
     assert!(!text.contains("Fixed the race"), "{text}");
     assert!(
         row("Dispatching") < mail && mail < row("flaky fixed"),

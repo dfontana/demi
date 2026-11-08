@@ -654,25 +654,31 @@ fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
     assert_eq!(rows.len(), 4, "{}", plain(&rows));
     let text = plain(&rows);
     assert!(
-        text.starts_with("› a · done · turn 1 — Done ok. (+1 more)"),
+        text.starts_with("  a · done · turn 1 — Done ok. (+1 more)"),
         "{text}"
     );
     assert!(
-        text.contains("› scout & co · message — Please look."),
+        text.contains("  scout & co · message — Please look."),
         "{text}"
     );
     assert!(!text.contains("01JZMSG"), "{text}");
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
+    assert_eq!(view.hit(1), Some(Hit::Tool(1)));
+    view.focus_step(true, 10);
+    view.focus_step(true, 10);
+    assert_eq!(view.focused, Some(1));
     assert_eq!(view.hit(2), None);
     assert_eq!(view.hit(3), Some(Hit::Item(2)));
+    assert_eq!(rows[3].style.fg, Some(Color::Cyan));
+    assert!(rows[3].style.add_modifier.contains(Modifier::BOLD));
     view.toggle(0);
-    view.toggle(1);
+    assert!(view.click(1), "click expands received agent mail");
     let rows = view.layout(80).to_vec();
     let text = plain(&rows);
-    assert!(text.starts_with("› a · done · turn 1"), "{text}");
+    assert!(text.starts_with("  a · done · turn 1"), "{text}");
     assert!(text.contains("  b · done · turn 1"), "{text}");
     assert!(bold(&rows, "ok") && bold(&rows, "Report"), "{rows:?}");
-    assert!(text.contains("› scout & co · message · 01JZMSG"), "{text}");
+    assert!(text.contains("  scout & co · message · 01JZMSG"), "{text}");
     assert!(bold(&rows, "look"), "{rows:?}");
     assert!(!text.contains("<agent-"), "{text}");
     assert!(text.contains("\nmy **own** <b>text</b>"), "{text}");
@@ -693,7 +699,7 @@ fn an_escaped_closing_tag_in_an_agent_message_body_stays_inside_the_envelope() {
     view.toggle(0);
     let rows = view.layout(80).to_vec();
     let text = plain(&rows);
-    assert!(text.starts_with("› impl · message · 01JZMSG"), "{text}");
+    assert!(text.starts_with("  impl · message · 01JZMSG"), "{text}");
     assert!(text.contains("</agent-message>"), "{text}");
     assert!(
         bold(&rows, "merge"),
@@ -726,7 +732,7 @@ fn an_unclosed_attribute_quote_does_not_swallow_the_following_paragraphs() {
     assert!(text.contains("item"), "{text}");
 }
 
-/// Prose (the owner's text, replies, mail) and tool/thinking blocks are parted by one
+/// Prose (the owner's text, replies) and tool/thinking/mail blocks are parted by one
 /// blank row; blocks sit two columns in, a focused block's indent unhighlighted; `,`/`.`
 /// step onto mail rows like tool rows.
 #[test]
@@ -762,22 +768,22 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
     let text = plain(view.layout(40));
     assert_eq!(
         text,
-        "plain owner text\n\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
+        "plain owner text\n\n  scout · done · turn 2 — Complete\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
     );
     assert_eq!(view.hit(1), None, "the blank rows hit nothing");
-    assert_eq!(view.hit(3), None);
-    assert_eq!(view.hit(4), Some(Hit::Tool(2)));
+    assert_eq!(view.hit(2), Some(Hit::Tool(1)));
+    assert_eq!(view.hit(3), Some(Hit::Tool(2)));
     view.focus_step(true, 10);
     assert_eq!(view.focused, Some(1));
     view.focus_step(true, 10);
     let rows = view.layout(40).to_vec();
     assert!(
-        !rows[4].spans[0]
+        !rows[3].spans[0]
             .style
             .add_modifier
             .contains(Modifier::REVERSED)
     );
-    assert!(rows[4].style.add_modifier.contains(Modifier::REVERSED));
+    assert!(rows[3].style.add_modifier.contains(Modifier::REVERSED));
     assert!(!text.contains('→'), "{text}");
     for width in 0..=6 {
         assert!(view.layout(width).iter().all(|r| r.width() <= width));
@@ -800,7 +806,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
     let text = plain(&rows);
     assert_eq!(
         text,
-        "› asker · question — Which database?\n› impl · rate_limited · turn 1 — error: rate limit exceeded"
+        "  asker · question — Which database?\n  impl · rate_limited · turn 1 — error: rate limit exceeded"
     );
     let red = |row: &Line<'_>, needle: &str| {
         row.spans
@@ -818,7 +824,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
 
     view.toggle(0);
     let text = plain(view.layout(80));
-    assert!(text.contains("› asker · question · 01JREQ"), "{text}");
+    assert!(text.contains("  asker · question · 01JREQ"), "{text}");
     assert!(text.contains("\"message\": \"Which database?"), "{text}");
     assert!(
         text.contains("answer with: answer {\"request_id\""),
@@ -829,6 +835,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
     for width in 1..=3 {
         let rows = view.layout(width).to_vec();
         assert!(rows.len() >= 2, "width {width}: {rows:?}");
-        assert!(rows.iter().all(|r| r.width() <= width && r.width() > 0));
+        assert!(rows.iter().all(|r| r.width() <= width));
+        assert!(rows.iter().any(|r| r.width() > 0));
     }
 }
