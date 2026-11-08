@@ -648,9 +648,10 @@ fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
         user(message),
         user("my **own** <b>text</b>"),
     ]);
-    // Mail is one collapsed row each, like a tool; the owner's text is not mail.
+    // Mail is one collapsed row each, like a tool; the owner's text is not mail
+    // and has a blank row above it.
     let rows = view.layout(80).to_vec();
-    assert_eq!(rows.len(), 3, "{}", plain(&rows));
+    assert_eq!(rows.len(), 4, "{}", plain(&rows));
     let text = plain(&rows);
     assert!(
         text.starts_with("› a · done · turn 1 — Done ok. (+1 more)"),
@@ -662,7 +663,8 @@ fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
     );
     assert!(!text.contains("01JZMSG"), "{text}");
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
-    assert_eq!(view.hit(2), Some(Hit::Item(2)));
+    assert_eq!(view.hit(2), None);
+    assert_eq!(view.hit(3), Some(Hit::Item(2)));
     view.toggle(0);
     view.toggle(1);
     let rows = view.layout(80).to_vec();
@@ -760,21 +762,22 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
     let text = plain(view.layout(40));
     assert_eq!(
         text,
-        "plain owner text\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
+        "plain owner text\n\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
     );
-    assert_eq!(view.hit(2), None, "the blank row hits nothing");
-    assert_eq!(view.hit(3), Some(Hit::Tool(2)));
+    assert_eq!(view.hit(1), None, "the blank rows hit nothing");
+    assert_eq!(view.hit(3), None);
+    assert_eq!(view.hit(4), Some(Hit::Tool(2)));
     view.focus_step(true, 10);
     assert_eq!(view.focused, Some(1));
     view.focus_step(true, 10);
     let rows = view.layout(40).to_vec();
     assert!(
-        !rows[3].spans[0]
+        !rows[4].spans[0]
             .style
             .add_modifier
             .contains(Modifier::REVERSED)
     );
-    assert!(rows[3].style.add_modifier.contains(Modifier::REVERSED));
+    assert!(rows[4].style.add_modifier.contains(Modifier::REVERSED));
     assert!(!text.contains('→'), "{text}");
     for width in 0..=6 {
         assert!(view.layout(width).iter().all(|r| r.width() <= width));

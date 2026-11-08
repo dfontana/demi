@@ -235,7 +235,7 @@ fn normalized_image_blocks_render_from_entries() {
     let text = plain(v.layout(80));
     assert_eq!(
         text,
-        "look\n[image: image/png 1×1]\n\n  read ✓ shot.png  image/png 1×1\n    Read image file [image/png]\n    [image: image/png 1×1]"
+        "look\n\n[image: image/png 1×1]\n\n  read ✓ shot.png  image/png 1×1\n    Read image file [image/png]\n    [image: image/png 1×1]"
     );
     v.graphics = Some(KITTY);
     let rows = v.layout(80).to_vec();

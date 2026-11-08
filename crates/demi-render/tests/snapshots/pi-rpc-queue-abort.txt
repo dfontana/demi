@@ -1,10 +1,17 @@
 Reply with exactly: P1
+
 Idle steer: reply with exactly: S1
+
 S1
+
 Idle follow-up: reply with exactly: F1
+
 F1
+
 Reply with exactly: P2
+
 P2
+
 Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one
 word: done.
 
@@ -13,16 +20,23 @@ word: done.
 ('steer' or 'followUp') to queue the message.
 
 Reply: X
+
 X
+
 Steer: after the tool finishes, also say S2.
 
   bash ✓ sleep 8; echo slept  slept
 
 S2
+
 Queued follow-up via prompt: reply with exactly: F2
+
 F2
+
 Follow-up: reply with exactly: F3
+
 F3
+
 Use the bash tool to run exactly `sleep 8; echo slept` and then reply with one
 word: done.
 

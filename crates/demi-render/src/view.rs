@@ -62,7 +62,8 @@ struct Stamp {
 const BLOCK_INDENT: usize = 2;
 
 /// Where an item sits in the conversation: prose (messages, mail, images) or a
-/// tool/thinking block. A blank row separates the two; notices sit between without one.
+/// tool/thinking block. A blank row separates the two, and sits above and below each owner message;
+/// notices sit between without one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     Prose,
@@ -212,15 +213,20 @@ impl TranscriptView {
             return &self.rows;
         }
         let mut previous = None;
+        let mut after_owner = false;
         for item in &self.items {
-            // A notice between prose and a block doesn't hide the change.
+            // A notice between prose and a block doesn't hide the change; the
+            // owner's own messages always get a blank row above and below.
             let here = class(&item.body);
+            let changed = here != Class::Notice && previous.is_some_and(|before| before != here);
+            let owner = matches!(item.body, ItemBody::User(_));
+            if changed || after_owner || owner && !self.rows.is_empty() {
+                self.rows.push(Line::default());
+            }
             if here != Class::Notice {
-                if previous.is_some_and(|before| before != here) {
-                    self.rows.push(Line::default());
-                }
                 previous = Some(here);
             }
+            after_owner = owner;
             let tool = matches!(
                 item.body,
                 ItemBody::Tool(_) | ItemBody::Thinking { .. } | ItemBody::Mail(_)
