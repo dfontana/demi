@@ -53,6 +53,20 @@ impl Query {
             .collect();
         rank(&within, &self.needle)
     }
+
+    /// Make what this query inserts independent of the agent's cwd: a
+    /// relative prefix gets `dir` in front, written `~/…` under `home`.
+    pub(crate) fn anchor(&mut self, dir: &Path, home: Option<&Path>) {
+        if self.prefix.starts_with('/') || self.prefix.starts_with("~/") {
+            return;
+        }
+        let shown = match home.and_then(|home| dir.strip_prefix(home).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => dir.display().to_string(),
+        };
+        self.base = format!("{}/", shown.trim_end_matches('/'));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +75,9 @@ pub(crate) struct Query {
     /// The directory part as typed (`~/`, `../src/`), kept on insertion.
     pub(crate) prefix: String,
     pub(crate) needle: String,
+    /// Inserted before the prefix: the director's launch directory, so a
+    /// relative path still names the right file from its own cwd.
+    pub(crate) base: String,
 }
 
 /// A candidate relative to its source; directories end in `/`.
@@ -125,6 +142,7 @@ pub(crate) fn parse_query(query: &str, cwd: &Path, home: Option<&Path>) -> Query
             source: Source::Walk(cwd.to_path_buf()),
             prefix: if scoped { dir.into() } else { String::new() },
             needle: if scoped { needle } else { query }.into(),
+            base: String::new(),
         };
     }
     let path = match (dir.strip_prefix("~/"), home) {
@@ -135,6 +153,7 @@ pub(crate) fn parse_query(query: &str, cwd: &Path, home: Option<&Path>) -> Query
         source: Source::Dir(path),
         prefix: dir.into(),
         needle: needle.into(),
+        base: String::new(),
     }
 }
 

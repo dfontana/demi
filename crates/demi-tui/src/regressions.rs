@@ -3922,6 +3922,44 @@ fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
 }
 
 #[test]
+fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    let private = root.path().join("director");
+    std::fs::create_dir_all(&private).unwrap();
+    app.agents[0].role = Role::Director;
+    app.agents[0].cwd = private;
+    app.launch_dir = Some(root.path().join("repo"));
+    app.home = Some(root.path().to_path_buf());
+
+    type_text(&mut app, "@main");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@~/repo/src/main.rs ");
+
+    // A path already anchored at home is inserted as typed.
+    type_text(&mut app, "@~/home/notes/to");
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(
+        app.editor.text(),
+        "@~/repo/src/main.rs @~/home/notes/todo.md "
+    );
+
+    // Outside home the launch directory is written absolute.
+    app.home = Some(root.path().join("home"));
+    app.editor.set_text("@deepn");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Tab));
+    let repo = root.path().join("repo");
+    assert_eq!(
+        app.editor.text(),
+        format!("@{}/src/a/b/deepname.rs ", repo.display())
+    );
+}
+
+#[test]
 fn bare_at_waits_for_a_choice_and_directories_continue() {
     let root = tempfile::tempdir().unwrap();
     let mut app = at_app(root.path());

@@ -348,10 +348,12 @@ struct App {
     /// and the entry Up/Down is showing (only while the editor still holds it).
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
-    /// `@` completion: the home `~/` means, listings by source (kept only
-    /// while the popup is open), the last ranking, and the agent and draft
-    /// revision Esc closed the popup at.
+    /// `@` completion: the home `~/` means, the directory the TUI started in
+    /// (the director's own cwd is empty, so it completes from here), listings
+    /// by source (kept only while the popup is open), the last ranking, and
+    /// the agent and draft revision Esc closed the popup at.
     home: Option<PathBuf>,
+    launch_dir: Option<PathBuf>,
     listings: HashMap<Source, Listing>,
     at_ranked: Option<(Query, Vec<Entry>)>,
     at_dismissed: Option<(Option<AgentId>, u64)>,
@@ -448,6 +450,7 @@ impl Default for App {
             history: HashMap::new(),
             history_pos: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            launch_dir: std::env::current_dir().ok(),
             listings: HashMap::new(),
             at_ranked: None,
             at_dismissed: None,
@@ -2726,7 +2729,15 @@ impl App {
             return None;
         }
         let selected = self.selected.as_ref()?;
-        let cwd = &self.agents.iter().find(|a| &a.id == selected)?.cwd;
+        let agent = self.agents.iter().find(|a| &a.id == selected)?;
+        // The director's tools resolve relative paths against its empty
+        // private cwd, so it completes from the launch directory and gets
+        // `~/` or absolute paths.
+        let launch = self
+            .launch_dir
+            .as_deref()
+            .filter(|_| agent.role == Role::Director);
+        let cwd = launch.unwrap_or(&agent.cwd);
         let text = self.editor.text();
         if text.starts_with('/') && !text.contains(char::is_whitespace) {
             return None;
@@ -2739,7 +2750,10 @@ impl App {
             return None;
         }
         let token = files::at_token(&text, self.editor.cursor_offset())?;
-        let query = files::parse_query(&token.query, cwd, self.home.as_deref());
+        let mut query = files::parse_query(&token.query, cwd, self.home.as_deref());
+        if let Some(launch) = launch {
+            query.anchor(launch, self.home.as_deref());
+        }
         Some((token, query))
     }
 
@@ -2799,7 +2813,7 @@ impl App {
             return;
         }
         let entry = &matches[self.slash_index.min(matches.len() - 1)];
-        let (text, cursor) = files::insertion(&query.prefix, entry);
+        let (text, cursor) = files::insertion(&format!("{}{}", query.base, query.prefix), entry);
         // Whitespace already after the token: consume it rather than
         // doubling it, and step past the inserted space as usual.
         let end = token.end
