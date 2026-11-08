@@ -16,16 +16,17 @@ What is built, what is next, and the backlog. Behaviour is specified in [DESIGN.
 
 ## M3 · Review (in progress)
 
-Make reviewing and landing agent work comfortable from Demi. Conflict surfacing moved to Later (owner).
+The built review-workflow improvements below remain in M3 for owner acceptance. The unstarted review and workspace actions move to M6; conflict surfacing remains Later (owner).
 
 | Ticket | State |
 |---|---|
 | M3-01 `@` file completion in the input (DESIGN §12) | built, reviewed; owner try-out pending |
 | M3-02 stale workspaces updated before the next turn (DESIGN §9) | built, reviewed and re-reviewed; owner try-out pending |
 | M3-03 workspaces named `demi-<agent>` (DESIGN §9) | built, reviewed and re-reviewed; in daily use |
-| Hunk integration (review an agent's diff in hunk) | not started |
-| kitty `space A`: attach in a new kitty tab (DESIGN §12 Attach gestures) | not started |
-| `space t` / `space e`: shell or `$EDITOR` in the agent's workspace | not started |
+
+**Outstanding owner decisions:** Q45 (formal M2 exit) and Q46 (report `thinking` on send receipt versus the brief idle lag); neither is decided.
+
+**Outstanding acceptance:** after activation, check images and Mermaid in kitty (scroll, resize, attach/return and SSH), and text fallback in Termius and tmux; note zmx behavior and the known terminal-probe input limitation (STATUS › Owner next and Known limits). Try `@` completion, stale-workspace handling, extension UI and Alt+↑, desktop notification and sleep/wake with a busy agent ([DOGFOOD](DOGFOOD.md#owner-try-outs)). These are live owner checks, not implied passes. The [real-Mac check](DOGFOOD.md#real-mac-check) is also outstanding M3 owner acceptance, whenever the Mac is available.
 
 ## Backlog (unscheduled; owner to pick)
 
@@ -45,11 +46,15 @@ The Claude adapter (codec, driver, fixtures in `fixtures/claude/`), the permissi
 
 Right after M4 (owner). Each machine keeps its own daemon and state; the local TUI and CLI reach a remote demid over SSH; `AgentRow` gains `host`. Design to be written before M5.
 
+## M6 · Review and workspace actions
+
+After M5: make reviewing an agent's diff and entering its workspace more convenient. All three items are **not started**:
+
+- Hunk integration: review an agent's diff in Hunk.
+- kitty `space A`: attach in a new kitty tab (DESIGN §12 Attach gestures).
+- `space t` / `space e`: shell or `$EDITOR` in the agent's workspace.
+
 ## Later
 
 The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); a session-file fallback for expired launch logs; phone push (owner).
 
-## Owner checks outside milestones
-
-- **Real-Mac check** (owner): whenever the Mac is available; checklist in [DOGFOOD.md](DOGFOOD.md#real-mac-check).
-- **Unrun live checks**: desktop notification (M2-14 step 8); sleep/wake with a busy agent; images and Mermaid in kitty, across attach, inside zmx and over SSH (STATUS › Owner next).

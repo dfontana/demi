@@ -6,7 +6,7 @@ The single implementation design. External facts and evidence: [REFERENCE.md](RE
 
 ## 1. Decision (ADR-0006)
 
-**Status:** proposed 2026-10-22; direction confirmed by the owner 2026-10-23. Owner decisions are stated where they apply, marked "(owner)" when they constrain the design, and what Demi won't do is in [SCOPE.md](SCOPE.md); other detail is the implementer's design. The numbered decision log (Q1–Q44, Defaults A–AA, Rounds 1–13) was retired on 2026-11-07; read it with `jj file show -r omnxqrzr- docs/OPEN-QUESTIONS.md`. The text describes what is built; anything else is marked with its milestone (M3–M5) or as planned. Supersedes ADR-0001 to ADR-0005 (last in jj change `wzoqpvnp`, commit `9131f834`). The M0 spikes and the M1 design-audit reports are in jj change `rsxmxkny` (commit `6e03f31d`).
+**Status:** proposed 2026-10-22; direction confirmed by the owner 2026-10-23. Owner decisions are stated where they apply, marked "(owner)" when they constrain the design, and what Demi won't do is in [SCOPE.md](SCOPE.md); other detail is the implementer's design. The numbered decision log (Q1–Q44, Defaults A–AA, Rounds 1–13) was retired on 2026-11-07; read it with `jj file show -r omnxqrzr- docs/OPEN-QUESTIONS.md`. The text describes what is built; anything else is marked with its milestone (M3–M6) or as planned. Supersedes ADR-0001 to ADR-0005 (last in jj change `wzoqpvnp`, commit `9131f834`). The M0 spikes and the M1 design-audit reports are in jj change `rsxmxkny` (commit `6e03f31d`).
 
 **Context.** The previous Demi grew to about 85k lines of Rust in 11 days building its own agent loop, providers, ledger, context store, extension host, tools and TUI, none of which is the product. The owner wants to dispatch work from a central agent to many agents in any repo, each in its own jj workspace; keep them running in the background; watch, steer and answer them from one terminal; and jump into any one of them. Pi RPC and Claude Code headless stream-json already expose the control this needs and resume their sessions in their own TUIs; the owner's `/vibe` mode proves the director/worker model on Pi RPC.
 
@@ -55,7 +55,7 @@ The single implementation design. External facts and evidence: [REFERENCE.md](RE
 | Visibility | tree, live transcript, context/cost, diffstat, extension widgets and status lines | rate-limit meter (M4) | transcript search |
 | Interaction | inbox (select/confirm/input/editor); director-first routing and inbox tools (owner); notifications | Claude permissions and questionnaires (M4) | phone push |
 | Control | send (steer/follow-up), interrupt, dequeue, park, kill, resume, Resume all, compact, model/thinking, slash commands | — | — |
-| Attach | inline handoff via zmx | kitty tab; terminal/editor in the workspace (M3) | — |
+| Attach | inline handoff via zmx | kitty tab; terminal/editor in the workspace (M6) | — |
 | Capabilities | launch loadouts, MCP scoping, director tool exclusions | — | skill scoping |
 | Editing | helix-mode input; `/` and `@` completion | keymap file; `g` chords outside the input (backlog) | — |
 | Hosts | local | remote hosts over SSH (M5) | — |
@@ -445,7 +445,7 @@ States `releasing`, `attached`, `resuming`, `completed`, `failed` are persisted 
 | Step | Command |
 |---|---|
 | create (demid) | `zmx attach --labels demi_agent=<id> demi-<id>-<lease> <demi> attach-exec --lock <agentDir>/shim.lock --exit <agentDir>/attach.<lease>.exit -- <pi argv…>` with null stdin, no shell, no `--` before the session name; the client returns at once and Pi runs in a zmx PTY. Not yet run under real zmx (gap 25). |
-| attach (client) | `zmx attach demi-<id>-<lease>` in the foreground (`space a`, `demi attach`); a kitty tab (`space A`) is M3. `ctrl+\` detaches; the session survives. |
+| attach (client) | `zmx attach demi-<id>-<lease>` in the foreground (`space a`, `demi attach`); a kitty tab (`space A`) is M6. `ctrl+\` detaches; the session survives. |
 | exit watch (demid) | Poll `zmx list` (timeout-bounded, every 250 ms) for the whole attach; the session disappears about 1 s after Pi exits. Not `zmx wait` (exits 1, losing the code; hence the receipt) and never `zmx run`. |
 
 **Session switches while attached: unsupported** (owner). Demi always continues the session it launched: it loads no session-trace hook, does no drift detection and never changes an agent's `SessionRef` after an attach. After `/new`, `/resume`, `/fork` or `/clone` in Pi, that work stays in Pi's files but isn't shown, and the next headless launch reopens Demi's own file. A `/tree` move inside Demi's own file is shown (§6 Hydration). Claude (M4) starts from the same rule; decide then whether to detect a `/resume` or fork.
@@ -605,9 +605,9 @@ The bridge looks up the director's current row in `before_agent_start` each turn
 | `ctrl+g` | edit the input in `$EDITOR` |
 | `?` / `q` | help overlay / quit from the agents pane (agents keep running) |
 
-**Planned keys:** leader `A` attach in a kitty tab, `t` terminal and `e` `$EDITOR` in the workspace (M3); a second `ctrl+c` to cancel queued messages (Claude, M4); leader `w` workspace diff/forget, `c` compact, `m` model, and `gd`/`gp`/`gi`/`gw` chords (unscheduled).
+**Planned keys:** leader `A` attach in a kitty tab, `t` terminal and `e` `$EDITOR` in the workspace (M6); a second `ctrl+c` to cancel queued messages (Claude, M4); leader `w` workspace diff/forget, `c` compact, `m` model, and `gd`/`gp`/`gi`/`gw` chords (unscheduled).
 
-**Attach gestures.** `space a` suspends the TUI (leaves the alt screen, raw mode and keyboard flags), runs the attach in the foreground, then restores and redraws. **M3:** `space A` runs `kitty @ launch --type=tab --cwd <ws> …` (needs `allow_remote_control`); kitty is the only built-in terminal (owner), behind a small terminal strategy (open a tab or window with a command and cwd) so others can be added; `space t`/`space e` open a shell or editor in the workspace without touching the lease; editor and diff viewer are configurable commands.
+**Attach gestures.** `space a` suspends the TUI (leaves the alt screen, raw mode and keyboard flags), runs the attach in the foreground, then restores and redraws. **M6 (planned):** `space A` runs `kitty @ launch --type=tab --cwd <ws> …` (needs `allow_remote_control`); kitty is the only built-in terminal (owner), behind a small terminal strategy (open a tab or window with a command and cwd) so others can be added; `space t`/`space e` open a shell or editor in the workspace without touching the lease; editor and diff viewer are configurable commands.
 
 **Inbox.** One list across agents, oldest first, each request a form by kind: select → list; multiselect → checkboxes; questionnaire → tabbed questions with previews; permission → allow / allow always / deny plus a note; editor → the Helix editor; form → generated from the JSON schema (simple types). M1 builds the Pi kinds (select, confirm, input, editor). The inbox is a peer pane; Tab cycles to it (skipping it while it has no requests), `r` focuses it, `Esc` returns to the pane it was entered from (by Tab or `r`), and answering the last open request returns there too. Its visible request list scrolls independently from selection. A row under the prompt says how to answer the form (`enter submit` or `j/k choose · enter answer`, and `ctrl+x cancel`, which cancels every kind). Narrow terminals use full-pane list→detail navigation (`j`/`k`, Enter opens; Esc returns to the list), while wide terminals keep them side by side. Answering calls `requests.respond`.
 
@@ -631,7 +631,7 @@ The bridge looks up the director's current row in `before_agent_start` each turn
 
 ## 13. Roadmap and risks
 
-Milestones, the backlog and what each delivered are in [ROADMAP.md](ROADMAP.md): M0 spikes, M1 Pi core (human-driven), M2 directors (built, in daily use), M3 review (in progress), M4 Claude Code, M5 remote hosts, then Later. Each milestone ends in something the owner can dogfood. The real-Mac check (owner) is independent of milestones.
+Milestones, the backlog and what each delivered are in [ROADMAP.md](ROADMAP.md): M0 spikes, M1 Pi core (human-driven), M2 directors (built, in daily use), M3 review and acceptance (in progress), M4 Claude Code, M5 remote hosts, M6 review and workspace actions, then Later. Each milestone ends in something the owner can dogfood. The real-Mac check (owner) is outstanding M3 acceptance, whenever the Mac is available.
 
 | Risk | Signal | Fallback |
 |---|---|---|
