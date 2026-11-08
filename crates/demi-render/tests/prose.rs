@@ -673,7 +673,7 @@ fn pushed_envelopes_in_user_rows_render_but_the_owners_text_stays_verbatim() {
     assert!(text.contains("› scout & co · message · 01JZMSG"), "{text}");
     assert!(bold(&rows, "look"), "{rows:?}");
     assert!(!text.contains("<agent-"), "{text}");
-    assert!(text.contains("› my **own** <b>text</b>"), "{text}");
+    assert!(text.contains("\nmy **own** <b>text</b>"), "{text}");
     for width in 0..=12 {
         assert!(view.layout(width).iter().all(|r| r.width() <= width));
     }
@@ -760,7 +760,7 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
     let text = plain(view.layout(40));
     assert_eq!(
         text,
-        "› plain owner text\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
+        "plain owner text\n› scout · done · turn 2 — Complete\n\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
     );
     assert_eq!(view.hit(2), None, "the blank row hits nothing");
     assert_eq!(view.hit(3), Some(Hit::Tool(2)));

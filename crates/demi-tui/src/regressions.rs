@@ -234,15 +234,17 @@ fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows(
 }
 
 #[test]
-fn spinner_throbber_moves_into_the_narrow_identity_header() {
+fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
     let mut app = app();
     app.agents[0].status = RunStatus::Thinking;
     app.status = "Message accepted".into();
-    let rendered = screen(&mut app, 40, 12);
-    let header = rendered.lines().next().expect("header");
-    let footer = rendered.lines().last().expect("footer");
-    assert!(header.contains("agent-a ⠋ · ✉"), "{header}");
-    assert!(footer.starts_with("Message accepted"), "{footer}");
+    for width in [40, 120] {
+        let rendered = screen(&mut app, width, 12);
+        let header = rendered.lines().next().expect("header");
+        let footer = rendered.lines().last().expect("footer");
+        assert!(!header.contains('⠋') && !header.contains('✉'), "{header}");
+        assert!(footer.starts_with("⠋ ✉ Message accepted"), "{footer}");
+    }
 }
 
 #[test]
@@ -805,10 +807,9 @@ fn tree_page_moves_selection_and_narrow_tree_remains_the_agent_browser() {
     app.focus = Focus::Tree;
     let text = screen(&mut app, 60, 16);
     assert!(
-        text.lines().next().unwrap().contains("demi · agent-00"),
-        "{text}"
+        text.lines().next().unwrap().contains("Agents"),
+        "tree remains inventory: {text}"
     );
-    assert!(text.contains("Agents"), "tree remains inventory: {text}");
     assert!(
         !text.contains("inbox:0"),
         "header mail glyph has no count: {text}"
@@ -860,9 +861,8 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 
         let pane_x = if narrow { 0 } else { (width / 3).clamp(25, 42) };
         let pane_width = if narrow { width } else { width - pane_x };
-        let switcher_rows = if narrow { 1 } else { 0 };
-        let pane_y = switcher_rows;
-        let pane_height = height - 1 - switcher_rows;
+        let pane_y = 0;
+        let pane_height = height - 1;
         let transcript_y = pane_y + 2;
         let transcript_height = pane_height - 5; // header, input content and its two borders
         assert_eq!(
@@ -901,7 +901,7 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         app.requests = vec![request("A", "worker-1", json!({"type":"boolean"}))];
         app.focus = Focus::Tree;
         let tree = screen(&mut app, width, height);
-        assert!(tree.lines().next().unwrap().contains("demi"), "{tree}");
+        assert!(tree.lines().next().unwrap().contains("Agents"), "{tree}");
         assert!(tree.contains("Agents"), "{width}x{height}: {tree}");
         assert!(!tree.contains("TRANSCRIPT"), "{width}x{height}: {tree}");
         let (_, director) = tree_column(&tree, "director");
@@ -1145,46 +1145,40 @@ fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode
 }
 
 #[test]
-fn narrow_header_is_one_identity_row_over_the_agent_header_and_a_count_free_mail_indicator() {
+fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
     let mut app = app();
-    let empty = screen(&mut app, 60, 18);
-    assert!(
-        empty.lines().next().unwrap().contains("demi · agent-a · ✉"),
-        "{empty}"
-    );
-    // With the transcript shown, the agent header names the harness and model
-    // once, right below.
     app.focus = Focus::Transcript;
-    let shown = screen(&mut app, 60, 18);
-    assert!(
-        shown
-            .lines()
-            .nth(1)
-            .unwrap()
-            .contains("agent-a Pi · default model"),
-        "{shown}"
-    );
-    assert_eq!(shown.matches("Pi · default model").count(), 1, "{shown}");
-    app.focus = Focus::Tree;
+    for width in [60, 120] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..width).map(|x| buffer[(x, y)].symbol()).collect() };
+        // No app name or identity row: the agent header is the first row,
+        // its name drawn as a tab.
+        assert!(row(0).contains("agent-a Pi · default model"), "{}", row(0));
+        let x = (0..width)
+            .find(|&x| {
+                row(0)[..]
+                    .chars()
+                    .skip(x as usize)
+                    .collect::<String>()
+                    .starts_with("agent-a Pi")
+            })
+            .unwrap();
+        assert!(!row(0).contains("demi ·"), "{}", row(0));
+        let name = &buffer[(x, 0)];
+        assert_eq!(name.symbol(), "a");
+        assert_eq!(name.fg, Color::Cyan);
+        assert!(name.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
+        assert!(!buffer[(x + 7, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(row(17).starts_with("✉"), "{}", row(17));
+    }
     app.requests = vec![text_request("waiting", "agent-a")];
-    let waiting = screen(&mut app, 60, 18);
-    assert!(waiting.lines().next().unwrap().contains("✉"), "{waiting}");
-    assert!(
-        !waiting.lines().next().unwrap().contains("inbox:1"),
-        "{waiting}"
-    );
-    assert_eq!(
-        app.switcher_rect,
-        Rect::default(),
-        "the row is no longer a tab strip"
-    );
-    assert!(app.tree_rect.height > 0, "agent browsing stays in the tree");
     app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
     let long_name = screen(&mut app, 40, 18);
-    assert!(
-        long_name.lines().next().unwrap().contains("✉"),
-        "reserved glyph: {long_name}"
-    );
+    let footer = long_name.lines().last().unwrap();
+    assert!(footer.starts_with("✉"), "{long_name}");
+    assert!(!footer.contains("inbox:1"), "{long_name}");
 }
 
 #[test]
@@ -1380,7 +1374,7 @@ fn footer_has_no_leading_separator_without_a_status() {
     app.status.clear();
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap().trim_start();
-    assert!(footer.starts_with("? help · q quit"), "{footer:?}");
+    assert!(footer.starts_with("✉ ? help · q quit"), "{footer:?}");
 }
 
 #[test]
@@ -2954,7 +2948,7 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         println!("{text}");
     }
     for want in [
-        "› Fix the off-by-one",
+        "Fix the off-by-one",
         "The user mentions",
         "edit ✓ src/range.rs  +1 -1",
         "- ",
@@ -3708,7 +3702,7 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let footer = 19;
-    let cell = &buffer[(0, footer)];
+    let cell = &buffer[(2, footer)];
     assert_eq!(cell.symbol(), "s");
     assert_eq!(
         cell.fg,

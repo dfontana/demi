@@ -289,7 +289,6 @@ struct App {
     prompt_scroll: u16,
     choice_index: usize,
     choice_scroll: usize,
-    switcher_start: usize,
     editor_revision: u64,
     inbox_revision: u64,
     pending: Option<Work>,
@@ -327,8 +326,6 @@ struct App {
     tree_rect: Rect,
     inbox_list_rect: Rect,
     inbox_detail_rect: Rect,
-    /// The one-line agent switcher of the narrow layout (empty when wide).
-    switcher_rect: Rect,
     /// The last draw used the narrow layout, where one main pane shows at a
     /// time: the agent tree or inbox when focused, otherwise the transcript.
     narrow: bool,
@@ -410,7 +407,6 @@ impl Default for App {
             prompt_scroll: 0,
             choice_index: 0,
             choice_scroll: 0,
-            switcher_start: 0,
             editor_revision: 0,
             inbox_revision: 0,
             pending: None,
@@ -440,7 +436,6 @@ impl Default for App {
             tree_rect: Rect::default(),
             inbox_list_rect: Rect::default(),
             inbox_detail_rect: Rect::default(),
-            switcher_rect: Rect::default(),
             narrow: false,
             transcript_hidden: false,
             transcript_inner: Rect::default(),
@@ -598,8 +593,7 @@ impl App {
     }
 
     fn mail_pulse_active(&self) -> bool {
-        self.narrow
-            && !self.requests.is_empty()
+        !self.requests.is_empty()
             && self.link == Link::Up
             && self.connected
             && !self.lists_due
@@ -2491,20 +2485,7 @@ impl App {
         }
         match kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                if self.switcher_rect.contains(Position::new(x, y)) {
-                    // Picks the agent under the click; the pane shown below
-                    // stays as it was.
-                    let mut col = SWITCHER_PREFIX.len();
-                    let target = x.saturating_sub(self.switcher_rect.x) as usize;
-                    for agent in self.visible_agents().into_iter().skip(self.switcher_start) {
-                        let width = Span::raw(switcher_label(agent)).width();
-                        if (col..col.saturating_add(width)).contains(&target) {
-                            self.selected = Some(agent.id.clone());
-                            break;
-                        }
-                        col = col.saturating_add(width);
-                    }
-                } else if self.tree_rect.contains(Position::new(x, y)) {
+                if self.tree_rect.contains(Position::new(x, y)) {
                     let row = self.tree_scroll + y.saturating_sub(self.tree_rect.y + 1) as usize;
                     if let Some(agent) = self.visible_agents().get(row) {
                         self.selected = Some(agent.id.clone());
@@ -3275,19 +3256,10 @@ impl App {
         self.frame_images.clear();
         self.frame_live = None;
         self.tree_rect = Rect::default();
-        self.switcher_rect = Rect::default();
         self.inbox_list_rect = Rect::default();
         self.inbox_detail_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
-            (
-                Rect::new(area.x, area.y, area.width, 1),
-                Rect::new(
-                    area.x,
-                    area.y.saturating_add(1),
-                    area.width,
-                    body.height.saturating_sub(1),
-                ),
-            )
+            (Rect::default(), body)
         } else {
             let split = (area.width / 3).clamp(25, 42);
             let cols = Layout::default()
@@ -3296,24 +3268,21 @@ impl App {
                 .split(body);
             (cols[0], cols[1])
         };
-        if narrow {
-            // One identity row precedes the focused main pane; the agent header
-            // below it names the harness and model.
-            self.switcher_rect = Rect::default();
-            self.draw_narrow_header(frame, tree_area);
-        } else {
+        if !narrow {
             self.tree_rect = tree_area;
             self.draw_tree(frame, tree_area);
         }
         self.draw_agent(frame, right_area);
-        let mut footer_line = if narrow {
-            self.status.clone()
-        } else {
-            self.spinner_glyph().map_or_else(
-                || self.status.clone(),
-                |glyph| format!("{glyph} {}", self.status),
-            )
-        };
+        // The throbber and the inbox glyph lead the footer at every width.
+        let mut lead = Vec::new();
+        if let Some(glyph) = self.spinner_glyph() {
+            lead.push(Span::styled(
+                format!("{glyph} "),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        lead.push(Span::styled("✉", self.mail_style()));
+        let mut footer_line = self.status.clone();
         let typing = match self.focus {
             Focus::Input => self.editor.mode() == demi_editor::Mode::Insert,
             Focus::Inbox => {
@@ -3336,7 +3305,11 @@ impl App {
             }
             footer_line += &hints.join(" · ");
         }
-        frame.render_widget(Paragraph::new(footer_line).style(MUTED), footer);
+        if !footer_line.is_empty() {
+            footer_line.insert(0, ' ');
+        }
+        lead.push(Span::styled(footer_line, MUTED));
+        frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         if self.help {
             self.help_scroll = draw_help(frame, area, self.help_scroll);
         }
@@ -3345,37 +3318,6 @@ impl App {
         } else if self.leader_deadline.is_some() && !self.help {
             draw_leader(frame, area);
         }
-    }
-
-    fn draw_narrow_header(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let agent = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.agents.iter().find(|a| &a.id == id));
-        let name = agent.map_or("—", |agent| agent.name.as_str());
-        let reserved = 16 + usize::from(self.spinner_glyph().is_some());
-        let visible_name: String = name
-            .chars()
-            .take((area.width as usize).saturating_sub(reserved).max(1))
-            .collect();
-        let mut first = vec![
-            Span::styled("demi · ", Style::default().fg(Color::Cyan).bold()),
-            Span::styled(
-                visible_name,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ),
-        ];
-        if let Some(throbber) = self.spinner_glyph() {
-            first.push(Span::styled(
-                format!(" {throbber}"),
-                Style::default().fg(Color::Cyan),
-            ));
-        }
-        first.push(Span::raw(" · "));
-        first.push(Span::styled("✉", self.mail_style()));
-        frame.render_widget(Paragraph::new(Line::from(first)), area);
     }
 
     fn draw_tree(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -3671,10 +3613,12 @@ impl App {
         };
         let first = Line::from(vec![
             Span::styled(
-                format!("{} ", agent.name),
-                Style::default().fg(Color::Cyan).bold(),
+                agent.name.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             ),
-            Span::raw(format!("{harness} · {model}{place}")),
+            Span::raw(format!(" {harness} · {model}{place}")),
         ]);
         // Cache counters remain in usage telemetry; omit them here so the
         // worker's diff and workspace warnings are not crowded off this row.
@@ -4252,12 +4196,6 @@ fn input_border(focus: Focus, editor: &Editor) -> Color {
         // light themes.
         Color::Reset
     }
-}
-
-const SWITCHER_PREFIX: &str = " demi ";
-
-fn switcher_label(agent: &AgentRow) -> String {
-    format!(" {} {} ", agent.name, status_glyph(agent))
 }
 
 /// The agent is launching or mid-turn: the footer spinner animates for it.

@@ -112,11 +112,10 @@ fn render_item(
         // Pushed results, agent messages and requests arrive as user prompts:
         // one collapsed row each; the owner's own text stays verbatim.
         ItemBody::Mail(text) => crate::tool::mail_lines(text, width, expanded, focused, gfx),
-        ItemBody::User(text) => wrap_line_indent(
-            Line::from(vec![Span::raw("› "), Span::raw(text.clone())]).bold(),
-            width,
-            Some(2),
-        ),
+        // Bold in the agent name's cyan, flush left, so the owner's turns stand out.
+        ItemBody::User(text) => {
+            wrap_line_indent(Line::from(text.clone()).cyan().bold(), width, Some(0))
+        }
         ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
         ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
         ItemBody::Thinking { text, redacted } => indented(
