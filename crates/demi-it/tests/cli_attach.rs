@@ -9,105 +9,62 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
-    path::PathBuf,
-    process::{Command, Output},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
-
-struct World {
-    dir: TempDir,
-}
+mod common;
+use common::{BIN, WAIT, World, wait_for_interval};
 
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        for p in ["home", "work", "work/agent-cwd"] {
-            fs::create_dir_all(dir.path().join(p)).unwrap();
-        }
-        fs::write(dir.path().join("pi.py"), PI).unwrap();
-        fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
-        fs::write(dir.path().join("jj.toml"), "").unwrap();
-        Self { dir }
-    }
-
-    fn path(&self, p: &str) -> PathBuf {
-        self.dir.path().join(p)
-    }
-
-    fn cmd(&self, program: &str) -> Command {
-        let home = self.path("home");
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env(
-                "DEMI_PI_COMMAND",
-                json!(["python3", self.path("pi.py"), BIN]).to_string(),
-            )
-            // Spaces and shell metacharacters prove that callers execute the
-            // daemon's argv as arguments rather than joining it into a shell.
-            .env(
-                "DEMI_ZMX_COMMAND",
+        let mut world = Self::sandbox();
+        fs::create_dir(world.path("work/agent-cwd")).unwrap();
+        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("zmx.py"), ZMX).unwrap();
+        fs::write(world.path("jj.toml"), "").unwrap();
+        world.extra_env.extend([
+            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
+            (
+                "DEMI_PI_COMMAND".into(),
+                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+            ),
+            // Spaces/metacharacters must reach zmx as argv, not a shell string.
+            (
+                "DEMI_ZMX_COMMAND".into(),
                 json!([
                     "python3",
-                    self.path("zmx.py"),
+                    world.path("zmx.py"),
                     "prefix with spaces",
                     "$(not-a-shell-expansion)"
                 ])
                 .to_string(),
-            )
-            .env("ZMX_SESSION", "ambient-session-must-be-removed")
-            .env("ZMX_DIR", "ambient-zmx-dir-must-be-overridden")
-            .env("DEMI_ATTACH_INHERITED", "keep-this-env")
-            .current_dir(self.path("work"));
-        command
-    }
-
-    fn demi(&self, args: &[&str]) -> Output {
-        self.cmd(BIN).args(args).output().unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let output = self.demi(args);
-        assert!(
-            output.status.success(),
-            "demi {args:?}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    }
-
-    fn rows(&self) -> Vec<Value> {
-        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
+            ),
+            (
+                "ZMX_SESSION".into(),
+                "ambient-session-must-be-removed".into(),
+            ),
+            (
+                "ZMX_DIR".into(),
+                "ambient-zmx-dir-must-be-overridden".into(),
+            ),
+            ("DEMI_ATTACH_INHERITED".into(), "keep-this-env".into()),
+        ]);
+        world
     }
 
     fn idle(&self, name: &str) {
-        let deadline = Instant::now() + WAIT;
+        // This suite also tolerates a row not yet visible, polling every 40 ms.
         let mut last = Value::Null;
-        while Instant::now() < deadline {
-            last = self
-                .rows()
-                .into_iter()
-                .find(|row| row["name"] == name)
-                .unwrap_or(Value::Null);
-            if last["lifecycle"]["state"] == "running" && last["status"] == "idle" {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        panic!("{name} never became idle: {last}");
+        assert!(
+            wait_for_interval(WAIT, Duration::from_millis(40), || {
+                last = self
+                    .rows()
+                    .into_iter()
+                    .find(|row| row["name"] == name)
+                    .unwrap_or(Value::Null);
+                last["lifecycle"]["state"] == "running" && last["status"] == "idle"
+            }),
+            "{name} never became idle: {last}"
+        );
     }
 
     fn host_calls(&self) -> Vec<Value> {
@@ -223,24 +180,6 @@ if b'\x1b[?1049l' not in buf:
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let output = self.demi(&["daemon", "status"]);
-        if let Some(pid) = String::from_utf8_lossy(&output.stdout)
-            .split("pid ")
-            .nth(1)
-            .and_then(|part| part.split(',').next())
-            .and_then(|part| part.parse::<i32>().ok())
-        {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        }
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.dir.path())
-            .status();
     }
 }
 
@@ -482,10 +421,10 @@ finally:
 
 #[test]
 fn cli_notifies_attach_end_after_the_foreground_command_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let runtime = dir.path().join("runtime");
-    let cwd = dir.path().join("agent cwd");
+    let world = World::socket_only();
+    let home = world.path("home");
+    let runtime = world.path("runtime");
+    let cwd = world.path("agent cwd");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&runtime).unwrap();
     fs::create_dir_all(&cwd).unwrap();
@@ -502,7 +441,9 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
             let request: Value = serde_json::from_str(&line).unwrap();
             calls.push(request.clone());
             let result = match request["method"].as_str().unwrap() {
-                "hello" => json!({"protocolVersion": demi_protocol::PROTOCOL_VERSION}),
+                "hello" => {
+                    json!({"daemonVersion": "fixture", "protocolVersion": demi_protocol::PROTOCOL_VERSION})
+                }
                 "agents.list" => json!([{
                     "id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
                     "name":"w1",
@@ -557,10 +498,9 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
     });
 
     let result_file = cwd.join("command-result.json");
-    let output = Command::new(BIN)
+    let output = world
+        .cmd(BIN)
         .args(["attach", "--force", "w1"])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("DEMI_RUNTIME_DIR", &runtime)
         .env("CARRY", "inherited-value")
@@ -697,45 +637,20 @@ fn hangup_during_the_wait_cancels_the_pending_handoff() {
 /// Waits, without competing for the lease, until `w1`'s attach is pending.
 fn wait_releasing(world: &World) {
     let id = world.rows()[0]["id"].clone();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let stream = std::os::unix::net::UnixStream::connect(world.path("rt/demid.sock")).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let mut reply = |id_: u64, method: &str, params: Value| {
-            writeln!(
-                writer,
-                "{}",
-                json!({"jsonrpc":"2.0","id":id_,"method":method,"params":params})
-            )
-            .unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
-        };
-        reply(
-            1,
-            "hello",
-            json!({"client":"cli","protocolVersion":demi_protocol::PROTOCOL_VERSION}),
-        );
-        if reply(2, "attach.status", json!({"id": id}))["result"]["state"] == "releasing" {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the attach never began");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        wait_for_interval(WAIT, Duration::from_millis(10), || {
+            world.client().ok("attach.status", json!({"id":id}))["state"] == "releasing"
+        }),
+        "the attach never began"
+    );
 }
 
 fn wait_for_file(path: &std::path::Path) {
-    let deadline = Instant::now() + WAIT;
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{} never appeared",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        wait_for_interval(WAIT, Duration::from_millis(10), || path.exists()),
+        "{} never appeared",
+        path.display()
+    );
 }
 
 #[test]

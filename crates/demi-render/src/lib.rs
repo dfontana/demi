@@ -18,12 +18,14 @@ mod markup;
 pub mod mermaid;
 pub mod model;
 pub mod selection;
-pub mod stream;
+pub mod theme;
 pub mod tool;
 pub mod view;
 pub mod wrap;
 
 pub use graphics::Kitty;
-pub use markdown::markdown;
-pub use stream::StreamingMarkdown;
-pub use view::{Hit, TranscriptView};
+pub use view::TranscriptView;
+
+#[cfg(test)]
+#[path = "../tests/unit/mod.rs"]
+mod tests;

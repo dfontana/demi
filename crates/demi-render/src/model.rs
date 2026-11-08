@@ -2,7 +2,13 @@
 //! builds these from normalized ACP entries.
 use std::path::PathBuf;
 
-pub use crate::graphics::Image;
+/// An image block from the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub mime: String,
+    /// Base64; empty when the adapter dropped an oversized payload.
+    pub data: String,
+}
 
 pub type ItemId = u64;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,7 +30,6 @@ pub enum ToolStatus {
     Running,
     Done,
     Failed,
-    Cancelled,
 }
 pub enum ToolOut {
     Text(String),
@@ -66,7 +71,6 @@ pub enum ItemBody {
     /// Collapsed to one tool-style row; expands like a tool.
     Thinking {
         text: String,
-        redacted: bool,
     },
     Tool(Tool),
     /// Harness or Demi notices, compaction markers.

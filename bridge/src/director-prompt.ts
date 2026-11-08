@@ -1,5 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentDetail } from "./protocol.ts";
+import type { BridgeEnvironment } from "./environment.ts";
+
+const PROMPT_LOOKUP_TIMEOUT_MS = 2_000;
 
 /** System-prompt guidance for the one global Demi director. */
 export const DIRECTOR_PROMPT = `You are Demi's global director and the owner's envoy. Demi dispatches and supervises workers; you integrate their work only when the owner asks.
@@ -64,9 +67,9 @@ type AgentLookup = (id: string) => Promise<AgentDetail>;
  */
 export function registerDirectorPrompt(
   pi: Pick<ExtensionAPI, "on">,
-  environment: { DEMI_AGENT_ID?: string; DEMI_ROLE?: string },
+  environment: BridgeEnvironment,
   lookup: AgentLookup,
-  timeoutMs = 2000,
+  timeoutMs = PROMPT_LOOKUP_TIMEOUT_MS,
 ): void {
   if (environment.DEMI_ROLE !== "director") return;
   const id = environment.DEMI_AGENT_ID?.trim();
@@ -91,9 +94,9 @@ export function registerDirectorPrompt(
  */
 export function registerWorkerPrompt(
   pi: Pick<ExtensionAPI, "on">,
-  environment: { DEMI_AGENT_ID?: string; DEMI_ROLE?: string; DEMI_PARENT_ID?: string },
+  environment: BridgeEnvironment,
   lookup: AgentLookup,
-  timeoutMs = 2000,
+  timeoutMs = PROMPT_LOOKUP_TIMEOUT_MS,
 ): void {
   const id = environment.DEMI_AGENT_ID?.trim();
   if (!id || environment.DEMI_ROLE === "director") return;

@@ -65,6 +65,7 @@ fn name_and_params(t: &ToolCall) -> (String, String) {
 }
 
 fn tool(t: &ToolCall) -> Tool {
+    let meta = DemiMeta::read(t.meta.as_ref());
     let kind = kind(t);
     let (name, params) = name_and_params(t);
     let status = match t.status {
@@ -104,9 +105,11 @@ fn tool(t: &ToolCall) -> Tool {
             _ => None,
         })
         .collect();
-    // A dispatch completes once the worker is accepted, not when its task finishes; the
-    // adapter-normalized title already carries the launch metadata worth showing.
-    let summary = (name == "dispatch" && !params.is_empty() && status != ToolStatus::Failed)
+    // The normalized title can already carry result metadata. Keep failures visible and
+    // suppress only the duplicate successful summary when the adapter marks that title.
+    let summary = (meta.tool_title_has_metadata == Some(true)
+        && !params.is_empty()
+        && status != ToolStatus::Failed)
         .then(String::new);
     Tool {
         name,
@@ -136,7 +139,6 @@ fn body(u: &SessionUpdate) -> ItemBody {
         SessionUpdate::AgentMessageChunk(c) => ItemBody::Assistant(text(&c.content)),
         SessionUpdate::AgentThoughtChunk(c) => ItemBody::Thinking {
             text: text(&c.content),
-            redacted: false,
         },
         SessionUpdate::ToolCall(t) => ItemBody::Tool(tool(t)),
         SessionUpdate::Plan(p) => {

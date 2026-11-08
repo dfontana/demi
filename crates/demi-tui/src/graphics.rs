@@ -14,10 +14,19 @@ use demi_render::Kitty;
 use demi_render::graphics::{Placement, delete, transmit};
 use nix::poll::{PollFd, PollFlags, poll};
 
+// `concat!` needs literals: share the probe's wire identity at compile time.
+macro_rules! probe_prefix {
+    () => {
+        "\x1b_Gi=31"
+    };
+}
+const REPLY_PREFIX: &[u8] = probe_prefix!().as_bytes();
+
 /// kitty's recommended probe: a 1×1 query action (`a=q`: not stored), then
 /// DA1. A terminal with the protocol answers the query first; any terminal
 /// answers DA1, which ends the wait.
-pub(crate) const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+pub(crate) const QUERY: &[u8] =
+    concat!(probe_prefix!(), ",s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c").as_bytes();
 /// How long to wait for DA1. Terminals answer within a round trip; one that
 /// never does leaves graphics off.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(1);
@@ -58,8 +67,9 @@ impl Replies {
             if rest.starts_with(b"\x1b_G") {
                 // `ESC _ G i=31;OK ESC \`; an error message instead of OK means no.
                 let end = find(rest, b"\x1b\\")?;
-                let body = &rest[3..end];
-                if body.starts_with(b"i=31;") || body.starts_with(b"i=31,") {
+                if let Some(body) = rest[..end].strip_prefix(REPLY_PREFIX)
+                    && matches!(body.first(), Some(b';' | b','))
+                {
                     self.answered = true;
                     self.graphics |= body.ends_with(b";OK");
                 }
@@ -131,8 +141,6 @@ fn da1_prefix(bytes: &[u8]) -> bool {
     })
 }
 
-const REPLY_PREFIX: &[u8] = b"\x1b_Gi=31";
-
 fn reply_prefix(bytes: &[u8]) -> bool {
     if REPLY_PREFIX.starts_with(bytes) {
         return true;
@@ -145,7 +153,8 @@ fn reply_prefix(bytes: &[u8]) -> bool {
 
 const APC_GRACE: Duration = Duration::from_secs(5);
 const DA1_GRACE: Duration = Duration::from_secs(1);
-const DA1_KEY_GRACE: Duration = Duration::from_millis(100);
+const KEY_GRACE: Duration = Duration::from_millis(100);
+const MAX_PENDING: usize = 4096;
 
 /// Crossterm 0.29 treats APC replies as Alt+_ followed by ordinary keys.
 /// Bound an outstanding id=31 reply to 5 s and a retained partial DA1 to 1 s;
@@ -235,7 +244,7 @@ impl LateReply {
         }
         let raw = legacy_bytes(&event);
         self.da1.extend_from_slice(&raw);
-        if raw.is_empty() || self.da1.len() > 4096 || !da1_prefix(&self.da1) {
+        if raw.is_empty() || self.da1.len() > MAX_PENDING || !da1_prefix(&self.da1) {
             // Owner input takes priority over an abandoned terminal prefix.
             self.clear_da1();
             let mut events = std::mem::take(&mut self.da1_events);
@@ -247,7 +256,7 @@ impl LateReply {
             self.bytes.clear();
         }
         self.da1_events.push(event);
-        self.da1_keys_until.get_or_insert(now + DA1_KEY_GRACE);
+        self.da1_keys_until.get_or_insert(now + KEY_GRACE);
         if self.da1.ends_with(b"c") {
             self.clear_da1();
             self.da1_events.clear();
@@ -272,9 +281,9 @@ impl LateReply {
         }
         self.events.push(event);
         self.apc_keys_until
-            .get_or_insert(Instant::now() + DA1_KEY_GRACE);
+            .get_or_insert(Instant::now() + KEY_GRACE);
         self.bytes.extend_from_slice(&raw);
-        if raw.is_empty() || self.bytes.len() > 4096 || !reply_prefix(&self.bytes) {
+        if raw.is_empty() || self.bytes.len() > MAX_PENDING || !reply_prefix(&self.bytes) {
             self.bytes.clear();
             self.apc_keys_until = None;
             return std::mem::take(&mut self.events);
@@ -457,6 +466,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_exact_probe_id_with_a_field_delimiter_counts_as_an_answer() {
+        assert_eq!(QUERY, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(QUERY.starts_with(REPLY_PREFIX));
+        assert_eq!(QUERY[REPLY_PREFIX.len()], b',');
+        assert_eq!(
+            Replies::default().feed(b"\x1b_Gi=31,p=1;OK\x1b\\\x1b[?62c"),
+            Some(true)
+        );
+        for reply in [
+            b"\x1b_Gi=310;OK\x1b\\".as_slice(),
+            b"\x1b_Gi=3;OK\x1b\\".as_slice(),
+            b"\x1b_Gi=31x;OK\x1b\\".as_slice(),
+            b"\x1b_Gi=31\x1b\\".as_slice(),
+        ] {
+            let mut replies = Replies::default();
+            assert_eq!(replies.feed(reply), None);
+            assert!(!replies.answered, "{reply:?}");
+            assert_eq!(replies.feed(b"\x1b[?62c"), Some(false));
+        }
+    }
+
     /// Model crossterm's legacy decoding of APC replies (uppercase carries
     /// Shift; ESC+character becomes Alt+character).
     fn keys(bytes: &[u8]) -> Vec<Event> {
@@ -592,7 +623,7 @@ mod tests {
         for event in keys(b"123") {
             assert!(late.feed(event).is_empty());
         }
-        assert_eq!(late.expire(Instant::now() + DA1_KEY_GRACE), keys(b"123"));
+        assert_eq!(late.expire(Instant::now() + KEY_GRACE), keys(b"123"));
         assert_eq!(late.feed(keys(b"c").remove(0)), keys(b"c"));
 
         let mut late = partial_da1();
@@ -623,17 +654,14 @@ mod tests {
         for event in keys(b"iplain123") {
             assert!(late.feed(event).is_empty());
         }
-        assert_eq!(
-            late.expire(Instant::now() + DA1_KEY_GRACE),
-            keys(b"iplain123")
-        );
+        assert_eq!(late.expire(Instant::now() + KEY_GRACE), keys(b"iplain123"));
 
         let mut late = Replies::default().finish(false).1;
         let candidate = keys(b"\x1b_Gi=31;O");
         for event in candidate.iter().cloned() {
             assert!(late.feed(event).is_empty());
         }
-        assert_eq!(late.expire(Instant::now() + DA1_KEY_GRACE), candidate);
+        assert_eq!(late.expire(Instant::now() + KEY_GRACE), candidate);
         assert!(!late.enabled);
 
         let mut late = Replies::default().finish(false).1;
@@ -642,6 +670,29 @@ mod tests {
         let real = keys(b"123c");
         let actual: Vec<_> = real.iter().cloned().flat_map(|e| late.feed(e)).collect();
         assert_eq!(actual, real);
+    }
+
+    #[test]
+    fn oversized_apc_and_da1_candidates_replay_keys_at_the_same_limit() {
+        let mut late = LateReply {
+            enabled: true,
+            bytes: [REPLY_PREFIX, b";"].concat(),
+            da1: b"\x1b[?".to_vec(),
+            ..Default::default()
+        };
+        late.bytes.resize(MAX_PENDING - 1, b'x');
+        late.da1.resize(MAX_PENDING - 1, b'1');
+        let apc_key = keys(b"x").remove(0);
+        let da1_key = keys(b"1").remove(0);
+        let now = Instant::now();
+        assert!(late.apc_event(apc_key.clone()).is_empty());
+        assert!(late.da1_event(da1_key.clone(), now).is_empty());
+        assert_eq!(late.bytes.len(), MAX_PENDING);
+        assert_eq!(late.da1.len(), MAX_PENDING);
+        assert_eq!(late.apc_event(apc_key.clone()), vec![apc_key; 2]);
+        assert_eq!(late.da1_event(da1_key.clone(), now), vec![da1_key; 2]);
+        assert!(late.bytes.is_empty());
+        assert!(late.da1.is_empty());
     }
 
     #[test]

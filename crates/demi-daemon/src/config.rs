@@ -9,7 +9,7 @@ use demi_protocol::daemon::NotificationSettings;
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 use serde::Deserialize;
 
-use crate::util::Result;
+use crate::util::{Result, canonicalize_or_keep, ctx};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -216,20 +216,13 @@ enum RawMcp {
 #[serde(default)]
 struct FileConfig {
     logs: Logs,
-    #[serde(default)]
     limits: Limits,
     rate_limit: RateLimit,
-    #[serde(default)]
     park: Parking,
-    #[serde(default)]
     notify: RawNotify,
-    #[serde(default)]
     defaults: RawDefaults,
-    #[serde(default)]
     launch: RawLaunch,
-    #[serde(default)]
     repos: BTreeMap<String, RawRepo>,
-    #[serde(default)]
     director: RawDirector,
 }
 
@@ -264,29 +257,22 @@ pub fn settings_from_env() -> Result<Settings> {
     read_settings(&config_path()?)
 }
 
-pub fn from_env() -> Result<(Logs, RateLimit)> {
-    let settings = settings_from_env()?;
-    Ok((settings.logs, settings.rate_limit))
-}
-
 pub fn logs_from_env() -> Result<Logs> {
     Ok(settings_from_env()?.logs)
 }
 
 pub fn read_settings(path: &Path) -> Result<Settings> {
+    let context = format!("config {}", path.display());
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
-        Err(e) => return Err(format!("config {}: {e}", path.display())),
+        Err(e) => return Err(ctx(&context)(e)),
     };
     let parsed =
         toml::from_str::<FileConfig>(&text).map_err(|e| config_parse_error(path, &text, &e))?;
-    let defaults =
-        parse_defaults(parsed.defaults).map_err(|e| format!("config {}: {e}", path.display()))?;
-    let launch_env = parse_launch_env(parsed.launch, parsed.repos)
-        .map_err(|e| format!("config {}: {e}", path.display()))?;
-    let director =
-        parse_director(parsed.director).map_err(|e| format!("config {}: {e}", path.display()))?;
+    let defaults = parse_defaults(parsed.defaults).map_err(ctx(&context))?;
+    let launch_env = parse_launch_env(parsed.launch, parsed.repos).map_err(ctx(&context))?;
+    let director = parse_director(parsed.director).map_err(ctx(&context))?;
     Ok(Settings {
         logs: parsed.logs,
         limits: parsed.limits,
@@ -406,23 +392,10 @@ fn tool_pattern_matches(pattern: &str, name: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
-pub fn read_logs(path: &Path) -> Result<Logs> {
-    Ok(read_settings(path)?.logs)
-}
-
-pub fn read(path: &Path) -> Result<(Logs, RateLimit)> {
-    let settings = read_settings(path)?;
-    Ok((settings.logs, settings.rate_limit))
-}
-
 fn parse_defaults(raw: RawDefaults) -> Result<Defaults> {
-    if let Some(value) = raw.thinking.as_deref()
-        && !matches!(
-            value,
-            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-        )
-    {
-        return Err(format!("defaults.thinking: invalid level `{value}`"));
+    if let Some(value) = raw.thinking.as_deref() {
+        demi_adapters::pi::validate_thinking(value)
+            .map_err(|_| format!("defaults.thinking: invalid level `{value}`"))?;
     }
     let harness = raw.harness.map(|value| parse_harness(&value)).transpose()?;
     let mcp = raw
@@ -603,8 +576,7 @@ impl LaunchEnv {
     }
 
     fn resolve_all(&self, places: &Places) -> BTreeMap<String, Option<String>> {
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-        let repo = places.repo.as_deref().map(canonical);
+        let repo = places.repo.as_deref().map(canonicalize_or_keep);
         let mut templates: BTreeMap<&str, &EnvTemplate> = self
             .global
             .iter()
@@ -612,7 +584,7 @@ impl LaunchEnv {
             .collect();
         if let Some(repo) = &repo {
             for (path, env) in &self.repos {
-                if &canonical(path) == repo {
+                if &canonicalize_or_keep(path) == repo {
                     templates.extend(env.iter().map(|(name, t)| (name.as_str(), t)));
                 }
             }
@@ -701,6 +673,11 @@ mod tests {
         assert_eq!(defaults.parking.idle_minutes.get(), 20);
         for (text, days, depth) in [
             ("", 30, None),
+            (
+                "[logs]\n[limits]\n[rate_limit]\n[park]\n[notify]\n[defaults]\n[launch]\n[repos]\n[director]\n",
+                30,
+                None,
+            ),
             ("[logs]\nretention_days = 0", 0, None),
             ("[logs]\nretention_days = 7", 7, None),
             ("[limits]\nmax_depth = 0", 30, Some(0)),
@@ -711,8 +688,19 @@ mod tests {
             let settings = read_settings(&path).unwrap();
             assert_eq!(settings.logs.retention_days, days);
             assert_eq!(settings.limits.max_depth, depth);
-            assert!(settings.notify.desktop);
-            assert!(settings.notify.bell);
+            assert_eq!(settings.limits.max_running.get(), 50);
+            assert_eq!(settings.limits.writers_per_repo.get(), 50);
+            assert_eq!(settings.parking.idle_minutes.get(), 20);
+            assert_eq!(settings.rate_limit.patterns, defaults.rate_limit.patterns);
+            assert_eq!(settings.notify, defaults.notify);
+            assert!(settings.defaults.model.is_none());
+            assert!(settings.defaults.thinking.is_none());
+            assert!(settings.defaults.tools.is_none());
+            assert!(settings.defaults.harness.is_none());
+            assert!(settings.defaults.workspace.is_none());
+            assert!(settings.defaults.mcp.is_none());
+            assert_eq!(settings.launch_env, defaults.launch_env);
+            assert_eq!(settings.director, defaults.director);
         }
         std::fs::write(
             &path,
@@ -780,6 +768,104 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let error = read_settings(&path).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+    }
+
+    #[test]
+    fn read_errors_keep_exact_path_qualified_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Exercise a filesystem error without depending on permission bits.
+        std::fs::create_dir(&path).unwrap();
+        let error = std::fs::read_to_string(&path).unwrap_err();
+        assert_eq!(
+            read_settings(&path).unwrap_err(),
+            format!("config {}: {error}", path.display())
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = std::fs::read_to_string(&path).unwrap_err();
+        assert_eq!(
+            read_settings(&path).unwrap_err(),
+            format!("config {}: {error}", path.display())
+        );
+
+        // TOML decoding fails before semantic validation, preserving its full
+        // diagnostic (including line/column information).
+        for text in [
+            "not toml\n[defaults]\nthinking = 'turbo'",
+            "[limits]\nmax_running = 0\n[defaults]\nthinking = 'turbo'",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = toml::from_str::<FileConfig>(text).err().unwrap();
+            assert_eq!(
+                read_settings(&path).unwrap_err(),
+                format!("config {}: {error}", path.display())
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_errors_keep_exact_context_and_validation_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (text, error) in [
+            (
+                "[defaults]\nthinking = 'turbo'\nharness = 'mystery'\n[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
+                "defaults.thinking: invalid level `turbo`",
+            ),
+            (
+                "[defaults]\nharness = 'mystery'\n[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
+                "invalid harness `mystery` (expected pi, claude, or acp:<id>)",
+            ),
+            (
+                "[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
+                "launch.env: `DEMI_CACHE_DIR` is set by Demi and can't be configured",
+            ),
+            (
+                "[director]\nexclude_tools = ['dispatch']",
+                "director.exclude_tools: `dispatch` is one of Demi's own tools",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                read_settings(&path).unwrap_err(),
+                format!("config {}: {error}", path.display())
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_validate_thinking_but_defer_tool_validation_until_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Thinking is checked before parsing the harness, as before. Tools
+        // remain verbatim, even mixtures that will be rejected at spawn.
+        for harness in ["pi", "claude", "acp:test"] {
+            for thinking in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                std::fs::write(
+                    &path,
+                    format!("[defaults]\nharness = '{harness}'\nthinking = '{thinking}'\ntools = [' read ', '', '+unknown']\n"),
+                )
+                .unwrap();
+                let defaults = read_settings(&path).unwrap().defaults;
+                assert_eq!(defaults.thinking.as_deref(), Some(thinking));
+                assert_eq!(defaults.tools.unwrap(), [" read ", "", "+unknown"]);
+            }
+            for thinking in ["", "turbo", "High", " high", "high "] {
+                std::fs::write(
+                    &path,
+                    format!("[defaults]\nharness = '{harness}'\nthinking = '{thinking}'\ntools = ['read', '+edit']\n"),
+                )
+                .unwrap();
+                assert_eq!(
+                    read_settings(&path).unwrap_err(),
+                    format!(
+                        "config {}: defaults.thinking: invalid level `{thinking}`",
+                        path.display()
+                    )
+                );
+            }
         }
     }
 
@@ -974,18 +1060,18 @@ mod tests {
     fn rate_limit_patterns_default_and_configure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let (_, defaults) = read(&path).unwrap();
+        let defaults = read_settings(&path).unwrap().rate_limit;
         assert_eq!(
             defaults.patterns,
             ["429", "rate limit", "usage limit", "quota"]
         );
 
         std::fs::write(&path, "[rate_limit]\npatterns = ['Limit A', 'remaining']").unwrap();
-        let (_, configured) = read(&path).unwrap();
+        let configured = read_settings(&path).unwrap().rate_limit;
         assert_eq!(configured.patterns, ["Limit A", "remaining"]);
 
         std::fs::write(&path, "[rate_limit]\npattern = '429'").unwrap();
-        let error = read(&path).unwrap_err();
+        let error = read_settings(&path).unwrap_err();
         assert!(error.contains("unknown configuration field"), "{error}");
         assert!(
             error.contains("line ") && error.contains(", column "),

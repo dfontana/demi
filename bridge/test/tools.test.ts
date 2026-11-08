@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,7 +8,9 @@ import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerDemiExtension } from "../src/index.ts";
 import { registerDemiTools, type SchemaBuilder } from "../src/tools.ts";
-import type { BridgeClient } from "../src/client.ts";
+import type { AgentResult, AgentRow } from "../src/protocol.ts";
+import { fakeClient } from "./fake-client.ts";
+import { BridgeDisconnectedError, BridgeRpcError, createBridgeClient } from "../src/client.ts";
 
 interface RpcRecord {
   id?: number;
@@ -135,8 +138,8 @@ async function closeServer(server: Server, sockets: Set<Socket>): Promise<void> 
 }
 
 test("native agents names actual parents for siblings and a later grandchild, even filtered", async () => {
-  const row = (id: string, parentId?: string, depth = 1): FakeAgent => ({
-    id, name: id, role: id === "director" ? "director" : "worker", parentId, depth,
+  const row = (id: string, parentId?: string, depth = 1): AgentRow => ({
+    id, name: id, role: id === "director" ? "director" : "worker", parentId, depth, harness: "pi",
     lifecycle: { state: "running" }, status: "idle", openRequests: 0,
     subagentsRunning: 0, cwd: "/repo",
   });
@@ -146,7 +149,7 @@ test("native agents names actual parents for siblings and a later grandchild, ev
     row("human-root"),
   ];
   const pi = mockPi();
-  const client = { call: async () => rows } as unknown as BridgeClient;
+  const client = fakeClient({ "agents.list": () => rows });
   registerDemiTools(pi.api, client, fakeTypebox());
   const result = text(await invoke(pi, "agents"));
   assert.match(result, /child-B .*parent director\ngrandchild-A .*parent child-A/);
@@ -155,6 +158,70 @@ test("native agents names actual parents for siblings and a later grandchild, ev
   const filtered = text(await invoke(pi, "agents", { filter: "grandchild" }));
   assert.match(filtered, /^grandchild-A .*parent child-A/);
   assert.equal(filtered.split("\n").length, 1);
+});
+
+test("native result preserves exact text, nullable details and full selection", async () => {
+  const row: AgentRow = {
+    id: "W1", name: "child", role: "worker", harness: "pi", depth: 1, cwd: "/repo",
+    status: "idle", openRequests: 0, lifecycle: { state: "running" },
+  };
+  const settled: AgentResult = {
+    id: row.id, name: row.name, turn: 2, status: "done", text: "full answer\n",
+    truncated: false, settledAt: 1,
+    usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, costUsd: 1.25, at: 1 },
+  };
+  const cases: { result: AgentResult | null; expected: string; full?: boolean }[] = [
+    { result: null, expected: "No settled result yet." },
+    { result: settled, expected: "child · turn 2 · done\nfull answer\n", full: true },
+    {
+      result: { ...settled, text: "cut…", truncated: true, error: null },
+      expected: "child · turn 2 · done · truncated; use result full\ncut…",
+    },
+    {
+      result: { ...settled, status: "error", text: "partial\n", error: "failed\nreason" },
+      expected: "child · turn 2 · error\npartial\n\nerror: failed\nreason", full: false,
+    },
+    {
+      result: { ...settled, status: "rate_limited", text: "", truncated: true, error: "quota" },
+      expected: "child · turn 2 · rate_limited · truncated; use result full\n\nerror: quota",
+    },
+    {
+      result: { ...settled, status: "error", text: "partial", error: "" },
+      expected: "child · turn 2 · error\npartial\nerror: ",
+    },
+  ];
+  for (const { result, expected, full } of cases) {
+    const calls: unknown[] = [];
+    const client = fakeClient({
+      "agents.list": () => [row],
+      "agents.result": (params) => { calls.push(params); return result; },
+    });
+    const pi = mockPi();
+    registerDemiTools(pi.api, client, fakeTypebox());
+    const actual = await invoke(pi, "result", { agent_id: row.name, ...(full === undefined ? {} : { full }) });
+    assert.deepEqual(actual.content, [{ type: "text", text: expected }]);
+    assert.strictEqual(actual.details, result, "details retain the original daemon result");
+    assert.deepEqual(calls, [{ id: row.id, full: full ?? false }]);
+  }
+});
+
+test("native result propagates lookup and result RPC errors without formatting them", async () => {
+  const row: AgentRow = {
+    id: "W1", name: "child", role: "worker", harness: "pi", depth: 1, cwd: "/repo",
+    status: "idle", openRequests: 0, lifecycle: { state: "running" },
+  };
+  for (const failLookup of [true, false]) {
+    const failure = new BridgeRpcError("result unavailable\nretry later", -32000);
+    let resultCalls = 0;
+    const client = fakeClient({
+      "agents.list": () => { if (failLookup) throw failure; return [row]; },
+      "agents.result": () => { resultCalls += 1; throw failure; },
+    });
+    const pi = mockPi();
+    registerDemiTools(pi.api, client, fakeTypebox());
+    await assert.rejects(invoke(pi, "result", { agent_id: row.name }), (error: unknown) => error === failure);
+    assert.equal(resultCalls, failLookup ? 0 : 1);
+  }
 });
 
 test("native dispatch tools derive nested parents and refuse work beyond max_depth", async () => {
@@ -570,24 +637,251 @@ test("native wait retries across a daemon restart within its timeout and reports
   }
 });
 
+test("native wait captures lifecycle before explicit agent lookup, preserves abort/refusal errors and cleans listeners", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "demi-wait-lookup-"));
+  const socketPath = join(directory, "d.sock");
+  const sockets = new Set<Socket>();
+  const waits: Record<string, unknown>[] = [];
+  const row: AgentRow = {
+    id: "worker-id", name: "worker", role: "worker", depth: 1, harness: "pi",
+    cwd: "/repo", lifecycle: { state: "running" }, status: "idle", openRequests: 0,
+  };
+  let hellos = 0;
+  let refuseLookup = false;
+  let holdLookup = false;
+  let held: { socket: Socket; id: number | undefined } | undefined;
+  let onLookupPush: (() => void) | undefined;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    let input = "";
+    socket.on("data", (chunk: string) => {
+      input += chunk;
+      let newline: number;
+      while ((newline = input.indexOf("\n")) !== -1) {
+        const request = JSON.parse(input.slice(0, newline)) as RpcRecord;
+        input = input.slice(newline + 1);
+        if (request.method === "hello") {
+          hellos += 1;
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] } });
+        } else if (request.method === "agents.list") {
+          if (holdLookup) held = { socket, id: request.id };
+          else if (refuseLookup) send(socket, { id: request.id, error: { code: 1, message: "lookup refused" } });
+          else {
+            const reply = JSON.stringify({ id: request.id, result: [row] });
+            // One write: client resolves the list, then handles the push in
+            // the same receive turn, before the tool's lookup continuation.
+            const push = onLookupPush ? `${JSON.stringify({ method: "lagged" })}\n` : "";
+            socket.write(`${reply}\n${push}`);
+          }
+        } else if (request.method === "agents.wait") {
+          waits.push(request.params ?? {});
+          send(socket, { id: request.id, result: { deliveries: [] } });
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  const pi = mockPi();
+  const client = createBridgeClient({ socketPath, agentId: "director" });
+  registerDemiTools(pi.api, client, fakeTypebox());
+  const wait = pi.tools.get("wait")!;
+  const unsubscribe = client.onNotification((notification) => {
+    if (notification.method !== "lagged") return;
+    const action = onLookupPush;
+    onLookupPush = undefined;
+    action?.();
+  });
+  client.start();
+  try {
+    const previousSession = client.shutdownSignal;
+    onLookupPush = () => { client.stop(); client.start(); };
+    await assert.rejects(
+      wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" }),
+      /stopped/,
+    );
+    await waitFor(() => hellos === 2, "replacement session did not connect");
+    assert.equal(waits.length, 0, "the old tool must not enter the new session's wait");
+    assert.equal(previousSession.aborted, true);
+    assert.equal(client.shutdownSignal.aborted, false);
+    assert.equal(getEventListeners(previousSession, "abort").length, 0, "cancelled lookup removed its listener");
+
+    refuseLookup = true;
+    await assert.rejects(
+      wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" }),
+      (error: unknown) => error instanceof BridgeRpcError && error.code === 1 && error.message === "lookup refused",
+    );
+    refuseLookup = false;
+    assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0, "failed lookup removed its listener");
+
+    holdLookup = true;
+    const controller = new AbortController();
+    const reason = new Error("owner cancelled lookup");
+    const pending = wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, controller.signal, undefined, { cwd: "/repo" });
+    const rejected = assert.rejects(pending, (error: unknown) => error === reason);
+    await waitFor(() => held !== undefined, "lookup did not reach the daemon");
+    controller.abort(reason);
+    await rejected; // Prompt cancellation does not wait for the shared RPC reply.
+    assert.equal(waits.length, 0);
+    assert.equal(client.shutdownSignal.aborted, false);
+    assert.ok(held);
+    send(held.socket, { id: held.id, error: { code: 1, message: "late lookup refusal" } });
+    holdLookup = false;
+
+    assert.match(text(await wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" })), /Nothing settled/);
+    assert.deepEqual(waits, [{ ids: ["worker-id"], timeoutMs: 0 }], "only a new tool may claim in the replacement session");
+    assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0, "successful lookup removed its listener");
+  } finally {
+    unsubscribe();
+    client.stop();
+    await closeServer(server, sockets);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("native wait doubles retry backoff to its cap and clips it to the original deadline", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const timeouts: (number | null | undefined)[] = [];
+  const client = fakeClient({
+    "agents.wait": (params) => {
+      timeouts.push(params.timeoutMs);
+      throw new BridgeDisconnectedError();
+    },
+  });
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+  const pending = invoke(pi, "wait", { timeout_ms: 6000 });
+  const rejected = assert.rejects(pending, /did not come back within the wait/);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  for (const delay of [250, 500, 1000, 2000, 2000, 250]) {
+    const calls = timeouts.length;
+    context.mock.timers.tick(delay - 1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(timeouts.length, calls, "no retry before the backoff ends");
+    context.mock.timers.tick(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(timeouts.length, calls + 1);
+  }
+  await rejected;
+  assert.deepEqual(timeouts, [6000, 5750, 5250, 4250, 2250, 250, 0]);
+  assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0);
+});
+
+test("native wait preserves omitted and zero timeouts without retrying an expired wait", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const paramsSeen: unknown[] = [];
+  let disconnected = false;
+  const client = fakeClient({
+    "agents.wait": (params) => {
+      paramsSeen.push(params);
+      if (disconnected) throw new BridgeDisconnectedError();
+      return { deliveries: [] };
+    },
+  });
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+  await invoke(pi, "wait");
+  await invoke(pi, "wait", { timeout_ms: 0 });
+  disconnected = true;
+  await assert.rejects(invoke(pi, "wait", { timeout_ms: 0 }), /did not come back within the wait/);
+  context.mock.timers.tick(120000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(paramsSeen, [{}, { timeoutMs: 0 }, { timeoutMs: 0 }]);
+});
+
+test("native wait stop cancels retry backoff and restarting cannot revive the old wait", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  let calls = 0;
+  const client = fakeClient({
+    "agents.wait": () => {
+      if (++calls === 1) throw new BridgeDisconnectedError();
+      return { deliveries: [], ownerMessage: true };
+    },
+  });
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+  const wait = pi.tools.get("wait")!;
+  const pending = wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
+  let outcome: unknown;
+  const readOutcome = (): unknown => outcome;
+  void pending.then((value) => { outcome = value; }, (error: unknown) => { outcome = error; });
+  // Drain the rejected call's microtasks without advancing the retry timer.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(readOutcome(), undefined, "the first disconnected call is now in backoff");
+  const previousSession = client.shutdownSignal;
+  client.stop();
+  client.start(); // A new session must never revive the captured old signal.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const stopped = readOutcome();
+  assert.ok(stopped instanceof Error);
+  assert.match(stopped.message, /stopped/);
+  await assert.rejects(pending, /stopped/);
+  assert.equal(previousSession.aborted, true);
+  assert.equal(client.shutdownSignal.aborted, false);
+  context.mock.timers.tick(2000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1, "shutdown cancelled the retry instead of claiming a later result");
+  assert.match(text(await wait.execute("call", {}, undefined, undefined, { cwd: "/repo" })), /owner sent you a message/);
+  assert.equal(calls, 2, "a new session can make its own independent wait");
+});
+
+test("native wait abort cancels backoff but a later wait still reconnects within its original deadline", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const timeouts: (number | null | undefined)[] = [];
+  let drop = true;
+  const client = fakeClient({
+    "agents.wait": (params) => {
+      timeouts.push(params.timeoutMs);
+      if (drop) { drop = false; throw new BridgeDisconnectedError(); }
+      return { deliveries: [], ownerMessage: true };
+    },
+  });
+  const pi = mockPi();
+  registerDemiTools(pi.api, client, fakeTypebox());
+  const wait = pi.tools.get("wait")!;
+  const controller = new AbortController();
+  const reason = new Error("owner aborted wait");
+  const pending = wait.execute("call", { timeout_ms: 60000 }, controller.signal, undefined, { cwd: "/repo" });
+  const rejected = assert.rejects(pending, (error: unknown) => error === reason);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(timeouts, [60000]);
+  controller.abort(reason);
+  await rejected;
+  context.mock.timers.tick(2000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(timeouts, [60000], "an aborted backoff cannot open another wait");
+  assert.equal(client.shutdownSignal.aborted, false, "user abort does not stop the session");
+
+  drop = true;
+  const next = wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(timeouts, [60000, 60000]);
+  context.mock.timers.tick(250);
+  assert.match(text(await next), /owner sent you a message/);
+  assert.deepEqual(timeouts, [60000, 60000, 59750], "retry uses the remaining time, not a new deadline");
+});
+
 test("native remove resolves the agent, keeps or forgets its workspace and reports refusals", async () => {
-  const rows = [
-    { id: "01DONE", name: "done", role: "worker", lifecycle: { state: "stopped", reason: "killed" } },
-    { id: "01LIVE", name: "live", role: "worker", lifecycle: { state: "running" } },
+  const rows: AgentRow[] = [
+    { id: "01DONE", name: "done", role: "worker", harness: "pi", depth: 1, cwd: "/repo", status: "idle", openRequests: 0, lifecycle: { state: "stopped", reason: "user" } },
+    { id: "01LIVE", name: "live", role: "worker", harness: "pi", depth: 1, cwd: "/repo", status: "idle", openRequests: 0, lifecycle: { state: "running" } },
   ];
-  const calls: { method: string; params?: Record<string, unknown> }[] = [];
-  const client = {
-    call: async (method: string, params?: Record<string, unknown>) => {
-      calls.push({ method, params });
-      if (method === "agents.list") return rows;
-      if (method !== "agents.remove") throw new Error(`unexpected ${method}`);
+  const calls: { method: string; params?: object }[] = [];
+  const client = fakeClient({
+    "agents.list": () => rows,
+    "agents.remove": (params) => {
+      calls.push({ method: "agents.remove", params });
       if (params?.id === "01LIVE") throw new Error("the agent has a live shim or active lease; stop it before removal");
       return params?.workspace === "forget"
         ? { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: true,
             keptEdits: { commit: "abc123", files: ["a.rs"] } }
         : { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: false };
     },
-  } as unknown as BridgeClient;
+  });
   const pi = mockPi();
   registerDemiTools(pi.api, client, fakeTypebox());
 

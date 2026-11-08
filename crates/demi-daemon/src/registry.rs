@@ -18,7 +18,8 @@ use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
 use demi_protocol::interaction::{CloseOutcome, InteractionRequest, RoutedRequest};
 use demi_protocol::meta::Origin;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,10 @@ CREATE TABLE IF NOT EXISTS deliveries(
 
 fn to_json<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("registry values serialize")
+}
+
+fn now_epoch_ms() -> i64 {
+    now().0 as i64
 }
 
 fn from_json<T: DeserializeOwned>(s: &str) -> rusqlite::Result<T> {
@@ -156,9 +161,178 @@ impl AgentRecord {
 pub struct LaunchRecord {
     pub n: u32,
     pub shim_sock: Option<PathBuf>,
-    pub child_pid: Option<i32>,
     pub last_seq: u64,
     pub exit: Option<serde_json::Value>,
+}
+
+impl LaunchRecord {
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            n: r.get(0)?,
+            shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+            last_seq: r.get::<_, i64>(2)? as u64,
+            exit: opt_json(r.get(3)?)?,
+        })
+    }
+}
+
+/// Registry-only state. These SQL strings predate the enum and stay stable:
+/// no schema migration or wire-format change is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceState {
+    /// Intent persisted before `jj workspace add`.
+    Creating,
+    Active,
+    Failed,
+    Forgotten,
+}
+
+impl WorkspaceState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Active => "active",
+            Self::Failed => "failed",
+            Self::Forgotten => "forgotten",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Decode with the workspace id as well as the column/value in the error.
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        let id: String = r.get("id")?;
+        let column = r.as_ref().column_index("state")?;
+        let value = r.get_ref(column)?;
+        Self::column_result(value).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                value.data_type(),
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("workspace {id} workspaces.state: {error}"),
+                )),
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for WorkspaceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToSql for WorkspaceState {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Text(
+            self.as_str().as_bytes(),
+        )))
+    }
+}
+
+impl FromSql for WorkspaceState {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "creating" => Ok(Self::Creating),
+            "active" => Ok(Self::Active),
+            "failed" => Ok(Self::Failed),
+            "forgotten" => Ok(Self::Forgotten),
+            invalid => Err(FromSqlError::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "invalid workspaces.state {invalid:?}; expected creating, active, failed or forgotten"
+                ),
+            )))),
+        }
+    }
+}
+
+// These states are registry-only plain SQL text, not protocol/serde enums.
+// Keep the legacy values and query predicates: invalid rows excluded by a
+// state filter are not read or globally scanned for validation.
+macro_rules! sql_state {
+    ($name:ident, $column:literal, { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl ToSql for $name {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_str().as_bytes())))
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    invalid => Err(FromSqlError::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid {} {invalid:?}; expected {}", $column, [$($text),+].join(", ")),
+                    )))),
+                }
+            }
+        }
+    };
+}
+
+sql_state!(RequestState, "requests.state", {
+    Open => "open",
+    Answering => "answering",
+    Answered => "answered",
+    Cancelled => "cancelled",
+    Expired => "expired",
+});
+sql_state!(RouteState, "request_routes.state", {
+    Pending => "pending",
+    Delivered => "delivered",
+});
+sql_state!(DeliveryState, "deliveries.state", {
+    Pending => "pending",
+    Delivered => "delivered",
+    Claimed => "claimed",
+});
+
+impl From<CloseOutcome> for RequestState {
+    fn from(outcome: CloseOutcome) -> Self {
+        match outcome {
+            CloseOutcome::Answered => Self::Answered,
+            CloseOutcome::Cancelled => Self::Cancelled,
+            CloseOutcome::Expired => Self::Expired,
+        }
+    }
+}
+
+impl RequestState {
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        let id: String = r.get("id")?;
+        let column = r.as_ref().column_index("state")?;
+        let value = r.get_ref(column)?;
+        Self::column_result(value).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                value.data_type(),
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("request {id} requests.state: {error}"),
+                )),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,9 +346,7 @@ pub struct WorkspaceRecord {
     pub colocated: Option<bool>,
     /// True only after Demi's `jj workspace add` succeeded.
     pub owned: bool,
-    /// `creating` (intent written, jj not yet run), `active`, `failed`,
-    /// `forgotten`.
-    pub state: String,
+    pub state: WorkspaceState,
 }
 
 pub struct Registry {
@@ -246,7 +418,7 @@ impl Registry {
                     "{}.{}.{}.old",
                     path.display(),
                     other.unwrap_or("unknown"),
-                    now().0 as i64
+                    now_epoch_ms()
                 ));
                 std::fs::rename(path, &aside).map_err(ctx("rename old registry"))?;
                 for ext in ["-wal", "-shm"] {
@@ -272,8 +444,8 @@ impl Registry {
         conn.execute_batch(DDL).map_err(ctx("schema"))?;
         conn.execute(
             "INSERT OR IGNORE INTO request_routes(request_id, state)
-             SELECT id, 'pending' FROM requests WHERE state = 'open'",
-            [],
+             SELECT id, ?1 FROM requests WHERE state = ?2",
+            params![RouteState::Pending, RequestState::Open],
         )
         .map_err(ctx("request routes"))?;
         Ok(conn)
@@ -288,6 +460,16 @@ impl Registry {
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap();
         f(&conn).map_err(|e| format!("registry: {e}"))
+    }
+
+    /// Commit only on success; a refusal rolls back and keeps its domain error.
+    /// SQL failures use the same registry context as `with`.
+    fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(ctx("registry"))?;
+        let value = f(&tx)?;
+        tx.commit().map_err(ctx("registry"))?;
+        Ok(value)
     }
 
     /// Idempotent even if demid dies before advancing last_seq. Old replay
@@ -314,8 +496,8 @@ impl Registry {
                 id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
                 text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), settled_at: at,
             };
-            tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
-                params![format!("{}/{launch}/{seq}", a.id), a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text])?;
+            tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![format!("{}/{launch}/{seq}", a.id), a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text, DeliveryState::Pending])?;
             tx.commit()
         })
     }
@@ -330,22 +512,50 @@ impl Registry {
 
     pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id, parent_id, payload FROM deliveries WHERE state = 'pending' ORDER BY rowid")?;
-            st.query_map([], |r| {
+            let mut st = c.prepare(
+                "SELECT id, parent_id, payload FROM deliveries WHERE state = ?1 ORDER BY rowid",
+            )?;
+            st.query_map([DeliveryState::Pending], |r| {
                 let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
-                Ok(Delivery { id: DeliveryId(r.get(0)?), parent_id: r.get::<_, Option<String>>(1)?.map(AgentId), worker_id: a.id, worker_name: a.name,
-                    turn: a.turn, status: a.status, text: a.text, truncated: a.truncated, error: a.error, usage: a.usage, settled_at: a.settled_at })
-            })?.collect()
+                Ok(Delivery {
+                    id: DeliveryId(r.get(0)?),
+                    parent_id: r.get::<_, Option<String>>(1)?.map(AgentId),
+                    worker_id: a.id,
+                    worker_name: a.name,
+                    turn: a.turn,
+                    status: a.status,
+                    text: a.text,
+                    truncated: a.truncated,
+                    error: a.error,
+                    usage: a.usage,
+                    settled_at: a.settled_at,
+                })
+            })?
+            .collect()
         })
     }
 
-    pub fn delivery_state(&self, ids: &[DeliveryId], state: &str) -> Result<()> {
+    /// Pending recipient work blocks idle parking, including reserved but
+    /// unacknowledged result batches and request routes. Errors fail closed
+    /// at the caller; there is no parallel delivery state.
+    pub fn has_pending_delivery(&self, recipient: &AgentId) -> Result<bool> {
+        Ok(self
+            .pending_deliveries()?
+            .iter()
+            .any(|delivery| delivery.parent_id.as_ref() == Some(recipient))
+            || self
+                .pending_request_routes()?
+                .iter()
+                .any(|(parent, _)| parent == recipient))
+    }
+
+    pub fn delivery_state(&self, ids: &[DeliveryId], state: DeliveryState) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             for id in ids {
                 tx.execute(
-                    "UPDATE deliveries SET state = ?1 WHERE id = ?2 AND state = 'pending'",
-                    params![state, id.0],
+                    "UPDATE deliveries SET state = ?1 WHERE id = ?2 AND state = ?3",
+                    params![state, id.0, DeliveryState::Pending],
                 )?;
             }
             tx.commit()
@@ -370,6 +580,7 @@ impl Registry {
         })
     }
 
+    #[cfg(test)]
     pub fn insert_agent(&self, a: &AgentRecord) -> Result<()> {
         self.with(|c| Self::insert_agent_on(c, a))
     }
@@ -383,16 +594,21 @@ impl Registry {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             Self::insert_agent_on(&tx, a)?;
-            tx.execute(
-                "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
-                params![
-                    a.id.0,
-                    repo.map(|p| p.to_string_lossy()),
-                    intent.map(to_json)
-                ],
-            )?;
+            Self::insert_admission_on(&tx, &a.id, repo, intent)?;
             tx.commit()
         })
+    }
+
+    fn insert_admission_on(
+        c: &Connection,
+        id: &AgentId,
+        repo: Option<&Path>,
+        intent: Option<&crate::admission::LaunchIntent>,
+    ) -> rusqlite::Result<usize> {
+        c.execute(
+            "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
+            params![id.0, repo.map(|p| p.to_string_lossy()), intent.map(to_json)],
+        )
     }
 
     fn insert_agent_on(c: &Connection, a: &AgentRecord) -> rusqlite::Result<()> {
@@ -428,27 +644,26 @@ impl Registry {
     /// Without an explicit setting, keep the persisted identity unchanged.
     pub(crate) fn configure_director_name(&self, name: Option<&str>) -> Result<()> {
         let Some(name) = name else { return Ok(()) };
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
+        self.with_tx(|tx| {
             let directors = {
-                let mut q = tx.prepare("SELECT * FROM agents WHERE role = ?1")?;
-                q.query_map([to_json(&Role::Director)], AgentRecord::from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                let mut q = tx.prepare("SELECT * FROM agents WHERE role = ?1").map_err(ctx("registry"))?;
+                q.query_map([to_json(&Role::Director)], AgentRecord::from_row)
+                    .map_err(ctx("registry"))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(ctx("registry"))?
             };
             if directors.len() > 1 {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "director.name: multiple global directors exist; refusing to rename an ambiguous director".into(),
-                ));
+                return Err("director.name: multiple global directors exist; refusing to rename an ambiguous director".into());
             }
             let conflicting: Option<String> = tx.query_row(
                 "SELECT id FROM agents WHERE name = ?1", [name], |r| r.get(0),
-            ).optional()?;
+            ).optional().map_err(ctx("registry"))?;
             if let Some(id) = conflicting
                 && !directors.iter().any(|a| a.id.0 == id)
             {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
+                return Err(format!(
                     "director.name {name:?} is already used by agent {id}; choose another name or remove that agent first",
-                )));
+                ));
             }
             if let Some(mut director) = directors.into_iter().next()
                 && director.name != name
@@ -456,10 +671,10 @@ impl Registry {
                 director.spec.name = Some(name.to_owned());
                 tx.execute(
                     "UPDATE agents SET name = ?1, spec = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![name, to_json(&director.spec), now().0 as i64, director.id.0],
-                )?;
+                    params![name, to_json(&director.spec), now_epoch_ms(), director.id.0],
+                ).map_err(ctx("registry"))?;
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -475,27 +690,26 @@ impl Registry {
         if new.role != Role::Director || new.parent_id.is_some() || new.depth != 0 {
             return Err("replacement must be a parentless depth-zero director".into());
         }
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM agents WHERE role = ?1",
-                [to_json(&Role::Director)],
-                |row| row.get(0),
-            )?;
+        self.with_tx(|tx| {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM agents WHERE role = ?1",
+                    [to_json(&Role::Director)],
+                    |row| row.get(0),
+                )
+                .map_err(ctx("registry"))?;
             if count != 1 {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "expected exactly one director to replace".into(),
-                ));
+                return Err("expected exactly one director to replace".into());
             }
-            let mut old = tx.query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [&old_id.0],
-                AgentRecord::from_row,
-            )?;
+            let mut old = tx
+                .query_row(
+                    "SELECT * FROM agents WHERE id = ?1",
+                    [&old_id.0],
+                    AgentRecord::from_row,
+                )
+                .map_err(ctx("registry"))?;
             if old.role != Role::Director {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "agent is no longer the global director".into(),
-                ));
+                return Err("agent is no longer the global director".into());
             }
 
             old.name = format!("director-retired-{}", old.id.0.to_ascii_lowercase());
@@ -512,16 +726,21 @@ impl Registry {
                     old.name,
                     to_json(&old.role),
                     to_json(&old.spec),
-                    now().0 as i64,
+                    now_epoch_ms(),
                     old_id.0,
                 ],
-            )?;
+            )
+            .map_err(ctx("registry"))?;
 
             let children = {
-                let mut statement = tx.prepare("SELECT * FROM agents WHERE parent_id = ?1")?;
+                let mut statement = tx
+                    .prepare("SELECT * FROM agents WHERE parent_id = ?1")
+                    .map_err(ctx("registry"))?;
                 statement
-                    .query_map([&old_id.0], AgentRecord::from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .query_map([&old_id.0], AgentRecord::from_row)
+                    .map_err(ctx("registry"))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(ctx("registry"))?
             };
             let child_ids = children.iter().map(|child| child.id.clone()).collect();
             for mut child in children {
@@ -531,37 +750,38 @@ impl Registry {
                 tx.execute(
                     "UPDATE agents SET parent_id = ?1, depth = 1, spec = ?2,
                        updated_at = ?3 WHERE id = ?4",
-                    params![new.id.0, to_json(&child.spec), now().0 as i64, child.id.0],
-                )?;
+                    params![new.id.0, to_json(&child.spec), now_epoch_ms(), child.id.0],
+                )
+                .map_err(ctx("registry"))?;
             }
 
             // Questions the retired director received but nobody answered
             // are still open: offer them to the new director too.
             tx.execute(
-                "UPDATE request_routes SET state = 'pending'
-                 WHERE state = 'delivered' AND request_id IN (
+                "UPDATE request_routes SET state = ?1
+                 WHERE state = ?2 AND request_id IN (
                    SELECT req.id FROM requests req JOIN agents child ON child.id = req.agent_id
-                   WHERE req.state = 'open' AND child.parent_id = ?1)",
-                [&new.id.0],
-            )?;
+                   WHERE req.state = ?3 AND child.parent_id = ?4)",
+                params![
+                    RouteState::Pending,
+                    RouteState::Delivered,
+                    RequestState::Open,
+                    new.id.0
+                ],
+            )
+            .map_err(ctx("registry"))?;
 
             // Settled results already exist independently of agent rows.
             // Move their destination in the same transaction as child links.
             tx.execute(
                 "UPDATE deliveries SET parent_id = ?1 WHERE parent_id = ?2",
                 params![new.id.0, old_id.0],
-            )?;
-            tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&old_id.0])?;
-            Self::insert_agent_on(&tx, new)?;
-            tx.execute(
-                "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
-                params![
-                    new.id.0,
-                    repo.map(|p| p.to_string_lossy()),
-                    intent.map(to_json)
-                ],
-            )?;
-            tx.commit()?;
+            )
+            .map_err(ctx("registry"))?;
+            tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&old_id.0])
+                .map_err(ctx("registry"))?;
+            Self::insert_agent_on(tx, new).map_err(ctx("registry"))?;
+            Self::insert_admission_on(tx, &new.id, repo, intent).map_err(ctx("registry"))?;
             Ok(child_ids)
         })
     }
@@ -609,7 +829,7 @@ impl Registry {
             c.execute(
                 "UPDATE agents SET model = COALESCE(?1, model), spec = ?2, updated_at = ?3
                  WHERE id = ?4",
-                params![model, to_json(&spec), now().0 as i64, id.0],
+                params![model, to_json(&spec), now_epoch_ms(), id.0],
             )
             .map(drop)
         })
@@ -619,7 +839,7 @@ impl Registry {
         // `column` is always a literal from this module.
         let sql = format!("UPDATE agents SET {column} = ?1, updated_at = ?2 WHERE id = ?3");
         self.with(|c| {
-            c.execute(&sql, params![value, now().0 as i64, id.0])
+            c.execute(&sql, params![value, now_epoch_ms(), id.0])
                 .map(drop)
         })
     }
@@ -635,10 +855,7 @@ impl Registry {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&id.0])?;
-            tx.execute(
-                "INSERT INTO admissions(agent_id, repo_root, intent) VALUES (?1, ?2, ?3)",
-                params![id.0, repo.map(|p| p.to_string_lossy()), intent.map(to_json)],
-            )?;
+            Self::insert_admission_on(&tx, id, repo, intent)?;
             tx.execute(
                 "UPDATE agents SET lifecycle = ?1, run_status = ?2, updated_at = ?3 WHERE id = ?4",
                 params![
@@ -648,7 +865,7 @@ impl Registry {
                         Lifecycle::Starting
                     }),
                     to_json(&RunStatus::Starting),
-                    now().0 as i64,
+                    now_epoch_ms(),
                     id.0
                 ],
             )?;
@@ -743,7 +960,7 @@ impl Registry {
                 "UPDATE agents SET lifecycle = ?1, updated_at = ?2, run_status = ?4 WHERE id = ?3",
                 params![
                     to_json(lifecycle),
-                    now().0 as i64,
+                    now_epoch_ms(),
                     id.0,
                     to_json(&if *lifecycle == Lifecycle::Starting {
                         RunStatus::Starting
@@ -773,7 +990,16 @@ impl Registry {
     }
 
     pub fn set_stop_intent(&self, id: &AgentId, mode: Option<StopMode>) -> Result<()> {
-        self.set(id, "stop_intent", mode.as_ref().map(to_json))
+        self.set(
+            id,
+            "stop_intent",
+            mode.map(|mode| {
+                to_json(&StopIntent {
+                    mode,
+                    auto_park: None,
+                })
+            }),
+        )
     }
 
     pub(crate) fn set_auto_park_intent(&self, id: &AgentId, info: &AutoPark) -> Result<()> {
@@ -923,7 +1149,7 @@ impl Registry {
         self.with(|c| {
             c.execute(
                 "INSERT INTO launches(agent_id, n, started_at) VALUES (?1, ?2, ?3)",
-                params![id.0, n, now().0 as i64],
+                params![id.0, n, now_epoch_ms()],
             )
             .map(drop)
         })
@@ -970,21 +1196,9 @@ impl Registry {
     pub fn launches(&self, id: &AgentId) -> Result<Vec<LaunchRecord>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT n, shim_sock, last_seq, exit, child_pid FROM launches WHERE agent_id = ?1 ORDER BY n",
+                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n",
             )?;
-            st.query_map([&id.0], |r| {
-                Ok(LaunchRecord {
-                    n: r.get(0)?,
-                    shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-                    child_pid: r.get(4)?,
-                    last_seq: r.get::<_, i64>(2)? as u64,
-                    exit: r
-                        .get::<_, Option<String>>(3)?
-                        .map(|s| from_json(&s))
-                        .transpose()?,
-                })
-            })?
-            .collect()
+            st.query_map([&id.0], LaunchRecord::from_row)?.collect()
         })
     }
 
@@ -992,15 +1206,9 @@ impl Registry {
     pub fn latest_launch(&self, id: &AgentId) -> Result<Option<LaunchRecord>> {
         self.with(|c| {
             c.query_row(
-                "SELECT n, shim_sock, last_seq, exit, child_pid FROM launches WHERE agent_id = ?1 ORDER BY n DESC LIMIT 1",
+                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n DESC LIMIT 1",
                 [&id.0],
-                |r| Ok(LaunchRecord {
-                    n: r.get(0)?,
-                    shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-                    child_pid: r.get(4)?,
-                    last_seq: r.get::<_, i64>(2)? as u64,
-                    exit: opt_json(r.get(3)?)?,
-                }),
+                LaunchRecord::from_row,
             ).optional()
         })
     }
@@ -1021,8 +1229,13 @@ impl Registry {
     pub fn expire_requests(&self, id: &AgentId) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = 'expired' WHERE agent_id = ?1 AND state IN ('open', 'answering')",
-                [&id.0],
+                "UPDATE requests SET state = ?1 WHERE agent_id = ?2 AND state IN (?3, ?4)",
+                params![
+                    RequestState::Expired,
+                    id.0,
+                    RequestState::Open,
+                    RequestState::Answering
+                ],
             )
             .map(drop)
         })
@@ -1067,7 +1280,7 @@ impl Registry {
                     w.base_commit,
                     w.colocated,
                     w.state,
-                    now().0 as i64
+                    now_epoch_ms()
                 ],
             )
             .map(drop)
@@ -1082,14 +1295,14 @@ impl Registry {
     ) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE workspaces SET state = 'active', owned = 1, base_commit = ?1, colocated = ?2 WHERE id = ?3",
-                params![base_commit, colocated, id.0],
+                "UPDATE workspaces SET state = ?1, owned = 1, base_commit = ?2, colocated = ?3 WHERE id = ?4",
+                params![WorkspaceState::Active, base_commit, colocated, id.0],
             )
             .map(drop)
         })
     }
 
-    pub fn set_workspace_state(&self, id: &WorkspaceId, state: &str) -> Result<()> {
+    pub fn set_workspace_state(&self, id: &WorkspaceId, state: WorkspaceState) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "UPDATE workspaces SET state = ?1 WHERE id = ?2",
@@ -1139,8 +1352,8 @@ impl Registry {
                 [&id.0],
             )?;
             c.execute(
-                "UPDATE workspaces SET state = 'forgotten' WHERE id = ?1",
-                [&id.0],
+                "UPDATE workspaces SET state = ?1 WHERE id = ?2",
+                params![WorkspaceState::Forgotten, id.0],
             )
             .map(drop)
         })
@@ -1152,8 +1365,13 @@ impl Registry {
     /// simpler than matching repositories.
     pub fn workspace_jj_names(&self) -> Result<Vec<String>> {
         self.with(|c| {
-            let mut q = c.prepare("SELECT jj_name FROM workspaces WHERE state != 'forgotten'")?;
-            q.query_map([], |r| r.get(0))?.collect()
+            let mut q = c.prepare("SELECT id, jj_name, state FROM workspaces WHERE state != ?1")?;
+            q.query_map([WorkspaceState::Forgotten], |r| {
+                // A corrupt state must not silently reserve (or free) a name.
+                WorkspaceState::from_row(r)?;
+                r.get("jj_name")
+            })?
+            .collect()
         })
     }
 
@@ -1172,7 +1390,7 @@ impl Registry {
                         base: r.get(4)?,
                         base_commit: r.get(5)?,
                         colocated: r.get(6)?,
-                        state: r.get(7)?,
+                        state: WorkspaceState::from_row(r)?,
                         owned: r.get(8)?,
                     })
                 },
@@ -1187,21 +1405,22 @@ impl Registry {
             let tx = c.unchecked_transaction()?;
             tx.execute(
                 "INSERT OR IGNORE INTO requests(id, agent_id, launch_n, native_id, payload, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     req.id.0,
                     req.agent_id.0,
                     launch,
                     req.native_id,
                     to_json(req),
+                    RequestState::Open,
                     req.created_at.0 as i64
                 ],
             )?;
             // Replayed open events keep their original route state; only a
             // request without a route record gets one pending parent delivery.
             tx.execute(
-                "INSERT OR IGNORE INTO request_routes(request_id, state) VALUES (?1, 'pending')",
-                [&req.id.0],
+                "INSERT OR IGNORE INTO request_routes(request_id, state) VALUES (?1, ?2)",
+                params![req.id.0, RouteState::Pending],
             )?;
             tx.commit()
         })
@@ -1212,8 +1431,8 @@ impl Registry {
     pub fn claim_request_answer(&self, id: &RequestId) -> Result<bool> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = 'answering' WHERE id = ?1 AND state = 'open'",
-                [&id.0],
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = ?3",
+                params![RequestState::Answering, id.0, RequestState::Open],
             )
             .map(|changed| changed == 1)
         })
@@ -1222,8 +1441,16 @@ impl Registry {
     pub fn finish_request_answer(&self, id: &RequestId, accepted: bool) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = 'answering'",
-                params![if accepted { "answered" } else { "open" }, id.0],
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = ?3",
+                params![
+                    if accepted {
+                        RequestState::Answered
+                    } else {
+                        RequestState::Open
+                    },
+                    id.0,
+                    RequestState::Answering
+                ],
             )
             .map(drop)
         })
@@ -1234,20 +1461,30 @@ impl Registry {
             c.execute(
                 // A request can be answered just before Pi reports its close.
                 // Keep first-answer state and never overwrite a later outcome.
-                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state IN ('open', 'answering')",
-                params![to_json(&outcome).trim_matches('"'), id.0],
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state IN (?3, ?4)",
+                params![
+                    RequestState::from(outcome),
+                    id.0,
+                    RequestState::Open,
+                    RequestState::Answering
+                ],
             )
             .map(drop)
         })
     }
 
-    /// A request and its state (`open`, `answered`, `cancelled`, `expired`).
-    pub fn request(&self, id: &RequestId) -> Result<Option<(InteractionRequest, String)>> {
+    /// A request and its persisted state, including an in-flight answer claim.
+    pub fn request(&self, id: &RequestId) -> Result<Option<(InteractionRequest, RequestState)>> {
         self.with(|c| {
             c.query_row(
-                "SELECT payload, state FROM requests WHERE id = ?1",
+                "SELECT id, payload, state FROM requests WHERE id = ?1",
                 [&id.0],
-                |r| Ok((from_json(&r.get::<_, String>(0)?)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        from_json(&r.get::<_, String>(1)?)?,
+                        RequestState::from_row(r)?,
+                    ))
+                },
             )
             .optional()
         })
@@ -1256,10 +1493,10 @@ impl Registry {
     pub fn open_requests(&self, agent: Option<&AgentId>) -> Result<Vec<InteractionRequest>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT payload FROM requests WHERE state = 'open' AND (?1 IS NULL OR agent_id = ?1)
+                "SELECT payload FROM requests WHERE state = ?1 AND (?2 IS NULL OR agent_id = ?2)
                  ORDER BY created_at, id",
             )?;
-            st.query_map([agent.map(|a| &a.0)], |r| {
+            st.query_map(params![RequestState::Open, agent.map(|a| &a.0)], |r| {
                 from_json(&r.get::<_, String>(0)?)
             })?
             .collect()
@@ -1276,10 +1513,10 @@ impl Registry {
                  JOIN requests req ON req.id = route.request_id
                  JOIN agents worker ON worker.id = req.agent_id
                  JOIN agents parent ON parent.id = worker.parent_id
-                 WHERE route.state = 'pending' AND req.state = 'open'
+                 WHERE route.state = ?1 AND req.state = ?2
                  ORDER BY req.created_at, req.id",
             )?;
-            st.query_map([], |r| {
+            st.query_map(params![RouteState::Pending, RequestState::Open], |r| {
                 Ok((
                     AgentId(r.get(0)?),
                     RoutedRequest {
@@ -1297,8 +1534,8 @@ impl Registry {
             let tx = c.unchecked_transaction()?;
             for id in ids {
                 tx.execute(
-                    "UPDATE request_routes SET state = 'delivered' WHERE request_id = ?1 AND state = 'pending'",
-                    [&id.0],
+                    "UPDATE request_routes SET state = ?1 WHERE request_id = ?2 AND state = ?3",
+                    params![RouteState::Delivered, id.0, RouteState::Pending],
                 )?;
             }
             tx.commit()
@@ -1308,8 +1545,8 @@ impl Registry {
     pub fn row(&self, a: &AgentRecord) -> Result<AgentRow> {
         let open: u32 = self.with(|c| {
             c.query_row(
-                "SELECT COUNT(*) FROM requests WHERE state = 'open' AND agent_id = ?1",
-                [&a.id.0],
+                "SELECT COUNT(*) FROM requests WHERE state = ?1 AND agent_id = ?2",
+                params![RequestState::Open, a.id.0],
                 |r| r.get(0),
             )
         })?;
@@ -1367,7 +1604,7 @@ impl Registry {
                 _ => None,
             },
             diffstat,
-            jj_workspace: ws.filter(|w| w.state == "active").map(|w| w.jj_name),
+            jj_workspace: ws.filter(|w| w.state.is_active()).map(|w| w.jj_name),
             workspace_stale: stale.stale,
             workspace_notice: stale.notice,
             extension_status: live.status,
@@ -1377,6 +1614,10 @@ impl Registry {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "registry_state_tests.rs"]
+mod state_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1423,6 +1664,431 @@ mod tests {
         }
     }
 
+    fn director(id: &str, name: &str) -> AgentRecord {
+        let mut a = record(id, name);
+        a.role = Role::Director;
+        a.spec.role = Role::Director;
+        a.spec.name = Some(name.into());
+        a.depth = 0;
+        a
+    }
+
+    fn workspace_record() -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: WorkspaceId("ws-legacy".into()),
+            repo_root: "/repo".into(),
+            path: "/workspaces/ws-legacy".into(),
+            jj_name: "demi-legacy".into(),
+            base: "trunk()".into(),
+            base_commit: None,
+            colocated: None,
+            owned: false,
+            state: WorkspaceState::Creating,
+        }
+    }
+
+    #[test]
+    fn workspace_state_sql_roundtrip_uses_stable_legacy_text() {
+        let c = Connection::open_in_memory().unwrap();
+        for (state, text) in [
+            (WorkspaceState::Creating, "creating"),
+            (WorkspaceState::Active, "active"),
+            (WorkspaceState::Failed, "failed"),
+            (WorkspaceState::Forgotten, "forgotten"),
+        ] {
+            assert_eq!(state.as_str(), text);
+            assert_eq!(state.to_string(), text);
+            assert_eq!(state.is_active(), text == "active");
+            let (stored, kind): (String, String) = c
+                .query_row("SELECT ?1, typeof(?1)", [state], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((stored.as_str(), kind.as_str()), (text, "text"));
+            let decoded: WorkspaceState = c.query_row("SELECT ?1", [text], |r| r.get(0)).unwrap();
+            assert_eq!(decoded, state, "legacy plain SQL text, not JSON");
+        }
+    }
+
+    #[test]
+    fn workspace_transitions_queries_and_reopen_preserve_registry_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demi.db");
+        let reg = Registry::open(&path).unwrap();
+        let mut ws = workspace_record();
+        let mut agent = record("A1", "legacy");
+        agent.workspace_id = Some(ws.id.clone());
+        reg.insert_agent(&agent).unwrap();
+        reg.insert_workspace(&ws).unwrap();
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
+        assert_eq!(reg.workspace_jj_names().unwrap(), [ws.jj_name.clone()]);
+        assert!(reg.row(&agent).unwrap().jj_workspace.is_none());
+
+        reg.set_workspace_state(&ws.id, WorkspaceState::Failed)
+            .unwrap();
+        ws.state = WorkspaceState::Failed;
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
+        assert_eq!(reg.workspace_jj_names().unwrap(), [ws.jj_name.clone()]);
+        assert!(reg.row(&agent).unwrap().jj_workspace.is_none());
+
+        reg.set_workspace_created(&ws.id, "fixed-base", true)
+            .unwrap();
+        ws.state = WorkspaceState::Active;
+        ws.owned = true;
+        ws.base_commit = Some("fixed-base".into());
+        ws.colocated = Some(true);
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
+        assert_eq!(
+            reg.row(&agent).unwrap().jj_workspace,
+            Some(ws.jj_name.clone())
+        );
+        reg.set_workspace_diffstat(
+            &ws.id,
+            &Diffstat {
+                files: 1,
+                added: 2,
+                removed: 3,
+            },
+        )
+        .unwrap();
+        drop(reg);
+        let reg = Registry::open(&path).unwrap();
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
+        assert!(reg.workspace_diffstat(&ws.id).unwrap().is_some());
+        reg.set_workspace_stale(&ws.id, true);
+        reg.set_workspace_notice(&ws.id, Some("kept edits".into()));
+        reg.forget_workspace(&ws.id).unwrap();
+        ws.state = WorkspaceState::Forgotten;
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
+        assert!(reg.workspace_diffstat(&ws.id).unwrap().is_none());
+        assert!(reg.workspace_jj_names().unwrap().is_empty());
+        let row = reg.row(&agent).unwrap();
+        assert!(row.jj_workspace.is_none());
+        assert!(!row.workspace_stale);
+        assert!(row.workspace_notice.is_none());
+        drop(reg);
+        let reg = Registry::open(&path).unwrap();
+        assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws));
+        assert_eq!(
+            reg.with(|c| c.query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get::<_, String>(0)
+            ))
+            .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn workspace_legacy_rows_decode_and_invalid_stored_values_fail_with_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demi.db");
+        let mut reg = Registry::open(&path).unwrap();
+        let ws = workspace_record();
+        reg.insert_workspace(&ws).unwrap();
+        for (text, state) in [
+            ("creating", WorkspaceState::Creating),
+            ("active", WorkspaceState::Active),
+            ("failed", WorkspaceState::Failed),
+            ("forgotten", WorkspaceState::Forgotten),
+        ] {
+            // Simulate schema-1 rows written before the enum existed.
+            reg.with(|c| {
+                c.execute("UPDATE workspaces SET state = ?1", [text])
+                    .map(drop)
+            })
+            .unwrap();
+            drop(reg);
+            reg = Registry::open(&path).unwrap();
+            assert_eq!(reg.workspace(&ws.id).unwrap().unwrap().state, state);
+        }
+        for invalid in ["", "Active", "\"active\"", "review", "typo"] {
+            reg.with(|c| {
+                c.execute("UPDATE workspaces SET state = ?1", [invalid])
+                    .map(drop)
+            })
+            .unwrap();
+            drop(reg);
+            // Do not migrate, repair, or discard a schema-1 DB with a bad row.
+            reg = Registry::open(&path).unwrap();
+            for error in [
+                reg.workspace(&ws.id).unwrap_err(),
+                reg.workspace_jj_names().unwrap_err(),
+            ] {
+                assert!(error.contains("workspace ws-legacy"), "{error}");
+                assert!(error.contains("workspaces.state"), "{error}");
+                assert!(error.contains(&format!("{invalid:?}")), "{error}");
+                assert!(
+                    error.contains("expected creating, active, failed or forgotten"),
+                    "{error}"
+                );
+            }
+        }
+        reg.with(|c| {
+            c.execute("UPDATE workspaces SET state = X'ff'", [])
+                .map(drop)
+        })
+        .unwrap();
+        for error in [
+            reg.workspace(&ws.id).unwrap_err(),
+            reg.workspace_jj_names().unwrap_err(),
+        ] {
+            assert!(
+                error.contains("workspace ws-legacy") && error.contains("workspaces.state"),
+                "{error}"
+            );
+        }
+        // The existing NOT NULL guard is unchanged; no new SQL CHECK/migration.
+        assert!(
+            reg.with(|c| c
+                .execute("UPDATE workspaces SET state = NULL", [])
+                .map(drop))
+                .is_err()
+        );
+    }
+
+    type TableRows = Vec<Vec<rusqlite::types::Value>>;
+
+    /// Include every column (including spec and updated_at), plus the routing
+    /// and admission tables a replacement touches.
+    fn director_state(reg: &Registry) -> Vec<TableRows> {
+        reg.with(|c| {
+            [
+                "meta",
+                "agents",
+                "admissions",
+                "requests",
+                "request_routes",
+                "deliveries",
+            ]
+            .into_iter()
+            .map(|table| {
+                let mut q = c.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+                let columns = q.column_count();
+                q.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())?
+                    .collect()
+            })
+            .collect()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn admission_inserts_preserve_null_values_intent_paths_and_fifo_order() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let old = director("D", "director");
+        let worker = record("W", "worker");
+        let next = director("N", "next");
+        let intent = crate::admission::LaunchIntent {
+            prepare: true,
+            prompt: None,
+            followups: vec![],
+        };
+        let repo = PathBuf::from(std::ffi::OsString::from_vec(b"/repo/\xff".to_vec()));
+        reg.insert_scheduled_agent(&old, None, None).unwrap();
+        reg.insert_scheduled_agent(&worker, Some(&repo), Some(&intent))
+            .unwrap();
+        let initial: Vec<(Option<String>, Option<String>)> = reg
+            .with(|c| {
+                let mut q = c.prepare("SELECT repo_root, intent FROM admissions ORDER BY seq")?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+            })
+            .unwrap();
+        assert_eq!(
+            initial,
+            vec![
+                (None, None),
+                (
+                    Some(repo.to_string_lossy().into_owned()),
+                    Some(to_json(&intent))
+                ),
+            ]
+        );
+        reg.replace_director(&old.id, &next, None, Some(&intent))
+            .unwrap();
+        reg.schedule(&worker.id, Some(&repo), None).unwrap();
+
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = reg
+            .with(|c| {
+                let mut q = c.prepare(
+                    "SELECT seq, agent_id, repo_root, intent FROM admissions ORDER BY seq",
+                )?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "N");
+        assert_eq!(rows[0].2, None);
+        assert_eq!(rows[0].3, Some(to_json(&intent)));
+        assert_eq!(rows[1].1, "W");
+        assert_eq!(rows[1].2.as_deref(), Some(repo.to_string_lossy().as_ref()));
+        assert_eq!(rows[1].3, None);
+        assert!(rows[0].0 > 1 && rows[1].0 > rows[0].0);
+    }
+
+    #[test]
+    fn director_transaction_preserves_domain_errors_and_rolls_back_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let before = director_state(&reg);
+        let error = reg
+            .with_tx::<()>(|tx| {
+                tx.execute("INSERT INTO meta VALUES ('test', 'uncommitted')", [])
+                    .map_err(ctx("registry"))?;
+                Err("director.name: rename refused".into())
+            })
+            .unwrap_err();
+        assert_eq!(error, "director.name: rename refused");
+        assert_eq!(director_state(&reg), before, "refusals roll back writes");
+
+        let value = reg
+            .with_tx(|tx| {
+                tx.execute("INSERT INTO meta VALUES ('test', 'committed')", [])
+                    .map_err(ctx("registry"))?;
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(
+            reg.with(
+                |c| c.query_row("SELECT value FROM meta WHERE key = 'test'", [], |r| r
+                    .get::<_, String>(0))
+            )
+            .unwrap(),
+            "committed"
+        );
+    }
+
+    #[test]
+    fn director_rename_refusals_preserve_errors_and_all_persisted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        reg.insert_agent(&director("D", "director")).unwrap();
+        reg.insert_agent(&record("W", "Demi")).unwrap();
+        let before = director_state(&reg);
+        assert_eq!(
+            reg.configure_director_name(Some("Demi")).unwrap_err(),
+            "director.name \"Demi\" is already used by agent W; choose another name or remove that agent first"
+        );
+        assert_eq!(director_state(&reg), before);
+
+        reg.insert_agent(&director("D2", "other")).unwrap();
+        let before = director_state(&reg);
+        assert_eq!(
+            reg.configure_director_name(Some("Envoy")).unwrap_err(),
+            "director.name: multiple global directors exist; refusing to rename an ambiguous director"
+        );
+        assert_eq!(director_state(&reg), before);
+    }
+
+    #[test]
+    fn director_replacement_refusals_preserve_errors_and_all_persisted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let old = director("D", "director");
+        let next = director("N", "next");
+        let stale = record("W", "worker");
+        reg.insert_agent(&stale).unwrap();
+        let before = director_state(&reg);
+        assert_eq!(
+            reg.replace_director(&old.id, &next, None, None)
+                .unwrap_err(),
+            "expected exactly one director to replace"
+        );
+        assert_eq!(director_state(&reg), before);
+
+        reg.insert_agent(&old).unwrap();
+        let before = director_state(&reg);
+        assert_eq!(
+            reg.replace_director(&stale.id, &next, None, None)
+                .unwrap_err(),
+            "agent is no longer the global director"
+        );
+        assert_eq!(director_state(&reg), before);
+
+        reg.insert_agent(&director("D2", "other")).unwrap();
+        let before = director_state(&reg);
+        assert_eq!(
+            reg.replace_director(&old.id, &next, None, None)
+                .unwrap_err(),
+            "expected exactly one director to replace"
+        );
+        assert_eq!(director_state(&reg), before);
+    }
+
+    #[test]
+    fn director_replacement_sql_failure_rolls_back_retirement_children_routes_and_admissions() {
+        use demi_adapters::driver::Settlement;
+        use demi_protocol::delivery::TurnStatus;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let old = director("D", "director");
+        reg.insert_scheduled_agent(&old, Some(Path::new("/repo")), None)
+            .unwrap();
+        let mut child = record("W", "child");
+        child.parent_id = Some(old.id.clone());
+        child.spec.parent_id = child.parent_id.clone();
+        reg.insert_agent(&child).unwrap();
+        let request: InteractionRequest = serde_json::from_value(json!({
+            "id":"question", "agentId":child.id, "createdAt":1, "nativeId":"ui-1",
+            "body":{"kind":"elicitation", "request":{
+                "mode":"form", "sessionId":"test", "message":"Which?",
+                "requestedSchema":{"type":"object", "properties":{}}
+            }}
+        }))
+        .unwrap();
+        reg.open_request(&request, 1).unwrap();
+        reg.mark_request_routes_delivered(&[request.id]).unwrap();
+        reg.settle(
+            &child,
+            1,
+            1,
+            Timestamp(2),
+            Settlement {
+                status: TurnStatus::Done,
+                text: "result".into(),
+                error: None,
+                usage: None,
+            },
+        )
+        .unwrap();
+        reg.insert_agent(&record("conflict", "Demi")).unwrap();
+        let before = director_state(&reg);
+        let error = reg
+            .replace_director(&old.id, &director("N", "Demi"), None, None)
+            .unwrap_err();
+        assert!(
+            error.starts_with("registry: UNIQUE constraint failed: agents.name"),
+            "{error}"
+        );
+        assert_eq!(
+            director_state(&reg),
+            before,
+            "a late SQL failure undoes every replacement write"
+        );
+        assert!(reg.agent(&AgentId::from("N")).unwrap().is_none());
+
+        // The rolled-back transaction leaves the registry usable; the same
+        // replacement succeeds when its name no longer collides.
+        let next = director("N", "Envoy");
+        assert_eq!(
+            reg.replace_director(&old.id, &next, None, None).unwrap(),
+            [child.id]
+        );
+        assert_eq!(
+            reg.pending_deliveries().unwrap()[0].parent_id,
+            Some(next.id.clone())
+        );
+        assert_eq!(reg.pending_request_routes().unwrap()[0].0, next.id);
+    }
+
     #[test]
     fn round_trips_agents_launches_and_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -1455,24 +2121,215 @@ mod tests {
     }
 
     #[test]
+    fn launch_queries_preserve_order_nulls_values_and_malformed_exit_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let id = AgentId::from("A");
+        let other = AgentId::from("B");
+        assert_eq!(reg.launches(&id).unwrap(), vec![]);
+        assert_eq!(reg.latest_launch(&id).unwrap(), None);
+
+        // Insert out of order, with a different agent's row interleaved.
+        reg.insert_launch(&id, 3).unwrap();
+        reg.insert_launch(&other, 4).unwrap();
+        reg.insert_launch(&id, 1).unwrap();
+        reg.set_launch_shim(&id, 1, Path::new("/socket"), 10, 11)
+            .unwrap();
+        reg.set_last_seq(&id, 1, 42).unwrap();
+        let exit = serde_json::json!({"code": 7, "signal": null});
+        reg.set_launch_exit(&id, 1, &exit).unwrap();
+        let first = LaunchRecord {
+            n: 1,
+            shim_sock: Some(PathBuf::from("/socket")),
+            last_seq: 42,
+            exit: Some(exit),
+        };
+        let latest = LaunchRecord {
+            n: 3,
+            shim_sock: None,
+            last_seq: 0,
+            exit: None,
+        };
+        assert_eq!(
+            reg.launches(&id).unwrap(),
+            vec![first.clone(), latest.clone()]
+        );
+        assert_eq!(reg.latest_launch(&id).unwrap(), Some(latest));
+
+        reg.set_launch_shim(&id, 3, Path::new("/latest"), 12, 13)
+            .unwrap();
+        reg.set_launch_exit(&id, 3, &serde_json::Value::Null)
+            .unwrap();
+        // Preserve the existing signed-to-unsigned cast even for a corrupt sequence.
+        reg.with(|c| {
+            c.execute(
+                "UPDATE launches SET last_seq = -1 WHERE agent_id = ?1 AND n = 3",
+                [&id.0],
+            )
+        })
+        .unwrap();
+        let latest = LaunchRecord {
+            n: 3,
+            shim_sock: Some(PathBuf::from("/latest")),
+            last_seq: u64::MAX,
+            exit: Some(serde_json::Value::Null),
+        };
+        assert_eq!(reg.launches(&id).unwrap(), vec![first, latest.clone()]);
+        assert_eq!(reg.latest_launch(&id).unwrap(), Some(latest));
+
+        // A corrupt older row breaks the list but not the latest-only query.
+        reg.with(|c| {
+            c.execute(
+                "UPDATE launches SET exit = '{' WHERE agent_id = ?1 AND n = 1",
+                [&id.0],
+            )
+        })
+        .unwrap();
+        let list_error = reg.launches(&id).unwrap_err();
+        assert_eq!(
+            list_error,
+            "registry: Conversion error from type Text at index: 0, EOF while parsing an object at line 1 column 1"
+        );
+        assert!(reg.latest_launch(&id).unwrap().is_some());
+
+        reg.with(|c| {
+            c.execute(
+                "UPDATE launches SET exit = '{' WHERE agent_id = ?1 AND n = 3",
+                [&id.0],
+            )
+        })
+        .unwrap();
+        assert_eq!(reg.latest_launch(&id).unwrap_err(), list_error);
+    }
+
+    #[test]
+    fn legacy_stop_intent_sql_rows_remain_readable_without_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demi.db");
+        let mut reg = Registry::open(&path).unwrap();
+        let agent = record("A", "w1");
+        reg.insert_agent(&agent).unwrap();
+
+        for (raw, mode) in [("\"park\"", StopMode::Park), ("\"kill\"", StopMode::Kill)] {
+            // Seed the old representation directly, independently of today's writer.
+            reg.with(|c| {
+                c.execute(
+                    "UPDATE agents SET stop_intent = ?1 WHERE id = ?2",
+                    params![raw, agent.id.0],
+                )
+            })
+            .unwrap();
+            drop(reg);
+            reg = Registry::open(&path).unwrap();
+            let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+            assert_eq!(intent.mode, mode);
+            assert!(intent.auto_park.is_none());
+            assert_eq!(
+                reg.with(|c| c.query_row(
+                    "SELECT stop_intent FROM agents WHERE id = ?1",
+                    [&agent.id.0],
+                    |r| r.get::<_, String>(0),
+                ))
+                .unwrap(),
+                raw,
+                "reading legacy rows does not rewrite them"
+            );
+            assert_eq!(
+                reg.with(|c| c.query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ))
+                .unwrap(),
+                "1"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_stop_intents_write_objects_and_clear_to_sql_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demi.db");
+        let mut reg = Registry::open(&path).unwrap();
+        let agent = record("A", "w1");
+        reg.insert_agent(&agent).unwrap();
+
+        for (mode, expected) in [
+            (StopMode::Park, serde_json::json!({"mode": "park"})),
+            (StopMode::Kill, serde_json::json!({"mode": "kill"})),
+        ] {
+            reg.set_auto_park_intent(
+                &agent.id,
+                &AutoPark {
+                    idle_minutes: 1,
+                    at: Timestamp(42_000),
+                },
+            )
+            .unwrap();
+            reg.set_stop_intent(&agent.id, Some(mode)).unwrap();
+            drop(reg);
+            reg = Registry::open(&path).unwrap();
+            let raw = reg
+                .with(|c| {
+                    c.query_row(
+                        "SELECT stop_intent FROM agents WHERE id = ?1",
+                        [&agent.id.0],
+                        |r| r.get::<_, String>(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+                expected
+            );
+            let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
+            assert_eq!(intent.mode, mode);
+            assert!(
+                intent.auto_park.is_none(),
+                "manual stop replaces auto-park metadata"
+            );
+
+            reg.set_stop_intent(&agent.id, None).unwrap();
+            assert!(reg.agent(&agent.id).unwrap().unwrap().stop_intent.is_none());
+            assert!(
+                reg.with(|c| c.query_row(
+                    "SELECT stop_intent IS NULL FROM agents WHERE id = ?1",
+                    [&agent.id.0],
+                    |r| r.get::<_, bool>(0),
+                ))
+                .unwrap(),
+                "clearing writes SQL NULL, not JSON null"
+            );
+        }
+    }
+
+    #[test]
     fn auto_park_reason_activity_and_inflight_intent_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
         let agent = record("A", "w1");
         reg.insert_agent(&agent).unwrap();
 
-        // Legacy in-progress manual stops remain readable.
-        reg.set_stop_intent(&agent.id, Some(StopMode::Park))
-            .unwrap();
-        let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
-        assert_eq!(intent.mode, StopMode::Park);
-        assert!(intent.auto_park.is_none());
-
         let info = AutoPark {
             idle_minutes: 1,
             at: Timestamp(42_000),
         };
         reg.set_auto_park_intent(&agent.id, &info).unwrap();
+        let raw = reg
+            .with(|c| {
+                c.query_row(
+                    "SELECT stop_intent FROM agents WHERE id = ?1",
+                    [&agent.id.0],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            serde_json::json!({
+                "mode": "park", "autoPark": {"idleMinutes": 1, "at": 42_000}
+            })
+        );
         let intent = reg.agent(&agent.id).unwrap().unwrap().stop_intent.unwrap();
         assert_eq!(intent.mode, StopMode::Park);
         assert_eq!(intent.auto_park, Some(info.clone()));

@@ -203,7 +203,7 @@ fn ntfy_only_successful_director_settlement_with_a_quiet_whole_tree_is_idle() {
     d.reg
         .delivery_state(
             &deliveries.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
-            "delivered",
+            crate::registry::DeliveryState::Delivered,
         )
         .unwrap();
     assert_eq!(snapshot(&service, &d), Some(Alert::Idle));

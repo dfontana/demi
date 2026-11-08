@@ -79,6 +79,24 @@ pub trait Harness: Debug + Send + Sync {
     fn validate_prompt(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Validate a launch thinking selection without launching the harness.
+    /// The default retains Pi validation for existing Pi implementers;
+    /// other harnesses define their own policy by overriding this hook.
+    fn validate_thinking(&self, level: &str) -> Result<(), String> {
+        match self.id() {
+            HarnessId::Pi => crate::pi::validate_thinking(level),
+            _ => Ok(()),
+        }
+    }
+    /// Validate a launch tool selection, without changing the forwarded value.
+    /// As with thinking, existing Pi implementers retain Pi's policy while
+    /// other harnesses have no default restrictions.
+    fn validate_tools(&self, tools: &str) -> Result<(), String> {
+        match self.id() {
+            HarnessId::Pi => crate::pi::validate_tools(tools),
+            _ => Ok(()),
+        }
+    }
 }
 
 pub struct Launch<'a> {
@@ -195,5 +213,52 @@ pub fn from_env(id: &HarnessId, data: &Path) -> Result<Arc<dyn Harness>, String>
     match id {
         HarnessId::Pi => Ok(Arc::new(crate::pi::PiHarness::from_env(data)?)),
         other => Err(format!("harness {other:?} is not supported yet")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An existing implementer with only the required, pre-hook methods.
+    #[derive(Debug)]
+    struct ExistingHarness(HarnessId);
+
+    impl Harness for ExistingHarness {
+        fn id(&self) -> HarnessId {
+            self.0.clone()
+        }
+        fn new_session(&self, _: &AgentId) -> SessionRef {
+            panic!("validation must not create a session")
+        }
+        fn argv(&self, _: &Launch) -> Result<Vec<String>, String> {
+            panic!("validation must not prepare a launch")
+        }
+        fn driver(&self, _: AgentId, _: u32, _: PathBuf) -> Box<dyn Driver> {
+            panic!("validation must not create a driver")
+        }
+        fn entry_tail(&self, _: &SessionRef) -> Option<String> {
+            panic!("validation must not read a session")
+        }
+    }
+
+    #[test]
+    fn validation_defaults_preserve_existing_pi_implementers_without_restricting_other_harnesses() {
+        let pi: &dyn Harness = &ExistingHarness(HarnessId::Pi);
+        assert_eq!(pi.validate_thinking("high"), Ok(()));
+        assert_eq!(
+            pi.validate_thinking("High"),
+            Err("unsupported Pi thinking level `High`".into())
+        );
+        assert_eq!(pi.validate_tools("+unknown,-write"), Ok(()));
+        assert_eq!(
+            pi.validate_tools("read,+edit"),
+            Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into())
+        );
+        for id in [HarnessId::Claude, HarnessId::Acp("test".into())] {
+            let h: &dyn Harness = &ExistingHarness(id);
+            assert_eq!(h.validate_thinking("not-a-Pi-level"), Ok(()));
+            assert_eq!(h.validate_tools("read,+edit"), Ok(()));
+        }
     }
 }

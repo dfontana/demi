@@ -5,17 +5,6 @@ mod base;
 mod director_name;
 mod requests;
 
-fn sql(w: &World, query: &str) -> Value {
-    let out = Command::new("python3").args(["-c", "import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))"])
-        .arg(w.path("home/state/demi/demi.db")).arg(query).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
 #[test]
 fn delayed_rate_limit_exit_survives_restart_and_explicit_resume_or_send_continues() {
     for action in ["resume", "send"] {
@@ -53,7 +42,15 @@ sys.exit(code)
         let terminal = json!({"state":"stopped", "reason":"rate_limited"});
         assert_eq!(c.row(&id)["lifecycle"], terminal);
         let launches = sql(&w, "SELECT COUNT(*) FROM launches");
-        assert_eq!(sql(&w, "SELECT stop_intent FROM agents")[0][0], "\"park\"");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                sql(&w, "SELECT stop_intent FROM agents")[0][0]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"mode":"park"})
+        );
         assert!(
             !w.agent_dir(&id).join("exit.1.json").exists(),
             "supervised process is still closing"
@@ -65,7 +62,15 @@ sys.exit(code)
         // Query immediately while the deterministic gate is still closed:
         // reconciliation must not transiently erase the terminal reason.
         assert_eq!(c.row(&id)["lifecycle"], terminal);
-        assert_eq!(sql(&w, "SELECT stop_intent FROM agents")[0][0], "\"park\"");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                sql(&w, "SELECT stop_intent FROM agents")[0][0]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"mode":"park"})
+        );
         fs::write(w.path("exit-gate.release"), "").unwrap();
         assert!(wait(
             || sql(&w, "SELECT stop_intent FROM agents")[0][0] == Value::Null
@@ -220,7 +225,7 @@ fn director_dispatched_workers_use_the_configured_default_workspace() {
     .unwrap();
     let repo = w.repo("repo");
     // The default isolated base is trunk(); give this disposable repo one.
-    w.jj(
+    w.repo_jj(
         &repo,
         &[
             "config",

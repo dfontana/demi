@@ -27,7 +27,7 @@ use crate::workspace::{ForgetWorkspaceParams, WorkspaceParams};
 use schemars::JsonSchema;
 
 /// Root of the exported schema; one field per top-level wire type.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "schema root fields register top-level wire types")]
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct DemiProtocol {
@@ -70,7 +70,6 @@ struct DemiProtocol {
     workspace_params: WorkspaceParams,
     forget_workspace_params: ForgetWorkspaceParams,
     requests_list_params: RequestsListParams,
-    // M2 (protocol 4): defined, not yet served.
     wait_params: WaitParams,
     wait_result: WaitResult,
     result_params: ResultParams,
@@ -95,10 +94,25 @@ struct DemiProtocol {
     models_result: ModelsResult,
 }
 
+fn schema() -> schemars::Schema {
+    let mut generator = schemars::SchemaGenerator::default();
+    // Register the established vocabulary first to keep snapshot ordering stable.
+    let mut schema = generator.root_schema_for::<DemiProtocol>();
+    let methods = crate::daemon::method::schemas(&mut generator);
+    schema.insert("$defs".into(), generator.take_definitions(true).into());
+    schema.insert("x-daemon-methods".into(), methods);
+    schema
+}
+
+/// The schema as a JSON value, shared by the JSON and TypeScript exporters.
+pub fn value() -> serde_json::Value {
+    schema().into()
+}
+
 /// The schema as pretty JSON with a trailing newline.
 pub fn json() -> String {
-    let schema = schemars::schema_for!(DemiProtocol);
-    let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
+    // Preserve schemars' keyword ordering in the committed JSON snapshot.
+    let mut out = serde_json::to_string_pretty(&schema()).expect("schema serializes");
     out.push('\n');
     out
 }

@@ -1,0 +1,82 @@
+use super::*;
+use demi_protocol::PROTOCOL_VERSION;
+use demi_tui::Host;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::time::Duration;
+
+#[test]
+fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for method in ["hello", "tui.presence", "agents.configure"] {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let mut response = json!({"jsonrpc":"2.0", "id":request["id"]});
+                response["result"] = match method {
+                    "hello" => {
+                        assert_eq!(request["params"]["client"], "tui");
+                        assert!(request["params"]["desktopEnvironment"].is_object());
+                        assert!(request["params"].get("agentId").is_none());
+                        json!({"daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION})
+                    }
+                    "tui.presence" => {
+                        assert_eq!(
+                            request["params"],
+                            json!({"visible":true,"focusedAgentId":"AAA"})
+                        );
+                        json!({})
+                    }
+                    "agents.configure" => {
+                        assert_eq!(request["params"], json!({"id":"AAA", "thinking":"low"}));
+                        json!({"model":"fake/fake-2", "thinking":"low"})
+                    }
+                    _ => unreachable!(),
+                };
+                if attempt == 0 && method == "agents.configure" {
+                    response.as_object_mut().unwrap().remove("result");
+                    response["error"] = json!({"code":1,"message":"refused"});
+                }
+                writeln!(stream, "{response}").unwrap();
+            }
+            // The first failed operation must not replay on this connection.
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        }
+    });
+    let mut host = TuiHost::new(paths);
+    host.presence = Some(TuiPresenceParams {
+        visible: true,
+        focused_agent_id: Some(AgentId::from("AAA")),
+    });
+    assert_eq!(
+        host.configure(&AgentId::from("AAA"), None, Some("low".into()))
+            .unwrap_err(),
+        "refused"
+    );
+    assert!(host.client.is_none());
+    let result = host
+        .configure(&AgentId::from("AAA"), None, Some("low".into()))
+        .unwrap();
+    assert_eq!(result.thinking.as_deref(), Some("low"));
+    assert_eq!(result.model.as_deref(), Some("fake/fake-2"));
+    drop(host);
+    peer.join().unwrap();
+}

@@ -27,7 +27,7 @@ fn syntax(lang: &str) -> Option<&'static SyntaxReference> {
         .or_else(|| s.find_syntax_by_extension(lang))
 }
 
-pub fn lang_for_path(path: &str) -> &str {
+pub(crate) fn lang_for_path(path: &str) -> &str {
     std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())

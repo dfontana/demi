@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
 use crate::daemon::Daemon;
+use crate::registry::DeliveryState;
 use crate::util::Result;
 
 #[derive(Default)]
@@ -31,6 +32,8 @@ struct State {
 }
 const BACKOFF_FIRST: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(2);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const DELIVERY_PUMP_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 impl State {
     fn backing_off(&self, parent: &AgentId) -> bool {
@@ -76,6 +79,89 @@ pub enum BridgeBatch {
     },
 }
 
+/// An acknowledgement keeps delivery and request IDs distinct even though
+/// both use strings on the wire.
+#[derive(Clone, Copy)]
+pub(crate) enum BridgeAck<'a> {
+    Deliveries(&'a [DeliveryId]),
+    Requests(&'a [RequestId]),
+}
+
+impl BridgeBatch {
+    fn matches_ack(&self, ack: BridgeAck<'_>) -> bool {
+        match (self, ack) {
+            (Self::Deliveries { deliveries, .. }, BridgeAck::Deliveries(ids)) => {
+                unordered_exact_ids(
+                    deliveries.iter().map(|delivery| &delivery.id).collect(),
+                    ids.iter().collect(),
+                )
+            }
+            (Self::Requests { requests, .. }, BridgeAck::Requests(ids)) => unordered_exact_ids(
+                requests.iter().map(|request| &request.request.id).collect(),
+                ids.iter().collect(),
+            ),
+            _ => false,
+        }
+    }
+
+    /// Called only after this batch matched the acknowledgement's kind and IDs.
+    /// A dropped waiter does not undo the bridge's successfully received ack.
+    fn accept_matching_ack(self, ack: BridgeAck<'_>) {
+        let accepted = match (self, ack) {
+            (
+                Self::Deliveries {
+                    deliveries,
+                    accepted,
+                },
+                BridgeAck::Deliveries(ids),
+            ) if unordered_exact_ids(
+                deliveries.iter().map(|delivery| &delivery.id).collect(),
+                ids.iter().collect(),
+            ) =>
+            {
+                accepted
+            }
+            (Self::Requests { requests, accepted }, BridgeAck::Requests(ids))
+                if unordered_exact_ids(
+                    requests.iter().map(|request| &request.request.id).collect(),
+                    ids.iter().collect(),
+                ) =>
+            {
+                accepted
+            }
+            _ => unreachable!("acknowledged bridge batch must match its kind and IDs"),
+        };
+        let _ = accepted.send(());
+    }
+}
+
+/// Match one pending batch by kind and the exact unordered set of typed IDs,
+/// then consume it and signal its acceptance. A failed match changes nothing.
+pub(crate) fn acknowledge_bridge_batch(batches: &mut Vec<BridgeBatch>, ack: BridgeAck<'_>) -> bool {
+    let Some(index) = batches.iter().position(|batch| batch.matches_ack(ack)) else {
+        return false;
+    };
+    batches.swap_remove(index).accept_matching_ack(ack);
+    true
+}
+
+fn unordered_exact_ids<T: Eq>(batch_ids: Vec<T>, acknowledged_ids: Vec<T>) -> bool {
+    if batch_ids.len() != acknowledged_ids.len() {
+        return false;
+    }
+    let mut unmatched = acknowledged_ids;
+    for batch_id in batch_ids {
+        let Some(index) = unmatched
+            .iter()
+            .position(|acknowledged_id| acknowledged_id == &batch_id)
+        else {
+            return false;
+        };
+        unmatched.swap_remove(index);
+    }
+    unmatched.is_empty()
+}
+
 /// Kept through the socket write (wait), or the harness receipt (push).
 /// Dropping it on cancellation makes these rows eligible again.
 pub struct Claim {
@@ -85,7 +171,7 @@ pub struct Claim {
     pub owner_message: bool,
 }
 impl Claim {
-    pub fn commit(&self, state: &str) -> Result<()> {
+    pub fn commit(&self, state: DeliveryState) -> Result<()> {
         self.d.reg.delivery_state(&self.ids(), state)
     }
     fn ids(&self) -> Vec<DeliveryId> {
@@ -140,17 +226,41 @@ pub struct BridgeRegistration {
     d: Arc<Daemon>,
     agent: AgentId,
     id: u64,
+    notification_registration_id: u64,
 }
 impl Drop for BridgeRegistration {
     fn drop(&mut self) {
-        let mut s = self.d.deliveries.state.lock().unwrap();
-        if s.bridges
-            .get(&self.agent)
-            .is_some_and(|(id, _)| *id == self.id)
         {
-            s.bridges.remove(&self.agent);
+            let mut s = self.d.deliveries.state.lock().unwrap();
+            if s.bridges
+                .get(&self.agent)
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                s.bridges.remove(&self.agent);
+            }
         }
+        self.d
+            .notifications
+            .unregister_bridge(&self.agent, self.notification_registration_id);
     }
+}
+
+pub(crate) fn has_ancestor<E>(
+    mut current: Option<AgentId>,
+    ancestor: &AgentId,
+    mut parent_of: impl FnMut(&AgentId) -> std::result::Result<Option<AgentId>, E>,
+) -> std::result::Result<bool, E> {
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if &id == ancestor {
+            return Ok(true);
+        }
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        current = parent_of(&id)?;
+    }
+    Ok(false)
 }
 
 fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
@@ -163,25 +273,17 @@ fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
     let Some(caller) = &scope.caller else {
         return Ok(true);
     };
-    let mut current = d.reg.agent(worker)?.and_then(|a| a.parent_id);
-    let mut seen = HashSet::new();
-    while let Some(id) = current {
-        if &id == caller {
-            return Ok(true);
-        }
-        if !seen.insert(id.clone()) {
-            break;
-        }
-        current = d.reg.agent(&id)?.and_then(|a| a.parent_id);
-    }
-    Ok(false)
+    let current = d.reg.agent(worker)?.and_then(|a| a.parent_id);
+    has_ancestor(current, caller, |id| {
+        Ok(d.reg.agent(id)?.and_then(|agent| agent.parent_id))
+    })
 }
 
 pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Result<Claim> {
     let p_caller = caller.clone();
     let ms = p.timeout_ms.unwrap_or(MAX_WAIT_MS);
     if ms > MAX_WAIT_MS {
-        return Err("timeoutMs must be at most 120000".into());
+        return Err(format!("timeoutMs must be at most {MAX_WAIT_MS}"));
     }
     if let Some(ids) = &p.ids {
         for id in ids {
@@ -240,10 +342,8 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
                 owner_message: false,
             });
         }
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + Duration::from_millis(20)),
-        )
-        .await;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + WAIT_POLL_INTERVAL))
+            .await;
     }
 }
 
@@ -251,6 +351,7 @@ pub fn bridge(
     d: Arc<Daemon>,
     agent: AgentId,
 ) -> (BridgeRegistration, mpsc::UnboundedReceiver<BridgeBatch>) {
+    let notification_registration_id = d.notifications.register_bridge(&agent);
     let (tx, rx) = mpsc::unbounded_channel();
     let mut s = d.deliveries.state.lock().unwrap();
     s.next += 1;
@@ -261,6 +362,7 @@ pub fn bridge(
             d: d.clone(),
             agent,
             id,
+            notification_registration_id,
         },
         rx,
     )
@@ -290,7 +392,7 @@ fn recipient(d: &Daemon, parent: &AgentId, bridge_live: bool) -> Result<Option<R
     if let Some(workspace) = &record.workspace_id
         && d.reg
             .workspace(workspace)?
-            .is_none_or(|workspace| workspace.state != "active")
+            .is_none_or(|workspace| !workspace.state.is_active())
     {
         return Ok(None);
     }
@@ -318,10 +420,101 @@ pub fn start(d: Arc<Daemon>) {
             if let Err(e) = pump(&d) {
                 eprintln!("demid: deliveries: {e}");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(DELIVERY_PUMP_TICK_INTERVAL).await;
         }
     });
 }
+/// The claims retain their typed reservations and registry commits while the
+/// transport waits for acceptance. Merely enqueueing a batch is not acceptance.
+enum PushClaim {
+    Deliveries(Claim),
+    Requests(RequestClaim),
+}
+
+impl PushClaim {
+    fn bridge_batch(&self, accepted: oneshot::Sender<()>) -> BridgeBatch {
+        match self {
+            Self::Deliveries(claim) => BridgeBatch::Deliveries {
+                deliveries: claim.deliveries.clone(),
+                accepted,
+            },
+            Self::Requests(claim) => BridgeBatch::Requests {
+                requests: claim.requests.clone(),
+                accepted,
+            },
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Deliveries(claim) => format_results(&claim.deliveries),
+            Self::Requests(claim) => format_requests(&claim.requests),
+        }
+    }
+
+    fn commit(&self) {
+        let (result, context) = match self {
+            Self::Deliveries(claim) => (claim.commit(DeliveryState::Delivered), "deliveries"),
+            Self::Requests(claim) => (claim.commit(), "request routes"),
+        };
+        if let Err(e) = result {
+            eprintln!("demid: {context}: {e}");
+        }
+    }
+}
+
+enum PushTarget {
+    Headless,
+    Bridge(mpsc::UnboundedSender<BridgeBatch>),
+}
+
+fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTarget>> {
+    if s.backing_off(parent) {
+        return Ok(None);
+    }
+    let bridge = s.bridges.get(parent).filter(|(_, tx)| !tx.is_closed());
+    Ok(match recipient(d, parent, bridge.is_some())? {
+        Some(Recipient::Headless) => Some(PushTarget::Headless),
+        Some(Recipient::Bridge) => Some(PushTarget::Bridge(bridge.unwrap().1.clone())),
+        None => None,
+    })
+}
+
+fn push_batch(d: Arc<Daemon>, parent: AgentId, target: PushTarget, claim: PushClaim) {
+    tokio::spawn(async move {
+        let accepted = match target {
+            PushTarget::Bridge(tx) => {
+                let (accepted, rx) = oneshot::channel();
+                tx.send(claim.bridge_batch(accepted)).is_ok() && rx.await.is_ok()
+            }
+            PushTarget::Headless => {
+                let (reply, rx) = oneshot::channel();
+                match d.handle(&parent) {
+                    Ok(h)
+                        if h.tx
+                            .send(Cmd::Deliver {
+                                text: claim.text(),
+                                reply,
+                            })
+                            .is_ok() =>
+                    {
+                        // Cmd::Deliver replies on the correlated harness receipt
+                        // (queued follow-ups wait for consumption), not a shim write.
+                        matches!(rx.await, Ok(Ok(())))
+                    }
+                    _ => false,
+                }
+            }
+        };
+        pushed(&d, &parent, accepted);
+        if accepted {
+            claim.commit();
+        }
+        // Keep reservations through acceptance and commit. Failed/refused
+        // writes or cancellation drop the claim so a later pump can retry.
+    });
+}
+
 fn pump(d: &Arc<Daemon>) -> Result<()> {
     let mut s = d.deliveries.state.lock().unwrap();
     let mut groups: HashMap<AgentId, Vec<Delivery>> = HashMap::new();
@@ -342,14 +535,9 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         }
     }
     for (parent, deliveries) in groups {
-        if s.backing_off(&parent) {
-            continue;
-        }
-        let bridge = s.bridges.get(&parent).filter(|(_, tx)| !tx.is_closed());
-        let Some(target) = recipient(d, &parent, bridge.is_some())? else {
+        let Some(target) = push_target(d, &s, &parent)? else {
             continue;
         };
-        let bridge = (target == Recipient::Bridge).then(|| bridge.unwrap().1.clone());
         for v in &deliveries {
             s.reserved.insert(v.id.clone());
         }
@@ -358,38 +546,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
             deliveries,
             owner_message: false,
         };
-        let d = d.clone();
-        tokio::spawn(async move {
-            let accepted = if let Some(tx) = bridge {
-                let (accepted, rx) = oneshot::channel();
-                tx.send(BridgeBatch::Deliveries {
-                    deliveries: claim.deliveries.clone(),
-                    accepted,
-                })
-                .is_ok()
-                    && rx.await.is_ok()
-            } else {
-                let (reply, rx) = oneshot::channel();
-                match d.handle(&parent) {
-                    Ok(h)
-                        if h.tx
-                            .send(Cmd::Deliver {
-                                text: format_results(&claim.deliveries),
-                                reply,
-                            })
-                            .is_ok() =>
-                    {
-                        matches!(rx.await, Ok(Ok(())))
-                    }
-                    _ => false,
-                }
-            };
-            pushed(&d, &parent, accepted);
-            if accepted && let Err(e) = claim.commit("delivered") {
-                eprintln!("demid: deliveries: {e}");
-            }
-            // Failed/refused writes release pending rows; next pump retries.
-        });
+        push_batch(d.clone(), parent, target, PushClaim::Deliveries(claim));
     }
 
     let mut request_groups: HashMap<AgentId, Vec<RoutedRequest>> = HashMap::new();
@@ -399,51 +556,16 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         }
     }
     for (parent, requests) in request_groups {
-        if s.backing_off(&parent) {
-            continue;
-        }
-        let bridge = s.bridges.get(&parent).filter(|(_, tx)| !tx.is_closed());
-        let Some(target) = recipient(d, &parent, bridge.is_some())? else {
+        let Some(target) = push_target(d, &s, &parent)? else {
             continue;
         };
-        let bridge = (target == Recipient::Bridge).then(|| bridge.unwrap().1.clone());
         s.reserved_requests
             .extend(requests.iter().map(|r| r.request.id.clone()));
         let claim = RequestClaim {
             d: d.clone(),
             requests,
         };
-        let d = d.clone();
-        tokio::spawn(async move {
-            let accepted = if let Some(tx) = bridge {
-                let (accepted, rx) = oneshot::channel();
-                tx.send(BridgeBatch::Requests {
-                    requests: claim.requests.clone(),
-                    accepted,
-                })
-                .is_ok()
-                    && rx.await.is_ok()
-            } else {
-                let (reply, rx) = oneshot::channel();
-                match d.handle(&parent) {
-                    Ok(h)
-                        if h.tx
-                            .send(Cmd::Deliver {
-                                text: format_requests(&claim.requests),
-                                reply,
-                            })
-                            .is_ok() =>
-                    {
-                        matches!(rx.await, Ok(Ok(())))
-                    }
-                    _ => false,
-                }
-            };
-            pushed(&d, &parent, accepted);
-            if accepted && let Err(e) = claim.commit() {
-                eprintln!("demid: request routes: {e}");
-            }
-        });
+        push_batch(d.clone(), parent, target, PushClaim::Requests(claim));
     }
     Ok(())
 }
@@ -496,13 +618,12 @@ pub fn format_results(deliveries: &[Delivery]) -> String {
     deliveries
         .iter()
         .map(|v| {
-            let status = serde_json::to_value(v.status).unwrap();
             format!(
                 "<agent-result id=\"{}\" name=\"{}\" turn=\"{}\" status=\"{}\">\n{}\n</agent-result>",
                 escape(&v.worker_id.0),
                 escape(&v.worker_name),
                 v.turn,
-                status.as_str().unwrap(),
+                v.status.as_str(),
                 result_body(v)
             )
         })
@@ -571,6 +692,51 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::test_support::{daemon, record};
+    use demi_protocol::{delivery::TurnStatus, ids::Timestamp};
+
+    #[test]
+    fn ancestry_walk_matches_parent_chain_policies_and_edges() {
+        let parents = HashMap::from([
+            (AgentId("child".into()), AgentId("parent".into())),
+            (AgentId("parent".into()), AgentId("root".into())),
+            (AgentId("cycle-a".into()), AgentId("cycle-b".into())),
+            (AgentId("cycle-b".into()), AgentId("cycle-a".into())),
+        ]);
+        let parent_of = |id: &AgentId| Ok::<_, ()>(parents.get(id).cloned());
+
+        // Both call sites begin at the target's parent, so a target is not its
+        // own descendant. The server's include_root option is deliberately a
+        // separate existence check before this helper.
+        assert!(has_ancestor(Some("parent".into()), &"root".into(), parent_of).unwrap());
+        assert!(!has_ancestor(None, &"root".into(), parent_of).unwrap());
+        assert!(!has_ancestor(Some("unknown".into()), &"root".into(), parent_of).unwrap());
+        assert!(!has_ancestor(Some("cycle-a".into()), &"unrelated".into(), parent_of).unwrap());
+        assert!(has_ancestor(Some("cycle-a".into()), &"cycle-b".into(), parent_of).unwrap());
+    }
+
+    #[test]
+    fn result_envelopes_preserve_every_status_label_body_and_error() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            deliveries: Vec<Delivery>,
+            expected: String,
+        }
+
+        // Shared with bridge/test/delivery.test.ts. Only attributes are
+        // escaped; result text and errors (even closing tags) stay verbatim.
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../../fixtures/result-envelopes.json")).unwrap();
+        for case in cases {
+            assert_eq!(
+                format_results(&case.deliveries),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
 
     #[test]
     fn an_agent_message_body_cannot_close_its_envelope() {
@@ -599,5 +765,360 @@ mod tests {
             queued_text("<agent-message from=\"x\">"),
             "<agent-message from=\"x\">"
         );
+    }
+
+    fn delivery(id: &str) -> Delivery {
+        Delivery {
+            id: id.into(),
+            worker_id: "W1".into(),
+            worker_name: "worker".into(),
+            parent_id: Some("P1".into()),
+            turn: 1,
+            status: TurnStatus::Done,
+            text: String::new(),
+            truncated: false,
+            error: None,
+            usage: None,
+            settled_at: Timestamp(1),
+        }
+    }
+
+    fn delivery_batch(ids: &[&str]) -> (BridgeBatch, oneshot::Receiver<()>) {
+        let (accepted, receiver) = oneshot::channel();
+        (
+            BridgeBatch::Deliveries {
+                deliveries: ids.iter().map(|id| delivery(id)).collect(),
+                accepted,
+            },
+            receiver,
+        )
+    }
+
+    fn routed_request(id: &str) -> RoutedRequest {
+        serde_json::from_value(serde_json::json!({
+            "request": {
+                "id": id,
+                "agentId": "W1",
+                "createdAt": 1,
+                "nativeId": "ui-1",
+                "body": {"kind": "elicitation", "request": {
+                    "mode": "form",
+                    "sessionId": "s1",
+                    "message": "Which?",
+                    "requestedSchema": {"type": "object", "properties": {}}
+                }}
+            },
+            "agentName": "worker"
+        }))
+        .unwrap()
+    }
+
+    fn request_batch(ids: &[&str]) -> (BridgeBatch, oneshot::Receiver<()>) {
+        let (accepted, receiver) = oneshot::channel();
+        (
+            BridgeBatch::Requests {
+                requests: ids.iter().map(|id| routed_request(id)).collect(),
+                accepted,
+            },
+            receiver,
+        )
+    }
+
+    fn seed_pushes(d: &Arc<Daemon>) -> (BridgeRegistration, mpsc::UnboundedReceiver<BridgeBatch>) {
+        use demi_adapters::driver::Settlement;
+
+        let parent = record("P1".into());
+        d.reg.insert_agent(&parent).unwrap();
+        let mut worker = record("W1".into());
+        worker.parent_id = Some(parent.id.clone());
+        worker.spec.parent_id = worker.parent_id.clone();
+        d.reg.insert_agent(&worker).unwrap();
+        d.reg
+            .settle(
+                &worker,
+                1,
+                1,
+                Timestamp(1),
+                Settlement {
+                    status: TurnStatus::Done,
+                    text: "result".into(),
+                    error: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+        d.reg
+            .open_request(&routed_request("R1").request, 1)
+            .unwrap();
+        let mut lease = crate::attach::Lease::new(&d.cfg, &parent, false).unwrap();
+        lease.status.state = LeaseState::Attached;
+        d.reg.save_lease(&parent.id, &lease).unwrap();
+        bridge(d.clone(), parent.id)
+    }
+
+    async fn reservations_released(d: &Daemon, results: bool, requests: bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let s = d.deliveries.state.lock().unwrap();
+                    if (!results || s.reserved.is_empty())
+                        && (!requests || s.reserved_requests.is_empty())
+                    {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("push task must release its typed reservations");
+    }
+
+    #[tokio::test]
+    async fn push_batches_hold_typed_claims_until_ack_and_release_unaccepted_batches() {
+        for accept_results in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let d = daemon(temp.path());
+            let (_registration, mut rx) = seed_pushes(&d);
+            pump(&d).unwrap();
+            let first = rx.recv().await.unwrap();
+            let second = rx.recv().await.unwrap();
+            let (results, requests) = match (first, second) {
+                (
+                    results @ BridgeBatch::Deliveries { .. },
+                    requests @ BridgeBatch::Requests { .. },
+                )
+                | (
+                    requests @ BridgeBatch::Requests { .. },
+                    results @ BridgeBatch::Deliveries { .. },
+                ) => (results, requests),
+                _ => panic!("expected one batch of each kind"),
+            };
+            {
+                let s = d.deliveries.state.lock().unwrap();
+                assert_eq!(s.reserved.len(), 1);
+                assert_eq!(s.reserved_requests.len(), 1);
+            }
+            // Bridge enqueue alone must neither commit nor release either claim.
+            assert_eq!(d.reg.pending_deliveries().unwrap().len(), 1);
+            assert_eq!(d.reg.pending_request_routes().unwrap().len(), 1);
+            pump(&d).unwrap();
+            assert!(
+                rx.try_recv().is_err(),
+                "reserved batches cannot be reoffered"
+            );
+
+            let (accepted, refused) = if accept_results {
+                (results, requests)
+            } else {
+                (requests, results)
+            };
+            match accepted {
+                BridgeBatch::Deliveries { accepted, .. }
+                | BridgeBatch::Requests { accepted, .. } => accepted.send(()).unwrap(),
+            }
+            reservations_released(&d, accept_results, !accept_results).await;
+            {
+                let s = d.deliveries.state.lock().unwrap();
+                assert_eq!(s.reserved.len(), usize::from(!accept_results));
+                assert_eq!(s.reserved_requests.len(), usize::from(accept_results));
+            }
+            assert_eq!(
+                d.reg.pending_deliveries().unwrap().len(),
+                usize::from(!accept_results)
+            );
+            assert_eq!(
+                d.reg.pending_request_routes().unwrap().len(),
+                usize::from(accept_results)
+            );
+            assert_eq!(d.reg.open_requests(None).unwrap().len(), 1);
+            drop(refused);
+            reservations_released(&d, true, true).await;
+            assert!(
+                d.deliveries
+                    .state
+                    .lock()
+                    .unwrap()
+                    .backoff
+                    .contains_key(&AgentId("P1".into()))
+            );
+            assert_eq!(
+                d.reg.pending_deliveries().unwrap().len(),
+                usize::from(!accept_results)
+            );
+            assert_eq!(
+                d.reg.pending_request_routes().unwrap().len(),
+                usize::from(accept_results)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_wait_coverage_filters_results_but_not_request_pushes() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let (_registration, mut rx) = seed_pushes(&d);
+        // A human wait covers all workers, including this child's result.
+        d.deliveries.state.lock().unwrap().waits.insert(
+            0,
+            Scope {
+                caller: None,
+                ids: None,
+            },
+        );
+        pump(&d).unwrap();
+        let batch = rx.recv().await.unwrap();
+        assert!(matches!(batch, BridgeBatch::Requests { .. }));
+        assert!(rx.try_recv().is_err());
+        let claim = wait(
+            d.clone(),
+            Some("P1".into()),
+            WaitParams {
+                ids: Some(vec!["W1".into()]),
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim.deliveries.len(), 1);
+        assert_eq!(d.reg.pending_deliveries().unwrap().len(), 1);
+        drop(claim);
+        assert!(d.deliveries.state.lock().unwrap().reserved.is_empty());
+        drop(batch);
+        reservations_released(&d, true, true).await;
+    }
+
+    #[test]
+    fn push_backoff_is_per_parent_capped_and_cleared_only_on_acceptance() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let parent = AgentId("P1".into());
+        let other = AgentId("P2".into());
+        pushed(&d, &other, false);
+        for millis in [200, 400, 800, 1600, 2000, 2000] {
+            pushed(&d, &parent, false);
+            let s = d.deliveries.state.lock().unwrap();
+            assert_eq!(s.backoff[&parent].1, Duration::from_millis(millis));
+            assert_eq!(s.backoff[&other].1, BACKOFF_FIRST);
+        }
+        pushed(&d, &parent, true);
+        let s = d.deliveries.state.lock().unwrap();
+        assert!(!s.backoff.contains_key(&parent));
+        assert!(s.backoff.contains_key(&other));
+    }
+
+    #[test]
+    fn delivery_ack_requires_the_exact_unordered_typed_batch_and_is_one_shot() {
+        let (batch, mut accepted) = delivery_batch(&["D1", "D2"]);
+        let mut batches = vec![batch];
+
+        let wrong_kind = [RequestId("D1".into()), RequestId("D2".into())];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Requests(&wrong_kind)
+        ));
+        let missing = [DeliveryId("D1".into())];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&missing)
+        ));
+        let extra = [
+            DeliveryId("D1".into()),
+            DeliveryId("D2".into()),
+            DeliveryId("D3".into()),
+        ];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&extra)
+        ));
+        assert_eq!(batches.len(), 1, "a failed match must retain the batch");
+        assert!(matches!(
+            accepted.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        let shuffled = [DeliveryId("D2".into()), DeliveryId("D1".into())];
+        assert!(acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&shuffled)
+        ));
+        assert!(batches.is_empty());
+        assert_eq!(accepted.try_recv(), Ok(()));
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&shuffled)
+        ));
+    }
+
+    #[test]
+    fn request_ack_requires_the_exact_unordered_typed_batch() {
+        let (batch, mut accepted) = request_batch(&["R1", "R2"]);
+        let mut batches = vec![batch];
+
+        let wrong_kind = [DeliveryId("R1".into()), DeliveryId("R2".into())];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&wrong_kind)
+        ));
+        let missing = [RequestId("R1".into())];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Requests(&missing)
+        ));
+        let extra = [
+            RequestId("R1".into()),
+            RequestId("R2".into()),
+            RequestId("R3".into()),
+        ];
+        assert!(!acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Requests(&extra)
+        ));
+        assert_eq!(batches.len(), 1);
+        assert!(matches!(
+            accepted.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        let shuffled = [RequestId("R2".into()), RequestId("R1".into())];
+        assert!(acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Requests(&shuffled)
+        ));
+        assert!(batches.is_empty());
+        assert_eq!(accepted.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn batch_acknowledgement_selects_the_first_match() {
+        let (first, mut first_accepted) = delivery_batch(&["D1"]);
+        let (second, mut second_accepted) = delivery_batch(&["D1"]);
+        let mut batches = vec![first, second];
+        let ids = [DeliveryId("D1".into())];
+
+        assert!(acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&ids)
+        ));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(first_accepted.try_recv(), Ok(()));
+        assert!(matches!(
+            second_accepted.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn matching_ack_consumes_batch_if_acceptance_receiver_was_dropped() {
+        let (batch, receiver) = delivery_batch(&["D1"]);
+        drop(receiver);
+        let mut batches = vec![batch];
+        let ids = [DeliveryId("D1".into())];
+
+        assert!(acknowledge_bridge_batch(
+            &mut batches,
+            BridgeAck::Deliveries(&ids)
+        ));
+        assert!(batches.is_empty());
     }
 }

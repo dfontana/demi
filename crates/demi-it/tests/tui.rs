@@ -4,112 +4,21 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde_json::Value;
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
-
-struct World {
-    tmp: TempDir,
-}
+mod common;
+use common::{BIN, WAIT, World};
 
 impl World {
-    fn new() -> World {
-        let tmp = tempfile::tempdir().unwrap();
-        for d in ["home", "work"] {
-            fs::create_dir(tmp.path().join(d)).unwrap();
-        }
-        fs::write(
-            tmp.path().join("jj.toml"),
-            "[user]\nname = \"TUI test\"\nemail = \"tui@example.invalid\"\n\n[snapshot]\nauto-update-stale = false\n",
-        )
-        .unwrap();
-        World { tmp }
-    }
-
-    fn path(&self, p: &str) -> PathBuf {
-        self.tmp.path().join(p)
-    }
-
-    fn cmd(&self, program: &str) -> Command {
-        let home = self.path("home");
-        let mut c = Command::new(program);
-        c.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env(
-                "DEMI_PI_COMMAND",
-                serde_json::json!([BIN, "fake-pi"]).to_string(),
-            )
-            .env("DEMI_FAKE_COMPACT_DELAY_MS", "500")
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("TERM", "xterm-256color")
-            .current_dir(self.path("work"));
-        c
-    }
-
-    fn demi(&self, args: &[&str]) -> Output {
-        self.cmd(BIN).args(args).output().unwrap()
-    }
-
-    fn jj(&self, cwd: &std::path::Path, args: &[&str]) -> String {
-        let out = self.cmd("jj").current_dir(cwd).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "jj {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.demi(args);
-        assert!(
-            out.status.success(),
-            "demi {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn rows(&self) -> Vec<Value> {
-        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
-    }
-
-    fn daemon_pid(&self) -> Option<i32> {
-        let output = self.demi(&["daemon", "status"]);
-        String::from_utf8_lossy(&output.stdout)
-            .split("pid ")
-            .nth(1)?
-            .split(',')
-            .next()?
-            .parse()
-            .ok()
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        if let Some(pid) = self.daemon_pid() {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        }
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.tmp.path())
-            .status();
+    fn new() -> Self {
+        let mut world = Self::sandbox();
+        fs::write(world.path("jj.toml"), "[user]\nname = \"TUI test\"\nemail = \"tui@example.invalid\"\n\n[snapshot]\nauto-update-stale = false\n").unwrap();
+        world.extra_env.extend([
+            ("DEMI_FAKE_COMPACT_DELAY_MS".into(), "500".into()),
+            ("TERM".into(), "xterm-256color".into()),
+        ]);
+        world
     }
 }
 
@@ -245,6 +154,7 @@ def connection(c):
                     assert req['params']['since']['w1']['seq'] == 1, req
                     send(c, {'method':'event', 'params':{'agentId':'w1','cursor':{'launch':1,'seq':1,'idx':0},'at':1,'event':{'type':'update','data':entries[0]['update']}}})
                 result = {}
+            elif m == 'hello': result = {'daemonVersion':'fixture','protocolVersion':req['params']['protocolVersion']}
             elif m == 'director.ensure': result = {'id':'w1','name':'w1'}
             elif m == 'agents.list': result = rows()
             elif m == 'requests.list':
@@ -261,7 +171,7 @@ def connection(c):
             elif m == 'agents.send':
                 sent.append(req['params'])
                 if mode in ('pending','spinner'): release.wait(10)
-                result = None
+                result = 'sent'
             elif m == 'agents.control' and mode == 'spinner':
                 controls.append(req['params'])
                 index = len(controls)-1
@@ -288,8 +198,8 @@ def connection(c):
             elif m == 'requests.respond':
                 responses.append(req['params'])
                 close_request(next(r for r in requests if r['id'] == req['params']['requestId']))
-                result = None
-            else: result = None
+                result = {}
+            else: result = {}
             send(c, {'id':req['id'],'result':result})
     except (OSError, ValueError): pass
 def serve():
@@ -637,8 +547,17 @@ try:
             assert buf.count(b'\x07')==1, 'rang again for the same question'
             open_request(text_request('C','w2'))
             wait_for(lambda: buf.count(b'\x07')==2)
+            key(b' ')
+            wait_for(lambda: shown('Leader') and shown('ctrl+r resume all'))
+            for row in ['a attach    r inbox', 's park      x kill', 'R resume   ctrl+r resume all', '? help']:
+                assert shown(row), screen.text()
             key(b'?')
             wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
+            for entry in ['pgup/pgdn  move 10 agents', 'Leader (space + key)',
+                          'space a  attach', 'space r  inbox', 'space s  park',
+                          'space x, then y  kill (confirm; parked: stop)',
+                          'space R  resume', 'space ctrl+r  resume all', 'space ?  this help']:
+                assert shown(entry), screen.text()
             key(ESC)
             wait_for(lambda: not shown('Keys'))
             quit_ui()
@@ -728,8 +647,8 @@ finally:
 );
 
 fn adversarial_pty(case: &str) {
-    let tmp = tempfile::tempdir().unwrap();
-    let jj_config = tmp.path().join("jj.toml");
+    let world = World::socket_only();
+    let jj_config = world.path("jj.toml");
     fs::write(
         &jj_config,
         r#"[user]
@@ -741,23 +660,20 @@ auto-update-stale = false
 "#,
     )
     .unwrap();
-    let output = Command::new("python3")
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .current_dir(tmp.path())
-        .env("JJ_CONFIG", tmp.path().join("jj.toml"))
-        .env("HOME", tmp.path())
-        .env("XDG_STATE_HOME", tmp.path().join("state"))
-        .env("XDG_DATA_HOME", tmp.path().join("data"))
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .env("DEMI_RUNTIME_DIR", tmp.path().join("rt"))
+    let output = world
+        .cmd("python3")
+        // This peer uses its root as HOME/cwd, unlike the real-daemon PTYs.
+        .env("HOME", world.path(""))
+        .env("XDG_STATE_HOME", world.path("state"))
+        .env("XDG_DATA_HOME", world.path("data"))
+        .env("XDG_CONFIG_HOME", world.path("config"))
         .env("JJ_CONFIG", &jj_config)
         .env("DEMI_BIN", BIN)
         .env("PTY_CASE", case)
         .env("EDITOR", "true")
         .env("TERM", "xterm-256color")
         .args(["-c", ADVERSARIAL_PTY])
-        .current_dir(tmp.path())
+        .current_dir(world.path(""))
         .output()
         .expect("Python standard-library PTY required");
     assert!(
@@ -1379,6 +1295,99 @@ except Exception:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn tui_path_popup_scroll_click_and_insert_keep_displayed_row_mapping_in_both_layouts() {
+    for width in [60, 120] {
+        let world = World::new();
+        fs::create_dir(world.path("work/paths")).unwrap();
+        for name in [
+            "c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09", "c10", "c11",
+        ] {
+            fs::write(world.path("work/paths").join(name), "").unwrap();
+        }
+        let driver = concat!(
+            r#"
+import codecs, fcntl, json, os, pathlib, pty, re, select, signal, struct, subprocess, termios, time
+binary, width = os.environ['DEMI_BIN'], int(os.environ['PTY_WIDTH'])
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, width, 0, 0))
+"#,
+            pty_screen!(),
+            r#"
+screen = Screen(rows=28, cols=width)
+def collect(duration=.08):
+    end = time.monotonic() + duration
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], .02)
+        if ready:
+            try: data = os.read(fd, 65536)
+            except OSError: return
+            if not data: return
+            screen.feed(data)
+def wait_for(predicate, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate(): return
+        collect(.04)
+    raise AssertionError(('timeout', screen.text()))
+def cli(args):
+    return subprocess.run([binary] + args, capture_output=True, text=True, env=os.environ.copy())
+def director_idle():
+    result = cli(['ls', '--json'])
+    return result.returncode == 0 and any(r['role'] == 'director' and r['status'] == 'idle' for r in json.loads(result.stdout))
+try:
+    wait_for(lambda: 'director' in screen.text() and director_idle())
+    os.write(fd, b'i@./paths/')
+    wait_for(lambda: ' Files ' in screen.text() and ' ./paths/c07 ' in screen.text())
+    os.write(fd, b'\x1b[B' * 9)
+    wait_for(lambda: ' ./paths/c09 ' in screen.text() and ' ./paths/c00 ' not in screen.text())
+    rows = screen.text().splitlines()
+    first = next(i for i, line in enumerate(rows) if ' ./paths/c02 ' in line)
+    left = 0 if width == 60 else 40
+    assert [rows[first + i][left+1:width-1].rstrip() for i in range(8)] == [' ./paths/c%02d' % i for i in range(2, 10)], rows
+    # Third visible row is match four, not match two or six. SGR mouse is
+    # one-based; click and complete through the same public terminal boundary.
+    click_row = first + 2
+    click_column = rows[click_row].index(' ./paths/c04 ') + 3
+    os.write(fd, ('\x1b[<0;%d;%dM' % (click_column + 1, click_row + 1)).encode())
+    os.write(fd, b'\t')
+    wait_for(lambda: ' Files ' not in screen.text())
+    os.write(fd, b'\r')
+    expected = '@' + str(pathlib.Path.cwd()) + '/./paths/c04'
+    def delivered():
+        result = cli(['show', 'director'])
+        return result.returncode == 0 and '> ' + expected in result.stdout and 'ok: ' + expected in result.stdout
+    wait_for(delivered)
+    os.kill(pid, signal.SIGTERM)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
+except Exception:
+    try: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    os.waitpid(pid, 0)
+    raise
+finally:
+    os.close(fd)
+"#
+        );
+        let output = world
+            .cmd("python3")
+            .args(["-c", driver])
+            .env("DEMI_BIN", BIN)
+            .env("PTY_WIDTH", width.to_string())
+            .output()
+            .expect("Python standard-library PTY required");
+        assert!(
+            output.status.success(),
+            "path-popup PTY width {width}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

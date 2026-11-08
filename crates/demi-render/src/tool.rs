@@ -3,23 +3,27 @@
 use crate::graphics::Gfx;
 use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
 use crate::selection::Row;
+use crate::theme;
 use crate::wrap::{truncate, wrap_rows as wrap_line};
-use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) const BLOCK_INDENT: usize = 2;
 const BODY_CAP: usize = 40; // full detail lives in the harness TUI (attach)
-// Use the 256-color neutral gray ramp (#a8a8a8), not ANSI slot 7 (Color::Gray):
-// themes can map that named slot to a chromatic foreground (e.g. Rosé Pine Dawn).
-const THINKING_GRAY: Color = Color::Indexed(248);
+
+fn content_indent(width: usize) -> usize {
+    width.saturating_sub(1).min(BLOCK_INDENT)
+}
 
 fn glyph(s: ToolStatus) -> Span<'static> {
     match s {
-        ToolStatus::Pending => "○".dim(),
-        ToolStatus::Running => "◐".cyan().dim(),
-        ToolStatus::Done => "✓".green().dim(),
-        ToolStatus::Failed => "✗".red(),
-        ToolStatus::Cancelled => "⊘".dim(),
+        ToolStatus::Pending => Span::styled(theme::TOOL_PENDING_GLYPH, theme::MUTED),
+        ToolStatus::Running => Span::styled(
+            theme::TOOL_RUNNING_GLYPH,
+            theme::RUNNING.patch(theme::MUTED),
+        ),
+        ToolStatus::Done => Span::styled("✓", theme::OK.patch(theme::MUTED)),
+        ToolStatus::Failed => Span::styled("✗", theme::FAILURE),
     }
 }
 
@@ -81,14 +85,14 @@ pub fn summary(t: &Tool) -> String {
         })
         .unwrap_or_else(|| {
             if t.status == ToolStatus::Running {
-                "…".into()
+                theme::ELLIPSIS.into()
             } else {
                 String::new()
             }
         })
 }
 
-pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
+pub fn header(t: &Tool, width: usize) -> Line<'static> {
     let sum = summary(t);
     let fixed = t.name.width() + 3; // "name ✓ "
     let sum_w = if sum.is_empty() { 0 } else { sum.width() + 2 };
@@ -96,11 +100,14 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
     let params_room = width
         .saturating_sub(fixed + sum_w)
         .max(12.min(t.params.width()));
-    let params = truncate(Line::from(t.params.clone().dim()), params_room);
+    let params = truncate(
+        Line::from(Span::styled(t.params.clone(), theme::MUTED)),
+        params_room,
+    );
     // Keep tool details secondary to agent prose, but make the tool title easy to scan.
     // Status glyphs and failure summaries retain their semantic colors.
     let mut spans = vec![
-        Span::from(t.name.clone()).magenta().bold(),
+        Span::styled(t.name.clone(), theme::TOOL_NAME),
         " ".into(),
         glyph(t.status),
         " ".into(),
@@ -108,9 +115,9 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
     spans.extend(params.spans);
     if !sum.is_empty() {
         let s = if t.status == ToolStatus::Failed {
-            Style::new().red()
+            theme::FAILURE
         } else {
-            Style::new().dim()
+            theme::MUTED
         };
         // Two spaces part the params from the summary (the glyph's space suffices alone).
         if !t.params.is_empty() {
@@ -118,11 +125,7 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
         }
         spans.push(Span::styled(sum, s));
     }
-    let mut l = truncate(Line::from(spans), width);
-    if focused {
-        l = l.style(Style::new().reversed());
-    }
-    l
+    truncate(Line::from(spans), width)
 }
 
 fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
@@ -130,9 +133,13 @@ fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
         return v;
     }
     let hidden = v.len() - BODY_CAP;
-    let note = Row::from(Line::from(
-        format!("… {hidden} more rows (attach for full output)").dim(),
-    ));
+    let note = Row::from(Line::from(Span::styled(
+        format!(
+            "{} {hidden} more rows (attach for full output)",
+            theme::ELLIPSIS
+        ),
+        theme::MUTED,
+    )));
     if from_end {
         v.drain(..hidden);
         v.insert(0, note);
@@ -146,21 +153,14 @@ fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
     v
 }
 
-pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
-    body_gfx(t, width, None)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
-}
-
-/// [`body`], drawing images (and Mermaid in prose) when `gfx` is given.
+/// An expanded tool body, drawing images (and Mermaid in prose) when `gfx` is given.
 pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
     let indent = width.saturating_sub(1).min(2);
     let w = width - indent;
-    let cap = |v, end| {
+    let cap_and_truncate = |v, end| {
         cap(v, end)
             .into_iter()
             .map(|mut row| {
@@ -184,31 +184,34 @@ pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) ->
             ToolOut::Terminal { text, exit_code } => {
                 let mut v: Vec<_> = text
                     .lines()
-                    .flat_map(|l| wrap_line(Line::from(l.to_string()).dim(), w))
+                    .flat_map(|l| wrap_line(Line::from(l.to_string()).style(theme::MUTED), w))
                     .collect();
                 if let Some(c) = exit_code.filter(|c| *c != 0) {
-                    v.push(Row::from(Line::from(format!("exit {c}").red())));
+                    v.push(Row::from(Line::from(Span::styled(
+                        format!("exit {c}"),
+                        theme::FAILURE,
+                    ))));
                 }
-                cap(v, true)
+                cap_and_truncate(v, true)
             }
-            ToolOut::Text(s) if t.kind == ToolKind::Read => cap(
+            ToolOut::Text(s) if t.kind == ToolKind::Read => cap_and_truncate(
                 crate::markdown::code_rows(s, crate::highlight::lang_for_path(&t.params), w),
                 false,
             ),
-            ToolOut::Text(s) => cap(
+            ToolOut::Text(s) => cap_and_truncate(
                 s.lines()
-                    .flat_map(|l| wrap_line(Line::from(l.to_string()).dim(), w))
+                    .flat_map(|l| wrap_line(Line::from(l.to_string()).style(theme::MUTED), w))
                     .collect(),
                 false,
             ),
-            ToolOut::Markdown(m) => cap(
+            ToolOut::Markdown(m) => cap_and_truncate(
                 crate::markdown::markdown_gfx(m, w, gfx.as_deref_mut())
                     .into_iter()
                     .map(|l| {
                         if crate::graphics::is_image_row(&l.line) {
                             return l;
                         }
-                        let style = l.line.style.dim();
+                        let style = l.line.style.patch(theme::MUTED);
                         let mut l = l;
                         l.line = l.line.style(style);
                         l
@@ -230,47 +233,26 @@ pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) ->
 }
 
 /// A thinking block: collapsed, one compact first-words row; expanded, the full body.
-pub fn thinking_lines(
-    text: &str,
-    redacted: bool,
-    width: usize,
-    expanded: bool,
-    focused: bool,
-) -> Vec<Line<'static>> {
+pub fn thinking_lines(text: &str, width: usize, expanded: bool) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
-    thinking_rows(text, redacted, width, expanded, focused)
+    thinking_rows(text, width, expanded)
         .into_iter()
         .map(|row| row.line)
         .collect()
 }
 
-pub(crate) fn thinking_rows(
-    text: &str,
-    redacted: bool,
-    width: usize,
-    expanded: bool,
-    focused: bool,
-) -> Vec<Row> {
+pub(crate) fn thinking_rows(text: &str, width: usize, expanded: bool) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
-    let text = if redacted { "(redacted)" } else { text };
-    let style = Style::new().dim().italic().fg(THINKING_GRAY);
-    let spans = crate::markdown::gist(text)
-        .spans
-        .into_iter()
-        .map(|mut s| {
-            s.style = s.style.patch(style);
-            s
-        })
-        .collect::<Vec<_>>();
+    let style = theme::THINKING;
     if expanded {
         // The whole body replaces the one-row gist, so its opening isn't
         // shown twice; its first row is the row to focus and click.
-        let indent = width.saturating_sub(1).min(2);
-        let mut body: Vec<Row> = crate::markdown::markdown_gfx(text, width - indent, None)
+        let indent = content_indent(width);
+        let body: Vec<Row> = crate::markdown::markdown_gfx(text, width - indent, None)
             .into_iter()
             .map(|mut l| {
                 l.line.style = l.line.style.patch(style);
@@ -281,18 +263,20 @@ pub(crate) fn thinking_rows(
                 l
             })
             .collect();
-        if let Some(first) = body.first_mut() {
-            if focused {
-                first.line.style = first.line.style.reversed();
-            }
+        if !body.is_empty() {
             return body;
         }
     }
+    let spans = crate::markdown::gist(text)
+        .spans
+        .into_iter()
+        .map(|mut s| {
+            s.style = s.style.patch(style);
+            s
+        })
+        .collect::<Vec<_>>();
     // Style the line too, so a truncation ellipsis inherits the thinking treatment.
-    let mut head = truncate(Line::from(spans), width).style(style);
-    if focused {
-        head.style = head.style.reversed();
-    }
+    let head = truncate(Line::from(spans), width).style(style);
     vec![Row::from(head)]
 }
 
@@ -303,41 +287,29 @@ pub(crate) fn mail_lines(
     text: &str,
     width: usize,
     expanded: bool,
-    focused: bool,
     gfx: Option<&mut Gfx<'_>>,
 ) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
-    let mut v: Vec<Row> = if expanded && width > 2 {
+    let v: Vec<Row> = if expanded && width > 2 {
         crate::markdown::markdown_gfx(text, width, gfx)
     } else {
         vec![Row::from(truncate(crate::markdown::gist(text), width))]
     };
-    if focused && let Some(first) = v.first_mut() {
-        first.line.style = first.line.style.reversed();
-    }
     v
-}
-
-pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
-    tool_lines_gfx(t, width, expanded, focused, None)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
 }
 
 pub(crate) fn tool_lines_gfx(
     t: &Tool,
     width: usize,
     expanded: bool,
-    focused: bool,
     gfx: Option<&mut Gfx<'_>>,
 ) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
-    let mut v = vec![Row::from(header(t, width, focused))];
+    let mut v = vec![Row::from(header(t, width))];
     if expanded {
         v.extend(body_gfx(t, width, gfx));
     }

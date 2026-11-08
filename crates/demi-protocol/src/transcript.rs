@@ -31,33 +31,19 @@ impl Transcript {
     /// Applies one live update. Updates with no transcript meaning (usage,
     /// commands, session info) are ignored.
     pub fn apply(&mut self, at: Timestamp, update: &SessionUpdate) {
+        let key = key(update);
+        let existing = key.as_ref().and_then(|k| self.index.get(k)).copied();
         match update {
-            SessionUpdate::UserMessageChunk(c) => self.chunk(
-                at,
-                update,
-                c.message_id.as_ref().map(|m| Key::User(m.to_string())),
-            ),
-            SessionUpdate::AgentMessageChunk(c) => self.chunk(
-                at,
-                update,
-                c.message_id.as_ref().map(|m| Key::Agent(m.to_string())),
-            ),
-            SessionUpdate::AgentThoughtChunk(c) => self.chunk(
-                at,
-                update,
-                c.message_id.as_ref().map(|m| Key::Thought(m.to_string())),
-            ),
-            SessionUpdate::ToolCall(t) => {
-                let key = Key::Tool(t.tool_call_id.to_string());
-                match self.index.get(&key) {
-                    Some(&i) => self.entries[i].update = update.clone(),
-                    None => self.push(Some(key), at, update.clone()),
-                }
-            }
+            SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::AgentMessageChunk(_)
+            | SessionUpdate::AgentThoughtChunk(_) => self.chunk(at, update, key, existing),
+            SessionUpdate::ToolCall(_) | SessionUpdate::CompactionUpdate(_) => match existing {
+                Some(i) => self.entries[i].update = update.clone(),
+                None => self.push(key, at, update.clone()),
+            },
             SessionUpdate::ToolCallUpdate(u) => {
-                let key = Key::Tool(u.tool_call_id.to_string());
-                match self.index.get(&key) {
-                    Some(&i) => {
+                match existing {
+                    Some(i) => {
                         if let SessionUpdate::ToolCall(t) = &mut self.entries[i].update {
                             t.update(u.fields.clone());
                         }
@@ -66,15 +52,8 @@ impl Transcript {
                     None => {
                         let mut t = ToolCall::new(u.tool_call_id.clone(), "");
                         t.update(u.fields.clone());
-                        self.push(Some(key), at, SessionUpdate::ToolCall(t));
+                        self.push(key, at, SessionUpdate::ToolCall(t));
                     }
-                }
-            }
-            SessionUpdate::CompactionUpdate(c) => {
-                let key = Key::Compaction(c.compaction_id.to_string());
-                match self.index.get(&key) {
-                    Some(&i) => self.entries[i].update = update.clone(),
-                    None => self.push(Some(key), at, update.clone()),
                 }
             }
             SessionUpdate::Plan(_) | SessionUpdate::Notice(_) => {
@@ -122,12 +101,15 @@ impl Transcript {
 
     /// Appends text chunks to the entry with the same message id; anything
     /// else (no id, non-text content) becomes its own entry.
-    fn chunk(&mut self, at: Timestamp, update: &SessionUpdate, key: Option<Key>) {
-        let Some(key) = key else {
-            return self.push(None, at, update.clone());
-        };
-        let Some(&i) = self.index.get(&key) else {
-            return self.push(Some(key), at, update.clone());
+    fn chunk(
+        &mut self,
+        at: Timestamp,
+        update: &SessionUpdate,
+        key: Option<Key>,
+        existing: Option<usize>,
+    ) {
+        let Some(i) = existing else {
+            return self.push(key, at, update.clone());
         };
         let (Some(new), Some(old)) = (chunk_text(update), chunk_mut(&mut self.entries[i].update))
         else {
@@ -146,6 +128,7 @@ fn key(u: &SessionUpdate) -> Option<Key> {
         SessionUpdate::AgentMessageChunk(c) => Key::Agent(c.message_id.as_ref()?.to_string()),
         SessionUpdate::AgentThoughtChunk(c) => Key::Thought(c.message_id.as_ref()?.to_string()),
         SessionUpdate::ToolCall(t) => Key::Tool(t.tool_call_id.to_string()),
+        SessionUpdate::ToolCallUpdate(u) => Key::Tool(u.tool_call_id.to_string()),
         SessionUpdate::CompactionUpdate(c) => Key::Compaction(c.compaction_id.to_string()),
         _ => return None,
     })
@@ -271,6 +254,131 @@ mod tests {
     }
 
     #[test]
+    fn live_and_paged_keys_match_without_cross_kind_collisions() {
+        use serde_json::json;
+
+        // All five namespaces deliberately share one id. Both fresh live
+        // lookup and reindexing a page must resolve the same distinct keys.
+        let initial: Vec<SessionUpdate> = serde_json::from_value(json!([
+            {"sessionUpdate": "user_message_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "user"}},
+            {"sessionUpdate": "agent_message_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "agent"}},
+            {"sessionUpdate": "agent_thought_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "thought"}},
+            {"sessionUpdate": "tool_call", "toolCallId": "same", "title": "run"},
+            {"sessionUpdate": "compaction_update", "compactionId": "same", "status": "in_progress"}
+        ]))
+        .unwrap();
+        let updates: Vec<SessionUpdate> = serde_json::from_value(json!([
+            {"sessionUpdate": "user_message_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "+"}},
+            {"sessionUpdate": "agent_message_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "+"}},
+            {"sessionUpdate": "agent_thought_chunk", "messageId": "same",
+             "content": {"type": "text", "text": "+"}},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "same", "status": "completed"},
+            {"sessionUpdate": "compaction_update", "compactionId": "same", "status": "completed"}
+        ]))
+        .unwrap();
+        let page: Vec<_> = initial
+            .iter()
+            .map(|update| TranscriptEntry {
+                at: Timestamp(1),
+                update: update.clone(),
+            })
+            .collect();
+        let mut live = Transcript::default();
+        for update in &initial {
+            live.apply(Timestamp(1), update);
+        }
+        let mut paged = Transcript::from_entries(page.clone());
+        // A repeated earlier page stays unchanged; only its last occurrence
+        // is eligible for later chunks, tool patches and compactions.
+        let mut prepended = Transcript::from_entries(page.clone());
+        prepended.prepend(&page);
+        for t in [&mut live, &mut paged, &mut prepended] {
+            for update in &updates {
+                t.apply(Timestamp(2), update);
+            }
+        }
+        assert_eq!(live.entries(), paged.entries());
+        assert_eq!(live.entries().len(), 5);
+        assert_eq!(&prepended.entries()[..5], &page);
+        assert_eq!(&prepended.entries()[5..], live.entries());
+        for (entry, expected) in live
+            .entries()
+            .iter()
+            .take(3)
+            .zip(["user+", "agent+", "thought+"])
+        {
+            assert_eq!(chunk_text(&entry.update).as_deref(), Some(expected));
+            assert_eq!(entry.at, Timestamp(1));
+        }
+        let SessionUpdate::ToolCall(tool) = &live.entries()[3].update else {
+            panic!()
+        };
+        assert_eq!(tool.status, ToolCallStatus::Completed);
+        let SessionUpdate::CompactionUpdate(compaction) = &live.entries()[4].update else {
+            panic!()
+        };
+        assert_eq!(compaction.status, CompactionStatus::Completed);
+
+        // A later full call replaces the patched call under that same key.
+        live.apply(
+            Timestamp(3),
+            &SessionUpdate::ToolCall(ToolCall::new("same", "replacement")),
+        );
+        assert_eq!(live.entries().len(), 5);
+        let SessionUpdate::ToolCall(tool) = &live.entries()[3].update else {
+            panic!()
+        };
+        assert_eq!(tool.title, "replacement");
+        assert_eq!(live.entries()[3].at, Timestamp(1));
+    }
+
+    #[test]
+    fn nontext_and_idless_chunks_stay_separate_and_ignored_updates_stay_out() {
+        use serde_json::json;
+        let mut t = Transcript::default();
+        let image: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+            "content": {"type": "image", "data": "AA==", "mimeType": "image/png"}
+        }))
+        .unwrap();
+        t.apply(Timestamp(1), &chunk("m1", "first"));
+        t.apply(Timestamp(2), &image);
+        t.apply(Timestamp(3), &chunk("m1", "+"));
+        t.apply(Timestamp(4), &image);
+        let idless: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "plain"}
+        }))
+        .unwrap();
+        t.apply(Timestamp(5), &idless);
+        t.apply(Timestamp(6), &idless);
+        let ignored: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "available_commands_update", "availableCommands": []
+        }))
+        .unwrap();
+        t.apply(Timestamp(7), &ignored);
+        assert_eq!(t.entries().len(), 5);
+        assert_eq!(text(&t.entries()[0]), "first+");
+        assert_eq!(t.entries()[1].update, image);
+        assert_eq!(t.entries()[2].update, image);
+        assert_eq!(t.entries()[3].update, idless);
+        assert_eq!(t.entries()[4].update, idless);
+
+        // If the first indexed entry is nontext, a later text chunk must
+        // not overwrite it either.
+        let mut first_image = Transcript::default();
+        first_image.apply(Timestamp(1), &image);
+        first_image.apply(Timestamp(2), &chunk("m1", "text"));
+        assert_eq!(first_image.entries().len(), 2);
+        assert_eq!(first_image.entries()[0].update, image);
+        assert_eq!(text(&first_image.entries()[1]), "text");
+    }
+
+    #[test]
     fn orphan_tool_updates_and_idless_chunks_get_their_own_entries() {
         let mut t = Transcript::default();
         t.apply(
@@ -279,6 +387,23 @@ mod tests {
                 "x",
                 ToolCallUpdateFields::new().status(ToolCallStatus::Failed),
             )),
+        );
+        // Repeated orphan patches find the synthesized full call, including
+        // after a page reindex, rather than creating duplicate tool rows.
+        t = Transcript::from_entries(t.entries().to_vec());
+        t.apply(
+            Timestamp(2),
+            &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "x",
+                ToolCallUpdateFields::new().title("patched"),
+            )),
+        );
+        let SessionUpdate::ToolCall(tool) = &t.entries()[0].update else {
+            panic!()
+        };
+        assert_eq!(
+            (tool.title.as_str(), tool.status),
+            ("patched", ToolCallStatus::Failed)
         );
         let plain = SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
             TextContent::new("a"),

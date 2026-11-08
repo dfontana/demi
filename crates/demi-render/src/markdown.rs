@@ -3,15 +3,20 @@
 use crate::graphics::Gfx;
 use crate::highlight::highlight;
 use crate::selection::Row;
+use crate::theme;
 use crate::wrap::wrap_rows as wrap_line;
 use pulldown_cmark::{CodeBlockKind, Event, Options as P, Parser, Tag, TagEnd};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::fmt::Write as _;
 use tui_markdown::{Options, StyleSheet};
 
 #[path = "markdown_selection.rs"]
 mod selection;
+
+fn inline_code_style(inherited: Style) -> Style {
+    inherited.patch(theme::CODE)
+}
 
 #[derive(Clone)]
 struct DemiStyle;
@@ -27,16 +32,16 @@ impl StyleSheet for DemiStyle {
         ""
     }
     fn code(&self) -> Style {
-        Style::new().cyan()
+        inline_code_style(Style::default())
     }
     fn link(&self) -> Style {
-        Style::new().cyan().underlined()
+        theme::LINK
     }
     fn blockquote(&self) -> Style {
-        Style::new().dim()
+        theme::MUTED
     }
     fn table_border(&self) -> Style {
-        Style::new().dark_gray()
+        theme::TABLE_BORDER
     }
     fn table_header(&self) -> Style {
         Style::new().bold()
@@ -78,11 +83,11 @@ fn fence_closed(block: &str) -> bool {
     })
 }
 
-fn segments(src: &str) -> Vec<Seg<'_>> {
+fn segments<'a>(src: &'a str, parser: Parser<'a>) -> Vec<Seg<'a>> {
     let mut segs = Vec::new();
     let (mut depth, mut last) = (0usize, 0usize);
     let mut code: Option<(String, String, usize, bool)> = None;
-    for (ev, r) in Parser::new_ext(src, parse_opts()).into_offset_iter() {
+    for (ev, r) in parser.into_offset_iter() {
         match ev {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if depth == 0 => {
                 if r.start > last {
@@ -159,7 +164,10 @@ fn mermaid(body: &str, width: usize, closed: bool, gfx: Option<&mut Gfx<'_>>) ->
             .collect(),
         Err(e) => {
             let mut v = wrap_line(
-                Line::from(format!("mermaid: {e}; showing source").dim().italic()),
+                Line::from(Span::styled(
+                    format!("mermaid: {e}; showing source"),
+                    theme::MUTED_ITALIC,
+                )),
                 width,
             );
             v.extend(code_rows(body, "mermaid", width));
@@ -173,7 +181,7 @@ fn mermaid(body: &str, width: usize, closed: bool, gfx: Option<&mut Gfx<'_>>) ->
 // have normalized whitespace but retain escapes/entities: escaping them again changes lookup.
 // Values, in contrast, are unescaped; protect delimiters, backslashes, entities and line breaks
 // with numeric entities so reparsing recovers exactly the parser's destination and title.
-fn reference_definitions(src: &str) -> String {
+fn reference_definitions(parser: &Parser<'_>) -> String {
     fn value(s: &str) -> String {
         let mut out = String::new();
         for c in s.chars() {
@@ -185,7 +193,6 @@ fn reference_definitions(src: &str) -> String {
         }
         out
     }
-    let parser = Parser::new_ext(src, parse_opts());
     let mut out = String::new();
     for (label, def) in parser.reference_definitions().iter() {
         write!(out, "[{label}]: <{}>", value(&def.dest)).unwrap();
@@ -197,16 +204,8 @@ fn reference_definitions(src: &str) -> String {
     out
 }
 
-/// Markdown as wrapped lines. Text that consists of Demi envelopes (pushed results,
-/// agent messages, requests) renders as a heading per envelope over its Markdown body.
-pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
-    markdown_gfx(src, width, None)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
-}
-
-/// [`markdown`], drawing Mermaid as images when `gfx` is given.
+/// Markdown as wrapped lines, drawing Mermaid as images when `gfx` is given.
+/// Text consisting of Demi envelopes renders as a heading over each Markdown body.
 pub(crate) fn markdown_gfx(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
@@ -229,11 +228,12 @@ fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> 
     let readable = crate::markup::readable(src);
     let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
-    // Preserve document-wide link definitions across our top-level code segments.
+    // Read document-wide link definitions before consuming the same parser for segments.
     // Footnote numbering across fences is still a spike limitation.
-    let definitions = reference_definitions(src);
+    let parser = Parser::new_ext(src, parse_opts());
+    let definitions = reference_definitions(&parser);
     let mut out: Vec<Row> = Vec::new();
-    for seg in segments(src) {
+    for seg in segments(src, parser) {
         let mut lines: Vec<Row> = match seg {
             Seg::Md(s) if s.trim().is_empty() => continue,
             Seg::Md(s) => {
@@ -246,9 +246,8 @@ fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> 
             }
             Seg::Code { lang, body, .. } => code_rows(&body, &lang, width),
         };
-        while lines.first().is_some_and(|l| l.line.width() == 0) {
-            lines.remove(0);
-        }
+        let leading = lines.iter().take_while(|l| l.line.width() == 0).count();
+        lines.drain(..leading);
         while lines.last().is_some_and(|l| l.line.width() == 0) {
             lines.pop();
         }
@@ -262,7 +261,7 @@ fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> 
 
 /// A one-line summary of `src` for collapsed rows: the inline text of its first block
 /// with text (a table's header row, a code block's first line), with emphasis styles.
-/// Envelopes summarise as the first one's id-less heading and body. Unlike [`markdown`]
+/// Envelopes summarise as the first one's id-less heading and body. Unlike [`markdown_gfx`]
 /// it still parses the whole text but never lays it out or highlights it.
 pub(crate) fn gist(src: &str) -> Line<'static> {
     let Some(envelopes) = crate::markup::envelopes(src) else {
@@ -271,17 +270,19 @@ pub(crate) fn gist(src: &str) -> Line<'static> {
     let first = &envelopes[0];
     let mut line = first.heading(false);
     let body = match first.gist() {
-        Some(g) if first.failed() => Line::from(g.red()),
+        Some(g) if first.failed() => Line::from(Span::styled(g, theme::FAILURE)),
         Some(g) => Line::from(g),
         None => document_gist(first.body),
     };
     if !body.spans.is_empty() {
-        line.spans.push(" — ".dim());
+        line.spans.push(Span::styled(" — ", theme::MUTED));
         line.spans.extend(body.spans);
     }
     if envelopes.len() > 1 {
-        line.spans
-            .push(format!(" (+{} more)", envelopes.len() - 1).dim());
+        line.spans.push(Span::styled(
+            format!(" (+{} more)", envelopes.len() - 1),
+            theme::MUTED,
+        ));
     }
     line
 }
@@ -327,7 +328,7 @@ fn document_gist(src: &str) -> Line<'static> {
                 None => continue,
             },
             Event::Code(t) => {
-                spans.push(Span::styled(t.into_string(), style.cyan()));
+                spans.push(Span::styled(t.into_string(), inline_code_style(style)));
                 continue;
             }
             Event::TaskListMarker(done) => (if done { "[x] " } else { "[ ] " }).into(),

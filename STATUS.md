@@ -2,7 +2,9 @@
 
 Current state only; keep it short. History, per-ticket evidence and review reports are in jj history (this file was rewritten in jj change `pplnkzzl`; `jj file show -r pplnkzzl- STATUS.md` has the long form). Milestones and backlog: [ROADMAP](docs/ROADMAP.md).
 
-## Now (2026-11-09)
+## Now (2026-11-14)
+
+- **Cleanup:** production-refactor slices advance **54→55**; the top-level checklist remains **108/146**. The independently approved code candidate `4a83641468fe7beceff8c7f6eaf54185d62067d0` is the `cleanup-bugfix` tip. Only the nested `Completion::Models`/`App::on_models` child is complete; the broader `complete()` row and `on_controlled`, `on_interrupted`, `key_with_worker`, and `input_key` remain open. Next: owner-directed integration.
 
 - **Opt-in ntfy phone push** (local `main` build `c642897a`, installed and restarted 2026-11-09): `[notify.ntfy] server_url/topic`, direct curl delivery, director-only questions/errors/rate limits and successful settlement after the whole registry is quiet. Transition dedupe, silent restart baseline, explicit normal priority, plain title/body/emoji tag only; README and DESIGN §12 describe limits. Review fixes require HTTP 2xx, redact parser/reload diagnostics, preserve independent live root attention across unrelated replay, retain idle dedupe across stats traffic, distinguish explicit outer-run identity from compaction/activity, retain persisted error origins, and cancel/reap curl on normal shutdown; self-hosted iOS forwarding is documented. Rust 1.96.1 offline/locked, temporary HOME, `TMPDIR=/tmp`, dedicated cache target, debug/incremental off: scoped daemon checks/clippy and **81 daemon/workspace, 56 adapter and 22 protocol tests passed** (159 total), including **25** focused config/lifecycle/replay/compaction/fake-curl/local real-curl checks. No full-workspace build or live ntfy/iOS delivery check; no remote push.
 
@@ -25,50 +27,37 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 ## Validation
 
-Director-name deployment on mainline (2026-11-07, Rust 1.96.1, offline/locked, temporary HOME, debug/incremental off, one build job): fmt and workspace/all-targets clippy `-D warnings` clean; **11 focused tests passed** (5 config/registry, 3 rename/restart/collision, attach, default/`Demi` TUI journey, bridge Node runner). Reused only the recorded mainline `integrate-media-mainline/target`; release used a fresh separate target. Release build, atomic install, byte/hash comparison and `--help`/`--version` passed. The installed binary passed two isolated fake-Pi journeys with the candidate and final owner-config copy: name/spec, CLI send/show lookup and installed role-gated bridge. Only `director.name` was added to owner config; TOML and unrelated bytes/values verified. No live owner registry/session access or RPC, provider call, restart or push. Worker evidence remains **693 workspace tests passed**, Node **18/18** and independent adversarial review without blockers; its initial unchanged delivery-test error passed isolated and full reruns, not diagnosed here. No new full-workspace run during deployment.
+App::on_models extraction, code candidate `4a83641468fe7beceff8c7f6eaf54185d62067d0`: independent review approved. Rust **1.96.1**, offline/locked:
+- Picker-filtered `demi-tui` tests — **9 passed**.
+- Each of these focused filters — **1 passed**: `shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft`; `typing_thinking_with_an_argument_straight_through_applies_it`; `unknown_control_leader_and_empty_thinking_cycle_report_status`.
+- Exact `demi-it` TUI journey `tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft` — **1 passed**.
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy -p demi-tui -p demi-it --all-targets --offline --locked -- -D warnings` — passed.
 
-Combined mainline media integration, 2026-11-07 (Rust 1.96.1, offline/locked, `TMPDIR=/tmp`, temporary HOME, debug/incremental off, dedicated `integrate-media-mainline/target`): fmt and workspace/all-targets clippy `-D warnings` clean; `cargo test --workspace` **686 passed, 0 failed**, including **246** adapter/render/TUI tests and **29** TUI PTYs; an additional **5** graphics tests passed with `--no-default-features` (Mermaid PNG is still built in). The bridge Node runner passed; strict tsc was last run on `mzlqpmkm` (bridge unchanged). The final independent media re-review also passed fake-terminal journeys for display/fallback, scrolling, resize, attach/editor return and late replies; no real-terminal visual check.
+Linux/fake-harness evidence only; no full TUI-suite or workspace validation, live-harness, real-terminal, or macOS validation. This docs-only record reran no code tests.
 
-Release-profile check (2026-11-07, Rust 1.96.1, offline/locked, `TMPDIR=/tmp`, debug info off, incremental off, dedicated `release-profile/target`, temporary HOME): fmt, release build of `demi`, release clippy (`demi`/`demi-it`, all targets, `-D warnings`) and two release fake-harness journeys passed: CLI dispatch/send/show and the TUI editor/inbox/terminal-restore PTY smoke. The stripped pre-media mainline ELF is 21,523,384 bytes, with no `.debug_*` or `.symtab` sections; `--help`/`--version` pass. The first build hit a 20-minute tool timeout; its warm retry passed. This was focused validation, not a new full-suite run or a runtime benchmark.
-
-- Flaky-test fixes recovered from `nyumxqsw` and integrated above the owner's docs/release-profile work (2026-11-07): fmt and clippy clean; `cargo test --workspace` **649 passed, 0 failed** in the source workspace. After the fixes, on 4 cores with 12 busy loops: `nonzero_exit_across_restart…`, `park_then_send…` and `a_busy_director…` 0/50 each; with 8 busy loops the `tui` suite at 8 threads failed in 0 of 12 runs (before: `nonzero_exit…` 5/20 isolated, `park_then_send…` 2/40 loaded, the `tui` suite failed in 7 of 13 loaded runs).
-- Follow-up recovery in `demi-flaky` (2026-11-07): fmt/clippy clean; full workspace **649 passed, 0 failed** (Rust 1.96.1, offline/locked, temporary HOME). With 12 busy loops on 4 cores plus concurrent tests, rate-limit continuation, concurrent admission, refused compaction push and attached restart each passed **40/40**; hydration suite **40/40**. Reply waits fix the director seed and hydration send setup; resume now correctly reports an in-progress stop. The reported attached-restart ConnectionReset remains unexplained (0/70 focused loaded attempts here).
-- Mainline integration check on `kwrnwrty` (2026-11-07, Rust 1.96.1, offline/locked, `TMPDIR=/tmp`, debug/incremental off, temporary HOME, dedicated `integrate-flaky/target`): fmt and scoped clippy (`demi-daemon`, `demi-protocol`, `demi-it`, all targets, `-D warnings`) clean; protocol **16/16**, daemon/delivery **80/80**, hydration **4/4**, TUI PTYs **21/21**. No new full-workspace run, live harness call, install or daemon restart.
-- **Never share a `CARGO_TARGET_DIR` between jj workspaces.** Cargo's freshness check is package-relative and by mtime, so one checkout can run another's test binaries without rebuilding (reproduced). This is the likely cause of the protocol snapshot "flake" (byte-identical schema, fixed by a rebuild); those two tests now name it instead.
-
-Tests use the fake Pi and a Python fake zmx under a temporary HOME, plus disposable jj repos. Live behaviour is evidenced only by the owner's runs ([DOGFOOD log](docs/DOGFOOD.md#log)) and daily use.
-
-## Reviews
-
-The 2026-11-05 adversarial and user-journey reviews of `vwspyuxq` and the director-integrated TUI commits (`uvnrkypl` … `qsxyqwtz`) found no P1. Their findings are fixed in `mzlqpmkm` (the thinking colour finding was set aside by the owner):
-
-- `space` in the inbox: the leader now takes the next key in every pane, so `space x` arms the kill instead of declining the request.
-- Inbox focus: Tab skips an empty inbox; entering it by Tab remembers the pane Esc returns to; answering the last open request returns there too.
-- `i` puts an input left in Normal mode back in Insert, so the first typed character is no longer a Helix command.
-- Footer without a leading `·`; help sized to its entries (two balanced columns, wrapping, else one scrolling column), never clipped; expanded thinking shows its body once; the inbox form row says how to answer (`ctrl+x cancel` everywhere) instead of repeating the status.
-- Header model and thinking in Pi's `provider/id:level` notation, `default model` when unset.
-- A failed daemon start shows only that start's `demid.log` lines.
-- `[director] exclude_tools` refuses Pi `*` patterns that would match Demi's own tools (`*`, `d*`).
-
-The PTY test regression (`tui_sends_from_editor_and_restores_the_terminal`) was fixed by the director in `yvltvsyk` (`Esc j i` after answering). The narrow inbox/mail-pulse work had its own review (director's worker); these fixes had no separate re-review.
+Other independently reviewed checklist evidence still cited by [CLEANUP](docs/CLEANUP.md) (Rust 1.96.1, offline/locked; scoped Linux/fake-harness evidence unless noted):
+- Result-envelope fixture `a3466a0bb7dbba94cd15987c761eb0c533900a0c` (test-only): Rust 1.96.1 offline/locked; 11 daemon delivery tests, bridge Node delivery/tools 16 tests (reviewer ran all 41), exact fake-client `demi-it` bridge journey 1 passed, fmt and scoped daemon/it clippy passed. No live Pi/full-workspace validation.
+- Path accessors `e979ccae04c7aef0213fb36ec6311e6f0a38b29f`: reviewer passed 25 `demi`, 144 daemon unit, 7 daemon workspace tests, focused attach-restart and CLI/TUI detach–reattach journeys, fmt and scoped all-target clippy. Linux/fake only; no full-workspace, live-harness or macOS validation.
+- Exit receipt reader `6452411f397dde59512f5913d664f280d8bfa818`: reviewer approved; 147 daemon lib tests, two exact fake-harness journeys, fmt and scoped daemon/it clippy passed. Tests do not directly exercise `Actor::lost` or inject registry/reply failures; those paths were reviewed for source equivalence. Linux/fake only; no full-workspace, live-harness or macOS validation.
+- Director-list scans `b494e12018b051fd018b7c932945928e6e2165a1`: 145 daemon unit + 7 workspace tests and two exact fake-daemon journeys, fmt and scoped clippy passed; reviewer additionally ran 968 workspace tests. No live-harness or macOS acceptance.
+- `Actor::emit` mode `0c3df6a561438f7bfdc119908c16fec22fff9047`: 150 daemon lib tests, six exact fake-daemon journeys (1 each), fmt and scoped daemon/it clippy passed; independent review approved. Linux/fake only; no full-workspace, live-harness or macOS validation.
+- Pi diagnostic label `71593621e2367bd35a720b8556dcdafeab57039c`: 76 adapter tests, two focused codec/hydration tests and one exact fake-harness hydration journey, fmt and scoped adapter/it clippy passed; implementer and reviewer approved. Linux/fake only; no full-workspace, live-harness or macOS validation.
 
 ## Owner next
 
-1. **Finish activating the installed build** (demid restarted 2026-11-07): relaunch the existing director harness on the same session for the named prompt, and reopen the TUI for the new display code. `director new` is not needed to rename the existing session.
-2. **Images/Mermaid, visual check** (after activation; nothing was seen in a real terminal). In kitty: ask an agent to `read` a PNG/JPEG screenshot and expand the read row; have it answer with a ` ```mermaid ` flowchart; confirm the images, legibility on your light theme, that scrolling clips them cleanly, resizing/font-size changes re-fit them, and they come back after `space a` (attach and detach) and `ctrl+g`. Over SSH from kitty (`TERM=xterm-kitty`), the same. In Termius and inside tmux you should see only the text forms and no stray characters. With Demi itself inside zmx, note what happens (zmx answers for itself; it may show images, text, or garbage on a Termius client). Mermaid PNG export is always built in; runtime text/ASCII fallbacks remain. To avoid detection, remove kitty/Ghostty identification from `TERM`, `TERM_PROGRAM` and `KITTY_WINDOW_ID`.
-3. Visual acceptance in your terminal(s) of the installed build: thinking text in gray 248, the header (`model:level`, no cache stats), the inbox list/detail flow on narrow and wide terminals, and the waiting-mail pulse.
-4. [DOGFOOD try-outs](docs/DOGFOOD.md#owner-try-outs): `@` completion, stale workspaces, extension UI and alt+↑ (now that Termius uses `linux` emulation), desktop notification.
-5. Decide Q45 (M2 exit) and Q46 (send-receipt thinking versus idle lag); see the remaining M3 acceptance and next work in the [roadmap](docs/ROADMAP.md). Sleep/wake is unrun; the real-Mac check is outstanding M3 owner acceptance, whenever the Mac is available.
-6. Optional, in your Pi settings: `steeringMode: "all"` delivers every queued steer at once (Demi doesn't set it: Pi's RPC would persist it globally).
+1. **Activate the installed build** (demid restarted 2026-11-07): relaunch the existing director harness on the same session so the named prompt uses the new bridge, then reopen the TUI for the display changes. `director new` is not needed.
+2. **Images/Mermaid visual check** (after activation; not yet seen in a real terminal). In kitty, ask an agent to read a PNG/JPEG screenshot and expand the read row, then have it answer with a Mermaid flowchart. Check image visibility and light-theme legibility, clean scroll clipping, resize/font-size refitting, and recovery after `space a` attach/detach and `ctrl+g`. Repeat over SSH from kitty (`TERM=xterm-kitty`). In Termius and tmux, verify text fallbacks with no stray characters; with Demi inside zmx, note that zmx answers for itself and whether the Termius client shows images, text or garbage. Mermaid PNG export is built in; runtime text/ASCII fallbacks remain. For detection testing, remove kitty/Ghostty identifiers from `TERM`, `TERM_PROGRAM` and `KITTY_WINDOW_ID`.
+3. **Other TUI visuals:** on the installed build check thinking text in gray 248, the `model:level` header (no cache stats), inbox list/detail at narrow and wide widths, and the waiting-mail pulse.
+4. Run [DOGFOOD try-outs](docs/DOGFOOD.md#owner-try-outs): `@` completion, stale workspaces, extension UI, Alt+↑, notification and sleep/wake.
+5. Decide Q45 (M2 exit) and Q46 (thinking status on send receipt versus idle lag); see [ROADMAP](docs/ROADMAP.md). The real-Mac check is also pending.
 
 ## Known limits
 
-- **Delivery is at-least-once.** A daemon restart while Pi still holds a queued result or question can deliver it twice (the director ignores repeats by `(worker id, turn)`); Ctrl+C on the director can clear a queued result only for it to be re-pushed. Queued-push consumption matches exact prompt text, so an extension that rewrites prompts leaves it pending until the launch ends.
-- **Attached Pi**: model/thinking changed inside attached Pi is reverted by the next headless launch (switch from Demi's input instead); no live transcript while attached; session switches while attached are unsupported.
-- **Agent commands**: an agent's `/extension-command` to a stopped recipient whose commands this demid never discovered reaches it as a wrapped message, not a command.
-- **Disk**: with `CARGO_TARGET_DIR = "{cache}/target"` every isolated Rust worker builds its own target, kept until `forget --delete-dir`; per-repo shared-mode caches are never deleted.
-- **TUI**: an Esc pressed before a send's reply arrives is undone: the accepted send clears the draft and puts the input back in Insert.
-- **Load-sensitive tests**: tests that send and then wait for an idle row can pass too early, since a send returns at Pi's receipt and the row stays idle until `agent_start` (widening that gap in the fake fails about ten `demi-it` tests). The reproduced `park_then_send…`, delivery director-seed and hydration-send races are fixed with reply waits; other send/idle waits remain latent (Q46).
-- **Terminal probe limit**: keys typed during the 1 s startup probe are discarded. Late-reply filters are bounded (APC 5 s, partial DA1 1 s, candidate idle replay 100 ms). Owner input takes priority: if it abandons a partial DA1, a delayed suffix can still enter the editor (reproduced `i` then `22;52c`); see DESIGN §12. No lossless raw-input parsing claim.
-- **Unverified live**: all image and Mermaid display (kitty, Ghostty, zmx, SSH, Termius, macOS fonts); a kitty-announcing terminal that never answers DA1 delays startup by 1 s; desktop notification backends; sleep/wake; Pi reading `@"…"` quoted paths; anything on macOS.
-- The external MCP flag (`uprqvysv`) is deployed in `~/code/pi-extensions` local `master` (not pushed).
+- Delivery is at-least-once; a queued result/question can be delivered twice after restart. Queued-push consumption matches exact prompt text.
+- Attached Pi changes to model/thinking are reverted by the next headless launch; attached transcript updates and session switches are unsupported.
+- TUI Esc before a send reply can be undone when the accepted send clears the draft and restores Insert mode.
+- Some tests wait for idle rows after send receipt and remain load-sensitive (Q46).
+- The attached-restart test's reported `ConnectionReset` remains unexplained; 0/70 focused loaded attempts reproduced it during the investigation.
+- Terminal probe startup discards keys for 1 s; bounded late-reply filters are not lossless raw-input parsing.
+- Live image/Mermaid display, macOS behavior, sleep/wake and notification backends remain unverified.

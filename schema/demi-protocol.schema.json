@@ -251,6 +251,349 @@
     "configureResult",
     "modelsResult"
   ],
+  "x-daemon-methods": {
+    "hello": {
+      "constant": "HELLO",
+      "params": {
+        "$ref": "#/$defs/Hello"
+      },
+      "result": {
+        "$ref": "#/$defs/DaemonInfo"
+      }
+    },
+    "tui.presence": {
+      "constant": "TUI_PRESENCE",
+      "params": {
+        "$ref": "#/$defs/TuiPresenceParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "daemon.status": {
+      "constant": "DAEMON_STATUS",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/DaemonStatus"
+      }
+    },
+    "daemon.shutdown": {
+      "constant": "DAEMON_SHUTDOWN",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "director.ensure": {
+      "constant": "DIRECTOR_ENSURE",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/SpawnResult"
+      }
+    },
+    "director.new": {
+      "constant": "DIRECTOR_NEW",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/SpawnResult"
+      }
+    },
+    "agents.list": {
+      "constant": "AGENTS_LIST",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/AgentRow"
+        }
+      }
+    },
+    "agents.get": {
+      "constant": "AGENTS_GET",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AgentDetail"
+      }
+    },
+    "agents.spawn": {
+      "constant": "AGENTS_SPAWN",
+      "params": {
+        "$ref": "#/$defs/SpawnSpec"
+      },
+      "result": {
+        "$ref": "#/$defs/SpawnResult"
+      }
+    },
+    "agents.send": {
+      "constant": "AGENTS_SEND",
+      "params": {
+        "$ref": "#/$defs/SendParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Disposition"
+      }
+    },
+    "agents.result": {
+      "constant": "AGENTS_RESULT",
+      "params": {
+        "$ref": "#/$defs/ResultParams"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AgentResult"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "agents.wait": {
+      "constant": "AGENTS_WAIT",
+      "params": {
+        "$ref": "#/$defs/WaitParams"
+      },
+      "result": {
+        "$ref": "#/$defs/WaitResult"
+      }
+    },
+    "agents.commands": {
+      "constant": "AGENTS_COMMANDS",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/AgentCommand"
+        }
+      }
+    },
+    "agents.compact": {
+      "constant": "AGENTS_COMPACT",
+      "params": {
+        "$ref": "#/$defs/CompactParams"
+      },
+      "result": {
+        "$ref": "#/$defs/CompactResult"
+      }
+    },
+    "agents.configure": {
+      "constant": "AGENTS_CONFIGURE",
+      "params": {
+        "$ref": "#/$defs/ConfigureParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ConfigureResult"
+      }
+    },
+    "agents.models": {
+      "constant": "AGENTS_MODELS",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ModelsResult"
+      }
+    },
+    "agents.control": {
+      "constant": "AGENTS_CONTROL",
+      "params": {
+        "$ref": "#/$defs/AgentControlParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AgentControlResult"
+      }
+    },
+    "agents.interrupt": {
+      "constant": "AGENTS_INTERRUPT",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/InterruptResult"
+      }
+    },
+    "agents.dequeue": {
+      "constant": "AGENTS_DEQUEUE",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/InterruptResult"
+      }
+    },
+    "agents.stop": {
+      "constant": "AGENTS_STOP",
+      "params": {
+        "$ref": "#/$defs/StopParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "agents.remove": {
+      "constant": "AGENTS_REMOVE",
+      "params": {
+        "$ref": "#/$defs/RemoveParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RemoveResult"
+      }
+    },
+    "agents.resume": {
+      "constant": "AGENTS_RESUME",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workspaces.diff": {
+      "constant": "WORKSPACES_DIFF",
+      "params": {
+        "$ref": "#/$defs/WorkspaceParams"
+      },
+      "result": {
+        "type": "string"
+      }
+    },
+    "workspaces.forget": {
+      "constant": "WORKSPACES_FORGET",
+      "params": {
+        "$ref": "#/$defs/ForgetWorkspaceParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ForgetWorkspaceResult"
+      }
+    },
+    "attach.begin": {
+      "constant": "ATTACH_BEGIN",
+      "params": {
+        "$ref": "#/$defs/AttachBeginParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AttachResult"
+      }
+    },
+    "attach.end": {
+      "constant": "ATTACH_END",
+      "params": {
+        "$ref": "#/$defs/AttachEndParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AttachStatus"
+      }
+    },
+    "attach.release": {
+      "constant": "ATTACH_RELEASE",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AttachStatus"
+      }
+    },
+    "attach.status": {
+      "constant": "ATTACH_STATUS",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AttachStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "transcript.get": {
+      "constant": "TRANSCRIPT_GET",
+      "params": {
+        "$ref": "#/$defs/TranscriptParams"
+      },
+      "result": {
+        "$ref": "#/$defs/TranscriptPage"
+      }
+    },
+    "events.subscribe": {
+      "constant": "EVENTS_SUBSCRIBE",
+      "params": {
+        "$ref": "#/$defs/SubscribeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "requests.list": {
+      "constant": "REQUESTS_LIST",
+      "params": {
+        "$ref": "#/$defs/RequestsListParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/InteractionRequest"
+        }
+      }
+    },
+    "requests.respond": {
+      "constant": "REQUESTS_RESPOND",
+      "params": {
+        "$ref": "#/$defs/RespondParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "requests.ack": {
+      "constant": "REQUESTS_ACK",
+      "params": {
+        "$ref": "#/$defs/RequestsAckParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "deliveries.ack": {
+      "constant": "DELIVERIES_ACK",
+      "params": {
+        "$ref": "#/$defs/DeliveryAckParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "mcp.catalog": {
+      "constant": "MCP_CATALOG",
+      "params": {
+        "$ref": "#/$defs/McpCatalogParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/McpCatalogEntry"
+        }
+      }
+    }
+  },
   "$defs": {
     "Hello": {
       "description": "The first call on every connection.",
@@ -922,9 +1265,11 @@
           "minimum": 0
         },
         "subagentsRunning": {
+          "description": "Compatibility subagent count; demid currently reports zero.\nAccept omission, but keep emitting zero for protocol-4 clients that\nrequire the field. Demi-managed children are represented by `parentId`.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 0,
+          "default": 0
         },
         "lastActivity": {
           "anyOf": [
@@ -1001,8 +1346,7 @@
         "cwd",
         "lifecycle",
         "status",
-        "openRequests",
-        "subagentsRunning"
+        "openRequests"
       ]
     },
     "Lifecycle": {
@@ -1298,6 +1642,7 @@
           "format": "float"
         },
         "autoCompactAt": {
+          "description": "Optional auto-compaction threshold in tokens. Current adapters do not\nreport it; retained so populated protocol payloads round-trip unchanged.",
           "type": [
             "integer",
             "null"
@@ -3551,7 +3896,7 @@
       ]
     },
     "InteractionRequest": {
-      "description": "An open question from an agent. It goes to the agent's parent first and\nappears in the owner's inbox at the same time; requests never expire on a\ntimer (owner).",
+      "description": "An open question from an agent. It goes to the agent's parent first and\nappears in the owner's inbox at the same time. Demi sets no timeout of its\nown; a harness-imposed dialog timeout can expire the request.",
       "type": "object",
       "properties": {
         "id": {
@@ -4644,7 +4989,7 @@
           ]
         },
         {
-          "description": "The harness process died with the dialog open (resume after a crash).",
+          "description": "The harness process died with the dialog open (resume after a crash),\nor the harness-imposed dialog timeout elapsed.",
           "type": "string",
           "const": "expired"
         }
@@ -5049,7 +5394,7 @@
       ]
     },
     "Notification": {
-      "description": "Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe),\nand result pushes to a bridge (DESIGN §5 Result delivery).",
+      "description": "Server push after `events.subscribe`, or claims for a bridge.",
       "oneOf": [
         {
           "type": "object",
@@ -6625,6 +6970,43 @@
         "provider",
         "id",
         "reasoning"
+      ]
+    },
+    "Empty": {
+      "description": "An empty parameter or success object (`{}`), never JSON null.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ForgetWorkspaceResult": {
+      "description": "`workspaces.forget` success. Nullable fields are always emitted, including\nwhen no edits or cache warning were found (protocol 4).",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "directoryDeleted": {
+          "type": "boolean"
+        },
+        "keptEdits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEdits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cacheWarning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "directoryDeleted"
       ]
     }
   }

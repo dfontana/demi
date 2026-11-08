@@ -10,6 +10,38 @@ fn name_config(w: &World, name: Option<&str>) {
     .unwrap();
 }
 
+fn persisted_director_state(w: &World) -> Vec<Value> {
+    [
+        "agents",
+        "admissions",
+        "launches",
+        "requests",
+        "request_routes",
+        "deliveries",
+    ]
+    .into_iter()
+    .map(|table| sql(w, &format!("SELECT * FROM {table} ORDER BY rowid")))
+    .collect()
+}
+
+fn refused_startup(w: &World) -> String {
+    let log = w.path("refused-startup.log");
+    let mut cmd = Command::new(BIN);
+    w.env(&mut cmd);
+    let mut child = cmd
+        .arg("daemon")
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let ended = wait(|| child.try_wait().unwrap().is_some());
+    if !ended {
+        child.kill().unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(ended && !status.success(), "startup must refuse");
+    fs::read_to_string(log).unwrap()
+}
+
 #[test]
 fn configured_name_renames_an_existing_director_without_replacing_or_replaying_it() {
     let mut w = World::new();
@@ -192,30 +224,15 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
     c.idle(&worker);
     name_config(&w, Some("Demi"));
     w.kill_daemon();
-    let log = w.path("collision.log");
-    let mut cmd = Command::new(BIN);
-    w.env(&mut cmd);
-    let mut child = cmd
-        .arg("daemon")
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let ended = wait(|| child.try_wait().unwrap().is_some());
-    if !ended {
-        child.kill().unwrap();
-    }
-    let status = child.wait().unwrap();
-    assert!(
-        ended && !status.success(),
-        "startup must refuse the collision"
+    let before = persisted_director_state(&w);
+    let error = refused_startup(&w);
+    assert_eq!(
+        error.trim(),
+        format!(
+            "demi: director.name \"Demi\" is already used by agent {worker}; choose another name or remove that agent first"
+        )
     );
-    let error = fs::read_to_string(log).unwrap();
-    assert!(
-        error.contains("director.name")
-            && error.contains("already used by agent")
-            && error.contains(&worker),
-        "{error}"
-    );
+    assert_eq!(persisted_director_state(&w), before);
     // Recover by choosing another name; no row/session was replaced or replayed.
     name_config(&w, Some("Envoy"));
     w.start();
@@ -223,4 +240,39 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
     assert_eq!(c.row(&director)["name"], "Envoy");
     assert_eq!(c.row(&worker)["name"], "Demi");
     assert_eq!(sql(&w, "SELECT COUNT(*) FROM agents")[0][0], 2);
+}
+
+#[test]
+fn configured_name_ambiguity_on_restart_surfaces_a_domain_error_and_leaves_db_unchanged() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let director = c.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&director);
+    let other = c.ok(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":w.path("work"), "name":"other", "task":"other session"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.idle(&other);
+    w.kill_daemon();
+    // Reproduce an ambiguous persisted registry; the public spawn API rightly
+    // refuses creating a second global director.
+    sql(
+        &w,
+        &format!("UPDATE agents SET role = '\"director\"' WHERE id = '{other}'"),
+    );
+    name_config(&w, Some("Demi"));
+    let before = persisted_director_state(&w);
+    let error = refused_startup(&w);
+    assert_eq!(
+        error.trim(),
+        "demi: director.name: multiple global directors exist; refusing to rename an ambiguous director"
+    );
+    assert_eq!(persisted_director_state(&w), before);
 }

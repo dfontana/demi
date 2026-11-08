@@ -224,7 +224,7 @@ pub fn truncate(line: Line<'static>, width: usize) -> Line<'static> {
         spans.push(Span::styled(g, style));
     }
     if clipped {
-        spans.push(Span::raw("…"));
+        spans.push(Span::raw(crate::theme::ELLIPSIS));
     }
     Line::from(spans).style(line.style)
 }

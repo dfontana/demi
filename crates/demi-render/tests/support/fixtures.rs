@@ -1,7 +1,7 @@
 // Normalized-item fixtures ported from spike S5 (`spikes/s5-render`, in jj change rsxmxkny),
 // built from S1's Pi/Claude sessions, plus one
 // "dense" transcript covering every collapsed tool kind.
-use demi_render::model::*;
+use crate::model::*;
 
 fn s(x: &str) -> String {
     x.to_string()
@@ -55,7 +55,6 @@ pub fn pi() -> Vec<Item> {
             text: s(
                 "The user mentions an off-by-one. I should read the file first, then edit the loop bound.",
             ),
-            redacted: false,
         },
         ItemBody::Assistant(s("Let me look at the file first.")),
         tool(
@@ -91,7 +90,6 @@ pub fn pi() -> Vec<Item> {
         ),
         ItemBody::Thinking {
             text: s("All seven tests pass. Summarise with a table."),
-            redacted: false,
         },
         ItemBody::Assistant(s(FINAL_MD)),
     ])
@@ -104,7 +102,6 @@ pub fn claude() -> Vec<Item> {
         ItemBody::User(s("Rename the greeting and show me the test output.")),
         ItemBody::Thinking {
             text: s("Need to edit greet.py then run pytest."),
-            redacted: false,
         },
         ItemBody::Assistant(s("I'll update `greet.py`.")),
         tool(

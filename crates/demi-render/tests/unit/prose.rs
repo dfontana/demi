@@ -1,4 +1,10 @@
 //! Scoped prose formatting through normalized ACP -> items -> physical rows.
+use super::markdown;
+use crate::{
+    TranscriptView,
+    model::{ItemBody, ToolOut},
+    view::Hit,
+};
 use demi_protocol::{
     acp::{
         ContentBlock, ContentChunk, Diff, SessionUpdate, TextContent, ToolCall, ToolCallContent,
@@ -8,12 +14,8 @@ use demi_protocol::{
     ids::Timestamp,
     meta::{DemiMeta, ExtraToolKind},
 };
-use demi_render::{
-    Hit, TranscriptView, markdown,
-    model::{ItemBody, ToolOut},
-};
 use ratatui::{
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
     text::Line,
 };
 use serde_json::json;
@@ -47,6 +49,35 @@ fn bold(rows: &[Line<'_>], needle: &str) -> bool {
     text.contains(needle)
 }
 
+#[test]
+fn inline_code_keeps_default_style_and_inherited_gist_emphasis() {
+    let rendered = markdown("`literal`", 80);
+    assert_eq!(plain(&rendered), "literal");
+    let code_spans: Vec<_> = rendered.iter().flat_map(|line| &line.spans).collect();
+    assert!(!code_spans.is_empty());
+    for code in code_spans {
+        assert_eq!(code.style.fg, Some(Color::Cyan));
+        assert_eq!(code.style.add_modifier, Modifier::empty());
+    }
+
+    let summary = crate::markdown::gist("***bold italic `code` remains***");
+    assert_eq!(
+        plain(std::slice::from_ref(&summary)),
+        "bold italic code remains"
+    );
+    let code = summary
+        .spans
+        .iter()
+        .find(|span| span.content == "code")
+        .expect("gist includes inline code");
+    assert_eq!(
+        code.style,
+        Style::new().bold().italic().patch(crate::theme::CODE)
+    );
+    assert!(code.style.add_modifier.contains(Modifier::BOLD));
+    assert!(code.style.add_modifier.contains(Modifier::ITALIC));
+}
+
 fn entry(update: SessionUpdate) -> TranscriptEntry {
     TranscriptEntry {
         at: Timestamp(7),
@@ -57,13 +88,12 @@ fn entry(update: SessionUpdate) -> TranscriptEntry {
 fn tool(name: &str, title: &str, kind: ToolKind, output: &str) -> ToolCall {
     // As the Pi adapter classifies Demi's prose-producing bridge tools.
     let mut meta = None;
-    if matches!(name, "wait" | "result") {
-        DemiMeta {
-            tool_kind: Some(ExtraToolKind::Delegate),
-            ..Default::default()
-        }
-        .write(&mut meta);
+    DemiMeta {
+        tool_kind: matches!(name, "wait" | "result").then_some(ExtraToolKind::Delegate),
+        tool_title_has_metadata: (name == "dispatch").then_some(true),
+        ..Default::default()
     }
+    .write(&mut meta);
     ToolCall::new("t1", title)
         .name(name)
         .kind(kind)
@@ -129,28 +159,20 @@ fn thinking_neutral_gray_overrides_markdown_accents_and_styles_clipping() {
                 ```rs\nlet value = 1; // highlighted\n```\n\n\
                 | Heading |\n| --- |\n| cell |";
     for width in [1, 8, 80] {
-        for focused in [false, true] {
-            for redacted in [false, true] {
-                for expanded in [false, true] {
-                    let rows =
-                        demi_render::tool::thinking_lines(text, redacted, width, expanded, focused);
-                    assert!(rows.iter().all(|row| row.width() <= width));
-                    for row in &rows {
-                        for span in &row.spans {
-                            let style = row.style.patch(span.style);
-                            assert_eq!(style.fg, Some(Color::Indexed(248)), "{row:?}");
-                            for modifier in [Modifier::DIM, Modifier::ITALIC] {
-                                assert!(style.add_modifier.contains(modifier), "{row:?}");
-                            }
-                            assert!(style.bg.is_none(), "{row:?}");
-                        }
+        for expanded in [false, true] {
+            let rows = crate::tool::thinking_lines(text, width, expanded);
+            assert!(rows.iter().all(|row| row.width() <= width));
+            for row in &rows {
+                for span in &row.spans {
+                    let style = row.style.patch(span.style);
+                    assert_eq!(style.fg, Some(Color::Indexed(248)), "{row:?}");
+                    for modifier in [Modifier::DIM, Modifier::ITALIC] {
+                        assert!(style.add_modifier.contains(modifier), "{row:?}");
                     }
-                    assert_eq!(
-                        rows[0].style.add_modifier.contains(Modifier::REVERSED),
-                        focused
-                    );
+                    assert!(style.bg.is_none(), "{row:?}");
                 }
             }
+            assert!(!rows[0].style.add_modifier.contains(Modifier::REVERSED));
         }
     }
 }
@@ -225,7 +247,9 @@ fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expans
     assert_eq!(collapsed, "  dispatch ✓ scout · gpt-6-luna · max");
     assert!(!collapsed.contains("starting"));
     view.toggle(0);
-    assert!(plain(view.layout(120)).contains(raw.lines().last().unwrap()));
+    let expanded = plain(view.layout(120));
+    assert!(expanded.contains(raw.lines().last().unwrap()));
+    assert!(expanded.contains("raw **not markdown**"), "{expanded}");
     let mut failed = call;
     failed.status = ToolCallStatus::Failed;
     failed.content = tool(
@@ -248,7 +272,7 @@ fn result_and_wait_prose_use_markdown_but_literal_tools_and_unknown_tools_do_not
     for name in ["wait", "result"] {
         let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(tool(
             name,
-            name,
+            &format!("{name} scout"),
             ToolKind::Other,
             prose,
         )))]);
@@ -256,7 +280,12 @@ fn result_and_wait_prose_use_markdown_but_literal_tools_and_unknown_tools_do_not
             panic!()
         };
         assert!(matches!(t.output[0], ToolOut::Markdown(_)));
-        assert!(!plain(view.layout(100)).contains("**"));
+        let collapsed = plain(view.layout(100));
+        assert!(
+            collapsed.contains("scout") && collapsed.contains("Complete"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("**"));
         view.toggle(0);
         let rows = view.layout(100).to_vec();
         assert!(bold(&rows[1..], "Complete"));

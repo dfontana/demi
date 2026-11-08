@@ -34,6 +34,17 @@ pub(crate) enum Source {
     Dir(PathBuf),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Query {
+    pub(crate) source: Source,
+    /// The directory part as typed (`~/`, `../src/`), kept on insertion.
+    pub(crate) prefix: String,
+    pub(crate) needle: String,
+    /// Inserted before the prefix: the director's launch directory, so a
+    /// relative path still names the right file from its own cwd.
+    pub(crate) base: String,
+}
+
 impl Query {
     /// The ranked matches from this query's listing. A walk query with a
     /// directory part searches that directory's subtree of the walk.
@@ -45,10 +56,7 @@ impl Query {
             .iter()
             .filter_map(|e| {
                 let path = e.path.strip_prefix(&self.prefix)?;
-                (!path.is_empty()).then(|| Entry {
-                    path: path.into(),
-                    dir: e.dir,
-                })
+                (!path.is_empty()).then(|| Entry { path: path.into() })
             })
             .collect();
         rank(&within, &self.needle)
@@ -69,22 +77,16 @@ impl Query {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Query {
-    pub(crate) source: Source,
-    /// The directory part as typed (`~/`, `../src/`), kept on insertion.
-    pub(crate) prefix: String,
-    pub(crate) needle: String,
-    /// Inserted before the prefix: the director's launch directory, so a
-    /// relative path still names the right file from its own cwd.
-    pub(crate) base: String,
-}
-
 /// A candidate relative to its source; directories end in `/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) path: String,
-    pub(crate) dir: bool,
+}
+
+impl Entry {
+    pub(crate) fn is_dir(&self) -> bool {
+        self.path.ends_with('/')
+    }
 }
 
 /// The `@` query the cursor is in: an `@` at the start of the input or after
@@ -213,7 +215,6 @@ pub(crate) fn list(source: &Source) -> Result<Vec<Entry>, String> {
 fn entry_for(path: &str, dir: bool) -> Entry {
     Entry {
         path: if dir { format!("{path}/") } else { path.into() },
-        dir,
     }
 }
 
@@ -253,14 +254,15 @@ pub(crate) fn rank(entries: &[Entry], needle: &str) -> Vec<Entry> {
 /// quoted directory the cursor stays before the closing quote.
 pub(crate) fn insertion(prefix: &str, entry: &Entry) -> (String, usize) {
     let path = format!("{prefix}{}", entry.path);
-    let text = match (path.contains(char::is_whitespace), entry.dir) {
+    let dir = entry.is_dir();
+    let text = match (path.contains(char::is_whitespace), dir) {
         (false, false) => format!("@{path} "),
         (false, true) => format!("@{path}"),
         (true, false) => format!("@\"{path}\" "),
         (true, true) => format!("@\"{path}\""),
     };
     let len = text.chars().count();
-    let cursor = if entry.dir && text.ends_with('"') {
+    let cursor = if dir && text.ends_with('"') {
         len - 1
     } else {
         len
@@ -358,6 +360,25 @@ mod tests {
     }
 
     #[test]
+    fn scoped_matches_keep_directory_classification_and_quoted_insertion() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs/my dir")).unwrap();
+        std::fs::write(root.path().join("docs/my file.md"), "").unwrap();
+        let query = parse_query("docs/my", root.path(), None);
+        let entries = query.matches(&list(&query.source).unwrap());
+        let directory = entries.iter().find(|entry| entry.is_dir()).unwrap();
+        let file = entries.iter().find(|entry| !entry.is_dir()).unwrap();
+        assert_eq!(directory.path, "my dir/");
+        assert_eq!(file.path, "my file.md");
+        let (text, cursor) = insertion(&query.prefix, directory);
+        assert_eq!(text, "@\"docs/my dir/\"");
+        assert_eq!(cursor, text.chars().count() - 1);
+        let (text, cursor) = insertion(&query.prefix, file);
+        assert_eq!(text, "@\"docs/my file.md\" ");
+        assert_eq!(cursor, text.chars().count());
+    }
+
+    #[test]
     fn rank_prefers_better_then_shorter_matches() {
         let entries: Vec<Entry> = [
             "docs/approve.md",
@@ -384,6 +405,34 @@ mod tests {
         assert_eq!(insertion("~/", &dir("notes")), ("@~/notes/".into(), 9));
         assert_eq!(text("../", file("my file.md")), "@\"../my file.md\" ");
         assert_eq!(insertion("", &dir("my dir")), ("@\"my dir/\"".into(), 9));
+    }
+
+    #[test]
+    fn both_listing_sources_classify_symlinks_from_the_path_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        std::fs::create_dir(path.join("folder")).unwrap();
+        std::fs::write(path.join("file.md"), "").unwrap();
+        for (target, link) in [
+            ("folder", "linked dir"),
+            ("file.md", "linked file"),
+            ("missing", "broken"),
+        ] {
+            std::os::unix::fs::symlink(path.join(target), path.join(link)).unwrap();
+        }
+        for source in [Source::Walk(path.into()), Source::Dir(path.into())] {
+            let entries = list(&source).unwrap();
+            for (name, dir) in [
+                ("folder/", true),
+                ("file.md", false),
+                ("linked dir/", true),
+                ("linked file", false),
+                ("broken", false),
+            ] {
+                let entry = entries.iter().find(|entry| entry.path == name).unwrap();
+                assert_eq!(entry.is_dir(), dir, "{source:?}: {name}");
+            }
+        }
     }
 
     #[test]

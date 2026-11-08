@@ -24,6 +24,16 @@ pub enum Role {
     Worker,
 }
 
+impl Role {
+    /// The stable snake_case label used on the wire and in launch identity.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Director => "director",
+            Self::Worker => "worker",
+        }
+    }
+}
+
 /// Where the harness keeps the session. Harness session files are the truth;
 /// Demi only records the reference and passes it on every launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -84,6 +94,24 @@ pub enum Lifecycle {
     },
 }
 
+impl Lifecycle {
+    /// The stable `state` tag used on the wire, without payload details.
+    /// For example, every stop reason has the label `stopped`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Parked { .. } => "parked",
+            Self::Stopped(_) => "stopped",
+            Self::Attached => "attached",
+            Self::Exited => "exited",
+            Self::Interrupted { .. } => "interrupted",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
 /// Turn-level state, derived from harness events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +127,65 @@ pub enum RunStatus {
     Error,
 }
 
+impl RunStatus {
+    /// The stable snake_case status label used on the wire.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Thinking => "thinking",
+            Self::Tool => "tool",
+            Self::WaitingInput => "waiting_input",
+            Self::Compacting => "compacting",
+            Self::Retrying => "retrying",
+            Self::RateLimited => "rate_limited",
+            Self::Error => "error",
+        }
+    }
+
+    /// An active turn whose interruption calls for a resume message.
+    /// Starting, error and rate-limited statuses are not mid-turn; a
+    /// rate-limit stop can still need continuation based on its lifecycle.
+    pub const fn is_mid_turn(&self) -> bool {
+        match self {
+            Self::Thinking
+            | Self::Tool
+            | Self::WaitingInput
+            | Self::Compacting
+            | Self::Retrying => true,
+            Self::Starting | Self::Idle | Self::RateLimited | Self::Error => false,
+        }
+    }
+
+    /// Starting or mid-turn for capacity admission and director retirement.
+    /// Error and rate-limited statuses do not count. Callers still check
+    /// process, lease, codec and native-wait state as appropriate.
+    pub const fn is_starting_or_mid_turn(&self) -> bool {
+        matches!(self, Self::Starting) || self.is_mid_turn()
+    }
+
+    /// The status-level busy guard for manual compaction: mid-turn or error.
+    /// Unlike admission, error blocks compaction but starting does not.
+    /// Callers also check the codec and pending input.
+    pub const fn blocks_compaction(&self) -> bool {
+        self.is_mid_turn() || matches!(self, Self::Error)
+    }
+
+    /// The status-level park guard: only idle and starting may close stdin
+    /// without an interrupt. This includes error and rate-limited statuses,
+    /// even though rate-limited is settled for other purposes.
+    pub const fn needs_interrupt_before_park(&self) -> bool {
+        !matches!(self, Self::Idle | Self::Starting)
+    }
+
+    /// Idle or rate-limited, for new-turn and post-record settlement guards.
+    /// Error is deliberately excluded; this is not the inverse of mid-turn.
+    /// Codec, request and pending-prompt checks remain with the caller.
+    pub const fn is_settled(&self) -> bool {
+        matches!(self, Self::Idle | Self::RateLimited)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -107,6 +194,8 @@ pub struct ContextUsage {
     pub window: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<f32>,
+    /// Optional auto-compaction threshold in tokens. Current adapters do not
+    /// report it; retained so populated protocol payloads round-trip unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_at: Option<u64>,
 }
@@ -127,14 +216,6 @@ pub struct UsageSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub at: Timestamp,
-}
-
-impl UsageSnapshot {
-    /// Share of input tokens served from cache, if any input was sent.
-    pub fn cache_hit_ratio(&self) -> Option<f64> {
-        let total = self.input + self.cache_read + self.cache_write;
-        (total > 0).then(|| self.cache_read as f64 / total as f64)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -206,7 +287,7 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
     /// Refuse dispatch instead of queueing when capacity is unavailable.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub no_queue: bool,
 }
 
@@ -257,6 +338,10 @@ pub struct AgentRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     pub open_requests: u32,
+    /// Compatibility subagent count; demid currently reports zero.
+    /// Accept omission, but keep emitting zero for protocol-4 clients that
+    /// require the field. Demi-managed children are represented by `parentId`.
+    #[serde(default)]
     pub subagents_running: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<LastActivity>,
@@ -267,7 +352,7 @@ pub struct AgentRow {
     pub jj_workspace: Option<String>,
     /// The workspace's working copy is stale: its commit was rewritten from
     /// another workspace. Demi updates it before the agent's next turn.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub workspace_stale: bool,
     /// What the last stale update did, e.g. the commit that kept unsaved
     /// edits; cleared at the next check.
@@ -285,12 +370,8 @@ pub struct AgentRow {
     pub queued: Vec<QueuedMessage>,
     /// Messages a stop took out of the capacity queue that senders were told
     /// are queued: Demi delivers them with the agent's next send or resume.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub held: u32,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

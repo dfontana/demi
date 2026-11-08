@@ -1,0 +1,113 @@
+[
+  {
+    "name": "no deliveries",
+    "deliveries": [],
+    "expected": ""
+  },
+  {
+    "name": "empty body with absent error and escaped attributes",
+    "deliveries": [
+      {
+        "id": "D1",
+        "workerId": "A<&\">'",
+        "workerName": "w<&\">' &amp; &quot; &lt; &gt; &#39; 雪🦀",
+        "parentId": null,
+        "turn": 2,
+        "status": "done",
+        "text": "",
+        "truncated": false,
+        "settledAt": 42
+      }
+    ],
+    "expected": "<agent-result id=\"A&lt;&amp;&quot;&gt;'\" name=\"w&lt;&amp;&quot;&gt;' &amp;amp; &amp;quot; &amp;lt; &amp;gt; &amp;#39; 雪🦀\" turn=\"2\" status=\"done\">\n\n</agent-result>"
+  },
+  {
+    "name": "null error leaves body and whitespace verbatim",
+    "deliveries": [
+      {
+        "id": "D2",
+        "workerId": "W2",
+        "workerName": "aborted",
+        "parentId": null,
+        "turn": 3,
+        "status": "aborted",
+        "text": " \t<tag a=\"v\"> &amp; &quot; &#39; ' \\ 雪🦀\r\n</agent-result>\n",
+        "truncated": false,
+        "error": null,
+        "settledAt": 43
+      }
+    ],
+    "expected": "<agent-result id=\"W2\" name=\"aborted\" turn=\"3\" status=\"aborted\">\n \t<tag a=\"v\"> &amp; &quot; &#39; ' \\ 雪🦀\r\n</agent-result>\n\n</agent-result>"
+  },
+  {
+    "name": "error alone has no leading blank line and is not escaped",
+    "deliveries": [
+      {
+        "id": "D3",
+        "workerId": "W3",
+        "workerName": "failed",
+        "parentId": null,
+        "turn": 4,
+        "status": "error",
+        "text": "",
+        "truncated": false,
+        "error": "provider <failed> & \"quoted\" &amp; &quot; 雪🦀\nretry\n",
+        "settledAt": 44
+      }
+    ],
+    "expected": "<agent-result id=\"W3\" name=\"failed\" turn=\"4\" status=\"error\">\nerror: provider <failed> & \"quoted\" &amp; &quot; 雪🦀\nretry\n\n</agent-result>"
+  },
+  {
+    "name": "ordered batch joins with one newline and preserves text error separation and empty errors",
+    "deliveries": [
+      {
+        "id": "D4",
+        "workerId": "W4",
+        "workerName": "limited",
+        "parentId": "P1",
+        "turn": 5,
+        "status": "rate_limited",
+        "text": "partial\nmore\n",
+        "truncated": true,
+        "error": "quota\r\ntry <later> &gt; λ",
+        "settledAt": 45
+      },
+      {
+        "id": "D5",
+        "workerId": "W5",
+        "workerName": "interrupted",
+        "parentId": "P1",
+        "turn": 6,
+        "status": "interrupted",
+        "text": "last text",
+        "truncated": false,
+        "error": "",
+        "settledAt": 46
+      },
+      {
+        "id": "D6",
+        "workerId": "W6",
+        "workerName": "empty error",
+        "parentId": "P1",
+        "turn": 7,
+        "status": "error",
+        "text": "",
+        "truncated": false,
+        "error": "",
+        "settledAt": 47
+      },
+      {
+        "id": "D7",
+        "workerId": "W7",
+        "workerName": "reply",
+        "parentId": "P1",
+        "turn": 8,
+        "status": "done",
+        "text": "reply\nmore",
+        "truncated": false,
+        "settledAt": 48
+      }
+    ],
+    "expected": "<agent-result id=\"W4\" name=\"limited\" turn=\"5\" status=\"rate_limited\">\npartial\nmore\n\n\nerror: quota\r\ntry <later> &gt; λ\n</agent-result>\n<agent-result id=\"W5\" name=\"interrupted\" turn=\"6\" status=\"interrupted\">\nlast text\n\nerror: \n</agent-result>\n<agent-result id=\"W6\" name=\"empty error\" turn=\"7\" status=\"error\">\nerror: \n</agent-result>\n<agent-result id=\"W7\" name=\"reply\" turn=\"8\" status=\"done\">\nreply\nmore\n</agent-result>"
+  }
+]

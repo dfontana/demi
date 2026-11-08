@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use demi_adapters::pi::{Decoded, PiCodec};
+use demi_protocol::agent::UsageSnapshot;
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
 use serde_json::{Value, json};
@@ -24,6 +25,7 @@ fn entries_keep_branches_and_compaction_across_reopen() {
         json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"original"}}),
         json!({"type":"message","id":"abandoned","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"abandoned"}]}}),
         json!({"type":"message","id":"branch","parentId":"u","message":{"role":"user","content":"active"}}),
+        json!({"type":"custom","id":"custom","parentId":"branch","customType":"test","data":{}}),
     ];
     std::fs::write(
         &path,
@@ -36,22 +38,26 @@ fn entries_keep_branches_and_compaction_across_reopen() {
     )
     .unwrap();
     let mut f = Fake::start(Some(&path), None);
+    let original_messages = assert_message_views(&mut f);
+    assert_eq!(original_messages.len(), 3, "includes abandoned assistant");
     f.send(json!({"id":"e","type":"get_entries","since":"u"}));
     let data = f.response("e")["data"].clone();
-    assert_eq!(data["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(data["leafId"], "branch");
+    assert_eq!(data["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(data["leafId"], "custom");
     f.send(json!({"id":"bad","type":"get_entries","since":"missing"}));
     assert_eq!(f.response("bad")["error"], "Entry not found: missing");
     f.send(json!({"id":"c","type":"compact"}));
     f.response("c");
+    assert_eq!(assert_message_views(&mut f), original_messages);
     f.send(json!({"id":"raw","type":"get_entries"}));
     let raw = f.response("raw")["data"].clone();
-    assert_eq!(raw["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(raw["entries"].as_array().unwrap().len(), 5);
     assert!(raw.to_string().contains("original"));
     assert_eq!(f.close(), 0);
     let mut reopened = Fake::start(Some(&path), None);
     reopened.send(json!({"id":"again","type":"get_entries"}));
     assert_eq!(reopened.response("again")["data"], raw);
+    assert_eq!(assert_message_views(&mut reopened), original_messages);
     assert_eq!(reopened.close(), 0);
 }
 
@@ -61,12 +67,22 @@ struct Fake {
     rx: Receiver<Value>,
     codec: PiCodec,
     seen: Vec<Value>,
+    usages: Vec<UsageSnapshot>,
+    _home: tempfile::TempDir,
 }
 
 impl Fake {
     fn start(session: Option<&Path>, script: Option<&Path>) -> Fake {
+        Self::start_with_args(session, script, &[])
+    }
+
+    fn start_with_args(session: Option<&Path>, script: Option<&Path>, args: &[&str]) -> Fake {
+        let home = tempfile::tempdir().unwrap();
         let mut cmd = Command::new(BIN);
         cmd.args(["--mode", "rpc", "--extension", "/fake/bridge/index.ts"])
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -96,6 +112,8 @@ impl Fake {
             rx,
             codec: PiCodec::new(AgentId::from("f"), 1, "s", "/repo"),
             seen: Vec::new(),
+            usages: Vec::new(),
+            _home: home,
         }
     }
 
@@ -108,10 +126,12 @@ impl Fake {
     fn take(&mut self, timeout: Duration) -> Result<Value, RecvTimeoutError> {
         let v = self.rx.recv_timeout(timeout)?;
         for d in self.codec.decode(v.to_string().as_bytes(), Timestamp(0)) {
-            assert!(
-                !matches!(d, Decoded::Event(AgentEvent::Raw(_))),
-                "codec fell back to Raw for {v}"
-            );
+            match d {
+                Decoded::Event(AgentEvent::Raw(_)) => panic!("codec fell back to Raw for {v}"),
+                Decoded::Event(AgentEvent::Usage(usage)) => self.usages.push(usage),
+                Decoded::Settled(settlement) => self.usages.extend(settlement.usage),
+                _ => {}
+            }
         }
         self.seen.push(v.clone());
         Ok(v)
@@ -176,6 +196,391 @@ impl Fake {
 
 fn prompt(id: &str, text: &str) -> Value {
     json!({"id": id, "type": "prompt", "message": text})
+}
+
+fn set_model(f: &mut Fake, provider: &str, model: &str, window: u64) {
+    f.send(json!({"id":"model", "type":"set_model", "provider":provider, "modelId":model}));
+    let selected = f.response("model")["data"].clone();
+    assert_eq!(selected["provider"], provider);
+    assert_eq!(selected["id"], model);
+    assert_eq!(selected["contextWindow"], window);
+}
+
+/// Check both the wire messages and the usage Demi actually decodes from them.
+fn assert_model_usage(
+    f: &mut Fake,
+    from: (usize, usize),
+    provider: &str,
+    model: &str,
+    window: u64,
+) {
+    let messages: Vec<_> = f.seen[from.0..]
+        .iter()
+        .filter(|v| {
+            matches!(v["type"].as_str(), Some("message_start" | "message_end"))
+                && v["message"]["role"] == "assistant"
+        })
+        .collect();
+    assert!(
+        messages.len() >= 2,
+        "assistant starts and ends: {messages:?}"
+    );
+    for v in messages {
+        assert_eq!(v["message"]["provider"], provider, "{v}");
+        assert_eq!(v["message"]["model"], model, "{v}");
+    }
+    assert_stats_usage(f, provider, model, window);
+    let usages = &f.usages[from.1..];
+    assert!(usages.len() >= 2, "settlement and stats usage: {usages:?}");
+    let key = format!("{provider}/{model}");
+    for usage in usages {
+        assert_eq!(usage.model.as_deref(), Some(key.as_str()), "{usage:?}");
+    }
+}
+
+fn assert_stats_usage(f: &mut Fake, provider: &str, model: &str, window: u64) {
+    f.send(json!({"id":"usage", "type":"get_session_stats"}));
+    let stats = f.response("usage")["data"].clone();
+    assert_eq!(stats["contextUsage"]["contextWindow"], window);
+    let tokens = stats["tokens"]["total"].as_u64().unwrap();
+    assert_eq!(stats["contextUsage"]["tokens"], tokens);
+    let expected_percent = tokens as f64 / (window as f64 / 100.0);
+    assert!((stats["contextUsage"]["percent"].as_f64().unwrap() - expected_percent).abs() < 1e-10);
+    let usage = f.usages.last().unwrap();
+    assert_eq!(
+        usage.model.as_deref(),
+        Some(format!("{provider}/{model}").as_str())
+    );
+    let context = usage.context.unwrap();
+    assert_eq!(context.window, window);
+    assert_eq!(context.used, Some(tokens));
+    assert!((context.percent.unwrap() - expected_percent as f32).abs() < 1e-6);
+}
+
+fn assistant_models(f: &Fake) -> Vec<&str> {
+    f.seen
+        .iter()
+        .filter(|v| {
+            matches!(v["type"].as_str(), Some("message_start" | "message_end"))
+                && v["message"]["role"] == "assistant"
+        })
+        .map(|v| {
+            assert_eq!(v["message"]["provider"], "fake", "{v}");
+            v["message"]["model"].as_str().unwrap()
+        })
+        .collect()
+}
+
+/// Removing the duplicate message vector must retain its append-order view,
+/// including abandoned branches, and exclude compaction/custom entries.
+fn assert_message_views(f: &mut Fake) -> Vec<Value> {
+    f.send(json!({"id":"entries-view", "type":"get_entries"}));
+    let entries = f.response("entries-view")["data"]["entries"].clone();
+    let messages: Vec<_> = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "message")
+        .map(|e| e["message"].clone())
+        .collect();
+    f.send(json!({"id":"messages-view", "type":"get_messages"}));
+    assert_eq!(
+        f.response("messages-view")["data"]["messages"],
+        json!(messages)
+    );
+    f.send(json!({"id":"state-view", "type":"get_state"}));
+    assert_eq!(
+        f.response("state-view")["data"]["messageCount"],
+        messages.len()
+    );
+    f.send(json!({"id":"stats-view", "type":"get_session_stats"}));
+    let stats = f.response("stats-view")["data"].clone();
+    assert_eq!(stats["totalMessages"], messages.len());
+    assert_eq!(
+        stats["userMessages"],
+        messages.iter().filter(|m| m["role"] == "user").count()
+    );
+    assert_eq!(
+        stats["assistantMessages"],
+        messages.iter().filter(|m| m["role"] == "assistant").count()
+    );
+    messages
+}
+
+#[test]
+fn model_changes_update_tool_reply_error_and_decoded_usage_with_catalog_windows() {
+    let mut f = Fake::start(None, None);
+    f.send(json!({"id":"catalog", "type":"get_available_models"}));
+    let models = f.response("catalog")["data"]["models"].clone();
+    assert_eq!(models[0]["contextWindow"], 100_000);
+    assert_eq!(models[1]["contextWindow"], 200_000);
+
+    // Switch in both directions and keep the fake's permissive custom-model
+    // behaviour, without applying fake-2's window to another provider.
+    for (provider, model, window) in [
+        ("fake", "fake-2", 200_000),
+        ("fake", "fake-1", 100_000),
+        ("custom", "fake-2", 100_000),
+    ] {
+        set_model(&mut f, provider, model, window);
+        for error in [None, Some("scripted failure")] {
+            let from = (f.seen.len(), f.usages.len());
+            let mut turn = json!({"reply":"answer", "thinking":"thought", "tools":[
+                {"name":"bash", "args":{"command":"echo ok"}, "result":"ok"},
+                {"name":"read", "args":{"path":"file"}, "result":"contents", "is_error":true}
+            ]});
+            if let Some(error) = error {
+                turn["error"] = json!(error);
+            }
+            f.send(prompt("p", &format!("fake:{turn}")));
+            assert_eq!(f.response("p")["data"]["disposition"], "started");
+            assert_eq!(f.settled()["aborted"], false);
+            assert_model_usage(&mut f, from, provider, model, window);
+        }
+    }
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn reopened_script_offset_and_tool_ids_count_messages_not_compaction_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let script = dir.path().join("script.jsonl");
+    std::fs::write(
+        &script,
+        format!(
+            "{}\n{}\n",
+            json!({"reply":"first"}),
+            json!({
+                "reply":"second", "tools":[
+                    {"name":"bash", "args":{}, "result":"one"},
+                    {"name":"read", "args":{}, "result":"two"}
+                ]
+            })
+        ),
+    )
+    .unwrap();
+    let mut f = Fake::start(Some(&session), Some(&script));
+    f.send(prompt("p", "first prompt"));
+    f.settled();
+    f.send(json!({"id":"compact", "type":"compact"}));
+    f.response("compact");
+    assert_eq!(assert_message_views(&mut f).len(), 2);
+    assert_eq!(f.close(), 0);
+
+    let mut reopened = Fake::start(Some(&session), Some(&script));
+    assert_eq!(assert_message_views(&mut reopened).len(), 2);
+    reopened.send(prompt("p", "second prompt"));
+    reopened.settled();
+    assert_eq!(reopened.assistant_texts(), ["second"]);
+    let messages = assert_message_views(&mut reopened);
+    assert_eq!(
+        messages.len(),
+        8,
+        "two users, four assistants, two tool results"
+    );
+    assert_eq!(messages[3]["content"][0]["id"], "call_3_0");
+    assert_eq!(messages[4]["toolCallId"], "call_3_0");
+    assert_eq!(messages[5]["content"][0]["id"], "call_5_1");
+    assert_eq!(messages[6]["toolCallId"], "call_5_1");
+    assert_eq!(reopened.close(), 0);
+}
+
+#[test]
+fn launch_model_sets_window_and_subsequent_set_model_replaces_it() {
+    let mut f = Fake::start_with_args(None, None, &["--model", "fake/fake-2"]);
+    f.send(prompt("p", "hello"));
+    f.settled();
+    assert_model_usage(&mut f, (0, 0), "fake", "fake-2", 200_000);
+    set_model(&mut f, "fake", "fake-1", 100_000);
+    let from = (f.seen.len(), f.usages.len());
+    f.send(prompt("p", "again"));
+    f.settled();
+    assert_model_usage(&mut f, from, "fake", "fake-1", 100_000);
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn selected_model_survives_retry_failure_and_abort_in_backoff_or_stream() {
+    for mode in ["failure", "backoff", "stream"] {
+        let mut f = Fake::start(None, None);
+        set_model(&mut f, "fake", "fake-2", 200_000);
+        let from = (f.seen.len(), f.usages.len());
+        let retry = json!({"retry":{
+            "initial_error":"overloaded", "final_error":"still overloaded",
+            "backoff_ms":if mode == "backoff" { 5000 } else { 0 },
+            "stream_delay_ms":if mode == "stream" { 5000 } else { 0 }
+        }});
+        f.send(prompt("p", &format!("fake:{retry}")));
+        f.response("p");
+        if mode != "failure" {
+            f.until("retry abort point", |v| {
+                if mode == "backoff" {
+                    v["type"] == "auto_retry_start"
+                } else {
+                    v["type"] == "message_update"
+                }
+            });
+            f.send(json!({"id":"abort", "type":"abort"}));
+        }
+        assert_eq!(f.settled()["aborted"], mode != "failure");
+        if mode != "failure" {
+            assert_eq!(f.response("abort")["success"], true);
+        }
+        assert_model_usage(&mut f, from, "fake", "fake-2", 200_000);
+        assert_eq!(f.close(), 0);
+    }
+}
+
+#[test]
+fn selected_model_survives_abort_during_text_or_tool() {
+    for tool in [false, true] {
+        let mut f = Fake::start(None, None);
+        set_model(&mut f, "fake", "fake-2", 200_000);
+        let from = (f.seen.len(), f.usages.len());
+        let turn = if tool {
+            json!({"tools":[{"name":"bash", "args":{}, "result":"done", "ms":5000}]})
+        } else {
+            json!({"reply":"partial", "chunks":7, "delay_ms":1000})
+        };
+        f.send(prompt("p", &format!("fake:{turn}")));
+        f.until("abort point", |v| {
+            if tool {
+                v["type"] == "tool_execution_start"
+            } else {
+                v["type"] == "message_update"
+            }
+        });
+        f.send(json!({"id":"abort", "type":"abort"}));
+        assert_eq!(f.settled()["aborted"], true);
+        f.response("abort");
+        assert_model_usage(&mut f, from, "fake", "fake-2", 200_000);
+        assert_eq!(f.close(), 0);
+    }
+}
+
+#[test]
+fn model_switch_during_streaming_then_abort_keeps_the_open_message_model() {
+    let mut f = Fake::start(None, None);
+    // Observe a streamed delta, then interrupt the long pause before text:
+    // no sleep or race against completion is needed to place the model switch.
+    let turn = json!({"thinking":"in flight", "reply":"pending", "chunks":7, "delay_ms":60_000});
+    f.send(prompt("p", &format!("fake:{turn}")));
+    f.until("streamed thinking delta", |v| {
+        v["type"] == "message_update" && v["assistantMessageEvent"]["type"] == "thinking_delta"
+    });
+    set_model(&mut f, "fake", "fake-2", 200_000);
+    f.send(json!({"id":"abort", "type":"abort"}));
+    let end = f.until("aborted assistant", |v| {
+        v["type"] == "message_end" && v["message"]["role"] == "assistant"
+    });
+    assert_eq!(end["message"]["errorMessage"], "This operation was aborted");
+    assert_eq!(f.settled()["aborted"], true);
+    f.response("abort");
+    assert_eq!(assistant_models(&f), ["fake-1", "fake-1"]);
+    assert_eq!(
+        f.usages.last().unwrap().model.as_deref(),
+        Some("fake/fake-1")
+    );
+
+    let from = (f.seen.len(), f.usages.len());
+    f.send(prompt("next", "after abort"));
+    f.settled();
+    assert_model_usage(&mut f, from, "fake", "fake-2", 200_000);
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn model_switch_during_retry_backoff_applies_to_the_next_attempt() {
+    let mut f = Fake::start_with_args(None, None, &["--model", "fake/fake-2"]);
+    let turn = json!({"retry":{
+        "initial_error":"overloaded", "final_error":"still overloaded", "backoff_ms":5000
+    }});
+    f.send(prompt("p", &format!("fake:{turn}")));
+    f.until("retry backoff", |v| v["type"] == "auto_retry_start");
+    // The failed attempt has ended. Change selection during its scripted
+    // backoff and check the response precedes the next assistant start.
+    set_model(&mut f, "fake", "fake-1", 100_000);
+    assert_eq!(assistant_models(&f), ["fake-2", "fake-2"]);
+    let next = f.until("retry assistant start", |v| {
+        v["type"] == "message_start" && v["message"]["role"] == "assistant"
+    });
+    assert_eq!(next["message"]["model"], "fake-1");
+    assert_eq!(f.settled()["aborted"], false);
+    assert_eq!(
+        assistant_models(&f),
+        ["fake-2", "fake-2", "fake-1", "fake-1"]
+    );
+    assert_stats_usage(&mut f, "fake", "fake-1", 100_000);
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn model_switch_during_tool_execution_applies_to_the_following_reply() {
+    let mut f = Fake::start(None, None);
+    // A dialog is a deterministic barrier: the tool cannot finish until the
+    // test releases it, regardless of how long set_model takes.
+    let turn = json!({"reply":"after tool", "tools":[{
+        "name":"bash", "args":{}, "ask":{"method":"input", "title":"tool barrier"}
+    }]});
+    f.send(prompt("p", &format!("fake:{turn}")));
+    let dialog = f.until("tool barrier", |v| v["type"] == "extension_ui_request");
+    assert_eq!(assistant_models(&f), ["fake-1", "fake-1"]);
+    set_model(&mut f, "fake", "fake-2", 200_000);
+    f.send(json!({"type":"extension_ui_response", "id":dialog["id"], "value":"continue"}));
+    assert_eq!(f.settled()["aborted"], false);
+    assert_eq!(
+        assistant_models(&f),
+        ["fake-1", "fake-1", "fake-2", "fake-2"]
+    );
+    assert_eq!(f.assistant_texts(), ["after tool"]);
+    assert_stats_usage(&mut f, "fake", "fake-2", 200_000);
+    assert_eq!(f.close(), 0);
+}
+
+#[test]
+fn reply_envelopes_keep_optional_ids_data_and_errors() {
+    let mut f = Fake::start(None, None);
+    for id in [
+        None,
+        Some(json!("request")),
+        Some(json!(7)),
+        Some(Value::Null),
+    ] {
+        for (command, success, data, error) in [
+            ("abort", true, None, None),
+            ("get_messages", true, Some(json!({"messages":[]})), None),
+            ("unknown", false, None, Some("Unknown command: unknown")),
+        ] {
+            let mut request = json!({"type":command});
+            let mut expected = json!({"type":"response", "command":command, "success":success});
+            if let Some(id) = &id {
+                request["id"] = id.clone();
+                if !id.is_null() {
+                    expected["id"] = id.clone();
+                }
+            }
+            if let Some(data) = data {
+                expected["data"] = data;
+            }
+            if let Some(error) = error {
+                expected["error"] = json!(error);
+            }
+            f.send(request);
+            assert_eq!(
+                f.until("reply envelope", |v| v["type"] == "response"),
+                expected
+            );
+        }
+    }
+    f.stdin.as_mut().unwrap().write_all(b"{not json\n").unwrap();
+    assert_eq!(
+        f.until("parse reply", |v| v["type"] == "response"),
+        json!({
+            "type":"response", "command":"parse", "success":false, "error":"Failed to parse command"
+        })
+    );
+    assert_eq!(f.close(), 0);
 }
 
 #[test]

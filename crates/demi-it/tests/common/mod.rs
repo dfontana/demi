@@ -1,0 +1,402 @@
+//! Process and wire mechanics shared by the integration suites. Scenario
+//! setup, fake scripts, daemon startup/log conventions and assertions stay in
+//! each suite. Compile this as a test module, not into the multicall binary.
+#![allow(dead_code, reason = "each integration suite uses a different subset")]
+
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+use demi_protocol::PROTOCOL_VERSION;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+pub const WAIT: Duration = Duration::from_secs(15);
+
+pub struct World {
+    tmp: TempDir,
+    pub daemon: Option<Child>,
+    pub starts: u32,
+    /// Applied after the safe defaults, to every command built by this World.
+    /// Attach suites explicitly select their own fake Pi/zmx here.
+    pub extra_env: Vec<(String, String)>,
+    /// Only CLI-started daemons need a status probe to discover their pid.
+    /// Socket-only peers don't implement daemon status; managed daemons are reaped.
+    probe_daemon_on_drop: bool,
+}
+
+impl World {
+    pub fn sandbox() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["home", "work"] {
+            fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        fs::write(
+            tmp.path().join("jj.toml"),
+            "[user]\nname = \"Test\"\nemail = \"test@example.invalid\"\n",
+        )
+        .unwrap();
+        Self {
+            tmp,
+            daemon: None,
+            starts: 0,
+            extra_env: Vec::new(),
+            probe_daemon_on_drop: true,
+        }
+    }
+
+    /// A fake socket peer (or a directly managed daemon), never a CLI autostart.
+    pub fn socket_only() -> Self {
+        let mut world = Self::sandbox();
+        world.probe_daemon_on_drop = false;
+        world
+    }
+
+    pub fn path(&self, path: &str) -> PathBuf {
+        self.tmp.path().join(path)
+    }
+
+    pub fn runtime(&self) -> PathBuf {
+        self.path("rt")
+    }
+
+    pub fn agent_dir(&self, id: &str) -> PathBuf {
+        self.path("home/state/demi/agents").join(id)
+    }
+
+    pub fn env(&self, command: &mut Command) {
+        let home = self.path("home");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("DEMI_RUNTIME_DIR", self.runtime())
+            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            // An absolute, nonexistent command: PATH can never find the owner's zmx.
+            .env("DEMI_ZMX_COMMAND", json!([self.path("no-zmx")]).to_string())
+            .env("JJ_CONFIG", self.path("jj.toml"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(self.extra_env.iter().map(|(key, value)| (key, value)))
+            .current_dir(self.path("work"));
+    }
+
+    pub fn cmd(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        self.env(&mut command);
+        command
+    }
+
+    pub fn demi(&self, args: &[&str]) -> Output {
+        self.cmd(BIN).args(args).output().unwrap()
+    }
+
+    pub fn ok(&self, args: &[&str]) -> String {
+        let output = self.demi(args);
+        assert!(
+            output.status.success(),
+            "demi {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    pub fn rows(&self) -> Vec<Value> {
+        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
+    }
+
+    pub fn row(&self, name: &str) -> Value {
+        self.rows()
+            .into_iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no agent {name}"))
+    }
+
+    pub fn until(&self, name: &str, what: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + WAIT;
+        let mut last = Value::Null;
+        while Instant::now() < end {
+            last = self.row(name);
+            if predicate(&last) {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{name} never {what}: {last}");
+    }
+
+    pub fn idle_row(&self, name: &str) -> Value {
+        self.until(name, "idle", |row| {
+            row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+        })
+    }
+
+    pub fn jj(&self, dir: &Path, args: &[&str]) -> String {
+        let output = self
+            .cmd("jj")
+            .current_dir(dir)
+            .arg("--config=snapshot.auto-update-stale=false")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    pub fn client(&self) -> Client {
+        Client::new(&self.runtime().join("demid.sock"))
+    }
+
+    pub fn agent_client(&self, agent_id: &str) -> Client {
+        let mut client = Client::connect(&self.runtime().join("demid.sock"));
+        client.ok(
+            "hello",
+            json!({"client":"bridge", "protocolVersion":PROTOCOL_VERSION, "agentId":agent_id}),
+        );
+        client
+    }
+
+    pub fn daemon_pid(&self) -> Option<i32> {
+        let output = self.demi(&["daemon", "status"]);
+        String::from_utf8_lossy(&output.stdout)
+            .split("pid ")
+            .nth(1)?
+            .split(',')
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// `kill -9`: no graceful shutdown, and shims must survive until World drops.
+    pub fn kill_daemon(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Keep startup and harness diagnostics available after TempDir is gone.
+            let mut dirs = vec![self.tmp.path().to_owned()];
+            if let Ok(agents) = self.path("home/state/demi/agents").read_dir() {
+                dirs.extend(agents.flatten().map(|entry| entry.path()));
+            }
+            for dir in dirs {
+                if let Ok(entries) = dir.read_dir() {
+                    for path in entries.flatten().map(|entry| entry.path()) {
+                        let startup_log = path.parent() == Some(self.tmp.path());
+                        let harness_stderr = path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("stderr."));
+                        if path.extension().is_some_and(|extension| extension == "log")
+                            && (startup_log || harness_stderr)
+                        {
+                            eprintln!(
+                                "{}: {}",
+                                path.display(),
+                                fs::read_to_string(&path).unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if self.probe_daemon_on_drop {
+            // Auto-started daemon argv doesn't contain the unique temp path.
+            if let Some(pid) = self.daemon_pid() {
+                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+        }
+        // Every shim/fake command carries this unique path. Never use a broad
+        // executable-name match that could kill another World or the owner.
+        let _ = Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(self.tmp.path())
+            .status();
+    }
+}
+
+pub fn wait(predicate: impl FnMut() -> bool) -> bool {
+    wait_for(WAIT, predicate)
+}
+
+pub fn wait_for(timeout: Duration, predicate: impl FnMut() -> bool) -> bool {
+    wait_for_interval(timeout, Duration::from_millis(25), predicate)
+}
+
+pub fn wait_for_interval(
+    timeout: Duration,
+    interval: Duration,
+    mut predicate: impl FnMut() -> bool,
+) -> bool {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(interval);
+    }
+    predicate()
+}
+
+pub fn until(predicate: impl FnMut() -> bool) {
+    assert!(wait(predicate), "condition did not become true");
+}
+
+pub struct Client {
+    // Public within each test crate for tests deliberately exercising raw wire,
+    // timeouts and disconnects. Normal calls retain intervening notifications.
+    pub r: BufReader<UnixStream>,
+    pub w: UnixStream,
+    next: u64,
+    notes: VecDeque<Value>,
+}
+
+impl Client {
+    /// Raw transport, deliberately without hello (version/identity tests need it).
+    pub fn connect(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        Self {
+            w: stream.try_clone().unwrap(),
+            r: BufReader::new(stream),
+            next: 0,
+            notes: VecDeque::new(),
+        }
+    }
+
+    pub fn new(socket: &Path) -> Self {
+        let mut client = Self::connect(socket);
+        client.ok(
+            "hello",
+            json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
+        );
+        client
+    }
+
+    pub fn line(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.r.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+        }
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.next += 1;
+        let id = self.next;
+        writeln!(
+            self.w,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+        )
+        .unwrap();
+        loop {
+            let value = self.line().expect("response");
+            if value["id"] == id {
+                return match value.get("error") {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(value["result"].clone()),
+                };
+            }
+            self.notes.push_back(value);
+        }
+    }
+
+    pub fn ok(&mut self, method: &str, params: Value) -> Value {
+        self.request(method, params)
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    }
+
+    pub fn note(&mut self) -> Option<Value> {
+        self.notes.pop_front().or_else(|| self.line())
+    }
+
+    pub fn get(&mut self, id: &str) -> Value {
+        self.ok("agents.get", json!({"id":id}))
+    }
+
+    pub fn row(&mut self, id: &str) -> Value {
+        self.get(id)["row"].clone()
+    }
+
+    pub fn until(&mut self, id: &str, what: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+        self.until_for(id, what, WAIT, predicate)
+    }
+
+    pub fn until_for(
+        &mut self,
+        id: &str,
+        what: &str,
+        timeout: Duration,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let mut last = Value::Null;
+        let hit = wait_for(timeout, || {
+            last = self.row(id);
+            predicate(&last)
+        });
+        assert!(hit, "{what}: last row {last}");
+        last
+    }
+
+    pub fn idle(&mut self, id: &str) -> Value {
+        self.until(id, "idle", |row| {
+            row["lifecycle"]["state"] == "running" && row["status"] == "idle"
+        })
+    }
+
+    pub fn transcript(&mut self, id: &str) -> Value {
+        self.ok("transcript.get", json!({"id":id}))
+    }
+}
+
+pub fn fake(turn: Value) -> String {
+    format!("fake:{turn}")
+}
+
+/// Inspect or mutate only this World's database, committing before returning.
+pub fn sql(world: &World, query: &str) -> Value {
+    let output = world.cmd("python3")
+        .args(["-c", "import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))"])
+        .arg(world.path("home/state/demi/demi.db")).arg(query).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Ensure the single global director, without seeding a model turn.
+pub fn ensure_director(client: &mut Client) -> String {
+    let id = client.ok("director.ensure", json!({}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.idle(&id);
+    id
+}

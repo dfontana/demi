@@ -14,6 +14,8 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use demi_shim::paths as shim_paths;
+
 const SHIM: &str = env!("CARGO_BIN_EXE_demi-shim");
 
 /// Echoes stdin lines to stdout; exits 0 on stdin EOF.
@@ -43,7 +45,7 @@ impl Env {
     }
 
     fn sock(&self, id: &str) -> PathBuf {
-        self.runtime.path().join("s").join(format!("{id}.sock"))
+        shim_paths::shim_sock(self.runtime.path(), id)
     }
 
     fn start_with(
@@ -99,10 +101,10 @@ impl Drop for Shim {
 }
 
 impl Shim {
-    /// The log with receive times dropped: `<seq>\t<o|i>\t<line>` per line.
+    /// The log with receive times dropped: `<seq>\t<o|i|t|x>\t<line>` per line.
     /// Every time must be a plausible Unix-ms stamp.
     fn log(&self) -> String {
-        let raw = fs::read_to_string(self.dir.join("events.1.log")).unwrap_or_default();
+        let raw = fs::read_to_string(self.dir.join(shim_paths::events_log(1))).unwrap_or_default();
         raw.lines()
             .map(|l| {
                 let f: Vec<&str> = l.splitn(4, '\t').collect();
@@ -113,7 +115,7 @@ impl Shim {
     }
 
     fn exit_json(&self) -> Option<Value> {
-        let s = fs::read_to_string(self.dir.join("exit.1.json")).ok()?;
+        let s = fs::read_to_string(self.dir.join(shim_paths::exit_json(1))).ok()?;
         Some(serde_json::from_str(&s).unwrap())
     }
 }
@@ -141,7 +143,7 @@ fn ps(pid: i32, field: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// One log record: `<seq>\t<o|i>\t<unix ms>\t<line>`.
+/// One log record: `<seq>\t<o|i|t|x>\t<unix ms>\t<line>`.
 #[derive(Debug, Clone, PartialEq)]
 struct Rec {
     seq: u64,
@@ -307,7 +309,7 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
     assert!(wait_for(3000, || !alive(shim.child)));
     let ej = shim.exit_json().expect("exit.1.json");
     assert_eq!(ej["lastSeq"], 7);
-    assert!(!shim.dir.join("exit.1.json.tmp").exists());
+    assert!(!shim.dir.join(shim_paths::exit_json_tmp(1)).exists());
 
     // After exit: writes fail, single-pid signals are refused, group signals are allowed.
     assert_eq!(
@@ -325,7 +327,7 @@ fn echo_round_trip_then_orderly_exit_and_ack() {
         wait_for(3000, || !alive(shim.pid)),
         "shim exits after ack_exit"
     );
-    assert!(!shim.sock.exists() && !shim.dir.join("shim.sock").exists());
+    assert!(!shim.sock.exists() && !shim.dir.join(shim_paths::SHIM_SOCKET).exists());
     assert_eq!(
         shim.log(),
         "1\ti\tm0\n2\to\tm0\n3\ti\tm1\n4\to\tm1\n5\ti\tm2\n6\to\tm2\n7\tt\t\n"
@@ -378,10 +380,13 @@ fn detached_session_groups_and_permissions() {
 
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(env.runtime.path()), 0o700);
-    assert_eq!(mode(&env.runtime.path().join("s")), 0o700);
+    assert_eq!(
+        mode(&env.runtime.path().join(shim_paths::SHORT_SOCKETS_DIR)),
+        0o700
+    );
     assert_eq!(mode(&shim.sock), 0o600);
-    assert_eq!(mode(&shim.dir.join("shim.sock")), 0o600);
-    assert_eq!(mode(&shim.dir.join("events.1.log")), 0o600);
+    assert_eq!(mode(&shim.dir.join(shim_paths::SHIM_SOCKET)), 0o600);
+    assert_eq!(mode(&shim.dir.join(shim_paths::events_log(1))), 0o600);
 
     let (ok, out) = env.start_with("b", &shim.dir, env.runtime.path(), &[], ECHO);
     assert!(
@@ -426,9 +431,81 @@ fn large_records_and_unicode_separators_are_byte_exact() {
     assert_eq!(recs[0].body.len(), 2 * 1024 * 1024);
     assert!(recs[0].body.iter().all(|&b| b == b'a'));
     assert_eq!(text(&recs[1..]), [(2, "x\u{2028}y\u{2029}z".to_owned())]);
-    let raw = fs::read(shim.dir.join("events.1.log")).unwrap();
+    let raw = fs::read(shim.dir.join(shim_paths::events_log(1))).unwrap();
     assert!(raw.ends_with("\tx\u{2028}y\u{2029}z\n".as_bytes()));
     assert!(shim.log().ends_with("2\to\tx\u{2028}y\u{2029}z\n"));
+}
+
+#[test]
+fn replay_and_live_catch_up_reuse_chunks_without_changing_bytes_or_exit_order() {
+    // Keep timestamps, framing, non-UTF-8 bytes and empty payloads intact.
+    fn raw_records(c: &mut Client, n: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..n {
+            loop {
+                let mut line = Vec::new();
+                assert!(c.r.read_until(b'\n', &mut line).unwrap() > 0);
+                if line.first() != Some(&b'{') {
+                    raw.extend(line);
+                    break;
+                }
+                let reply: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(reply["ok"], true, "no exit before the final record");
+            }
+        }
+        raw
+    }
+
+    let env = Env::new();
+    // Each large record spans multiple 64 KiB chunks, ending with a short
+    // chunk; the final stdout line has no LF. Input gates separate wakes.
+    let script = r#"head -c 131073 /dev/zero | tr '\0' a; printf '\n\342\200\250\r\t\377\n'; while IFS= read -r l; do head -c 131073 /dev/zero | tr '\0' "$l"; printf '\r\t\377\n'; done; head -c 131075 /dev/zero | tr '\0' z"#;
+    let shim = env.start("chunks", &[], script);
+    let path = shim.dir.join(shim_paths::events_log(1));
+    assert!(wait_for(5000, || fs::read(&path)
+        .unwrap_or_default()
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        == 2));
+
+    let mut c = Client::connect(&shim.sock);
+    assert_eq!(c.req(json!({"op": "read", "from": 1}))["seq"], 2);
+    let mut raw = raw_records(&mut c, 2);
+    assert_eq!(raw, fs::read(&path).unwrap());
+    let first_record_len = raw.iter().position(|&b| b == b'\n').unwrap() + 1;
+    for line in ["b", "c"] {
+        c.send(json!({"op": "write", "line": line}));
+        raw.extend(raw_records(&mut c, 2));
+        assert_eq!(raw, fs::read(&path).unwrap());
+    }
+    c.send(json!({"op": "tick"}));
+    raw.extend(raw_records(&mut c, 1));
+    assert_eq!(raw, fs::read(&path).unwrap());
+
+    // Resume at a record boundary on a fresh connection, then follow live.
+    drop(c);
+    let mut c = Client::connect(&shim.sock);
+    assert_eq!(c.req(json!({"op": "read", "from": 2}))["from"], 2);
+    assert_eq!(raw_records(&mut c, 6), raw[first_record_len..]);
+    c.send(json!({"op": "close_stdin"}));
+    raw.extend(raw_records(&mut c, 1));
+    assert!(matches!(c.next(), Some(Msg::Json(j)) if j["event"] == "exit" && j["lastSeq"] == 8));
+    assert_eq!(raw, fs::read(&path).unwrap());
+    assert!(raw.ends_with(&[vec![b'z'; 131075], vec![b'\n']].concat()));
+
+    // An already-exited launch also sends its exit only after all chunks;
+    // resetting the cursor on the same connection replays the same bytes.
+    drop(c);
+    let mut c = Client::connect(&shim.sock);
+    for _ in 0..2 {
+        assert_eq!(c.req(json!({"op": "read", "from": 1}))["seq"], 8);
+        assert_eq!(raw_records(&mut c, 8), raw);
+        assert!(
+            matches!(c.next(), Some(Msg::Json(j)) if j["event"] == "exit" && j["lastSeq"] == 8)
+        );
+    }
+    assert_eq!(c.req(json!({"op": "ack_exit"}))["ok"], true);
 }
 
 #[test]
@@ -446,7 +523,9 @@ fn oversized_records_keep_only_size_and_head() {
     want.extend([b'b'; 1024]);
     assert_eq!(recs[1].body, want);
     assert_eq!(text(&recs[2..]), [(3, "after".to_owned())]);
-    let size = fs::metadata(shim.dir.join("events.1.log")).unwrap().len();
+    let size = fs::metadata(shim.dir.join(shim_paths::events_log(1)))
+        .unwrap()
+        .len();
     assert!(
         size < (8 << 20) + 4096,
         "the oversized line is not logged: {size}"
@@ -500,7 +579,7 @@ fn killed_shim_leaves_interrupted_state_and_relaunch_repairs_the_log() {
     // A torn tail from the crash is truncated; the seq continues.
     fs::OpenOptions::new()
         .append(true)
-        .open(shim.dir.join("events.1.log"))
+        .open(shim.dir.join(shim_paths::events_log(1)))
         .unwrap()
         .write_all(b"3\to\t1\ttorn")
         .unwrap();

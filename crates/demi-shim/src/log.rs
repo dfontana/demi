@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
@@ -78,7 +79,7 @@ fn finish(line: &mut Vec<u8>, total: usize, cap: usize) -> usize {
 }
 
 /// The per-launch record log, one record per line:
-/// `<seq>\t<o|i|t>\t<unix ms>\t<line>`. Both directions share one sequence,
+/// `<seq>\t<o|i|t|x>\t<unix ms>\t<line>`. Both directions share one sequence,
 /// so replaying the log reproduces the exact order the shim saw. The file is
 /// the buffer: the child is never throttled, and clients copy record-aligned
 /// byte ranges from it.
@@ -94,14 +95,15 @@ pub(crate) struct Log {
 impl Log {
     /// Opens or creates the log. On a relaunch with the same launch number it
     /// rebuilds the sparse index and truncates a torn tail.
-    pub(crate) fn open(path: &str) -> Res<Log> {
+    pub(crate) fn open(path: impl AsRef<Path>) -> Res<Log> {
+        let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .open(path)
-            .map_err(err(path))?;
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let (mut size, mut seq, mut sparse, mut buf) = (0u64, 0u64, Vec::new(), Vec::new());
         let mut r = BufReader::new(&file);
         loop {
@@ -179,7 +181,7 @@ mod tests {
     #[test]
     fn appends_locates_and_repairs_torn_tail() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("events.1.log");
+        let path = dir.path().join(crate::paths::events_log(1));
         let p = path.to_str().unwrap();
         let mut log = Log::open(p).unwrap();
         for i in 0..600 {

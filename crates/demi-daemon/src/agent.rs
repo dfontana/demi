@@ -8,6 +8,7 @@
 //! happen for records past the persisted `last_seq`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use crate::history::Live;
 use demi_adapters::command::AgentCommand;
 use demi_adapters::driver::{ControlResponse, Driver, Idle, Output, PromptDisposition};
 use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
-use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
+use demi_protocol::attach::{AttachResult, AttachStatus, ExitReceipt, LeaseState};
 use demi_protocol::control::{
     AgentCommand as CommandInfo, AgentControl, AgentControlResult, CommandAction, CommandSource,
     CompactResult, ConfigureResult, ModelInfo, ModelsResult,
@@ -30,14 +31,16 @@ use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
+use demi_shim::ShimRequest;
+use nix::sys::signal::Signal;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::daemon::Daemon;
-use crate::registry::{AgentRecord, Reported, WorkspaceRecord};
+use crate::daemon::{Daemon, RESUME_MESSAGE};
+use crate::registry::{AgentRecord, Reported, WorkspaceRecord, WorkspaceState};
 use crate::shim::{self, Dir, Record, ShimConn, ShimMsg};
-use crate::util::{Result, ctx, now};
+use crate::util::{Result, canonicalize_or_keep, ctx, now};
 use crate::workspace;
 
 /// Published events kept in memory per agent for `events.subscribe{since}`.
@@ -49,14 +52,61 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 const RESTORED_STOP: Duration = Duration::from_secs(1);
 /// How long a lost connection to a live shim is retried.
 const RECONNECT: Duration = Duration::from_secs(5);
+/// Delay between attempts to reconnect to a live shim.
+const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// How long an acknowledged shim gets to exit and release the session lock.
 const SHIM_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Delay between checks for the shim to release its session lock.
+const SHIM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Interval for checking attach lease state while the actor is running.
+const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Idle state and delivery blockers are rechecked at a low rate while a
 /// worker is otherwise idle; the timer itself remains a monotonic deadline.
 const AUTO_PARK_RECHECK: Duration = Duration::from_secs(5);
+/// Minimum interval between auto-park checks.
+const AUTO_PARK_MIN_RECHECK: Duration = Duration::from_millis(10);
 /// Mid-run usage/context refreshes (at Pi `turn_end`) are at most this
 /// frequent; the settle-time refresh always runs.
 const TURN_STATS_EVERY: Duration = Duration::from_secs(10);
+const PI_EXITED_BEFORE_REPLY: &str = "Pi exited before replying";
+const AGENT_NOT_RUNNING: &str = "the agent is not running";
+const AGENT_STOPPING: &str = "the agent is stopping";
+const SHIM_CONNECTION_FAILED: &str = "the shim connection failed";
+const DELIVERY_ACK_REFUSAL: &str = "harness cannot acknowledge deliveries";
+
+fn delivery_response_id(
+    response_ids: &[String],
+    send_id: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let [response_id] = response_ids {
+        Some(response_id.clone())
+    } else {
+        send_id()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum AttachReleaseError {
+    NoActiveLease,
+    TooLate,
+    SessionLocked(String),
+    ZmxSessionLive(String),
+    Other(String),
+}
+
+impl AttachReleaseError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::NoActiveLease => "no active attach lease".into(),
+            Self::TooLate => {
+                "too late to cancel: the turn settled and the handoff is under way".into()
+            }
+            Self::SessionLocked(message) | Self::ZmxSessionLive(message) | Self::Other(message) => {
+                message
+            }
+        }
+    }
+}
 
 pub enum Cmd {
     Admitted(LaunchIntent),
@@ -89,7 +139,7 @@ pub enum Cmd {
     },
     /// The owner's escape hatch for a stuck lease.
     AttachRelease {
-        reply: oneshot::Sender<Result<AttachStatus>>,
+        reply: oneshot::Sender<std::result::Result<AttachStatus, AttachReleaseError>>,
     },
     Respond {
         request_id: demi_protocol::ids::RequestId,
@@ -142,6 +192,50 @@ pub enum Cmd {
 #[path = "agent_push_tests.rs"]
 mod push_tests;
 
+impl Cmd {
+    /// Consume only commands answered by the active lease gate. Bypasses
+    /// retain their sender and payload for ordinary command handling.
+    fn refuse_during_attach(
+        self,
+        lease: Option<&Lease>,
+        attach_closed: bool,
+        builtin_commands: impl FnOnce() -> Vec<CommandInfo>,
+    ) -> Option<Self> {
+        let Some(lease) = lease.filter(|lease| lease.active()) else {
+            return Some(self);
+        };
+        let during_wait = !attach_closed && lease.status.state == LeaseState::Releasing;
+        let error = "attach lease owns the session";
+        match self {
+            c @ (Self::Admitted(_)
+            | Self::AttachBegin { .. }
+            | Self::AttachEnd { .. }
+            | Self::AttachRelease { .. }
+            | Self::Transcript { .. }) => return Some(c),
+            c @ (Self::Respond { .. } | Self::Interrupt { .. }) if during_wait => return Some(c),
+            Self::Send { reply, .. } => reply_error(reply, error),
+            Self::Commands { reply } => {
+                let _ = reply.send(Ok(builtin_commands()));
+            }
+            Self::Remove { reply, .. } => reply_error(reply, error),
+            Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, error),
+            Self::RetireDirector { reply } => reply_error(
+                reply,
+                "director has an active attach lease; return it to Demi before replacing its session",
+            ),
+            Self::Deliver { reply, .. }
+            | Self::Respond { reply, .. }
+            | Self::Stop { reply, .. }
+            | Self::Resume { reply } => reply_error(reply, error),
+            Self::Compact { reply, .. } => reply_error(reply, error),
+            Self::Configure { reply, .. } => reply_error(reply, error),
+            Self::Models { reply } => reply_error(reply, error),
+            Self::Control { reply, .. } => reply_error(reply, error),
+        }
+        None
+    }
+}
+
 /// How the actor begins.
 pub enum Boot {
     /// A reserved launch; queued actors receive the same intent by command.
@@ -185,6 +279,36 @@ impl Ring {
                 .cloned()
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod delivery_response_id_tests {
+    use super::*;
+
+    #[test]
+    fn singleton_encoded_id_is_preferred_over_legacy_driver_id() {
+        let encoded = ["prompt-response".to_owned()];
+        let selected = delivery_response_id(&encoded, || Some("legacy-response".into()));
+        assert_eq!(selected.as_deref(), Some("prompt-response"));
+    }
+
+    #[test]
+    fn absent_or_ambiguous_encoded_ids_fall_back_to_legacy_driver() {
+        let cases = [vec![], vec!["first".to_owned(), "second".to_owned()]];
+        for encoded in &cases {
+            let selected = delivery_response_id(encoded, || Some("legacy-response".into()));
+            assert_eq!(selected.as_deref(), Some("legacy-response"));
+        }
+    }
+
+    #[test]
+    fn absent_or_ambiguous_ids_keep_the_legacy_refusal_when_unacknowledgeable() {
+        let cases = [vec![], vec!["first".to_owned(), "second".to_owned()]];
+        for encoded in &cases {
+            let result = delivery_response_id(encoded, || None).ok_or(DELIVERY_ACK_REFUSAL);
+            assert_eq!(result, Err("harness cannot acknowledge deliveries"));
+        }
     }
 }
 
@@ -259,7 +383,7 @@ mod idle_park_tests {
     }
 
     #[test]
-    fn only_confirmed_idle_unblocked_workers_are_auto_park_eligible() {
+    fn only_idle_unblocked_workers_can_start_auto_park_checks() {
         let ready = || AutoParkState {
             role: Role::Worker,
             lifecycle: Lifecycle::Running,
@@ -270,8 +394,6 @@ mod idle_park_tests {
             open_request: false,
             pending_receipt: false,
             attach_lease: false,
-            pending_delivery: false,
-            idle_confirmed: true,
         };
         assert!(auto_park_eligible(ready()));
 
@@ -302,14 +424,16 @@ mod idle_park_tests {
         let mut blocked = ready();
         blocked.attach_lease = true;
         assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.pending_delivery = true;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.idle_confirmed = false;
-        assert!(!auto_park_eligible(blocked)); // queued follow-up is unconfirmed.
     }
 }
+
+#[cfg(test)]
+#[path = "agent_auto_park_tests.rs"]
+mod auto_park_tests;
+
+#[cfg(test)]
+#[path = "agent_emission_tests.rs"]
+mod emission_tests;
 
 #[cfg(test)]
 mod ring_tests {
@@ -445,6 +569,15 @@ impl Stopping {
     }
 }
 
+/// Live records may trigger side actions; replay only rebuilds state.
+/// Synthetic launch closes are published without live-record side actions.
+#[derive(Clone, Copy)]
+enum EmitMode {
+    Live,
+    Replay,
+    SyntheticClose,
+}
+
 struct Actor {
     notification_busy: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
@@ -525,45 +658,420 @@ enum PendingControl {
         reply: oneshot::Sender<Result<ModelsResult>>,
         models: Option<Vec<ModelInfo>>,
         thinking_levels: Option<Vec<String>>,
-        current_model: Option<String>,
-        thinking: Option<String>,
     },
     Configure {
         reply: oneshot::Sender<Result<ConfigureResult>>,
-        model: Option<String>,
         thinking: Option<String>,
     },
     Control {
         reply: oneshot::Sender<Result<AgentControlResult>>,
         action: AgentControl,
-        after_set_name: bool,
     },
+}
+
+fn reply_error<T>(reply: oneshot::Sender<Result<T>>, error: impl Into<String>) {
+    // The caller may have gone away; refusal must still consume the sender.
+    let _ = reply.send(Err(error.into()));
 }
 
 fn fail_control(pending: PendingControl, error: String) {
     match pending {
         PendingControl::Prompt { reply, .. } => {
             if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
+                reply_error(reply, error);
             }
         }
-        PendingControl::Commands(reply) => {
-            let _ = reply.send(Err(error));
+        PendingControl::Commands(reply) => reply_error(reply, error),
+        PendingControl::SendPreflight { reply, .. } => reply_error(reply, error),
+        PendingControl::Compact(reply) => reply_error(reply, error),
+        PendingControl::Models { reply, .. } => reply_error(reply, error),
+        PendingControl::Configure { reply, .. } => reply_error(reply, error),
+        PendingControl::Control { reply, .. } => reply_error(reply, error),
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use demi_protocol::acp::{CreateElicitationResponse, ElicitationAction};
+    use demi_protocol::ids::RequestId;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    const LEASE_ERROR: &str = "attach lease owns the session";
+    const DIRECTOR_ERROR: &str =
+        "director has an active attach lease; return it to Demi before replacing its session";
+
+    fn lease(state: LeaseState) -> Lease {
+        Lease {
+            status: AttachStatus {
+                lease_id: "lease".into(),
+                state,
+                zmx_session: "test-zmx".into(),
+                started_at: Timestamp(0),
+                notice: None,
+            },
+            exit: "unused".into(),
+            force: false,
+            since: None,
         }
-        PendingControl::SendPreflight { reply, .. } => {
-            let _ = reply.send(Err(error));
+    }
+
+    fn leases() -> Vec<Option<Lease>> {
+        vec![
+            None,
+            Some(lease(LeaseState::Releasing)),
+            Some(lease(LeaseState::Attached)),
+            Some(lease(LeaseState::Resuming)),
+            Some(lease(LeaseState::Completed)),
+            Some(lease(LeaseState::Failed)),
+        ]
+    }
+
+    fn no_commands() -> Vec<CommandInfo> {
+        panic!("builtin commands must only be requested for Commands under an active lease")
+    }
+
+    fn assert_error<T>(rx: &mut oneshot::Receiver<Result<T>>, expected: &str) {
+        match rx.try_recv() {
+            Ok(Err(error)) => assert_eq!(error, expected),
+            _ => panic!("expected a refusal reply, not success or a dropped sender"),
         }
-        PendingControl::Compact(reply) => {
-            let _ = reply.send(Err(error));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    fn assert_preserved<T>(command: Option<Cmd>, rx: &mut oneshot::Receiver<T>) {
+        let command = command.expect("command must bypass refusal");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        drop(command);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    fn check_pending<T>(build: impl Fn(oneshot::Sender<Result<T>>) -> PendingControl) {
+        let (tx, mut rx) = oneshot::channel();
+        fail_control(build(tx), "owned control failure".to_owned());
+        assert_error(&mut rx, "owned control failure");
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        fail_control(build(tx), "caller gone".into());
+    }
+
+    macro_rules! pending_test {
+        ($name:ident, $reply:ident, $pending:expr) => {
+            #[test]
+            fn $name() {
+                check_pending(|$reply| $pending);
+            }
+        };
+    }
+
+    pending_test!(
+        pending_prompt,
+        reply,
+        PendingControl::Prompt {
+            reply: Some(reply),
+            disposition: Disposition::Sent,
         }
-        PendingControl::Models { reply, .. } => {
-            let _ = reply.send(Err(error));
+    );
+    pending_test!(pending_commands, reply, PendingControl::Commands(reply));
+    pending_test!(
+        pending_send_preflight,
+        reply,
+        PendingControl::SendPreflight {
+            text: "prompt".into(),
+            mode: SendMode::FollowUp,
+            origin: Origin::Demi,
+            disposition: Disposition::Queued,
+            reply,
         }
-        PendingControl::Configure { reply, .. } => {
-            let _ = reply.send(Err(error));
+    );
+    pending_test!(pending_compact, reply, PendingControl::Compact(reply));
+    pending_test!(
+        pending_models,
+        reply,
+        PendingControl::Models {
+            reply,
+            models: Some(Vec::new()),
+            thinking_levels: Some(vec!["high".into()]),
         }
-        PendingControl::Control { reply, .. } => {
-            let _ = reply.send(Err(error));
+    );
+    pending_test!(
+        pending_configure,
+        reply,
+        PendingControl::Configure {
+            reply,
+            thinking: Some("high".into()),
+        }
+    );
+    pending_test!(
+        pending_control,
+        reply,
+        PendingControl::Control {
+            reply,
+            action: AgentControl::GetSessionName,
+        }
+    );
+
+    #[test]
+    fn pending_prompt_without_reply_is_valid() {
+        fail_control(
+            PendingControl::Prompt {
+                reply: None,
+                disposition: Disposition::Sent,
+            },
+            "no caller".into(),
+        );
+    }
+
+    fn check_cmd<T>(
+        build: impl Fn(oneshot::Sender<Result<T>>) -> Cmd,
+        allowed_during_wait: bool,
+        expected: &str,
+    ) {
+        for lease in leases() {
+            for closed in [false, true] {
+                let active = lease.as_ref().is_some_and(Lease::active);
+                let waiting = !closed
+                    && lease
+                        .as_ref()
+                        .is_some_and(|l| l.status.state == LeaseState::Releasing);
+                let (tx, mut rx) = oneshot::channel();
+                let result = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
+                if active && !(waiting && allowed_during_wait) {
+                    assert!(result.is_none());
+                    assert_error(&mut rx, expected);
+                    let (tx, rx) = oneshot::channel();
+                    drop(rx);
+                    assert!(
+                        build(tx)
+                            .refuse_during_attach(lease.as_ref(), closed, no_commands)
+                            .is_none()
+                    );
+                } else {
+                    assert_preserved(result, &mut rx);
+                }
+            }
+        }
+    }
+
+    macro_rules! cmd_test {
+        ($name:ident, $reply:ident, $command:expr) => {
+            #[test]
+            fn $name() {
+                check_cmd(|$reply| $command, false, LEASE_ERROR);
+            }
+        };
+    }
+
+    cmd_test!(
+        cmd_deliver,
+        reply,
+        Cmd::Deliver {
+            text: "result".into(),
+            reply
+        }
+    );
+    cmd_test!(
+        cmd_send,
+        reply,
+        Cmd::Send {
+            text: "message".into(),
+            mode: SendMode::Steer,
+            origin: Origin::Demi,
+            reply,
+        }
+    );
+    cmd_test!(cmd_dequeue, reply, Cmd::Dequeue { reply });
+    cmd_test!(
+        cmd_stop_park,
+        reply,
+        Cmd::Stop {
+            mode: StopMode::Park,
+            reply
+        }
+    );
+    cmd_test!(
+        cmd_stop_kill,
+        reply,
+        Cmd::Stop {
+            mode: StopMode::Kill,
+            reply
+        }
+    );
+    cmd_test!(cmd_resume, reply, Cmd::Resume { reply });
+    cmd_test!(
+        cmd_remove,
+        reply,
+        Cmd::Remove {
+            workspace: RemoveWorkspace::Forget,
+            reply
+        }
+    );
+    cmd_test!(
+        cmd_compact,
+        reply,
+        Cmd::Compact {
+            instructions: Some("summary".into()),
+            reply
+        }
+    );
+    cmd_test!(
+        cmd_configure,
+        reply,
+        Cmd::Configure {
+            model: Some("provider/model".into()),
+            thinking: Some("high".into()),
+            reply,
+        }
+    );
+    cmd_test!(cmd_models, reply, Cmd::Models { reply });
+    cmd_test!(
+        cmd_control,
+        reply,
+        Cmd::Control {
+            action: AgentControl::SessionStats,
+            reply
+        }
+    );
+
+    #[test]
+    fn cmd_retire_director_has_distinct_refusal() {
+        check_cmd(|reply| Cmd::RetireDirector { reply }, false, DIRECTOR_ERROR);
+    }
+
+    #[test]
+    fn cmd_interrupt_can_end_release_wait_only_before_close() {
+        check_cmd(|reply| Cmd::Interrupt { reply }, true, LEASE_ERROR);
+    }
+
+    fn respond(reply: oneshot::Sender<Result<()>>) -> Cmd {
+        Cmd::Respond {
+            request_id: RequestId("request".into()),
+            native_id: "native".into(),
+            response: InteractionResponse::Elicitation(CreateElicitationResponse::new(
+                ElicitationAction::Cancel,
+            )),
+            reply,
+        }
+    }
+
+    #[test]
+    fn cmd_respond_can_answer_release_wait_only_before_close() {
+        check_cmd(respond, true, LEASE_ERROR);
+        let (tx, mut rx) = oneshot::channel();
+        let command = respond(tx).refuse_during_attach(
+            Some(&lease(LeaseState::Releasing)),
+            false,
+            no_commands,
+        );
+        let Some(Cmd::Respond {
+            request_id,
+            native_id,
+            response,
+            reply,
+        }) = command
+        else {
+            panic!("response must be passed through intact");
+        };
+        assert_eq!(request_id.0, "request");
+        assert_eq!(native_id, "native");
+        assert_eq!(
+            response,
+            InteractionResponse::Elicitation(CreateElicitationResponse::new(
+                ElicitationAction::Cancel,
+            ))
+        );
+        reply.send(Ok(())).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Ok(()))));
+    }
+
+    #[test]
+    fn cmd_commands_returns_builtins_only_while_lease_active() {
+        let builtins = vec![CommandInfo {
+            name: "model".into(),
+            description: None,
+            source: CommandSource::Builtin,
+            action: CommandAction::Model,
+        }];
+        for lease in leases() {
+            for closed in [false, true] {
+                let active = lease.as_ref().is_some_and(Lease::active);
+                let (tx, mut rx) = oneshot::channel();
+                let command = Cmd::Commands { reply: tx }.refuse_during_attach(
+                    lease.as_ref(),
+                    closed,
+                    || {
+                        assert!(active);
+                        builtins.clone()
+                    },
+                );
+                if active {
+                    assert!(command.is_none());
+                    assert_eq!(rx.try_recv().unwrap().unwrap(), builtins);
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+                    let (tx, rx) = oneshot::channel();
+                    drop(rx);
+                    assert!(
+                        Cmd::Commands { reply: tx }
+                            .refuse_during_attach(lease.as_ref(), closed, || builtins.clone(),)
+                            .is_none()
+                    );
+                } else {
+                    assert_preserved(command, &mut rx);
+                }
+            }
+        }
+    }
+
+    fn check_bypass<T>(build: impl Fn(oneshot::Sender<T>) -> Cmd) {
+        for lease in leases() {
+            for closed in [false, true] {
+                let (tx, mut rx) = oneshot::channel();
+                let command = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
+                assert_preserved(command, &mut rx);
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_attach_begin_bypasses_refusal() {
+        check_bypass(|reply| Cmd::AttachBegin { force: true, reply });
+    }
+
+    #[test]
+    fn cmd_attach_end_bypasses_refusal() {
+        check_bypass(|reply| Cmd::AttachEnd {
+            lease_id: "lease".into(),
+            reply,
+        });
+    }
+
+    #[test]
+    fn cmd_attach_release_bypasses_refusal() {
+        check_bypass(|reply| Cmd::AttachRelease { reply });
+    }
+
+    #[test]
+    fn cmd_transcript_bypasses_refusal() {
+        check_bypass(|reply| Cmd::Transcript {
+            before: None,
+            limit: 10,
+            reply,
+        });
+    }
+
+    #[test]
+    fn cmd_admitted_remains_outside_refusal() {
+        for lease in leases() {
+            let command = Cmd::Admitted(LaunchIntent {
+                prepare: true,
+                prompt: None,
+                followups: Vec::new(),
+            })
+            .refuse_during_attach(lease.as_ref(), true, no_commands);
+            assert!(matches!(
+                command,
+                Some(Cmd::Admitted(LaunchIntent { prepare: true, .. }))
+            ));
         }
     }
 }
@@ -602,6 +1110,8 @@ fn idle_timeout_elapsed(
     now.saturating_duration_since(started) >= timeout
 }
 
+/// Local eligibility, checked before querying pending delivery work or probing
+/// the harness. Those checks and the command queue still gate the idle timer.
 struct AutoParkState {
     role: Role,
     lifecycle: Lifecycle,
@@ -612,8 +1122,6 @@ struct AutoParkState {
     open_request: bool,
     pending_receipt: bool,
     attach_lease: bool,
-    pending_delivery: bool,
-    idle_confirmed: bool,
 }
 
 fn auto_park_eligible(state: AutoParkState) -> bool {
@@ -626,8 +1134,6 @@ fn auto_park_eligible(state: AutoParkState) -> bool {
         && !state.open_request
         && !state.pending_receipt
         && !state.attach_lease
-        && !state.pending_delivery
-        && state.idle_confirmed
 }
 
 /// Events other than idle/usage samples mean the harness has done work since
@@ -659,10 +1165,10 @@ impl Actor {
         if let Ok(lease) = self.d.reg.lease(&self.id) {
             self.lease = lease;
         }
-        let mut attach_tick = tokio::time::interval(Duration::from_millis(250));
+        let mut attach_tick = tokio::time::interval(ATTACH_POLL_INTERVAL);
         attach_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let auto_park_recheck = self.d.cfg.idle_park_after.min(AUTO_PARK_RECHECK);
-        let auto_park_recheck = auto_park_recheck.max(Duration::from_millis(10));
+        let auto_park_recheck = self.d.cfg.idle_park_after().min(AUTO_PARK_RECHECK);
+        let auto_park_recheck = auto_park_recheck.max(AUTO_PARK_MIN_RECHECK);
         let mut auto_park_tick = tokio::time::interval(auto_park_recheck);
         auto_park_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -719,7 +1225,7 @@ impl Actor {
                     // Expiry must have a place in the log, so a replay
                     // expires the dialog at the same point: ask for a tick.
                     self.tick_for = deadline;
-                    self.req(json!({"op": "tick"}), None).await;
+                    self.req(ShimRequest::Tick, None).await;
                 }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
                 _ = attach_tick.tick(), if caught_up && self.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
@@ -736,7 +1242,7 @@ impl Actor {
     }
 
     /// Start the idle baseline only after the actor, codec, shim receipts,
-    /// persisted requests and (when integrated) pending delivery store agree
+    /// persisted requests and pending delivery store agree
     /// that this worker is idle. Pi's get_state probe also rules out queued
     /// follow-ups (`pendingMessageCount`); a row labelled idle is insufficient.
     async fn auto_park_check(&mut self, commands: &mpsc::UnboundedReceiver<Cmd>) {
@@ -776,26 +1282,23 @@ impl Actor {
             || !self.delivery_receipts.is_empty()
             || !self.answer_receipts.is_empty()
             || !self.pending_controls.is_empty();
-        let potentially_idle = rec.role == Role::Worker
-            && rec.lifecycle == Lifecycle::Running
-            && self.status == RunStatus::Idle
-            && self.conn.is_some()
-            && self.stopping.is_none()
-            && !codec.is_busy()
-            && !self.awaiting_input
-            && !open_request
-            && !lease_active
-            && !pending_receipt;
-        if !potentially_idle {
+        if !auto_park_eligible(AutoParkState {
+            role: rec.role,
+            lifecycle: rec.lifecycle,
+            status: self.status,
+            connected: self.conn.is_some(),
+            stopping: self.stopping.is_some(),
+            harness_busy: codec.is_busy(),
+            open_request,
+            pending_receipt,
+            attach_lease: lease_active,
+        }) {
             self.idle_since = None;
             return;
         }
-        let pending_delivery = match self
-            .d
-            .cfg
-            .pending_delivery_guard
-            .has_pending(&self.d.reg, &self.id)
-        {
+        // Keep these deferred guards in order: blocked actors must not scan
+        // delivery stores, and pending deliveries must not trigger idle probes.
+        let pending_delivery = match self.d.reg.has_pending_delivery(&self.id) {
             Ok(pending) => pending,
             Err(error) => {
                 eprintln!("demid: {}: idle park delivery check: {error}", self.id);
@@ -819,28 +1322,11 @@ impl Actor {
             }
             return;
         }
-        let eligible = auto_park_eligible(AutoParkState {
-            role: rec.role,
-            lifecycle: rec.lifecycle.clone(),
-            status: self.status,
-            connected: self.conn.is_some(),
-            stopping: self.stopping.is_some(),
-            harness_busy: codec.is_busy(),
-            open_request,
-            pending_receipt,
-            attach_lease: lease_active,
-            pending_delivery,
-            idle_confirmed: idle == Idle::Confirmed,
-        });
-        if !eligible {
-            self.idle_since = None;
-            return;
-        }
         let due = idle_timeout_elapsed(
             &mut self.idle_since,
             commands.is_empty(),
             Instant::now(),
-            self.d.cfg.idle_park_after,
+            self.d.cfg.idle_park_after(),
         );
         if due {
             let info = AutoPark {
@@ -853,11 +1339,11 @@ impl Actor {
     }
 
     /// Sends a shim request; `tag` marks an answer's write.
-    async fn req(&mut self, v: serde_json::Value, tag: Option<String>) -> bool {
+    async fn req(&mut self, request: ShimRequest, tag: Option<String>) -> bool {
         let Some(c) = self.conn.as_mut() else {
             return false;
         };
-        match c.request(v).await {
+        match c.request(request).await {
             Ok(()) => {
                 self.pending.push_back(tag);
                 true
@@ -925,7 +1411,7 @@ impl Actor {
                     .reg
                     .workspace(workspace_id)?
                     .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
-                if ws.state != "active" {
+                if !ws.state.is_active() {
                     return Err(format!("workspace is {}", ws.state));
                 }
                 // A cwd inside the workspace keeps its place (a subdirectory);
@@ -1012,21 +1498,14 @@ impl Actor {
         // A nested dispatch is identified by the Demi-provided parent id and
         // the actual jj workspace containing its cwd. Never infer it from a
         // path alone: ordinary dispatches in the owner's checkout stay normal.
-        let nested = if let Some(parent_id) = &rec.spec.parent_id {
-            if let Some(parent) = self.d.reg.agent(parent_id)? {
-                if let Some(workspace_id) = &parent.workspace_id {
-                    self.d.reg.workspace(workspace_id)?.filter(|ws| {
-                        let source = std::fs::canonicalize(&source).unwrap_or(source.clone());
-                        let parent_path =
-                            std::fs::canonicalize(&ws.path).unwrap_or_else(|_| ws.path.clone());
-                        source == parent_path
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let nested = if let Some(parent_id) = &rec.spec.parent_id
+            && let Some(parent) = self.d.reg.agent(parent_id)?
+            && let Some(workspace_id) = &parent.workspace_id
+        {
+            self.d
+                .reg
+                .workspace(workspace_id)?
+                .filter(|ws| canonicalize_or_keep(&source) == canonicalize_or_keep(&ws.path))
         } else {
             None
         };
@@ -1036,9 +1515,9 @@ impl Actor {
         let command_workspace = nested
             .as_ref()
             .map_or_else(|| source.clone(), |parent| parent.path.clone());
-        let freeze_parent = base.is_none() && nested.is_some();
-        let initial_base = if freeze_parent {
-            "@-"
+        let freeze_parent = nested.as_ref().filter(|_| base.is_none());
+        let initial_base = if freeze_parent.is_some() {
+            workspace::PARENT_REVSET
         } else {
             base.as_deref().unwrap_or(workspace::DEFAULT_BASE)
         };
@@ -1069,12 +1548,11 @@ impl Actor {
             base_commit: None,
             colocated: None,
             owned: false,
-            state: "creating".into(),
+            state: WorkspaceState::Creating,
         })?;
         self.d.reg.set_cwd(&self.id, &plan.path, Some(&ws_id))?;
 
-        if freeze_parent {
-            let parent = nested.as_ref().expect("nested parent");
+        if let Some(parent) = freeze_parent {
             let parent_path = parent.path.clone();
             let jj = self.d.cfg.jj.clone();
             let frozen = tokio::task::spawn_blocking(move || jj.freeze_parent(&parent_path))
@@ -1092,7 +1570,9 @@ impl Actor {
                     self.d.reg.set_workspace_base(&ws_id, &base_commit)?;
                 }
                 Err(e) => {
-                    self.d.reg.set_workspace_state(&ws_id, "failed")?;
+                    self.d
+                        .reg
+                        .set_workspace_state(&ws_id, WorkspaceState::Failed)?;
                     return Err(format!("workspace: snapshot parent: {e}"));
                 }
             }
@@ -1109,10 +1589,19 @@ impl Actor {
                 .reg
                 .set_workspace_created(&ws_id, &c.base_commit, c.colocated),
             Err(e) => {
-                self.d.reg.set_workspace_state(&ws_id, "failed")?;
+                self.d
+                    .reg
+                    .set_workspace_state(&ws_id, WorkspaceState::Failed)?;
                 Err(format!("workspace: {e}"))
             }
         }
+    }
+
+    fn launch_driver(&self, launch: u32, cwd: PathBuf) -> Box<dyn Driver> {
+        let cfg = &self.d.cfg;
+        let mut driver = cfg.harness.driver(self.id.clone(), launch, cwd);
+        driver.set_rate_limit_patterns(&cfg.rate_limit.patterns);
+        driver
     }
 
     /// Starts launch n+1 under a new shim and begins reading its log.
@@ -1124,14 +1613,14 @@ impl Actor {
                 .reg
                 .workspace(workspace_id)?
                 .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
-            if workspace.state != "active" {
+            if !workspace.state.is_active() {
                 return Err(format!("agent workspace is {}", workspace.state));
             }
         }
-        self.fail_controls("Pi exited before replying");
+        self.fail_controls(PI_EXITED_BEFORE_REPLY);
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
-        crate::daemon::private_dirs(&agent_dir)?;
+        crate::util::private_dirs(&agent_dir)?;
 
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
@@ -1145,7 +1634,7 @@ impl Actor {
             "cwd": rec.cwd,
         });
         std::fs::write(
-            agent_dir.join(format!("launch.{n}.json")),
+            agent_dir.join(demi_shim::paths::launch_json(n)),
             format!("{manifest}\n"),
         )
         .map_err(ctx("launch manifest"))?;
@@ -1171,11 +1660,7 @@ impl Actor {
             seq: 0,
             idx: 0,
         }));
-        let sock = cfg
-            .paths
-            .runtime
-            .join("s")
-            .join(format!("{}.sock", self.id));
+        let sock = cfg.paths.shim_sock(&self.id);
         self.d.reg.set_launch_shim(&self.id, n, &sock, 0, 0)?;
         let (shim_cmd, id, cwd) = (cfg.shim.clone(), self.id.0.clone(), rec.cwd.clone());
         let dir = agent_dir.clone();
@@ -1212,7 +1697,7 @@ impl Actor {
                 ready.child_pid,
             )?;
             let mut conn = ShimConn::connect(&ready.sock).await?;
-            conn.request(json!({"op": "read", "from": 1})).await?;
+            conn.request(ShimRequest::Read { from: 1 }).await?;
             Ok::<_, String>(conn)
         }
         .await;
@@ -1235,9 +1720,7 @@ impl Actor {
                 return Err(e);
             }
         };
-        let mut driver = cfg.harness.driver(self.id.clone(), n, rec.cwd);
-        driver.set_rate_limit_patterns(&cfg.rate_limit.patterns);
-        self.codec = Some(driver);
+        self.codec = Some(self.launch_driver(n, rec.cwd));
         self.conn = Some(conn);
         self.pending.push_back(None);
         self.last_seq = 0;
@@ -1274,19 +1757,12 @@ impl Actor {
         if !live {
             return Ok(());
         }
-        let mut driver = self.d.cfg.harness.driver(self.id.clone(), l.n, rec.cwd);
-        driver.set_rate_limit_patterns(&self.d.cfg.rate_limit.patterns);
-        self.codec = Some(driver);
-        let sock = l.shim_sock.unwrap_or_else(|| {
-            self.d
-                .cfg
-                .paths
-                .runtime
-                .join("s")
-                .join(format!("{}.sock", self.id))
-        });
+        self.codec = Some(self.launch_driver(l.n, rec.cwd));
+        let sock = l
+            .shim_sock
+            .unwrap_or_else(|| self.d.cfg.paths.shim_sock(&self.id));
         let mut conn = ShimConn::connect(&sock).await?;
-        conn.request(json!({"op": "read", "from": 1})).await?;
+        conn.request(ShimRequest::Read { from: 1 }).await?;
         self.conn = Some(conn);
         self.pending.push_back(None);
         self.replay_until = l.last_seq;
@@ -1383,12 +1859,21 @@ impl Actor {
         // into a parked one and erase why it failed.
         if let Lifecycle::Failed { message } = &rec.lifecycle {
             let (name, reason) = (&rec.name, message.lines().next().unwrap_or(""));
-            let workspace = rec
+            let workspace = match rec
                 .workspace_id
                 .as_ref()
-                .and_then(|w| self.d.reg.workspace(w).ok().flatten())
-                .map(|w| w.state)
-                .filter(|state| state != "active");
+                .map(|w| self.d.reg.workspace(w))
+                .transpose()
+            {
+                Ok(workspace) => workspace
+                    .flatten()
+                    .map(|w| w.state)
+                    .filter(|state| !state.is_active()),
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
             let _ = reply.send(Err(match workspace {
                 // send/resume refuse this too: there is nothing to relaunch.
                 Some(state) => format!(
@@ -1435,7 +1920,7 @@ impl Actor {
             }
         }
         let dir = self.d.cfg.paths.agent_dir(&self.id);
-        if let Err(e) = crate::daemon::private_dirs(&dir)
+        if let Err(e) = crate::util::private_dirs(&dir)
             .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
         {
             if reserved {
@@ -1445,7 +1930,16 @@ impl Actor {
             return;
         }
         // Intent is committed before interrupt, stdin close, or zmx spawn.
-        self.lease = Some(Lease::new(&self.d.cfg, &rec, force));
+        self.lease = match Lease::new(&self.d.cfg, &rec, force) {
+            Ok(lease) => Some(lease),
+            Err(e) => {
+                if reserved {
+                    self.set_lifecycle(rec.lifecycle);
+                }
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
         if let Err(e) = self.save_attach() {
             self.lease = None;
             if reserved {
@@ -1634,38 +2128,36 @@ impl Actor {
 
     /// Ends an active lease and parks workers (stopping directors), unless a
     /// harness holds the session lock or the zmx session is still live.
-    async fn attach_release(&mut self) -> Result<AttachStatus> {
+    async fn attach_release(&mut self) -> std::result::Result<AttachStatus, AttachReleaseError> {
         let Some(l) = self.lease.clone().filter(Lease::active) else {
-            return Err("no active attach lease".into());
+            return Err(AttachReleaseError::NoActiveLease);
         };
         // A wait that has not closed stdin is only intent: cancelling it
         // leaves the RPC harness running under Demi, its turn untouched.
         if l.status.state == LeaseState::Releasing && self.conn.is_some() {
             if self.attach_closed {
-                return Err(
-                    "too late to cancel: the turn settled and the handoff is under way".into(),
-                );
+                return Err(AttachReleaseError::TooLate);
             }
             self.attach_failed("attach cancelled by the owner before the turn settled".into());
             return self
                 .lease
                 .as_ref()
                 .map(|l| l.status.clone())
-                .ok_or_else(|| "lease lost".into());
+                .ok_or_else(|| AttachReleaseError::Other("lease lost".into()));
         }
         if self.conn.is_some() || shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
             let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-            return Err(format!(
+            return Err(AttachReleaseError::SessionLocked(format!(
                 "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {name}`, otherwise the handoff is still finishing: retry in a moment"
-            ));
+            )));
         }
         // The lock is what guards the session; a zmx probe error alone
         // doesn't keep the lease.
         if attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true) {
-            return Err(format!(
+            return Err(AttachReleaseError::ZmxSessionLive(format!(
                 "zmx session {} is live; attach and quit Pi first",
                 l.status.zmx_session
-            ));
+            )));
         }
         self.awaiting_hydrate = false;
         let notice = match self.record() {
@@ -1676,7 +2168,7 @@ impl Actor {
         self.lease
             .as_ref()
             .map(|l| l.status.clone())
-            .ok_or_else(|| "lease lost".into())
+            .ok_or_else(|| AttachReleaseError::Other("lease lost".into()))
     }
 
     /// Append what followed the lease's tail; a session with nothing saved
@@ -1703,63 +2195,11 @@ impl Actor {
         }
         // While a default attach waits, dialogs stay answerable and an
         // interrupt ends the wait early, like `force`.
-        let during_wait = matches!(&c, Cmd::Respond { .. } | Cmd::Interrupt { .. })
-            && !self.attach_closed
-            && self
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.status.state == LeaseState::Releasing);
-        if self.lease.as_ref().is_some_and(Lease::active)
-            && !during_wait
-            && !matches!(
-                &c,
-                Cmd::AttachBegin { .. }
-                    | Cmd::AttachEnd { .. }
-                    | Cmd::AttachRelease { .. }
-                    | Cmd::Transcript { .. }
-            )
-        {
-            match c {
-                Cmd::Send { reply, .. } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Commands { reply } => {
-                    let _ = reply.send(Ok(self.d.cfg.harness.builtin_commands()));
-                }
-                Cmd::Remove { reply, .. } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Interrupt { reply } | Cmd::Dequeue { reply } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::RetireDirector { reply } => {
-                    let _ = reply.send(Err(
-                        "director has an active attach lease; return it to Demi before replacing its session"
-                            .into(),
-                    ));
-                }
-                Cmd::Deliver { reply, .. }
-                | Cmd::Respond { reply, .. }
-                | Cmd::Stop { reply, .. }
-                | Cmd::Resume { reply } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Compact { reply, .. } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Configure { reply, .. } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Models { reply } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                Cmd::Control { reply, .. } => {
-                    let _ = reply.send(Err("attach lease owns the session".into()));
-                }
-                _ => unreachable!(),
-            }
+        let Some(c) = c.refuse_during_attach(self.lease.as_ref(), self.attach_closed, || {
+            self.d.cfg.harness.builtin_commands()
+        }) else {
             return;
-        }
+        };
         match c {
             Cmd::Admitted(_) => unreachable!(),
             Cmd::Deliver { text, reply } => self.deliver(text, reply).await,
@@ -1945,7 +2385,7 @@ impl Actor {
     async fn deliver(&mut self, text: String, reply: oneshot::Sender<Result<()>>) {
         let ready = async {
             if self.stopping.is_some() {
-                return Err("the agent is stopping".into());
+                return Err(AGENT_STOPPING.into());
             }
             if self.conn.is_none() {
                 if !matches!(self.record()?.lifecycle, Lifecycle::Parked { .. }) {
@@ -1960,7 +2400,7 @@ impl Actor {
                 self.refresh_stale_workspace().await?;
             }
             let text = self.with_stale_note(text);
-            let codec = self.codec.as_mut().ok_or("the agent is not running")?;
+            let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
             let encoded = codec.encode(&AgentCommand::Send {
                 text,
                 mode: SendMode::FollowUp,
@@ -1970,9 +2410,8 @@ impl Actor {
                 return Err("delivery requires one correlated send".into());
             }
             let line = encoded.lines.into_iter().next().unwrap();
-            let id = codec
-                .send_id(&line)
-                .ok_or("harness cannot acknowledge deliveries")?;
+            let id = delivery_response_id(&encoded.response_ids, || codec.send_id(&line))
+                .ok_or(DELIVERY_ACK_REFUSAL)?;
             Ok((id, line))
         }
         .await;
@@ -1982,7 +2421,7 @@ impl Actor {
                 self.delivery_receipts.insert(id.clone(), reply);
                 self.awaiting_input = true;
                 if !self
-                    .req(json!({"op":"write", "line":line}), Some(id.clone()))
+                    .req(ShimRequest::Write { line: Some(line) }, Some(id.clone()))
                     .await
                 {
                     self.delivery_receipts.remove(&id);
@@ -2001,7 +2440,7 @@ impl Actor {
 
     async fn write_tagged(&mut self, cmd: AgentCommand, tag: Option<String>) -> Result<()> {
         let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
-            return Err("the agent is not running".into());
+            return Err(AGENT_NOT_RUNNING.into());
         };
         let encoded = codec.encode(&cmd)?;
         if matches!(cmd, AgentCommand::Send { .. }) {
@@ -2011,13 +2450,13 @@ impl Actor {
         }
         for line in encoded.lines {
             if !self
-                .req(json!({"op": "write", "line": line}), tag.clone())
+                .req(ShimRequest::Write { line: Some(line) }, tag.clone())
                 .await
             {
                 for id in &encoded.response_ids {
                     self.notification_prompts.remove(id);
                 }
-                return Err("the shim connection failed".into());
+                return Err(SHIM_CONNECTION_FAILED.into());
             }
         }
         Ok(())
@@ -2028,7 +2467,7 @@ impl Actor {
     async fn write_control(&mut self, cmd: AgentCommand, pending: PendingControl) -> Result<()> {
         let encoded = match self.codec.as_mut() {
             Some(codec) if self.conn.is_some() => codec.encode(&cmd),
-            _ => Err("the agent is not running".into()),
+            _ => Err(AGENT_NOT_RUNNING.into()),
         };
         let encoded = match encoded {
             Ok(encoded) => encoded,
@@ -2048,8 +2487,11 @@ impl Actor {
         }
         self.pending_controls.insert(request_id.clone(), pending);
         for line in encoded.lines {
-            if !self.req(json!({"op": "write", "line": line}), None).await {
-                let error = "the shim connection failed".to_owned();
+            if !self
+                .req(ShimRequest::Write { line: Some(line) }, None)
+                .await
+            {
+                let error = SHIM_CONNECTION_FAILED.to_owned();
                 self.notification_prompts.remove(&request_id);
                 if let Some(pending) = self.pending_controls.remove(&request_id) {
                     fail_control(pending, error.clone());
@@ -2092,7 +2534,7 @@ impl Actor {
         let mut held = Vec::new();
         let result = async {
             if self.stopping.is_some() {
-                return Err("the agent is stopping".into());
+                return Err(AGENT_STOPPING.into());
             }
             let mut disposition = Disposition::Sent;
             if self.conn.is_none() {
@@ -2126,11 +2568,12 @@ impl Actor {
                 // A cancelled, never-launched dispatch still owes its
                 // original task: it goes first (as `resume` would send it),
                 // then any held messages (`merge_held`), then this text.
+                let resume = self.resume_text(&rec);
                 let task = (self.launch == 0)
                     .then(|| rec.spec.task.clone())
                     .flatten()
-                    .filter(|_| self.resume_text(&rec).is_none());
-                if let Some(resume) = self.resume_text(&rec) {
+                    .filter(|_| resume.is_none());
+                if let Some(resume) = resume {
                     text = format!("{resume}\n\n{text}");
                 }
                 let own = Prompt {
@@ -2261,15 +2704,7 @@ impl Actor {
     fn control_busy(&self) -> bool {
         self.awaiting_input
             || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
-            || matches!(
-                self.status,
-                RunStatus::Thinking
-                    | RunStatus::Tool
-                    | RunStatus::WaitingInput
-                    | RunStatus::Compacting
-                    | RunStatus::Retrying
-                    | RunStatus::Error
-            )
+            || self.status.blocks_compaction()
     }
 
     async fn configure(
@@ -2298,11 +2733,7 @@ impl Actor {
         } else {
             AgentCommand::SetThinking(thinking.clone().unwrap_or_default())
         };
-        let pending = PendingControl::Configure {
-            reply,
-            model,
-            thinking,
-        };
+        let pending = PendingControl::Configure { reply, thinking };
         if let Err(error) = self.write_control(first, pending).await {
             eprintln!("demid: {}: configure: {error}", self.id);
         }
@@ -2313,8 +2744,6 @@ impl Actor {
             reply,
             models: None,
             thinking_levels: None,
-            current_model: None,
-            thinking: None,
         };
         if let Err(error) = self.write_control(AgentCommand::GetModels, pending).await {
             eprintln!("demid: {}: model discovery: {error}", self.id);
@@ -2337,11 +2766,7 @@ impl Actor {
             },
             AgentControl::CopyAssistantText => AgentCommand::LastAssistantText,
         };
-        let pending = PendingControl::Control {
-            reply,
-            action,
-            after_set_name: false,
-        };
+        let pending = PendingControl::Control { reply, action };
         if let Err(error) = self.write_control(command, pending).await {
             eprintln!("demid: {}: control: {error}", self.id);
         }
@@ -2355,9 +2780,7 @@ impl Actor {
         );
         let Lifecycle::Interrupted { reason } = &rec.lifecycle else {
             return rate_limited.then(|| {
-                self.d
-                    .cfg
-                    .resume_message
+                RESUME_MESSAGE
                     .replace("{reason}", "the previous turn stopped on a rate limit")
                     .replace(
                         "{time}",
@@ -2365,16 +2788,9 @@ impl Actor {
                     )
             });
         };
-        let mid_turn = matches!(
-            rec.last_status_before_interrupt,
-            Some(
-                RunStatus::Thinking
-                    | RunStatus::Tool
-                    | RunStatus::Compacting
-                    | RunStatus::Retrying
-                    | RunStatus::WaitingInput
-            )
-        );
+        let mid_turn = rec
+            .last_status_before_interrupt
+            .is_some_and(|status| status.is_mid_turn());
         let why = reason
             .as_deref()
             .and_then(|r| r.lines().next())
@@ -2383,9 +2799,7 @@ impl Actor {
             });
         let when = self.last_at.unwrap_or(rec.created_at);
         mid_turn.then(|| {
-            self.d
-                .cfg
-                .resume_message
+            RESUME_MESSAGE
                 .replace("{reason}", &why)
                 .replace("{time}", &crate::util::iso8601(when))
         })
@@ -2397,7 +2811,7 @@ impl Actor {
         if self.conn.is_some() {
             // A rate-limit stop shows `stopped` before Pi has exited.
             return Err(if self.stopping.is_some() {
-                "the agent is stopping".into()
+                AGENT_STOPPING.into()
             } else {
                 "the agent is running".into()
             });
@@ -2452,15 +2866,8 @@ impl Actor {
             return;
         }
         if self.conn.is_some() {
-            let busy = matches!(
-                self.status,
-                RunStatus::Starting
-                    | RunStatus::Thinking
-                    | RunStatus::Tool
-                    | RunStatus::WaitingInput
-                    | RunStatus::Compacting
-                    | RunStatus::Retrying
-            ) || self.awaiting_input
+            let busy = self.status.is_starting_or_mid_turn()
+                || self.awaiting_input
                 || self
                     .codec
                     .as_ref()
@@ -2543,7 +2950,7 @@ impl Actor {
                 s.escalated = true;
                 s.deadline = Instant::now() + KILL_GRACE;
                 self.persist_stop(Some(StopMode::Kill));
-                self.signal("SIGTERM").await;
+                self.signal(Signal::SIGTERM).await;
             }
             return;
         }
@@ -2568,7 +2975,7 @@ impl Actor {
         };
         match mode {
             StopMode::Park => {
-                let busy = self.status != RunStatus::Idle && self.status != RunStatus::Starting;
+                let busy = self.status.needs_interrupt_before_park();
                 let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
                     let _ = self.interrupt(None).await;
@@ -2578,7 +2985,7 @@ impl Actor {
                 }
             }
             StopMode::Kill => {
-                self.signal("SIGTERM").await;
+                self.signal(Signal::SIGTERM).await;
                 s.escalated = true;
                 s.deadline = Instant::now() + KILL_GRACE;
             }
@@ -2592,7 +2999,7 @@ impl Actor {
         };
         if s.escalated {
             s.deadline = Instant::now() + KILL_GRACE;
-            self.signal("SIGKILL").await;
+            self.signal(Signal::SIGKILL).await;
         } else {
             s.escalated = true;
             s.deadline = Instant::now() + PARK_GRACE;
@@ -2601,12 +3008,18 @@ impl Actor {
     }
 
     async fn close_stdin(&mut self) {
-        self.req(json!({"op": "close_stdin"}), None).await;
+        self.req(ShimRequest::CloseStdin, None).await;
     }
 
-    async fn signal(&mut self, sig: &str) {
-        self.req(json!({"op": "signal", "sig": sig, "group": true}), None)
-            .await;
+    async fn signal(&mut self, sig: Signal) {
+        self.req(
+            ShimRequest::Signal {
+                sig: sig.into(),
+                group: true,
+            },
+            None,
+        )
+        .await;
     }
 
     // ---- the log --------------------------------------------------------
@@ -2812,7 +3225,12 @@ impl Actor {
                 seq: r.seq,
                 idx: i as u32,
             };
-            self.emit(cursor, r.at, e, live, live);
+            let mode = if live {
+                EmitMode::Live
+            } else {
+                EmitMode::Replay
+            };
+            self.emit(cursor, r.at, e, mode);
         }
         if live && rate_limited {
             self.begin_rate_limit_stop();
@@ -2924,8 +3342,6 @@ impl Actor {
                     reply,
                     models: _,
                     thinking_levels,
-                    current_model,
-                    thinking,
                 },
                 ControlResponse::Models(models),
             ) => {
@@ -2933,8 +3349,6 @@ impl Actor {
                     reply,
                     models: Some(models),
                     thinking_levels,
-                    current_model,
-                    thinking,
                 };
                 let _ = self
                     .write_control(AgentCommand::GetThinkingLevels, pending)
@@ -2945,8 +3359,6 @@ impl Actor {
                     reply,
                     models,
                     thinking_levels: _,
-                    current_model,
-                    thinking,
                 },
                 ControlResponse::ThinkingLevels(levels),
             ) => {
@@ -2954,8 +3366,6 @@ impl Actor {
                     reply,
                     models,
                     thinking_levels: Some(levels),
-                    current_model,
-                    thinking,
                 };
                 let _ = self.write_control(AgentCommand::GetState, pending).await;
             }
@@ -2964,8 +3374,6 @@ impl Actor {
                     reply,
                     models,
                     thinking_levels,
-                    current_model: _,
-                    thinking: _,
                 },
                 ControlResponse::SessionState {
                     model,
@@ -2983,14 +3391,12 @@ impl Actor {
             (
                 PendingControl::Configure {
                     reply,
-                    model,
                     thinking: Some(level),
                 },
                 ControlResponse::ModelChanged(_),
             ) => {
                 let pending = PendingControl::Configure {
                     reply,
-                    model,
                     thinking: Some(level.clone()),
                 };
                 let _ = self
@@ -2998,26 +3404,14 @@ impl Actor {
                     .await;
             }
             (
-                PendingControl::Configure {
-                    reply,
-                    model,
-                    thinking,
-                },
+                PendingControl::Configure { reply, thinking },
                 ControlResponse::ModelChanged(_) | ControlResponse::ThinkingChanged,
             ) => {
-                let pending = PendingControl::Configure {
-                    reply,
-                    model,
-                    thinking,
-                };
+                let pending = PendingControl::Configure { reply, thinking };
                 let _ = self.write_control(AgentCommand::GetState, pending).await;
             }
             (
-                PendingControl::Configure {
-                    reply,
-                    model: _,
-                    thinking: _,
-                },
+                PendingControl::Configure { reply, thinking: _ },
                 ControlResponse::SessionState {
                     model,
                     thinking,
@@ -3061,14 +3455,12 @@ impl Actor {
                 PendingControl::Control {
                     reply,
                     action: AgentControl::SetSessionName { .. },
-                    after_set_name: false,
                 },
                 ControlResponse::SessionNamed,
             ) => {
                 let pending = PendingControl::Control {
                     reply,
                     action: AgentControl::GetSessionName,
-                    after_set_name: true,
                 };
                 let _ = self.write_control(AgentCommand::GetState, pending).await;
             }
@@ -3122,7 +3514,7 @@ impl Actor {
 
     /// No turn is running or waiting to start: the next prompt starts one.
     fn settled(&self) -> bool {
-        matches!(self.status, RunStatus::Idle | RunStatus::RateLimited)
+        self.status.is_settled()
             && !self.awaiting_input
             && self
                 .codec
@@ -3166,7 +3558,7 @@ impl Actor {
             return Ok(());
         };
         if !ws.owned
-            || ws.state != "active"
+            || !ws.state.is_active()
             || !self
                 .d
                 .workspace_users(&ws, Some(&self.id), false)?
@@ -3263,8 +3655,8 @@ impl Actor {
             self.stats_at = Some(Instant::now());
             let _ = self.write_cmd(AgentCommand::GetStats).await;
         }
-        let settled = matches!(self.status, RunStatus::Idle | RunStatus::RateLimited)
-            && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
+        let settled =
+            self.status.is_settled() && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
         if settled && std::mem::take(&mut self.want_diffstat) {
             self.snapshot_diffstat().await;
         }
@@ -3294,17 +3686,9 @@ impl Actor {
         }
     }
 
-    /// `live`: a record this daemon is first to handle (side actions may
-    /// follow). `publish`: send to subscribers; replayed records are not
-    /// published again, and synthetic closes always are.
-    fn emit(
-        &mut self,
-        cursor: Cursor,
-        at: Timestamp,
-        event: AgentEvent,
-        live: bool,
-        publish: bool,
-    ) {
+    fn emit(&mut self, cursor: Cursor, at: Timestamp, event: AgentEvent, mode: EmitMode) {
+        let live = matches!(mode, EmitMode::Live);
+        let publish = !matches!(mode, EmitMode::Replay);
         let reg = &self.d.reg;
         let previous_status = self.status;
         let mut row = false;
@@ -3314,10 +3698,7 @@ impl Actor {
                 Ok(())
             }
             AgentEvent::Status { status, .. } => {
-                if live
-                    && matches!(*status, RunStatus::Idle | RunStatus::RateLimited)
-                    && self.status != *status
-                {
+                if live && status.is_settled() && self.status != *status {
                     self.want_stats = true;
                     self.want_diffstat = true;
                 }
@@ -3334,7 +3715,7 @@ impl Actor {
                 row = true;
                 let r = reg.set_status(&self.id, *status);
                 // A worker leaving its turn frees its capacity slot (§11).
-                if live && previous_status != *status && !crate::admission::mid_turn(*status) {
+                if live && previous_status != *status && !status.is_starting_or_mid_turn() {
                     self.d.drain_queue();
                 }
                 r
@@ -3415,7 +3796,7 @@ impl Actor {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
                 let cursor = self.next_cursor();
-                self.emit(cursor, at, e, false, true);
+                self.emit(cursor, at, e, EmitMode::SyntheticClose);
             }
         }
     }
@@ -3433,18 +3814,18 @@ impl Actor {
         if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
             eprintln!("demid: {}: {e}", self.id);
         }
-        if self.req(json!({"op": "ack_exit"}), None).await {
+        if self.req(ShimRequest::AckExit, None).await {
             // The shim exits on the ack. Wait for it to release the session
             // lock, so an immediate resume or send never finds the old writer.
             let dir = self.d.cfg.paths.agent_dir(&self.id);
             let deadline = Instant::now() + SHIM_EXIT_GRACE;
             while shim::alive(&dir) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(SHIM_EXIT_POLL_INTERVAL).await;
             }
         }
         self.conn = None;
         self.pending.clear();
-        self.fail_controls("Pi exited before replying");
+        self.fail_controls(PI_EXITED_BEFORE_REPLY);
         self.persist_stop(None);
         self.status = RunStatus::Idle;
         let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
@@ -3456,7 +3837,10 @@ impl Actor {
                 }
                 terminal_lifecycle
             }
-            None => self.ended(Some(&info), before),
+            None => {
+                let receipt = serde_json::from_value::<ExitReceipt>(info.clone()).ok();
+                self.ended(receipt.as_ref(), before)
+            }
         };
         self.set_lifecycle(lifecycle);
         self.release_history();
@@ -3464,7 +3848,7 @@ impl Actor {
     }
 
     /// An unrequested end: `exited` when clean, else `interrupted` with why.
-    fn ended(&mut self, exit: Option<&serde_json::Value>, before: RunStatus) -> Lifecycle {
+    fn ended(&mut self, exit: Option<&ExitReceipt>, before: RunStatus) -> Lifecycle {
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         match crate::daemon::crash_reason(&dir, self.launch, exit) {
             None => Lifecycle::Exited,
@@ -3491,19 +3875,15 @@ impl Actor {
                 .send(Err("shim disconnected before answer receipt".into()));
         }
         let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
-        let sock = self
-            .d
-            .cfg
-            .paths
-            .runtime
-            .join("s")
-            .join(format!("{}.sock", self.id));
+        let sock = self.d.cfg.paths.shim_sock(&self.id);
         let end = Instant::now() + RECONNECT;
         while shim::alive(&agent_dir) {
             if let Ok(mut c) = ShimConn::connect(&sock).await
-                && c.request(json!({"op": "read", "from": self.last_seq + 1}))
-                    .await
-                    .is_ok()
+                && c.request(ShimRequest::Read {
+                    from: self.last_seq + 1,
+                })
+                .await
+                .is_ok()
             {
                 self.conn = Some(c);
                 self.pending.push_back(None);
@@ -3515,22 +3895,23 @@ impl Actor {
                 eprintln!("demid: {}: shim alive but unreachable", self.id);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(RECONNECT_RETRY_INTERVAL).await;
         }
         // The shim is gone. Take in whatever it logged that we hadn't read.
-        let log = agent_dir.join(format!("events.{}.log", self.launch));
+        let log = agent_dir.join(demi_shim::paths::events_log(self.launch));
         let rest: Vec<Record> =
             tokio::task::block_in_place(|| shim::read_log(&log, self.last_seq)).unwrap_or_default();
         for r in rest {
             self.on_record(r).await;
         }
-        let exit_file = agent_dir.join(format!("exit.{}.json", self.launch));
-        let exit = std::fs::read_to_string(&exit_file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let exit_file = agent_dir.join(demi_shim::paths::exit_json(self.launch));
+        let exit = shim::read_exit(&exit_file);
         let had_exit = exit.is_some();
         if let Some(info) = &exit {
-            let _ = self.d.reg.set_launch_exit(&self.id, self.launch, info);
+            let _ = self
+                .d
+                .reg
+                .set_launch_exit(&self.id, self.launch, &info.to_value());
         }
         let before = self.status;
         self.persist_stop(None);
@@ -3541,7 +3922,7 @@ impl Actor {
             _ => self.ended(exit.as_ref(), before),
         };
         self.set_lifecycle(lifecycle);
-        self.fail_controls("Pi exited before replying");
+        self.fail_controls(PI_EXITED_BEFORE_REPLY);
         for r in stopping.into_iter().flat_map(|s| s.replies) {
             let _ = r.send(Ok(()));
         }

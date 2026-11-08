@@ -3,15 +3,43 @@
 
 use demi_editor::layout::render_body;
 use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Key, KeyCode, Mode, Outcome, SelectionRange, SubmitKind};
+use demi_editor::{Editor, EditorStyles, Key, KeyCode, Mode, Outcome, SelectionRange, SubmitKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
+
+fn editor_styles() -> EditorStyles {
+    EditorStyles {
+        border: Style::new().fg(Color::Blue),
+        insert_mode: Style::new().add_modifier(Modifier::DIM),
+        normal_mode: Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        select_mode: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        selection: Style::new().add_modifier(Modifier::REVERSED),
+        jump_label: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        cursor: Style::new()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    }
+}
 
 fn chars(editor: &mut Editor, text: &str) {
     for ch in text.chars() {
         assert_eq!(editor.handle_key(Key::char(ch)), Outcome::Handled);
     }
+}
+
+fn selection_text(editor: &Editor) -> Option<String> {
+    (editor.mode() != Mode::Insert).then(|| {
+        let ranges = editor.selection();
+        let range = ranges[editor.primary_selection_index()];
+        editor
+            .text()
+            .chars()
+            .skip(range.from())
+            .take(range.to() - range.from())
+            .collect()
+    })
 }
 
 fn freshly_typed(text: &str, mode: Mode) -> Editor {
@@ -50,7 +78,7 @@ fn fresh_eof_g_then_w_is_reachable_and_selects_the_whole_reverse_target() {
         chars(&mut editor, "a");
         assert!(editor.labels().is_none());
         assert_eq!(editor.mode(), mode);
-        assert_eq!(editor.selection_text().as_deref(), Some("goes"));
+        assert_eq!(selection_text(&editor).as_deref(), Some("goes"));
         assert_eq!(
             editor.selection(),
             [if mode == Mode::Normal {
@@ -93,7 +121,7 @@ fn start_gw_skips_current_word_and_extends_select_through_the_whole_target() {
         assert_eq!(editor.mode(), mode);
         assert_eq!(editor.cursor_offset(), 11);
         assert_eq!(
-            editor.selection_text().as_deref(),
+            selection_text(&editor).as_deref(),
             Some(if mode == Mode::Normal {
                 "goes"
             } else {
@@ -137,7 +165,7 @@ fn middle_gw_alternates_forward_backward_and_keeps_helix_selection_direction() {
         chars(&mut editor, choice);
         assert_eq!(editor.mode(), mode);
         assert_eq!(
-            editor.selection_text().as_deref(),
+            selection_text(&editor).as_deref(),
             Some(selection),
             "{mode:?}/{choice}"
         );
@@ -157,7 +185,7 @@ fn one_grapheme_words_and_punctuation_have_no_labels() {
         ))
     );
     chars(&mut editor, "aa");
-    assert_eq!(editor.selection_text().as_deref(), Some("dog"));
+    assert_eq!(selection_text(&editor).as_deref(), Some("dog"));
 
     let mut editor = freshly_typed("a ! x", Mode::Normal);
     chars(&mut editor, "gw");
@@ -229,7 +257,7 @@ fn the_first_real_label_in_a_new_prefix_group_still_jumps_and_filters_the_overla
         assert_eq!(editor.mode(), mode);
         assert_eq!(editor.cursor_offset(), 222);
         assert_eq!(
-            editor.selection_text().as_deref(),
+            selection_text(&editor).as_deref(),
             Some(if mode == Mode::Normal {
                 "word027"
             } else {
@@ -237,6 +265,55 @@ fn the_first_real_label_in_a_new_prefix_group_still_jumps_and_filters_the_overla
             })
         );
         assert!(editor.labels().is_none());
+    }
+}
+
+#[test]
+fn labels_keep_alphabet_order_and_stop_at_zz_even_with_more_targets() {
+    for targets in [675, 676, 677] {
+        for mode in [Mode::Normal, Mode::Select] {
+            let text = words(targets);
+            let mut editor = freshly_typed(&text, Mode::Normal);
+            chars(&mut editor, "gg");
+            if mode == Mode::Select {
+                chars(&mut editor, "v");
+            }
+            chars(&mut editor, "gw");
+            let (labels, prefix) = editor.labels().unwrap();
+            assert_eq!(prefix, None);
+            assert_eq!(labels.len(), targets.min(676));
+            for (i, (label, offset)) in labels.iter().enumerate() {
+                let expected: String = [
+                    char::from(b'a' + (i / 26) as u8),
+                    char::from(b'a' + (i % 26) as u8),
+                ]
+                .into_iter()
+                .collect();
+                assert_eq!(label, &expected);
+                assert_eq!(*offset, (i + 1) * 8);
+            }
+            assert_eq!(editor.labels(), Some((labels.clone(), None)));
+            chars(&mut editor, "z");
+            assert_eq!(editor.labels(), Some((labels, Some('z'))));
+            let selection = editor.selection();
+            chars(&mut editor, "z");
+            assert!(editor.labels().is_none());
+            assert_eq!(editor.mode(), mode);
+            assert_eq!(editor.text(), text);
+            if targets < 676 {
+                assert_eq!(editor.selection(), selection, "zz is not present");
+            } else {
+                assert_eq!(editor.cursor_offset(), 676 * 8 + 6);
+                assert_eq!(
+                    selection_text(&editor).as_deref(),
+                    Some(if mode == Mode::Normal {
+                        "word676"
+                    } else {
+                        &text[..676 * 8 + 7]
+                    })
+                );
+            }
+        }
     }
 }
 
@@ -331,7 +408,7 @@ fn fresh_eof_reverse_labels_are_visible_in_a_narrow_editor_widget() {
     let mut buffer = Buffer::empty(area);
     let cursor = EditorView {
         editor: &editor,
-        border: Color::Blue,
+        styles: editor_styles(),
     }
     .render_with_cursor(area, &mut buffer);
     assert!(cursor.is_some());
@@ -340,5 +417,5 @@ fn fresh_eof_reverse_labels_are_visible_in_a_narrow_editor_widget() {
     assert!(row.starts_with("aaes"), "{row:?}");
     assert_eq!(buffer[(1, 2)].fg, Color::Red);
     chars(&mut editor, "aa");
-    assert_eq!(editor.selection_text().as_deref(), Some("goes"));
+    assert_eq!(selection_text(&editor).as_deref(), Some("goes"));
 }

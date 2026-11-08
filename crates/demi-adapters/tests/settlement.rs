@@ -31,6 +31,40 @@ fn settled_status_preserves_error_rate_limit_and_abort() {
     }
 }
 
+#[test]
+fn settlement_uses_first_matching_rate_limit_error_for_all_outputs() {
+    use demi_protocol::{
+        acp::{NoticeSeverity, SessionUpdate},
+        agent::RunStatus,
+        event::AgentEvent,
+    };
+
+    let mut c = PiCodec::new("w1".into(), 1, "session", "/unused");
+    decode(&mut c, json!({"type":"agent_start"}));
+    for error in ["provider broke", "first 429", "later quota"] {
+        decode(
+            &mut c,
+            json!({"type":"message_end", "message":{"role":"assistant", "stopReason":"error", "errorMessage":error}}),
+        );
+    }
+    let output = decode(&mut c, json!({"type":"agent_settled", "aborted":false}));
+    let [
+        Decoded::Settled(settlement),
+        Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),
+        Decoded::Event(AgentEvent::Status { status, detail }),
+    ] = &output[..]
+    else {
+        panic!("unexpected settlement output: {output:?}");
+    };
+    assert_eq!(settlement.status, TurnStatus::RateLimited);
+    assert_eq!(settlement.error.as_deref(), Some("first 429"));
+    assert_eq!(notice.severity, NoticeSeverity::Error);
+    assert_eq!(notice.title, "rate limited");
+    assert_eq!(notice.description.as_deref(), Some("first 429"));
+    assert_eq!(*status, RunStatus::RateLimited);
+    assert_eq!(detail.as_deref(), Some("first 429"));
+}
+
 fn decode(c: &mut PiCodec, value: Value) -> Vec<Decoded> {
     c.decode(value.to_string().as_bytes(), Timestamp(42))
 }

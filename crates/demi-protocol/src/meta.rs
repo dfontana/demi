@@ -47,10 +47,15 @@ pub struct DemiMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,
     /// The tool call this item is nested under (harness-internal subagents).
+    /// Current adapters do not populate this; retain supplied values when
+    /// reading and writing metadata rather than losing nesting information.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<ExtraToolKind>,
+    /// The title may carry result metadata, so a renderer can avoid repeating it as a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_title_has_metadata: Option<bool>,
     /// The harness auto-resolves this request after the timeout (Pi dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,

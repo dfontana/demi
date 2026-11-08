@@ -11,7 +11,7 @@ use demi_protocol::ids::WorkspaceId;
 use crate::config::Places;
 use crate::daemon::Daemon;
 use crate::registry::{AgentRecord, WorkspaceRecord};
-use crate::util::Result;
+use crate::util::{Result, canonicalize_or_keep};
 
 /// Where an agent's launch is placed:
 /// - in a Demi workspace (a member, or a cwd inside one): the workspace's
@@ -50,7 +50,7 @@ pub(crate) fn places(d: &Daemon, rec: &AgentRecord) -> Result<Places> {
         Places::default()
     };
     if let Some(cache) = &places.cache {
-        crate::daemon::private_dirs(cache)?;
+        crate::util::private_dirs(cache)?;
     }
     Ok(places)
 }
@@ -59,8 +59,7 @@ pub(crate) fn places(d: &Daemon, rec: &AgentRecord) -> Result<Places> {
 /// contains `cwd`, canonical aliases included.
 fn containing_workspace(d: &Daemon, cwd: &Path) -> Result<Option<WorkspaceRecord>> {
     let root = d.cfg.paths.workspaces();
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-    let (cwd, root) = (canonical(cwd), canonical(&root));
+    let (cwd, root) = (canonicalize_or_keep(cwd), canonicalize_or_keep(&root));
     let Some(id) = cwd
         .strip_prefix(&root)
         .ok()
@@ -71,7 +70,7 @@ fn containing_workspace(d: &Daemon, cwd: &Path) -> Result<Option<WorkspaceRecord
     };
     Ok(d.reg
         .workspace(&WorkspaceId(id.to_owned()))?
-        .filter(|ws| cwd.starts_with(canonical(&ws.path))))
+        .filter(|ws| cwd.starts_with(canonicalize_or_keep(&ws.path))))
 }
 
 /// The nearest ancestor of `cwd` (canonical) holding a `.jj` directory.

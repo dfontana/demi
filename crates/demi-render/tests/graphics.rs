@@ -59,6 +59,12 @@ fn cell_row(line: &Line<'_>) -> usize {
 }
 
 #[test]
+fn graphics_image_path_remains_an_alias_of_model_image() {
+    let image: demi_render::graphics::Image = png(1, 1);
+    let _: Image = image;
+}
+
+#[test]
 fn mermaid_renders_as_an_image_only_with_graphics_and_a_closed_fence() {
     let md = format!("Flow:\n\n```mermaid\n{FLOW}```\n\nafter");
 
@@ -151,6 +157,19 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     let expanded = t.layout(80).to_vec();
     assert!(expanded.iter().any(is_image_row));
     assert_eq!(t.visible_images(10).len(), 1);
+}
+
+#[test]
+fn unreported_cell_size_uses_fallback_metrics() {
+    let mut on = view(vec![ItemBody::Image(png(80, 32))]);
+    on.graphics = Some(Kitty::default());
+    let rows = on.layout(80).to_vec();
+
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(is_image_row));
+    assert_eq!(rows[0].width(), 10);
+    let placements = on.visible_images(rows.len());
+    assert_eq!((placements[0].cols, placements[0].rows), (10, 2));
 }
 
 #[test]

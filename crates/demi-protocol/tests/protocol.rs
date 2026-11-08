@@ -1,17 +1,16 @@
-use demi_protocol::agent::{Lifecycle, StopReason, UsageSnapshot};
+use demi_protocol::acp;
+use demi_protocol::agent::{AgentRow, ContextUsage, Lifecycle, StopReason};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::Timestamp;
 use demi_protocol::interaction::{
     InteractionRequest, InteractionResponse, RequestBody, RequestsAckParams,
 };
-use demi_protocol::meta::{DemiMeta, Origin};
+use demi_protocol::meta::{DemiMeta, ExtraToolKind, Origin};
 use demi_protocol::workspace::{ForgetWorkspaceParams, WorkspaceParams};
-use demi_protocol::{acp, schema};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt::Debug;
-use std::path::Path;
 
 /// Decodes `wire`, checks it re-encodes to exactly `wire`, and returns it.
 fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(wire: Value) -> T {
@@ -20,50 +19,114 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(wire: Value) 
     value
 }
 
-/// A file in this checkout, refusing a test binary built from another one.
-/// Cargo's freshness check is relative to the package and by mtime, so jj
-/// workspaces sharing a `CARGO_TARGET_DIR` can run each other's binaries; the
-/// snapshots would then compare another checkout's files.
-fn checkout_file(relative: &str) -> std::path::PathBuf {
-    let built = env!("CARGO_MANIFEST_DIR");
-    if let Some(running) = std::env::var_os("CARGO_MANIFEST_DIR") {
-        assert!(
-            Path::new(&running) == Path::new(built),
-            "this test binary was built from {built}, not {}: another checkout shares this CARGO_TARGET_DIR; use a separate one",
-            Path::new(&running).display()
+fn row_wire() -> Value {
+    json!({
+        "id": "01JAGENT", "name": "worker", "role": "worker", "depth": 0,
+        "harness": "pi", "cwd": "/repo", "lifecycle": {"state": "running"},
+        "status": "idle", "openRequests": 0
+    })
+}
+
+#[test]
+fn reserved_subagent_count_accepts_omission_but_remains_on_the_wire() {
+    // A new reader accepts rows that omit this currently unreported metric.
+    let row: AgentRow = serde_json::from_value(row_wire()).unwrap();
+    assert_eq!(row.subagents_running, 0);
+    let wire = serde_json::to_value(row).unwrap();
+    assert_eq!(wire["subagentsRunning"], 0);
+
+    // Existing protocol-4 readers require the field: do not skip its zero.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyCount {
+        subagents_running: u32,
+    }
+    assert!(serde_json::from_value::<LegacyCount>(row_wire()).is_err());
+    let legacy: LegacyCount = serde_json::from_value(wire).unwrap();
+    assert_eq!(legacy.subagents_running, 0);
+
+    for count in [0, 3, u32::MAX] {
+        let mut wire = row_wire();
+        wire["subagentsRunning"] = json!(count);
+        assert_eq!(round_trip::<AgentRow>(wire).subagents_running, count);
+    }
+}
+
+#[test]
+fn optional_unreported_fields_preserve_supplied_values() {
+    assert_eq!(
+        round_trip::<ContextUsage>(json!({"window": 200000})).auto_compact_at,
+        None
+    );
+    for threshold in [0, 180000] {
+        let usage: ContextUsage = round_trip(json!({
+            "used": 10000, "window": 200000, "percent": 5.0,
+            "autoCompactAt": threshold
+        }));
+        assert_eq!(usage.auto_compact_at, Some(threshold));
+    }
+    for id in ["", "parent/1"] {
+        let value = json!({"parentToolCallId": id});
+        let demi: DemiMeta = round_trip(value.clone());
+        assert!(!demi.is_empty());
+        let mut meta: Option<acp::Meta> = serde_json::from_value(json!({"other": 7})).unwrap();
+        demi.write(&mut meta);
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap(),
+            json!({"other": 7, "demi": value})
+        );
+        assert_eq!(DemiMeta::read(meta.as_ref()), demi);
+    }
+    assert!(round_trip::<DemiMeta>(json!({})).is_empty());
+}
+
+#[test]
+fn skip_default_scalars_omit_only_the_default_value() {
+    use demi_protocol::agent::SpawnSpec;
+    use demi_protocol::daemon::RequestsListParams;
+    use demi_protocol::delivery::{ResultParams, WaitResult};
+
+    fn check<T: Serialize + DeserializeOwned>(base: Value, field: &str, nondefault: Value) {
+        let absent: T = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(serde_json::to_value(absent).unwrap(), base);
+        let mut explicit_default = base.clone();
+        explicit_default[field] = if nondefault.is_boolean() {
+            json!(false)
+        } else {
+            json!(0)
+        };
+        let decoded: T = serde_json::from_value(explicit_default).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), base);
+        let mut present = base;
+        present[field] = nondefault;
+        let decoded: T = serde_json::from_value(present.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), present);
+    }
+
+    check::<SpawnSpec>(
+        json!({"role": "worker", "cwd": "/repo"}),
+        "noQueue",
+        json!(true),
+    );
+    check::<RequestsListParams>(json!({}), "subtree", json!(true));
+    check::<ResultParams>(json!({"id": "a"}), "full", json!(true));
+    check::<WaitResult>(json!({"deliveries": []}), "ownerMessage", json!(true));
+    check::<ForgetWorkspaceParams>(json!({"id": "a"}), "deleteDir", json!(true));
+    let mut row = row_wire();
+    row["subagentsRunning"] = json!(0);
+    check::<AgentRow>(row.clone(), "workspaceStale", json!(true));
+    check::<AgentRow>(row, "held", json!(u32::MAX));
+}
+
+#[test]
+fn rpc_error_codes_remain_open_including_unused_standard_codes() {
+    use demi_protocol::daemon::RpcError;
+    for code in [-32600, -32099, 99] {
+        assert_eq!(
+            round_trip::<RpcError>(json!({"code": code, "message": "error"})).code,
+            code
         );
     }
-    Path::new(built).join(relative)
-}
-
-#[test]
-fn schema_snapshot_is_current() {
-    let path = checkout_file("../../schema/demi-protocol.schema.json");
-    let fresh = schema::json();
-    if std::env::var_os("DEMI_UPDATE_SCHEMA").is_some() {
-        std::fs::write(&path, &fresh).unwrap();
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == fresh,
-        "schema/demi-protocol.schema.json is stale; rerun with DEMI_UPDATE_SCHEMA=1"
-    );
-}
-
-/// `bridge/src/protocol.ts` is generated from the schema (`demi_protocol::ts`).
-#[test]
-fn typescript_snapshot_is_current() {
-    let path = checkout_file("../../bridge/src/protocol.ts");
-    let fresh = demi_protocol::ts::typescript();
-    if std::env::var_os("DEMI_UPDATE_SCHEMA").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &fresh).unwrap();
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == fresh,
-        "bridge/src/protocol.ts is stale; rerun with DEMI_UPDATE_SCHEMA=1"
-    );
 }
 
 #[test]
@@ -169,6 +232,30 @@ fn demi_meta_merges_and_clears() {
 }
 
 #[test]
+fn demi_tool_title_metadata_is_optional_and_roundtrips() {
+    let legacy: acp::Meta = serde_json::from_value(json!({
+        "demi": {"toolKind": "delegate"}
+    }))
+    .unwrap();
+    let decoded = DemiMeta::read(Some(&legacy));
+    assert_eq!(decoded.tool_kind, Some(ExtraToolKind::Delegate));
+    assert_eq!(decoded.tool_title_has_metadata, None);
+
+    let value = DemiMeta {
+        tool_kind: Some(ExtraToolKind::Delegate),
+        tool_title_has_metadata: Some(true),
+        ..Default::default()
+    };
+    let mut meta = None;
+    value.write(&mut meta);
+    assert_eq!(
+        serde_json::to_value(&meta).unwrap(),
+        json!({"demi": {"toolKind": "delegate", "toolTitleHasMetadata": true}})
+    );
+    assert_eq!(DemiMeta::read(meta.as_ref()), value);
+}
+
+#[test]
 fn pi_select_dialog_is_a_form_elicitation() {
     let wire = json!({
         "id": "r1",
@@ -214,24 +301,6 @@ fn permission_request_and_cancel() {
     round_trip::<InteractionResponse>(
         json!({"kind": "permission", "response": {"outcome": {"outcome": "cancelled"}}}),
     );
-}
-
-#[test]
-fn cache_hit_ratio() {
-    let mut u = UsageSnapshot {
-        input: 0,
-        output: 0,
-        cache_read: 0,
-        cache_write: 0,
-        cost_usd: None,
-        context: None,
-        model: None,
-        at: Timestamp(0),
-    };
-    assert_eq!(u.cache_hit_ratio(), None);
-    u.input = 100;
-    u.cache_read = 300;
-    assert_eq!(u.cache_hit_ratio(), Some(0.75));
 }
 
 #[test]

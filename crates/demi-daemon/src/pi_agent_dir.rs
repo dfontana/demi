@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 
+use crate::util::Result;
+
 /// Pi's agent directory, resolved like Pi 1.4's `getAgentDir()`.
-pub fn agent_dir_from_env() -> Result<PathBuf, String> {
+pub fn agent_dir_from_env() -> Result<PathBuf> {
     let home = || {
         Xdg::new()
             .map(|xdg| xdg.home_dir().to_owned())
@@ -25,9 +27,9 @@ pub fn agent_dir_from_env() -> Result<PathBuf, String> {
 /// every launch, so the MCP catalog and the child Pi share a root.
 fn resolve_agent_dir(
     value: Option<std::ffi::OsString>,
-    home: impl FnOnce() -> Result<PathBuf, String>,
-    cwd: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<PathBuf, String> {
+    home: impl FnOnce() -> Result<PathBuf>,
+    cwd: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(home()?.join(".pi/agent"));

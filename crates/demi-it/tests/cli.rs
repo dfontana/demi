@@ -4,132 +4,27 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
-
-struct World {
-    tmp: TempDir,
-}
+mod common;
+use common::{BIN, WAIT, World, fake};
 
 impl World {
-    fn new() -> World {
-        let tmp = tempfile::tempdir().unwrap();
-        for d in ["home", "work"] {
-            fs::create_dir(tmp.path().join(d)).unwrap();
-        }
-        fs::write(
-            tmp.path().join("jj.toml"),
-            "[user]\nname = \"Test\"\nemail = \"test@example.invalid\"\n",
-        )
-        .unwrap();
-        World { tmp }
-    }
-
-    fn path(&self, p: &str) -> PathBuf {
-        self.tmp.path().join(p)
-    }
-
-    fn cmd(&self, program: &str) -> Command {
-        let home = self.path("home");
-        let mut c = Command::new(program);
-        c.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
-            // Never reach a real zmx, even if an attach went wrong.
-            .env("DEMI_ZMX_COMMAND", json!([self.path("no-zmx")]).to_string())
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(self.path("work"));
-        c
-    }
-
-    fn demi(&self, args: &[&str]) -> Output {
-        self.cmd(BIN).args(args).output().unwrap()
-    }
-
-    /// Runs `demi`, requires success, returns stdout.
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.demi(args);
-        assert!(
-            out.status.success(),
-            "demi {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn rows(&self) -> Vec<Value> {
-        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
-    }
-
-    fn row(&self, name: &str) -> Value {
-        self.rows()
-            .into_iter()
-            .find(|r| r["name"] == name)
-            .unwrap_or_else(|| panic!("no {name}"))
-    }
-
-    fn until(&self, name: &str, what: &str, f: impl Fn(&Value) -> bool) {
-        let end = Instant::now() + WAIT;
-        let mut last = Value::Null;
-        while Instant::now() < end {
-            last = self.row(name);
-            if f(&last) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("{name} never {what}: {last}");
+    fn new() -> Self {
+        Self::sandbox()
     }
 
     fn idle(&self, name: &str) {
-        self.until(name, "idle", |r| {
-            r["lifecycle"]["state"] == "running" && r["status"] == "idle"
-        });
+        self.idle_row(name);
     }
 
     fn daemon_log(&self) -> String {
         fs::read_to_string(self.path("home/state/demi/demid.log")).unwrap_or_default()
     }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        // The daemon's arguments don't name the temp dir; ask it for its pid.
-        let out = self.demi(&["daemon", "status"]);
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(pid) = text
-            .split("pid ")
-            .nth(1)
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        }
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.tmp.path())
-            .status();
-    }
-}
-
-fn fake(turn: Value) -> String {
-    format!("fake:{turn}")
 }
 
 #[test]
@@ -409,6 +304,20 @@ fn cli_compact_model_and_thinking_use_running_pi_session_controls() {
         changed_thinking.contains("w1: thinking high"),
         "{changed_thinking}"
     );
+
+    // The next reply's decoded usage (not just the configured launch field)
+    // must follow the chosen model and its advertised context window.
+    for (model, window) in [("fake/fake-2", 200_000), ("fake/fake-1", 100_000)] {
+        w.ok(&["model", "w1", model]);
+        w.ok(&["send", "w1", "after", model]);
+        w.until("w1", "reports usage for the selected model", |r| {
+            r["usage"]["model"] == model && r["usage"]["context"]["window"] == window
+        });
+        assert!(
+            w.ok(&["show", "w1"])
+                .contains(&format!("ok: after {model}"))
+        );
+    }
 }
 
 #[test]

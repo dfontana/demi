@@ -137,8 +137,19 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Arguments shared by every jj invocation Demi runs.
+const FIXED_ARGS: [&str; 4] = [
+    "--no-pager",
+    "--color=never",
+    "--config",
+    "snapshot.auto-update-stale=false",
+];
+
 /// The default base: the target repo's trunk.
 pub const DEFAULT_BASE: &str = "trunk()";
+
+/// The parent of the current workspace's working-copy commit.
+pub(crate) const PARENT_REVSET: &str = "@-";
 
 /// How to run jj: the program and any environment overrides (tests point
 /// `JJ_CONFIG` and `HOME` at temporary files).
@@ -179,12 +190,7 @@ impl Jj {
         let out = command
             .arg("--repository")
             .arg(repo)
-            .args([
-                "--no-pager",
-                "--color=never",
-                "--config",
-                "snapshot.auto-update-stale=false",
-            ])
+            .args(FIXED_ARGS)
             .args(extra)
             .args(&args)
             .output()?;
@@ -214,14 +220,8 @@ impl Jj {
     pub fn repo_root(&self, dir: &Path) -> Result<PathBuf> {
         let out = self
             .command()
-            .args([
-                "--config",
-                "snapshot.auto-update-stale=false",
-                "root",
-                "--ignore-working-copy",
-                "--no-pager",
-                "--color=never",
-            ])
+            .args(FIXED_ARGS)
+            .args(["root", "--ignore-working-copy"])
             .current_dir(dir)
             .output()?;
         if !out.status.success() {
@@ -276,10 +276,6 @@ impl Jj {
 
     /// Creates the workspace at `plan.path`. Colocated repos (a `.git` at the
     /// root) also get a git worktree, for tools that expect one.
-    pub fn create(&self, plan: &Plan) -> Result<Created> {
-        self.create_from(plan, &plan.repo)
-    }
-
     /// Creates in the same repository but from a chosen existing workspace.
     /// Nested dispatch uses the parent's workspace so jj never advances the
     /// owner's checkout while creating the child.
@@ -343,12 +339,6 @@ impl Jj {
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect())
-    }
-
-    /// Whether the workspace's working copy is stale. Snapshots it when it
-    /// is not, as any jj command there would.
-    pub fn is_stale(&self, path: &Path) -> Result<bool> {
-        Ok(self.stale_since(path)?.is_some())
     }
 
     /// `None` when the working copy is fresh (it is snapshotted); when stale,
@@ -452,7 +442,7 @@ impl Jj {
     /// return the now-frozen previous commit (`@-`) for a nested child.
     pub fn freeze_parent(&self, path: &Path) -> Result<String> {
         self.run(path, &[], ["new"])?;
-        self.resolve(path, "@-")
+        self.resolve(path, PARENT_REVSET)
     }
 
     /// Records the workspace's current files in its working-copy commit.

@@ -5,17 +5,17 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use crate::Client;
+use crate::client::CallError;
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::{
     agent::{AgentRow, Lifecycle, RunStatus},
     attach::{AttachResult, AttachStatus, LeaseState},
+    daemon::RpcError,
     ids::AgentId,
 };
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-use serde_json::json;
-
-use crate::Client;
 
 /// Begin an attach lease, run the daemon-provided argv directly with inherited
 /// terminal stdio, and notify the daemon when the foreground client returns.
@@ -62,9 +62,8 @@ fn waiting_line(client: &mut Client, agent: &AgentRow) -> Option<String> {
     }
     // An attach already pending: begin refuses at once, so nothing waits.
     let pending = client
-        .call("attach.status", json!({"id": agent.id}))
+        .attach_status(&agent.id)
         .ok()
-        .and_then(|s| serde_json::from_value::<Option<AttachStatus>>(s).ok())
         .flatten()
         .is_some_and(|s| matches!(s.state, LeaseState::Releasing | LeaseState::Resuming));
     match agent.status {
@@ -186,9 +185,9 @@ fn cancel(paths: &Paths, agent: &AgentRow) -> Cancel {
         Ok(c) => c,
         Err(e) => return Cancel::Failed(e),
     };
-    match c.call("attach.release", json!({"id": agent.id})) {
+    match c.attach_release(&agent.id) {
         Ok(_) => {}
-        Err(e) => return classify(&e),
+        Err(error) => return classify(error),
     }
     let now = crate::resolve(&mut c, &agent.id.0)
         .map_or_else(|_| "back".to_owned(), |r| crate::lifecycle(&r.lifecycle));
@@ -198,21 +197,33 @@ fn cancel(paths: &Paths, agent: &AgentRow) -> Cancel {
     ))
 }
 
-/// `attach.release`'s refusals (demi-daemon `agent.rs`, `attach_release`).
-fn classify(error: &str) -> Cancel {
-    if error.contains("no active attach lease") {
-        Cancel::NotYet
-    } else if [
-        "too late to cancel",
-        "still holds the agent's session lock",
-        "attach and quit Pi first",
-    ]
-    .iter()
-    .any(|refusal| error.contains(refusal))
+/// `attach.release`'s typed refusals. The message fallback is limited to the
+/// generic protocol-4 refusal emitted by daemons predating the dedicated codes.
+fn classify(error: CallError) -> Cancel {
+    match error.code() {
+        Some(RpcError::ATTACH_NO_ACTIVE_LEASE) => Cancel::NotYet,
+        Some(
+            RpcError::ATTACH_TOO_LATE
+            | RpcError::ATTACH_SESSION_LOCKED
+            | RpcError::ATTACH_ZMX_SESSION_LIVE,
+        ) => Cancel::TooLate,
+        Some(RpcError::REFUSED) => classify_legacy_refusal(error.message_text())
+            .unwrap_or_else(|| Cancel::Failed(error.to_string())),
+        _ => Cancel::Failed(error.to_string()),
+    }
+}
+
+fn classify_legacy_refusal(message: &str) -> Option<Cancel> {
+    if message == "no active attach lease" {
+        Some(Cancel::NotYet)
+    } else if message.starts_with("too late to cancel:")
+        || message.starts_with("a harness still holds the agent's session lock;")
+        || (message.starts_with("zmx session ")
+            && message.ends_with(" is live; attach and quit Pi first"))
     {
-        Cancel::TooLate
+        Some(Cancel::TooLate)
     } else {
-        Cancel::Failed(error.to_owned())
+        None
     }
 }
 
@@ -275,10 +286,7 @@ fn begin(client: &mut Client, id: &AgentId, force: bool) -> Result<(String, Resu
 }
 
 fn end(client: &mut Client, id: &AgentId, lease_id: &str) -> Result<AttachStatus> {
-    client.attach_end(id, lease_id).and_then(|value| {
-        serde_json::from_value::<AttachStatus>(value)
-            .map_err(|error| format!("invalid attach.end response: {error}"))
-    })
+    client.attach_end(id, lease_id)
 }
 
 /// The detach status with the command's own result; Err if `end` failed.
@@ -350,22 +358,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_daemons_explicit_refusals_read_as_too_late() {
-        // The texts of demi-daemon's `attach_release` refusals.
+    fn attach_release_codes_classify_outcomes_without_message_matching() {
+        assert!(matches!(
+            classify(CallError::rpc(
+                RpcError::ATTACH_NO_ACTIVE_LEASE,
+                "unrelated wording"
+            )),
+            Cancel::NotYet
+        ));
+        for code in [
+            RpcError::ATTACH_TOO_LATE,
+            RpcError::ATTACH_SESSION_LOCKED,
+            RpcError::ATTACH_ZMX_SESSION_LIVE,
+        ] {
+            assert!(matches!(
+                classify(CallError::rpc(code, "unrelated wording")),
+                Cancel::TooLate
+            ));
+        }
+        assert!(matches!(
+            classify(CallError::rpc(RpcError::REFUSED, "some other refusal")),
+            Cancel::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn generic_protocol4_attach_refusals_remain_compatible() {
+        // Older v4 daemons used the generic refusal code; limit the fallback
+        // to their stable message forms rather than parsing arbitrary errors.
         for refusal in [
             "too late to cancel: the turn settled and the handoff is under way",
-            "a harness still holds the agent's session lock; if Pi is attached, quit it",
+            "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach agent`, otherwise the handoff is still finishing: retry in a moment",
             "zmx session demi-X-Y is live; attach and quit Pi first",
         ] {
-            assert!(matches!(classify(refusal), Cancel::TooLate), "{refusal}");
+            assert!(
+                matches!(
+                    classify(CallError::rpc(RpcError::REFUSED, refusal)),
+                    Cancel::TooLate
+                ),
+                "{refusal}"
+            );
         }
-        assert!(matches!(classify("no active attach lease"), Cancel::NotYet));
+        assert!(matches!(
+            classify(CallError::rpc(RpcError::REFUSED, "no active attach lease")),
+            Cancel::NotYet
+        ));
         for other in [
             "demid closed the connection",
             "demid is not running",
             "agent task ended",
         ] {
-            assert!(matches!(classify(other), Cancel::Failed(_)), "{other}");
+            assert!(matches!(
+                classify(CallError::message(other)),
+                Cancel::Failed(_)
+            ));
         }
     }
 }

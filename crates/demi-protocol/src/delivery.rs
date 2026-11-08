@@ -30,6 +30,19 @@ pub enum TurnStatus {
     Interrupted,
 }
 
+impl TurnStatus {
+    /// The stable snake_case label used on the wire and in result envelopes.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Aborted => "aborted",
+            Self::RateLimited => "rate_limited",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 /// `agents.wait`: block until a covered worker has a pending result, or the
 /// timeout passes. A result returned here is claimed and not pushed again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -51,7 +64,7 @@ pub struct WaitResult {
     pub deliveries: Vec<Delivery>,
     /// The wait returned early because the owner's message is queued for the
     /// caller; it arrives when this call returns. Respond, then wait again.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub owner_message: bool,
 }
 
@@ -62,7 +75,7 @@ pub struct WaitResult {
 pub struct ResultParams {
     pub id: AgentId,
     /// The whole final text instead of the first [`RESULT_TEXT_CAP`] bytes.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub full: bool,
 }
 

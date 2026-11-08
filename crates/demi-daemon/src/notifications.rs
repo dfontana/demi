@@ -69,25 +69,18 @@ impl DesktopNotifier for ProcessNotifier {
         // Never inherit a different session from the daemon. A macOS
         // notification works without these variables; notify-rust selects its
         // native backend itself, without Demi platform detection.
-        for name in [
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
+        for (name, value) in [
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                &environment.dbus_session_bus_address,
+            ),
+            ("DISPLAY", &environment.display),
+            ("WAYLAND_DISPLAY", &environment.wayland_display),
+            ("XDG_RUNTIME_DIR", &environment.xdg_runtime_dir),
         ] {
-            command.env_remove(name);
-        }
-        if let Some(value) = &environment.dbus_session_bus_address {
-            command.env("DBUS_SESSION_BUS_ADDRESS", value);
-        }
-        if let Some(value) = &environment.display {
-            command.env("DISPLAY", value);
-        }
-        if let Some(value) = &environment.wayland_display {
-            command.env("WAYLAND_DISPLAY", value);
-        }
-        if let Some(value) = &environment.xdg_runtime_dir {
-            command.env("XDG_RUNTIME_DIR", value);
+            if let Some(value) = value {
+                command.env(name, value);
+            }
         }
         let output = command
             .output()
@@ -121,6 +114,19 @@ struct Inner {
     settings: NotificationSettings,
     state: Mutex<State>,
     notifier: Arc<dyn DesktopNotifier>,
+}
+
+impl Inner {
+    fn mark_unavailable(&self, error: impl std::fmt::Display) {
+        let mut state = self.state.lock().unwrap();
+        state.unavailable = true;
+        if !state.unavailable_logged {
+            state.unavailable_logged = true;
+            eprintln!(
+                "demid: desktop notifications unavailable; skipping future notifications: {error}"
+            );
+        }
+    }
 }
 
 /// Daemon-owned notification policy and ephemeral listener telemetry.
@@ -170,14 +176,20 @@ impl NotificationService {
         }
     }
 
-    pub fn register_bridge(&self, agent: AgentId) -> BridgeRegistration {
+    pub(crate) fn register_bridge(&self, agent: &AgentId) -> u64 {
         let mut state = self.inner.state.lock().unwrap();
         let id = next_registration(&mut state);
         state.bridges.entry(agent.clone()).or_default().insert(id);
-        BridgeRegistration {
-            inner: Arc::downgrade(&self.inner),
-            agent,
-            id,
+        id
+    }
+
+    pub(crate) fn unregister_bridge(&self, agent: &AgentId, id: u64) {
+        let mut state = self.inner.state.lock().unwrap();
+        if let Some(registrations) = state.bridges.get_mut(agent) {
+            registrations.remove(&id);
+            if registrations.is_empty() {
+                state.bridges.remove(agent);
+            }
         }
     }
 
@@ -310,23 +322,11 @@ impl NotificationService {
             .name("demi-notification".into())
             .spawn(move || {
                 if let Err(error) = notifier.show(&environment, &summary, &body) {
-                    let mut state = inner.state.lock().unwrap();
-                    state.unavailable = true;
-                    if !state.unavailable_logged {
-                        state.unavailable_logged = true;
-                        eprintln!("demid: desktop notifications unavailable; skipping future notifications: {error}");
-                    }
+                    inner.mark_unavailable(error);
                 }
             });
         if let Err(error) = spawned {
-            let mut state = self.inner.state.lock().unwrap();
-            state.unavailable = true;
-            if !state.unavailable_logged {
-                state.unavailable_logged = true;
-                eprintln!(
-                    "demid: desktop notifications unavailable; skipping future notifications: {error}"
-                );
-            }
+            self.inner.mark_unavailable(error);
         }
     }
 }
@@ -359,26 +359,6 @@ impl Drop for TuiRegistration {
     }
 }
 
-pub struct BridgeRegistration {
-    inner: Weak<Inner>,
-    agent: AgentId,
-    id: u64,
-}
-
-impl Drop for BridgeRegistration {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            let mut state = inner.state.lock().unwrap();
-            if let Some(registrations) = state.bridges.get_mut(&self.agent) {
-                registrations.remove(&self.id);
-                if registrations.is_empty() {
-                    state.bridges.remove(&self.agent);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -403,6 +383,152 @@ mod tests {
         );
         service.capture_first_tui_environment(DesktopEnvironment::default());
         (service, rx)
+    }
+
+    #[test]
+    fn helper_environment_preserves_absent_empty_and_populated_values() {
+        let notifier = ProcessNotifier {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"[ "${HOME+x}" != x ] &&
+                   [ "$PATH" = "$2" ] &&
+                   [ "${DBUS_SESSION_BUS_ADDRESS-unset}|${DISPLAY-unset}|${WAYLAND_DISPLAY-unset}|${XDG_RUNTIME_DIR-unset}" = "$1" ]"#
+                    .into(),
+                "notification-helper".into(),
+            ],
+        };
+        let path = std::env::var("PATH").unwrap_or_default();
+        for (environment, expected) in [
+            (DesktopEnvironment::default(), "unset|unset|unset|unset"),
+            (
+                DesktopEnvironment {
+                    dbus_session_bus_address: Some(String::new()),
+                    display: Some(String::new()),
+                    wayland_display: Some(String::new()),
+                    xdg_runtime_dir: Some(String::new()),
+                },
+                "|||",
+            ),
+            (
+                DesktopEnvironment {
+                    dbus_session_bus_address: Some("bus address".into()),
+                    display: Some(String::new()),
+                    wayland_display: None,
+                    xdg_runtime_dir: Some("/runtime dir".into()),
+                },
+                "bus address||unset|/runtime dir",
+            ),
+            (
+                DesktopEnvironment {
+                    dbus_session_bus_address: Some(String::new()),
+                    display: Some(":42".into()),
+                    wayland_display: Some("wayland-42".into()),
+                    xdg_runtime_dir: Some(String::new()),
+                },
+                "|:42|wayland-42|",
+            ),
+        ] {
+            notifier.show(&environment, expected, &path).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_first_tui_environment_is_captured_even_when_empty() {
+        let populated = DesktopEnvironment {
+            display: Some(":42".into()),
+            ..DesktopEnvironment::default()
+        };
+        for (first, second) in [
+            (DesktopEnvironment::default(), populated.clone()),
+            (populated, DesktopEnvironment::default()),
+        ] {
+            let (tx, _) = mpsc::channel();
+            let service = NotificationService::with_notifier(
+                NotificationSettings::default(),
+                Arc::new(MockNotifier(tx)),
+            );
+            service.capture_first_tui_environment(first.clone());
+            service.capture_first_tui_environment(second);
+            assert_eq!(
+                service.inner.state.lock().unwrap().desktop_environment,
+                Some(first)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_unavailable_errors_log_once_and_disable_future_alerts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountLog(Arc<AtomicUsize>);
+        impl std::fmt::Display for CountLog {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                f.write_str("notification failure")
+            }
+        }
+
+        let (service, received) = service();
+        let logged = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let inner = service.inner.clone();
+                let error = CountLog(logged.clone());
+                scope.spawn(move || inner.mark_unavailable(error));
+            }
+        });
+        assert_eq!(logged.load(Ordering::SeqCst), 1);
+        let state = service.inner.state.lock().unwrap();
+        assert!(state.unavailable);
+        assert!(state.unavailable_logged);
+        drop(state);
+        service.send(
+            &AgentId::from("worker"),
+            "worker",
+            Alert::Request,
+            Instant::now(),
+        );
+        assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn notifier_failure_disables_alerts_without_recording_later_debounce() {
+        // A disconnected mock receiver makes the real notification-thread path fail.
+        let (service, received) = service();
+        drop(received);
+        service.send(
+            &AgentId::from("first"),
+            "first",
+            Alert::Error,
+            Instant::now(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if service.inner.state.lock().unwrap().unavailable {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "notifier failure was not handled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // This is also the helper called on a thread-spawn error. A later
+        // error of that type must leave the same disabled/logged state.
+        service
+            .inner
+            .mark_unavailable(std::io::Error::other("spawn failed"));
+        service.send(
+            &AgentId::from("later"),
+            "later",
+            Alert::Request,
+            Instant::now(),
+        );
+        let state = service.inner.state.lock().unwrap();
+        assert!(state.unavailable_logged);
+        assert_eq!(state.last_alert.len(), 1);
+        assert!(!state.last_alert.contains_key(&AgentId::from("later")));
     }
 
     #[test]
@@ -463,12 +589,59 @@ mod tests {
 
     #[test]
     fn bridge_registration_lives_exactly_as_long_as_the_connection() {
-        let (service, _) = service();
+        let temp = tempfile::tempdir().unwrap();
+        let d = crate::daemon::test_support::daemon(temp.path());
         let agent = AgentId::from("director");
-        assert!(!service.bridge_connected(&agent));
-        let bridge = service.register_bridge(agent.clone());
-        assert!(service.bridge_connected(&agent));
-        drop(bridge);
-        assert!(!service.bridge_connected(&agent));
+        let mut parent = crate::daemon::test_support::record(agent.clone());
+        parent.role = Role::Director;
+        parent.spec.role = Role::Director;
+        parent.depth = 0;
+        d.reg.insert_agent(&parent).unwrap();
+        let mut worker = crate::daemon::test_support::record(AgentId::from("worker"));
+        worker.parent_id = Some(agent.clone());
+        worker.spec.parent_id = worker.parent_id.clone();
+        d.reg.insert_agent(&worker).unwrap();
+        d.reg.set_lifecycle(&agent, &Lifecycle::Attached).unwrap();
+        let mut lease = crate::attach::Lease::new(&d.cfg, &parent, false).unwrap();
+        lease.status.state = demi_protocol::attach::LeaseState::Attached;
+        d.reg.save_lease(&agent, &lease).unwrap();
+
+        assert!(d.notifications.no_listening_parent(&d, &worker.id));
+        let (first, _first_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (second, _second_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        assert!(d.notifications.bridge_connected(&agent));
+        assert!(!d.notifications.no_listening_parent(&d, &worker.id));
+        assert!(crate::delivery::listening_parent(&d, &agent).unwrap());
+
+        // The older connection remains visible to notifications, while its
+        // drop cannot remove the router's newer generation.
+        drop(first);
+        assert!(d.notifications.bridge_connected(&agent));
+        assert!(!d.notifications.no_listening_parent(&d, &worker.id));
+        assert!(crate::delivery::listening_parent(&d, &agent).unwrap());
+
+        drop(second);
+        assert!(!d.notifications.bridge_connected(&agent));
+        assert!(d.notifications.no_listening_parent(&d, &worker.id));
+        assert!(!crate::delivery::listening_parent(&d, &agent).unwrap());
+
+        let (older, _older_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (newer, _newer_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        assert!(crate::delivery::listening_parent(&d, &agent).unwrap());
+        drop(newer);
+        assert!(
+            d.notifications.bridge_connected(&agent),
+            "older live connection remains in notification presence"
+        );
+        assert!(
+            !crate::delivery::listening_parent(&d, &agent).unwrap(),
+            "dropping the current generation must not restore the older router"
+        );
+        assert!(
+            d.notifications.no_listening_parent(&d, &worker.id),
+            "notification eligibility still follows router listener policy"
+        );
+        drop(older);
+        assert!(!d.notifications.bridge_connected(&agent));
     }
 }

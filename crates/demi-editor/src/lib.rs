@@ -13,13 +13,15 @@
 //! and `alt+enter` queues a follow-up, `shift+enter`/`ctrl+j` insert a
 //! newline in Insert mode, `ctrl+g` asks for `$EDITOR`, `y` hands the text to the host's
 //! clipboard, `esc` in Normal goes to the host, `/` in Normal starts a slash
-//! command, and `0`/`$` alias `gh`/`gl`. The indent unit is two spaces.
+//! command. The indent unit is two spaces.
 //! Divergences from Helix are listed in `DIVERGENCES.md`.
 
 pub mod layout;
 #[cfg(test)]
 mod tests;
 pub mod widget;
+
+pub use widget::EditorStyles;
 
 use helix_core::doc_formatter::TextFormat;
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
@@ -35,7 +37,8 @@ use helix_stdx::rope::RopeSliceExt;
 
 /// The indent unit (`>`, `<`, `tab` in Insert).
 const INDENT: &str = "  ";
-const TAB_WIDTH: usize = 4;
+/// Display cells per tab stop, shared by editor operations and visual layout.
+pub(crate) const TAB_WIDTH: usize = 4;
 /// A separate line-ending grapheme even after a user's CR (CR + LF merges).
 const SENTINEL: &str = "\r\n";
 const SENTINEL_CHARS: usize = 2;
@@ -119,9 +122,34 @@ pub enum SubmitKind {
     FollowUp,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PromptKind {
-    SelectRegex,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionEdit {
+    Delete,
+    Change,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinePlacement {
+    Above,
+    Below,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndentAction {
+    Indent,
+    Unindent,
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +164,6 @@ enum Pending {
         first: Option<usize>,
     },
     Prompt {
-        kind: PromptKind,
         buf: String,
         selection: Selection,
     },
@@ -191,12 +218,40 @@ impl Default for Editor {
     }
 }
 
-fn label_alphabet() -> Vec<char> {
-    ('a'..='z').collect()
+fn label_alphabet() -> &'static [char] {
+    &[
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
+        's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    ]
+}
+
+/// Helix smart case and line anchors, shared by selection and search.
+/// Empty patterns are valid here; each caller decides whether to use them.
+fn smart_case_regex(pattern: &str) -> Option<helix_stdx::rope::Regex> {
+    helix_stdx::rope::RegexBuilder::new()
+        .syntax(
+            helix_stdx::rope::Config::new()
+                .case_insensitive(!pattern.chars().any(char::is_uppercase))
+                .multi_line(true),
+        )
+        .build(pattern)
+        .ok()
+}
+
+/// Normalize a line's indentation to Helix's grammar-free fallback level.
+fn indentation_for_line(line: RopeSlice<'_>) -> String {
+    INDENT.repeat(helix_core::indent::indent_level_for_line(
+        line,
+        TAB_WIDTH,
+        INDENT.len(),
+    ))
 }
 
 fn fmt() -> TextFormat {
-    TextFormat::default()
+    TextFormat {
+        tab_width: TAB_WIDTH as u16,
+        ..TextFormat::default()
+    }
 }
 
 impl Editor {
@@ -229,6 +284,11 @@ impl Editor {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Whether this editor is currently in Insert mode.
+    pub fn is_inserting(&self) -> bool {
+        self.mode == Mode::Insert
     }
 
     /// Sets the rendered text width available to soft-wrap rows, after the
@@ -336,9 +396,9 @@ impl Editor {
     }
 
     /// The mini-prompt (`s`), if open.
-    pub fn prompt(&self) -> Option<(&PromptKind, &str)> {
+    fn prompt(&self) -> Option<&str> {
         match &self.pending {
-            Pending::Prompt { kind, buf, .. } => Some((kind, buf.as_str())),
+            Pending::Prompt { buf, .. } => Some(buf.as_str()),
             _ => None,
         }
     }
@@ -392,16 +452,17 @@ impl Editor {
             .min(self.input_end())
     }
 
-    /// Primary cursor as logical (line, char column).
-    pub fn cursor(&self) -> (usize, usize) {
+    /// Primary cursor as logical (line, char column), for test assertions.
+    #[cfg(test)]
+    fn cursor(&self) -> (usize, usize) {
         let p = self.cursor_offset();
         let line = self.doc.char_to_line(p);
         (line, p - self.doc.line_to_char(line))
     }
 
-    /// Text of the primary selection outside Insert mode (Helix shows the
-    /// selection in Normal mode too).
-    pub fn selection_text(&self) -> Option<String> {
+    /// Text of the primary selection outside Insert mode, for test assertions.
+    #[cfg(test)]
+    fn selection_text(&self) -> Option<String> {
         (self.mode != Mode::Insert).then(|| {
             self.clip(self.sel.primary())
                 .fragment(self.doc.slice(..))
@@ -512,12 +573,11 @@ impl Editor {
     }
 
     /// Helix `undo` / `redo`.
-    fn undo_redo(&mut self, undo: bool) {
+    fn undo_redo(&mut self, action: HistoryAction) {
         self.commit();
-        let tx = if undo {
-            self.history.undo()
-        } else {
-            self.history.redo()
+        let tx = match action {
+            HistoryAction::Undo => self.history.undo(),
+            HistoryAction::Redo => self.history.redo(),
         }
         .cloned();
         if let Some(tx) = tx {
@@ -548,9 +608,11 @@ impl Editor {
     }
 
     /// `move_char_*`, `move_visual_line_*` / their `extend_` variants.
-    fn move_by(&mut self, vertical: bool, dir: Direction) {
+    fn move_by(&mut self, axis: Axis, dir: Direction) {
         let behaviour = self.movement();
-        if vertical && let Some(width) = self.viewport_width {
+        if axis == Axis::Vertical
+            && let Some(width) = self.viewport_width
+        {
             let visual_rows = layout::rows(self, width);
             let text = self.doc.slice(..);
             let mut ranges = SmallVec::with_capacity(self.sel.len());
@@ -591,10 +653,13 @@ impl Editor {
         }
         self.transform(|text, r| {
             let mut ann = TextAnnotations::default();
-            if vertical {
-                movement::move_vertically(text, r, dir, 1, behaviour, &fmt(), &mut ann)
-            } else {
-                movement::move_horizontally(text, r, dir, 1, behaviour, &fmt(), &mut ann)
+            match axis {
+                Axis::Vertical => {
+                    movement::move_vertically(text, r, dir, 1, behaviour, &fmt(), &mut ann)
+                }
+                Axis::Horizontal => {
+                    movement::move_horizontally(text, r, dir, 1, behaviour, &fmt(), &mut ann)
+                }
             }
         });
     }
@@ -747,11 +812,7 @@ impl Editor {
             let (from, to, insertion) = if let Some(i) = non_whitespace {
                 let from = (start + i + 1).clamp(last_pos, pos);
                 last_pos = pos;
-                let indent = INDENT.repeat(helix_core::indent::indent_level_for_line(
-                    text.line(line),
-                    TAB_WIDTH,
-                    INDENT.len(),
-                ));
+                let indent = indentation_for_line(text.line(line));
                 (from, pos, format!("\n{indent}"))
             } else {
                 // A whitespace-only line becomes empty; its indent moves to
@@ -843,16 +904,16 @@ impl Editor {
     }
 
     /// `delete_selection` / `change_selection`.
-    fn delete_selection(&mut self, change: bool) {
+    fn delete_selection(&mut self, edit: SelectionEdit) {
         let whole_lines = self.linewise();
         let sel = self.sel.clone();
         let deletes_all = sel.iter().map(|r| r.len()).sum::<usize>() == self.doc.len_chars();
         let tx = Transaction::delete_by_selection(&self.doc, &sel, |r| (r.from(), r.to()));
         self.apply(tx);
-        if !change {
+        if edit == SelectionEdit::Delete {
             self.exit_select();
         } else if whole_lines && !deletes_all {
-            self.open(false);
+            self.open(LinePlacement::Above);
         } else {
             // When all visible text was removed, the protected sentinel
             // supplies the line Helix's linewise-change open_above would add.
@@ -862,24 +923,22 @@ impl Editor {
 
     /// `open_below` / `open_above`, copying the line's indentation (Helix's
     /// heuristic for text without a grammar).
-    fn open(&mut self, below: bool) {
+    fn open(&mut self, placement: LinePlacement) {
         self.mode = Mode::Insert;
         let text = self.doc.slice(..);
         let mut ranges: SmallVec<[Range; 1]> = SmallVec::new();
         let mut offs = 0;
         let sel = self.sel.clone();
         let tx = Transaction::change_by_selection(&self.doc, &sel, |r| {
-            let line = text.char_to_line(if below {
-                prev_grapheme_boundary(text, r.to())
-            } else {
-                r.from()
+            let line = text.char_to_line(match placement {
+                LinePlacement::Below => prev_grapheme_boundary(text, r.to()),
+                LinePlacement::Above => r.from(),
             });
-            let new_line = if below { line + 1 } else { line };
-            let indent = INDENT.repeat(helix_core::indent::indent_level_for_line(
-                text.line(line),
-                TAB_WIDTH,
-                INDENT.len(),
-            ));
+            let new_line = match placement {
+                LinePlacement::Below => line + 1,
+                LinePlacement::Above => line,
+            };
+            let indent = indentation_for_line(text.line(line));
             let (at, nl) = if new_line == 0 {
                 (0, 0)
             } else {
@@ -928,7 +987,7 @@ impl Editor {
     }
 
     /// `indent` / `unindent`, by two spaces; blank lines are skipped.
-    fn indent(&mut self, indent: bool) {
+    fn indent(&mut self, action: IndentAction) {
         let text = self.doc.slice(..);
         let mut lines: Vec<usize> = self
             .sel
@@ -946,7 +1005,7 @@ impl Editor {
             .filter_map(|l| {
                 let line = text.line(l);
                 let s = text.line_to_char(l);
-                if indent {
+                if action == IndentAction::Indent {
                     let blank = line.chars().all(char::is_whitespace);
                     (!blank).then(|| (s, s, Some(Tendril::from(INDENT))))
                 } else {
@@ -1003,35 +1062,27 @@ impl Editor {
 
     /// `search_next` / `search_prev` (`extend_` in Select): smart case,
     /// wrapping around.
-    fn search(&mut self, forward: bool) {
+    fn search(&mut self, direction: Direction) {
         let Some(query) = self.search.clone() else {
             return;
         };
-        let insensitive = !query.chars().any(char::is_uppercase);
-        let Ok(re) = helix_stdx::rope::RegexBuilder::new()
-            .syntax(
-                helix_stdx::rope::Config::new()
-                    .case_insensitive(insensitive)
-                    .multi_line(true),
-            )
-            .build(&query)
-        else {
+        let Some(re) = smart_case_regex(&query) else {
             return;
         };
         let text = self.doc.slice(..);
         let primary = self.sel.primary();
-        let start = if forward {
-            self.doc.char_to_byte(primary.to())
-        } else {
-            self.doc.char_to_byte(primary.from())
-        };
-        let found = if forward {
-            re.find(text.regex_input_at_bytes(start..))
-                .or_else(|| re.find(text.regex_input()))
-        } else {
-            re.find_iter(text.regex_input_at_bytes(..start))
+        let start = self.doc.char_to_byte(match direction {
+            Direction::Forward => primary.to(),
+            Direction::Backward => primary.from(),
+        });
+        let found = match direction {
+            Direction::Forward => re
+                .find(text.regex_input_at_bytes(start..))
+                .or_else(|| re.find(text.regex_input())),
+            Direction::Backward => re
+                .find_iter(text.regex_input_at_bytes(..start))
                 .last()
-                .or_else(|| re.find_iter(text.regex_input_at_bytes(start..)).last())
+                .or_else(|| re.find_iter(text.regex_input_at_bytes(start..)).last()),
         };
         let Some(m) = found else { return };
         let (a, b) = (text.byte_to_char(m.start()), text.byte_to_char(m.end()));
@@ -1052,14 +1103,7 @@ impl Editor {
         if pat.is_empty() {
             return;
         }
-        let Ok(re) = helix_stdx::rope::RegexBuilder::new()
-            .syntax(
-                helix_stdx::rope::Config::new()
-                    .case_insensitive(!pat.chars().any(char::is_uppercase))
-                    .multi_line(true),
-            )
-            .build(pat)
-        else {
+        let Some(re) = smart_case_regex(pat) else {
             return;
         };
         if let Some(sel) =
@@ -1304,11 +1348,7 @@ impl Editor {
                     _ => {}
                 }
             }
-            Pending::Prompt {
-                kind,
-                mut buf,
-                selection,
-            } => {
+            Pending::Prompt { mut buf, selection } => {
                 match key.code {
                     KeyCode::Esc => self.set_sel(selection),
                     KeyCode::Enter => {
@@ -1333,11 +1373,7 @@ impl Editor {
                             self.set_sel(selection.clone());
                             self.select_regex(&buf);
                         }
-                        self.pending = Pending::Prompt {
-                            kind,
-                            buf,
-                            selection,
-                        };
+                        self.pending = Pending::Prompt { buf, selection };
                     }
                 }
             }
@@ -1357,10 +1393,10 @@ impl Editor {
             KeyCode::Tab => self.insert_str(INDENT),
             KeyCode::Backspace => self.delete_backward(),
             KeyCode::Delete => self.delete_forward(),
-            KeyCode::Left => self.move_by(false, Direction::Backward),
-            KeyCode::Right => self.move_by(false, Direction::Forward),
-            KeyCode::Up => self.move_by(true, Direction::Backward),
-            KeyCode::Down => self.move_by(true, Direction::Forward),
+            KeyCode::Left => self.move_by(Axis::Horizontal, Direction::Backward),
+            KeyCode::Right => self.move_by(Axis::Horizontal, Direction::Forward),
+            KeyCode::Up => self.move_by(Axis::Vertical, Direction::Backward),
+            KeyCode::Down => self.move_by(Axis::Vertical, Direction::Forward),
             KeyCode::Home => self.put_cursor(Self::line_start),
             // Insert-mode `end` is `goto_line_end_newline`: after the last char.
             KeyCode::End => {
@@ -1383,10 +1419,10 @@ impl Editor {
             Esc if select => self.exit_select(),
             Esc => return Outcome::Escape,
             Enter => return Outcome::Submit(SubmitKind::Default),
-            Char('h') | Left => self.move_by(false, Direction::Backward),
-            Char('l') | Right => self.move_by(false, Direction::Forward),
-            Char('j') | Down => self.move_by(true, Direction::Forward),
-            Char('k') | Up => self.move_by(true, Direction::Backward),
+            Char('h') | Left => self.move_by(Axis::Horizontal, Direction::Backward),
+            Char('l') | Right => self.move_by(Axis::Horizontal, Direction::Forward),
+            Char('j') | Down => self.move_by(Axis::Vertical, Direction::Forward),
+            Char('k') | Up => self.move_by(Axis::Vertical, Direction::Backward),
             Char('w') => self.word(movement::move_next_word_start),
             Char('b') => self.word(movement::move_prev_word_start),
             Char('e') => self.word(movement::move_next_word_end),
@@ -1398,12 +1434,12 @@ impl Editor {
             Char('g') => self.pending = Pending::G,
             Char('i') => self.insert_mode(),
             Char('a') => self.append_mode(),
-            Char('o') => self.open(true),
-            Char('O') => self.open(false),
+            Char('o') => self.open(LinePlacement::Below),
+            Char('O') => self.open(LinePlacement::Above),
             Char('v') if select => self.mode = Mode::Normal,
             Char('v') => self.select_mode(),
-            Char('d') => self.delete_selection(false),
-            Char('c') => self.delete_selection(true),
+            Char('d') => self.delete_selection(SelectionEdit::Delete),
+            Char('c') => self.delete_selection(SelectionEdit::Change),
             Char('y') => {
                 let text = self.doc.slice(..);
                 let s: Vec<String> = self
@@ -1424,26 +1460,25 @@ impl Editor {
             }
             Char('r') => self.pending = Pending::Replace,
             Char('x') => self.extend_line_below(),
-            Char('>') => self.indent(true),
-            Char('<') => self.indent(false),
+            Char('>') => self.indent(IndentAction::Indent),
+            Char('<') => self.indent(IndentAction::Unindent),
             Char('s') => {
                 self.pending = Pending::Prompt {
-                    kind: PromptKind::SelectRegex,
                     buf: String::new(),
                     selection: self.sel.clone(),
                 }
             }
             Char('*') => self.search_selection(),
-            Char('n') => self.search(true),
-            Char('N') => self.search(false),
+            Char('n') => self.search(Direction::Forward),
+            Char('N') => self.search(Direction::Backward),
             // Demi: `/` starts a slash command in the input box.
             Char('/') => {
                 self.exit_select();
                 self.insert_mode();
                 self.insert_str("/");
             }
-            Char('u') => self.undo_redo(true),
-            Char('U') => self.undo_redo(false),
+            Char('u') => self.undo_redo(HistoryAction::Undo),
+            Char('U') => self.undo_redo(HistoryAction::Redo),
             Char('C') => self.copy_selection_down(),
             Char('%') => {
                 let end = self.doc.len_chars();

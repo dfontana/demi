@@ -3,8 +3,8 @@
 //! theme; removed code is also dimmed.
 use crate::highlight::{highlight, lang_for_path};
 use crate::selection::Row;
+use crate::theme;
 use crate::wrap::wrap_rows_indent as wrap_line_indent;
-use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 
@@ -44,7 +44,7 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
     for (gi, group) in d.grouped_ops(3).iter().enumerate() {
         if gi > 0 {
             out.extend(wrap_line_indent(
-                Line::from(format!("{:>num_w$} ⋮", "").dim()),
+                Line::from(Span::styled(format!("{:>num_w$} ⋮", ""), theme::MUTED)),
                 width,
                 Some(0),
             ));
@@ -52,16 +52,17 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
         for op in group {
             for c in d.iter_changes(op) {
                 let (sign, gutter, n, spans) = match c.tag() {
-                    ChangeTag::Delete => ("-", Style::new().red(), c.old_index().unwrap(), &hl_old),
-                    ChangeTag::Insert => {
-                        ("+", Style::new().green(), c.new_index().unwrap(), &hl_new)
-                    }
-                    ChangeTag::Equal => (" ", Style::new().dim(), c.new_index().unwrap(), &hl_new),
+                    ChangeTag::Delete => ("-", theme::ERROR, c.old_index().unwrap(), &hl_old),
+                    ChangeTag::Insert => ("+", theme::OK, c.new_index().unwrap(), &hl_new),
+                    ChangeTag::Equal => (" ", theme::MUTED, c.new_index().unwrap(), &hl_new),
                 };
                 let mut row = vec![Span::styled(format!("{:>num_w$} {sign} ", n + 1), gutter)];
                 let code = spans.get(n).cloned().unwrap_or_default();
                 if sign == "-" {
-                    row.extend(code.into_iter().map(|s| s.dim()));
+                    row.extend(code.into_iter().map(|mut span| {
+                        span.style = span.style.patch(theme::MUTED);
+                        span
+                    }));
                 } else {
                     row.extend(code);
                 }
@@ -76,7 +77,7 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
                 out.extend(rows);
                 if c.missing_newline() {
                     out.extend(wrap_line_indent(
-                        Line::from("\\ No newline at end of file").dim(),
+                        Line::from(Span::styled("\\ No newline at end of file", theme::MUTED)),
                         width,
                         Some(0),
                     ));

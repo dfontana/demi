@@ -79,8 +79,7 @@ async fn ntfy_started_receipts_stay_pending_until_real_run_events_not_public_idl
             status: RunStatus::Thinking,
             detail: None,
         },
-        false,
-        false,
+        EmitMode::Replay,
     );
     assert!(
         a.notification_prompts.is_empty(),

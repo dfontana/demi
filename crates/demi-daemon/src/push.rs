@@ -685,7 +685,7 @@ impl PushService {
                 && (agent.run_status != RunStatus::Idle
                     || agent.stop_intent.is_some()
                     || !daemon.reg.row(agent)?.queued.is_empty()))
-                || crate::daemon::RegistryPendingDeliveries.has_pending(&daemon.reg, &agent.id)?;
+                || daemon.reg.has_pending_delivery(&agent.id)?;
             passive_busy |= agent.lifecycle == Lifecycle::Running
                 && daemon
                     .existing_handle(&agent.id)
@@ -785,9 +785,6 @@ impl PushService {
         }
     }
 }
-
-// Needed for RegistryPendingDeliveries::has_pending, without alternative stores.
-use crate::daemon::PendingDeliveryGuard;
 
 #[cfg(test)]
 #[path = "push_tests.rs"]

@@ -1,114 +1,21 @@
 //! Workspace RPC and CLI journeys against disposable jj repositories and the fake harness.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
-
-struct World {
-    tmp: TempDir,
-}
+mod common;
+use common::{BIN, WAIT, World, sql};
 
 impl World {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        for dir in ["home", "work"] {
-            fs::create_dir(tmp.path().join(dir)).unwrap();
-        }
-        fs::write(
-            tmp.path().join("jj.toml"),
-            "[user]\nname = \"Test\"\nemail = \"test@example.invalid\"\n",
-        )
-        .unwrap();
-        Self { tmp }
-    }
-
-    fn path(&self, path: &str) -> PathBuf {
-        self.tmp.path().join(path)
-    }
-
-    fn cmd(&self, program: &str) -> Command {
-        let home = self.path("home");
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(self.path("work"));
-        command
-    }
-
-    fn demi(&self, args: &[&str]) -> Output {
-        self.cmd(BIN).args(args).output().unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.demi(args);
-        assert!(
-            out.status.success(),
-            "demi {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn rows(&self) -> Vec<Value> {
-        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
-    }
-
-    fn row(&self, name: &str) -> Value {
-        self.rows()
-            .into_iter()
-            .find(|row| row["name"] == name)
-            .unwrap_or_else(|| panic!("no agent {name}"))
-    }
-
-    fn until(&self, name: &str, description: &str, predicate: impl Fn(&Value) -> bool) -> Value {
-        let end = Instant::now() + WAIT;
-        let mut row = Value::Null;
-        while Instant::now() < end {
-            row = self.row(name);
-            if predicate(&row) {
-                return row;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("{name} never {description}: {row}");
+        Self::sandbox()
     }
 
     fn idle(&self, name: &str) -> Value {
-        self.until(name, "settle", |row| {
-            row["lifecycle"]["state"] == "running" && row["status"] == "idle"
-        })
-    }
-
-    fn jj(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.cmd("jj").current_dir(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "jj {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
+        self.idle_row(name)
     }
 
     fn commit_id(&self, dir: &Path, revset: &str) -> String {
@@ -163,52 +70,7 @@ impl World {
 }
 
 fn rpc(world: &World, method: &str, params: Value) -> Value {
-    let mut stream = UnixStream::connect(world.path("rt/demid.sock")).unwrap();
-    let reader = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(reader);
-    for (id, method, params) in [
-        (
-            1,
-            "hello",
-            json!({"client": "cli", "protocolVersion": demi_protocol::PROTOCOL_VERSION}),
-        ),
-        (2, method, params),
-    ] {
-        writeln!(
-            stream,
-            "{}",
-            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-        )
-        .unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], id);
-        assert!(response.get("error").is_none(), "{response}");
-        if id == 2 {
-            return response["result"].clone();
-        }
-    }
-    unreachable!()
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let out = self.demi(&["daemon", "status"]);
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(pid) = text
-            .split("pid ")
-            .nth(1)
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        }
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.tmp.path())
-            .status();
-    }
+    world.client().ok(method, params)
 }
 
 #[test]
@@ -467,6 +329,268 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
 }
 
 #[test]
+fn isolated_dispatch_requires_parent_identity_and_matching_workspace_to_freeze() {
+    let world = World::new();
+    let repo = world.repo("nested-identity");
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "revset-aliases.\"trunk()\"",
+            "main",
+        ],
+    );
+    assert_ne!(
+        world.commit_id(&repo, "main"),
+        world.commit_id(&repo, "root()")
+    );
+    let parent_id = dispatch_isolated(&world, &repo, "parent");
+    let parent_path = PathBuf::from(world.row("parent")["cwd"].as_str().unwrap());
+    fs::write(parent_path.join("parent.txt"), "unfrozen parent edit\n").unwrap();
+    let parent_change = world.change_id(&repo, "demi-parent@");
+    let owner_change = world.change_id(&repo, "@");
+
+    for (name, cwd, identity) in [
+        ("path-only", &parent_path, None),
+        ("identity-only", &repo, Some(parent_id.as_str())),
+    ] {
+        let mut command = world.cmd(BIN);
+        command
+            .current_dir(cwd)
+            .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+            .args(["dispatch", "--isolated", "--name", name, "not nested"]);
+        if let Some(id) = identity {
+            command.env("DEMI_AGENT_ID", id);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let row = world.idle(name);
+        assert_eq!(row["parentId"], identity.map_or(Value::Null, Value::from));
+        let child_path = PathBuf::from(row["cwd"].as_str().unwrap());
+        assert!(!child_path.join("parent.txt").exists());
+        assert_eq!(
+            world.commit_id(&child_path, "@-"),
+            world.commit_id(&repo, "main")
+        );
+        let ws = row["workspaceId"].as_str().unwrap();
+        assert_eq!(
+            sql(
+                &world,
+                &format!("SELECT base FROM workspaces WHERE id = '{ws}'")
+            ),
+            json!([["trunk()"]])
+        );
+        assert_eq!(world.change_id(&repo, "demi-parent@"), parent_change);
+        assert_eq!(world.change_id(&repo, "@"), owner_change);
+    }
+}
+
+#[test]
+fn failed_create_state_survives_restart_and_allows_removal_without_a_directory() {
+    let world = World::new();
+    let repo = world.repo("failed-state");
+    let mut failed = Vec::new();
+    for name in ["keep-failed", "forget-failed"] {
+        world.ok(&[
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            "root()",
+            "--name",
+            name,
+            "must fail before workspace add",
+        ]);
+        let row = world.until(name, "fail workspace creation", |row| {
+            row["lifecycle"]["state"] == "failed"
+        });
+        assert_eq!(row["status"], "idle");
+        assert!(row.get("jjWorkspace").is_none());
+        assert!(!Path::new(row["cwd"].as_str().unwrap()).exists());
+        let ws = row["workspaceId"].as_str().unwrap();
+        assert_eq!(
+            sql(
+                &world,
+                &format!("SELECT state, owned, base_commit FROM workspaces WHERE id = '{ws}'")
+            ),
+            json!([["failed", 0, null]])
+        );
+        failed.push(row);
+    }
+    world.ok(&["daemon", "restart"]);
+    let mut client = world.client();
+    for row in &failed {
+        let id = row["id"].as_str().unwrap();
+        assert_eq!(client.row(id)["lifecycle"]["state"], "failed");
+        for method in [
+            "agents.resume",
+            "agents.send",
+            "workspaces.diff",
+            "workspaces.forget",
+        ] {
+            let error = client
+                .request(method, json!({"id": id, "text": "retry"}))
+                .unwrap_err();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace is failed"),
+                "{method}: {error}"
+            );
+        }
+        assert_eq!(
+            sql(
+                &world,
+                &format!("SELECT COUNT(*) FROM launches WHERE agent_id = '{id}'")
+            ),
+            json!([[0]])
+        );
+    }
+
+    // Failed-attach advice must not swallow a bad stored state and suggest a
+    // relaunch as if the workspace were active or missing.
+    let ws = failed[0]["workspaceId"].as_str().unwrap();
+    sql(
+        &world,
+        &format!("UPDATE workspaces SET state = 'broken-state' WHERE id = '{ws}'"),
+    );
+    let error = client
+        .request("attach.begin", json!({"id": failed[0]["id"]}))
+        .unwrap_err();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(ws)
+            && message.contains("workspaces.state")
+            && message.contains("broken-state"),
+        "{error}"
+    );
+    sql(
+        &world,
+        &format!("UPDATE workspaces SET state = 'failed' WHERE id = '{ws}'"),
+    );
+
+    for (row, workspace) in failed.iter().zip(["keep", "forget"]) {
+        let removed = client.ok(
+            "agents.remove",
+            json!({"id": row["id"], "workspace": workspace}),
+        );
+        assert_eq!(removed["workspaceId"], row["workspaceId"]);
+        assert_eq!(removed["workspacePath"], Value::Null);
+        assert_eq!(removed["workspaceForgotten"], false);
+        assert_eq!(removed["jjWorkspace"], Value::Null);
+    }
+    assert!(world.rows().is_empty());
+}
+
+#[test]
+fn restart_fails_creating_workspace_intents_and_preserves_leftover_directories() {
+    let world = World::new();
+    let repo = world.repo("creating-state");
+    for (name, directory_exists) in [("missing", false), ("leftover", true)] {
+        world.ok(&[
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            "root()",
+            "--name",
+            name,
+            "prepare a workspace intent",
+        ]);
+        let row = world.until(name, "fail before workspace add", |row| {
+            row["lifecycle"]["state"] == "failed"
+        });
+        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
+        if directory_exists {
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("keep.txt"), "not owned by Demi\n").unwrap();
+        }
+        // Reproduce a restart before jj's creation result was recorded: intent
+        // exists, no launch ever ran, and owned is still false.
+        let ws = row["workspaceId"].as_str().unwrap();
+        sql(
+            &world,
+            &format!("UPDATE workspaces SET state = 'creating' WHERE id = '{ws}'"),
+        );
+        let id = row["id"].as_str().unwrap();
+        sql(
+            &world,
+            &format!(
+                "UPDATE agents SET lifecycle = '{{\"state\":\"starting\"}}', run_status = '\"starting\"' WHERE id = '{id}'"
+            ),
+        );
+    }
+    world.ok(&["daemon", "restart"]);
+    let mut client = world.client();
+    for (name, directory_exists) in [("missing", false), ("leftover", true)] {
+        let row = world.row(name);
+        assert_eq!(
+            row["lifecycle"],
+            json!({"state": "failed", "message": "demid stopped before the agent started"})
+        );
+        assert_eq!(row["status"], "idle");
+        assert!(row.get("jjWorkspace").is_none());
+        let ws = row["workspaceId"].as_str().unwrap();
+        assert_eq!(
+            sql(
+                &world,
+                &format!("SELECT state, owned FROM workspaces WHERE id = '{ws}'")
+            ),
+            json!([["failed", 0]])
+        );
+        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
+        if directory_exists {
+            let error = client
+                .request(
+                    "agents.remove",
+                    json!({"id": row["id"], "workspace": "forget"}),
+                )
+                .unwrap_err();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace is failed"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+                "not owned by Demi\n"
+            );
+            let removed = client.ok(
+                "agents.remove",
+                json!({"id": row["id"], "workspace": "keep"}),
+            );
+            assert_eq!(removed["workspacePath"], row["cwd"]);
+            assert_eq!(removed["workspaceForgotten"], false);
+            assert!(
+                removed["jjWorkspace"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("demi-leftover")
+            );
+            assert!(workspace.exists());
+        } else {
+            let removed = client.ok(
+                "agents.remove",
+                json!({"id": row["id"], "workspace": "forget"}),
+            );
+            assert_eq!(removed["workspacePath"], Value::Null);
+            assert!(!workspace.exists());
+        }
+    }
+}
+
+#[test]
 fn forget_delete_dir_keeps_work_of_an_agent_killed_mid_turn() {
     let world = World::new();
     let repo = world.repo("killed");
@@ -547,6 +671,8 @@ fn parked_agents_can_be_killed_and_forgotten_then_deleted() {
     let kept = world.ok(&["forget", "b"]);
     assert!(kept.contains("directory kept"), "{kept}");
     assert!(workspace.exists());
+    world.ok(&["daemon", "restart"]);
+    assert!(world.row("b").get("jjWorkspace").is_none());
     let resumed = world.demi(&["resume", "b"]);
     assert!(!resumed.status.success());
     assert!(String::from_utf8_lossy(&resumed.stderr).contains("agent workspace is forgotten"));
@@ -692,6 +818,18 @@ fn workspaces_are_named_after_the_agent_with_an_id_suffix_on_collision() {
 fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
     let world = World::new();
     let repo = world.repo("stale");
+    // Even with the repo opting into jj's automatic update, Demi must refuse
+    // an observational diff and update only at its guarded pre-turn boundary.
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "snapshot.auto-update-stale",
+            "true",
+        ],
+    );
     dispatch_isolated(&world, &repo, "worker");
     let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
     fs::write(workspace.join("done.txt"), "agent work\n").unwrap();
@@ -713,6 +851,18 @@ fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
     assert_eq!(row["workspaceNotice"], Value::Null);
     let ls = world.ok(&["ls"]);
     assert!(ls.contains("stale"), "{ls}");
+
+    // Staleness is separate from the persisted Active state. Reconciliation
+    // must not auto-update it; the next turn probes it again after restart.
+    world.ok(&["daemon", "restart"]);
+    assert!(world.row("worker").get("workspaceStale").is_none());
+    assert_eq!(
+        sql(&world, "SELECT state FROM workspaces"),
+        json!([["active"]])
+    );
+    let diff = world.demi(&["diff", "worker"]);
+    assert!(!diff.status.success());
+    assert!(String::from_utf8_lossy(&diff.stderr).contains("demi-worker is stale"));
 
     world.ok(&["send", "worker", "next step"]);
     let show = show_until(&world, "worker", "ok: next step");

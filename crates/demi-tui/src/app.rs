@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, Event, KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers, MouseEventKind,
 };
 use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Key, KeyCode, Outcome, SubmitKind};
-use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle, Role, RunStatus};
+use demi_editor::{Editor, EditorStyles, Key, KeyCode, Outcome, SubmitKind};
+use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle, Role, RunStatus, StopReason};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CommandAction, CompactResult, ConfigureResult,
     ModelsResult, SessionStats,
@@ -27,11 +27,12 @@ use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
 use demi_render::graphics::Placement;
 use demi_render::selection::{CopyRow, selected_cells, selected_text};
+use demi_render::theme;
 use demi_render::{Kitty, TranscriptView};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ use serde_json::{Value, json};
 use crate::clipboard::{SystemClipboard, TextClipboard};
 use crate::files::{self, AtToken, Entry, Query, Source};
 use crate::graphics::{self, Images};
-use crate::terminal::{TerminalGuard, input_key, with_terminal_suspended};
+use crate::terminal::{TerminalGuard, input_key, set_title, with_terminal_suspended};
 use crate::worker::{
     ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed, spawn_listing,
 };
@@ -54,20 +55,131 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 const RECONNECT: Duration = Duration::from_millis(500);
 /// Notifications applied per loop turn, so keys stay responsive in a burst.
 const NOTES_PER_TURN: usize = 4096;
-/// The revision of a configure that has no draft to clear (shift+tab).
-const NO_DRAFT: u64 = u64::MAX;
 /// Submitted messages remembered per agent for Up/Down recall.
 const HISTORY: usize = 100;
-/// Rows the slash-command popup shows at once.
-const SLASH_ROWS: usize = 8;
-/// Secondary text and idle borders: the theme's foreground, dimmed, which
-/// reads on light and dark themes alike (ANSI dark gray does not).
-const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
+/// Rows either completion popup shows at once.
+const POPUP_ROWS: usize = 8;
+const NARROW_LAYOUT_BREAKPOINT: u16 = 92;
+const TREE_MIN_WIDTH: u16 = 25;
+const TREE_MAX_WIDTH: u16 = 42;
+const AGENT_HEADER_HEIGHT: u16 = 2;
+const AGENT_LAYOUT_BASE_HEIGHT: u16 = 4;
+const EDITOR_MAX_CONTENT_ROWS: u16 = 5;
+const EDITOR_MIN_HEIGHT: u16 = 3;
+const PICKER_WIDTH_PERCENT: u16 = 76;
+const PICKER_HEIGHT_PERCENT: u16 = 70;
+const INBOX_LIST_WIDTH_PERCENT: u16 = 35;
+const INBOX_DETAIL_WIDTH_PERCENT: u16 = 65;
+const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
+const LEADER_POPUP_WIDTH: u16 = 62;
+const LEADER_POPUP_HEIGHT: u16 = 7;
+const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
+const PAGE_ROWS: usize = 10;
+const WHEEL_ROWS: usize = 3;
+const SLASH_LOADING: &str = "Loading slash commands…";
 /// Shown while a slash input waits for the agent's command catalog.
 const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
+const UNKNOWN_LEADER_KEY: &str = "Unknown leader key";
+const NO_THINKING_LEVELS: &str = "No thinking levels are available";
 /// `@` popup hints; they clear once the popup moves on.
 const PATH_CHOICE: &str = "Several paths; type to filter or choose with ↑/↓";
 const PATH_WAITING: &str = "No path to complete yet";
+
+fn is_slash_command_prefix(text: &str) -> bool {
+    text.starts_with('/') && !text.contains(char::is_whitespace)
+}
+
+fn disconnected_status(error: impl std::fmt::Display) -> String {
+    format!("Disconnected: {error}; reconnecting…")
+}
+
+fn yank_status<E: std::fmt::Display>(result: Result<(), E>) -> String {
+    match result {
+        Ok(()) => "Copied to clipboard".into(),
+        Err(error) => format!("Clipboard unavailable: {error}"),
+    }
+}
+
+/// Reveal a selected row without imposing the caller's clamp or scroll policy.
+fn scroll_into_view(scroll: &mut usize, selected_row: usize, height: usize) {
+    if selected_row < *scroll {
+        *scroll = selected_row;
+    } else if selected_row >= scroll.saturating_add(height) {
+        *scroll = selected_row.saturating_add(1).saturating_sub(height);
+    }
+}
+
+/// Step within a nonempty popup, preserving the behavior for stale indices.
+fn step_popup(index: usize, count: usize, up: bool) -> usize {
+    if up {
+        index.min(count - 1).saturating_sub(1)
+    } else {
+        (index + 1).min(count - 1)
+    }
+}
+
+/// Window a nonempty popup's matches, preserving their order and span styles.
+fn popup_rows<T>(
+    matches: &[T],
+    selected: usize,
+    mut row: impl FnMut(&T) -> Line<'static>,
+) -> (usize, Vec<Line<'static>>) {
+    let index = selected.min(matches.len() - 1);
+    let first = index.saturating_sub(POPUP_ROWS - 1);
+    let lines = matches
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(POPUP_ROWS)
+        .map(|(i, entry)| {
+            let line = row(entry);
+            if i == index {
+                line.style(theme::HIGHLIGHT)
+            } else {
+                line
+            }
+        })
+        .collect();
+    (first, lines)
+}
+
+/// Draw either completion popup and return the unchanged click-coordinate map.
+fn draw_popup(
+    frame: &mut ratatui::Frame<'_>,
+    input: Rect,
+    transcript_top: u16,
+    title: &str,
+    (first, lines): (usize, Vec<Line<'static>>),
+) -> Option<(Rect, usize)> {
+    // Cover only the transcript, never the agent header above it. A short
+    // transcript clips the rows; it does not change the match window's start.
+    let room = input.y.saturating_sub(transcript_top);
+    let height = (lines.len() as u16 + 2).min(room);
+    if height < 3 {
+        return None;
+    }
+    let area = Rect::new(input.x, input.y - height, input.width, height);
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(theme::ACCENT);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    Some((area, first))
+}
+
+/// Schedule an active periodic tick. Returns true only when the deadline is due.
+fn periodic_tick_due(next_tick: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
+    let Some(next) = next_tick else {
+        *next_tick = Some(now + interval);
+        return false;
+    };
+    if now < *next {
+        return false;
+    }
+    *next_tick = Some(now + interval);
+    true
+}
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
 /// rows and request events keep them current afterwards.
@@ -120,42 +232,27 @@ pub trait Host {
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
     fn resume(&mut self, id: &AgentId) -> Result<(), String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
-    fn commands(&mut self, _id: &AgentId) -> Result<Vec<AgentCommand>, String> {
-        Err("command discovery is unavailable".into())
-    }
+    fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
     fn compact(
         &mut self,
-        _id: &AgentId,
-        _instructions: Option<String>,
-    ) -> Result<CompactResult, String> {
-        Err("compaction is unavailable".into())
-    }
+        id: &AgentId,
+        instructions: Option<String>,
+    ) -> Result<CompactResult, String>;
     fn configure(
         &mut self,
-        _id: &AgentId,
-        _model: Option<String>,
-        _thinking: Option<String>,
-    ) -> Result<ConfigureResult, String> {
-        Err("model configuration is unavailable".into())
-    }
-    fn models(&mut self, _id: &AgentId) -> Result<ModelsResult, String> {
-        Err("model discovery is unavailable".into())
-    }
-    fn control(
-        &mut self,
-        _id: &AgentId,
-        _action: AgentControl,
-    ) -> Result<AgentControlResult, String> {
-        Err("session control is unavailable".into())
-    }
+        id: &AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<ConfigureResult, String>;
+    fn models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
+    fn control(&mut self, id: &AgentId, action: AgentControl)
+    -> Result<AgentControlResult, String>;
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
     /// Report which agent is selected and whether Demi currently occupies the
     /// terminal. The server scopes this state to the TUI connection.
-    fn presence(&mut self, _presence: TuiPresenceParams) -> Result<(), String> {
-        Ok(())
-    }
+    fn presence(&mut self, presence: TuiPresenceParams) -> Result<(), String>;
 }
 
 /// A host action that may wait, e.g. attach waiting for a turn to settle.
@@ -210,6 +307,14 @@ struct AgentDraft {
     revision: u64,
 }
 
+/// A submitted command waiting for an asynchronous command or picker result.
+struct PendingSubmit {
+    agent: AgentId,
+    text: String,
+    mode: SendMode,
+    revision: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Tree,
@@ -224,12 +329,76 @@ pub(crate) enum PickerKind {
     Thinking,
 }
 
+struct PickerOption {
+    value: String,
+    label: String,
+    detail: Option<String>,
+}
+
 struct Picker {
     agent: AgentId,
     kind: PickerKind,
-    models: ModelsResult,
+    options: Vec<PickerOption>,
     index: usize,
     revision: u64,
+}
+
+impl Picker {
+    fn new(agent: AgentId, kind: PickerKind, models: ModelsResult, revision: u64) -> Self {
+        let (options, current): (Vec<PickerOption>, _) = match kind {
+            PickerKind::Model => (
+                models
+                    .models
+                    .into_iter()
+                    .map(|model| {
+                        let value = format!("{}/{}", model.provider, model.id);
+                        PickerOption {
+                            label: value.clone(),
+                            value,
+                            detail: model.name,
+                        }
+                    })
+                    .collect(),
+                models.current_model,
+            ),
+            PickerKind::Thinking => (
+                models
+                    .thinking_levels
+                    .into_iter()
+                    .map(|level| PickerOption {
+                        value: level.clone(),
+                        label: level,
+                        detail: None,
+                    })
+                    .collect(),
+                models.thinking,
+            ),
+        };
+        let index = current
+            .as_deref()
+            .and_then(|current| options.iter().position(|option| option.value == current))
+            .unwrap_or(0);
+        Self {
+            agent,
+            kind,
+            options,
+            index,
+            revision,
+        }
+    }
+}
+
+/// Behavior attached to the footer, independent of its displayed wording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StatusKind {
+    Message,
+    Connecting,
+    Disconnected,
+    /// Any replacement status, key other than `y`, click or paste disarms it.
+    ConfirmKill(AgentId),
+    SlashWaiting,
+    PathChoice,
+    PathWaiting,
 }
 
 /// `@` completion candidates for one source.
@@ -285,7 +454,7 @@ struct App {
     /// A slash input submitted before its agent's catalog arrived. It runs
     /// against the catalog once loaded if the draft is still unchanged, so a
     /// built-in never reaches the model as prompt text.
-    deferred_slash: Option<(AgentId, String, SendMode, u64)>,
+    deferred_slash: Option<PendingSubmit>,
     picker: Option<Picker>,
     focus: Focus,
     prior_focus: Focus,
@@ -332,9 +501,6 @@ struct App {
     interrupt_during_attach: bool,
     dirty: bool,
     leader_deadline: Option<Instant>,
-    /// A kill waiting for `y`, and the prompt asking for it. Any other key,
-    /// a click, a paste, or another status message cancels it.
-    confirm_kill: Option<(AgentId, String)>,
     help: bool,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
@@ -352,10 +518,10 @@ struct App {
     title_request_count: Option<usize>,
     connected: bool,
     status: String,
+    status_kind: StatusKind,
     previous_transcript_max: usize,
     tree_rect: Rect,
     inbox_list_rect: Rect,
-    inbox_detail_rect: Rect,
     /// The last draw used the narrow layout, where one main pane shows at a
     /// time: the agent tree or inbox when focused, otherwise the transcript.
     narrow: bool,
@@ -376,7 +542,7 @@ struct App {
     /// The draft revision of a picker load started by typing a space.
     picker_load: Option<u64>,
     /// A command submitted while that load was in flight; it runs instead.
-    submit_after_picker: Option<(AgentId, String, SendMode, u64)>,
+    submit_after_picker: Option<PendingSubmit>,
     /// What the owner submitted to each agent this session, oldest first,
     /// and the entry Up/Down is showing (only while the editor still holds it).
     history: HashMap<AgentId, Vec<String>>,
@@ -455,7 +621,6 @@ impl Default for App {
             interrupt_during_attach: false,
             dirty: true,
             leader_deadline: None,
-            confirm_kill: None,
             help: false,
             help_scroll: 0,
             tree_free_scroll: false,
@@ -467,10 +632,10 @@ impl Default for App {
             title_request_count: None,
             connected: false,
             status: "Connecting to demid…".into(),
+            status_kind: StatusKind::Connecting,
             previous_transcript_max: 0,
             tree_rect: Rect::default(),
             inbox_list_rect: Rect::default(),
-            inbox_detail_rect: Rect::default(),
             narrow: false,
             transcript_hidden: false,
             transcript_inner: Rect::default(),
@@ -527,6 +692,22 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
 }
 
 impl App {
+    /// All footer replacements go through here, including clearing the text,
+    /// so a new message cannot leave an old prompt or hint active.
+    fn set_status(&mut self, text: String) {
+        self.set_status_kind(StatusKind::Message, text);
+    }
+
+    fn yank(&mut self, text: String) {
+        let result = self.clipboard.set_text(text);
+        self.set_status(yank_status(result));
+    }
+
+    fn set_status_kind(&mut self, kind: StatusKind, text: String) {
+        self.status_kind = kind;
+        self.status = text;
+    }
+
     fn presence(&self) -> TuiPresenceParams {
         TuiPresenceParams {
             visible: self.visible,
@@ -579,9 +760,7 @@ impl App {
         if self.title_request_count == Some(count) {
             return Ok(());
         }
-        let title = format!("\x1b]2;demi ({count})\x1b\\");
-        backend
-            .write_all(title.as_bytes())
+        set_title(backend, &format!("demi ({count})"))
             .and_then(|()| Write::flush(backend))
             .map_err(|e| format!("set terminal title: {e}"))?;
         self.title_request_count = Some(count);
@@ -614,15 +793,10 @@ impl App {
             self.spinner_frame = 0;
             return false;
         }
-        let Some(next) = self.spinner_next_tick else {
-            self.spinner_next_tick = Some(now + SPINNER_INTERVAL);
-            return false;
-        };
-        if now < next {
+        if !periodic_tick_due(&mut self.spinner_next_tick, now, SPINNER_INTERVAL) {
             return false;
         }
         self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
-        self.spinner_next_tick = Some(now + SPINNER_INTERVAL);
         true
     }
 
@@ -648,15 +822,10 @@ impl App {
             let changed = std::mem::replace(&mut self.mail_pulse_frame, false);
             return changed;
         }
-        let Some(next) = self.mail_pulse_next_tick else {
-            self.mail_pulse_next_tick = Some(now + MAIL_PULSE_INTERVAL);
-            return false;
-        };
-        if now < next {
+        if !periodic_tick_due(&mut self.mail_pulse_next_tick, now, MAIL_PULSE_INTERVAL) {
             return false;
         }
         self.mail_pulse_frame = !self.mail_pulse_frame;
-        self.mail_pulse_next_tick = Some(now + MAIL_PULSE_INTERVAL);
         true
     }
 
@@ -670,11 +839,11 @@ impl App {
 
     fn mail_style(&self) -> Style {
         if self.requests.is_empty() {
-            MUTED
+            theme::MUTED
         } else if self.mail_pulse_frame {
-            Style::default().fg(Color::Magenta).bold()
+            theme::MAIL_PULSE
         } else {
-            Style::default().fg(Color::Yellow).bold()
+            theme::ATTENTION_BOLD
         }
     }
 
@@ -696,7 +865,7 @@ impl App {
                 self.visible = true;
                 self.reported_presence = None;
                 self.title_request_count = None;
-                self.status = "Foreground command returned; confirming with demid…".into();
+                self.set_status("Foreground command returned; confirming with demid…".into());
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
@@ -780,16 +949,16 @@ impl App {
         self.transcript_drag = None;
         let HostAction::Attach(agent) = &action;
         if let Some(pending) = &self.action {
-            self.status = format!(
+            self.set_status(format!(
                 "attach: {} is already pending; not started again",
                 self.agent_name(&pending.agent)
-            );
+            ));
             return;
         }
-        self.status = format!(
+        self.set_status(format!(
             "attach: waiting for {}'s turn to settle — ctrl+c interrupts it",
             self.agent_name(agent)
-        );
+        ));
         self.action = Some(PendingAction {
             agent: agent.clone(),
             request: Some(action),
@@ -854,6 +1023,8 @@ impl App {
     fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
         match result {
             Ok(mut snapshot) => {
+                // Keep the established baseline out of the replacement/replay
+                // window, then account for the final request set once.
                 let known_requests = self.known_requests.take();
                 snapshot.requests.sort_by_key(|r| r.created_at);
                 self.dirty |= self.agents != snapshot.agents || self.requests != snapshot.requests;
@@ -861,30 +1032,18 @@ impl App {
                 self.requests = snapshot.requests;
                 self.bell_enabled = snapshot.notification_settings.bell;
                 self.agents_changed();
-                self.requests_changed();
+                self.clamp_inbox();
                 self.snapshot_inflight = false;
                 for notification in std::mem::take(&mut self.snapshot_notifications) {
                     self.notify(notification);
                 }
-                let current_requests: HashSet<_> =
-                    self.requests.iter().map(|r| r.id.clone()).collect();
-                if let Some(known) = known_requests {
-                    let new_agents: Vec<AgentId> = self
-                        .requests
-                        .iter()
-                        .filter(|request| !known.contains(&request.id))
-                        .map(|request| request.agent_id.clone())
-                        .collect();
-                    for agent in new_agents {
-                        self.bell |= self.should_ring_for(&agent);
-                    }
-                }
-                self.known_requests = Some(current_requests);
+                self.known_requests = known_requests;
+                self.note_requests(true);
             }
             Err(error) => {
                 self.snapshot_inflight = false;
                 self.snapshot_notifications.clear();
-                self.lost(format!("Disconnected: {error}; reconnecting…"));
+                self.lost(disconnected_status(error));
             }
         }
     }
@@ -898,7 +1057,7 @@ impl App {
         self.lists_due = false;
         self.dirty |= self.connected || self.status != status;
         self.connected = false;
-        self.status = status;
+        self.set_status_kind(StatusKind::Disconnected, status);
     }
 
     fn agents_changed(&mut self) {
@@ -918,10 +1077,6 @@ impl App {
         self.commands
             .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
         self.clamp_tree_scroll();
-    }
-
-    fn requests_changed(&mut self) {
-        self.clamp_inbox();
     }
 
     /// Rings for open questions not seen before. The first list only marks
@@ -992,7 +1147,7 @@ impl App {
                 match feed.try_recv() {
                     Ok(Feed::Note(n)) => notes.push(n),
                     Ok(Feed::Closed(e)) => {
-                        ended = Some(format!("Disconnected: {e}; reconnecting…"));
+                        ended = Some(disconnected_status(e));
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -1041,12 +1196,12 @@ impl App {
                 self.agents.retain(|r| r.id != p.id);
                 self.requests.retain(|r| r.agent_id != p.id);
                 self.agents_changed();
-                self.requests_changed();
+                self.clamp_inbox();
                 self.dirty = true;
             }
             Notification::Resync(p) => {
                 if self.transcript_agent.as_ref() == Some(&p.id) {
-                    self.status = "Event history unavailable; refreshing transcript…".into();
+                    self.set_status("Event history unavailable; refreshing transcript…".into());
                     self.dirty = true;
                     self.rehydrate();
                 }
@@ -1066,7 +1221,7 @@ impl App {
                         .requests
                         .partition_point(|r| r.created_at <= req.created_at);
                     self.requests.insert(at, req.clone());
-                    self.requests_changed();
+                    self.clamp_inbox();
                     self.dirty = true;
                 }
             }
@@ -1074,7 +1229,7 @@ impl App {
                 if self.requests.iter().any(|r| &r.id == request_id) =>
             {
                 self.requests.retain(|r| &r.id != request_id);
-                self.requests_changed();
+                self.clamp_inbox();
                 self.dirty = true;
             }
             _ => {}
@@ -1134,13 +1289,13 @@ impl App {
             let grown = self.transcript.layout(width).len().saturating_sub(rows);
             self.transcript.scroll += grown;
             self.previous_transcript_max += grown;
-            self.status = unavailable.unwrap_or_else(|| {
+            self.set_status(unavailable.unwrap_or_else(|| {
                 if self.older.is_some() {
                     format!("Loaded {added} older entries")
                 } else {
                     "Start of history".into()
                 }
-            });
+            }));
             self.dirty = true;
             return;
         }
@@ -1165,27 +1320,27 @@ impl App {
             self.event(e);
         }
         if let Some(notice) = unavailable {
-            self.status = notice;
+            self.set_status(notice);
             self.dirty = true;
         }
     }
 
     fn queue(&mut self, work: Work) -> bool {
         if self.mutation_pending {
-            self.status = "Action pending; not sent again. Draft retained.".into();
+            self.set_status("Action pending; not sent again. Draft retained.".into());
             return false;
         }
         self.pending = Some(work);
         self.mutation_pending = true;
-        self.status = "Action pending; draft retained until confirmed".into();
+        self.set_status("Action pending; draft retained until confirmed".into());
         true
     }
 
     fn queue_lifecycle(&mut self, work: Work, status: String) {
         if self.mutation_pending {
-            self.status = "Another action is in progress; try again".into();
+            self.set_status("Another action is in progress; try again".into());
         } else if self.queue(work) {
-            self.status = status;
+            self.set_status(status);
         }
     }
 
@@ -1273,9 +1428,11 @@ impl App {
                 self.link = Link::Up;
                 self.lists_due = true;
                 self.connected = true;
-                if self.status.starts_with("Disconnected") || self.status.starts_with("Connecting")
-                {
-                    self.status = "Connected".into();
+                if matches!(
+                    self.status_kind,
+                    StatusKind::Disconnected | StatusKind::Connecting
+                ) {
+                    self.set_status("Connected".into());
                 }
                 // Resume the wire from the last cursor, and refresh the page
                 // once per connection. Events arriving meanwhile are buffered
@@ -1284,7 +1441,7 @@ impl App {
             }
             Err(error) => {
                 self.link = Link::Down(Instant::now() + RECONNECT);
-                self.lost(format!("Disconnected: {error}; reconnecting…"));
+                self.lost(disconnected_status(error));
             }
         }
     }
@@ -1305,7 +1462,7 @@ impl App {
             }
             ActionEvent::Done(result) => {
                 self.action = None;
-                self.status = result.unwrap_or_else(|error| format!("Attach failed: {error}"));
+                self.set_status(result.unwrap_or_else(|error| format!("Attach failed: {error}")));
                 self.dirty = true;
                 None
             }
@@ -1323,7 +1480,7 @@ impl App {
                 match result {
                     Ok(page) => self.hydrated(before, page),
                     Err(error) => {
-                        self.lost(format!("Disconnected: transcript: {error}; reconnecting…"))
+                        self.lost(disconnected_status(format_args!("transcript: {error}")))
                     }
                 }
             }
@@ -1385,10 +1542,10 @@ impl App {
                         } else {
                             format!("; {n} queued message(s) returned to {name}'s draft")
                         };
-                        self.status = format!(
+                        self.set_status(format!(
                             "Interrupt sent to {name}{restored}; attach to {} proceeds once the turn settles",
                             self.agent_name(&pending.agent)
-                        );
+                        ));
                         self.dirty = true;
                     }
                     // The attach it ended may already have reported its outcome.
@@ -1411,19 +1568,23 @@ impl App {
                     StopMode::Park => "Park",
                     StopMode::Kill => "Kill",
                 };
-                self.status = match (mode, result) {
+                self.set_status(match (mode, result) {
                     (_, Err(error)) => format!("{verb} {name} refused: {error}"),
-                    (_, Ok(now)) if before.as_ref() == Some(&now) => format!(
-                        "{verb} {name} changed nothing: it is {}",
-                        lifecycle_name(&now)
-                    ),
-                    (StopMode::Park, Ok(Lifecycle::Parked { .. })) => format!("Parked {name}"),
-                    (StopMode::Kill, Ok(Lifecycle::Stopped(_))) => format!("Killed {name}"),
+                    (StopMode::Park, Ok(now @ Lifecycle::Parked { .. }))
+                        if before.as_ref() != Some(&now) =>
+                    {
+                        format!("Parked {name}")
+                    }
+                    (StopMode::Kill, Ok(now @ Lifecycle::Stopped(_)))
+                        if before.as_ref() != Some(&now) =>
+                    {
+                        format!("Killed {name}")
+                    }
                     (_, Ok(now)) => format!(
                         "{verb} {name} changed nothing: it is {}",
                         lifecycle_name(&now)
                     ),
-                };
+                });
                 self.dirty = true;
             }
             Completion::Resumed(results) => {
@@ -1436,7 +1597,7 @@ impl App {
                             .map(|e| format!("{}: {e}", self.agent_name(id)))
                     })
                     .collect();
-                self.status = match results.as_slice() {
+                self.set_status(match results.as_slice() {
                     [(id, Ok(()))] => format!("Resumed {}", self.agent_name(id)),
                     [(id, Err(error))] => {
                         format!("Resume {} refused: {error}", self.agent_name(id))
@@ -1450,34 +1611,40 @@ impl App {
                         results.len(),
                         failed.join("; ")
                     ),
-                };
+                });
                 self.dirty = true;
             }
             Completion::Commands { id, result } => {
-                let deferred = self
-                    .deferred_slash
-                    .take_if(|(deferred, ..)| deferred == &id);
+                let deferred = self.deferred_slash.take_if(|deferred| deferred.agent == id);
                 match result {
                     Ok(commands) => {
                         self.commands.insert(id.clone(), commands);
-                        if let Some((_, text, mode, revision)) = deferred {
+                        if let Some(PendingSubmit {
+                            text,
+                            mode,
+                            revision,
+                            ..
+                        }) = deferred
+                        {
                             let selected_draft = self.selected.as_ref() == Some(&id)
                                 && self.editor_agent.as_ref() == Some(&id);
                             if selected_draft && self.editor_revision == revision {
                                 self.submit_input(id, text, mode, revision);
-                            } else if self.status == SLASH_WAITING {
+                            } else if self.status_kind == StatusKind::SlashWaiting {
                                 // Keep an edited draft actionable, but clear a switched-away notice.
-                                self.status = if selected_draft {
-                                    "Slash commands loaded; press Enter to run"
-                                } else {
-                                    ""
-                                }
-                                .into();
+                                self.set_status(
+                                    if selected_draft {
+                                        "Slash commands loaded; press Enter to run"
+                                    } else {
+                                        ""
+                                    }
+                                    .into(),
+                                );
                             }
                         }
                     }
                     Err(error) if self.selected.as_ref() == Some(&id) => {
-                        self.status = format!("Slash commands unavailable: {error}");
+                        self.set_status(format!("Slash commands unavailable: {error}"));
                     }
                     Err(_) => {}
                 }
@@ -1509,7 +1676,9 @@ impl App {
                 result,
             } => {
                 self.mutation_pending = false;
-                if result.is_ok() {
+                if result.is_ok()
+                    && let Some(revision) = revision
+                {
                     self.clear_sent_draft(&id, revision);
                 }
                 let name = self.agent_name(&id);
@@ -1529,72 +1698,7 @@ impl App {
                 revision,
                 cycle,
                 result,
-            } => {
-                self.mutation_pending = false;
-                if cycle {
-                    self.apply_next_thinking(id, result);
-                    return;
-                }
-                self.picker_load = None;
-                if let Some((owner, text, mode, submitted)) = self.submit_after_picker.take() {
-                    if self.editor_agent.as_ref() == Some(&owner)
-                        && self.editor_revision == submitted
-                    {
-                        self.submit_input(owner, text, mode, submitted);
-                    }
-                    return;
-                }
-                if self.editor_revision != revision {
-                    // The draft moved on (e.g. arguments typed): no picker.
-                    self.status.clear();
-                    return;
-                }
-                match result {
-                    Ok(models) if self.selected.as_ref() == Some(&id) => {
-                        let count = match kind {
-                            PickerKind::Model => models.models.len(),
-                            PickerKind::Thinking => models.thinking_levels.len(),
-                        };
-                        if count == 0 {
-                            self.status = match kind {
-                                PickerKind::Model => "No models are configured in Pi".into(),
-                                PickerKind::Thinking => "No thinking levels are available".into(),
-                            };
-                        } else {
-                            let index = match kind {
-                                PickerKind::Model => models
-                                    .current_model
-                                    .as_deref()
-                                    .and_then(|current| {
-                                        models.models.iter().position(|model| {
-                                            format!("{}/{}", model.provider, model.id) == current
-                                        })
-                                    })
-                                    .unwrap_or(0),
-                                PickerKind::Thinking => models
-                                    .thinking
-                                    .as_deref()
-                                    .and_then(|current| {
-                                        models
-                                            .thinking_levels
-                                            .iter()
-                                            .position(|level| level == current)
-                                    })
-                                    .unwrap_or(0),
-                            };
-                            self.picker = Some(Picker {
-                                agent: id,
-                                kind,
-                                models,
-                                index,
-                                revision,
-                            });
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => self.report(Err(error)),
-                }
-            }
+            } => self.on_models(id, kind, revision, cycle, result),
             Completion::Controlled {
                 id,
                 action,
@@ -1647,9 +1751,57 @@ impl App {
                 }
                 Err(error) => {
                     self.action = None;
-                    self.status = format!("Attach failed: {error}");
+                    self.set_status(format!("Attach failed: {error}"));
                 }
             },
+        }
+    }
+
+    fn on_models(
+        &mut self,
+        id: AgentId,
+        kind: PickerKind,
+        revision: Option<u64>,
+        cycle: bool,
+        result: Result<ModelsResult, String>,
+    ) {
+        self.mutation_pending = false;
+        if cycle {
+            self.apply_next_thinking(id, result);
+            return;
+        }
+        self.picker_load = None;
+        if let Some(PendingSubmit {
+            agent: owner,
+            text,
+            mode,
+            revision: submitted,
+        }) = self.submit_after_picker.take()
+        {
+            if self.editor_agent.as_ref() == Some(&owner) && self.editor_revision == submitted {
+                self.submit_input(owner, text, mode, submitted);
+            }
+            return;
+        }
+        let Some(revision) = revision.filter(|revision| *revision == self.editor_revision) else {
+            // The draft moved on (e.g. arguments typed): no picker.
+            self.set_status(String::new());
+            return;
+        };
+        match result {
+            Ok(models) if self.selected.as_ref() == Some(&id) => {
+                let picker = Picker::new(id, kind, models, revision);
+                if picker.options.is_empty() {
+                    self.set_status(match kind {
+                        PickerKind::Model => "No models are configured in Pi".into(),
+                        PickerKind::Thinking => NO_THINKING_LEVELS.into(),
+                    });
+                } else {
+                    self.picker = Some(picker);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => self.report(Err(error)),
         }
     }
 
@@ -1755,9 +1907,9 @@ impl App {
         if key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some() {
             self.clear_leader();
         }
-        if self.kill_armed() {
+        if let StatusKind::ConfirmKill(id) = &self.status_kind {
             if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
-                let (id, _) = self.confirm_kill.take().expect("armed");
+                let id = id.clone();
                 let name = self.agent_name(&id);
                 let work = self.stop_work(id, StopMode::Kill);
                 self.queue_lifecycle(work, format!("Killing {name}…"));
@@ -1786,14 +1938,16 @@ impl App {
                         .filter(|a| a.id == id)
                         .any(|a| owners(&a)) =>
                 {
-                    self.status =
-                        format!("Nothing of yours is queued for {}", self.agent_name(&id));
+                    self.set_status(format!(
+                        "Nothing of yours is queued for {}",
+                        self.agent_name(&id)
+                    ));
                 }
                 Some(id) => {
                     let status = format!("Taking back {}'s queued messages…", self.agent_name(&id));
                     self.queue_lifecycle(Work::Dequeue(id), status);
                 }
-                None => self.status = "No focused agent".into(),
+                None => self.set_status("No focused agent".into()),
             }
             return None;
         }
@@ -1812,7 +1966,7 @@ impl App {
                 }
                 self.queue(Work::Interrupt(id));
             } else {
-                self.status = "No focused agent to interrupt".into();
+                self.set_status("No focused agent to interrupt".into());
             }
             return None;
         }
@@ -1865,14 +2019,11 @@ impl App {
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        let count = match picker.kind {
-            PickerKind::Model => picker.models.models.len(),
-            PickerKind::Thinking => picker.models.thinking_levels.len(),
-        };
+        let count = picker.options.len();
         match key.code {
             CrosstermKeyCode::Esc => {
                 self.picker = None;
-                self.status = "Picker closed; draft retained".into();
+                self.set_status("Picker closed; draft retained".into());
             }
             CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
                 picker.index = picker.index.saturating_sub(1);
@@ -1882,30 +2033,29 @@ impl App {
             }
             CrosstermKeyCode::Enter => {
                 let picker = self.picker.take().expect("picker open");
-                let (model, thinking, label) = match picker.kind {
+                let selected = &picker.options[picker.index];
+                let (model, thinking, status) = match picker.kind {
                     PickerKind::Model => {
-                        let selected = &picker.models.models[picker.index];
+                        let label = selected.detail.as_deref().unwrap_or_else(|| {
+                            selected.value.split_once('/').expect("provider/id").1
+                        });
                         (
-                            Some(format!("{}/{}", selected.provider, selected.id)),
+                            Some(selected.value.clone()),
                             None,
-                            selected.name.as_deref().unwrap_or(&selected.id).to_owned(),
+                            format!(
+                                "Switching model for {} to {label}…",
+                                self.agent_name(&picker.agent)
+                            ),
                         )
                     }
-                    PickerKind::Thinking => {
-                        let level = picker.models.thinking_levels[picker.index].clone();
-                        (None, Some(level.clone()), level)
-                    }
-                };
-                let status = match picker.kind {
-                    PickerKind::Model => {
+                    PickerKind::Thinking => (
+                        None,
+                        Some(selected.value.clone()),
                         format!(
-                            "Switching model for {} to {label}…",
-                            self.agent_name(&picker.agent)
-                        )
-                    }
-                    PickerKind::Thinking => format!(
-                        "Setting {} thinking to {label}…",
-                        self.agent_name(&picker.agent)
+                            "Setting {} thinking to {}…",
+                            self.agent_name(&picker.agent),
+                            selected.label
+                        ),
                     ),
                 };
                 self.queue_lifecycle(
@@ -1913,7 +2063,7 @@ impl App {
                         id: picker.agent,
                         model,
                         thinking,
-                        revision: picker.revision,
+                        revision: Some(picker.revision),
                     },
                     status,
                 );
@@ -1956,82 +2106,68 @@ impl App {
     }
 
     fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == CrosstermKeyCode::Char('r') {
-                self.resume_all();
-            } else {
-                self.status = "Unknown leader key".into();
-            }
+        // Any Control modifier is special; all other modifiers are ignored.
+        let trigger = (key.code, key.modifiers.contains(KeyModifiers::CONTROL));
+        let Some(binding) = LEADER.iter().find(|binding| binding.trigger == trigger) else {
+            self.set_status(UNKNOWN_LEADER_KEY.into());
             return None;
-        }
-        let selected = self.selected.clone();
-        match (key.code, selected) {
-            (CrosstermKeyCode::Char('s' | 'x' | 'R'), None) => {
-                self.status = "No agent selected".into();
-                return None;
+        };
+        match (binding.action, self.selected.clone()) {
+            (
+                LeaderAction::Attach
+                | LeaderAction::Park
+                | LeaderAction::Kill
+                | LeaderAction::Resume,
+                None,
+            ) => {
+                self.set_status("No agent selected".into());
+                None
             }
-            (CrosstermKeyCode::Char('s'), Some(id)) => {
+            (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
+            (LeaderAction::Park, Some(id)) => {
                 let status = format!("Parking {}…", self.agent_name(&id));
                 let work = self.stop_work(id, StopMode::Park);
                 self.queue_lifecycle(work, status);
-                return None;
+                None
             }
-            (CrosstermKeyCode::Char('x'), Some(id)) => {
-                self.status = format!(
+            (LeaderAction::Kill, Some(id)) => {
+                let prompt = format!(
                     "Kill {}? It ends the process now. y confirms; any other key cancels",
                     self.agent_name(&id)
                 );
-                self.confirm_kill = Some((id, self.status.clone()));
-                return None;
+                self.set_status_kind(StatusKind::ConfirmKill(id), prompt);
+                None
             }
-            (CrosstermKeyCode::Char('R'), Some(id)) => {
+            (LeaderAction::Resume, Some(id)) => {
                 let status = format!("Resuming {}…", self.agent_name(&id));
                 self.queue_lifecycle(Work::Resume(vec![id]), status);
-                return None;
+                None
             }
-            _ => {}
-        }
-        match key.code {
-            CrosstermKeyCode::Char('a') => {
-                self.selected.clone().map(HostAction::Attach).or_else(|| {
-                    self.status = "No agent selected".into();
-                    None
-                })
-            }
-            CrosstermKeyCode::Char('r') => {
+            (LeaderAction::Inbox, _) => {
                 if self.focus != Focus::Inbox {
                     self.open_inbox();
                 }
                 None
             }
-            CrosstermKeyCode::Char('?') => {
+            (LeaderAction::ResumeAll, _) => {
+                self.resume_all();
+                None
+            }
+            (LeaderAction::Help, _) => {
                 self.help = true;
                 None
             }
-            _ => {
-                self.status = "Unknown leader key".into();
-                None
-            }
         }
     }
 
-    /// Whether a kill still waits for `y`. Any other status message
-    /// replaced the prompt, so the owner no longer sees it: disarm.
-    fn kill_armed(&mut self) -> bool {
-        match &self.confirm_kill {
-            Some((_, prompt)) if *prompt == self.status => true,
-            Some(_) => {
-                self.confirm_kill = None;
-                false
-            }
-            None => false,
-        }
+    /// Whether the visible footer is still the kill confirmation.
+    fn kill_armed(&self) -> bool {
+        matches!(self.status_kind, StatusKind::ConfirmKill(_))
     }
 
     fn cancel_kill(&mut self) {
-        if self.kill_armed() {
-            let (id, _) = self.confirm_kill.take().expect("armed");
-            self.status = format!("Kill {} cancelled", self.agent_name(&id));
+        if let StatusKind::ConfirmKill(id) = &self.status_kind {
+            self.set_status(format!("Kill {} cancelled", self.agent_name(id)));
             self.dirty = true;
         }
     }
@@ -2049,7 +2185,7 @@ impl App {
     fn resume_all(&mut self) {
         let ids = resume_all_order(&self.agents);
         if ids.is_empty() {
-            self.status = "No interrupted agents to resume".into();
+            self.set_status("No interrupted agents to resume".into());
             return;
         }
         let status = format!("Resuming {} interrupted agent(s)…", ids.len());
@@ -2075,8 +2211,8 @@ impl App {
             }
             CrosstermKeyCode::Char('h') | CrosstermKeyCode::Left => self.fold_tree_row(true),
             CrosstermKeyCode::Char('l') | CrosstermKeyCode::Right => self.fold_tree_row(false),
-            CrosstermKeyCode::PageUp => self.move_tree(-10),
-            CrosstermKeyCode::PageDown => self.move_tree(10),
+            CrosstermKeyCode::PageUp => self.move_tree(-(PAGE_ROWS as isize)),
+            CrosstermKeyCode::PageDown => self.move_tree(PAGE_ROWS as isize),
             CrosstermKeyCode::Char('g') => self.focus_director(),
             _ => {}
         }
@@ -2089,14 +2225,22 @@ impl App {
                 self.transcript.scroll = self.transcript.scroll.saturating_add(1)
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
-            CrosstermKeyCode::PageDown => self.transcript.scroll += 10,
-            CrosstermKeyCode::PageUp => self.scroll_up(10),
+            CrosstermKeyCode::PageDown => self.transcript.scroll += PAGE_ROWS,
+            CrosstermKeyCode::PageUp => self.scroll_up(PAGE_ROWS),
             CrosstermKeyCode::Char('.') => {
-                let h = self.transcript_inner.height.saturating_sub(2) as usize;
+                let h = self
+                    .transcript_inner
+                    .height
+                    .saturating_sub(TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS)
+                    as usize;
                 self.transcript.focus_step(true, h);
             }
             CrosstermKeyCode::Char(',') => {
-                let h = self.transcript_inner.height.saturating_sub(2) as usize;
+                let h = self
+                    .transcript_inner
+                    .height
+                    .saturating_sub(TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS)
+                    as usize;
                 self.transcript.focus_step(false, h);
             }
             CrosstermKeyCode::Enter => self.transcript.toggle_focused(),
@@ -2120,15 +2264,18 @@ impl App {
             return None;
         }
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
-        if self.status == PATH_CHOICE || self.status == PATH_WAITING {
-            self.status.clear();
+        if matches!(
+            self.status_kind,
+            StatusKind::PathChoice | StatusKind::PathWaiting
+        ) {
+            self.set_status(String::new());
         }
         if plain && let Some((token, query, state)) = self.at_matches() {
             let matches = match state {
                 AtState::Ready(matches) if !matches.is_empty() => matches,
                 // Nothing to choose yet: Enter sends the text as typed.
                 _ if event.code == CrosstermKeyCode::Tab => {
-                    self.status = PATH_WAITING.into();
+                    self.set_status_kind(StatusKind::PathWaiting, PATH_WAITING.into());
                     return None;
                 }
                 _ => Vec::new(),
@@ -2140,12 +2287,12 @@ impl App {
                     return None;
                 }
                 CrosstermKeyCode::Up if count > 0 => {
-                    self.slash_index = self.slash_index.min(count - 1).saturating_sub(1);
+                    self.slash_index = step_popup(self.slash_index, count, true);
                     self.slash_chosen = true;
                     return None;
                 }
                 CrosstermKeyCode::Down if count > 0 => {
-                    self.slash_index = (self.slash_index + 1).min(count - 1);
+                    self.slash_index = step_popup(self.slash_index, count, false);
                     self.slash_chosen = true;
                     return None;
                 }
@@ -2161,12 +2308,12 @@ impl App {
         if plain && let Some(count) = self.slash_matches().map(|m| m.len()).filter(|&n| n > 0) {
             match event.code {
                 CrosstermKeyCode::Up => {
-                    self.slash_index = self.slash_index.min(count - 1).saturating_sub(1);
+                    self.slash_index = step_popup(self.slash_index, count, true);
                     self.slash_chosen = true;
                     return None;
                 }
                 CrosstermKeyCode::Down => {
-                    self.slash_index = (self.slash_index + 1).min(count - 1);
+                    self.slash_index = step_popup(self.slash_index, count, false);
                     self.slash_chosen = true;
                     return None;
                 }
@@ -2201,7 +2348,7 @@ impl App {
                 // `/model ` or `/thinking `: open the picker as soon as the
                 // space is typed; esc keeps the draft for typed arguments.
                 if text.strip_suffix(' ') == Some(before.as_str())
-                    && self.editor.mode() == demi_editor::Mode::Insert
+                    && self.editor.is_inserting()
                     && let Some(name) = text.strip_prefix('/').and_then(|t| t.strip_suffix(' '))
                     && !name.contains(char::is_whitespace)
                     && let Some(command) = self
@@ -2225,7 +2372,7 @@ impl App {
         match outcome {
             Outcome::Submit(kind) => {
                 let Some(id) = self.selected.clone() else {
-                    self.status = "No focused agent".into();
+                    self.set_status("No focused agent".into());
                     return None;
                 };
                 let mode = match kind {
@@ -2234,11 +2381,16 @@ impl App {
                 };
                 let text = self.editor.text();
                 if text.trim().is_empty() {
-                    self.status = "Message is empty".into();
+                    self.set_status("Message is empty".into());
                 } else if self.picker_load.is_some() && self.mutation_pending {
                     // Typed straight through `/thinking high`: run it once the
                     // picker's load returns, rather than refusing it.
-                    self.submit_after_picker = Some((id, text, mode, self.editor_revision));
+                    self.submit_after_picker = Some(PendingSubmit {
+                        agent: id,
+                        text,
+                        mode,
+                        revision: self.editor_revision,
+                    });
                 } else {
                     self.submit_input(id, text, mode, self.editor_revision);
                 }
@@ -2252,13 +2404,10 @@ impl App {
                         self.editor.set_text(&text);
                         self.editor_revision += 1;
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => self.set_status(error),
                 }
             }
-            Outcome::Yank(text) => match self.clipboard.set_text(text) {
-                Ok(()) => self.status = "Copied to clipboard".into(),
-                Err(error) => self.status = format!("Clipboard unavailable: {error}"),
-            },
+            Outcome::Yank(text) => self.yank(text),
             Outcome::Handled => {}
             Outcome::Ignored => {
                 self.shared_key(event);
@@ -2276,12 +2425,12 @@ impl App {
             return false;
         }
         let Some(id) = self.selected.clone() else {
-            self.status = "No focused agent".into();
+            self.set_status("No focused agent".into());
             return true;
         };
         let Some(commands) = self.commands.get(&id) else {
             self.commands_due = true;
-            self.status = "Loading slash commands…".into();
+            self.set_status(SLASH_LOADING.into());
             self.dirty = true;
             return true;
         };
@@ -2289,9 +2438,9 @@ impl App {
             .iter()
             .any(|command| command.name.starts_with(body))
         {
-            self.status = format!("No slash command starts with /{body}");
+            self.set_status(format!("No slash command starts with /{body}"));
         } else if self.accept_slash_match(true) {
-            self.status = format!("Completed {}", self.editor.text());
+            self.set_status(format!("Completed {}", self.editor.text()));
         }
         self.dirty = true;
         true
@@ -2299,7 +2448,7 @@ impl App {
 
     fn submit_input(&mut self, id: AgentId, text: String, mode: SendMode, revision: u64) {
         if text.trim_start().starts_with('!') {
-            self.status = "Pi shell commands are attach-only; use `space a`".into();
+            self.set_status("Pi shell commands are attach-only; use `space a`".into());
             self.dirty = true;
             return;
         }
@@ -2312,9 +2461,14 @@ impl App {
         }
         self.history_pos = None;
         if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
-            self.deferred_slash = Some((id, text, mode, revision));
+            self.deferred_slash = Some(PendingSubmit {
+                agent: id,
+                text,
+                mode,
+                revision,
+            });
             self.commands_due = true;
-            self.status = SLASH_WAITING.into();
+            self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
             self.dirty = true;
             return;
         }
@@ -2357,10 +2511,10 @@ impl App {
                 });
             }
             CommandAction::AttachOnly => {
-                self.status = format!(
+                self.set_status(format!(
                     "Pi command `/{}` needs Pi's TUI; attach with `space a`",
                     command.name
-                );
+                ));
                 self.dirty = true;
             }
             CommandAction::Compact => {
@@ -2379,7 +2533,7 @@ impl App {
                     Work::Models {
                         id,
                         kind: PickerKind::Model,
-                        revision,
+                        revision: Some(revision),
                         cycle: false,
                     },
                     format!("Loading models for {name}…"),
@@ -2390,7 +2544,7 @@ impl App {
                     id,
                     model: Some(arguments.to_owned()),
                     thinking: None,
-                    revision,
+                    revision: Some(revision),
                 },
                 format!("Switching {name}'s model…"),
             ),
@@ -2399,7 +2553,7 @@ impl App {
                     Work::Models {
                         id,
                         kind: PickerKind::Thinking,
-                        revision,
+                        revision: Some(revision),
                         cycle: false,
                     },
                     format!("Loading thinking levels for {name}…"),
@@ -2410,7 +2564,7 @@ impl App {
                     id,
                     model: None,
                     thinking: Some(arguments.to_owned()),
-                    revision,
+                    revision: Some(revision),
                 },
                 format!("Changing {name}'s thinking level…"),
             ),
@@ -2440,7 +2594,7 @@ impl App {
                     },
                     CommandAction::Copy if arguments.is_empty() => AgentControl::CopyAssistantText,
                     _ => {
-                        self.status = format!("`/{}` takes no arguments", command.name);
+                        self.set_status(format!("`/{}` takes no arguments", command.name));
                         self.dirty = true;
                         return;
                     }
@@ -2513,7 +2667,7 @@ impl App {
             && kind == MouseEventKind::ScrollDown
             && self.inbox_list_rect.contains(Position::new(x, y))
         {
-            self.inbox_scroll = self.inbox_scroll.saturating_add(3);
+            self.inbox_scroll = self.inbox_scroll.saturating_add(WHEEL_ROWS);
             self.inbox_free_scroll = true;
             self.dirty = true;
             return;
@@ -2522,7 +2676,7 @@ impl App {
             && kind == MouseEventKind::ScrollUp
             && self.inbox_list_rect.contains(Position::new(x, y))
         {
-            self.inbox_scroll = self.inbox_scroll.saturating_sub(3);
+            self.inbox_scroll = self.inbox_scroll.saturating_sub(WHEEL_ROWS);
             self.inbox_free_scroll = true;
             self.dirty = true;
             return;
@@ -2593,18 +2747,18 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown if self.tree_rect.contains(Position::new(x, y)) => {
-                self.tree_scroll = self.tree_scroll.saturating_add(3);
+                self.tree_scroll = self.tree_scroll.saturating_add(WHEEL_ROWS);
                 self.tree_free_scroll = true;
             }
             MouseEventKind::ScrollUp if self.tree_rect.contains(Position::new(x, y)) => {
-                self.tree_scroll = self.tree_scroll.saturating_sub(3);
+                self.tree_scroll = self.tree_scroll.saturating_sub(WHEEL_ROWS);
                 self.tree_free_scroll = true;
             }
             MouseEventKind::ScrollDown if self.transcript_visible(x, y) => {
-                self.transcript.scroll += 3;
+                self.transcript.scroll += WHEEL_ROWS;
             }
             MouseEventKind::ScrollUp if self.transcript_visible(x, y) => {
-                self.scroll_up(3);
+                self.scroll_up(WHEEL_ROWS);
             }
             _ => {}
         }
@@ -2667,7 +2821,7 @@ impl App {
     fn scroll_up(&mut self, rows: usize) {
         if self.transcript.scroll == 0 && self.older.is_some() {
             self.older_due = true;
-            self.status = "Loading older history…".into();
+            self.set_status("Loading older history…".into());
         }
         self.transcript.scroll = self.transcript.scroll.saturating_sub(rows);
     }
@@ -2693,7 +2847,7 @@ impl App {
     /// Normal or Select mode is put back in Insert, as Helix's `i` would.
     fn focus_input(&mut self) {
         self.focus = Focus::Input;
-        if self.editor.mode() != demi_editor::Mode::Insert
+        if !self.editor.is_inserting()
             && let Some(key) = editor_key(KeyEvent::new(
                 CrosstermKeyCode::Char('i'),
                 KeyModifiers::NONE,
@@ -2707,7 +2861,7 @@ impl App {
     /// while a recalled entry is unedited, Up/Down step through the rest and
     /// Down past the newest clears the input. Otherwise the keys edit.
     fn recall_history(&mut self, older: bool) -> bool {
-        if self.editor.mode() != demi_editor::Mode::Insert {
+        if !self.editor.is_inserting() {
             return false;
         }
         let Some(id) = self.selected.clone() else {
@@ -2740,7 +2894,7 @@ impl App {
     /// Shift+tab, as in Pi: move the selected agent to its next thinking level.
     fn cycle_thinking(&mut self) {
         let Some(id) = self.selected.clone() else {
-            self.status = "No agent selected".into();
+            self.set_status("No agent selected".into());
             return;
         };
         let status = format!("Cycling {}'s thinking level…", self.agent_name(&id));
@@ -2748,7 +2902,7 @@ impl App {
             Work::Models {
                 id,
                 kind: PickerKind::Thinking,
-                revision: NO_DRAFT,
+                revision: None,
                 cycle: true,
             },
             status,
@@ -2762,7 +2916,7 @@ impl App {
         };
         let levels = &models.thinking_levels;
         if levels.is_empty() {
-            self.status = "No thinking levels are available".into();
+            self.set_status(NO_THINKING_LEVELS.into());
             return;
         }
         let next = models
@@ -2777,7 +2931,7 @@ impl App {
                 id,
                 model: None,
                 thinking: Some(level),
-                revision: NO_DRAFT,
+                revision: None,
             },
             status,
         );
@@ -2787,7 +2941,7 @@ impl App {
     /// when the draft is not a bare command name or the catalog is unloaded.
     /// An exact name comes first; the rest keep the catalog's order.
     fn slash_matches(&self) -> Option<Vec<&AgentCommand>> {
-        if self.focus != Focus::Input || self.editor.mode() != demi_editor::Mode::Insert {
+        if self.focus != Focus::Input || !self.editor.is_inserting() {
             return None;
         }
         let text = self.editor.text();
@@ -2832,10 +2986,10 @@ impl App {
                 prefix.truncate(shared);
             }
             if !extend || prefix.len() <= body.len() {
-                self.status = format!(
+                self.set_status(format!(
                     "{} commands start with /{body}; choose with ↑/↓",
                     matches.len()
-                );
+                ));
                 return false;
             }
             prefix
@@ -2854,7 +3008,7 @@ impl App {
     /// the input, not a slash command, and not closed with Esc since.
     fn at_query(&self) -> Option<(AtToken, Query)> {
         if self.focus != Focus::Input
-            || self.editor.mode() != demi_editor::Mode::Insert
+            || !self.editor.is_inserting()
             || self.at_dismissed.as_ref() == Some(&(self.selected.clone(), self.editor_revision))
         {
             return None;
@@ -2870,7 +3024,7 @@ impl App {
             .filter(|_| agent.role == Role::Director);
         let cwd = launch.unwrap_or(&agent.cwd);
         let text = self.editor.text();
-        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+        if is_slash_command_prefix(&text) {
             return None;
         }
         // A recalled message is resent as it was until the owner edits it.
@@ -2940,7 +3094,7 @@ impl App {
     /// candidates waits for a choice instead of guessing.
     fn accept_path(&mut self, token: AtToken, query: Query, matches: Vec<Entry>) {
         if matches.len() > 1 && !self.slash_chosen && query.needle.is_empty() {
-            self.status = PATH_CHOICE.into();
+            self.set_status_kind(StatusKind::PathChoice, PATH_CHOICE.into());
             return;
         }
         let entry = &matches[self.slash_index.min(matches.len() - 1)];
@@ -3096,37 +3250,56 @@ impl App {
             return;
         }
         if self.narrow && !self.inbox_detail_open {
-            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Left)
-                || key.code == CrosstermKeyCode::Char('k')
-                || key.code == CrosstermKeyCode::Up
-            {
+            self.inbox_list_key(key);
+        } else {
+            self.inbox_detail_key(key, worker);
+        }
+    }
+
+    /// Request navigation and host keys, only after the caller's precedence
+    /// checks preserve the text editor's handling of Esc and ?.
+    fn inbox_common_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            CrosstermKeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.change_request(-1);
-                return;
             }
-            if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Right)
-                || key.code == CrosstermKeyCode::Char('j')
-                || key.code == CrosstermKeyCode::Down
-            {
+            CrosstermKeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.change_request(1);
-                return;
             }
-            match key.code {
-                CrosstermKeyCode::Enter if !self.requests.is_empty() => {
-                    self.inbox_detail_open = true;
+            CrosstermKeyCode::Esc => {
+                if self.narrow && self.inbox_detail_open {
+                    self.inbox_detail_open = false;
+                } else {
+                    self.focus = self.prior_focus;
                 }
-                CrosstermKeyCode::Esc => self.focus = self.prior_focus,
-                CrosstermKeyCode::Char('?') => self.help = true,
-                _ => {}
             }
+            CrosstermKeyCode::Char('?') => self.help = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn inbox_list_key(&mut self, key: KeyEvent) {
+        if self.inbox_common_key(key) {
             return;
         }
+        match key.code {
+            CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.change_request(-1),
+            CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.change_request(1),
+            CrosstermKeyCode::Enter if !self.requests.is_empty() => {
+                self.inbox_detail_open = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn inbox_detail_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
         if self.narrow
             && self.inbox_detail_open
             && key.code == CrosstermKeyCode::Esc
-            && (!self.inbox_editor_active()
-                || self.inbox_editor.mode() != demi_editor::Mode::Insert)
+            && (!self.inbox_editor_active() || !self.inbox_editor.is_inserting())
         {
-            self.inbox_detail_open = false;
+            self.inbox_common_key(key);
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x')
@@ -3143,15 +3316,16 @@ impl App {
             return;
         }
         let text_form = self.inbox_editor_active();
-        if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Left)
-            || (!text_form && key.code == CrosstermKeyCode::Char('['))
+        if matches!(key.code, CrosstermKeyCode::Left | CrosstermKeyCode::Right)
+            && self.inbox_common_key(key)
         {
+            return;
+        }
+        if !text_form && key.code == CrosstermKeyCode::Char('[') {
             self.change_request(-1);
             return;
         }
-        if (key.modifiers.contains(KeyModifiers::ALT) && key.code == CrosstermKeyCode::Right)
-            || (!text_form && key.code == CrosstermKeyCode::Char(']'))
-        {
+        if !text_form && key.code == CrosstermKeyCode::Char(']') {
             self.change_request(1);
             return;
         }
@@ -3159,11 +3333,7 @@ impl App {
             return;
         }
         let Some(form) = self.selected_form() else {
-            match key.code {
-                CrosstermKeyCode::Esc => self.focus = self.prior_focus,
-                CrosstermKeyCode::Char('?') => self.help = true,
-                _ => {}
-            }
+            self.inbox_common_key(key);
             return;
         };
 
@@ -3193,13 +3363,10 @@ impl App {
                             self.inbox_editor.set_text(&text);
                             self.inbox_revision += 1;
                         }
-                        Err(error) => self.status = error,
+                        Err(error) => self.set_status(error),
                     }
                 }
-                Outcome::Yank(text) => match self.clipboard.set_text(text) {
-                    Ok(()) => self.status = "Copied to clipboard".into(),
-                    Err(error) => self.status = format!("Clipboard unavailable: {error}"),
-                },
+                Outcome::Yank(text) => self.yank(text),
                 Outcome::Handled => {}
                 Outcome::Ignored => {
                     self.shared_key(key);
@@ -3209,10 +3376,6 @@ impl App {
         }
 
         match key.code {
-            CrosstermKeyCode::Esc if self.narrow && self.inbox_detail_open => {
-                self.inbox_detail_open = false;
-            }
-            CrosstermKeyCode::Esc => self.focus = self.prior_focus,
             CrosstermKeyCode::Char('x') => self.answer_inbox(true),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
                 if !form.choices.is_empty() {
@@ -3233,9 +3396,10 @@ impl App {
                 self.choice_index = 1;
                 self.answer_inbox(false);
             }
-            CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Enter => self.answer_inbox(false),
-            _ => {}
+            _ => {
+                self.inbox_common_key(key);
+            }
         }
     }
 
@@ -3244,11 +3408,11 @@ impl App {
             return;
         };
         let Some(form) = self.selected_form() else {
-            self.status = "This request kind is not supported here; cancel with x".into();
+            self.set_status("This request kind is not supported here; cancel with x".into());
             return;
         };
         if !cancel && !form.is_text && form.choices.is_empty() {
-            self.status = "This request kind is not supported here; cancel with x".into();
+            self.set_status("This request kind is not supported here; cancel with x".into());
             return;
         }
         let answer = if form.is_text {
@@ -3268,7 +3432,7 @@ impl App {
                     revision: self.inbox_revision,
                 });
             }
-            Err(error) => self.status = format!("Cannot encode inbox response: {error}"),
+            Err(error) => self.set_status(format!("Cannot encode inbox response: {error}")),
         }
     }
 
@@ -3382,12 +3546,12 @@ impl App {
     }
 
     fn report(&mut self, result: Result<String, String>) {
-        self.status = match result {
+        self.set_status(match result {
             Ok(message) => message,
             Err(error) => {
                 format!("Error: {error}. Not retried; draft retained; verify before resending.")
             }
-        };
+        });
         self.dirty = true;
     }
 
@@ -3395,18 +3559,17 @@ impl App {
         let area = frame.area();
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
-        let narrow = area.width < 92;
+        let narrow = area.width < NARROW_LAYOUT_BREAKPOINT;
         self.narrow = narrow;
         self.transcript_hidden = false;
         self.frame_images.clear();
         self.frame_live = None;
         self.tree_rect = Rect::default();
         self.inbox_list_rect = Rect::default();
-        self.inbox_detail_rect = Rect::default();
         let (tree_area, right_area) = if narrow {
             (Rect::default(), body)
         } else {
-            let split = (area.width / 3).clamp(25, 42);
+            let split = (area.width / 3).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH);
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(split), Constraint::Min(1)])
@@ -3421,18 +3584,13 @@ impl App {
         // The throbber and the inbox glyph lead the footer at every width.
         let mut lead = Vec::new();
         if let Some(glyph) = self.spinner_glyph() {
-            lead.push(Span::styled(
-                format!("{glyph} "),
-                Style::default().fg(Color::Cyan),
-            ));
+            lead.push(Span::styled(format!("{glyph} "), theme::ACCENT));
         }
         lead.push(Span::styled("✉", self.mail_style()));
         let mut footer_line = self.status.clone();
         let typing = match self.focus {
-            Focus::Input => self.editor.mode() == demi_editor::Mode::Insert,
-            Focus::Inbox => {
-                self.inbox_editor_active() && self.inbox_editor.mode() == demi_editor::Mode::Insert
-            }
+            Focus::Input => self.editor.is_inserting(),
+            Focus::Inbox => self.inbox_editor_active() && self.inbox_editor.is_inserting(),
             _ => false,
         };
         // Hints follow the status; with no status they lead, without a
@@ -3453,7 +3611,7 @@ impl App {
         if !footer_line.is_empty() {
             footer_line.insert(0, ' ');
         }
-        lead.push(Span::styled(footer_line, MUTED));
+        lead.push(Span::styled(footer_line, theme::MUTED));
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         if self.help {
             self.help_scroll = draw_help(frame, area, self.help_scroll);
@@ -3470,9 +3628,9 @@ impl App {
             .title(format!(" Agents · inbox {} ", self.requests.len()))
             .borders(Borders::ALL)
             .border_style(if self.focus == Focus::Tree {
-                Style::default().fg(Color::Cyan)
+                theme::ACCENT
             } else {
-                MUTED
+                theme::MUTED
             });
         let inner = block.inner(area);
         let rows: Vec<_> = self.visible_agents().into_iter().cloned().collect();
@@ -3482,11 +3640,7 @@ impl App {
             && let Some(selected) = self.selected.as_ref()
             && let Some(index) = rows.iter().position(|a| &a.id == selected)
         {
-            if index < self.tree_scroll {
-                self.tree_scroll = index;
-            } else if index >= self.tree_scroll.saturating_add(inner.height as usize) {
-                self.tree_scroll = index + 1 - inner.height as usize;
-            }
+            scroll_into_view(&mut self.tree_scroll, index, inner.height as usize);
         }
         let items: Vec<ListItem<'static>> = rows
             .iter()
@@ -3558,68 +3712,87 @@ impl App {
             self.slash_popup = None;
             return;
         };
-        let editor_height = EditorView {
+        let input_styles = editor_styles(input_border(self.focus, &self.editor));
+        // All vertical slices share the pane width, so set the viewport before
+        // constructing the one view used for both sizing and rendering.
+        self.editor
+            .set_viewport_width(EditorView::content_width(area.width));
+        let editor_view = EditorView {
             editor: &self.editor,
-            border: input_border(self.focus, &self.editor),
-        }
-        .desired_height(area.width, 5)
-        .min(area.height.saturating_sub(4).max(3));
+            styles: input_styles,
+        };
+        let editor_height = editor_view
+            .desired_height(area.width, EDITOR_MAX_CONTENT_ROWS)
+            .min(
+                area.height
+                    .saturating_sub(AGENT_LAYOUT_BASE_HEIGHT)
+                    .max(EDITOR_MIN_HEIGHT),
+            );
         let (above, below) = around_input(&agent);
         // Header, a minimal transcript and the input come first; the extras
         // share what is left, so a short pane never squeezes the input.
-        let budget = area.height.saturating_sub(4 + editor_height);
+        let budget = area
+            .height
+            .saturating_sub(AGENT_LAYOUT_BASE_HEIGHT + editor_height);
         let below_height = (below.len() as u16).min((budget / 3).max(budget.min(1)));
         let above_height = (above.len() as u16).min(budget - below_height);
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2),
+                Constraint::Length(AGENT_HEADER_HEIGHT),
                 Constraint::Min(2),
                 Constraint::Length(above_height),
                 Constraint::Length(editor_height),
                 Constraint::Length(below_height),
             ])
             .split(area);
+        let &[
+            header_area,
+            transcript_area,
+            above_area,
+            input_area,
+            below_area,
+        ] = parts.as_ref()
+        else {
+            unreachable!("agent layout has five vertical areas");
+        };
+
+        // Draw the editor before mutably borrowing App for its other panes;
+        // the split areas do not overlap, and overlays are still drawn after it.
+        self.input_rect = input_area;
+        let cursor = editor_view.render_with_cursor(input_area, frame.buffer_mut());
         if self.focus == Focus::Inbox {
             // The inbox takes the main panel; the agent input remains visible
             // below it as another independently focusable pane.
             self.transcript_hidden = true;
             self.transcript_inner = Rect::default();
             self.slash_popup = None;
-            self.draw_inbox(frame, parts[0].union(parts[1]).union(parts[2]));
+            self.draw_inbox(frame, header_area.union(transcript_area).union(above_area));
         } else if self.narrow && self.focus == Focus::Tree {
             // The tree takes the header's and the transcript's rows; the
             // input stays below it.
-            let main = parts[0].union(parts[1]);
+            let main = header_area.union(transcript_area);
             self.tree_rect = main;
             self.transcript_hidden = true;
             self.draw_tree(frame, main);
         } else {
-            self.draw_agent_header(frame, parts[0], &agent);
-            self.draw_transcript(frame, parts[1]);
+            self.draw_agent_header(frame, header_area, &agent);
+            self.draw_transcript(frame, transcript_area);
         }
         if self.focus != Focus::Inbox {
             // Like Pi: widgets and the queue sit above the input, the newest
             // queued message nearest it; status entries and lower widgets below.
             let skip = above.len().saturating_sub(above_height as usize);
-            frame.render_widget(Paragraph::new(above[skip..].to_vec()), parts[2]);
-            frame.render_widget(Paragraph::new(below), parts[4]);
+            frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
+            frame.render_widget(Paragraph::new(below), below_area);
         }
-        let parts = [parts[0], parts[1], parts[3]];
-        self.input_rect = parts[2];
-        self.editor
-            .set_viewport_width(parts[2].width.saturating_sub(3) as usize);
-        let view = EditorView {
-            editor: &self.editor,
-            border: input_border(self.focus, &self.editor),
-        };
-        if let Some(cursor) = view.render_with_cursor(parts[2], frame.buffer_mut())
+        if let Some(cursor) = cursor
             && self.focus == Focus::Input
         {
             frame.set_cursor_position(cursor);
         }
         if self.focus == Focus::Input {
-            self.draw_slash_popup(frame, parts[2]);
+            self.draw_slash_popup(frame, input_area);
         } else {
             self.slash_popup = None;
         }
@@ -3629,96 +3802,49 @@ impl App {
     /// just above the input.
     fn draw_slash_popup(&mut self, frame: &mut ratatui::Frame<'_>, input: Rect) {
         self.slash_popup = None;
-        let mut first = 0;
         let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
-        let lines: Vec<Line<'static>> = if let Some((_, query, state)) = self.at_matches() {
+        let rows = if let Some((_, query, state)) = self.at_matches() {
             title = " Files · ↑/↓ choose · tab/enter insert · esc close ";
             match state {
-                AtState::Loading => vec![Line::from("  Listing files…")],
-                AtState::Failed(error) => vec![Line::from(format!("  {error}"))],
+                AtState::Loading => (0, vec![Line::from("  Listing files…")]),
+                AtState::Failed(error) => (0, vec![Line::from(format!("  {error}"))]),
                 AtState::Ready(matches) if matches.is_empty() => {
-                    vec![Line::from("  no matching path")]
+                    (0, vec![Line::from("  no matching path")])
                 }
-                AtState::Ready(matches) => {
-                    let index = self.slash_index.min(matches.len() - 1);
-                    first = index.saturating_sub(SLASH_ROWS - 1);
-                    matches
-                        .iter()
-                        .enumerate()
-                        .skip(first)
-                        .take(SLASH_ROWS)
-                        .map(|(row, entry)| {
-                            let style = if entry.dir {
-                                Style::default().fg(Color::Cyan)
-                            } else {
-                                Style::default()
-                            };
-                            let line = Line::from(Span::styled(
-                                format!(" {}{} ", query.prefix, entry.path),
-                                style,
-                            ));
-                            if row == index {
-                                line.style(Style::default().add_modifier(Modifier::REVERSED))
-                            } else {
-                                line
-                            }
-                        })
-                        .collect()
-                }
+                AtState::Ready(matches) => popup_rows(&matches, self.slash_index, |entry| {
+                    let style = if entry.is_dir() {
+                        theme::ACCENT
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(
+                        format!(" {}{} ", query.prefix, entry.path),
+                        style,
+                    ))
+                }),
             }
         } else {
             match self.slash_matches() {
-                Some(matches) if matches.is_empty() => vec![Line::from("  no matching command")],
-                Some(matches) => {
-                    let index = self.slash_index.min(matches.len() - 1);
-                    let start = index.saturating_sub(SLASH_ROWS - 1);
-                    first = start;
-                    matches
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(SLASH_ROWS)
-                        .map(|(row, command)| {
-                            let description = command.description.as_deref().unwrap_or("");
-                            let line = Line::from(vec![
-                                Span::styled(
-                                    format!(" /{} ", command.name),
-                                    Style::default().fg(Color::Cyan),
-                                ),
-                                Span::styled(format!(" {description}"), MUTED),
-                            ]);
-                            if row == index {
-                                line.style(Style::default().add_modifier(Modifier::REVERSED))
-                            } else {
-                                line
-                            }
-                        })
-                        .collect()
+                Some(matches) if matches.is_empty() => {
+                    (0, vec![Line::from("  no matching command")])
                 }
+                Some(matches) => popup_rows(&matches, self.slash_index, |command| {
+                    let description = command.description.as_deref().unwrap_or("");
+                    Line::from(vec![
+                        Span::styled(format!(" /{} ", command.name), theme::ACCENT),
+                        Span::styled(format!(" {description}"), theme::MUTED),
+                    ])
+                }),
                 None if self.focus == Focus::Input
-                    && self.editor.mode() == demi_editor::Mode::Insert
-                    && self.editor.text().starts_with('/')
-                    && !self.editor.text().contains(char::is_whitespace) =>
+                    && self.editor.is_inserting()
+                    && is_slash_command_prefix(&self.editor.text()) =>
                 {
-                    vec![Line::from("  Loading slash commands…")]
+                    (0, vec![Line::from(format!("  {SLASH_LOADING}"))])
                 }
                 None => return,
             }
         };
-        // Cover only the transcript, never the agent header above it.
-        let room = input.y.saturating_sub(self.transcript_inner.y);
-        let height = (lines.len() as u16 + 2).min(room);
-        if height < 3 {
-            return;
-        }
-        let area = Rect::new(input.x, input.y - height, input.width, height);
-        self.slash_popup = Some((area, first));
-        let block = Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(Color::Cyan);
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+        self.slash_popup = draw_popup(frame, input, self.transcript_inner.y, title, rows);
     }
 
     fn draw_agent_header(&self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
@@ -3757,31 +3883,23 @@ impl App {
             format!(" · {workspace} · {}", agent.cwd.display())
         };
         let first = Line::from(vec![
-            Span::styled(
-                agent.name.clone(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ),
+            Span::styled(agent.name.clone(), theme::SELECTED),
             Span::raw(format!(" {harness} · {model}{place}")),
         ]);
         // Cache counters remain in usage telemetry; omit them here so the
         // worker's diff and workspace warnings are not crowded off this row.
         let mut second = vec![Span::styled(
             format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
-            MUTED,
+            theme::MUTED,
         )];
         if !director {
             second.push(Span::raw(format!(" · {diff}")));
         }
         if agent.workspace_stale {
-            second.push(Span::styled(" · stale", Style::default().fg(Color::Yellow)));
+            second.push(Span::styled(" · stale", theme::ATTENTION));
         }
         if let Some(notice) = &agent.workspace_notice {
-            second.push(Span::styled(
-                format!(" · {notice}"),
-                Style::default().fg(Color::Yellow),
-            ));
+            second.push(Span::styled(format!(" · {notice}"), theme::ATTENTION));
         }
         let second = Line::from(second);
         frame.render_widget(Paragraph::new(vec![first, second]), area);
@@ -3799,7 +3917,8 @@ impl App {
         let height = inner.height as usize;
         self.transcript.graphics = self.kitty;
         let was_at_bottom = self.transcript.scroll >= self.previous_transcript_max;
-        let _lines = self.transcript.layout(inner.width as usize);
+        // Warm the layout cache before reading scroll bounds, visible rows and images.
+        self.transcript.layout(inner.width as usize);
         let max_scroll = self.transcript.max_scroll(height);
         if was_at_bottom {
             self.transcript.scroll = max_scroll;
@@ -3847,22 +3966,19 @@ impl App {
         let Some(picker) = &self.picker else {
             return;
         };
-        let modal = centered_rect(76, 70, area);
+        let modal = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
         frame.render_widget(Clear, modal);
-        let (title, count) = match picker.kind {
-            PickerKind::Model => (
-                " Choose model · ↑/↓ move · enter select · esc cancel ",
-                picker.models.models.len(),
-            ),
-            PickerKind::Thinking => (
-                " Choose thinking level · ↑/↓ move · enter select · esc cancel ",
-                picker.models.thinking_levels.len(),
-            ),
+        let title = match picker.kind {
+            PickerKind::Model => " Choose model · ↑/↓ move · enter select · esc cancel ",
+            PickerKind::Thinking => {
+                " Choose thinking level · ↑/↓ move · enter select · esc cancel "
+            }
         };
+        let count = picker.options.len();
         let block = Block::default()
             .title(title)
             .borders(Borders::ALL)
-            .border_style(Color::Cyan);
+            .border_style(theme::ACCENT);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         if count == 0 || inner.height == 0 {
@@ -3875,24 +3991,20 @@ impl App {
             .min(count.saturating_sub(visible));
         let lines = (start..count.min(start.saturating_add(visible)))
             .map(|index| {
-                let (label, detail) = match picker.kind {
-                    PickerKind::Model => {
-                        let model = &picker.models.models[index];
-                        let label = format!("{}/{}", model.provider, model.id);
-                        let detail = model.name.clone().unwrap_or_default();
-                        (label, detail)
-                    }
-                    PickerKind::Thinking => {
-                        (picker.models.thinking_levels[index].clone(), String::new())
-                    }
+                let option = &picker.options[index];
+                let label = &option.label;
+                let detail = option.detail.as_deref().unwrap_or_default();
+                let marker = if index == picker.index {
+                    theme::SELECTED_GLYPH
+                } else {
+                    " "
                 };
-                let marker = if index == picker.index { "› " } else { "  " };
                 let style = if index == picker.index {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    theme::HIGHLIGHT_BOLD
                 } else {
                     Style::default()
                 };
-                Line::from(format!("{marker}{label}  {detail}")).style(style)
+                Line::from(format!("{marker} {label}  {detail}")).style(style)
             })
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -3921,7 +4033,7 @@ impl App {
         let outer = Block::default()
             .title(title)
             .borders(Borders::ALL)
-            .border_style(Color::Yellow);
+            .border_style(theme::ATTENTION);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
         let parts = if self.narrow && self.inbox_detail_open {
@@ -3937,7 +4049,10 @@ impl App {
         } else {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+                .constraints([
+                    Constraint::Percentage(INBOX_LIST_WIDTH_PERCENT),
+                    Constraint::Percentage(INBOX_DETAIL_WIDTH_PERCENT),
+                ])
                 .split(inner)
         };
         let list_block = if self.narrow {
@@ -3962,11 +4077,6 @@ impl App {
         } else {
             detail_block.inner(parts[1])
         };
-        self.inbox_detail_rect = if self.narrow && !self.inbox_detail_open {
-            inner
-        } else {
-            detail
-        };
         if !self.narrow {
             frame.render_widget(detail_block, parts[1]);
         }
@@ -3975,14 +4085,7 @@ impl App {
         let max_scroll = self.requests.len().saturating_sub(list_height);
         self.inbox_scroll = self.inbox_scroll.min(max_scroll);
         if !self.inbox_free_scroll && list_height > 0 {
-            if self.inbox_index < self.inbox_scroll {
-                self.inbox_scroll = self.inbox_index;
-            } else if self.inbox_index >= self.inbox_scroll.saturating_add(list_height) {
-                self.inbox_scroll = self
-                    .inbox_index
-                    .saturating_add(1)
-                    .saturating_sub(list_height);
-            }
+            scroll_into_view(&mut self.inbox_scroll, self.inbox_index, list_height);
         }
         let list_items = self
             .requests
@@ -3997,11 +4100,11 @@ impl App {
                     .map_or("?", |a| a.name.as_str());
                 let message = request_message(request).replace('\n', " ");
                 let line = Line::from(vec![
-                    Span::styled(format!("{agent} "), Style::default().fg(Color::Cyan)),
+                    Span::styled(format!("{agent} "), theme::ACCENT),
                     Span::raw(message),
                 ]);
                 let style = if i == self.inbox_index {
-                    Style::default().add_modifier(Modifier::REVERSED)
+                    theme::HIGHLIGHT
                 } else {
                     Style::default()
                 };
@@ -4021,7 +4124,7 @@ impl App {
         let content = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Percentage(40),
+                Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
                 Constraint::Length(1),
                 Constraint::Min(3),
             ])
@@ -4037,7 +4140,7 @@ impl App {
                         .find(|agent| agent.id == request.agent_id)
                 })
                 .map_or("?", |agent| agent.name.as_str());
-            detail_lines.push(Line::from(format!("From {asker}")).dim());
+            detail_lines.push(Line::styled(format!("From {asker}"), theme::MUTED));
         }
         detail_lines.extend(
             form.message
@@ -4045,9 +4148,12 @@ impl App {
                 .map(|l| Line::from(l.to_owned()).bold()),
         );
         if let Some(hint) = &form.hint {
-            detail_lines.extend(hint.lines().map(|l| Line::from(l.to_owned()).dim()));
+            detail_lines.extend(
+                hint.lines()
+                    .map(|l| Line::styled(l.to_owned(), theme::MUTED)),
+            );
         }
-        detail_lines.push(Line::from("PgUp/PgDn scroll prompt").dim());
+        detail_lines.push(Line::styled("PgUp/PgDn scroll prompt", theme::MUTED));
         let prompt_rows: Vec<_> = detail_lines
             .into_iter()
             .flat_map(|line| demi_render::wrap::wrap_line(line, content[0].width as usize))
@@ -4074,13 +4180,13 @@ impl App {
         } else {
             "j/k choose · enter answer · ctrl+x cancel"
         };
-        frame.render_widget(Paragraph::new(hint).style(MUTED), content[1]);
+        frame.render_widget(Paragraph::new(hint).style(theme::MUTED), content[1]);
         if form.is_text {
             self.inbox_editor
-                .set_viewport_width(content[2].width.saturating_sub(3) as usize);
+                .set_viewport_width(EditorView::content_width(content[2].width));
             let editor = EditorView {
                 editor: &self.inbox_editor,
-                border: Color::Yellow,
+                styles: editor_styles(theme::ATTENTION),
             };
             if let Some(cursor) = editor.render_with_cursor(content[2], frame.buffer_mut()) {
                 frame.set_cursor_position(cursor);
@@ -4095,28 +4201,27 @@ impl App {
                     selected_row = lines.len();
                 }
                 let style = if selected {
-                    Style::default().fg(Color::Yellow).bold()
+                    theme::ATTENTION_BOLD
                 } else {
                     Style::default()
                 };
-                let mark = if selected { "›" } else { " " };
+                let mark = if selected { theme::SELECTED_GLYPH } else { " " };
                 lines.extend(demi_render::wrap::wrap_line(
                     Line::styled(format!("{mark} {}. {}", i + 1, choice.label), style),
                     choices_area.width as usize,
                 ));
                 if let Some(description) = &choice.description {
                     lines.extend(demi_render::wrap::wrap_line(
-                        Line::from(description.clone()).dim(),
+                        Line::styled(description.clone(), theme::MUTED),
                         choices_area.width as usize,
                     ));
                 }
             }
             let height = choices_area.height as usize;
-            if selected_row < self.choice_scroll {
-                self.choice_scroll = selected_row;
-            }
-            if selected_row >= self.choice_scroll.saturating_add(height) {
-                self.choice_scroll = selected_row.saturating_add(1).saturating_sub(height);
+            if height == 0 {
+                self.choice_scroll = selected_row + 1;
+            } else {
+                scroll_into_view(&mut self.choice_scroll, selected_row, height);
             }
             frame.render_widget(
                 Paragraph::new(
@@ -4276,7 +4381,18 @@ impl RequestForm {
 }
 
 fn request_message(request: &InteractionRequest) -> String {
-    RequestForm::from_request(request).message
+    match &request.body {
+        RequestBody::Permission(permission) => format!(
+            "Allow {}?",
+            permission
+                .tool_call
+                .fields
+                .title
+                .as_deref()
+                .unwrap_or("tool operation")
+        ),
+        RequestBody::Elicitation(elicitation) => elicitation.message.clone(),
+    }
 }
 
 fn response_for(
@@ -4357,17 +4473,27 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn input_border(focus: Focus, editor: &Editor) -> Color {
+fn input_border(focus: Focus, editor: &Editor) -> Style {
     if focus == Focus::Input {
-        if editor.mode() == demi_editor::Mode::Insert {
-            Color::Green
+        if editor.is_inserting() {
+            theme::OK
         } else {
-            Color::Cyan
+            theme::ACCENT
         }
     } else {
-        // The theme's own foreground: ANSI dark gray is near-white on some
-        // light themes.
-        Color::Reset
+        theme::INPUT_INACTIVE_BORDER
+    }
+}
+
+fn editor_styles(border: Style) -> EditorStyles {
+    EditorStyles {
+        border,
+        insert_mode: theme::MUTED,
+        normal_mode: theme::EDITOR_NORMAL_MODE,
+        select_mode: theme::EDITOR_SELECT_MODE,
+        selection: theme::HIGHLIGHT,
+        jump_label: theme::EDITOR_JUMP_LABEL,
+        cursor: theme::EDITOR_CURSOR,
     }
 }
 
@@ -4390,12 +4516,12 @@ fn working(row: &AgentRow) -> bool {
 fn status_glyph(row: &AgentRow) -> &'static str {
     match row.status {
         RunStatus::Starting => "◌",
-        RunStatus::Idle => "○",
-        RunStatus::Thinking => "◐",
+        RunStatus::Idle => theme::AGENT_IDLE_GLYPH,
+        RunStatus::Thinking => theme::AGENT_THINKING_GLYPH,
         RunStatus::Tool => "⚙",
         RunStatus::WaitingInput => "?",
         RunStatus::Compacting => "↻",
-        RunStatus::Retrying => "…",
+        RunStatus::Retrying => theme::ELLIPSIS,
         RunStatus::RateLimited => "⏸",
         RunStatus::Error => "!",
     }
@@ -4459,16 +4585,12 @@ fn tree_row(
     let usage = agent.usage.as_ref();
     let percent = usage
         .and_then(|u| u.context.as_ref()?.percent)
-        .map(|p| Span::styled(format!(" {p:.0}%"), Style::default().dim()));
+        .map(|p| Span::styled(format!(" {p:.0}%"), theme::MUTED));
     let cost = usage
         .and_then(|u| u.cost_usd)
-        .map(|cost| Span::styled(format!(" {}", dollars(cost)), Style::default().dim()));
-    let requests = (agent.open_requests > 0).then(|| {
-        Span::styled(
-            format!(" ?{}", agent.open_requests),
-            Style::default().fg(Color::Yellow).bold(),
-        )
-    });
+        .map(|cost| Span::styled(format!(" {}", dollars(cost)), theme::MUTED));
+    let requests = (agent.open_requests > 0)
+        .then(|| Span::styled(format!(" ?{}", agent.open_requests), theme::ATTENTION_BOLD));
 
     // Identity wins over optional metadata; keep the glyph and question badge
     // alongside it, reducing indentation first when the row is tight.
@@ -4537,13 +4659,11 @@ fn tree_row(
     let name_room = width.saturating_sub(meta.width().saturating_add(1));
     let name = demi_render::wrap::truncate(Line::from(full_name), name_room);
     let name_style = if selected {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        theme::SELECTED
     } else if live {
         Style::default()
     } else {
-        Style::default().dim()
+        theme::MUTED
     };
     let pad = width.saturating_sub(name.width() + meta.width()).max(1);
     let mut spans: Vec<Span<'static>> = name
@@ -4593,69 +4713,167 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-const HELP: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Anywhere (outside typing)",
-        &[
-            ("tab, click", "next pane / focus pane"),
-            ("shift+tab", "cycle thinking level"),
-            ("i", "type a message"),
-            ("r", "focus inbox pane"),
-            ("?", "this help"),
-            ("ctrl+c", "interrupt agent"),
-            ("q", "quit (agents pane)"),
-        ],
-    ),
-    (
-        "Agents",
-        &[
-            ("j/k", "next/prev agent"),
-            ("J/K", "next/prev needing input"),
-            ("pgup/pgdn", "move 10 agents"),
-            ("enter", "fold (narrow: open transcript)"),
-            ("h/l, ←/→", "fold/unfold subagents"),
-            ("g", "the director"),
-        ],
-    ),
-    (
-        "Transcript",
-        &[
-            ("j/k, pgup/pgdn", "scroll"),
-            (",/.", "prev/next expandable row"),
-            ("enter/click", "expand/collapse"),
-            ("esc", "back to agents (narrow)"),
-        ],
-    ),
-    (
-        "Message",
-        &[
-            ("enter", "send"),
-            ("alt+enter", "send follow-up"),
-            ("shift+enter, ctrl+j", "new line"),
-            ("esc", "normal mode / leave input"),
-            ("ctrl+g", "edit in $EDITOR"),
-            ("/", "slash commands: ↑/↓ choose, tab complete"),
-            ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
-            ("/model, /thinking + space", "open the picker"),
-        ],
-    ),
-    (
-        "Inbox",
-        &[
-            ("j/k, enter", "choose/answer"),
-            ("y/n", "yes/no"),
-            ("x, ctrl+x", "decline"),
-            ("alt+←/→", "prev/next request"),
-            ("wheel/click", "scroll/select request"),
-            ("esc", "return to previous pane"),
-        ],
-    ),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderAction {
+    Attach,
+    Inbox,
+    Park,
+    Kill,
+    Resume,
+    ResumeAll,
+    Help,
+}
+
+struct LeaderBinding {
+    /// Key code and whether Control is present (other modifiers don't matter).
+    trigger: (CrosstermKeyCode, bool),
+    action: LeaderAction,
+    popup_key: &'static str,
+    popup_label: &'static str,
+    help_key: &'static str,
+    help_label: &'static str,
+}
+
+/// The built-in leader bindings, in popup and help order. Popup key padding
+/// preserves the compact two-column layout; help has room for fuller wording.
+const LEADER: &[LeaderBinding] = &[
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('a'), false),
+        action: LeaderAction::Attach,
+        popup_key: " a ",
+        popup_label: "attach",
+        help_key: "space a",
+        help_label: "attach",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('r'), false),
+        action: LeaderAction::Inbox,
+        popup_key: " r ",
+        popup_label: "inbox",
+        help_key: "space r",
+        help_label: "inbox",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('s'), false),
+        action: LeaderAction::Park,
+        popup_key: " s ",
+        popup_label: "park",
+        help_key: "space s",
+        help_label: "park",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('x'), false),
+        action: LeaderAction::Kill,
+        popup_key: " x ",
+        popup_label: "kill",
+        help_key: "space x, then y",
+        help_label: "kill (confirm; parked: stop)",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('R'), false),
+        action: LeaderAction::Resume,
+        popup_key: " R ",
+        popup_label: "resume",
+        help_key: "space R",
+        help_label: "resume",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('r'), true),
+        action: LeaderAction::ResumeAll,
+        popup_key: "ctrl+r",
+        popup_label: " resume all",
+        help_key: "space ctrl+r",
+        help_label: "resume all",
+    },
+    LeaderBinding {
+        trigger: (CrosstermKeyCode::Char('?'), false),
+        action: LeaderAction::Help,
+        popup_key: " ? ",
+        popup_label: "help",
+        help_key: "space ?",
+        help_label: "this help",
+    },
 ];
+
+type HelpSection = (&'static str, Vec<(&'static str, String)>);
+
+static HELP: LazyLock<[HelpSection; 6]> = LazyLock::new(|| {
+    let entries = |keys: &[(&'static str, &str)]| {
+        keys.iter()
+            .map(|(key, what)| (*key, (*what).to_owned()))
+            .collect()
+    };
+    [
+        (
+            "Anywhere (outside typing)",
+            entries(&[
+                ("tab, click", "next pane / focus pane"),
+                ("shift+tab", "cycle thinking level"),
+                ("i", "type a message"),
+                ("r", "focus inbox pane"),
+                ("?", "this help"),
+                ("ctrl+c", "interrupt agent"),
+                ("q", "quit (agents pane)"),
+            ]),
+        ),
+        (
+            "Agents",
+            entries(&[
+                ("j/k", "next/prev agent"),
+                ("J/K", "next/prev needing input"),
+                ("pgup/pgdn", &format!("move {PAGE_ROWS} agents")),
+                ("enter", "fold (narrow: open transcript)"),
+                ("h/l, ←/→", "fold/unfold subagents"),
+                ("g", "the director"),
+            ]),
+        ),
+        (
+            "Transcript",
+            entries(&[
+                ("j/k, pgup/pgdn", "scroll"),
+                (",/.", "prev/next expandable row"),
+                ("enter/click", "expand/collapse"),
+                ("esc", "back to agents (narrow)"),
+            ]),
+        ),
+        (
+            "Message",
+            entries(&[
+                ("enter", "send"),
+                ("alt+enter", "send follow-up"),
+                ("shift+enter, ctrl+j", "new line"),
+                ("esc", "normal mode / leave input"),
+                ("ctrl+g", "edit in $EDITOR"),
+                ("/", "slash commands: ↑/↓ choose, tab complete"),
+                ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
+                ("/model, /thinking + space", "open the picker"),
+            ]),
+        ),
+        (
+            "Inbox",
+            entries(&[
+                ("j/k, enter", "choose/answer"),
+                ("y/n", "yes/no"),
+                ("x, ctrl+x", "decline"),
+                ("alt+←/→", "prev/next request"),
+                ("wheel/click", "scroll/select request"),
+                ("esc", "return to previous pane"),
+            ]),
+        ),
+        (
+            "Leader (space + key)",
+            LEADER
+                .iter()
+                .map(|binding| (binding.help_key, binding.help_label.to_owned()))
+                .collect(),
+        ),
+    ]
+});
 
 /// Draws the pending space leader's available actions in a floating pane.
 fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
-    let width = 62.min(area.width);
-    let height = 7.min(area.height);
+    let width = LEADER_POPUP_WIDTH.min(area.width);
+    let height = LEADER_POPUP_HEIGHT.min(area.height);
     if width < 3 || height < 3 {
         return;
     }
@@ -4666,32 +4884,26 @@ fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
         height,
     );
     let block = Block::bordered().title(" Leader ");
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(" a ", Style::default().fg(Color::Cyan)),
-            Span::raw("attach   "),
-            Span::styled(" r ", Style::default().fg(Color::Cyan)),
-            Span::raw("inbox"),
-        ]),
-        Line::from(vec![
-            Span::styled(" s ", Style::default().fg(Color::Cyan)),
-            Span::raw("park     "),
-            Span::styled(" x ", Style::default().fg(Color::Cyan)),
-            Span::raw("kill"),
-        ]),
-        Line::from(vec![
-            Span::styled(" R ", Style::default().fg(Color::Cyan)),
-            Span::raw("resume   "),
-            Span::styled("ctrl+r", Style::default().fg(Color::Cyan)),
-            Span::raw(" resume all"),
-        ]),
-        Line::from(vec![
-            Span::styled(" ? ", Style::default().fg(Color::Cyan)),
-            Span::raw("help"),
-        ]),
-    ];
+    let lines: Vec<_> = LEADER
+        .chunks(2)
+        .map(|row| {
+            let mut spans = Vec::new();
+            for (column, binding) in row.iter().enumerate() {
+                spans.push(Span::styled(binding.popup_key, theme::ACCENT));
+                spans.push(if column == 0 && row.len() == 2 {
+                    Span::raw(format!("{:<9}", binding.popup_label))
+                } else {
+                    Span::raw(binding.popup_label)
+                });
+            }
+            Line::from(spans)
+        })
+        .collect();
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(block).style(MUTED), popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).style(theme::MUTED),
+        popup,
+    );
 }
 
 /// Draws the help overlay and returns the scroll it used: two columns when
@@ -4701,13 +4913,13 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
     // otherwise one scrolling column, so no entry is ever clipped.
     let mut lines = [Vec::new(), Vec::new()];
     for (i, (section, keys)) in HELP.iter().enumerate() {
-        // Anywhere, Agents and Transcript left; Message and Inbox right.
+        // Anywhere, Agents and Transcript left; Message, Inbox and Leader right.
         let column = usize::from(i >= 3);
         lines[column].push(Line::from(*section).bold());
-        for (key, what) in *keys {
+        for (key, what) in keys {
             lines[column].push(Line::from(vec![
-                Span::styled(format!("  {key}  "), Style::default().fg(Color::Cyan)),
-                Span::raw(*what),
+                Span::styled(format!("  {key}  "), theme::ACCENT),
+                Span::raw(what.as_str()),
             ]));
         }
     }
@@ -4736,16 +4948,16 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
         let block = Block::bordered().title(" Keys · j/k scroll · esc closes ");
         let inner = block.inner(modal);
         let mut lines = Vec::new();
-        for (section, keys) in HELP {
+        for (section, keys) in HELP.iter() {
             lines.push(Line::from(*section).bold());
-            for (key, what) in *keys {
-                let key = Span::styled(format!(" {key} "), Style::default().fg(Color::Cyan));
+            for (key, what) in keys {
+                let key = Span::styled(format!(" {key} "), theme::ACCENT);
                 // Too long for one row: the description goes on its own.
-                if key.width() + Span::raw(*what).width() > inner.width as usize {
+                if key.width() + Span::raw(what.as_str()).width() > inner.width as usize {
                     lines.push(Line::from(key));
                     lines.push(Line::from(format!("     {what}")));
                 } else {
-                    lines.push(Line::from(vec![key, Span::raw(*what)]));
+                    lines.push(Line::from(vec![key, Span::raw(what.as_str())]));
                 }
             }
         }
@@ -4826,7 +5038,7 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             "Steering"
         };
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
-        above.push(Line::styled(format!("{kind}: {text}"), MUTED));
+        above.push(Line::styled(format!("{kind}: {text}"), theme::MUTED));
     }
     let count = |origin| {
         agent
@@ -4849,18 +5061,21 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     if !others.is_empty() {
         above.push(Line::styled(
             format!("Also queued: {}", others.join(", ")),
-            MUTED,
+            theme::MUTED,
         ));
     }
     if agent.queued.iter().any(owner_queued) {
-        above.push(Line::styled("↳ alt+↑ to edit your queued messages", MUTED));
+        above.push(Line::styled(
+            "↳ alt+↑ to edit your queued messages",
+            theme::MUTED,
+        ));
     }
     // Messages a stop took out of the capacity queue: delivered with the
     // next send or resume.
     if agent.held > 0 {
         above.push(Line::styled(
             format!("Held: {} until the next send or resume", agent.held),
-            MUTED,
+            theme::MUTED,
         ));
     }
     // The status line first, so a tall lower widget can't push it out.
@@ -4872,7 +5087,7 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             .map(|text| plain_text(text))
             .collect::<Vec<_>>()
             .join(" · ");
-        below.push(Line::styled(status, MUTED));
+        below.push(Line::styled(status, theme::MUTED));
     }
     below.extend(widget_lines(WidgetPlacement::BelowEditor));
     (above, below)
@@ -4938,12 +5153,10 @@ fn unquote_path(path: &str) -> &str {
 
 fn status_style(status: RunStatus) -> Style {
     match status {
-        RunStatus::Idle => Style::default().dim(),
-        RunStatus::Error => Style::default().fg(Color::Red),
-        RunStatus::WaitingInput | RunStatus::RateLimited | RunStatus::Retrying => {
-            Style::default().fg(Color::Yellow)
-        }
-        _ => Style::default().fg(Color::Cyan),
+        RunStatus::Idle => theme::MUTED,
+        RunStatus::Error => theme::ERROR,
+        RunStatus::WaitingInput | RunStatus::RateLimited | RunStatus::Retrying => theme::ATTENTION,
+        _ => theme::RUNNING,
     }
 }
 
@@ -4956,7 +5169,8 @@ fn lifecycle_name(lifecycle: &Lifecycle) -> String {
             format!("auto-parked: idle {}m", info.idle_minutes)
         }
         Lifecycle::Parked { auto: None } => "parked".into(),
-        Lifecycle::Stopped(reason) => format!("stopped:{reason:?}").to_lowercase(),
+        Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
+        Lifecycle::Stopped(StopReason::User) => "stopped".into(),
         Lifecycle::Attached => "attached".into(),
         Lifecycle::Exited => "exited".into(),
         Lifecycle::Interrupted { reason } => reason
@@ -4994,11 +5208,11 @@ fn session_summary(stats: &SessionStats) -> String {
 
 fn lifecycle_style(lifecycle: &Lifecycle) -> Style {
     match lifecycle {
-        Lifecycle::Failed { .. } => Style::default().fg(Color::Red),
-        Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => Style::default().fg(Color::Yellow),
-        Lifecycle::Running => Style::default().fg(Color::Green),
-        Lifecycle::Parked { .. } | Lifecycle::Exited => MUTED,
-        _ => Style::default().fg(Color::Blue),
+        Lifecycle::Failed { .. } => theme::FAILURE,
+        Lifecycle::Interrupted { .. } | Lifecycle::Stopped(_) => theme::ATTENTION,
+        Lifecycle::Running => theme::OK,
+        Lifecycle::Parked { .. } | Lifecycle::Exited => theme::MUTED,
+        _ => theme::LIFECYCLE,
     }
 }
 
@@ -5028,6 +5242,171 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn disconnected_completions_preserve_exact_error_messages() {
+        for (reply, expected) in [
+            (
+                Completion::Snapshot(Err("snapshot unavailable".into())),
+                "Disconnected: snapshot unavailable; reconnecting…",
+            ),
+            (
+                Completion::Subscribed(Err("subscription refused".into())),
+                "Disconnected: subscription refused; reconnecting…",
+            ),
+            (
+                Completion::Hydrated {
+                    id: "agent".into(),
+                    before: None,
+                    result: Err("history unavailable".into()),
+                },
+                "Disconnected: transcript: history unavailable; reconnecting…",
+            ),
+        ] {
+            let mut app = App {
+                transcript_agent: Some("agent".into()),
+                connected: true,
+                link: Link::Up,
+                ..App::default()
+            };
+            app.complete(reply);
+            assert_eq!(app.status, expected);
+            assert_eq!(app.status_kind, StatusKind::Disconnected);
+            assert!(!app.connected);
+            assert!(matches!(app.link, Link::Down(_)));
+        }
+    }
+
+    #[test]
+    fn disconnected_feed_preserves_exact_error_and_no_error_messages() {
+        for (error, expected) in [
+            (
+                Some("stream closed"),
+                "Disconnected: stream closed; reconnecting…",
+            ),
+            (None, "Disconnected; reconnecting…"),
+        ] {
+            let (tx, feed) = std::sync::mpsc::sync_channel(1);
+            if let Some(error) = error {
+                tx.send(Feed::Closed(error.into())).unwrap();
+            } else {
+                drop(tx);
+            }
+            let mut app = App {
+                feed: Some(feed),
+                connected: true,
+                link: Link::Up,
+                ..App::default()
+            };
+            app.drain_feed();
+            assert_eq!(app.status, expected);
+            assert_eq!(app.status_kind, StatusKind::Disconnected);
+            assert!(!app.connected);
+            assert!(app.feed.is_none());
+            assert!(matches!(app.link, Link::Down(_)));
+        }
+    }
+
+    #[test]
+    fn yank_status_preserves_success_and_error_messages() {
+        assert_eq!(yank_status::<String>(Ok(())), "Copied to clipboard");
+        assert_eq!(
+            yank_status(Err("clipboard backend unavailable".to_owned())),
+            "Clipboard unavailable: clipboard backend unavailable"
+        );
+    }
+
+    #[test]
+    fn periodic_tick_schedules_first_tick_and_advances_only_when_due() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(100);
+        let mut next = None;
+
+        assert!(!periodic_tick_due(&mut next, start, interval));
+        assert_eq!(next, Some(start + interval));
+        assert!(!periodic_tick_due(
+            &mut next,
+            start + interval - Duration::from_nanos(1),
+            interval
+        ));
+        assert_eq!(next, Some(start + interval));
+        assert!(periodic_tick_due(&mut next, start + interval, interval));
+        assert_eq!(next, Some(start + interval * 2));
+    }
+
+    #[test]
+    fn spinner_inactive_resets_frame_and_active_transition_starts_schedule() {
+        let now = Instant::now();
+        let mut app = App {
+            spinner_frame: 4,
+            spinner_next_tick: Some(now),
+            ..App::default()
+        };
+        assert!(!app.tick_spinner(now));
+        assert_eq!(app.spinner_frame, 0);
+        assert_eq!(app.spinner_next_tick, None);
+
+        app.mutation_pending = true;
+        assert!(!app.tick_spinner(now));
+        assert_eq!(app.spinner_frame, 0);
+        assert_eq!(app.spinner_next_tick, Some(now + SPINNER_INTERVAL));
+        assert!(app.tick_spinner(now + SPINNER_INTERVAL));
+        assert_eq!(app.spinner_frame, 1);
+    }
+
+    #[test]
+    fn mail_pulse_inactive_reset_reports_change_and_active_transition_starts_schedule() {
+        let now = Instant::now();
+        let mut app = App {
+            mail_pulse_frame: true,
+            mail_pulse_next_tick: Some(now),
+            ..App::default()
+        };
+        assert!(app.tick_mail_pulse(now));
+        assert!(!app.mail_pulse_frame);
+        assert_eq!(app.mail_pulse_next_tick, None);
+        assert!(!app.tick_mail_pulse(now));
+
+        app.requests.push(request(json!({"kind":"elicitation","request":{
+            "mode":"form", "sessionId":"s", "message":"Question", "requestedSchema":{"type":"object"}
+        }})));
+        app.link = Link::Up;
+        app.connected = true;
+        assert!(!app.tick_mail_pulse(now));
+        assert_eq!(app.mail_pulse_next_tick, Some(now + MAIL_PULSE_INTERVAL));
+        assert!(app.tick_mail_pulse(now + MAIL_PULSE_INTERVAL));
+        assert!(app.mail_pulse_frame);
+    }
+
+    #[test]
+    fn unknown_control_leader_and_empty_thinking_cycle_report_status() {
+        let mut app = App::default();
+        app.leader_key(KeyEvent::new(
+            CrosstermKeyCode::Char('z'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(app.status, "Unknown leader key");
+        assert_eq!(app.status_kind, StatusKind::Message);
+        assert!(app.pending.is_none());
+
+        let models: ModelsResult = serde_json::from_value(json!({
+            "models": [], "thinkingLevels": [], "thinking": null
+        }))
+        .unwrap();
+        app.mutation_pending = true;
+        app.complete(Completion::Models {
+            id: "agent".into(),
+            kind: PickerKind::Thinking,
+            revision: None,
+            cycle: true,
+            result: Ok(models),
+        });
+        assert!(!app.mutation_pending);
+        assert_eq!(app.status, "No thinking levels are available");
+        assert_eq!(app.status_kind, StatusKind::Message);
+        assert!(app.pending.is_none());
+        assert!(app.picker.is_none());
+    }
+
     fn defer_slash(app: &mut App, id: &AgentId, text: &str, revision: u64) {
         app.selected = Some(id.clone());
         app.sync_editor_agent();
@@ -5042,6 +5421,9 @@ mod tests {
         let source = AgentId::from("source");
         let selected = AgentId::from("selected");
         defer_slash(&mut app, &source, "/custom", 1);
+        assert_eq!(app.status, SLASH_WAITING);
+        assert_eq!(app.status_kind, StatusKind::SlashWaiting);
+        app.status = "Reworded catalog wait".into();
         app.selected = Some(selected.clone());
 
         app.complete(Completion::Commands {
@@ -5058,6 +5440,7 @@ mod tests {
         );
         assert!(app.deferred_slash.is_none());
         assert!(app.status.is_empty());
+        assert_eq!(app.status_kind, StatusKind::Message);
     }
 
     #[test]
@@ -5065,6 +5448,7 @@ mod tests {
         let mut app = App::default();
         let id = AgentId::from("agent");
         defer_slash(&mut app, &id, "/custom", 1);
+        app.status = "Reworded catalog wait".into();
         app.editor.set_text("/custom edited");
         app.editor_revision = 2;
 
@@ -5075,6 +5459,7 @@ mod tests {
 
         assert_eq!(app.editor.text(), "/custom edited");
         assert_eq!(app.status, "Slash commands loaded; press Enter to run");
+        assert_eq!(app.status_kind, StatusKind::Message);
         assert!(app.deferred_slash.is_none());
     }
 
@@ -5085,7 +5470,7 @@ mod tests {
         defer_slash(&mut app, &id, "/custom", 1);
         app.editor.set_text("edited");
         app.editor_revision = 2;
-        app.status = "Parked worker".into();
+        app.set_status("Parked worker".into());
 
         app.complete(Completion::Commands {
             id,
@@ -5197,6 +5582,43 @@ mod tests {
         assert_eq!(names, ["director", "worker", "orphan"]);
         app.collapsed.insert(AgentId::from("root"));
         assert_eq!(app.visible_agents().len(), 2);
+    }
+
+    #[test]
+    fn inbox_row_permission_message_preserves_title_and_fallback_behavior() {
+        for (title, expected) in [
+            (json!("bash"), "Allow bash?"),
+            (json!(17), "Allow tool operation?"),
+            (json!(""), "Allow ?"),
+        ] {
+            let req = request(json!({"kind":"permission","request":{
+                "sessionId":"s", "toolCall":{"toolCallId":"t","title":title}, "options":[]
+            }}));
+            assert_eq!(request_message(&req), expected);
+        }
+
+        let missing_title = request(json!({"kind":"permission","request":{
+            "sessionId":"s", "toolCall":{"toolCallId":"t"}, "options":[]
+        }}));
+        assert_eq!(request_message(&missing_title), "Allow tool operation?");
+    }
+
+    #[test]
+    fn inbox_row_elicitation_message_preserves_text_and_empty_message() {
+        let multiline = request(json!({"kind":"elicitation","request":{
+            "mode":"form", "sessionId":"s", "message":"Pick\none", "requestedSchema":{
+                "type":"object", "properties":{"answer":{"type":"string","default":""}}
+            }
+        }}));
+        assert_eq!(request_message(&multiline), "Pick\none");
+        assert_eq!(request_message(&multiline).replace('\n', " "), "Pick one");
+
+        let empty = request(json!({"kind":"elicitation","request":{
+            "mode":"form", "sessionId":"s", "message":"", "requestedSchema":{
+                "type":"object", "properties":{"answer":{"type":"string","default":""}}
+            }
+        }}));
+        assert_eq!(request_message(&empty), "");
     }
 
     #[test]

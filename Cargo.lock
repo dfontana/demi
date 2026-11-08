@@ -802,6 +802,7 @@ dependencies = [
  "demi-tui",
  "nix",
  "notify-rust",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -903,6 +904,7 @@ name = "demi-shim"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

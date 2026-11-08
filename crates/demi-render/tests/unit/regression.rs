@@ -1,11 +1,12 @@
-use demi_render::model::*;
-use demi_render::{Hit, StreamingMarkdown, TranscriptView, markdown};
+use super::{markdown, stream::StreamingMarkdown};
+use crate::model::*;
+use crate::{TranscriptView, view::Hit};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-#[path = "support/fixtures.rs"]
+#[path = "../support/fixtures.rs"]
 mod fixtures;
 
 fn plain(lines: &[Line<'_>]) -> String {
@@ -58,18 +59,18 @@ fn graphemes_survive_wrap_truncation_and_style_boundaries() {
         Span::styled("a👩", Style::new().fg(Color::Red)),
         Span::raw("‍💻e\u{301}界"),
     ]);
-    let wrapped = demi_render::wrap::wrap_line(line.clone(), 2);
+    let wrapped = crate::wrap::wrap_line(line.clone(), 2);
     physical(&wrapped, 2);
     assert_eq!(
         plain(&wrapped).replace('\n', ""),
         format!("a{emoji}e\u{301}界")
     );
     assert_eq!(
-        plain(&[demi_render::wrap::truncate(line, 4)]),
+        plain(&[crate::wrap::truncate(line, 4)]),
         format!("a{emoji}…")
     );
-    physical(&demi_render::wrap::wrap_line(Line::from("界界"), 1), 1);
-    assert_eq!(demi_render::wrap::truncate(Line::from("x"), 0).width(), 0);
+    physical(&crate::wrap::wrap_line(Line::from("界界"), 1), 1);
+    assert_eq!(crate::wrap::truncate(Line::from("x"), 0).width(), 0);
 }
 
 #[test]
@@ -84,7 +85,7 @@ fn wide_indic_graphemes_fit_hanging_indents_and_style_boundaries() {
                 assert_eq!(plain(&rows).matches(expected).count(), 1, "{rows:?}");
                 // Split at every scalar boundary, including inside the conjunct.
                 for split in g.char_indices().map(|(i, _)| i) {
-                    let rows = demi_render::wrap::wrap_line(
+                    let rows = crate::wrap::wrap_line(
                         Line::from(vec![
                             Span::raw(marker),
                             Span::styled(g[..split].to_owned(), Style::new().fg(Color::Red)),
@@ -120,7 +121,7 @@ fn wide_indic_graphemes_fit_hanging_indents_and_style_boundaries() {
         }
     }
     // Dropped wrap whitespace must not leave a row containing only hanging indentation.
-    let rows = demi_render::wrap::wrap_line(Line::from("- abc    स्त्री"), 4);
+    let rows = crate::wrap::wrap_line(Line::from("- abc    स्त्री"), 4);
     physical(&rows, 4);
     assert!(
         rows.iter()
@@ -130,8 +131,7 @@ fn wide_indic_graphemes_fit_hanging_indents_and_style_boundaries() {
 
 #[test]
 fn explicit_newlines_tabs_and_controls_do_not_create_hidden_rows() {
-    let rows =
-        demi_render::wrap::wrap_line(Line::from(Span::raw("first\nsecond\tvalue\r\x1b")), 12);
+    let rows = crate::wrap::wrap_line(Line::from(Span::raw("first\nsecond\tvalue\r\x1b")), 12);
     physical(&rows, 12);
     assert!(plain(&rows).starts_with("first\nsecond"));
 }
@@ -143,10 +143,7 @@ fn words_are_not_broken_just_because_inline_styles_change() {
         Span::raw("hel"),
         Span::styled("lo", Style::new().fg(Color::Red)),
     ]);
-    assert_eq!(
-        plain(&demi_render::wrap::wrap_line(line, 10)),
-        "12345 \nhello"
-    );
+    assert_eq!(plain(&crate::wrap::wrap_line(line, 10)), "12345 \nhello");
 }
 
 #[test]
@@ -399,7 +396,6 @@ fn check_stream(src: &str, width: usize, chunk: usize) {
         prev = frame[..sm.stable_rows()].to_vec();
     }
     assert_eq!(sm.frame(), markdown(src, width));
-    assert_eq!(sm.finish(), markdown(src, width));
 }
 
 #[test]
@@ -443,9 +439,9 @@ fn streaming_holds_back_links_that_later_definitions_can_change() {
 
 #[test]
 fn diff_counts_colours_noop_new_file_and_missing_newline() {
-    assert_eq!(demi_render::diff::counts("a\nb\n", "a\nc\nd\n"), (2, 1));
-    assert!(demi_render::diff::diff_lines("x.rs", Some("a\n"), "a\n", 40).is_empty());
-    let rows = demi_render::diff::diff_lines("x.rs", Some("let a = 1;"), "let a = 2;\n", 40);
+    assert_eq!(crate::diff::counts("a\nb\n", "a\nc\nd\n"), (2, 1));
+    assert!(crate::diff::diff_lines("x.rs", Some("a\n"), "a\n", 40).is_empty());
+    let rows = crate::diff::diff_lines("x.rs", Some("let a = 1;"), "let a = 2;\n", 40);
     assert!(plain(&rows).contains("No newline at end of file"));
     let gutter = |sign: &str| {
         rows.iter()
@@ -456,7 +452,7 @@ fn diff_counts_colours_noop_new_file_and_missing_newline() {
     assert_eq!(gutter("-"), Some(Color::Red));
     assert_eq!(gutter("+"), Some(Color::Green));
     physical(
-        &demi_render::diff::diff_lines("new.rs", None, "fn main() {}\n", 2),
+        &crate::diff::diff_lines("new.rs", None, "fn main() {}\n", 2),
         2,
     );
 }
@@ -477,13 +473,203 @@ fn every_collapsed_tool_is_one_row_and_long_body_notices_fit() {
     for item in fixtures::dense() {
         if let ItemBody::Tool(tool) = item.body {
             for width in [1, 12, 40, 100] {
-                let rows = demi_render::tool::tool_lines(&tool, width, false, false);
+                let rows = crate::tool::tool_lines_gfx(&tool, width, false, None);
                 assert_eq!(rows.len(), 1);
-                physical(&rows, width);
-                physical(&demi_render::tool::body(&tool, width), width);
+                physical(
+                    &rows.into_iter().map(|row| row.line).collect::<Vec<_>>(),
+                    width,
+                );
+                physical(
+                    &crate::tool::body_gfx(&tool, width, None)
+                        .into_iter()
+                        .map(|row| row.line)
+                        .collect::<Vec<_>>(),
+                    width,
+                );
             }
         }
     }
+}
+
+#[test]
+fn focused_multiline_blocks_only_highlight_their_first_row() {
+    struct Case {
+        name: &'static str,
+        body: fn() -> ItemBody,
+    }
+    let cases = [
+        Case {
+            name: "tool",
+            body: || {
+                ItemBody::Tool(Tool {
+                    name: "bash".into(),
+                    kind: ToolKind::Other,
+                    params: "$ command".into(),
+                    status: ToolStatus::Done,
+                    output: vec![ToolOut::Text(
+                        "first output line\nsecond output line".into(),
+                    )],
+                    summary: Some("complete".into()),
+                })
+            },
+        },
+        Case {
+            name: "thinking",
+            body: || ItemBody::Thinking {
+                text: "First thought.\n\nSecond thought.".into(),
+            },
+        },
+        Case {
+            name: "mail",
+            body: || ItemBody::Mail("First paragraph.\n\nSecond paragraph.".into()),
+        },
+    ];
+
+    for Case {
+        name,
+        body: make_body,
+    } in cases
+    {
+        for width in [1, 2, 3, 4, 8, 40] {
+            let item = || Item {
+                id: 0,
+                rev: 0,
+                body: make_body(),
+            };
+            let mut unfocused = TranscriptView::new(vec![item()]);
+            unfocused.expanded.insert(0);
+            let unfocused_rows = unfocused.layout(width).to_vec();
+
+            let mut focused = TranscriptView::new(vec![item()]);
+            focused.expanded.insert(0);
+            focused.focused = Some(0);
+            let focused_rows = focused.layout(width).to_vec();
+
+            let expands_to_multiple_rows = name != "mail" || width == 3 || width >= 5;
+            assert!(
+                !expands_to_multiple_rows || focused_rows.len() > 1,
+                "expected expanded {name} to produce multiple rows at width {width}: {}",
+                plain(&focused_rows)
+            );
+            assert_eq!(
+                plain(&focused_rows),
+                plain(&unfocused_rows),
+                "{name}, {width}"
+            );
+            physical(&focused_rows, width);
+            physical(&unfocused_rows, width);
+            assert_eq!(focused_rows.len(), unfocused_rows.len(), "{name}, {width}");
+
+            for (index, (focused_row, plain_row)) in
+                focused_rows.iter().zip(&unfocused_rows).enumerate()
+            {
+                let expected_style = if index == 0 {
+                    plain_row.style.patch(crate::theme::HIGHLIGHT)
+                } else {
+                    plain_row.style
+                };
+                assert_eq!(
+                    focused_row.style, expected_style,
+                    "{name}, {width}, row {index}"
+                );
+                assert_eq!(
+                    focused_row.spans, plain_row.spans,
+                    "{name}, {width}, row {index}"
+                );
+                assert_eq!(
+                    focused_row.style.add_modifier.contains(Modifier::REVERSED),
+                    index == 0,
+                    "{name}, width {width}, row {index}"
+                );
+            }
+
+            if width >= crate::tool::BLOCK_INDENT + 2 {
+                let padding = &focused_rows[0].spans[0];
+                assert_eq!(padding.content.as_ref(), "  ", "{name}, {width}");
+                assert!(
+                    !focused_rows[0]
+                        .style
+                        .patch(padding.style)
+                        .add_modifier
+                        .contains(Modifier::REVERSED),
+                    "the shared block indent is unhighlighted: {name}, {width}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn named_display_tokens_keep_byte_exact_rendered_output() {
+    let envelope = crate::markup::envelopes(
+        "<agent-result id=\"01JZMSG\" name=\"scout\" turn=\"2\" status=\"done\">\nFixed.\n</agent-result>",
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(
+        plain(&[envelope.heading(true)]),
+        "scout · done · turn 2 · 01JZMSG"
+    );
+
+    let pending = Tool {
+        name: "read".into(),
+        kind: ToolKind::Read,
+        params: "src/main.rs".into(),
+        status: ToolStatus::Pending,
+        output: vec![],
+        summary: None,
+    };
+    assert_eq!(
+        plain(&[crate::tool::header(&pending, 100)]),
+        "read ○ src/main.rs"
+    );
+    let running = Tool {
+        name: "bash".into(),
+        kind: ToolKind::Execute,
+        params: "$ cargo test".into(),
+        status: ToolStatus::Running,
+        output: vec![],
+        summary: None,
+    };
+    assert_eq!(
+        plain(&[crate::tool::header(&running, 100)]),
+        "bash ◐ $ cargo test  …"
+    );
+
+    let body = crate::tool::body_gfx(
+        &Tool {
+            name: "read".into(),
+            kind: ToolKind::Execute,
+            params: "$ cat file".into(),
+            status: ToolStatus::Done,
+            output: vec![ToolOut::Text("line\n".repeat(41))],
+            summary: None,
+        },
+        100,
+        None,
+    );
+    assert_eq!(
+        plain(&body.into_iter().map(|row| row.line).collect::<Vec<_>>())
+            .lines()
+            .last()
+            .unwrap(),
+        "  … 1 more rows (attach for full output)"
+    );
+    assert_eq!(
+        plain(&[crate::wrap::truncate(Line::from("abcdef"), 4)]),
+        "abc…"
+    );
+
+    let mut notice = TranscriptView::new(vec![Item {
+        id: 0,
+        rev: 0,
+        body: ItemBody::Notice {
+            level: Level::Info,
+            text: "info".into(),
+        },
+    }]);
+    assert_eq!(plain(notice.layout(80)), "· info");
 }
 
 #[test]
@@ -531,16 +717,17 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
             .filter(|span| !span.content.trim().is_empty() && span.style.fg != Some(Color::Magenta))
             .all(|span| span.style.add_modifier.contains(Modifier::DIM))
     );
-    let output = demi_render::tool::body(
+    let output = crate::tool::body_gfx(
         match &view.items[1].body {
             ItemBody::Tool(tool) => tool,
             _ => unreachable!(),
         },
         100,
+        None,
     );
     assert!(output.iter().any(|line| {
-        plain(std::slice::from_ref(line)).contains("build output")
-            && line.style.add_modifier.contains(Modifier::DIM)
+        plain(std::slice::from_ref(&line.line)).contains("build output")
+            && line.line.style.add_modifier.contains(Modifier::DIM)
     }));
 
     for (status, icon, color, dimmed) in [
@@ -548,7 +735,6 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
         (ToolStatus::Running, "◐", Some(Color::Cyan), true),
         (ToolStatus::Done, "✓", Some(Color::Green), true),
         (ToolStatus::Failed, "✗", Some(Color::Red), false),
-        (ToolStatus::Cancelled, "⊘", None, true),
     ] {
         let tool = Tool {
             name: "bash".into(),
@@ -558,7 +744,7 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
             output: vec![],
             summary: Some("failure detail".into()),
         };
-        let row = demi_render::tool::header(&tool, 100, false);
+        let row = crate::tool::header(&tool, 100);
         let marker = row.spans.iter().find(|span| span.content == icon).unwrap();
         assert_eq!(marker.style.fg, color, "status {status:?}");
         assert_eq!(
@@ -638,8 +824,99 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
     assert_eq!(v.hit(2), Some(Hit::Tool(2)));
     assert!(v.click(2));
     assert!(!v.expanded.contains(&2));
-    let redacted = demi_render::tool::thinking_lines("secret", true, 30, true, false);
-    assert!(!plain(&redacted).contains("secret"));
+}
+
+#[test]
+fn thinking_collapsed_preserves_inline_styles_truncation_and_zero_width() {
+    let text = "**Plan** and `code`.\n\nNext.";
+    let style = crate::theme::THINKING;
+    let expected = Line::from(
+        "Plan and code."
+            .chars()
+            .enumerate()
+            .map(|(index, ch)| {
+                Span::styled(
+                    ch.to_string(),
+                    if index < 4 {
+                        style.add_modifier(Modifier::BOLD)
+                    } else {
+                        style
+                    },
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .style(style);
+    assert_eq!(crate::tool::thinking_lines(text, 80, false), vec![expected]);
+    {
+        let rows = crate::tool::thinking_lines(text, 4, false);
+        assert_eq!(plain(&rows), "Pla…");
+        assert_eq!(rows[0].style.fg, Some(Color::Indexed(248)));
+        assert!(
+            rows[0]
+                .style
+                .add_modifier
+                .contains(Modifier::DIM | Modifier::ITALIC)
+        );
+        assert!(!rows[0].style.add_modifier.contains(Modifier::REVERSED));
+        physical(&rows, 4);
+    }
+    for expanded in [false, true] {
+        assert!(crate::tool::thinking_lines(text, 0, expanded).is_empty());
+    }
+}
+
+#[test]
+fn thinking_expanded_preserves_body_indentation_and_styles() {
+    let text = "**Plan** and `code`.\n\nNext.";
+    let rows = crate::tool::thinking_lines(text, 80, true);
+    assert_eq!(plain(&rows), "  Plan and code.\n  \n  Next.");
+    for row in &rows {
+        assert_eq!(row.spans[0], Span::raw("  "));
+        assert_eq!(row.style, crate::theme::THINKING);
+        for span in &row.spans[1..] {
+            assert_eq!(span.style.fg, Some(Color::Indexed(248)));
+            assert!(
+                span.style
+                    .add_modifier
+                    .contains(Modifier::DIM | Modifier::ITALIC)
+            );
+        }
+    }
+    let bold: String = rows[0]
+        .spans
+        .iter()
+        .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(bold, "Plan");
+    for (width, expected) in [(1, "a\nb"), (2, " a\n b"), (3, "  a\n  b"), (4, "  ab")] {
+        let rows = crate::tool::thinking_lines("ab", width, true);
+        assert_eq!(plain(&rows), expected);
+        physical(&rows, width);
+        for row in &rows {
+            assert_eq!(row.spans[0], Span::raw(" ".repeat((width - 1).min(2))));
+            assert!(!row.style.add_modifier.contains(Modifier::REVERSED));
+        }
+    }
+}
+
+#[test]
+fn thinking_expanded_without_markdown_rows_falls_back_to_the_styled_gist() {
+    for text in ["", " \n\t\n", "[guide]: https://example.invalid\n"] {
+        for width in [1usize, 2, 3, 80] {
+            let body_width = width - (width - 1).min(2);
+            assert!(markdown(text, body_width).is_empty(), "{text:?}");
+            let expected = Line::from(Vec::<Span<'static>>::new()).style(crate::theme::THINKING);
+            for expanded in [false, true] {
+                assert_eq!(
+                    crate::tool::thinking_lines(text, width, expanded),
+                    vec![expected.clone()],
+                    "{text:?}, width {width}, expanded {expanded}"
+                );
+            }
+        }
+    }
 }
 
 /// The palette follows the terminal: no RGB colour anywhere and no background at all, so
@@ -657,7 +934,7 @@ fn rendered_rows_use_terminal_palette_colours_and_no_backgrounds() {
             }
         }
     }
-    let code = demi_render::highlight::highlight("fn main() { let x = \"s\"; } // c\n", "rs");
+    let code = crate::highlight::highlight("fn main() { let x = \"s\"; } // c\n", "rs");
     let foregrounds: Vec<_> = code.iter().flatten().filter_map(|s| s.style.fg).collect();
     assert!(
         foregrounds.iter().any(|color| matches!(

@@ -5,52 +5,76 @@
 use helix_core::graphemes::next_grapheme_boundary;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Widget};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-use crate::layout::{cursor_location, grapheme_width, label_overlays, rows};
+use crate::layout::{
+    CURSOR_COLUMNS, cursor_location, display_grapheme, grapheme_width, label_overlays, rows,
+};
 use crate::{Editor, Mode};
+
+const HORIZONTAL_BORDERS: u16 = 2;
+const VERTICAL_BORDERS: u16 = 2;
+
+/// The host-provided styles used by the editor widget. Keeping these explicit
+/// lets the editor stay independent of Demi's renderer and palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorStyles {
+    /// Border style for the current input/focus state.
+    pub border: Style,
+    /// Mode-label styles; the editor selects one for the current mode.
+    pub insert_mode: Style,
+    pub normal_mode: Style,
+    pub select_mode: Style,
+    /// Text selected by Helix motions.
+    pub selection: Style,
+    /// `gw` jump target labels.
+    pub jump_label: Style,
+    /// Secondary block cursors (the host owns the primary terminal cursor).
+    pub cursor: Style,
+}
 
 pub struct EditorView<'a> {
     pub editor: &'a Editor,
-    /// Border colour for the current send mode (host-chosen).
-    pub border: Color,
+    pub styles: EditorStyles,
 }
 
 impl EditorView<'_> {
+    /// Text width for wrapping and navigation, excluding borders and the cursor cell.
+    pub fn content_width(width: u16) -> usize {
+        (width.saturating_sub(HORIZONTAL_BORDERS) as usize).saturating_sub(CURSOR_COLUMNS)
+    }
+
     /// Height the box wants for `width` (content rows + 2 borders), capped.
     pub fn desired_height(&self, width: u16, max_rows: u16) -> u16 {
-        let content_width = width.saturating_sub(3) as usize;
+        let content_width = Self::content_width(width);
         let row_count = rows(self.editor, content_width)
             .len()
             .min(u16::MAX as usize) as u16;
-        row_count.min(max_rows.max(1)).max(1).saturating_add(2)
+        row_count
+            .min(max_rows.max(1))
+            .max(1)
+            .saturating_add(VERTICAL_BORDERS)
     }
 
     /// Render and return the terminal cursor position (for `Frame::set_cursor_position`).
     pub fn render_with_cursor(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let ed = self.editor;
+        let styles = self.styles;
         let (label, label_style) = match ed.mode() {
-            Mode::Insert => (ed.mode_label(), Style::new().add_modifier(Modifier::DIM)),
-            Mode::Normal => (
-                ed.mode_label(),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-            Mode::Select => (
-                ed.mode_label(),
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
+            Mode::Insert => (ed.mode_label(), styles.insert_mode),
+            Mode::Normal => (ed.mode_label(), styles.normal_mode),
+            Mode::Select => (ed.mode_label(), styles.select_mode),
         };
         let bottom = match ed.prompt() {
-            Some((_, prompt)) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),
+            Some(prompt) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),
             None => Line::styled(format!(" {label} "), label_style).right_aligned(),
         };
         let block = Block::new()
             .borders(Borders::ALL)
-            .border_style(Style::new().fg(self.border))
+            .border_style(styles.border)
             .title_bottom(bottom);
         let inner = block.inner(area);
         block.render(area, buf);
@@ -63,7 +87,7 @@ impl EditorView<'_> {
 
         // Keep the final inner column for the terminal cursor. In particular,
         // do not let a wide grapheme consume it when only one content cell fits.
-        let content_width = inner.width.saturating_sub(1) as usize;
+        let content_width = (inner.width as usize).saturating_sub(CURSOR_COLUMNS);
         let visual_rows = rows(ed, content_width);
         let primary_cursor = cursor_location(ed, &visual_rows, ed.cursor_offset());
         let overlays = label_overlays(ed, &visual_rows);
@@ -85,27 +109,16 @@ impl EditorView<'_> {
 
             for grapheme in row.text.graphemes(true) {
                 let offset = row.doc_start + char_offset;
-                let width = grapheme_width(grapheme, logical_col);
-                let label_char = overlays.get(&offset);
-                let symbol = if let Some(label_char) = label_char {
-                    let mut symbol = label_char.to_string();
-                    symbol.extend(std::iter::repeat_n(' ', width.saturating_sub(1)));
-                    symbol
-                } else if grapheme == "\t" {
-                    " ".repeat(width)
-                } else if grapheme.width() == 0 {
-                    format!("◌{grapheme}")
-                } else {
-                    grapheme.to_owned()
-                };
+                let label_char = overlays.get(&offset).copied();
+                let (symbol, width) = display_grapheme(grapheme, logical_col, label_char);
 
                 let mut style = if ed.is_selected(offset) {
-                    Style::new().add_modifier(Modifier::REVERSED)
+                    styles.selection
                 } else {
                     Style::new()
                 };
                 if label_char.is_some() {
-                    style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+                    style = styles.jump_label;
                 }
 
                 let available = content_width.saturating_sub(local_x);
@@ -135,11 +148,7 @@ impl EditorView<'_> {
         // The terminal draws only the primary cursor. Paint the others in
         // every mode, after text/selection/labels, including virtual cells on
         // line endings and EOF which have no grapheme in Row::text.
-        let cursor_style = Style::new()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-            .remove_modifier(Modifier::REVERSED);
+        let cursor_style = styles.cursor;
         for (index, range) in ed.selection().iter().enumerate() {
             if index == ed.primary_selection_index() {
                 continue;

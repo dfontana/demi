@@ -5,7 +5,7 @@
 use crate::{Key, KeyCode};
 
 use crate::layout::render_body;
-use crate::{Editor, Mode, Outcome, SubmitKind};
+use crate::{Direction, Editor, HistoryAction, Mode, Outcome, SubmitKind};
 
 /// `<esc>`, `<enter>`, `<a-enter>`, `<s-enter>`, `<c-g>`, `<bs>`, `<left>` … else literal chars.
 fn parse(keys: &str) -> Vec<Key> {
@@ -51,6 +51,21 @@ fn press(ed: &mut Editor, keys: &str) -> Vec<Outcome> {
     parse(keys).into_iter().map(|k| ed.handle_key(k)).collect()
 }
 
+#[test]
+fn is_inserting_tracks_mode_without_changing_mode_api() {
+    let mut ed = Editor::new("");
+    assert!(ed.is_inserting());
+    assert_eq!(ed.mode(), Mode::Insert);
+
+    press(&mut ed, "<esc>");
+    assert!(!ed.is_inserting());
+    assert_eq!(ed.mode(), Mode::Normal);
+
+    press(&mut ed, "i");
+    assert!(ed.is_inserting());
+    assert_eq!(ed.mode(), Mode::Insert);
+}
+
 /// Pi `moveToCol`, in Helix keys: `gh` then `l` × n (after entering Normal).
 fn col(n: usize) -> String {
     format!("<esc>gh{}", "l".repeat(n))
@@ -75,9 +90,9 @@ fn literal_paste_is_atomic_normalized_and_never_dispatches_keys() {
         };
         assert_eq!(ed.text(), text);
         assert_eq!(ed.mode(), after);
-        ed.undo_redo(true);
+        ed.undo_redo(HistoryAction::Undo);
         assert_eq!(ed.text(), "original");
-        ed.undo_redo(false);
+        ed.undo_redo(HistoryAction::Redo);
         assert_eq!(ed.text(), text);
     }
 }
@@ -142,7 +157,7 @@ fn select_paste_inserts_at_every_cursor_and_preserves_private_sentinel() {
     assert_eq!(ed.selection().len(), 2);
     assert_eq!(ed.mode(), Mode::Normal);
     assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
-    ed.undo_redo(true);
+    ed.undo_redo(HistoryAction::Undo);
     assert_eq!(ed.text(), "a表c🙂e\r");
     ed.mode = Mode::Insert;
     ed.paste("X");
@@ -966,6 +981,27 @@ fn linewise_change_opens_a_replacement_line_and_groups_undo() {
     press(&mut ed, "u");
     assert_eq!(ed.text(), "one\ntwo");
     assert_eq!(ed.selection_text().as_deref(), Some("one\n"));
+    press(&mut ed, "U");
+    assert_eq!(ed.text(), "X\ntwo");
+    assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
+}
+
+#[test]
+fn linewise_change_in_select_mode_replaces_above_the_surviving_line() {
+    let mut ed = check(
+        "first\nmiddle\nlast",
+        "<esc>ggjvxcX<esc>",
+        "first\nX\nlast",
+        (1, 1),
+        Mode::Normal,
+        None,
+    );
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), "first\nmiddle\nlast");
+    assert_eq!(ed.selection_text().as_deref(), Some("middle\n"));
+    press(&mut ed, "U");
+    assert_eq!(ed.text(), "first\nX\nlast");
+    assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
 }
 
 #[test]
@@ -991,6 +1027,19 @@ fn copy_selection_skips_lines_too_short_for_its_columns() {
         (2, 2),
         Mode::Normal,
         Some("y"),
+    );
+    assert_eq!(ed.selection().len(), 2);
+}
+
+#[test]
+fn copy_selection_down_uses_tab_stops_for_visual_columns() {
+    let ed = check(
+        "a\tbc\n123456",
+        "<esc>ggllC",
+        "a\tbc\n123456",
+        (1, 4),
+        Mode::Normal,
+        Some("5"),
     );
     assert_eq!(ed.selection().len(), 2);
 }
@@ -1048,6 +1097,11 @@ fn vertical_motion_follows_word_and_hard_wrapped_visual_rows() {
     assert_eq!(hard_wrapped.cursor_offset(), 2);
     press(&mut hard_wrapped, "<down><down>");
     assert_eq!(hard_wrapped.cursor_offset(), 10);
+}
+
+#[test]
+fn helix_cursor_format_uses_the_shared_tab_width() {
+    assert_eq!(super::fmt().tab_width, super::TAB_WIDTH as u16);
 }
 
 #[test]
@@ -1309,6 +1363,61 @@ fn regex_prompt_uses_smart_case_and_multiline_anchors() {
 }
 
 #[test]
+fn regex_selection_and_search_share_unicode_smart_case_and_anchors() {
+    for (pattern, starts) in [
+        ("é", vec![0, 2, 4, 6]),
+        ("É", vec![0, 4]),
+        ("^é$", vec![0, 2, 4, 6]),
+        ("^É$", vec![0, 4]),
+    ] {
+        let mut ed = Editor::new("É\né\nÉ\né\n");
+        press(&mut ed, "<esc>%");
+        ed.select_regex(pattern);
+        assert_eq!(
+            ed.selection().iter().map(|r| r.from()).collect::<Vec<_>>(),
+            starts,
+            "select {pattern}"
+        );
+        ed.search = Some(pattern.into());
+        ed.set_sel(helix_core::Selection::point(ed.input_end()));
+        for &start in starts.iter().cycle().take(starts.len() + 1) {
+            ed.search(Direction::Forward);
+            assert_eq!(ed.selection()[0].from(), start, "next {pattern}");
+        }
+        for &start in starts.iter().rev() {
+            ed.search(Direction::Backward);
+            assert_eq!(ed.selection()[0].from(), start, "previous {pattern}");
+        }
+    }
+}
+
+#[test]
+fn empty_and_invalid_regex_patterns_keep_their_caller_specific_behavior() {
+    let mut ed = Editor::new("one two");
+    press(&mut ed, "<esc>%");
+    let selection = ed.selection();
+    for pattern in ["", "["] {
+        ed.select_regex(pattern);
+        assert_eq!(ed.selection(), selection);
+    }
+    ed.search = Some("[".into());
+    for direction in [Direction::Forward, Direction::Backward] {
+        ed.search(direction);
+        assert_eq!(ed.selection(), selection);
+    }
+    // Unlike select_regex, search accepts an empty regex. Its zero-width
+    // match at byte zero is ignored; a later one becomes a block selection.
+    ed.set_sel(helix_core::Selection::point(0));
+    ed.search = Some(String::new());
+    ed.search(Direction::Forward);
+    assert_eq!(ed.selection_text().as_deref(), Some("n"));
+    ed.set_sel(helix_core::Selection::point(0));
+    let selection = ed.selection();
+    ed.search(Direction::Backward);
+    assert_eq!(ed.selection(), selection);
+}
+
+#[test]
 fn validated_regex_becomes_the_search_pattern() {
     check(
         "a1 b22",
@@ -1453,6 +1562,32 @@ fn insert_newline_inherits_indent_and_trims_trailing_whitespace() {
         None,
     );
     check("  ", "<c-j>X", "\n  X", (1, 3), Mode::Insert, None);
+}
+
+#[test]
+fn newline_and_open_share_tab_aware_fallback_indentation() {
+    for (prefix, indentation) in [
+        ("", ""),
+        (" ", ""),
+        ("   ", "  "),
+        ("\t", "    "),
+        (" \t ", "    "),
+        ("\t   ", "      "),
+        ("\t\t ", "        "),
+    ] {
+        let text = format!("{prefix}one");
+        let expected = format!("{text}\n{indentation}X");
+        for keys in ["<s-enter>X", "<esc>ggoX"] {
+            let mut ed = Editor::new(&text);
+            press(&mut ed, keys);
+            assert_eq!(ed.text(), expected, "prefix {prefix:?}, keys {keys}");
+            assert_eq!(ed.cursor(), (1, indentation.len() + 1));
+        }
+        let mut ed = Editor::new(&text);
+        press(&mut ed, "<esc>ggOX");
+        assert_eq!(ed.text(), format!("{indentation}X\n{text}"));
+        assert_eq!(ed.cursor(), (0, indentation.len() + 1));
+    }
 }
 
 #[test]

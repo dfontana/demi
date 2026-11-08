@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use demi_protocol::mcp::{McpCatalogEntry, McpTransport};
 use serde_json::Value;
 
+use crate::util::Result;
+
 /// Merge the global MCP config with `<cwd>/.mcp.json`, with project entries
 /// replacing global entries by name. Individual malformed server values stay
 /// visible as `invalid`; unreadable or malformed config files return an error
 /// that names the source rather than silently hiding it.
-pub fn catalog(pi_agent_dir: &Path, cwd: &Path) -> Result<Vec<McpCatalogEntry>, String> {
+pub fn catalog(pi_agent_dir: &Path, cwd: &Path) -> Result<Vec<McpCatalogEntry>> {
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err(format!(
             "mcp.catalog cwd {} is not an absolute directory",
@@ -26,7 +28,7 @@ pub fn catalog(pi_agent_dir: &Path, cwd: &Path) -> Result<Vec<McpCatalogEntry>, 
     Ok(entries.into_values().collect())
 }
 
-fn read_config(path: &Path, entries: &mut BTreeMap<String, McpCatalogEntry>) -> Result<(), String> {
+fn read_config(path: &Path, entries: &mut BTreeMap<String, McpCatalogEntry>) -> Result<()> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

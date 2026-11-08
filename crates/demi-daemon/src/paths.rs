@@ -41,8 +41,17 @@ impl Paths {
         self.runtime.join("demid.sock")
     }
 
+    /// Per-agent shim control socket: `<runtime>/s/<id>.sock`.
+    pub fn shim_sock(&self, id: &AgentId) -> PathBuf {
+        demi_shim::paths::shim_sock(&self.runtime, &id.0)
+    }
+
     pub fn lock(&self) -> PathBuf {
         self.runtime.join("demid.lock")
+    }
+
+    pub(crate) fn zmx_dir(&self) -> PathBuf {
+        self.runtime.join("zmx")
     }
 
     pub fn db(&self) -> PathBuf {
@@ -66,5 +75,35 @@ impl Paths {
     /// Demi workspace (shared mode): `cache/repo`.
     pub fn repo_caches(&self) -> PathBuf {
         self.cache.join("repo")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shim_sock_uses_the_canonical_runtime_layout() {
+        let paths = Paths {
+            runtime: PathBuf::from("/tmp/demi-1000"),
+            state: PathBuf::new(),
+            data: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        assert_eq!(
+            paths.shim_sock(&AgentId::from("01HABC")),
+            PathBuf::from("/tmp/demi-1000/s/01HABC.sock")
+        );
+    }
+
+    #[test]
+    fn zmx_dir_uses_the_canonical_runtime_layout() {
+        let paths = Paths {
+            runtime: PathBuf::from("/tmp/demi-1000"),
+            state: PathBuf::new(),
+            data: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        assert_eq!(paths.zmx_dir(), PathBuf::from("/tmp/demi-1000/zmx"));
     }
 }

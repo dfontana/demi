@@ -17,7 +17,7 @@ pub fn render(src: &str, width: usize) -> Result<String, String> {
         ))
         .map_err(|e| e.to_string())?;
     let RenderOutput::Ascii(Some(o)) = out else {
-        return Err("no diagram".into());
+        return Err(NO_DIAGRAM_ERROR.into());
     };
     let text = o.as_text().to_string();
     if text.lines().any(|l| l.width() > width) {
@@ -26,7 +26,9 @@ pub fn render(src: &str, width: usize) -> Result<String, String> {
     Ok(text)
 }
 
-/// Raster scale: crisp on HiDPI screens; [`crate::graphics::fit`] shrinks the
+const NO_DIAGRAM_ERROR: &str = "no diagram";
+
+/// Raster scale: crisp on HiDPI screens; image fitting shrinks the
 /// image to the pane.
 const SCALE: f32 = 2.0;
 
@@ -46,7 +48,7 @@ pub fn raster(src: &str) -> Result<std::sync::Arc<crate::graphics::Png>, String>
             .render(RenderRequest::png(src, OperationControl::new(), request))
             .map_err(|e| e.to_string())?;
         let RenderOutput::Png(Some(o)) = out else {
-            return Err("no diagram".into());
+            return Err(NO_DIAGRAM_ERROR.into());
         };
         Ok(crate::graphics::Png::from_bytes(
             &o.bytes,
@@ -60,4 +62,14 @@ pub fn raster(src: &str) -> Result<std::sync::Arc<crate::graphics::Png>, String>
 /// Loads the system fonts the first raster needs (about 0.1 s), off the UI thread.
 pub fn prewarm() {
     let _ = raster("flowchart LR\n  a --> b");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NO_DIAGRAM_ERROR;
+
+    #[test]
+    fn no_diagram_error_is_byte_exact() {
+        assert_eq!(NO_DIAGRAM_ERROR.as_bytes(), b"no diagram");
+    }
 }

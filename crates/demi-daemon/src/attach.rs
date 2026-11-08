@@ -7,10 +7,16 @@ use crate::{
 };
 use demi_adapters::driver::Launch;
 use demi_protocol::agent::McpSel;
-use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
+use demi_protocol::attach::{
+    ATTACH_EXEC_EXIT_FLAG, ATTACH_EXEC_LOCK_FLAG, ATTACH_EXEC_SEPARATOR, AttachResult,
+    AttachStatus, LeaseState,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 use tokio::process::Command;
+
+const ZMX_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const ZMX_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Lease {
@@ -23,10 +29,10 @@ pub(crate) struct Lease {
     pub since: Option<String>,
 }
 impl Lease {
-    pub fn new(cfg: &Config, rec: &AgentRecord, force: bool) -> Self {
-        let token = ulid();
+    pub fn new(cfg: &Config, rec: &AgentRecord, force: bool) -> Result<Self> {
+        let token = ulid()?;
         let dir = cfg.paths.agent_dir(&rec.id);
-        Self {
+        Ok(Self {
             status: AttachStatus {
                 lease_id: token.clone(),
                 state: LeaseState::Releasing,
@@ -37,7 +43,7 @@ impl Lease {
             exit: dir.join(format!("attach.{token}.exit")),
             force,
             since: None,
-        }
+        })
     }
     pub fn active(&self) -> bool {
         matches!(
@@ -54,7 +60,7 @@ impl Lease {
             cwd: rec.cwd.clone(),
             env: BTreeMap::from([(
                 "ZMX_DIR".into(),
-                cfg.paths.runtime.join("zmx").to_string_lossy().into_owned(),
+                cfg.paths.zmx_dir().to_string_lossy().into_owned(),
             )]),
             unset_env: vec!["ZMX_SESSION".into()],
             zmx_session: self.status.zmx_session.clone(),
@@ -116,14 +122,7 @@ pub(crate) fn env(
     );
     // Identity wins over user extras. Clear inherited headless values in launchers.
     env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
-    env.insert(
-        "DEMI_ROLE".into(),
-        match rec.role {
-            demi_protocol::agent::Role::Director => "director",
-            demi_protocol::agent::Role::Worker => "worker",
-        }
-        .into(),
-    );
+    env.insert("DEMI_ROLE".into(), rec.role.as_str().into());
     env.insert("DEMI_DEPTH".into(), rec.depth.to_string());
     env.insert(
         "DEMI_SOCKET".into(),
@@ -133,8 +132,6 @@ pub(crate) fn env(
         "DEMI_RUNTIME_DIR".into(),
         cfg.paths.runtime.to_string_lossy().into_owned(),
     );
-    env.remove("DEMI_HEADLESS");
-    env.remove("DEMI_PARENT_ID");
     // The shim inherits the daemon env. Empty values prevent parent markers leaking.
     env.insert(
         "DEMI_PARENT_ID".into(),
@@ -169,14 +166,14 @@ fn zmx(cfg: &Config) -> Result<Command> {
     let mut c = Command::new(bin);
     c.args(args)
         .env_remove("ZMX_SESSION")
-        .env("ZMX_DIR", cfg.paths.runtime.join("zmx"))
+        .env("ZMX_DIR", cfg.paths.zmx_dir())
         .stdin(Stdio::null())
         .kill_on_drop(true);
     Ok(c)
 }
 
 pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
-    let out = tokio::time::timeout(Duration::from_secs(5), zmx(cfg)?.arg("list").output())
+    let out = tokio::time::timeout(ZMX_LIST_TIMEOUT, zmx(cfg)?.arg("list").output())
         .await
         .map_err(|_| "zmx list timed out".to_string())?
         .map_err(ctx("zmx list"))?;
@@ -196,29 +193,41 @@ pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
 /// any value inherited from demid's own environment.
 pub(crate) const CACHE_ENV: &str = "DEMI_CACHE_DIR";
 
+fn exec_argv(
+    mut helper: Vec<String>,
+    lock: &std::path::Path,
+    exit: &std::path::Path,
+    child: Vec<String>,
+) -> Vec<String> {
+    helper.extend([
+        ATTACH_EXEC_LOCK_FLAG.into(),
+        lock.to_string_lossy().into_owned(),
+        ATTACH_EXEC_EXIT_FLAG.into(),
+        exit.to_string_lossy().into_owned(),
+        ATTACH_EXEC_SEPARATOR.into(),
+    ]);
+    helper.extend(child);
+    helper
+}
+
 pub(crate) async fn create(
     cfg: &Config,
     rec: &AgentRecord,
     lease: &Lease,
     places: &crate::config::Places,
 ) -> Result<()> {
-    demi_shim::private_dir(&cfg.paths.runtime.join("zmx"))?;
+    demi_shim::private_dir(&cfg.paths.zmx_dir())?;
     let env = env(cfg, rec, false, places);
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
-    let mut helper = cfg.exec.clone();
-    helper.extend([
-        "--lock".into(),
-        cfg.paths
+    let helper = exec_argv(
+        cfg.exec.clone(),
+        &cfg.paths
             .agent_dir(&rec.id)
-            .join("shim.lock")
-            .to_string_lossy()
-            .into_owned(),
-        "--exit".into(),
-        lease.exit.to_string_lossy().into_owned(),
-        "--".into(),
-    ]);
-    helper.extend(argv(cfg, rec, false)?);
+            .join(demi_shim::paths::SHIM_LOCK),
+        &lease.exit,
+        argv(cfg, rec, false)?,
+    );
     let mut c = zmx(cfg)?;
     for name in &unset {
         c.env_remove(name);
@@ -231,7 +240,7 @@ pub(crate) async fn create(
         .arg(format!("demi_agent={}", rec.id))
         .arg(&lease.status.zmx_session)
         .args(helper);
-    let out = tokio::time::timeout(Duration::from_secs(10), c.output())
+    let out = tokio::time::timeout(ZMX_CREATE_TIMEOUT, c.output())
         .await
         .map_err(|_| "zmx create timed out (lease retained until reconciled)".to_string())?
         .map_err(ctx("zmx create"))?;
@@ -242,4 +251,64 @@ pub(crate) async fn create(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_support::{daemon, record};
+    use demi_protocol::agent::Role;
+    use demi_protocol::attach::ATTACH_EXEC_COMMAND;
+
+    #[test]
+    fn attach_exec_flags_precede_the_exact_pi_argv_after_separator() {
+        let helper = exec_argv(
+            vec!["demi".into(), ATTACH_EXEC_COMMAND.into()],
+            std::path::Path::new("agent dir/shim.lock"),
+            std::path::Path::new("agent dir/attach.exit"),
+            vec![
+                "pi".into(),
+                "--model".into(),
+                "provider/model".into(),
+                "--lock".into(),
+                "child-value".into(),
+            ],
+        );
+        assert_eq!(
+            helper,
+            [
+                "demi",
+                "attach-exec",
+                "--lock",
+                "agent dir/shim.lock",
+                "--exit",
+                "agent dir/attach.exit",
+                "--",
+                "pi",
+                "--model",
+                "provider/model",
+                "--lock",
+                "child-value",
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_env_preserves_role_labels_in_headless_and_attached_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        for (role, expected_role) in [(Role::Worker, "worker"), (Role::Director, "director")] {
+            let mut rec = record("A1".into());
+            rec.role = role;
+            rec.spec.role = role;
+            // Demi's actual identity still wins over dispatch's environment.
+            rec.spec.env.insert("DEMI_ROLE".into(), "spoof".into());
+            for headless in [true, false] {
+                let env = env(&d.cfg, &rec, headless, &Default::default());
+                assert_eq!(env["DEMI_ROLE"], expected_role);
+                assert_eq!(env["DEMI_AGENT_ID"], rec.id.0);
+                assert_eq!(env["DEMI_HEADLESS"], if headless { "1" } else { "" });
+            }
+        }
+    }
 }

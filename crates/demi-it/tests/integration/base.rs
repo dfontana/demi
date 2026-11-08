@@ -21,8 +21,8 @@ fn jj_revision(w: &World, cwd: &Path, revset: &str) -> String {
 fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
     let mut w = World::new();
     let repo = w.repo("base-repo");
-    w.jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
-    w.jj(
+    w.repo_jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
+    w.repo_jj(
         &repo,
         &[
             "config",
@@ -89,7 +89,7 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
 fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_base() {
     let mut w = World::new();
     let repo = w.repo("nested-base-repo");
-    w.jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
+    w.repo_jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
     let main = jj_revision(&w, &repo, "main");
 
     w.start();

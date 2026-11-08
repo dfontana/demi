@@ -1,9 +1,9 @@
 use demi_editor::layout::{render_body, rows, wrap_line};
 use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Key, KeyCode, Mode};
+use demi_editor::{Editor, EditorStyles, Key, KeyCode, Mode, Outcome};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier};
+use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -25,14 +25,57 @@ fn normal_at(editor: &mut Editor, column: usize) {
     }
 }
 
+fn editor_styles(border: Color) -> EditorStyles {
+    EditorStyles {
+        border: Style::new().fg(border),
+        insert_mode: Style::new().add_modifier(Modifier::DIM),
+        normal_mode: Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        select_mode: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        selection: Style::new().add_modifier(Modifier::REVERSED),
+        jump_label: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        cursor: Style::new()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
 fn render(editor: &Editor, area: Rect) -> (Buffer, Option<Position>) {
     let mut buffer = Buffer::empty(area);
     let cursor = EditorView {
         editor,
-        border: Color::Blue,
+        styles: editor_styles(Color::Blue),
     }
     .render_with_cursor(area, &mut buffer);
     (buffer, cursor)
+}
+
+fn assert_layout_widget_parity(editor: &Editor, content_width: usize) {
+    let visual_rows = rows(editor, content_width);
+    let expected = render_body(editor, content_width + 1);
+    assert_eq!(expected.len(), visual_rows.len());
+
+    // Two borders plus the widget's reserved cursor column.
+    let area = Rect::new(
+        3,
+        5,
+        (content_width + 3) as u16,
+        (visual_rows.len() + 2) as u16,
+    );
+    let (buffer, _) = render(editor, area);
+    for (row_index, line) in expected.iter().enumerate() {
+        let y = area.y + 1 + row_index as u16;
+        let mut x = area.x + 1;
+        for grapheme in line.graphemes(true) {
+            assert_eq!(
+                buffer[(x, y)].symbol(),
+                grapheme,
+                "layout/widget mismatch at row {row_index}, column {} for {line:?}",
+                x - area.x - 1
+            );
+            x += grapheme.width().max(1) as u16;
+        }
+    }
 }
 
 #[test]
@@ -45,7 +88,7 @@ fn trailing_terminator_does_not_add_a_visual_row() {
     assert_eq!(
         EditorView {
             editor: &editor,
-            border: Color::Blue,
+            styles: editor_styles(Color::Blue),
         }
         .desired_height(40, 10),
         3
@@ -119,6 +162,119 @@ fn renders_combining_zwj_wide_and_tab_graphemes_without_splitting() {
 }
 
 #[test]
+fn layout_and_widget_render_graphemes_identically_across_soft_wraps_and_labels() {
+    let family = "👩‍👩‍👧‍👦";
+    let text = format!("\u{301}a\t界{family}Z");
+    let editor = Editor::new(&text);
+    let visual_rows = rows(&editor, 8);
+    assert_eq!(
+        visual_rows
+            .iter()
+            .map(|row| (row.doc_start, row.visual_start))
+            .collect::<Vec<_>>(),
+        [(0, 0), ("\u{301}a\t".chars().count(), 4)]
+    );
+    assert_eq!(
+        render_body(&editor, 9),
+        ["◌\u{301}a".to_owned(), format!("界{family}Z")]
+    );
+    assert_layout_widget_parity(&editor, 8);
+
+    // The first label replaces a wide grapheme but occupies its two cells;
+    // the second label still maps to the next logical character.
+    let mut labelled = Editor::new("base 界x tail");
+    key(&mut labelled, KeyCode::Esc);
+    chars(&mut labelled, "gggw");
+    let target = "base ".chars().count();
+    let (labels, prefix) = labelled.labels().expect("jump labels are active");
+    assert_eq!(prefix, None);
+    let (label, offset) = labels
+        .iter()
+        .find(|(_, offset)| *offset == target)
+        .expect("the wide second word is a jump target");
+    assert_eq!(*offset, target);
+    let label = label.chars().collect::<Vec<_>>();
+    let area = Rect::new(3, 5, 23, 4);
+    let (buffer, _) = render(&labelled, area);
+    let label_x = area.x + 1 + "base ".chars().count() as u16;
+    let label_y = area.y + 1;
+    assert_eq!(buffer[(label_x, label_y)].symbol(), label[0].to_string());
+    assert_eq!(buffer[(label_x + 1, label_y)].symbol(), " ");
+    assert_eq!(
+        buffer[(label_x + 2, label_y)].symbol(),
+        label[1].to_string()
+    );
+    assert_eq!(buffer[(label_x, label_y)].style().fg, Some(Color::Red));
+    assert_eq!(buffer[(label_x + 2, label_y)].style().fg, Some(Color::Red));
+    assert_layout_widget_parity(&labelled, 20);
+}
+
+#[test]
+fn tab_expansion_uses_the_shared_width_for_layout_and_rendering() {
+    let editor = Editor::new("a\tb");
+    let visual_rows = rows(&editor, 5);
+    assert_eq!(visual_rows.len(), 1);
+    assert_eq!(visual_rows[0].text, "a\tb");
+
+    let (buffer, cursor) = render(&editor, Rect::new(0, 0, 8, 4));
+    let y = 1;
+    assert_eq!(buffer[(1, y)].symbol(), "a");
+    for x in 2..=4 {
+        assert_eq!(buffer[(x, y)].symbol(), " ");
+    }
+    assert_eq!(buffer[(5, y)].symbol(), "b");
+    assert_eq!(cursor, Some(Position::new(6, y)));
+}
+
+#[test]
+fn wrapped_rows_keep_character_offsets_and_tab_stops_from_the_logical_column() {
+    let editor = Editor::new("abcde\tX");
+    let visual_rows = rows(&editor, 4);
+    assert_eq!(
+        visual_rows
+            .iter()
+            .map(|row| (row.text.as_str(), row.doc_start, row.visual_start))
+            .collect::<Vec<_>>(),
+        [("abcd", 0, 0), ("e\t", 4, 4), ("X", 6, 8)]
+    );
+    assert_eq!(render_body(&editor, 5), ["abcd", "e", "X"]);
+    assert_layout_widget_parity(&editor, 4);
+
+    let area = Rect::new(0, 0, 7, 5);
+    let (buffer, cursor) = render(&editor, area);
+    assert_eq!(buffer[(1, 2)].symbol(), "e");
+    for x in 2..=4 {
+        assert_eq!(buffer[(x, 2)].symbol(), " ", "tab cell at x={x}");
+    }
+    assert_eq!(buffer[(1, 3)].symbol(), "X");
+    assert_eq!(cursor, Some(Position::new(2, 3)));
+
+    // At content width two, the tab on the second wrapped row begins at
+    // logical column three: it occupies one cell, not three row-local cells.
+    let mut narrow = Editor::new("abc\tX");
+    let narrow_rows = rows(&narrow, 2);
+    assert_eq!(
+        narrow_rows
+            .iter()
+            .map(|row| (row.text.as_str(), row.doc_start, row.visual_start))
+            .collect::<Vec<_>>(),
+        [("ab", 0, 0), ("c\t", 2, 2), ("X", 4, 4)]
+    );
+    assert_eq!(render_body(&narrow, 3), ["ab", "c", "X"]);
+    assert_layout_widget_parity(&narrow, 2);
+
+    normal_at(&mut narrow, 3);
+    chars(&mut narrow, "vl");
+    let (buffer, _) = render(&narrow, Rect::new(0, 0, 5, 5));
+    assert_eq!(buffer[(2, 2)].symbol(), " ");
+    let tab_style = buffer[(2, 2)].style();
+    assert!(
+        tab_style.add_modifier.contains(Modifier::REVERSED),
+        "the single logical tab cell is selected and rendered"
+    );
+}
+
+#[test]
 fn tiny_and_zero_sized_rectangles_are_safe() {
     let editor = Editor::new("content");
     for (width, height) in [(0, 0), (0, 2), (1, 1), (1, 3), (2, 2), (3, 1), (3, 3)] {
@@ -134,11 +290,68 @@ fn tiny_and_zero_sized_rectangles_are_safe() {
     assert_eq!(
         EditorView {
             editor: &editor,
-            border: Color::Blue,
+            styles: editor_styles(Color::Blue),
         }
         .desired_height(0, 0),
         3
     );
+}
+
+#[test]
+fn content_width_and_height_account_for_borders_and_the_cursor_column() {
+    for (width, expected) in [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 1),
+        (7, 4),
+        (u16::MAX, 65_532),
+    ] {
+        assert_eq!(EditorView::content_width(width), expected);
+    }
+
+    let editor = Editor::new("abcd");
+    let view = EditorView {
+        editor: &editor,
+        styles: editor_styles(Color::Blue),
+    };
+    for (width, expected) in [(0, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 3)] {
+        assert_eq!(view.desired_height(width, 10), expected, "width {width}");
+        assert_eq!(view.desired_height(width, 0), 3);
+    }
+}
+
+#[test]
+fn regex_prompt_keeps_its_border_label_and_consumes_accept_or_cancel() {
+    for finish in [KeyCode::Enter, KeyCode::Esc] {
+        let mut editor = Editor::new("a1 b22 c333");
+        key(&mut editor, KeyCode::Esc);
+        chars(&mut editor, "%");
+        let original = editor.selection();
+        chars(&mut editor, "s[0-9]+");
+        let area = Rect::new(3, 4, 40, 5);
+        let (buffer, _) = render(&editor, area);
+        let bottom: String = (area.x..area.right())
+            .map(|x| buffer[(x, area.bottom() - 1)].symbol())
+            .collect();
+        assert!(bottom.contains(" s/ [0-9]+█ "), "{bottom}");
+        assert_eq!(editor.selection().len(), 3, "live preview");
+
+        assert_eq!(editor.handle_key(Key::new(finish)), Outcome::Handled);
+        let (buffer, _) = render(&editor, area);
+        let bottom: String = (area.x..area.right())
+            .map(|x| buffer[(x, area.bottom() - 1)].symbol())
+            .collect();
+        assert!(bottom.contains(" NORMAL "), "{bottom}");
+        assert!(!bottom.contains(" s/ "), "{bottom}");
+        if finish == KeyCode::Esc {
+            assert_eq!(editor.selection(), original);
+        } else {
+            assert_eq!(editor.selection().len(), 3);
+        }
+        assert_eq!(editor.text(), "a1 b22 c333");
+    }
 }
 
 #[test]
@@ -172,7 +385,7 @@ fn vertical_navigation_and_rendered_cursor_share_the_viewport_width() {
     let mut editor = Editor::new("abcdefghij");
     // The widget's area is seven columns: two borders and the reserved cursor
     // column leave the same four text columns used by navigation.
-    editor.set_viewport_width(4);
+    editor.set_viewport_width(EditorView::content_width(7));
     key(&mut editor, KeyCode::Up);
     assert_eq!(editor.cursor_offset(), 6);
 

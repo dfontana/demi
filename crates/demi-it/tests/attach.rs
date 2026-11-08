@@ -4,66 +4,42 @@ use demi_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, Write},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::Stdio,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
+mod common;
+use common::{BIN, Client, World, wait};
 
-struct World {
-    dir: TempDir,
-    daemon: Option<Child>,
-    starts: u32,
-}
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        for p in ["home", "work"] {
-            fs::create_dir(dir.path().join(p)).unwrap();
-        }
-        fs::write(dir.path().join("pi.py"), PI).unwrap();
-        fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
-        fs::write(dir.path().join("jj.toml"), "").unwrap();
-        Self {
-            dir,
-            daemon: None,
-            starts: 0,
-        }
-    }
-    fn path(&self, p: &str) -> PathBuf {
-        self.dir.path().join(p)
+        let mut world = Self::socket_only();
+        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("zmx.py"), ZMX).unwrap();
+        fs::write(world.path("jj.toml"), "").unwrap();
+        world.extra_env.extend([
+            ("ZMX_SESSION".into(), "owner-parent-must-not-leak".into()),
+            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
+            (
+                "DEMI_PI_COMMAND".into(),
+                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+            ),
+            (
+                "DEMI_ZMX_COMMAND".into(),
+                json!(["python3", world.path("zmx.py")]).to_string(),
+            ),
+        ]);
+        world
     }
     fn start(&mut self) {
         self.start_with_mcp_snapshot(None);
     }
     fn start_with_mcp_snapshot(&mut self, snapshot: Option<&str>) {
         self.starts += 1;
-        let home = self.path("home");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = self.cmd(BIN);
         cmd.arg("daemon")
-            .current_dir(self.path("work"))
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("ZMX_SESSION", "owner-parent-must-not-leak")
-            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env(
-                "DEMI_PI_COMMAND",
-                json!(["python3", self.path("pi.py"), BIN]).to_string(),
-            )
-            .env(
-                "DEMI_ZMX_COMMAND",
-                json!(["python3", self.path("zmx.py")]).to_string(),
-            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(self.path(&format!("daemon-{}.log", self.starts))).unwrap());
@@ -83,13 +59,7 @@ impl World {
             .collect()
     }
     fn kill(&mut self) {
-        if let Some(mut p) = self.daemon.take() {
-            p.kill().unwrap();
-            p.wait().unwrap();
-        }
-    }
-    fn client(&self) -> Client {
-        Client::new(&self.path("rt/demid.sock"))
+        self.kill_daemon();
     }
     fn finish(&self, id: &str) {
         fs::write(self.path(&format!("home/finish-{id}")), "").unwrap();
@@ -100,29 +70,6 @@ impl World {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
-    }
-}
-impl Drop for World {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("daemon logs: {}", self.logs());
-            if let Ok(agents) = self.path("home/state/demi/agents").read_dir() {
-                for a in agents.flatten() {
-                    for n in 1..=3 {
-                        if let Ok(log) =
-                            fs::read_to_string(a.path().join(format!("stderr.{n}.log")))
-                        {
-                            eprintln!("harness stderr: {log}");
-                        }
-                    }
-                }
-            }
-        }
-        self.kill();
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.dir.path())
-            .status();
     }
 }
 fn assistant_messages(snapshot: &Value) -> Vec<String> {
@@ -141,61 +88,11 @@ fn assistant_messages(snapshot: &Value) -> Vec<String> {
         .collect()
 }
 
-fn wait(mut f: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + WAIT;
-    while Instant::now() < until {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    f()
-}
-struct Client {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
-    n: u64,
-}
 impl Client {
-    fn new(path: &Path) -> Self {
-        let s = UnixStream::connect(path).unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        let mut c = Self {
-            r: BufReader::new(s.try_clone().unwrap()),
-            w: s,
-            n: 0,
-        };
-        c.ok(
-            "hello",
-            json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
-        );
-        c
-    }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        self.n += 1;
-        writeln!(
-            self.w,
-            "{}",
-            json!({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
-        )
-        .unwrap();
-        loop {
-            let mut line = String::new();
-            assert!(self.r.read_line(&mut line).unwrap() > 0);
-            let v: Value = serde_json::from_str(&line).unwrap();
-            if v["id"] == self.n {
-                return if v.get("error").is_some() {
-                    Err(v["error"].clone())
-                } else {
-                    Ok(v["result"].clone())
-                };
-            }
-        }
+        self.request(method, params)
     }
-    fn ok(&mut self, method: &str, params: Value) -> Value {
-        self.call(method, params)
-            .unwrap_or_else(|e| panic!("{method}: {e}"))
-    }
+
     fn spawn(&mut self, w: &World, task: &str, env: Value) -> String {
         self.ok(
             "agents.spawn",
@@ -204,19 +101,6 @@ impl Client {
             .as_str()
             .unwrap()
             .into()
-    }
-    fn row(&mut self, id: &str) -> Value {
-        self.ok("agents.get", json!({"id":id}))["row"].clone()
-    }
-    fn idle(&mut self, id: &str) {
-        let mut last = Value::Null;
-        assert!(
-            wait(|| {
-                last = self.row(id);
-                last["lifecycle"]["state"] == "running" && last["status"] == "idle"
-            }),
-            "last row: {last}"
-        );
     }
     fn state(&mut self, id: &str) -> Value {
         self.ok("attach.status", json!({"id":id}))
@@ -510,7 +394,7 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
     }
     // Run the exact host argv with its env/unsetEnv and inherited terminal.
     let args = result["argv"].as_array().unwrap();
-    let mut host = Command::new(args[0].as_str().unwrap());
+    let mut host = w.cmd(args[0].as_str().unwrap());
     host.args(args[1..].iter().map(|s| s.as_str().unwrap()))
         .env("HOME", w.path("home"));
     for (k, v) in result["env"].as_object().unwrap() {
@@ -993,13 +877,7 @@ fn interrupt_ends_a_default_attach_wait() {
 }
 
 fn delivery_bridge(w: &World, id: &str) -> Client {
-    let socket = UnixStream::connect(w.path("rt/demid.sock")).unwrap();
-    socket.set_read_timeout(Some(WAIT)).unwrap();
-    let mut c = Client {
-        r: BufReader::new(socket.try_clone().unwrap()),
-        w: socket,
-        n: 0,
-    };
+    let mut c = Client::connect(&w.path("rt/demid.sock"));
     c.ok(
         "hello",
         json!({"client":"bridge","protocolVersion":PROTOCOL_VERSION,"agentId":id}),
@@ -1008,9 +886,7 @@ fn delivery_bridge(w: &World, id: &str) -> Client {
 }
 fn delivery_claim(c: &mut Client) -> Value {
     loop {
-        let mut line = String::new();
-        assert!(c.r.read_line(&mut line).unwrap() > 0);
-        let value: Value = serde_json::from_str(&line).unwrap();
+        let value = c.note().expect("delivery claim");
         if value["method"] == "deliveries.claim" {
             return value["params"]["deliveries"].clone();
         }
@@ -1018,13 +894,16 @@ fn delivery_claim(c: &mut Client) -> Value {
 }
 fn request_claim(c: &mut Client) -> Value {
     loop {
-        let mut line = String::new();
-        assert!(c.r.read_line(&mut line).unwrap() > 0);
-        let value: Value = serde_json::from_str(&line).unwrap();
+        let value = c.note().expect("request claim");
         if value["method"] == "requests.claim" {
             return value["params"]["requests"].clone();
         }
     }
+}
+fn assert_ack_refused(c: &mut Client, method: &str, params: Value, message: &str) {
+    let error = c.call(method, params).expect_err("ack should be refused");
+    assert_eq!(error["code"], 1);
+    assert_eq!(error["message"], message);
 }
 
 #[test]
@@ -1071,10 +950,11 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         !c.messages(&parent).contains("<agent-result"),
         "daemon must not write an attached session"
     );
-    assert!(
-        c.call("deliveries.ack", json!({"ids":[batch[0]["id"]]}))
-            .is_err(),
-        "human cannot ack a bridge batch"
+    assert_ack_refused(
+        &mut c,
+        "deliveries.ack",
+        json!({"ids":[batch[0]["id"]]}),
+        "only a live bridge may acknowledge deliveries",
     );
     drop(bridge);
     let mut bridge = delivery_bridge(&w, &parent);
@@ -1092,7 +972,32 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         batch,
         "daemon restart must not lose in-flight push"
     );
-    bridge.ok("deliveries.ack", json!({"ids":[batch[0]["id"]]}));
+    let delivery_id = batch[0]["id"].clone();
+    assert_ack_refused(
+        &mut bridge,
+        "deliveries.ack",
+        json!({"ids":[]}),
+        "unknown delivery batch",
+    );
+    assert_ack_refused(
+        &mut bridge,
+        "deliveries.ack",
+        json!({"ids":[delivery_id, "extra"]}),
+        "unknown delivery batch",
+    );
+    assert_ack_refused(
+        &mut bridge,
+        "requests.ack",
+        json!({"ids":[delivery_id.clone()]}),
+        "unknown request batch",
+    );
+    bridge.ok("deliveries.ack", json!({"ids":[delivery_id.clone()]}));
+    assert_ack_refused(
+        &mut bridge,
+        "deliveries.ack",
+        json!({"ids":[delivery_id]}),
+        "unknown delivery batch",
+    );
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         c.ok("agents.wait", json!({"ids":[child],"timeoutMs":0}))["deliveries"]
@@ -1143,10 +1048,12 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
         1,
         "the owner's inbox remains open while the parent receives its copy"
     );
-    assert!(
-        c.call("requests.ack", json!({"ids":[batch[0]["request"]["id"]]}))
-            .is_err(),
-        "only the attached bridge may acknowledge"
+    let request_id = batch[0]["request"]["id"].clone();
+    assert_ack_refused(
+        &mut c,
+        "requests.ack",
+        json!({"ids":[request_id]}),
+        "only a live bridge may acknowledge requests",
     );
     drop(bridge);
 
@@ -1169,7 +1076,31 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
         "daemon restart reoffers the pending request"
     );
     let request_id = batch[0]["request"]["id"].clone();
-    bridge.ok("requests.ack", json!({"ids":[request_id]}));
+    assert_ack_refused(
+        &mut bridge,
+        "requests.ack",
+        json!({"ids":[]}),
+        "unknown request batch",
+    );
+    assert_ack_refused(
+        &mut bridge,
+        "requests.ack",
+        json!({"ids":[request_id.clone(), "extra"]}),
+        "unknown request batch",
+    );
+    assert_ack_refused(
+        &mut bridge,
+        "deliveries.ack",
+        json!({"ids":[request_id.clone()]}),
+        "unknown delivery batch",
+    );
+    bridge.ok("requests.ack", json!({"ids":[request_id.clone()]}));
+    assert_ack_refused(
+        &mut bridge,
+        "requests.ack",
+        json!({"ids":[request_id]}),
+        "unknown request batch",
+    );
     std::thread::sleep(Duration::from_millis(200));
     drop(bridge);
 

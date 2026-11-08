@@ -4,6 +4,8 @@ use super::*;
 mod transcript_selection;
 use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
+use ratatui::style::{Color, Modifier};
+use ratatui::widgets::Widget;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 fn key(c: char) -> KeyEvent {
@@ -55,6 +57,78 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[test]
+fn scroll_into_view_handles_rows_above_in_and_below_the_view() {
+    let mut scroll = 4;
+    scroll_into_view(&mut scroll, 2, 3);
+    assert_eq!(scroll, 2, "selection above the view becomes the first row");
+
+    let mut scroll = 2;
+    scroll_into_view(&mut scroll, 4, 3);
+    assert_eq!(scroll, 2, "selection in the view does not move it");
+
+    let mut scroll = 2;
+    scroll_into_view(&mut scroll, 5, 3);
+    assert_eq!(scroll, 3, "selection below the view becomes its last row");
+}
+
+#[test]
+fn scroll_into_view_preserves_tree_zero_height_if_else_edges() {
+    let mut scroll = 5;
+    scroll_into_view(&mut scroll, 3, 0);
+    assert_eq!(scroll, 3, "the above-view branch remains first");
+
+    let mut scroll = 3;
+    scroll_into_view(&mut scroll, 3, 0);
+    assert_eq!(scroll, 4, "the else branch advances one past the selection");
+}
+
+#[test]
+fn tree_zero_height_keeps_the_existing_selected_row_scroll_result() {
+    let mut app = app();
+    app.selected = Some("agent-b".into());
+    app.tree_scroll = 0;
+    let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+    terminal
+        .draw(|frame| app.draw_tree(frame, frame.area()))
+        .unwrap();
+    assert_eq!(app.tree_scroll, 2);
+}
+
+#[test]
+fn inbox_zero_height_leaves_the_clamped_offset_unchanged() {
+    let mut app = app();
+    app.requests = (0..4)
+        .map(|i| text_request(&i.to_string(), "agent-a"))
+        .collect();
+    app.inbox_scroll = usize::MAX;
+    app.inbox_index = 0;
+    let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+    terminal
+        .draw(|frame| app.draw_inbox(frame, frame.area()))
+        .unwrap();
+    assert_eq!(app.inbox_list_rect.height, 0);
+    assert_eq!(app.inbox_scroll, app.requests.len());
+}
+
+#[test]
+fn choices_zero_height_preserves_two_independent_if_result() {
+    let mut app = app();
+    app.requests = vec![request(
+        "choice",
+        "agent-a",
+        json!({"type":"string","enum":["one","two","three"]}),
+    )];
+    app.choice_index = 2;
+    app.choice_scroll = 0;
+    let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+    terminal
+        .draw(|frame| app.draw_inbox(frame, frame.area()))
+        .unwrap();
+    assert_eq!(app.choice_scroll, 3);
+}
+
 fn header_lines(agent: &AgentRow, width: u16) -> [String; 2] {
     let app = App::default();
     let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
@@ -71,6 +145,225 @@ fn header_lines(agent: &AgentRow, width: u16) -> [String; 2] {
 }
 fn header_stats(agent: &AgentRow) -> String {
     header_lines(agent, 160)[1].clone()
+}
+
+/// Keep the transition tables below explicit for every behavioral footer kind.
+fn status_kinds() -> [StatusKind; 7] {
+    [
+        StatusKind::Message,
+        StatusKind::Connecting,
+        StatusKind::Disconnected,
+        StatusKind::ConfirmKill("agent-a".into()),
+        StatusKind::SlashWaiting,
+        StatusKind::PathChoice,
+        StatusKind::PathWaiting,
+    ]
+}
+
+#[test]
+fn replacing_any_status_resets_its_kind_even_when_the_text_is_unchanged() {
+    let mut app = app();
+    for kind in status_kinds() {
+        for text in [
+            "",
+            "Connecting",
+            "Disconnected",
+            SLASH_WAITING,
+            PATH_CHOICE,
+            PATH_WAITING,
+        ] {
+            app.set_status_kind(kind.clone(), text.into());
+            assert_eq!(app.status_kind, kind);
+            assert_eq!(app.status, text);
+            app.set_status(text.into());
+            assert_eq!(app.status_kind, StatusKind::Message);
+            assert_eq!(app.status, text);
+            assert!(!app.kill_armed(), "{kind:?}: {text}");
+        }
+    }
+}
+
+#[test]
+fn reconnect_replaces_only_connection_status_kinds_regardless_of_wording() {
+    assert_eq!(App::default().status_kind, StatusKind::Connecting);
+    for kind in status_kinds() {
+        let replaced = match kind {
+            StatusKind::Connecting | StatusKind::Disconnected => true,
+            StatusKind::Message
+            | StatusKind::ConfirmKill(_)
+            | StatusKind::SlashWaiting
+            | StatusKind::PathChoice
+            | StatusKind::PathWaiting => false,
+        };
+        for text in [
+            "new footer wording",
+            "Connecting other action",
+            "Disconnected other action",
+        ] {
+            let mut app = app();
+            app.set_status_kind(kind.clone(), text.into());
+            let (tx, rx) = mpsc::channel();
+            app.subscribed(Ok(Box::new(FakeSubscription(Some(rx)))));
+            assert_eq!(app.status, if replaced { "Connected" } else { text });
+            assert_eq!(
+                app.status_kind,
+                if replaced {
+                    StatusKind::Message
+                } else {
+                    kind.clone()
+                }
+            );
+            assert!(app.connected && app.link == Link::Up);
+            assert!(app.lists_due && app.hydrate_due);
+            drop(tx);
+        }
+    }
+}
+
+#[test]
+fn losing_the_connection_sets_its_kind_and_preserves_the_reconnect_delay() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('x'));
+    let before = Instant::now();
+    app.lost("new connection-loss wording".into());
+    let after = Instant::now();
+    assert_eq!(app.status, "new connection-loss wording");
+    assert_eq!(app.status_kind, StatusKind::Disconnected);
+    assert!(!app.connected && !app.kill_armed());
+    assert!(
+        matches!(app.link, Link::Down(at) if at >= before + RECONNECT && at <= after + RECONNECT)
+    );
+    app.link = Link::Subscribing;
+    app.lost("another loss while reconnecting".into());
+    assert_eq!(app.link, Link::Subscribing);
+    assert_eq!(app.status_kind, StatusKind::Disconnected);
+}
+
+#[test]
+fn rewording_a_kill_prompt_keeps_its_original_target_but_replacement_disarms_it() {
+    let mut confirmed = app();
+    confirmed.key(key(' '));
+    confirmed.key(key('x'));
+    assert_eq!(
+        confirmed.status_kind,
+        StatusKind::ConfirmKill("agent-a".into())
+    );
+    // Change only the display copy, not the active confirmation.
+    confirmed.status = "Reworded confirmation".into();
+    confirmed.selected = Some("agent-b".into());
+    confirmed.key(key('y'));
+    assert!(
+        matches!(confirmed.pending, Some(Work::Stop { ref id, mode: StopMode::Kill, .. }) if id == &AgentId::from("agent-a"))
+    );
+    assert_eq!(confirmed.status, "Killing agent-a…");
+    assert_eq!(confirmed.status_kind, StatusKind::Message);
+
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('x'));
+    let prompt = app.status.clone();
+    app.set_status(prompt.clone());
+    app.key(key('y'));
+    assert_eq!(app.status, prompt);
+    assert!(!app.kill_armed() && app.pending.is_none());
+}
+
+#[test]
+fn input_clears_only_path_hint_kinds_regardless_of_wording() {
+    for kind in status_kinds() {
+        let cleared = match kind {
+            StatusKind::PathChoice | StatusKind::PathWaiting => true,
+            StatusKind::Message
+            | StatusKind::Connecting
+            | StatusKind::Disconnected
+            | StatusKind::ConfirmKill(_)
+            | StatusKind::SlashWaiting => false,
+        };
+        for text in ["reworded hint", PATH_CHOICE, PATH_WAITING] {
+            let mut app = app();
+            app.focus = Focus::Input;
+            app.set_status_kind(kind.clone(), text.into());
+            // Exercise the input handler directly: ConfirmKill normally owns
+            // the key at the outer dispatcher, before input is reached.
+            app.input_key(key('z'), None);
+            assert_eq!(app.status, if cleared { "" } else { text });
+            assert_eq!(
+                app.status_kind,
+                if cleared {
+                    StatusKind::Message
+                } else {
+                    kind.clone()
+                }
+            );
+            assert_eq!(app.editor.text(), "z");
+            assert_eq!(app.editor.cursor_offset(), 1);
+        }
+    }
+}
+
+#[test]
+fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
+    for kind in status_kinds() {
+        let replaced = match kind {
+            StatusKind::SlashWaiting => true,
+            StatusKind::Message
+            | StatusKind::Connecting
+            | StatusKind::Disconnected
+            | StatusKind::ConfirmKill(_)
+            | StatusKind::PathChoice
+            | StatusKind::PathWaiting => false,
+        };
+        for text in ["reworded catalog wait", SLASH_WAITING] {
+            let mut app = app();
+            app.editor.set_text("/custom");
+            app.submit_input("agent-a".into(), "/custom".into(), SendMode::Auto, 0);
+            assert_eq!(app.status_kind, StatusKind::SlashWaiting);
+            app.editor.set_text("/custom edited");
+            app.editor_revision += 1;
+            app.set_status_kind(kind.clone(), text.into());
+            app.complete(Completion::Commands {
+                id: "agent-a".into(),
+                result: Ok(Vec::new()),
+            });
+            assert_eq!(
+                app.status,
+                if replaced {
+                    "Slash commands loaded; press Enter to run"
+                } else {
+                    text
+                }
+            );
+            assert_eq!(
+                app.status_kind,
+                if replaced {
+                    StatusKind::Message
+                } else {
+                    kind.clone()
+                }
+            );
+            assert_eq!(app.editor.text(), "/custom edited");
+            assert!(app.pending.is_none() && app.deferred_slash.is_none());
+        }
+    }
+}
+
+#[test]
+fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
+    let mut app = app();
+    app.editor.set_text("/custom");
+    app.submit_input("agent-a".into(), "/custom".into(), SendMode::FollowUp, 0);
+    app.status = "Reworded catalog wait".into();
+    app.complete(Completion::Commands {
+        id: "agent-a".into(),
+        result: Ok(Vec::new()),
+    });
+    assert!(
+        matches!(app.pending, Some(Work::Send { ref text, mode: SendMode::FollowUp, revision: 0, .. }) if text == "/custom")
+    );
+    assert_eq!(app.status_kind, StatusKind::Message);
+    assert_eq!(app.editor.text(), "/custom");
+    assert!(app.deferred_slash.is_none());
 }
 
 #[test]
@@ -240,7 +533,7 @@ fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows(
 fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
     let mut app = app();
     app.agents[0].status = RunStatus::Thinking;
-    app.status = "Message accepted".into();
+    app.set_status("Message accepted".into());
     for width in [40, 120] {
         let rendered = screen(&mut app, width, 12);
         let header = rendered.lines().next().expect("header");
@@ -385,30 +678,163 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
 }
 
 #[test]
-fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
+fn inbox_snapshot_and_pushes_clamp_selection_without_spurious_redraws() {
     let mut app = app();
-    app.requests = vec![text_request("B", "agent-b")];
-    app.open_inbox();
-    app.key(ctrl('c'));
-    assert!(
-        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
-    );
-    app.mutation_pending = false;
-    for ch in "[]x".chars() {
-        app.key(key(ch));
-    }
-    assert_eq!(app.inbox_editor.text(), "default-B[]x");
-    assert_eq!(app.inbox_request, Some("B".into()));
-    assert!(app.pending.is_none());
-    app.key(ctrl('x'));
-    let Some(Work::Respond { id, response, .. }) = app.pending else {
-        panic!("no cancel")
+    let snapshot = |requests| Snapshot {
+        agents: vec![row("agent-a"), row("agent-b")],
+        requests,
+        ..Snapshot::default()
     };
-    assert_eq!(id, RequestId::from("B"));
-    assert_eq!(
-        serde_json::to_value(response).unwrap()["response"]["action"],
-        "cancel"
+    app.apply_snapshot(Ok(snapshot(vec![
+        text_request("A", "agent-a"),
+        text_request("B", "agent-b"),
+    ])));
+    app.open_inbox();
+    app.paste("draft for A");
+    let draft = app.inbox_editor.text();
+    app.dirty = false;
+    app.apply_snapshot(Ok(snapshot(app.requests.clone())));
+    assert!(!app.dirty, "an identical snapshot must not redraw");
+    assert_eq!(app.inbox_editor.text(), draft);
+
+    app.apply_snapshot(Ok(snapshot(vec![text_request("B", "agent-b")])));
+    assert!(std::mem::take(&mut app.dirty));
+    assert_eq!(app.inbox_request, Some("B".into()));
+    assert_eq!(app.inbox_editor.text(), "default-B");
+    app.paste(" draft for B");
+    let draft = app.inbox_editor.text();
+    let mut earlier = text_request("C", "agent-a");
+    earlier.created_at = demi_protocol::ids::Timestamp(0);
+    app.notify(opened(earlier.clone(), 1));
+    assert!(std::mem::take(&mut app.dirty));
+    assert_eq!(app.inbox_index, 1, "insertion preserves selected identity");
+    assert_eq!(app.inbox_editor.text(), draft);
+    app.notify(opened(earlier, 2));
+    assert!(!app.dirty, "a duplicate open must not redraw");
+
+    app.notify(closed("B", 3));
+    assert!(std::mem::take(&mut app.dirty));
+    assert_eq!(app.inbox_index, 0);
+    assert_eq!(app.inbox_request, Some("C".into()));
+    assert_eq!(app.inbox_editor.text(), "default-C");
+    app.notify(closed("B", 4));
+    assert!(!app.dirty, "a duplicate close must not redraw");
+
+    app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+        id: "agent-a".into(),
+    }));
+    assert!(app.dirty);
+    assert_eq!(app.inbox_index, 0);
+    assert!(app.inbox_request.is_none());
+    assert!(app.inbox_editor.text().is_empty());
+}
+
+#[test]
+fn snapshot_request_accounting_replays_buffered_events_against_the_saved_baseline() {
+    let mut app = app();
+    let snapshot = |requests| Snapshot {
+        agents: vec![row("agent-a"), row("agent-b")],
+        requests,
+        ..Snapshot::default()
+    };
+    let baseline = text_request("baseline", "agent-a");
+    app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
+    assert!(
+        !app.bell,
+        "startup requests establish the baseline silently"
     );
+    assert_eq!(
+        app.known_requests,
+        Some(HashSet::from([RequestId::from("baseline")]))
+    );
+
+    let (notes, feed) = mpsc::sync_channel(16);
+    app.feed = Some(feed);
+    app.snapshot_inflight = true;
+    notes
+        .send(Feed::Note(opened(text_request("transient", "agent-b"), 1)))
+        .unwrap();
+    notes.send(Feed::Note(closed("transient", 2))).unwrap();
+    app.drain_feed();
+    assert_eq!(app.snapshot_notifications.len(), 2);
+    assert_eq!(
+        app.known_requests,
+        Some(HashSet::from([RequestId::from("baseline")]))
+    );
+    app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
+    assert_eq!(app.requests.as_slice(), std::slice::from_ref(&baseline));
+    assert!(
+        !app.bell,
+        "an open/close pair during the fetch does not ring"
+    );
+
+    // A repeated snapshot neither rings nor forgets the established baseline.
+    app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
+    assert!(!app.bell);
+    assert_eq!(
+        app.known_requests,
+        Some(HashSet::from([RequestId::from("baseline")]))
+    );
+
+    let surviving = text_request("surviving", "agent-b");
+    app.snapshot_inflight = true;
+    notes
+        .send(Feed::Note(opened(surviving.clone(), 3)))
+        .unwrap();
+    app.drain_feed();
+    app.apply_snapshot(Ok(snapshot(vec![baseline.clone(), surviving.clone()])));
+    assert!(
+        std::mem::take(&mut app.bell),
+        "a new surviving request rings"
+    );
+    assert_eq!(app.requests, [baseline.clone(), surviving.clone()]);
+
+    app.apply_snapshot(Ok(snapshot(vec![baseline.clone(), surviving.clone()])));
+    assert!(!app.bell, "a repeated snapshot deduplicates the request");
+
+    let focused = text_request("focused", "agent-a");
+    app.apply_snapshot(Ok(snapshot(vec![baseline, surviving, focused.clone()])));
+    assert!(!app.bell, "the focused agent's new request is suppressed");
+    assert!(app.requests.iter().any(|request| request.id == focused.id));
+}
+
+#[test]
+fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
+    for narrow in [false, true] {
+        let mut app = app();
+        app.requests = vec![text_request("B", "agent-b")];
+        app.open_inbox();
+        app.narrow = narrow;
+        app.inbox_detail_open = narrow;
+        app.key(ctrl('c'));
+        assert!(
+            matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+        );
+        app.mutation_pending = false;
+        let revision = app.inbox_revision;
+        for ch in "[]x".chars() {
+            app.key(key(ch));
+        }
+        assert_eq!(app.inbox_editor.text(), "default-B[]x");
+        assert_eq!(app.inbox_revision, revision + 3);
+        assert_eq!(app.inbox_request, Some("B".into()));
+        assert!(app.pending.is_none());
+        app.key(ctrl('x'));
+        let Some(Work::Respond {
+            id,
+            response,
+            revision: sent_revision,
+        }) = app.pending
+        else {
+            panic!("no cancel")
+        };
+        assert_eq!(id, RequestId::from("B"));
+        assert_eq!(sent_revision, revision + 3);
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["response"]["action"],
+            "cancel"
+        );
+    }
 }
 
 #[test]
@@ -555,25 +981,32 @@ fn x_cancels_choices_but_remains_literal_in_text() {
 
 #[test]
 fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
-    let mut app = app();
-    app.requests = vec![text_request("A", "agent-a")];
-    app.open_inbox();
+    for narrow in [false, true] {
+        let mut app = app();
+        app.requests = vec![text_request("A", "agent-a")];
+        app.open_inbox();
+        app.narrow = narrow;
+        app.inbox_detail_open = narrow;
+        let revision = app.inbox_revision;
 
-    for key_event in [
-        code(CrosstermKeyCode::Esc),
-        key('g'),
-        key('h'),
-        key('r'),
-        key('?'),
-        key('Z'),
-    ] {
-        app.key(key_event);
+        for key_event in [
+            code(CrosstermKeyCode::Esc),
+            key('g'),
+            key('h'),
+            key('r'),
+            key('?'),
+            key('Z'),
+        ] {
+            app.key(key_event);
+        }
+
+        assert!(!app.help);
+        assert_eq!(app.focus, Focus::Inbox);
+        assert_eq!(app.inbox_detail_open, narrow);
+        assert_eq!(app.inbox_editor.text(), "?efault-A");
+        assert_eq!(app.inbox_revision, revision + 1);
+        assert!(app.pending.is_none());
     }
-
-    assert!(!app.help);
-    assert_eq!(app.focus, Focus::Inbox);
-    assert_eq!(app.inbox_editor.text(), "?efault-A");
-    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -666,6 +1099,323 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
     assert!(app.leader_deadline.is_some());
     app.key(key('r'));
     assert_eq!(app.focus, Focus::Inbox);
+}
+
+#[test]
+fn leader_metadata_has_unique_triggers_and_every_action_in_display_order() {
+    let actual: Vec<_> = LEADER
+        .iter()
+        .map(|binding| (binding.trigger, binding.action))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ((CrosstermKeyCode::Char('a'), false), LeaderAction::Attach),
+            ((CrosstermKeyCode::Char('r'), false), LeaderAction::Inbox),
+            ((CrosstermKeyCode::Char('s'), false), LeaderAction::Park),
+            ((CrosstermKeyCode::Char('x'), false), LeaderAction::Kill),
+            ((CrosstermKeyCode::Char('R'), false), LeaderAction::Resume),
+            ((CrosstermKeyCode::Char('r'), true), LeaderAction::ResumeAll),
+            ((CrosstermKeyCode::Char('?'), false), LeaderAction::Help),
+        ]
+    );
+    for (index, (trigger, action)) in actual.iter().enumerate() {
+        assert!(!actual[..index].iter().any(|(t, _)| t == trigger));
+        assert!(!actual[..index].iter().any(|(_, a)| a == action));
+    }
+}
+
+#[test]
+fn leader_modifier_and_unknown_key_boundaries_are_literal_not_table_derived() {
+    // All combinations of Shift, Control, Alt, Super, Hyper and Meta. Exercise
+    // leader_key itself: global ctrl+c/alt+up routing has higher precedence.
+    for bits in 0..64 {
+        let modifiers = KeyModifiers::from_bits(bits).unwrap();
+        for code in "arsxR?dASXcyzh "
+            .chars()
+            .map(CrosstermKeyCode::Char)
+            .chain([
+                CrosstermKeyCode::Enter,
+                CrosstermKeyCode::Esc,
+                CrosstermKeyCode::Up,
+                CrosstermKeyCode::F(1),
+            ])
+        {
+            let mut app = app();
+            app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+            let event = KeyEvent::new(code, modifiers);
+            let action = app.leader_key(event);
+            let control = modifiers.contains(KeyModifiers::CONTROL);
+            assert_eq!(
+                action,
+                if !control && code == CrosstermKeyCode::Char('a') {
+                    Some(HostAction::Attach("agent-a".into()))
+                } else {
+                    None
+                },
+                "{event:?}"
+            );
+            assert_eq!(app.help, !control && code == CrosstermKeyCode::Char('?'));
+            assert_eq!(
+                app.focus == Focus::Inbox,
+                !control && code == CrosstermKeyCode::Char('r')
+            );
+            assert_eq!(
+                app.kill_armed(),
+                !control && code == CrosstermKeyCode::Char('x')
+            );
+            match (code, control) {
+                (CrosstermKeyCode::Char('s'), false) => {
+                    assert!(
+                        matches!(app.pending, Some(Work::Stop {
+                        ref id, mode: StopMode::Park, before: Some(Lifecycle::Running),
+                    }) if id == &AgentId::from("agent-a")),
+                        "{event:?}"
+                    );
+                    assert_eq!(app.status, "Parking agent-a…");
+                }
+                (CrosstermKeyCode::Char('R'), false) => {
+                    assert!(matches!(app.pending, Some(Work::Resume(ref ids))
+                        if ids == &[AgentId::from("agent-a")]));
+                    assert_eq!(app.status, "Resuming agent-a…");
+                }
+                (CrosstermKeyCode::Char('r'), true) => {
+                    assert!(matches!(app.pending, Some(Work::Resume(ref ids))
+                        if ids == &[AgentId::from("agent-b")]));
+                    assert_eq!(app.status, "Resuming 1 interrupted agent(s)…");
+                }
+                (CrosstermKeyCode::Char('a' | 'r' | 'x' | '?'), false) => {
+                    assert!(app.pending.is_none());
+                    assert!(!app.mutation_pending);
+                }
+                _ => {
+                    assert_eq!(app.status, "Unknown leader key", "{event:?}");
+                    assert!(app.pending.is_none());
+                    assert!(!app.mutation_pending);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leader_press_repeat_release_and_selection_route_in_every_pane() {
+    for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+        for focus in [Focus::Tree, Focus::Transcript, Focus::Input, Focus::Inbox] {
+            for ch in ['a', 's', 'x', 'R'] {
+                let mut app = app();
+                app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+                app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
+                app.key(KeyEvent {
+                    kind: KeyEventKind::Release,
+                    ..key(' ')
+                });
+                assert!(app.leader_deadline.is_none());
+                app.key(KeyEvent { kind, ..key(' ') });
+                let deadline = app.leader_deadline;
+                assert!(deadline.is_some());
+                app.focus = focus;
+                app.selected = Some("agent-b".into());
+                assert_eq!(
+                    app.key(KeyEvent {
+                        kind: KeyEventKind::Release,
+                        ..key(ch)
+                    }),
+                    None
+                );
+                assert_eq!(app.leader_deadline, deadline);
+                assert!(app.pending.is_none() && !app.kill_armed());
+                let action = app.key(KeyEvent { kind, ..key(ch) });
+                assert!(app.leader_deadline.is_none());
+                assert_eq!(
+                    action,
+                    if ch == 'a' {
+                        Some(HostAction::Attach("agent-b".into()))
+                    } else {
+                        None
+                    }
+                );
+                if ch == 'x' {
+                    assert_eq!(app.status_kind, StatusKind::ConfirmKill("agent-b".into()));
+                    assert_eq!(
+                        app.status,
+                        "Kill agent-b? It ends the process now. y confirms; any other key cancels"
+                    );
+                    assert!(app.pending.is_none(), "inbox x never answers a form");
+                    app.selected = Some("agent-a".into());
+                    app.key(KeyEvent {
+                        kind: KeyEventKind::Release,
+                        ..key('y')
+                    });
+                    assert!(app.kill_armed() && app.pending.is_none());
+                    app.key(KeyEvent { kind, ..key('y') });
+                }
+                match ch {
+                    's' | 'x' => {
+                        let mode = if ch == 's' {
+                            StopMode::Park
+                        } else {
+                            StopMode::Kill
+                        };
+                        assert!(matches!(app.pending, Some(Work::Stop {
+                            ref id, mode: actual, before: Some(Lifecycle::Parked { auto: None }),
+                        }) if id == &AgentId::from("agent-b") && actual == mode));
+                        assert_eq!(
+                            app.status,
+                            if ch == 's' {
+                                "Parking agent-b…"
+                            } else {
+                                "Killing agent-b…"
+                            }
+                        );
+                    }
+                    'R' => {
+                        assert!(matches!(app.pending, Some(Work::Resume(ref ids))
+                            if ids == &[AgentId::from("agent-b")]));
+                        assert_eq!(app.status, "Resuming agent-b…");
+                    }
+                    'a' => assert!(app.pending.is_none()),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leader_missing_selection_and_pending_actions_keep_their_errors() {
+    for ch in ['a', 's', 'x', 'R'] {
+        let mut app = app();
+        app.selected = None;
+        app.key(key(' '));
+        assert_eq!(app.key(key(ch)), None);
+        assert_eq!(app.status, "No agent selected");
+        assert!(app.pending.is_none() && !app.kill_armed());
+    }
+    for event in [key('s'), key('R'), key('x'), ctrl('r')] {
+        let mut app = app();
+        app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+        app.pending = Some(Work::Interrupt("agent-b".into()));
+        app.mutation_pending = true;
+        app.key(key(' '));
+        app.key(event);
+        if event == key('x') {
+            assert!(
+                app.kill_armed(),
+                "confirmation still precedes pending refusal"
+            );
+            app.key(key('y'));
+        }
+        assert_eq!(app.status, "Another action is in progress; try again");
+        assert!(
+            matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
+        );
+    }
+    for event in [
+        key('Y'),
+        ctrl('y'),
+        KeyEvent::new(CrosstermKeyCode::Char('y'), KeyModifiers::SHIFT),
+        code(CrosstermKeyCode::Esc),
+    ] {
+        let mut app = app();
+        app.key(key(' '));
+        app.key(key('x'));
+        app.key(event);
+        assert_eq!(app.status, "Kill agent-a cancelled");
+        assert!(app.pending.is_none() && !app.kill_armed());
+    }
+}
+
+#[test]
+fn leader_inbox_help_and_resume_all_do_not_require_a_selection() {
+    for event in [key('r'), key('?'), ctrl('r')] {
+        let mut app = app();
+        app.selected = None;
+        app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+        app.key(key(' '));
+        assert_eq!(app.key(event), None);
+        assert!(app.leader_deadline.is_none());
+        if event == key('r') {
+            assert_eq!(app.focus, Focus::Inbox);
+            assert!(app.pending.is_none());
+        } else if event == key('?') {
+            assert!(app.help && app.pending.is_none());
+        } else {
+            assert!(matches!(app.pending, Some(Work::Resume(ref ids))
+                if ids == &[AgentId::from("agent-b")]));
+            assert_eq!(app.status, "Resuming 1 interrupted agent(s)…");
+        }
+    }
+}
+
+#[test]
+fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
+    let mut app = app();
+    app.requests = vec![text_request("B", "agent-b")];
+    app.open_inbox();
+    app.key(key(' '));
+    let deadline = app.leader_deadline;
+    app.key(ctrl('c'));
+    assert!(
+        matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
+    );
+    assert_eq!(app.leader_deadline, deadline);
+    app.help = true;
+    app.key(key('x'));
+    assert!(!app.kill_armed());
+    assert!(app.help);
+    assert_eq!(app.leader_deadline, deadline);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help && app.leader_deadline.is_none());
+}
+
+#[test]
+fn leader_popup_preserves_literal_rows_styles_and_geometry() {
+    for (width, height, left, top) in [(160, 40, 49, 32), (80, 24, 9, 16), (40, 20, 0, 12)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_leader(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(left, top)].symbol(), "┌");
+        let popup_width = if width == 40 { 40 } else { 62 };
+        assert_eq!(buffer[(left + popup_width - 1, top + 6)].symbol(), "┘");
+        for (row, expected) in [
+            " a attach    r inbox",
+            " s park      x kill",
+            " R resume   ctrl+r resume all",
+            " ? help",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let actual: String = (left + 1..left + popup_width - 1)
+                .map(|x| buffer[(x, top + 1 + row as u16)].symbol())
+                .collect();
+            assert_eq!(actual.trim_end(), expected);
+            let cell = &buffer[(left + 2, top + 1 + row as u16)];
+            assert_eq!(cell.fg, Color::Cyan);
+            assert!(cell.modifier.contains(Modifier::DIM));
+        }
+        for (column, row) in [(14, 1), (14, 2), (13, 3)] {
+            assert_eq!(buffer[(left + column, top + row)].fg, Color::Cyan);
+        }
+        let label = &buffer[(left + 4, top + 1)];
+        assert_eq!(label.fg, Color::Reset);
+        assert!(label.modifier.contains(Modifier::DIM));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(2, 2)).unwrap();
+    terminal
+        .draw(|frame| draw_leader(frame, frame.area()))
+        .unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|cell| cell.symbol() == " ")
+    );
 }
 
 #[test]
@@ -1022,7 +1772,48 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
 }
 
 #[test]
-fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
+fn transcript_draw_reflows_before_clamping_and_keeps_tail_or_scrollback() {
+    use demi_render::model::{Item, ItemBody};
+
+    let mut app = app();
+    app.focus = Focus::Transcript;
+    app.transcript = TranscriptView::new(
+        (0..8)
+            .map(|id| Item {
+                id,
+                rev: 0,
+                body: ItemBody::Assistant(format!("{}TAIL-{id}", "word ".repeat(50))),
+            })
+            .collect(),
+    );
+    assert!(screen(&mut app, 120, 16).contains("TAIL-7"));
+    let wide_max = app.previous_transcript_max;
+    assert!(wide_max > 1);
+    assert_eq!(app.transcript.scroll, wide_max);
+
+    assert!(screen(&mut app, 40, 16).contains("TAIL-7"));
+    assert!(
+        app.previous_transcript_max > wide_max,
+        "narrow text reflows"
+    );
+    assert_eq!(app.transcript.scroll, app.previous_transcript_max);
+
+    app.transcript.scroll = 1;
+    assert!(!screen(&mut app, 120, 16).contains("TAIL-7"));
+    assert_eq!(
+        app.transcript.scroll, 1,
+        "scrollback does not follow the tail"
+    );
+    assert!(screen(&mut app, 120, 100).contains("TAIL-7"));
+    assert_eq!(app.previous_transcript_max, 0);
+    assert_eq!(
+        app.transcript.scroll, 0,
+        "scrollback clamps to the new bounds"
+    );
+}
+
+#[test]
+fn inbox_layout_shows_full_pane_navigation_only_on_narrow_terminals() {
     for (width, height) in [(50, 30), (120, 30)] {
         let mut app = app();
         app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
@@ -1035,9 +1826,9 @@ fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
         );
         assert!(app.input_rect.height >= 3, "{width}: {:?}", app.input_rect);
 
+        assert!(rendered.contains("question-B"), "{rendered}");
         if width < 92 {
-            assert_eq!(app.inbox_list_rect.x, app.inbox_detail_rect.x, "{rendered}");
-            assert_eq!(app.inbox_list_rect.y, app.inbox_detail_rect.y, "{rendered}");
+            assert!(!rendered.contains("default-A"), "list only: {rendered}");
             assert!(
                 app.inbox_list_rect.height > 10,
                 "list should use the pane: {rendered}"
@@ -1045,16 +1836,31 @@ fn inbox_layout_stacks_list_and_detail_only_on_narrow_terminals() {
             app.key(code(CrosstermKeyCode::Enter));
             let detail = screen(&mut app, width, height);
             assert!(detail.contains("question-A"), "{detail}");
+            assert!(!detail.contains("question-B"), "detail only: {detail}");
+            assert_eq!(app.inbox_list_rect, Rect::default());
+            let answer_row = detail
+                .lines()
+                .position(|line| line.contains("default-A"))
+                .expect("answer editor is visible");
+            let editor_bottom = detail
+                .lines()
+                .position(|line| line.contains("INSERT"))
+                .expect("answer editor footer is visible");
             assert!(
-                app.inbox_detail_rect.height > 10,
-                "detail should use the pane: {detail}"
+                editor_bottom - answer_row >= 10,
+                "full-pane detail: {detail}"
             );
         } else {
-            assert_eq!(app.inbox_list_rect.y, app.inbox_detail_rect.y, "{rendered}");
-            assert!(
-                app.inbox_list_rect.x < app.inbox_detail_rect.x,
-                "wide list should stay beside the detail: {rendered}"
+            let prompt_row = rendered
+                .lines()
+                .find(|line| line.contains("question-A"))
+                .unwrap();
+            assert_eq!(
+                prompt_row.matches("question-A").count(),
+                2,
+                "wide list and detail start side by side: {rendered}"
             );
+            assert!(rendered.contains("default-A"), "{rendered}");
         }
     }
 }
@@ -1143,7 +1949,37 @@ fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode
         draft,
         "list view has no hidden editing"
     );
+    let revision = app.inbox_revision;
+    app.prompt_scroll = 6;
+    for event in [
+        ctrl('x'),
+        ctrl('g'),
+        key('x'),
+        key('['),
+        key(']'),
+        key(' '),
+        key('i'),
+        code(CrosstermKeyCode::PageDown),
+        code(CrosstermKeyCode::PageUp),
+        code(CrosstermKeyCode::Left),
+        code(CrosstermKeyCode::Right),
+    ] {
+        app.key(event);
+        assert_eq!(app.inbox_editor.text(), draft, "{event:?}");
+        assert_eq!(app.inbox_revision, revision, "{event:?}");
+        assert_eq!(app.prompt_scroll, 6, "{event:?}");
+        assert_eq!(app.focus, Focus::Inbox, "{event:?}");
+        assert!(app.inbox_editor.is_inserting(), "{event:?}");
+        assert!(!app.inbox_detail_open, "{event:?}");
+        assert!(app.pending.is_none(), "{event:?}");
+        assert!(app.leader_deadline.is_none(), "{event:?}");
+        assert!(!app.redraw_after_external, "{event:?}");
+    }
     app.key(code(CrosstermKeyCode::Enter));
+    app.key(code(CrosstermKeyCode::PageDown));
+    assert_eq!(app.prompt_scroll, 9, "detail alone scrolls the prompt");
+    app.key(code(CrosstermKeyCode::PageUp));
+    assert_eq!(app.prompt_scroll, 6);
     app.paste("answer");
     assert_eq!(app.inbox_editor.text(), format!("{draft}answer"));
     app.key(code(CrosstermKeyCode::Esc));
@@ -1197,7 +2033,11 @@ fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
 fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     let mut app = app();
     screen(&mut app, 60, 18);
-    assert_eq!(app.mail_style(), MUTED, "empty inbox uses muted gray");
+    assert_eq!(
+        app.mail_style(),
+        theme::MUTED,
+        "empty inbox uses muted gray"
+    );
     assert!(!app.spinner_active());
     assert_eq!(app.spinner_glyph(), None);
 
@@ -1274,6 +2114,129 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     assert!(!app.tick_mail_pulse(start + 6 * MAIL_PULSE_INTERVAL));
     assert!(app.tick_mail_pulse(start + 7 * MAIL_PULSE_INTERVAL));
     assert_eq!(app.mail_style().fg, Some(Color::Magenta));
+}
+
+#[test]
+fn inbox_tabs_precede_list_detail_and_text_form_routing() {
+    for (narrow, detail) in [(true, false), (true, true), (false, false)] {
+        for requests in [
+            vec![],
+            vec![text_request("A", "agent-b")],
+            vec![request("A", "agent-b", json!({"type":"boolean"}))],
+        ] {
+            for code in [CrosstermKeyCode::Tab, CrosstermKeyCode::BackTab] {
+                let mut app = app();
+                app.requests = requests.clone();
+                app.open_inbox();
+                app.narrow = narrow;
+                app.inbox_detail_open = detail;
+                let draft = app.inbox_editor.text();
+                let revision = app.inbox_revision;
+                app.key(KeyEvent::new(
+                    code,
+                    KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ));
+                assert_eq!(app.inbox_editor.text(), draft);
+                assert_eq!(app.inbox_revision, revision);
+                assert_eq!(app.inbox_detail_open, detail);
+                if code == CrosstermKeyCode::Tab {
+                    assert_eq!(app.focus, Focus::Input);
+                    assert!(app.pending.is_none());
+                } else {
+                    assert_eq!(app.focus, Focus::Inbox);
+                    assert!(matches!(app.pending, Some(Work::Models {
+                        ref id, kind: PickerKind::Thinking, cycle: true, revision: None,
+                    }) if id == &AgentId::from("agent-a")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inbox_alt_arrows_share_request_navigation_and_reset_once_in_every_view() {
+    for (narrow, detail) in [(true, false), (true, true), (false, false)] {
+        for text in [false, true] {
+            for modifiers in [
+                KeyModifiers::ALT,
+                KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ] {
+                for (code, index) in [(CrosstermKeyCode::Left, 2), (CrosstermKeyCode::Right, 1)] {
+                    let mut app = app();
+                    app.requests = ["A", "B", "C"]
+                        .map(|id| {
+                            if text {
+                                text_request(id, "agent-b")
+                            } else {
+                                request(id, "agent-b", json!({"type":"boolean"}))
+                            }
+                        })
+                        .to_vec();
+                    app.open_inbox();
+                    app.narrow = narrow;
+                    app.inbox_detail_open = detail;
+                    app.inbox_editor.set_text("discard this draft");
+                    app.choice_index = 1;
+                    app.choice_scroll = 3;
+                    app.prompt_scroll = 6;
+                    app.inbox_free_scroll = true;
+                    let revision = app.inbox_revision;
+                    app.key(KeyEvent::new(code, modifiers));
+                    assert_eq!(app.inbox_index, index);
+                    assert_eq!(app.inbox_request.as_ref(), Some(&app.requests[index].id));
+                    assert_eq!(app.inbox_revision, revision + 1);
+                    assert_eq!(app.choice_index, 0);
+                    assert_eq!(app.choice_scroll, 0);
+                    assert_eq!(app.prompt_scroll, 0);
+                    assert!(!app.inbox_free_scroll);
+                    assert_eq!(app.inbox_detail_open, detail);
+                    assert_eq!(app.focus, Focus::Inbox);
+                    assert_eq!(
+                        app.inbox_editor.text(),
+                        if text {
+                            format!("default-{}", ["A", "B", "C"][index])
+                        } else {
+                            String::new()
+                        }
+                    );
+                    assert!(app.pending.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inbox_empty_and_choice_views_keep_common_help_and_escape_routing() {
+    for (narrow, detail) in [(true, false), (true, true), (false, false)] {
+        for requests in [
+            vec![],
+            vec![request("A", "agent-b", json!({"type":"boolean"}))],
+        ] {
+            let mut app = app();
+            app.requests = requests;
+            app.focus = Focus::Transcript;
+            app.open_inbox();
+            app.narrow = narrow;
+            app.inbox_detail_open = detail;
+            let revision = app.inbox_revision;
+            app.key(key('?'));
+            assert!(app.help);
+            app.key(code(CrosstermKeyCode::Esc));
+            assert!(!app.help, "the first Esc only closes help");
+            assert_eq!(app.inbox_detail_open, detail);
+            assert_eq!(app.focus, Focus::Inbox);
+            app.key(code(CrosstermKeyCode::Esc));
+            if narrow && detail {
+                assert!(!app.inbox_detail_open);
+                assert_eq!(app.focus, Focus::Inbox);
+                app.key(code(CrosstermKeyCode::Esc));
+            }
+            assert_eq!(app.focus, Focus::Transcript);
+            assert_eq!(app.inbox_revision, revision);
+            assert!(app.pending.is_none());
+        }
+    }
 }
 
 #[test]
@@ -1354,10 +2317,7 @@ fn space_x_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
     assert!(app.leader_deadline.is_some(), "space starts the leader");
     app.key(key('x'));
     assert!(app.pending.is_none(), "x must not decline the request");
-    assert!(
-        app.confirm_kill.is_some(),
-        "space x arms the kill confirmation"
-    );
+    assert!(app.kill_armed(), "space x arms the kill confirmation");
 }
 
 #[test]
@@ -1380,10 +2340,63 @@ fn i_puts_an_input_left_in_normal_mode_back_in_insert() {
 }
 
 #[test]
+fn shared_palette_styles_are_passed_explicitly_to_the_editor_widget() {
+    let styles = editor_styles(theme::OK);
+    assert_eq!(styles.border, theme::OK);
+    assert_eq!(styles.insert_mode, theme::MUTED);
+    assert_eq!(styles.normal_mode, theme::EDITOR_NORMAL_MODE);
+    assert_eq!(styles.select_mode, theme::EDITOR_SELECT_MODE);
+    assert_eq!(styles.selection, theme::HIGHLIGHT);
+    assert_eq!(styles.jump_label, theme::EDITOR_JUMP_LABEL);
+    assert_eq!(styles.cursor, theme::EDITOR_CURSOR);
+
+    let mut editor = Editor::new("palette");
+    let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+    terminal
+        .draw(|frame| {
+            let view = EditorView {
+                editor: &editor,
+                styles,
+            };
+            view.render(frame.area(), frame.buffer_mut());
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].fg, Color::Green);
+    let insert_row = (0..20).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
+    let insert_at = insert_row[..insert_row.find("INSERT").unwrap()]
+        .chars()
+        .count() as u16;
+    for x in insert_at..insert_at + 6 {
+        assert!(buffer[(x, 3)].modifier.contains(Modifier::DIM));
+    }
+
+    assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Handled);
+    terminal
+        .draw(|frame| {
+            let view = EditorView {
+                editor: &editor,
+                styles,
+            };
+            view.render(frame.area(), frame.buffer_mut());
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let normal_row = (0..20).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
+    let normal_at = normal_row[..normal_row.find("NORMAL").unwrap()]
+        .chars()
+        .count() as u16;
+    for x in normal_at..normal_at + 6 {
+        assert_eq!(buffer[(x, 3)].fg, Color::Cyan);
+        assert!(buffer[(x, 3)].modifier.contains(Modifier::BOLD));
+    }
+}
+
+#[test]
 fn footer_has_no_leading_separator_without_a_status() {
     let mut app = app();
     app.focus = Focus::Tree;
-    app.status.clear();
+    app.set_status(String::new());
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap().trim_start();
     assert!(footer.starts_with("✉ ? help · q quit"), "{footer:?}");
@@ -1402,6 +2415,70 @@ fn wide_help_shows_every_entry_whole() {
         rendered.contains("tab/enter insert, esc close"),
         "{rendered}"
     );
+    let mut previous = 0;
+    for action in [
+        "Leader (space + key)",
+        "space a  attach",
+        "space r  inbox",
+        "space s  park",
+        "space x, then y  kill (confirm; parked: stop)",
+        "space R  resume",
+        "space ctrl+r  resume all",
+        "space ?  this help",
+    ] {
+        let at = rendered
+            .find(action)
+            .unwrap_or_else(|| panic!("{action}: {rendered}"));
+        assert!(at > previous, "leader entries stay in display order");
+        previous = at;
+    }
+    assert!(rendered.contains("pgup/pgdn  move 10 agents"), "{rendered}");
+
+    // Independent pre-refactor geometry: 39/51-column content, 93×26 modal.
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal
+        .draw(|frame| {
+            assert_eq!(draw_help(frame, frame.area(), 99), 0);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(33, 7)].symbol(), "┌");
+    assert_eq!(buffer[(125, 32)].symbol(), "┘");
+    assert_eq!(buffer[(74, 24)].symbol(), "L");
+    assert!(buffer[(74, 24)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buffer[(76, 25)].fg, Color::Cyan);
+}
+
+#[test]
+fn scrolling_narrow_help_shows_all_leader_descriptions_and_page_step() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('?'));
+    let mut seen = String::new();
+    for _ in 0..80 {
+        let rendered = screen(&mut app, 60, 20);
+        assert!(rendered.contains("j/k scroll"), "single-column layout");
+        seen.push_str(&rendered);
+        seen.push('\n');
+        app.key(key('j'));
+    }
+    for expected in [
+        "pgup/pgdn move 10 agents",
+        "Leader (space + key)",
+        "space a attach",
+        "space r inbox",
+        "space s park",
+        "space x, then y",
+        "kill (confirm; parked: stop)",
+        "space R resume",
+        "space ctrl+r resume all",
+        "space ? this help",
+    ] {
+        assert!(seen.contains(expected), "missing {expected}");
+    }
+    assert!(app.help_scroll > 0);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help && app.help_scroll == 0);
 }
 
 #[test]
@@ -1645,6 +2722,13 @@ fn narrow_help_is_one_column_that_scrolls() {
         "scrolled to the inbox keys: {rendered}"
     );
     assert!(!rendered.contains("next pane / focus pane"), "{rendered}");
+    for expected in [
+        "Leader (space + key)",
+        "space x, then y",
+        "     kill (confirm; parked: stop)",
+    ] {
+        assert!(rendered.contains(expected), "{expected}: {rendered}");
+    }
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.help);
     assert_eq!(app.help_scroll, 0);
@@ -1670,6 +2754,455 @@ fn a_short_narrow_terminal_keeps_tree_rows_and_the_input() {
     }
     let rendered = screen(&mut app, 60, 12);
     assert!(rendered.contains("solo"), "{rendered}");
+}
+
+fn popup_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+// Literal content and selection expectations come from the callers, not from
+// popup_rows or the production window/geometry constants.
+fn assert_popup_output(
+    buffer: &ratatui::buffer::Buffer,
+    area: Rect,
+    title: &str,
+    rows: &[&str],
+    selected: Option<usize>,
+) {
+    assert_eq!(usize::from(area.height - 2), rows.len());
+    let inner_width = usize::from(area.width - 2);
+    let top: String = (area.x..area.right())
+        .map(|x| buffer[(x, area.y)].symbol())
+        .collect();
+    let title: String = title.chars().take(inner_width).collect();
+    assert_eq!(top, format!("┌{title:─<inner_width$}┐"));
+    let bottom: String = (area.x..area.right())
+        .map(|x| buffer[(x, area.bottom() - 1)].symbol())
+        .collect();
+    assert_eq!(bottom, format!("└{}┘", "─".repeat(inner_width)));
+    for (row, expected) in rows.iter().enumerate() {
+        let y = area.y + 1 + row as u16;
+        let actual: String = (area.x + 1..area.right() - 1)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let clipped: String = expected.chars().take(inner_width).collect();
+        assert_eq!(actual, format!("{clipped:<inner_width$}"));
+        for column in 0..inner_width {
+            let cell = &buffer[(area.x + 1 + column as u16, y)];
+            assert_eq!(cell.bg, Color::Reset);
+            assert_eq!(
+                cell.modifier.contains(Modifier::REVERSED),
+                selected == Some(row) && column < clipped.chars().count(),
+                "row {row}, column {column}: {cell:?}"
+            );
+        }
+        for x in [area.x, area.right() - 1] {
+            assert_eq!(buffer[(x, y)].symbol(), "│");
+            assert_eq!(buffer[(x, y)].fg, Color::Cyan);
+            assert_eq!(buffer[(x, y)].modifier, Modifier::empty());
+        }
+    }
+}
+
+#[test]
+fn slash_popup_literal_rows_preserve_exact_first_order_description_styles_and_selection() {
+    for (width, height, area) in [
+        (120, 30, Rect::new(40, 21, 80, 5)),
+        (60, 20, Rect::new(0, 11, 60, 5)),
+        (40, 20, Rect::new(0, 11, 40, 5)),
+        (20, 20, Rect::new(0, 11, 20, 5)),
+    ] {
+        for (index, selected) in [(1, 1), (99, 2)] {
+            for chosen in [false, true] {
+                let mut app = slash_app();
+                let mut catalog = commands(&[
+                    ("copy-diff", "prompt"),
+                    ("copy", "copy"),
+                    ("compact", "compact"),
+                    ("copy-tree", "prompt"),
+                ]);
+                catalog[3].description = None;
+                app.commands.insert("agent-a".into(), catalog);
+                app.editor.set_text("/copy");
+                app.slash_index = index;
+                app.slash_chosen = chosen;
+                let buffer = popup_buffer(&mut app, width, height);
+                assert_eq!(app.slash_popup, Some((area, 0)));
+                assert_eq!((app.slash_index, app.slash_chosen), (index, chosen));
+                assert_popup_output(
+                    &buffer,
+                    area,
+                    " Commands · ↑/↓ choose · tab complete · enter run ",
+                    &[
+                        " /copy  copy help",
+                        " /copy-diff  copy-diff help",
+                        " /copy-tree  ",
+                    ],
+                    Some(selected),
+                );
+                for (row, name_width) in [(0, 7), (1, 12), (2, 12)] {
+                    for column in 0..name_width {
+                        let cell = &buffer[(area.x + 1 + column, area.y + 1 + row)];
+                        assert_eq!(cell.fg, Color::Cyan);
+                        assert!(!cell.modifier.contains(Modifier::DIM));
+                    }
+                    let description = &buffer[(area.x + 1 + name_width, area.y + 1 + row)];
+                    assert_eq!(description.fg, Color::Reset);
+                    assert!(description.modifier.contains(Modifier::DIM));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn path_popup_literal_rows_preserve_listing_order_prefixes_and_file_directory_styles() {
+    let root = tempfile::tempdir().unwrap();
+    for (width, height, area) in [
+        (120, 30, Rect::new(40, 21, 80, 5)),
+        (60, 20, Rect::new(0, 11, 60, 5)),
+        (40, 20, Rect::new(0, 11, 40, 5)),
+        (20, 20, Rect::new(0, 11, 20, 5)),
+    ] {
+        for (text, expected) in [
+            ("@", [" zeta.rs ", " docs/ ", " alpha-long-file-name.rs "]),
+            (
+                "@./",
+                [" ./zeta.rs ", " ./docs/ ", " ./alpha-long-file-name.rs "],
+            ),
+        ] {
+            for (index, selected) in [(1, 1), (99, 2)] {
+                let mut app = at_app(root.path());
+                app.editor.set_text(text);
+                let (_, query) = app.at_query().unwrap();
+                app.listings.insert(
+                    query.source,
+                    Listing::Ready(
+                        ["zeta.rs", "docs/", "alpha-long-file-name.rs"]
+                            .map(|path| Entry { path: path.into() })
+                            .to_vec(),
+                    ),
+                );
+                app.slash_index = index;
+                let buffer = popup_buffer(&mut app, width, height);
+                assert_eq!(app.slash_popup, Some((area, 0)));
+                assert_eq!(
+                    app.slash_index, index,
+                    "drawing must not clamp stored selection"
+                );
+                assert!(
+                    !app.slash_chosen,
+                    "highlight does not imply an explicit choice"
+                );
+                assert_popup_output(
+                    &buffer,
+                    area,
+                    " Files · ↑/↓ choose · tab/enter insert · esc close ",
+                    &expected,
+                    Some(selected),
+                );
+                for (row, text) in expected.iter().enumerate() {
+                    for column in 0..text.len().min(usize::from(area.width - 2)) {
+                        let cell = &buffer[(area.x + 1 + column as u16, area.y + 1 + row as u16)];
+                        assert_eq!(cell.fg, if row == 1 { Color::Cyan } else { Color::Reset });
+                        assert!(!cell.modifier.contains(Modifier::DIM));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn overflowing_popup(root: &std::path::Path, paths: bool) -> App {
+    if paths {
+        path_navigation_app(
+            root,
+            &[
+                "c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09", "c10", "c11",
+            ],
+        )
+    } else {
+        let mut app = slash_app();
+        app.editor.set_text("/");
+        app.commands.insert(
+            "agent-a".into(),
+            commands(&[
+                ("c00", "prompt"),
+                ("c01", "prompt"),
+                ("c02", "prompt"),
+                ("c03", "prompt"),
+                ("c04", "prompt"),
+                ("c05", "prompt"),
+                ("c06", "prompt"),
+                ("c07", "prompt"),
+                ("c08", "prompt"),
+                ("c09", "prompt"),
+                ("c10", "prompt"),
+                ("c11", "prompt"),
+            ]),
+        );
+        app
+    }
+}
+
+#[test]
+fn both_popup_windows_preserve_literal_overflow_starts_clipping_and_scroll_policy() {
+    let root = tempfile::tempdir().unwrap();
+    for paths in [false, true] {
+        let (title, expected) = if paths {
+            (
+                " Files · ↑/↓ choose · tab/enter insert · esc close ",
+                [
+                    " c00 ", " c01 ", " c02 ", " c03 ", " c04 ", " c05 ", " c06 ", " c07 ",
+                    " c08 ", " c09 ", " c10 ", " c11 ",
+                ],
+            )
+        } else {
+            (
+                " Commands · ↑/↓ choose · tab complete · enter run ",
+                [
+                    " /c00  c00 help",
+                    " /c01  c01 help",
+                    " /c02  c02 help",
+                    " /c03  c03 help",
+                    " /c04  c04 help",
+                    " /c05  c05 help",
+                    " /c06  c06 help",
+                    " /c07  c07 help",
+                    " /c08  c08 help",
+                    " /c09  c09 help",
+                    " /c10  c10 help",
+                    " /c11  c11 help",
+                ],
+            )
+        };
+        for (width, height, area, visible) in [
+            (120, 30, Rect::new(40, 16, 80, 10), 8),
+            (60, 20, Rect::new(0, 6, 60, 10), 8),
+            (120, 12, Rect::new(40, 2, 80, 6), 4),
+            (60, 12, Rect::new(0, 2, 60, 6), 4),
+        ] {
+            for (index, first, selected_row) in
+                [(0, 0, 0), (7, 0, 7), (8, 1, 7), (9, 2, 7), (99, 4, 7)]
+            {
+                let mut app = overflowing_popup(root.path(), paths);
+                app.slash_index = index;
+                let buffer = popup_buffer(&mut app, width, height);
+                assert_eq!(app.slash_popup, Some((area, first)));
+                assert_eq!(app.input_rect.y, area.bottom());
+                assert_eq!(app.slash_index, index);
+                assert_popup_output(
+                    &buffer,
+                    area,
+                    title,
+                    &expected[first..first + visible],
+                    (selected_row < visible).then_some(selected_row),
+                );
+                // Wheel events still scroll the transcript, not the popup's selection.
+                let scroll = app.transcript.scroll;
+                app.mouse(MouseEventKind::ScrollDown, area.x + 2, area.y + 1);
+                assert_eq!(app.transcript.scroll, scroll + 3);
+                app.mouse(MouseEventKind::ScrollUp, area.x + 2, area.y + 1);
+                assert_eq!(app.transcript.scroll, scroll);
+                assert_eq!(app.slash_index, index);
+                assert!(!app.slash_chosen);
+            }
+        }
+        // Keyboard movement still rewindows identically in either direction.
+        let mut app = overflowing_popup(root.path(), paths);
+        app.slash_index = 7;
+        app.key(code(CrosstermKeyCode::Down));
+        popup_buffer(&mut app, 120, 30);
+        assert_eq!(app.slash_popup, Some((Rect::new(40, 16, 80, 10), 1)));
+        app.key(code(CrosstermKeyCode::Up));
+        popup_buffer(&mut app, 120, 30);
+        assert_eq!(app.slash_popup, Some((Rect::new(40, 16, 80, 10), 0)));
+    }
+}
+
+#[test]
+fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_families() {
+    let root = tempfile::tempdir().unwrap();
+    for paths in [false, true] {
+        for (width, height, area, last_visible) in [
+            (120, 30, Rect::new(40, 16, 80, 10), 9),
+            (60, 20, Rect::new(0, 6, 60, 10), 9),
+            (120, 12, Rect::new(40, 2, 80, 6), 5),
+            (60, 12, Rect::new(0, 2, 60, 6), 5),
+        ] {
+            let mut clicks = vec![
+                (area.x + 2, area.y, Some(2)), // Top border retains its row-zero mapping.
+                (area.x, area.y + 1, Some(2)),
+                (area.right() - 1, area.y + 2, Some(3)),
+                (area.x + 2, area.bottom() - 2, Some(last_visible)),
+                (area.x + 2, area.bottom() - 1, None),
+                (area.right(), area.y + 1, None),
+                (area.x + 2, area.y - 1, None),
+                (area.x + 2, area.bottom(), None),
+            ];
+            if area.x > 0 {
+                clicks.push((area.x - 1, area.y + 1, None));
+            }
+            for (x, y, selected) in clicks {
+                let mut app = overflowing_popup(root.path(), paths);
+                app.slash_index = 9;
+                popup_buffer(&mut app, width, height);
+                assert_eq!(app.slash_popup, Some((area, 2)));
+                app.mouse(
+                    MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                    x,
+                    y,
+                );
+                assert_eq!(app.slash_index, selected.unwrap_or(9), "{paths} {x},{y}");
+                assert_eq!(app.slash_chosen, selected.is_some());
+                if area.contains(Position::new(x, y)) {
+                    assert_eq!(
+                        app.focus,
+                        Focus::Input,
+                        "popup click must not reach transcript"
+                    );
+                }
+                if let Some(index) = selected {
+                    app.key(code(CrosstermKeyCode::Tab));
+                    let expected = if paths {
+                        format!("@c{index:02} ")
+                    } else {
+                        format!("/c{index:02}")
+                    };
+                    assert_eq!(
+                        app.editor.text(),
+                        expected,
+                        "click must complete the displayed match"
+                    );
+                    assert!(app.pending.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn popup_empty_loading_waiting_and_error_rows_keep_distinct_literal_output() {
+    let root = tempfile::tempdir().unwrap();
+    for (width, height, area) in [
+        (120, 30, Rect::new(40, 23, 80, 3)),
+        (60, 20, Rect::new(0, 13, 60, 3)),
+        (40, 20, Rect::new(0, 13, 40, 3)),
+    ] {
+        for (state, expected) in [
+            (0, "  Loading slash commands…"),
+            (1, "  no matching command"),
+            (2, "  Loading slash commands…"),
+            (3, "  Loading slash commands…"),
+            (4, "  Listing files…"),
+            (5, "  no matching path"),
+            (6, "  permission denied"),
+        ] {
+            let paths = state >= 4;
+            let mut app = if paths {
+                path_navigation_app(root.path(), &[])
+            } else {
+                let mut app = app();
+                app.focus = Focus::Input;
+                app.editor.set_text("/missing");
+                app
+            };
+            // Put real transcript text behind the overlay: padded popup cells
+            // must be cleared, not leak the previously rendered prose/styles.
+            app.hydrated(
+                None,
+                page(
+                    vec![say("agent-a", 1, "underlay", &"UNDERLAY ".repeat(500))],
+                    Some(cursor(1)),
+                    None,
+                ),
+            );
+            app.transcript.sync(app.model.entries());
+            match state {
+                1 => {
+                    app.commands.insert("agent-a".into(), vec![]);
+                }
+                2 | 3 => {
+                    app.key(code(CrosstermKeyCode::Enter));
+                    assert_eq!(
+                        app.status,
+                        "Loading slash commands…; the command runs once they arrive"
+                    );
+                    if state == 3 {
+                        app.complete(Completion::Commands {
+                            id: "agent-a".into(),
+                            result: Err("catalog failed".into()),
+                        });
+                        assert_eq!(app.status, "Slash commands unavailable: catalog failed");
+                    }
+                }
+                4 => app.listings.clear(),
+                6 => {
+                    let (_, query) = app.at_query().unwrap();
+                    app.listings
+                        .insert(query.source, Listing::Failed("permission denied".into()));
+                }
+                _ => {}
+            }
+            app.slash_index = 99;
+            let status = app.status.clone();
+            let draft = app.editor.text();
+            let buffer = popup_buffer(&mut app, width, height);
+            assert_eq!(app.slash_popup, Some((area, 0)));
+            assert_popup_output(
+                &buffer,
+                area,
+                if paths {
+                    " Files · ↑/↓ choose · tab/enter insert · esc close "
+                } else {
+                    " Commands · ↑/↓ choose · tab complete · enter run "
+                },
+                &[expected],
+                None,
+            );
+            for column in 0..expected.chars().count() {
+                let cell = &buffer[(area.x + 1 + column as u16, area.y + 1)];
+                assert_eq!(cell.fg, Color::Reset);
+                assert_eq!(cell.modifier, Modifier::empty());
+            }
+            for y in [area.y, area.y + 1, area.bottom() - 1] {
+                app.mouse(
+                    MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                    area.x + 2,
+                    y,
+                );
+                assert_eq!(app.slash_index, 99);
+                assert!(!app.slash_chosen);
+                assert_eq!(app.focus, Focus::Input);
+            }
+            assert_eq!(app.status, status);
+            assert_eq!(app.editor.text(), draft);
+        }
+    }
+}
+
+#[test]
+fn both_popups_clear_stale_hit_rects_when_closed_or_too_short_to_draw() {
+    let root = tempfile::tempdir().unwrap();
+    for paths in [false, true] {
+        for width in [60, 120] {
+            let mut app = overflowing_popup(root.path(), paths);
+            popup_buffer(&mut app, width, 20);
+            assert!(app.slash_popup.is_some());
+            popup_buffer(&mut app, width, 8);
+            assert!(
+                app.slash_popup.is_none(),
+                "two transcript rows cannot fit a popup"
+            );
+            popup_buffer(&mut app, width, 20);
+            assert!(app.slash_popup.is_some());
+            app.editor.set_text("ordinary text");
+            popup_buffer(&mut app, width, 20);
+            assert!(app.slash_popup.is_none());
+        }
+    }
 }
 
 #[test]
@@ -1701,6 +3234,71 @@ fn slash_popup_stays_between_the_transcript_and_input_in_both_layouts() {
             "popup ends at the input boundary"
         );
     }
+}
+
+#[test]
+fn slash_loading_status_and_popup_render_exactly() {
+    for (width, height) in [(120, 30), (60, 20)] {
+        let mut app = app();
+        app.focus = Focus::Input;
+        app.editor.set_text("/command");
+        app.set_status("previous status".into());
+
+        // Drawing the loading popup alone must not set the status.
+        screen(&mut app, width, height);
+        assert_eq!(app.status, "previous status");
+        assert_eq!(app.status_kind, StatusKind::Message);
+
+        app.key(code(CrosstermKeyCode::Tab));
+        assert!(app.commands_due);
+        assert_eq!(app.status, "Loading slash commands…");
+        assert_eq!(app.status_kind, StatusKind::Message);
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (popup, _) = app.slash_popup.expect("loading popup drawn");
+        let popup_row: String = (popup.x + 1..popup.x + popup.width - 1)
+            .map(|x| buffer[(x, popup.y + 1)].symbol())
+            .collect();
+        assert_eq!(
+            popup_row,
+            format!(
+                "{:<width$}",
+                "  Loading slash commands…",
+                width = usize::from(popup.width - 2)
+            )
+        );
+        let footer: String = (0..width)
+            .map(|x| buffer[(x, height - 1)].symbol())
+            .collect();
+        assert_eq!(footer.trim_end(), "✉ Loading slash commands…");
+    }
+}
+
+#[test]
+fn slash_loading_and_path_completion_preserve_unicode_whitespace() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/command");
+    assert!(screen(&mut app, 120, 30).contains("Loading slash commands…"));
+
+    for text in ["/command argument", "/command\u{2003}argument"] {
+        app.editor.set_text(text);
+        let rendered = screen(&mut app, 120, 30);
+        assert!(
+            !rendered.contains("Loading slash commands…"),
+            "arguments must not show the bare-prefix loading row: {rendered}"
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    app.editor.set_text("/command\u{2003}@src");
+    assert!(
+        app.at_query().is_some(),
+        "Unicode whitespace makes @src a path token after the slash prefix"
+    );
 }
 
 #[test]
@@ -1827,6 +3425,29 @@ impl Host for FakeHost {
         }
     }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
+        Ok(())
+    }
+    fn commands(&mut self, _: &AgentId) -> Result<Vec<AgentCommand>, String> {
+        Err("command discovery is unavailable".into())
+    }
+    fn compact(&mut self, _: &AgentId, _: Option<String>) -> Result<CompactResult, String> {
+        Err("compaction is unavailable".into())
+    }
+    fn configure(
+        &mut self,
+        _: &AgentId,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> Result<ConfigureResult, String> {
+        Err("model configuration is unavailable".into())
+    }
+    fn models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
+        Err("model discovery is unavailable".into())
+    }
+    fn control(&mut self, _: &AgentId, _: AgentControl) -> Result<AgentControlResult, String> {
+        Err("session control is unavailable".into())
+    }
+    fn presence(&mut self, _: TuiPresenceParams) -> Result<(), String> {
         Ok(())
     }
     fn action(&mut self, _: HostAction) -> Result<Box<dyn ActionJob>, String> {
@@ -2614,6 +4235,49 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
 }
 
 #[test]
+fn selected_picker_marker_keeps_its_exact_glyph_and_space() {
+    let app = App {
+        picker: Some(Picker::new(
+            "agent-a".into(),
+            PickerKind::Thinking,
+            ModelsResult {
+                thinking: Some("high".into()),
+                ..thinking_levels()
+            },
+            0,
+        )),
+        ..App::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal
+        .draw(|frame| app.draw_picker(frame, frame.area()))
+        .unwrap();
+    let selected = (0..12)
+        .map(|y| {
+            (0..60)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .find_map(|line| {
+            let start = line.find("›")?;
+            let end = start + "› high  ".len();
+            Some(line[start..end].to_owned())
+        })
+        .unwrap();
+    assert_eq!(selected, "› high  ");
+}
+
+#[test]
+fn agent_status_glyphs_keep_their_exact_contextual_display() {
+    let mut agent = row("agent-a");
+    assert_eq!(status_glyph(&agent), "○");
+    agent.status = RunStatus::Thinking;
+    assert_eq!(status_glyph(&agent), "◐");
+    agent.status = RunStatus::Retrying;
+    assert_eq!(status_glyph(&agent), "…");
+}
+
+#[test]
 fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
     let running = json!({"state":"running"});
     let mut app = App {
@@ -2755,7 +4419,7 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     let text = screen(&mut app, 100, 30);
     assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
     app.key(key('?'));
-    let text = screen(&mut app, 80, 24);
+    let text = screen(&mut app, 100, 32);
     for want in [
         "Keys",
         "ctrl+c",
@@ -2763,17 +4427,11 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
         "needing input",
         "Inbox",
         "alt+←/→",
+        "space a",
+        "space ctrl+r",
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    assert!(
-        !text.contains("space a"),
-        "leader actions belong in the popup: {text}"
-    );
-    assert!(
-        !text.contains("space ctrl+r"),
-        "leader actions belong in the popup: {text}"
-    );
     // Pane-local keys are swallowed until the overlay closes.
     app.key(key('i'));
     assert!(app.help && app.focus == Focus::Transcript);
@@ -2810,7 +4468,6 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
                     rev: 0,
                     body: ItemBody::Thinking {
                         text: "A long **plan** with `code`".into(),
-                        redacted: false,
                     },
                 }]),
                 ..App::default()
@@ -2881,7 +4538,6 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         ItemBody::User("Fix the off-by-one in range() and run the tests.".into()),
         ItemBody::Thinking {
             text: "The user mentions an off-by-one. Read the file, then fix the bound.".into(),
-            redacted: false,
         },
         ItemBody::Assistant("Let me look at `src/range.rs` first.".into()),
         tool(
@@ -2951,7 +4607,7 @@ fn full_screen_uses_the_terminal_background_and_palette() {
     };
     app.transcript.expanded.insert(4);
     app.transcript.focused = Some(5);
-    app.status = "Connected".into();
+    app.set_status("Connected".into());
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -3046,6 +4702,155 @@ fn a_directors_mail_collapses_and_its_screen_keeps_the_terminal_background() {
 }
 
 #[test]
+fn stopped_agents_show_user_facing_reason_labels_in_the_tree() {
+    use demi_protocol::agent::StopReason;
+    use demi_protocol::ids::Timestamp;
+
+    for (reason, expected) in [
+        (StopReason::User, "stopped"),
+        (StopReason::RateLimited { resets_at: None }, "rate-limited"),
+        (
+            StopReason::RateLimited {
+                resets_at: Some(Timestamp(1_800_000_000_000)),
+            },
+            "rate-limited",
+        ),
+    ] {
+        let lifecycle = Lifecycle::Stopped(reason);
+        assert_eq!(lifecycle_name(&lifecycle), expected);
+        let mut stopped = agent(
+            "w1",
+            serde_json::to_value(&lifecycle).unwrap(),
+            "idle",
+            usage(34.0, 1.23),
+        );
+        if expected == "rate-limited" {
+            stopped.status = RunStatus::RateLimited;
+        }
+        let before = serde_json::to_value(&stopped).unwrap();
+        let mut app = App {
+            agents: vec![stopped],
+            selected: Some("w1".into()),
+            connected: true,
+            ..App::default()
+        };
+        for width in [40, 160] {
+            let text = screen(&mut app, width, 28);
+            let tree = text
+                .lines()
+                .find(|line| line.starts_with('│') && line.contains("w1"))
+                .expect("stopped agent's tree row");
+            assert!(tree.contains(expected), "{width} columns: {tree}");
+            assert!(
+                tree.contains("34%") && tree.contains("$1.23"),
+                "{width} columns: {tree}"
+            );
+            for debug in ["stopped:", "ratelimited", "resets_at", "timestamp("] {
+                assert!(!text.contains(debug), "{width} columns: {text}");
+            }
+        }
+        assert_eq!(serde_json::to_value(&app.agents[0]).unwrap(), before);
+    }
+}
+
+#[test]
+fn rate_limited_no_op_stop_messages_do_not_leak_reset_metadata() {
+    use demi_protocol::agent::StopReason;
+    use demi_protocol::ids::Timestamp;
+
+    for resets_at in [None, Some(Timestamp(1_800_000_000_000))] {
+        let lifecycle = Lifecycle::Stopped(StopReason::RateLimited { resets_at });
+        // Both the unchanged-state and unexpected-result paths use the label.
+        for (mode, verb, before) in [
+            (StopMode::Park, "Park", lifecycle.clone()),
+            (StopMode::Kill, "Kill", lifecycle.clone()),
+            (StopMode::Park, "Park", Lifecycle::Running),
+        ] {
+            let mut app = app();
+            app.mutation_pending = true;
+            app.complete(Completion::Stopped {
+                id: "agent-a".into(),
+                mode,
+                before: Some(before),
+                result: Ok(lifecycle.clone()),
+            });
+            assert_eq!(
+                app.status,
+                format!("{verb} agent-a changed nothing: it is rate-limited")
+            );
+            assert!(!app.mutation_pending);
+        }
+    }
+}
+
+#[test]
+fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
+    for (mode, before, result, expected) in [
+        (
+            StopMode::Park,
+            Some(Lifecycle::Running),
+            Ok(Lifecycle::Parked { auto: None }),
+            "Parked agent-a",
+        ),
+        (
+            StopMode::Park,
+            Some(Lifecycle::Parked { auto: None }),
+            Ok(Lifecycle::Parked { auto: None }),
+            "Park agent-a changed nothing: it is parked",
+        ),
+        (
+            StopMode::Kill,
+            Some(Lifecycle::Running),
+            Ok(Lifecycle::Stopped(StopReason::User)),
+            "Killed agent-a",
+        ),
+        (
+            StopMode::Kill,
+            Some(Lifecycle::Stopped(StopReason::User)),
+            Ok(Lifecycle::Stopped(StopReason::User)),
+            "Kill agent-a changed nothing: it is stopped",
+        ),
+        (
+            StopMode::Park,
+            None,
+            Ok(Lifecycle::Parked { auto: None }),
+            "Parked agent-a",
+        ),
+        (
+            StopMode::Kill,
+            None,
+            Ok(Lifecycle::Stopped(StopReason::User)),
+            "Killed agent-a",
+        ),
+        (
+            StopMode::Kill,
+            Some(Lifecycle::Running),
+            Ok(Lifecycle::Exited),
+            "Kill agent-a changed nothing: it is exited",
+        ),
+        (
+            StopMode::Park,
+            Some(Lifecycle::Running),
+            Err("the agent is stopping".into()),
+            "Park agent-a refused: the agent is stopping",
+        ),
+    ] {
+        let mut app = app();
+        app.mutation_pending = true;
+        app.dirty = false;
+        app.complete(Completion::Stopped {
+            id: "agent-a".into(),
+            mode,
+            before,
+            result,
+        });
+        assert_eq!(app.status, expected);
+        assert!(!app.mutation_pending);
+        assert!(app.dirty);
+    }
+}
+
+#[test]
 fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     let (events, rx) = mpsc::channel();
     let worker = Worker::start(FakeHost {
@@ -3084,9 +4889,9 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     assert_eq!(app.status, "Kill agent-a cancelled");
     // Another message replaced the prompt: a later y is not a kill.
     arm(&mut app);
-    app.status = "Connected".into();
+    app.set_status("Connected".into());
     app.key(key('y'));
-    assert!(app.confirm_kill.is_none() && app.pending.is_none());
+    assert!(!app.kill_armed() && app.pending.is_none());
 
     app.key(key(' '));
     app.key(key('x'));
@@ -3097,12 +4902,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     app.key(key('x'));
     app.key(key('y'));
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
-    assert!(
-        app.status
-            .starts_with("Kill agent-a changed nothing: it is stopped"),
-        "{}",
-        app.status
-    );
+    assert_eq!(app.status, "Kill agent-a changed nothing: it is stopped");
     app.agents[0].lifecycle = Lifecycle::Running;
     app.mutation_pending = true;
     app.key(key(' '));
@@ -3397,7 +5197,8 @@ fn space_after_model_or_thinking_opens_the_picker() {
         };
         assert_eq!(queued, kind);
         assert_eq!(
-            revision, app.editor_revision,
+            revision,
+            Some(app.editor_revision),
             "the draft clears once a choice applies"
         );
         assert_eq!(app.editor.text(), format!("/{name} "));
@@ -3418,6 +5219,8 @@ fn space_after_model_or_thinking_opens_the_picker() {
 fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
     let mut app = app();
     app.editor.set_text("draft");
+    // A real draft revision can reach any u64 value; None must not alias one.
+    app.editor_revision = u64::MAX;
     for focus in [Focus::Tree, Focus::Input] {
         app.focus = focus;
         app.key(KeyEvent::new(
@@ -3428,7 +5231,7 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
             app.pending.take(),
             Some(Work::Models {
                 cycle: true,
-                revision: NO_DRAFT,
+                revision: None,
                 ..
             })
         ));
@@ -3439,10 +5242,12 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
     let models: ModelsResult = serde_json::from_value(json!({"models":[],
         "thinkingLevels":["off","low","high"],"thinking":"high"}))
     .unwrap();
+    // The Models completion releases the load before it queues Configure.
+    app.mutation_pending = true;
     app.complete(Completion::Models {
         id: "agent-a".into(),
         kind: PickerKind::Thinking,
-        revision: NO_DRAFT,
+        revision: None,
         cycle: true,
         result: Ok(models),
     });
@@ -3461,14 +5266,15 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
         Some("off"),
         "wraps after the last level"
     );
-    assert_eq!(revision, NO_DRAFT);
+    assert_eq!(revision, None);
     app.mutation_pending = false;
     app.complete(Completion::Configured {
         id: "agent-a".into(),
-        revision: NO_DRAFT,
+        revision: None,
         result: Ok(serde_json::from_value(json!({"thinking":"off"})).unwrap()),
     });
     assert_eq!(app.editor.text(), "draft");
+    assert_eq!(app.editor_revision, u64::MAX);
 }
 
 #[test]
@@ -3505,6 +5311,244 @@ fn clicking_a_pane_focuses_it() {
 fn thinking_levels() -> ModelsResult {
     serde_json::from_value(json!({"models":[],"thinkingLevels":["low","high"],"thinking":"low"}))
         .unwrap()
+}
+
+fn picker_models() -> ModelsResult {
+    serde_json::from_value(json!({
+        "models": [
+            {"provider":"alpha","id":"shared","name":"Human Model","reasoning":true},
+            {"provider":"beta","id":"shared","name":"Human Model","reasoning":true},
+            {"provider":"gamma","id":"family/plain","reasoning":false}
+        ],
+        "currentModel":"beta/shared",
+        "thinkingLevels":["off","low","high"],
+        "thinking":"high"
+    }))
+    .unwrap()
+}
+
+fn open_picker(app: &mut App, name: &str, models: ModelsResult) -> u64 {
+    for c in format!("/{name} ").chars() {
+        app.key(key(c));
+    }
+    let Some(Work::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle: false,
+    }) = app.pending.take()
+    else {
+        panic!("space opens the picker");
+    };
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle: false,
+        result: Ok(models),
+    });
+    revision
+}
+
+#[test]
+fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
+    for (index, value, status) in [
+        (0, "alpha/shared", "Human Model"),
+        (1, "beta/shared", "Human Model"),
+        (2, "gamma/family/plain", "family/plain"),
+    ] {
+        let mut app = slash_app();
+        let revision = open_picker(&mut app, "model", picker_models());
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!(picker.index, 1, "selects the current provider/id");
+        assert_eq!(picker.options.len(), 3);
+        let rendered = screen(&mut app, 120, 30);
+        assert!(rendered.contains("Choose model"), "{rendered}");
+        for label in [
+            "alpha/shared  Human Model",
+            "beta/shared  Human Model",
+            "gamma/family/plain",
+        ] {
+            assert!(rendered.contains(label), "{rendered}");
+        }
+        app.picker.as_mut().unwrap().index = index;
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(app.picker.is_none());
+        assert_eq!(
+            app.status,
+            format!("Switching model for agent-a to {status}…")
+        );
+        assert!(matches!(app.pending.take(), Some(Work::Configure {
+            id, model: Some(model), thinking: None, revision: sent,
+        }) if id == AgentId::from("agent-a") && model == value && sent == Some(revision)));
+        assert_eq!(app.editor.text(), "/model ", "retained until confirmed");
+    }
+}
+
+#[test]
+fn picker_selection_defaults_to_first_option_for_missing_or_unknown_current() {
+    for name in ["model", "thinking"] {
+        for current in [None, Some("not-listed")] {
+            let mut models = picker_models();
+            models.current_model = current.map(str::to_owned);
+            models.thinking = current.map(str::to_owned);
+            let mut app = slash_app();
+            open_picker(&mut app, name, models);
+            assert_eq!(app.picker.as_ref().unwrap().index, 0, "{name}: {current:?}");
+        }
+    }
+}
+
+#[test]
+fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payload() {
+    let mut app = slash_app();
+    let revision = open_picker(&mut app, "thinking", picker_models());
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!(picker.index, 2);
+    let options = picker
+        .options
+        .iter()
+        .map(|option| {
+            (
+                option.value.as_str(),
+                option.label.as_str(),
+                option.detail.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options,
+        vec![
+            ("off", "off", None),
+            ("low", "low", None),
+            ("high", "high", None)
+        ]
+    );
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("Choose thinking level"), "{rendered}");
+    assert!(rendered.contains("› high  "), "{rendered}");
+    assert!(!rendered.contains("Human Model"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.picker.as_ref().unwrap().index, 2);
+    app.key(key('k'));
+    app.key(code(CrosstermKeyCode::Up));
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.picker.as_ref().unwrap().index, 0);
+    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.status, "Setting agent-a thinking to low…");
+    assert!(matches!(app.pending.take(), Some(Work::Configure {
+        id, model: None, thinking: Some(level), revision: sent,
+    }) if id == AgentId::from("agent-a") && level == "low" && sent == Some(revision)));
+}
+
+#[test]
+fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
+    for (name, status) in [
+        ("model", "No models are configured in Pi"),
+        ("thinking", "No thinking levels are available"),
+    ] {
+        let mut models = picker_models();
+        if name == "model" {
+            models.models.clear();
+        } else {
+            models.thinking_levels.clear();
+        }
+        let mut app = slash_app();
+        open_picker(&mut app, name, models);
+        assert!(app.picker.is_none());
+        assert!(app.pending.is_none());
+        assert!(!app.mutation_pending);
+        assert_eq!(app.status, status);
+        assert_eq!(app.editor.text(), format!("/{name} "));
+    }
+}
+
+#[test]
+fn escape_closes_each_picker_without_changing_the_draft_or_revision() {
+    for name in ["model", "thinking"] {
+        let mut app = slash_app();
+        let revision = open_picker(&mut app, name, picker_models());
+        app.key(code(CrosstermKeyCode::Esc));
+        assert!(app.picker.is_none());
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.text(), format!("/{name} "));
+        assert_eq!(app.editor_revision, revision);
+        assert_eq!(app.status, "Picker closed; draft retained");
+    }
+}
+
+#[test]
+fn picker_configure_completion_only_clears_an_unchanged_successful_draft() {
+    for name in ["model", "thinking"] {
+        for (changed, success) in [(false, true), (true, true), (false, false)] {
+            let mut app = slash_app();
+            let revision = open_picker(&mut app, name, picker_models());
+            app.key(code(CrosstermKeyCode::Enter));
+            app.pending.take();
+            if changed {
+                app.key(key('x'));
+            }
+            let draft = app.editor.text();
+            app.complete(Completion::Configured {
+                id: "agent-a".into(),
+                revision: Some(revision),
+                result: if success {
+                    Ok(serde_json::from_value(json!({})).unwrap())
+                } else {
+                    Err("configure refused".into())
+                },
+            });
+            assert_eq!(
+                app.editor.text(),
+                if success && !changed {
+                    String::new()
+                } else {
+                    draft
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn stale_picker_loads_do_not_open_over_an_edited_draft_or_another_agent() {
+    for name in ["model", "thinking"] {
+        for switch_agent in [false, true] {
+            let mut app = slash_app();
+            for c in format!("/{name} ").chars() {
+                app.key(key(c));
+            }
+            let Some(Work::Models {
+                id,
+                kind,
+                revision: Some(revision),
+                cycle,
+            }) = app.pending.take()
+            else {
+                panic!("picker load expected");
+            };
+            if switch_agent {
+                app.selected = Some("agent-b".into());
+                app.sync_editor_agent();
+                // A matching numeric revision on another agent is not the same draft.
+                app.editor_revision = revision;
+            } else {
+                app.key(key('x'));
+            }
+            let draft = app.editor.text();
+            app.complete(Completion::Models {
+                id,
+                kind,
+                revision: Some(revision),
+                cycle,
+                result: Ok(picker_models()),
+            });
+            assert!(app.picker.is_none());
+            assert!(app.pending.is_none());
+            assert_eq!(app.editor.text(), draft);
+        }
+    }
 }
 
 #[test]
@@ -3616,6 +5660,56 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
 }
 
 #[test]
+fn slash_popup_steps_bounds_stale_indices_and_selection() {
+    for (index, direction, expected) in [
+        (0, CrosstermKeyCode::Up, 0),
+        (0, CrosstermKeyCode::Down, 1),
+        (3, CrosstermKeyCode::Down, 3),
+        (3, CrosstermKeyCode::Up, 2),
+        (99, CrosstermKeyCode::Up, 2),
+        (99, CrosstermKeyCode::Down, 3),
+    ] {
+        let mut app = slash_app();
+        app.editor.set_text("/");
+        app.slash_index = index;
+        app.key(code(direction));
+        assert_eq!(app.slash_index, expected, "{index} {direction:?}");
+        assert!(app.slash_chosen);
+        assert_eq!(app.editor.text(), "/");
+    }
+
+    let mut app = slash_app();
+    app.editor.set_text("/no-match");
+    app.slash_index = 8;
+    for direction in [CrosstermKeyCode::Up, CrosstermKeyCode::Down] {
+        app.key(code(direction));
+        assert_eq!(app.slash_index, 8);
+        assert!(!app.slash_chosen);
+    }
+
+    let mut app = slash_app();
+    app.editor.set_text("/co");
+    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
+    assert_eq!(app.slash_index, 0);
+    assert!(!app.slash_chosen);
+    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.slash_index, 1);
+    assert!(app.slash_chosen);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "/copy");
+    assert_eq!(app.slash_index, 0);
+    assert!(!app.slash_chosen);
+
+    let mut app = slash_app();
+    app.editor.set_text("/co");
+    app.key(code(CrosstermKeyCode::Down));
+    app.key(KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::SHIFT));
+    assert_eq!(app.editor.text(), "/co\n");
+    assert!(app.pending.is_none());
+    assert!(!app.slash_chosen);
+}
+
+#[test]
 fn popup_clicks_keep_typing_focus_and_inbox_is_not_modal() {
     let mut app = slash_app();
     app.key(key('/'));
@@ -3709,7 +5803,7 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
 #[test]
 fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     let mut app = app();
-    app.status = "status text".into();
+    app.set_status("status text".into());
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -3722,6 +5816,86 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
         "light themes render dark gray near-white"
     );
     assert!(cell.modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles() {
+    let agent = || {
+        serde_json::from_value(json!({"id":"agent-a","name":"agent-a","role":"worker",
+            "depth":0,"harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"thinking",
+            "openRequests":0,"subagentsRunning":0,
+            "extensionStatus":{"status":"STATUS-AREA"},
+            "widgets":[{"key":"above","lines":["ABOVE-AREA"],"placement":"above_editor"},
+                       {"key":"below","lines":["BELOW-AREA"],"placement":"below_editor"}]}))
+        .unwrap()
+    };
+
+    let mut normal = app();
+    normal.agents[0] = agent();
+    normal.focus = Focus::Transcript;
+    let rendered = screen(&mut normal, 120, 30);
+    assert_eq!(normal.tree_rect, Rect::new(0, 0, 40, 29));
+    assert_eq!(normal.transcript_inner, Rect::new(41, 2, 78, 21));
+    assert_eq!(normal.input_rect, Rect::new(40, 24, 80, 3));
+    let rows: Vec<_> = rendered.lines().collect();
+    assert!(
+        rows[0]
+            .chars()
+            .skip(40)
+            .collect::<String>()
+            .contains("agent-a"),
+        "agent header row: {}",
+        rows[0]
+    );
+    assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
+    assert!(
+        rows[27].contains("STATUS-AREA"),
+        "below input: {}",
+        rows[27]
+    );
+    assert!(
+        rows[28].contains("BELOW-AREA"),
+        "lower widget: {}",
+        rows[28]
+    );
+
+    let mut tree = app();
+    tree.agents[0] = agent();
+    tree.focus = Focus::Tree;
+    let rendered = screen(&mut tree, 60, 30);
+    assert_eq!(tree.tree_rect, Rect::new(0, 0, 60, 23));
+    assert_eq!(tree.input_rect, Rect::new(0, 24, 60, 3));
+    let rows: Vec<_> = rendered.lines().collect();
+    assert!(rows[0].contains("Agents"), "tree header: {}", rows[0]);
+    assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
+    assert!(
+        rows[27].contains("STATUS-AREA"),
+        "below input: {}",
+        rows[27]
+    );
+    assert!(
+        rows[28].contains("BELOW-AREA"),
+        "lower widget: {}",
+        rows[28]
+    );
+
+    let mut inbox = app();
+    inbox.agents[0] = agent();
+    inbox.requests = vec![text_request("A", "agent-a")];
+    inbox.open_inbox();
+    let rendered = screen(&mut inbox, 60, 30);
+    assert_eq!(inbox.input_rect, Rect::new(0, 24, 60, 3));
+    assert_eq!(inbox.inbox_list_rect, Rect::new(1, 1, 58, 22));
+    assert!(rendered.contains("Inbox"), "{rendered}");
+    assert!(rendered.contains("question-A"), "{rendered}");
+    assert!(
+        !rendered.contains("ABOVE-AREA"),
+        "inbox replaces widgets: {rendered}"
+    );
+    assert!(
+        !rendered.contains("STATUS-AREA"),
+        "inbox replaces widgets: {rendered}"
+    );
 }
 
 #[test]
@@ -3806,7 +5980,7 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         serde_json::from_value(json!({"text":"capacity?","followUp":false,"origin":"agent"}))
             .unwrap(),
     ];
-    app.status.clear();
+    app.set_status(String::new());
     app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
     assert!(app.pending.is_none());
     assert!(
@@ -3898,6 +6072,99 @@ fn listed(app: &mut App) {
     }
 }
 
+// Seed a deterministic listing so navigation tests exercise actual popup routing.
+fn path_navigation_app(root: &std::path::Path, paths: &[&str]) -> App {
+    let mut app = at_app(root);
+    app.editor.set_text("@");
+    let (_, query) = app.at_query().unwrap();
+    app.listings.insert(
+        query.source,
+        Listing::Ready(
+            paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).into(),
+                })
+                .collect(),
+        ),
+    );
+    app
+}
+
+#[test]
+fn path_popup_steps_bounds_stale_indices_and_selection() {
+    let root = tempfile::tempdir().unwrap();
+    for (index, direction, expected) in [
+        (0, CrosstermKeyCode::Up, 0),
+        (0, CrosstermKeyCode::Down, 1),
+        (2, CrosstermKeyCode::Down, 2),
+        (2, CrosstermKeyCode::Up, 1),
+        (99, CrosstermKeyCode::Up, 1),
+        (99, CrosstermKeyCode::Down, 2),
+    ] {
+        let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
+        app.slash_index = index;
+        app.key(code(direction));
+        assert_eq!(app.slash_index, expected, "{index} {direction:?}");
+        assert!(app.slash_chosen);
+        assert_eq!(app.editor.text(), "@");
+    }
+
+    let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.status_kind, StatusKind::PathChoice);
+    assert_eq!(app.editor.text(), "@");
+    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
+    assert_eq!(app.slash_index, 0);
+    assert!(!app.slash_chosen);
+    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.slash_index, 1);
+    assert!(app.slash_chosen);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@b ");
+    assert_eq!(app.slash_index, 0);
+    assert!(!app.slash_chosen);
+    assert!(app.pending.is_none());
+
+    let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
+    app.key(code(CrosstermKeyCode::Down));
+    app.key(KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::SHIFT));
+    assert_eq!(app.editor.text(), "@\n");
+    assert!(app.pending.is_none());
+    assert!(!app.slash_chosen);
+}
+
+#[test]
+fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    for loading in [false, true] {
+        let mut app = path_navigation_app(root.path(), &[]);
+        if loading {
+            app.listings.clear();
+        }
+        app.slash_index = 8;
+        for direction in [CrosstermKeyCode::Up, CrosstermKeyCode::Down] {
+            app.key(code(direction));
+            assert_eq!(app.slash_index, 8);
+            assert!(!app.slash_chosen);
+        }
+        app.key(KeyEvent::new(CrosstermKeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(app.status_kind, StatusKind::PathWaiting);
+        assert_eq!(app.editor.text(), "@");
+        app.key(code(CrosstermKeyCode::Esc));
+        assert!(app.at_query().is_none());
+        assert!(app.editor.is_inserting());
+        assert_eq!(app.editor.text(), "@");
+
+        let mut app = path_navigation_app(root.path(), &[]);
+        if loading {
+            app.listings.clear();
+        }
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(matches!(app.pending, Some(Work::Send { ref text, .. }) if text == "@"));
+    }
+}
+
 #[test]
 fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
     let root = tempfile::tempdir().unwrap();
@@ -3931,6 +6198,34 @@ fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
     listed(&mut app);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@\"docs/my notes.md\" ");
+}
+
+#[test]
+fn path_popup_keeps_directories_cyan_and_files_uncolored_for_both_sources() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    for (query, prefix) in [("@", ""), ("@./", "./")] {
+        app.editor.set_text(query);
+        app.editor_revision += 1;
+        listed(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let (popup, _) = app.slash_popup.expect("path popup drawn");
+        let buffer = terminal.backend().buffer();
+        for (name, expected) in [("docs/", Color::Cyan), (".gitignore", Color::Reset)] {
+            let shown = format!("{prefix}{name}");
+            let cell = (popup.y..popup.bottom())
+                .find_map(|y| {
+                    let row: String = (popup.x..popup.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect();
+                    row.find(&shown)
+                        .map(|offset| &buffer[(popup.x + u16::try_from(offset).unwrap(), y)])
+                })
+                .unwrap_or_else(|| panic!("{shown} missing from {query} popup"));
+            assert_eq!(cell.fg, expected, "{query}: {shown}");
+        }
+    }
 }
 
 #[test]
@@ -4097,6 +6392,39 @@ fn a_recalled_message_resends_instead_of_completing_a_path() {
         panic!("enter resends the recalled message");
     };
     assert_eq!(text, "look at @src");
+}
+
+#[test]
+fn reworded_path_hints_still_clear_before_selection_and_preserve_the_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = at_app(root.path());
+    type_text(&mut app, "@");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.status, PATH_WAITING);
+    assert_eq!(app.status_kind, StatusKind::PathWaiting);
+    app.status = "Reworded listing hint".into();
+    type_text(&mut app, "m");
+    assert!(app.status.is_empty());
+    assert_eq!(app.status_kind, StatusKind::Message);
+    assert_eq!(app.editor.text(), "@m");
+    assert_eq!(app.editor.cursor_offset(), 2);
+
+    app.editor.set_text("@");
+    app.editor_revision += 1;
+    listed(&mut app);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.status, PATH_CHOICE);
+    assert_eq!(app.status_kind, StatusKind::PathChoice);
+    app.status = "Reworded choice hint".into();
+    app.key(code(CrosstermKeyCode::Down));
+    assert!(app.status.is_empty());
+    assert_eq!(app.status_kind, StatusKind::Message);
+    assert!(app.slash_chosen);
+    assert_eq!(app.slash_index, 1);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@docs/");
+    assert_eq!(app.editor.cursor_offset(), 6);
+    assert!(app.pending.is_none());
 }
 
 #[test]

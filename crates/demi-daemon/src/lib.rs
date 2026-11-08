@@ -15,10 +15,10 @@ mod notifications;
 pub mod paths;
 mod pi_agent_dir;
 mod push;
-pub mod registry;
+mod registry;
 mod server;
 mod shim;
 pub mod util;
 pub mod workspace;
 
-pub use daemon::{Config, PendingDeliveryGuard, RESUME_MESSAGE, RegistryPendingDeliveries, run};
+pub use daemon::{Config, run};

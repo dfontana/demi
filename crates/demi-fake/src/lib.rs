@@ -3,7 +3,8 @@
 //! It reproduces the Pi RPC behaviour Demi depends on, as recorded in S3:
 //! - `prompt` starts a run when idle; when busy it needs `streamingBehavior`
 //!   (`steer` or `followUp`) and is otherwise rejected;
-//! - `steer` / `follow_up` only queue, even when idle;
+//! - `steer` / `follow_up` only queue, even when idle; these commands and
+//!   `get_messages` are kept for Pi parity (Demi uses `prompt` / `get_entries`);
 //! - `abort` ends the run (`stopReason: "error"`, then
 //!   `agent_settled{aborted:true}`) but does not cancel an open dialog: the
 //!   blocked tool waits for `extension_ui_response{cancelled:true}`; queued
@@ -108,8 +109,7 @@ struct State {
     steering: VecDeque<String>,
     follow_up: VecDeque<String>,
     dialogs: HashMap<String, oneshot::Sender<Value>>,
-    messages: Vec<Value>,
-    /// The session's append-only entries; `messages` are just the messages.
+    /// The session's append-only entries, including messages on all branches.
     entries: Vec<Value>,
     leaf: Option<String>,
     script: VecDeque<Turn>,
@@ -121,6 +121,16 @@ struct State {
     agent_end_bytes: usize,
 }
 
+impl State {
+    /// Match the fake's append-order message view, not just the active branch.
+    fn messages(&self) -> impl Iterator<Item = &Value> {
+        self.entries
+            .iter()
+            .filter(|e| e["type"] == "message")
+            .map(|e| &e["message"])
+    }
+}
+
 type Shared = Rc<RefCell<State>>;
 
 fn out(v: Value) {
@@ -129,15 +139,21 @@ fn out(v: Value) {
     let _ = o.flush();
 }
 
-fn respond(id: &Value, command: &str, data: Option<Value>) {
-    let mut v = json!({"type": "response", "command": command, "success": true});
+fn reply(id: &Value, command: &str, result: Result<Option<Value>, &str>) {
+    let mut v = json!({"type": "response", "command": command, "success": result.is_ok()});
     if !id.is_null() {
         v["id"] = id.clone();
     }
-    if let Some(d) = data {
-        v["data"] = d;
+    match result {
+        Ok(Some(data)) => v["data"] = data,
+        Ok(None) => {}
+        Err(error) => v["error"] = json!(error),
     }
     out(v);
+}
+
+fn respond(id: &Value, command: &str, data: Option<Value>) {
+    reply(id, command, Ok(data));
 }
 
 fn respond_commands(id: &Value) {
@@ -157,11 +173,7 @@ fn respond_commands(id: &Value) {
 }
 
 fn fail(id: &Value, command: &str, error: &str) {
-    let mut v = json!({"type": "response", "command": command, "success": false, "error": error});
-    if !id.is_null() {
-        v["id"] = id.clone();
-    }
-    out(v);
+    reply(id, command, Err(error));
 }
 
 fn now_ms() -> u64 {
@@ -176,12 +188,16 @@ fn usage(input: u64, output: u64) -> Value {
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}})
 }
 
+/// Capture the selected model once per assistant message, before it streams.
+fn assistant_shell(st: &State) -> Value {
+    json!({"role": "assistant", "content": [], "provider": st.model_provider, "model": st.model_id})
+}
+
 fn queue_update(st: &State) {
     out(json!({"type": "queue_update", "steering": st.steering, "followUp": st.follow_up}));
 }
 
 fn append_session(st: &mut State, message: &Value) {
-    st.messages.push(message.clone());
     append_entry(st, json!({"type":"message", "message":message}));
 }
 
@@ -237,12 +253,6 @@ fn load_session(st: &mut State) {
         .last()
         .and_then(|e| e["id"].as_str())
         .map(str::to_owned);
-    st.messages = st
-        .entries
-        .iter()
-        .filter(|e| e["type"] == "message")
-        .map(|e| e["message"].clone())
-        .collect();
 }
 
 /// Sleeps unless the run is aborted first. Returns false when aborted.
@@ -393,18 +403,18 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         out(json!({"type": "fake_blob", "data": "z".repeat(script.blob_bytes)}));
     }
     if let Some(retry) = &script.retry {
-        return retry_turn(st, wake, prompt, retry).await;
+        return retry_turn(st, wake, retry).await;
     }
 
     // Tool calls first, each in its own assistant message.
     for (i, tool) in script.tools.iter().enumerate() {
-        let id = format!("call_{}_{}", st.borrow().messages.len(), i);
+        let id = format!("call_{}_{}", st.borrow().messages().count(), i);
         let call = json!({"type": "toolCall", "id": id, "name": tool.name, "arguments": tool.args});
-        let assistant = json!({"role": "assistant", "content": [call], "provider": "fake", "model": "fake-1",
-            "stopReason": "toolUse", "usage": usage(0, 0)});
-        out(
-            json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
-        );
+        let mut assistant = assistant_shell(&st.borrow());
+        out(json!({"type": "message_start", "message": assistant}));
+        assistant["content"] = json!([call]);
+        assistant["stopReason"] = json!("toolUse");
+        assistant["usage"] = usage(0, 0);
         out(
             json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 0, "id": id, "toolName": tool.name}}),
         );
@@ -445,9 +455,8 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         return true;
     }
 
-    out(
-        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
-    );
+    let mut assistant = assistant_shell(&st.borrow());
+    out(json!({"type": "message_start", "message": assistant}));
     if let Some(t) = &script.thinking {
         out(
             json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": t}}),
@@ -460,7 +469,10 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     let mut sent = String::new();
     for part in chars.chunks(size) {
         if !pause(st, wake, script.delay_ms).await {
-            return end_aborted(st, Some(sent));
+            if !sent.is_empty() {
+                assistant["content"] = json!([{"type": "text", "text": sent}]);
+            }
+            return end_aborted(st, Some(assistant));
         }
         let delta: String = part.iter().collect();
         sent.push_str(&delta);
@@ -471,8 +483,9 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     let mut s = st.borrow_mut();
     s.output_tokens += reply.len() as u64;
     s.last_assistant_text = Some(reply.clone());
-    let mut assistant = json!({"role": "assistant", "content": [{"type": "text", "text": reply}], "provider": s.model_provider,
-        "model": s.model_id, "stopReason": "stop", "usage": usage(prompt.len() as u64, reply.len() as u64)});
+    assistant["content"] = json!([{"type": "text", "text": reply}]);
+    assistant["stopReason"] = json!("stop");
+    assistant["usage"] = usage(prompt.len() as u64, reply.len() as u64);
     if let Some(e) = &script.error {
         assistant["stopReason"] = json!("error");
         assistant["errorMessage"] = json!(e);
@@ -490,11 +503,10 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
 }
 
 /// Models Pi 1.4's retry events sufficiently for codec and daemon tests.
-async fn retry_turn(st: &Shared, wake: &Notify, prompt: &str, retry: &Retry) -> bool {
-    let initial = assistant_error(&retry.initial_error, "error");
-    out(
-        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
-    );
+async fn retry_turn(st: &Shared, wake: &Notify, retry: &Retry) -> bool {
+    let initial = assistant_shell(&st.borrow());
+    out(json!({"type": "message_start", "message": initial}));
+    let initial = assistant_error(initial, &retry.initial_error, "error");
     out(json!({"type": "message_end", "message": initial}));
     append_session(&mut st.borrow_mut(), &initial);
     out(json!({"type": "agent_end", "messages": [], "willRetry": true}));
@@ -510,50 +522,45 @@ async fn retry_turn(st: &Shared, wake: &Notify, prompt: &str, retry: &Retry) -> 
     }
 
     out(json!({"type": "agent_start"}));
-    out(
-        json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
-    );
+    let assistant = assistant_shell(&st.borrow());
+    out(json!({"type": "message_start", "message": assistant}));
     out(
         json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "retrying"}}),
     );
     if retry.stream_delay_ms > 0 && !pause(st, wake, retry.stream_delay_ms).await {
-        let aborted = assistant_error(&retry.final_error, "aborted");
+        let aborted = assistant_error(assistant, &retry.final_error, "aborted");
         out(json!({"type": "message_end", "message": aborted}));
         append_session(&mut st.borrow_mut(), &aborted);
         out(json!({"type": "auto_retry_end", "success": true, "attempt": 2}));
         return false;
     }
 
-    let failed = assistant_error(&retry.final_error, "error");
+    let failed = assistant_error(assistant, &retry.final_error, "error");
     out(json!({"type": "message_end", "message": failed}));
     append_session(&mut st.borrow_mut(), &failed);
     out(json!({"type": "agent_end", "messages": [], "willRetry": false}));
     out(
         json!({"type": "auto_retry_end", "success": false, "attempt": 2, "finalError": retry.final_error}),
     );
-    let _ = prompt;
     false
 }
 
-fn assistant_error(error: &str, stop_reason: &str) -> Value {
-    json!({"role": "assistant", "content": [], "provider": "fake", "model": "fake-1",
-        "stopReason": stop_reason, "errorMessage": error, "usage": usage(0, 0)})
+fn assistant_error(mut assistant: Value, error: &str, stop_reason: &str) -> Value {
+    assistant["stopReason"] = json!(stop_reason);
+    assistant["errorMessage"] = json!(error);
+    assistant["usage"] = usage(0, 0);
+    assistant
 }
 
-/// Ends an aborted turn. `partial` is the text already streamed in an open
-/// assistant message; `None` means no assistant message is open yet.
-fn end_aborted(st: &Shared, partial: Option<String>) -> bool {
-    let content = match &partial {
-        Some(t) if !t.is_empty() => json!([{"type": "text", "text": t}]),
-        _ => json!([]),
-    };
-    if partial.is_none() {
-        out(
-            json!({"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "fake", "model": "fake-1"}}),
-        );
-    }
-    let assistant = json!({"role": "assistant", "content": content, "provider": "fake", "model": "fake-1",
-        "stopReason": "error", "errorMessage": "This operation was aborted", "usage": usage(0, 0)});
+/// Ends an aborted turn, retaining an open message's model and partial text.
+/// `None` means no assistant message is open yet.
+fn end_aborted(st: &Shared, assistant: Option<Value>) -> bool {
+    let assistant = assistant.unwrap_or_else(|| {
+        let shell = assistant_shell(&st.borrow());
+        out(json!({"type": "message_start", "message": shell}));
+        shell
+    });
+    let assistant = assistant_error(assistant, "This operation was aborted", "error");
     out(json!({"type": "message_end", "message": assistant}));
     out(json!({"type": "turn_end", "message": assistant, "toolResults": []}));
     append_session(&mut st.borrow_mut(), &assistant);
@@ -599,30 +606,37 @@ async fn dialog(st: &Shared, ask: &Ask) -> String {
     }
 }
 
+fn context_window(provider: &str, id: &str) -> u64 {
+    match (provider, id) {
+        ("fake", "fake-2") => 200_000,
+        // Keep accepting arbitrary model names for scripted launch/config tests.
+        _ => 100_000,
+    }
+}
+
 fn model_object(provider: &str, id: &str) -> Value {
     json!({"provider": provider, "id": id, "name": format!("Fake Model {id}"),
-        "reasoning": true, "contextWindow": 100_000, "maxTokens": 8192})
+        "reasoning": true, "contextWindow": context_window(provider, id), "maxTokens": 8192})
 }
 
 fn stats(st: &State) -> Value {
     let total = st.input_tokens + st.output_tokens;
+    let window = context_window(&st.model_provider, &st.model_id);
     json!({
         "sessionFile": st.session_file, "sessionId": "fake-session",
-        "userMessages": st.messages.iter().filter(|m| m["role"] == "user").count(),
-        "assistantMessages": st.messages.iter().filter(|m| m["role"] == "assistant").count(),
-        "totalMessages": st.messages.len(),
+        "userMessages": st.messages().filter(|m| m["role"] == "user").count(),
+        "assistantMessages": st.messages().filter(|m| m["role"] == "assistant").count(),
+        "totalMessages": st.messages().count(),
         "tokens": {"input": st.input_tokens, "output": st.output_tokens, "cacheRead": 0, "cacheWrite": 0, "total": total},
         "toolCalls": 0, "toolResults": 0,
         "cost": 0.0,
-        "contextUsage": {"tokens": total, "contextWindow": 100_000, "percent": total as f64 / 1000.0},
+        "contextUsage": {"tokens": total, "contextWindow": window, "percent": total as f64 / (window as f64 / 100.0)},
     })
 }
 
 fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
     let Ok(cmd) = serde_json::from_slice::<Value>(line) else {
-        return out(
-            json!({"type": "response", "command": "parse", "success": false, "error": "Failed to parse command"}),
-        );
+        return fail(&Value::Null, "parse", "Failed to parse command");
     };
     let id = cmd["id"].clone();
     let kind = cmd["type"].as_str().unwrap_or_default();
@@ -706,7 +720,7 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             let s = st.borrow();
             let mut data = json!({"model": {"id": s.model_id, "provider": s.model_provider}, "thinkingLevel": s.thinking_level,
                 "isStreaming": s.streaming, "isCompacting": s.compacting, "sessionFile": s.session_file, "sessionId": "fake-session",
-                "sessionName": s.session_name, "messageCount": s.messages.len(), "pendingMessageCount": s.steering.len() + s.follow_up.len()});
+                "sessionName": s.session_name, "messageCount": s.messages().count(), "pendingMessageCount": s.steering.len() + s.follow_up.len()});
             if s.session_name.is_none() {
                 data.as_object_mut().unwrap().remove("sessionName");
             }
@@ -718,7 +732,7 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             respond(&id, kind, Some(data));
         }
         "get_messages" => {
-            let data = json!({"messages": st.borrow().messages});
+            let data = json!({"messages": st.borrow().messages().collect::<Vec<_>>()});
             respond(&id, kind, Some(data));
         }
         "get_entries" => {
@@ -778,8 +792,8 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             &id,
             kind,
             Some(json!({"models": [
-                {"provider": "fake", "id": "fake-1", "name": "Fake Model One", "reasoning": true, "contextWindow": 100000},
-                {"provider": "fake", "id": "fake-2", "name": "Fake Model Two", "reasoning": true, "contextWindow": 200000}
+                {"provider": "fake", "id": "fake-1", "name": "Fake Model One", "reasoning": true, "contextWindow": context_window("fake", "fake-1")},
+                {"provider": "fake", "id": "fake-2", "name": "Fake Model Two", "reasoning": true, "contextWindow": context_window("fake", "fake-2")}
             ]})),
         ),
         "get_available_thinking_levels" => respond(
@@ -846,9 +860,8 @@ pub fn main(args: Vec<String>) {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    // The fake accepts the explicit extension path used by Demi, but does not
-    // load Pi extension code. Tests can inject Pi's startup diagnostic here.
-    let _extension = arg("--extension");
+    // The fake ignores --extension (and other unneeded flags) rather than
+    // loading Pi code. Tests can inject Pi's startup diagnostic here.
     if let Ok(message) = std::env::var("DEMI_FAKE_STARTUP_ERROR") {
         eprintln!("{message}");
         std::process::exit(1);
@@ -882,8 +895,7 @@ pub fn main(args: Vec<String>) {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("DEMI_FAKE_SCRIPT {path}: {e}"));
         let consumed_turns = state
-            .messages
-            .iter()
+            .messages()
             .filter(|message| message["role"] == "user")
             .count();
         state.script = text

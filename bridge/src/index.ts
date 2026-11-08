@@ -4,14 +4,11 @@ import { registerDirectorPrompt, registerWorkerPrompt } from "./director-prompt.
 import { registerDemiTools, type SchemaBuilder } from "./tools.ts";
 import { registerDeliveryPush } from "./delivery.ts";
 import { registerRequestPush } from "./requests.ts";
-import type { AgentDetail } from "./protocol.ts";
+import { method } from "./protocol.ts";
+import type { BridgeEnvironment } from "./environment.ts";
+import { describe } from "./util.ts";
 
-export interface BridgeEnvironment {
-  DEMI_AGENT_ID?: string;
-  DEMI_ROLE?: string;
-  DEMI_PARENT_ID?: string;
-  DEMI_SOCKET?: string;
-}
+export type { BridgeEnvironment } from "./environment.ts";
 
 type LifecycleApi = Pick<ExtensionAPI, "on">;
 type Log = (message: string) => void;
@@ -71,8 +68,9 @@ export async function registerDemiExtension(
 ): Promise<BridgeClient | undefined> {
   const client = registerDemiBridge(pi, environment, log);
   if (!client) return undefined;
-  registerDirectorPrompt(pi, environment, (id) => client.call<AgentDetail>("agents.get", { id }));
-  registerWorkerPrompt(pi, environment, (id) => client.call<AgentDetail>("agents.get", { id }));
+  const lookupAgent = (id: string) => client.call(method.AGENTS_GET, { id });
+  registerDirectorPrompt(pi, environment, lookupAgent);
+  registerWorkerPrompt(pi, environment, lookupAgent);
   // Pi 1.4 maps this host-provided dependency into extension modules. Let a
   // registration failure reject extension loading instead of hiding missing tools.
   const builder = typebox ?? (await import("typebox")).Type;
@@ -94,6 +92,3 @@ function stderr(message: string): void {
   }
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

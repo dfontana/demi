@@ -63,13 +63,13 @@ pub(crate) enum Work {
         id: AgentId,
         model: Option<String>,
         thinking: Option<String>,
-        revision: u64,
+        revision: Option<u64>,
     },
     /// `cycle`: apply the next thinking level instead of opening a picker.
     Models {
         id: AgentId,
         kind: PickerKind,
-        revision: u64,
+        revision: Option<u64>,
         cycle: bool,
     },
     Control {
@@ -94,11 +94,12 @@ pub(crate) enum Completion {
         revision: u64,
         result: Result<(), String>,
     },
-    /// The agent and texts the interrupt cleared from its queue.
+    /// The agent and texts taken back from its queue without interrupting it.
     Dequeued {
         id: AgentId,
         result: Result<Vec<String>, String>,
     },
+    /// The agent and texts the interrupt cleared from its queue.
     Interrupted {
         id: AgentId,
         result: Result<Vec<String>, String>,
@@ -127,13 +128,13 @@ pub(crate) enum Completion {
     },
     Configured {
         id: AgentId,
-        revision: u64,
+        revision: Option<u64>,
         result: Result<ConfigureResult, String>,
     },
     Models {
         id: AgentId,
         kind: PickerKind,
-        revision: u64,
+        revision: Option<u64>,
         cycle: bool,
         result: Result<ModelsResult, String>,
     },
@@ -161,150 +162,157 @@ pub(crate) struct Worker {
     pub(crate) replies: Receiver<Completion>,
 }
 
+/// Start a detached thread: terminal cleanup must never wait for a host.
+fn spawn_named(
+    name: &str,
+    purpose: &str,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .map(|_| ())
+        .map_err(|e| format!("start {purpose}: {e}"))
+}
+
 impl Worker {
     pub(crate) fn start(mut host: impl Host + Send + 'static) -> Result<Self, String> {
         let (commands, rx) = mpsc::sync_channel(1);
         let (tx, replies) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("demi-host".into())
-            .spawn(move || {
-                while let Ok(work) = rx.recv() {
-                    let reply = match work {
-                        Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
-                        Work::Snapshot => Completion::Snapshot(host.snapshot()),
-                        Work::Hydrate { id, before } => {
-                            let result = host.transcript(&id, before);
-                            Completion::Hydrated { id, before, result }
-                        }
-                        Work::Send {
-                            id,
-                            text,
-                            mode,
-                            revision,
-                        } => {
-                            let result = host.send(&id, text, mode);
-                            Completion::Sent {
-                                id,
-                                revision,
-                                result,
-                            }
-                        }
-                        Work::Interrupt(id) => Completion::Interrupted {
-                            result: host.interrupt(&id),
-                            id,
-                        },
-                        Work::Dequeue(id) => Completion::Dequeued {
-                            result: host.dequeue(&id),
-                            id,
-                        },
-                        Work::Stop { id, mode, before } => Completion::Stopped {
-                            result: host.stop(&id, mode),
-                            id,
-                            mode,
-                            before,
-                        },
-                        Work::Resume(ids) => Completion::Resumed(
-                            ids.into_iter()
-                                .map(|id| {
-                                    let result = host.resume(&id);
-                                    (id, result)
-                                })
-                                .collect(),
-                        ),
-                        Work::Respond {
-                            id,
-                            response,
-                            revision,
-                        } => {
-                            let result = host.respond(&id, response);
-                            Completion::Responded {
-                                id,
-                                revision,
-                                result,
-                            }
-                        }
-                        Work::Commands(id) => Completion::Commands {
-                            result: host.commands(&id),
-                            id,
-                        },
-                        Work::Compact {
-                            id,
-                            instructions,
-                            revision,
-                        } => Completion::Compacted {
-                            result: host.compact(&id, instructions),
-                            id,
-                            revision,
-                        },
-                        Work::Configure {
-                            id,
-                            model,
-                            thinking,
-                            revision,
-                        } => Completion::Configured {
-                            result: host.configure(&id, model, thinking),
-                            id,
-                            revision,
-                        },
-                        Work::Models {
-                            id,
-                            kind,
-                            revision,
-                            cycle,
-                        } => Completion::Models {
-                            result: host.models(&id),
-                            id,
-                            kind,
-                            revision,
-                            cycle,
-                        },
-                        Work::Control {
-                            id,
-                            action,
-                            revision,
-                        } => Completion::Controlled {
-                            result: host.control(&id, action.clone()),
-                            id,
-                            action,
-                            revision,
-                        },
-                        Work::Action(action) => Completion::Action(host.action(action)),
-                        Work::Presence(presence) => Completion::Presence {
-                            result: host.presence(presence.clone()),
-                            presence,
-                        },
-                    };
-                    if tx.send(reply).is_err() {
-                        break;
+        spawn_named("demi-host", "host worker", move || {
+            while let Ok(work) = rx.recv() {
+                let reply = match work {
+                    Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
+                    Work::Snapshot => Completion::Snapshot(host.snapshot()),
+                    Work::Hydrate { id, before } => {
+                        let result = host.transcript(&id, before);
+                        Completion::Hydrated { id, before, result }
                     }
+                    Work::Send {
+                        id,
+                        text,
+                        mode,
+                        revision,
+                    } => {
+                        let result = host.send(&id, text, mode);
+                        Completion::Sent {
+                            id,
+                            revision,
+                            result,
+                        }
+                    }
+                    Work::Interrupt(id) => Completion::Interrupted {
+                        result: host.interrupt(&id),
+                        id,
+                    },
+                    Work::Dequeue(id) => Completion::Dequeued {
+                        result: host.dequeue(&id),
+                        id,
+                    },
+                    Work::Stop { id, mode, before } => Completion::Stopped {
+                        result: host.stop(&id, mode),
+                        id,
+                        mode,
+                        before,
+                    },
+                    Work::Resume(ids) => Completion::Resumed(
+                        ids.into_iter()
+                            .map(|id| {
+                                let result = host.resume(&id);
+                                (id, result)
+                            })
+                            .collect(),
+                    ),
+                    Work::Respond {
+                        id,
+                        response,
+                        revision,
+                    } => {
+                        let result = host.respond(&id, response);
+                        Completion::Responded {
+                            id,
+                            revision,
+                            result,
+                        }
+                    }
+                    Work::Commands(id) => Completion::Commands {
+                        result: host.commands(&id),
+                        id,
+                    },
+                    Work::Compact {
+                        id,
+                        instructions,
+                        revision,
+                    } => Completion::Compacted {
+                        result: host.compact(&id, instructions),
+                        id,
+                        revision,
+                    },
+                    Work::Configure {
+                        id,
+                        model,
+                        thinking,
+                        revision,
+                    } => Completion::Configured {
+                        result: host.configure(&id, model, thinking),
+                        id,
+                        revision,
+                    },
+                    Work::Models {
+                        id,
+                        kind,
+                        revision,
+                        cycle,
+                    } => Completion::Models {
+                        result: host.models(&id),
+                        id,
+                        kind,
+                        revision,
+                        cycle,
+                    },
+                    Work::Control {
+                        id,
+                        action,
+                        revision,
+                    } => Completion::Controlled {
+                        result: host.control(&id, action.clone()),
+                        id,
+                        action,
+                        revision,
+                    },
+                    Work::Action(action) => Completion::Action(host.action(action)),
+                    Work::Presence(presence) => Completion::Presence {
+                        result: host.presence(presence.clone()),
+                        presence,
+                    },
+                };
+                if tx.send(reply).is_err() {
+                    break;
                 }
-            })
-            .map_err(|e| format!("start host worker: {e}"))?;
+            }
+        })?;
         Ok(Self { commands, replies })
     }
 }
 
 pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<ActionEvent>, String> {
     let (tx, events) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("demi-action".into())
-        .spawn(move || {
-            let done = match job.prepare() {
-                Ok(foreground) => {
-                    let (result_tx, result) = mpsc::channel();
-                    if tx.send(ActionEvent::Ready(foreground, result_tx)).is_err() {
-                        return;
-                    }
-                    let Ok(result) = result.recv() else {
-                        return;
-                    };
-                    job.finish(result)
+    spawn_named("demi-action", "host action", move || {
+        let done = match job.prepare() {
+            Ok(foreground) => {
+                let (result_tx, result) = mpsc::channel();
+                if tx.send(ActionEvent::Ready(foreground, result_tx)).is_err() {
+                    return;
                 }
-                Err(error) => Err(error),
-            };
-            let _ = tx.send(ActionEvent::Done(done));
-        })
-        .map_err(|e| format!("start host action: {e}"))?;
+                let Ok(result) = result.recv() else {
+                    return;
+                };
+                job.finish(result)
+            }
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(ActionEvent::Done(done));
+    })?;
     Ok(events)
 }
 
@@ -320,27 +328,24 @@ pub(crate) enum Feed {
 /// drops the receiver (a newer subscription replaced it).
 pub(crate) fn spawn_feed(mut sub: Box<dyn Subscription>) -> Result<Receiver<Feed>, String> {
     let (tx, feed) = mpsc::sync_channel(FEED);
-    std::thread::Builder::new()
-        .name("demi-events".into())
-        .spawn(move || {
-            loop {
-                let item = match sub.next() {
-                    Ok(Notification::Lagged) => {
-                        let _ = tx.send(Feed::Note(Notification::Lagged));
-                        return;
-                    }
-                    Ok(n) => Feed::Note(n),
-                    Err(e) => {
-                        let _ = tx.send(Feed::Closed(e));
-                        return;
-                    }
-                };
-                if tx.send(item).is_err() {
+    spawn_named("demi-events", "event reader", move || {
+        loop {
+            let item = match sub.next() {
+                Ok(Notification::Lagged) => {
+                    let _ = tx.send(Feed::Note(Notification::Lagged));
                     return;
                 }
+                Ok(n) => Feed::Note(n),
+                Err(e) => {
+                    let _ = tx.send(Feed::Closed(e));
+                    return;
+                }
+            };
+            if tx.send(item).is_err() {
+                return;
             }
-        })
-        .map_err(|e| format!("start event reader: {e}"))?;
+        }
+    })?;
     Ok(feed)
 }
 
@@ -351,11 +356,35 @@ pub(crate) fn spawn_listing(
     source: Source,
 ) -> Result<Receiver<Result<Vec<Entry>, String>>, String> {
     let (tx, listing) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("demi-files".into())
-        .spawn(move || {
-            let _ = tx.send(files::list(&source));
-        })
-        .map_err(|e| format!("start file listing: {e}"))?;
+    spawn_named("demi-files", "file listing", move || {
+        let _ = tx.send(files::list(&source));
+    })?;
     Ok(listing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn named_threads_are_detached_and_keep_their_name() {
+        let (name_tx, name_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        spawn_named("demi-test", "test worker", move || {
+            let name = std::thread::current().name().unwrap().to_owned();
+            name_tx.send(name).unwrap();
+            let released = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            done_tx.send(released).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            name_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "demi-test"
+        );
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release_tx.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
 }

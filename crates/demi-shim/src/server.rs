@@ -17,8 +17,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::ShimRequest;
 use crate::fsutil::private_dir;
 use crate::log::{Dir, Log, MAX_RECORD, read_capped};
+use crate::paths::{
+    SHIM_LOCK, SHIM_LOG, SHIM_SOCKET, SHORT_SOCKETS_DIR, events_log, exit_json, exit_json_tmp,
+    shim_sock, stderr_log,
+};
 use crate::{Opts, Res, SUN_PATH_MAX, err};
 
 const CHUNK: usize = 64 * 1024;
@@ -92,13 +97,14 @@ fn bind(path: &Path) -> Res<UnixListener> {
     Ok(l)
 }
 
-fn private_file(path: &str) -> Res<File> {
+fn private_file(path: impl AsRef<Path>) -> Res<File> {
+    let path = path.as_ref();
     OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)
-        .map_err(err(path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> {
@@ -122,7 +128,7 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
 
     let runtime: PathBuf = std::env::var_os("DEMI_RUNTIME_DIR")
         .map_or_else(|| format!("/tmp/demi-{uid}").into(), Into::into);
-    let short = runtime.join("s").join(format!("{}.sock", o.id));
+    let short = shim_sock(&runtime, &o.id);
     if short.as_os_str().len() > SUN_PATH_MAX {
         return Err(format!(
             "socket path {} > {SUN_PATH_MAX} bytes",
@@ -130,7 +136,7 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
         ));
     }
     private_dir(&runtime)?;
-    private_dir(&runtime.join("s"))?;
+    private_dir(&runtime.join(SHORT_SOCKETS_DIR))?;
     fs::create_dir_all(&o.dir).map_err(err("agent dir"))?;
     // Relative names from here on, so long agent dirs never hit sun_path.
     std::env::set_current_dir(&o.dir).map_err(err("chdir"))?;
@@ -140,17 +146,18 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open("shim.lock")
-        .map_err(err("shim.lock"))?;
+        .open(SHIM_LOCK)
+        .map_err(err(SHIM_LOCK))?;
     let _lock = Flock::lock(lockf, FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, e)| format!("shim.lock held ({e}): agent already has a live shim"))?;
-    let diag = private_file("shim.log")?;
+        .map_err(|(_, e)| format!("{SHIM_LOCK} held ({e}): agent already has a live shim"))?;
+    let diag = private_file(SHIM_LOG)?;
     let n = o.launch;
-    let log = Log::open(&format!("events.{n}.log"))?;
-    let reader = File::open(format!("events.{n}.log")).map_err(err("log reader"))?;
-    let listeners = [bind(Path::new("shim.sock"))?, bind(&short)?];
+    let events = events_log(n);
+    let log = Log::open(&events)?;
+    let reader = File::open(&events).map_err(err("log reader"))?;
+    let listeners = [bind(Path::new(SHIM_SOCKET))?, bind(&short)?];
 
-    let stderr = private_file(&format!("stderr.{n}.log"))?;
+    let stderr = private_file(stderr_log(n))?;
     let mut cmd = Command::new(&o.argv[0]);
     cmd.args(&o.argv[1..])
         .current_dir(&child_cwd)
@@ -179,7 +186,7 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
         child: child_pid,
         client: Mutex::new(None),
         diag: Mutex::new(diag),
-        socks: ["shim.sock".into(), short.clone()],
+        socks: [SHIM_SOCKET.into(), short.clone()],
     });
     *sh.stdin.lock().unwrap() = child.stdin.take().map(|w| stdin_writer(sh.clone(), w));
     sh.diag(&format!(
@@ -231,10 +238,9 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
             l.exit = Some(info.clone());
             info
         };
-        let tmp = format!("exit.{n}.json.tmp");
-        if let Err(e) = fs::write(&tmp, format!("{info}\n"))
-            .and_then(|_| fs::rename(&tmp, format!("exit.{n}.json")))
-        {
+        let tmp = exit_json_tmp(n);
+        let path = exit_json(n);
+        if let Err(e) = fs::write(&tmp, format!("{info}\n")).and_then(|_| fs::rename(&tmp, path)) {
             s3.diag(&format!("exit.json: {e}"));
         }
         s3.diag(&format!("child exited {info}; lingering until ack_exit"));
@@ -325,13 +331,14 @@ async fn client(sh: Arc<Shared>, s: UnixStream) {
     ));
 }
 
-/// Output is multiplexed: log records (`<seq>\t<o|i>\t<ms>\t<line>`) start
+/// Output is multiplexed: log records (`<seq>\t<o|i|t|x>\t<ms>\t<line>`) start
 /// with a digit, JSON replies and the exit event start with `{`.
 async fn serve(sh: &Shared, s: UnixStream) -> io::Result<()> {
     let (rh, mut wh) = s.into_split();
     let mut rh = BufReader::new(rh);
     let mut rx = sh.bump.subscribe();
     let (mut cursor, mut exit_sent, mut buf) = (None::<u64>, false, Vec::new());
+    let mut chunk = vec![0u8; CHUNK];
     loop {
         rx.borrow_and_update();
         if let Some(off) = cursor.as_mut() {
@@ -340,7 +347,6 @@ async fn serve(sh: &Shared, s: UnixStream) -> io::Result<()> {
                 let l = sh.log.lock().unwrap();
                 (l.size, l.exit.clone())
             };
-            let mut chunk = vec![0u8; CHUNK];
             while *off < size {
                 let k = CHUNK.min((size - *off) as usize);
                 sh.reader.read_exact_at(&mut chunk[..k], *off)?;
@@ -382,17 +388,17 @@ async fn handle(
     cursor: &mut Option<u64>,
     exit_sent: &mut bool,
 ) -> (Value, bool) {
-    let Ok(req) = serde_json::from_slice::<Value>(req) else {
+    let Ok(req) = serde_json::from_slice::<ShimRequest>(req) else {
         return (json!({"ok": false, "error": "bad json"}), false);
     };
-    let op = req["op"].as_str().unwrap_or("").to_owned();
+    let op = req.op().to_owned();
     let fail = |e: String| (json!({"ok": false, "op": op, "error": e}), false);
     let exited = sh.log.lock().unwrap().exit.is_some();
-    match op.as_str() {
-        "read" => {
+    match req {
+        ShimRequest::Read { from: requested } => {
             let located = {
                 let l = sh.log.lock().unwrap();
-                l.locate(&sh.reader, req["from"].as_u64().unwrap_or(1))
+                l.locate(&sh.reader, requested)
                     .map(|(from, off)| (from, off, l.seq))
             };
             match located {
@@ -407,8 +413,8 @@ async fn handle(
                 Err(e) => fail(e.to_string()),
             }
         }
-        "write" => {
-            let Some(line) = req["line"].as_str().filter(|l| !l.contains('\n')) else {
+        ShimRequest::Write { line } => {
+            let Some(line) = line.filter(|l| !l.contains('\n')) else {
                 return fail("line must be a string without LF".into());
             };
             let tx = if exited {
@@ -432,11 +438,10 @@ async fn handle(
                 Err(_) => fail("stdin closed".into()),
             }
         }
-        "signal" => {
-            let Ok(sig) = req["sig"].as_str().unwrap_or("SIGTERM").parse::<Signal>() else {
+        ShimRequest::Signal { sig, group } => {
+            let Some(sig) = sig.signal() else {
                 return fail("unknown signal".into());
             };
-            let group = req["group"].as_bool().unwrap_or(false);
             // The pgid stays reserved while any member lives, so a group
             // signal is still safe after the child exits. Known gap: once the
             // whole group is gone the pgid could be reused.
@@ -453,7 +458,7 @@ async fn handle(
                 Err(e) => fail(e.to_string()),
             }
         }
-        "status" => {
+        ShimRequest::Status => {
             let l = sh.log.lock().unwrap();
             (
                 json!({"ok": true, "op": op, "version": env!("CARGO_PKG_VERSION"),
@@ -463,22 +468,119 @@ async fn handle(
             )
         }
         // A time mark in the log (demid's timers, e.g. a dialog deadline).
-        "tick" if exited => fail("child exited".into()),
-        "tick" => match sh.append(Dir::Tick, b"") {
+        ShimRequest::Tick if exited => fail("child exited".into()),
+        ShimRequest::Tick => match sh.append(Dir::Tick, b"") {
             Ok(Some(seq)) => (json!({"ok": true, "op": op, "seq": seq}), false),
             Ok(None) => fail("log stopped".into()),
             Err(e) => fail(e.to_string()),
         },
-        "close_stdin" => {
+        ShimRequest::CloseStdin => {
             // Queued writes still go out first; then the pipe closes.
             *sh.stdin.lock().unwrap() = None;
             (json!({"ok": true, "op": op}), false)
         }
-        "ack_exit" if exited => (json!({"ok": true, "op": op}), true),
-        "ack_exit" => fail("child still running".into()),
-        _ => (
+        ShimRequest::AckExit if exited => (json!({"ok": true, "op": op}), true),
+        ShimRequest::AckExit => fail("child still running".into()),
+        ShimRequest::Unknown { op } => (
             json!({"ok": false, "error": format!("unknown op {op}")}),
             false,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(dir: &Path, exited: bool) -> Shared {
+        let events = dir.join("events.log");
+        let mut log = Log::open(&events).unwrap();
+        if exited {
+            log.exit = Some(json!({"code": 0}));
+        }
+        Shared {
+            log: Mutex::new(log),
+            reader: File::open(events).unwrap(),
+            bump: watch::channel(0).0,
+            stdin: Mutex::new(None),
+            child: 1234,
+            client: Mutex::new(None),
+            diag: Mutex::new(File::create(dir.join("shim.log")).unwrap()),
+            socks: [PathBuf::new(), PathBuf::new()],
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_and_unknown_requests_keep_legacy_dispatch_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = shared(dir.path(), true);
+        let (mut cursor, mut exit_sent) = (None, false);
+
+        assert_eq!(
+            handle(&sh, b"{not json", &mut cursor, &mut exit_sent).await,
+            (json!({"ok": false, "error": "bad json"}), false)
+        );
+        for request in [b"{}".as_slice(), b"{\"op\":17}", b"[]"] {
+            assert_eq!(
+                handle(&sh, request, &mut cursor, &mut exit_sent).await,
+                (json!({"ok": false, "error": "unknown op "}), false)
+            );
+        }
+        assert_eq!(
+            handle(&sh, br#"{"op":"future"}"#, &mut cursor, &mut exit_sent,).await,
+            (json!({"ok": false, "error": "unknown op future"}), false)
+        );
+        assert_eq!(
+            handle(
+                &sh,
+                br#"{"op":"read","from":"bad"}"#,
+                &mut cursor,
+                &mut exit_sent,
+            )
+            .await,
+            (
+                json!({"ok": true, "op": "read", "from": 1, "seq": 0}),
+                false
+            )
+        );
+        for request in [
+            br#"{"op":"write"}"#.as_slice(),
+            br#"{"op":"write","line":17}"#,
+            br#"{"op":"write","line":"a\nb"}"#,
+        ] {
+            assert_eq!(
+                handle(&sh, request, &mut cursor, &mut exit_sent).await,
+                (
+                    json!({"ok": false, "op": "write", "error": "line must be a string without LF"}),
+                    false
+                )
+            );
+        }
+        assert_eq!(
+            handle(
+                &sh,
+                br#"{"op":"signal","sig":"BOGUS"}"#,
+                &mut cursor,
+                &mut exit_sent,
+            )
+            .await,
+            (
+                json!({"ok": false, "op": "signal", "error": "unknown signal"}),
+                false
+            )
+        );
+        assert_eq!(
+            handle(
+                &sh,
+                br#"{"op":"signal","sig":false,"group":"true"}"#,
+                &mut cursor,
+                &mut exit_sent,
+            )
+            .await,
+            (
+                json!({"ok": false, "op": "signal", "error": "child exited"}),
+                false
+            )
+        );
     }
 }

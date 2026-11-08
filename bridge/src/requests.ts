@@ -1,39 +1,22 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BridgeClient } from "./client.ts";
-import type { InteractionRequest, InteractionResponse, RequestsClaim, RoutedRequest } from "./protocol.ts";
+import { registerAckedPush } from "./acked-push.ts";
+import { method, notification, type InteractionRequest, type InteractionResponse, type RoutedRequest } from "./protocol.ts";
+import { escape, isRecord as isObject } from "./util.ts";
 
-/** Match M2-05 result acceptance: Pi's sendMessage is void, so acknowledge
- * only the matching custom message_end, not the API return. */
+/** Acknowledge the request claim only after Pi consumes its matching message. */
 export function registerRequestPush(pi: ExtensionAPI, client: BridgeClient): void {
-  const pending = new Map<string, string[]>();
-  pi.on("session_shutdown", () => { pending.clear(); });
-  pi.on("message_end", async (event) => {
-    const message = event.message;
-    if (message.role !== "custom" || message.customType !== "demi-requests") return;
-    const key = (message.details as { batch?: string } | undefined)?.batch;
-    if (!key) return;
-    const ids = pending.get(key);
-    if (!ids) return;
-    await client.call("requests.ack", { ids });
-    pending.delete(key);
-  });
-  client.onNotification((notification) => {
-    if (notification.method !== "requests.claim") return;
-    const requests = (notification.params as RequestsClaim).requests;
-    if (!requests.length) return;
-    const ids = requests.map((r) => r.request.id);
-    const batch = JSON.stringify(ids);
-    pending.set(batch, ids);
-    pi.sendMessage({
-      customType: "demi-requests",
-      content: formatRequests(requests),
-      display: true,
-      details: { batch },
-    }, {
-      triggerTurn: true,
-      deliverAs: "followUp",
-    });
-  });
+  registerAckedPush(
+    pi,
+    client,
+    notification.REQUESTS_CLAIM,
+    "demi-requests",
+    ({ params }) => ({
+      ids: params.requests.map((routed) => routed.request.id),
+      content: formatRequests(params.requests),
+    }),
+    (ids) => client.call(method.REQUESTS_ACK, { ids }),
+  );
 }
 
 /** Same text as demid's headless `format_requests`. Only attributes are
@@ -67,10 +50,6 @@ export interface AnswerInput {
 
 const ELICITATION_SHAPE = `{"answer":<value>} or {"content":{...}}, optional "action":"accept"|"decline"|"cancel" (default accept)`;
 const PERMISSION_SHAPE = `{"option_id":"<optionId>"} or {"action":"cancel"}`;
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** Wrap the native tool's simple forms into demid's `InteractionResponse`
  * envelope for the request's kind. A full envelope passes through unchanged. */
@@ -159,6 +138,3 @@ function coerce(request: InteractionRequest | undefined, field: string, value: u
   return value;
 }
 
-function escape(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}

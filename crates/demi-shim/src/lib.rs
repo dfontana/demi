@@ -19,7 +19,11 @@ mod fsutil;
 
 pub use fsutil::private_dir;
 mod log;
+pub mod paths;
+mod request;
 mod server;
+
+pub use request::{ShimRequest, ShimSignal};
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;

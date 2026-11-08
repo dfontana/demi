@@ -1,10 +1,11 @@
 //! Blank-line holdback, with conservative reference/footnote handling. This correctness
 //! spike re-renders the full source: tail-only caching needs a document-context API upstream.
-use crate::markdown::{markdown, parse_opts};
+use super::markdown;
+use crate::markdown::parse_opts;
 use pulldown_cmark::{Event, Parser};
 use ratatui::text::Line;
 
-pub struct StreamingMarkdown {
+pub(super) struct StreamingMarkdown {
     src: String,
     stable: usize,
     width: usize,
@@ -54,8 +55,5 @@ impl StreamingMarkdown {
     }
     pub fn stable_rows(&self) -> usize {
         self.stable
-    }
-    pub fn finish(&self) -> Vec<Line<'static>> {
-        self.frame()
     }
 }

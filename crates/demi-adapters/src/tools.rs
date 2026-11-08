@@ -8,10 +8,11 @@ use demi_protocol::meta::ExtraToolKind;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub(crate) enum Class {
     Read,
     Search,
     Edit,
+    Write,
     Execute,
     Fetch,
     Delegate,
@@ -20,27 +21,61 @@ enum Class {
     Todo,
     Mcp,
     Question,
+    Other,
 }
 
-const PI_TOOLS: &[(&str, Class)] = &[
-    ("read", Class::Read),
-    ("ls", Class::Read),
-    ("grep", Class::Search),
-    ("find", Class::Search),
-    ("edit", Class::Edit),
-    ("write", Class::Edit),
-    ("bash", Class::Execute),
-    ("web_fetch", Class::Fetch),
-    ("web_search", Class::Fetch),
-    ("subagent", Class::Delegate),
-    ("dispatch", Class::Dispatch),
-    // Demi's bridge tools whose output is worker prose (result envelopes).
-    ("wait", Class::Delegate),
-    ("result", Class::Delegate),
-    ("todo", Class::Todo),
-    ("mcp", Class::Mcp),
-    ("ask_user_question", Class::Question),
+/// The one Pi-name table used by both codec classification and bridge allowlists.
+/// Each row is `(tool name, class, Demi bridge tool)`.
+const PI_TOOLS: &[(&str, Class, bool)] = &[
+    ("read", Class::Read, false),
+    ("ls", Class::Read, false),
+    ("grep", Class::Search, false),
+    ("find", Class::Search, false),
+    ("edit", Class::Edit, false),
+    ("write", Class::Write, false),
+    ("bash", Class::Execute, false),
+    ("web_fetch", Class::Fetch, false),
+    ("web_search", Class::Fetch, false),
+    ("subagent", Class::Delegate, false),
+    ("dispatch", Class::Dispatch, true),
+    ("send", Class::Other, true),
+    ("agents", Class::Other, true),
+    ("stop", Class::Other, true),
+    ("remove", Class::Other, true),
+    ("wait", Class::Delegate, true),
+    ("result", Class::Delegate, true),
+    ("inbox", Class::Other, true),
+    ("answer", Class::Other, true),
+    ("todo", Class::Todo, false),
+    ("mcp", Class::Mcp, false),
+    ("ask_user_question", Class::Question, false),
 ];
+
+const fn bridge_tool_names() -> [&'static str; 9] {
+    let mut names = [""; 9];
+    let mut count = 0;
+    let mut index = 0;
+    while index < PI_TOOLS.len() {
+        if PI_TOOLS[index].2 {
+            assert!(count < names.len(), "too many Demi bridge tools");
+            names[count] = PI_TOOLS[index].0;
+            count += 1;
+        }
+        index += 1;
+    }
+    assert!(count == names.len(), "Demi bridge tool count changed");
+    names
+}
+
+/// Native tools registered by the embedded Demi Pi extension.
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 9] = bridge_tool_names();
+
+pub(crate) fn classify_pi(name: &str) -> Option<Class> {
+    PI_TOOLS
+        .iter()
+        .find(|(tool, _, _)| *tool == name)
+        .map(|(_, class, _)| *class)
+}
 
 /// How a tool call is shown: ACP kind, Demi's finer kind, a one-line title
 /// and the files it touches.
@@ -117,7 +152,7 @@ pub(crate) fn pi_dispatch_result_title(result: &Value) -> Option<String> {
 
 /// Describes a Pi tool call from its name and (possibly partial) arguments.
 pub fn describe_pi(name: &str, args: &Value, cwd: &Path) -> ToolDesc {
-    let class = PI_TOOLS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c);
+    let class = classify_pi(name);
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     let path = s("path");
     let at = |p: &str| {
@@ -141,7 +176,7 @@ pub fn describe_pi(name: &str, args: &Value, cwd: &Path) -> ToolDesc {
             }
             (ToolKind::Search, None, t, Vec::new())
         }
-        Some(Class::Edit) => {
+        Some(Class::Edit | Class::Write) => {
             let p = path.unwrap_or("?");
             let locs = path.map(at).unwrap_or_default();
             (
@@ -213,7 +248,7 @@ pub fn describe_pi(name: &str, args: &Value, cwd: &Path) -> ToolDesc {
             name.to_owned(),
             Vec::new(),
         ),
-        None => (ToolKind::Other, None, name.to_owned(), Vec::new()),
+        Some(Class::Other) | None => (ToolKind::Other, None, name.to_owned(), Vec::new()),
     };
     ToolDesc {
         kind,
@@ -230,6 +265,53 @@ mod tests {
 
     fn d(name: &str, args: Value) -> ToolDesc {
         describe_pi(name, &args, Path::new("/repo"))
+    }
+
+    #[test]
+    fn pi_names_have_one_classification_and_bridge_allowlist_source() {
+        assert_eq!(
+            DEMI_BRIDGE_TOOL_NAMES,
+            [
+                "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox",
+                "answer",
+            ]
+        );
+        for (name, expected) in [
+            ("read", Class::Read),
+            ("ls", Class::Read),
+            ("grep", Class::Search),
+            ("find", Class::Search),
+            ("edit", Class::Edit),
+            ("write", Class::Write),
+            ("bash", Class::Execute),
+            ("web_fetch", Class::Fetch),
+            ("web_search", Class::Fetch),
+            ("subagent", Class::Delegate),
+            ("dispatch", Class::Dispatch),
+            ("send", Class::Other),
+            ("agents", Class::Other),
+            ("stop", Class::Other),
+            ("remove", Class::Other),
+            ("wait", Class::Delegate),
+            ("result", Class::Delegate),
+            ("inbox", Class::Other),
+            ("answer", Class::Other),
+            ("todo", Class::Todo),
+            ("mcp", Class::Mcp),
+            ("ask_user_question", Class::Question),
+        ] {
+            assert_eq!(classify_pi(name), Some(expected), "{name}");
+        }
+        assert_eq!(classify_pi("unknown-tool"), None);
+
+        let dispatch = d("dispatch", json!({"name": "scout"}));
+        assert_eq!((dispatch.kind, dispatch.extra), (ToolKind::Other, None));
+        let delegate = d("wait", json!({}));
+        assert_eq!(
+            (delegate.kind, delegate.extra),
+            (ToolKind::Other, Some(ExtraToolKind::Delegate))
+        );
+        assert_eq!(d("write", json!({"path": "src/a.rs"})).kind, ToolKind::Edit);
     }
 
     #[test]

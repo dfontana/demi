@@ -12,21 +12,50 @@ use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
 use demi_protocol::meta::Origin;
 
-use super::{Decoded, PiCodec, commands, entry_tail, hydrate_entries};
+use super::{Decoded, PiCodec, RECORD_CAP_LABEL, commands, entry_tail, hydrate_entries, wire};
 use crate::command::AgentCommand;
 use crate::driver::{
     ClearedMessage, ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output,
     PromptDisposition,
 };
+use crate::tools::DEMI_BRIDGE_TOOL_NAMES;
 
-/// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 9] = [
-    "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer",
-];
+/// Validate Pi's exact, case-sensitive launch thinking levels. Pure policy:
+/// config validation needs neither a configured command nor a live process.
+pub fn validate_thinking(level: &str) -> Result<(), String> {
+    if matches!(
+        level,
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        Ok(())
+    } else {
+        Err(format!("unsupported Pi thinking level `{level}`"))
+    }
+}
+
+/// Reject only mixed plain/modifier Pi `--tools` lists. Empty entries and
+/// unknown names are left to Pi; validation never rewrites the selection.
+pub fn validate_tools(value: &str) -> Result<(), String> {
+    let names: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let has_modifier = names
+        .iter()
+        .any(|name| name.starts_with('+') || name.starts_with('-'));
+    let has_plain = names
+        .iter()
+        .any(|name| !name.starts_with('+') && !name.starts_with('-'));
+    if has_modifier && has_plain {
+        return Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into());
+    }
+    Ok(())
+}
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
-pub fn tools_with_bridge(tools: &str) -> String {
+fn tools_with_bridge(tools: &str) -> String {
     let names: Vec<&str> = tools
         .split(',')
         .map(str::trim)
@@ -165,7 +194,7 @@ pub struct PiDriver {
 impl Driver for PiDriver {
     fn send_id(&self, line: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        (v["type"] == "prompt")
+        (v["type"] == wire::PROMPT)
             .then(|| v["id"].as_str().map(str::to_owned))
             .flatten()
     }
@@ -211,7 +240,7 @@ impl Driver for PiDriver {
                         result: Err("removed from Pi's queue before it ran".into()),
                     });
                 }
-                Decoded::Response(r) if r.command == "prompt" => {
+                Decoded::Response(r) if r.command == wire::PROMPT => {
                     if let Some(response) = control_response(&r) {
                         out.push(response);
                     }
@@ -232,13 +261,13 @@ impl Driver for PiDriver {
                         });
                     }
                 }
-                Decoded::Response(r) if r.command == "get_state" => {
+                Decoded::Response(r) if r.command == wire::GET_STATE => {
                     out.push(Output::Probed);
                     if let Some(response) = control_response(&r) {
                         out.push(response);
                     }
                 }
-                Decoded::Response(r) if r.command == "get_entries" => {
+                Decoded::Response(r) if r.command == wire::GET_ENTRIES => {
                     let Some(since) = self.hydrating.take() else {
                         continue;
                     };
@@ -254,10 +283,10 @@ impl Driver for PiDriver {
                         Err(r.error.unwrap_or_else(|| "get_entries refused".into()))
                     }));
                 }
-                Decoded::Response(r) if r.command == "clear_queue" => {
+                Decoded::Response(r) if r.command == wire::CLEAR_QUEUE => {
                     // Pi answers `{steering:[…], followUp:[…]}`; steers were due first.
                     let (mut owner, mut others) = (Vec::new(), Vec::new());
-                    for (key, follow_up) in [("steering", false), ("followUp", true)] {
+                    for (key, follow_up) in wire::QUEUE_KEYS {
                         for v in r.data[key].as_array().into_iter().flatten() {
                             let Some(text) = v.as_str() else { continue };
                             if let Some(i) = internal.iter().position(|t| t == text) {
@@ -296,7 +325,7 @@ impl Driver for PiDriver {
                 .map(Output::Event)
                 .collect();
             let reason = format!(
-                "response {:.1} MB exceeds the 8 MiB record cap",
+                "response {:.1} MB exceeds the {RECORD_CAP_LABEL} record cap",
                 bytes as f64 / 1e6
             );
             let notice = Notice::new(
@@ -326,7 +355,7 @@ impl Driver for PiDriver {
 
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
         if let Ok(r) = serde_json::from_slice::<serde_json::Value>(line)
-            && r["type"] == "get_entries"
+            && r["type"] == wire::GET_ENTRIES
         {
             self.hydrating = Some(r["since"].as_str().map(str::to_owned));
         }
@@ -375,6 +404,233 @@ impl Driver for PiDriver {
     }
 }
 
+#[derive(Debug)]
+struct PiCompactResult {
+    tokens_before: Option<u64>,
+    estimated_tokens_after: Option<u64>,
+}
+
+impl PiCompactResult {
+    fn parse(data: &Value) -> Result<Self, String> {
+        let fields = struct_fields(data, &["tokensBefore", "estimatedTokensAfter"])?;
+        Ok(Self {
+            tokens_before: optional_field(&fields, "tokensBefore", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            estimated_tokens_after: optional_field(&fields, "estimatedTokensAfter", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+        })
+    }
+}
+
+impl From<PiCompactResult> for CompactResult {
+    fn from(result: PiCompactResult) -> Self {
+        Self {
+            tokens_before: result.tokens_before,
+            estimated_tokens_after: result.estimated_tokens_after,
+        }
+    }
+}
+
+fn decode_compact_result(data: &Value) -> Result<CompactResult, String> {
+    match PiCompactResult::parse(data) {
+        Ok(result) => Ok(result.into()),
+        // Retain serde_json's exact diagnostics and field-error ordering.
+        Err(_) => {
+            serde_json::from_value::<CompactResult>(data.clone()).map_err(|error| error.to_string())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PiSessionStats {
+    session_file: Option<String>,
+    session_id: Option<String>,
+    user_messages: Option<u64>,
+    assistant_messages: Option<u64>,
+    total_messages: Option<u64>,
+    tool_calls: Option<u64>,
+    tool_results: Option<u64>,
+    tokens: Option<PiSessionTokens>,
+    cost: Option<f64>,
+    context_usage: Option<PiSessionContext>,
+}
+
+#[derive(Debug)]
+struct PiSessionTokens {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    total: Option<u64>,
+}
+
+#[derive(Debug)]
+struct PiSessionContext {
+    tokens: Option<u64>,
+    context_window: Option<u64>,
+    percent: Option<f64>,
+}
+
+// Preserve serde's accepted struct encodings: object maps or positional arrays;
+// all fields here are defaulted Options, so a short array leaves trailing None.
+fn struct_fields(value: &Value, names: &[&str]) -> Result<serde_json::Map<String, Value>, String> {
+    match value {
+        Value::Object(fields) => Ok(fields.clone()),
+        Value::Array(values) if values.len() <= names.len() => Ok(names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect()),
+        Value::Array(_) => Err("too many positional fields".into()),
+        _ => Err("expected an object or positional array".into()),
+    }
+}
+
+fn optional_field<T>(
+    fields: &serde_json::Map<String, Value>,
+    name: &str,
+    parse: impl FnOnce(&Value) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match fields.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => parse(value).map(Some),
+    }
+}
+
+impl PiSessionStats {
+    fn parse(data: &Value) -> Result<Self, String> {
+        let fields = struct_fields(
+            data,
+            &[
+                "sessionFile",
+                "sessionId",
+                "userMessages",
+                "assistantMessages",
+                "totalMessages",
+                "toolCalls",
+                "toolResults",
+                "tokens",
+                "cost",
+                "contextUsage",
+            ],
+        )?;
+        Ok(Self {
+            session_file: optional_field(&fields, "sessionFile", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            session_id: optional_field(&fields, "sessionId", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            user_messages: optional_field(&fields, "userMessages", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            assistant_messages: optional_field(&fields, "assistantMessages", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            total_messages: optional_field(&fields, "totalMessages", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            tool_calls: optional_field(&fields, "toolCalls", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            tool_results: optional_field(&fields, "toolResults", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            tokens: optional_field(&fields, "tokens", PiSessionTokens::parse)?,
+            cost: optional_field(&fields, "cost", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            context_usage: optional_field(&fields, "contextUsage", PiSessionContext::parse)?,
+        })
+    }
+}
+
+impl PiSessionTokens {
+    fn parse(data: &Value) -> Result<Self, String> {
+        let fields = struct_fields(
+            data,
+            &["input", "output", "cacheRead", "cacheWrite", "total"],
+        )?;
+        Ok(Self {
+            input: optional_field(&fields, "input", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            output: optional_field(&fields, "output", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            cache_read: optional_field(&fields, "cacheRead", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            cache_write: optional_field(&fields, "cacheWrite", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            total: optional_field(&fields, "total", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+        })
+    }
+}
+
+impl PiSessionContext {
+    fn parse(data: &Value) -> Result<Self, String> {
+        let fields = struct_fields(data, &["tokens", "contextWindow", "percent"])?;
+        Ok(Self {
+            tokens: optional_field(&fields, "tokens", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            context_window: optional_field(&fields, "contextWindow", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+            percent: optional_field(&fields, "percent", |value| {
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+            })?,
+        })
+    }
+}
+
+impl From<PiSessionStats> for SessionStats {
+    fn from(stats: PiSessionStats) -> Self {
+        Self {
+            session_file: stats.session_file,
+            session_id: stats.session_id,
+            user_messages: stats.user_messages,
+            assistant_messages: stats.assistant_messages,
+            total_messages: stats.total_messages,
+            tool_calls: stats.tool_calls,
+            tool_results: stats.tool_results,
+            tokens: stats
+                .tokens
+                .map(|tokens| demi_protocol::control::SessionTokens {
+                    input: tokens.input,
+                    output: tokens.output,
+                    cache_read: tokens.cache_read,
+                    cache_write: tokens.cache_write,
+                    total: tokens.total,
+                }),
+            cost: stats.cost,
+            context_usage: stats.context_usage.map(|context| {
+                demi_protocol::control::SessionContext {
+                    tokens: context.tokens,
+                    context_window: context.context_window,
+                    percent: context.percent,
+                }
+            }),
+        }
+    }
+}
+
+fn decode_session_stats(data: &Value) -> Result<SessionStats, String> {
+    match PiSessionStats::parse(data) {
+        Ok(stats) => Ok(stats.into()),
+        // Retain serde_json's exact diagnostics and field-error ordering.
+        Err(_) => {
+            serde_json::from_value::<SessionStats>(data.clone()).map_err(|error| error.to_string())
+        }
+    }
+}
+
 fn control_response(response: &super::PiResponse) -> Option<Output> {
     let request_id = response.id.clone()?;
     let result = if !response.success {
@@ -384,7 +640,7 @@ fn control_response(response: &super::PiResponse) -> Option<Output> {
             .unwrap_or_else(|| format!("Pi refused {}", response.command)))
     } else {
         match response.command.as_str() {
-            "prompt" => {
+            wire::PROMPT => {
                 let disposition = match response.data["disposition"].as_str() {
                     Some("started") => PromptDisposition::Started,
                     Some("queued") => PromptDisposition::Queued,
@@ -394,11 +650,11 @@ fn control_response(response: &super::PiResponse) -> Option<Output> {
                 };
                 Ok(ControlResponse::Prompt(disposition))
             }
-            "get_commands" => Ok(ControlResponse::Commands(commands::discover_commands(
+            wire::GET_COMMANDS => Ok(ControlResponse::Commands(commands::discover_commands(
                 &response.data,
             ))),
-            "get_available_models" => parse_models(&response.data).map(ControlResponse::Models),
-            "get_available_thinking_levels" => response.data["levels"]
+            wire::GET_AVAILABLE_MODELS => parse_models(&response.data).map(ControlResponse::Models),
+            wire::GET_AVAILABLE_THINKING_LEVELS => response.data["levels"]
                 .as_array()
                 .map(|levels| {
                     levels
@@ -409,14 +665,14 @@ fn control_response(response: &super::PiResponse) -> Option<Output> {
                 })
                 .map(ControlResponse::ThinkingLevels)
                 .ok_or_else(|| "Pi omitted available thinking levels".to_owned()),
-            "compact" => serde_json::from_value::<CompactResult>(response.data.clone())
+            wire::COMPACT => decode_compact_result(&response.data)
                 .map(ControlResponse::Compact)
                 .map_err(|e| format!("decode Pi compact response: {e}")),
-            "set_model" => model_info(&response.data)
+            wire::SET_MODEL => model_info(&response.data)
                 .map(ControlResponse::ModelChanged)
                 .ok_or_else(|| "Pi omitted the selected model".to_owned()),
-            "set_thinking_level" => Ok(ControlResponse::ThinkingChanged),
-            "get_state" => Ok(ControlResponse::SessionState {
+            wire::SET_THINKING_LEVEL => Ok(ControlResponse::ThinkingChanged),
+            wire::GET_STATE => Ok(ControlResponse::SessionState {
                 model: response.data["model"]
                     .as_object()
                     .and_then(|_| model_info(&response.data["model"]))
@@ -424,15 +680,15 @@ fn control_response(response: &super::PiResponse) -> Option<Output> {
                 thinking: response.data["thinkingLevel"].as_str().map(str::to_owned),
                 session_name: response.data["sessionName"].as_str().map(str::to_owned),
             }),
-            "get_session_stats" => serde_json::from_value::<SessionStats>(response.data.clone())
+            wire::GET_SESSION_STATS => decode_session_stats(&response.data)
                 .map(ControlResponse::SessionStats)
                 .map_err(|e| format!("decode Pi session stats: {e}")),
-            "set_session_name" => Ok(ControlResponse::SessionNamed),
-            "export_html" => response.data["path"]
+            wire::SET_SESSION_NAME => Ok(ControlResponse::SessionNamed),
+            wire::EXPORT_HTML => response.data["path"]
                 .as_str()
                 .map(|path| ControlResponse::Exported(path.to_owned()))
                 .ok_or_else(|| "Pi omitted the exported path".to_owned()),
-            "get_last_assistant_text" => Ok(ControlResponse::AssistantText(
+            wire::GET_LAST_ASSISTANT_TEXT => Ok(ControlResponse::AssistantText(
                 response.data["text"].as_str().map(str::to_owned),
             )),
             _ => return None,
@@ -472,6 +728,36 @@ mod tests {
     use crate::command::SendMode;
     use demi_protocol::control::{CommandAction, CommandSource};
     use serde_json::json;
+
+    fn assert_serde_parity<T, E1, E2>(wire: Result<T, E1>, protocol: Result<T, E2>)
+    where
+        T: std::fmt::Debug + PartialEq,
+        E1: std::fmt::Debug,
+        E2: std::fmt::Debug,
+    {
+        match (wire, protocol) {
+            (Ok(wire), Ok(protocol)) => assert_eq!(wire, protocol),
+            (Err(_), Err(_)) => {}
+            (wire, protocol) => {
+                panic!("wire/protocol parse disagreement: {wire:?} vs {protocol:?}")
+            }
+        }
+    }
+
+    fn assert_exact_serde_parity<T>(
+        candidate: Result<T, String>,
+        previous: Result<T, serde_json::Error>,
+    ) where
+        T: std::fmt::Debug + PartialEq,
+    {
+        match (candidate, previous) {
+            (Ok(candidate), Ok(previous)) => assert_eq!(candidate, previous),
+            (Err(candidate), Err(previous)) => assert_eq!(candidate, previous.to_string()),
+            (candidate, previous) => {
+                panic!("wire/protocol parse disagreement: {candidate:?} vs {previous:?}")
+            }
+        }
+    }
 
     fn harness(dir: &Path) -> PiHarness {
         PiHarness {
@@ -519,6 +805,76 @@ mod tests {
         assert_eq!(driver.run_generation(), 1);
         driver.decode(br#"{"type":"agent_start"}"#, at);
         assert_eq!(driver.run_generation(), 2);
+    }
+
+    #[test]
+    fn thinking_validation_is_exact_case_sensitive_and_process_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        // An unusable command and absent data directory cannot affect policy.
+        let h = PiHarness {
+            command: Vec::new(),
+            data: dir.path().join("absent"),
+        };
+        let h: &dyn Harness = &h;
+        for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(validate_thinking(level), Ok(()), "{level:?}");
+            assert_eq!(h.validate_thinking(level), Ok(()), "{level:?}");
+        }
+        for level in [
+            "", "turbo", "Off", "HIGH", "XHigh", "Max", " high", "high ", "high\n", "high,low",
+        ] {
+            let expected = Err(format!("unsupported Pi thinking level `{level}`"));
+            assert_eq!(validate_thinking(level), expected, "{level:?}");
+            assert_eq!(h.validate_thinking(level), expected, "{level:?}");
+        }
+        assert!(!dir.path().join("absent").exists());
+    }
+
+    #[test]
+    fn tool_validation_rejects_only_mixed_plain_and_modifier_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        let h: &dyn Harness = &h;
+        for tools in [
+            "",
+            ",",
+            " , ,\t, ",
+            "read",
+            " read, , edit, ",
+            "unknown",
+            "*",
+            "read,unknown,read",
+            "read edit",
+            "+codemode,-write",
+            " , +unknown, ,-*, ",
+            "+",
+            "-",
+            "+,-",
+            "++name,--name",
+            "read+edit",
+            "read-edit",
+        ] {
+            assert_eq!(validate_tools(tools), Ok(()), "{tools:?}");
+            assert_eq!(h.validate_tools(tools), Ok(()), "{tools:?}");
+        }
+        for tools in [
+            "read,+codemode",
+            "+codemode,read",
+            "read,-write",
+            "-write,read",
+            " read, , +unknown, ",
+            "unknown,-unknown",
+            "*,+*",
+            "+,read",
+            "read,-",
+            "+name,read edit",
+        ] {
+            let expected =
+                Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into());
+            assert_eq!(validate_tools(tools), expected, "{tools:?}");
+            assert_eq!(h.validate_tools(tools), expected, "{tools:?}");
+        }
+        assert!(!dir.path().join("data").exists());
     }
 
     #[test]
@@ -686,6 +1042,19 @@ mod tests {
             .lines
             .remove(0);
         d.decode_input(input.as_bytes(), Timestamp(1));
+        // This intentionally matches a raw substring, not a command parsed
+        // from JSON (the capped record need not be complete or valid JSON).
+        for unrelated in [
+            &br#"{"command": "get_entries","data":{"#[..],
+            &br#"{"command":"get_entries_extra","data":{"#[..],
+            &br#"{"type":"get_entries","data":{"#[..],
+        ] {
+            let out = d.decode_oversized(unrelated, 9_400_000, Timestamp(2));
+            assert!(
+                matches!(&out[..], [o] if is_notice(o, "dropped an oversized Pi record")),
+                "{out:?}"
+            );
+        }
         let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
         let [notice, Output::Hydrated(Err(e))] = &out[..] else {
             panic!("{out:?}");
@@ -701,6 +1070,42 @@ mod tests {
         // A huge agent_end is silent.
         let end = br#"{"type":"agent_end","messages":[{"role":"user""#;
         assert!(d.decode_oversized(end, 9 << 20, Timestamp(3)).is_empty());
+    }
+
+    #[test]
+    fn encode_with_responses_preserves_lines_and_excludes_ui_response_ids() {
+        let mut codec = PiCodec::new(AgentId::from("a"), 1, "session", "/repo");
+        let encoded = codec
+            .encode_with_responses(&AgentCommand::GetCommands)
+            .unwrap();
+        assert_eq!(encoded.lines, [r#"{"id":"d1","type":"get_commands"}"#]);
+        assert_eq!(encoded.response_ids, ["d1"]);
+
+        // Interrupt preserves Pi dialog key order and emits every line before
+        // the clear-queue and abort RPCs. UI response ids are excluded.
+        for native in ["q2", "q1"] {
+            let request = serde_json::json!({
+                "type": "extension_ui_request",
+                "id": native,
+                "method": "confirm",
+                "title": "Continue?"
+            })
+            .to_string();
+            codec.decode(request.as_bytes(), Timestamp(2));
+        }
+        let interrupted = codec
+            .encode_with_responses(&AgentCommand::Interrupt)
+            .unwrap();
+        assert_eq!(
+            interrupted.lines,
+            [
+                r#"{"type":"extension_ui_response","id":"q1","cancelled":true}"#,
+                r#"{"type":"extension_ui_response","id":"q2","cancelled":true}"#,
+                r#"{"id":"d2","type":"clear_queue"}"#,
+                r#"{"id":"d3","type":"abort"}"#,
+            ]
+        );
+        assert_eq!(interrupted.response_ids, ["d2", "d3"]);
     }
 
     #[test]
@@ -747,6 +1152,127 @@ mod tests {
                 ..
             }, Output::Accepted { id, result: Ok(()) }] if id == "d1"
         ));
+    }
+
+    #[test]
+    fn compact_wire_dto_matches_protocol_serde_shape_and_serialization() {
+        for data in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "tokensBefore": 81,
+                "estimatedTokensAfter": 24,
+                "details": {"summary": "ignored"}
+            }),
+            serde_json::json!({"tokensBefore": null, "estimatedTokensAfter": 24}),
+            serde_json::json!({"tokensBefore": "81"}),
+            serde_json::json!({"estimatedTokensAfter": 1.5}),
+            serde_json::json!([null]),
+            serde_json::json!([81, 24]),
+            serde_json::json!([null, null, 3]),
+            serde_json::json!(null),
+            serde_json::json!([]),
+        ] {
+            let wire = PiCompactResult::parse(&data).map(CompactResult::from);
+            let protocol = serde_json::from_value::<CompactResult>(data);
+            assert_serde_parity(wire, protocol);
+        }
+
+        let compact = PiCompactResult::parse(&serde_json::json!({
+            "tokensBefore": null,
+            "estimatedTokensAfter": 24
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(CompactResult::from(compact)).unwrap(),
+            serde_json::json!({"estimatedTokensAfter": 24})
+        );
+    }
+
+    #[test]
+    fn session_stats_wire_dto_matches_protocol_serde_shape_and_serialization() {
+        for data in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "sessionFile": "/tmp/pi.jsonl",
+                "sessionId": "sid",
+                "userMessages": 3,
+                "assistantMessages": 4,
+                "totalMessages": 7,
+                "toolCalls": 2,
+                "toolResults": 2,
+                "tokens": {
+                    "input": 10,
+                    "output": 20,
+                    "cacheRead": 30,
+                    "cacheWrite": 40,
+                    "total": 100,
+                    "futureCount": 99
+                },
+                "cost": 0.25,
+                "contextUsage": {
+                    "tokens": 50,
+                    "contextWindow": 100,
+                    "percent": 50.0,
+                    "futureField": true
+                },
+                "futureField": true
+            }),
+            serde_json::json!({"tokens": {}, "contextUsage": {}}),
+            serde_json::json!({"tokens": null, "cost": null}),
+            serde_json::json!({"sessionFile": 1}),
+            serde_json::json!({"userMessages": -1}),
+            serde_json::json!({"tokens": {"cacheRead": "30"}}),
+            serde_json::json!({"contextUsage": {"percent": "50"}}),
+            serde_json::json!([null, "sid", 3]),
+            serde_json::json!({"tokens": [1, 2, 3, 4, 10], "contextUsage": [50, 100, 50]}),
+            serde_json::json!({"tokens": [1, 2, 3, 4, 10, 11]}),
+            serde_json::json!([
+                null, null, null, null, null, null, null, null, null, null, null
+            ]),
+            serde_json::json!(null),
+            serde_json::json!([]),
+        ] {
+            let wire = PiSessionStats::parse(&data).map(SessionStats::from);
+            let protocol = serde_json::from_value::<SessionStats>(data);
+            assert_serde_parity(wire, protocol);
+        }
+
+        let stats = PiSessionStats::parse(&serde_json::json!({
+            "tokens": {},
+            "contextUsage": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(SessionStats::from(stats)).unwrap(),
+            serde_json::json!({"tokens": {}, "contextUsage": {}})
+        );
+    }
+
+    #[test]
+    fn private_wire_decoders_preserve_protocol_serde_diagnostics() {
+        for data in [
+            serde_json::json!(null),
+            serde_json::json!([null, null, 1]),
+            serde_json::json!({"tokensBefore": false, "estimatedTokensAfter": "bad"}),
+        ] {
+            assert_exact_serde_parity(
+                decode_compact_result(&data),
+                serde_json::from_value::<CompactResult>(data),
+            );
+        }
+
+        for data in [
+            serde_json::json!(null),
+            serde_json::json!([
+                null, null, null, null, null, null, null, null, null, null, null
+            ]),
+            serde_json::json!({"tokens": [true], "userMessages": "bad"}),
+        ] {
+            assert_exact_serde_parity(
+                decode_session_stats(&data),
+                serde_json::from_value::<SessionStats>(data),
+            );
+        }
     }
 
     #[test]

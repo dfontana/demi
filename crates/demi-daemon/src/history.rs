@@ -2,9 +2,7 @@
 //! One launch is reduced at a time, reading records incrementally. Only the
 //! selected page survives between launches. Harness formats stay in Driver.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use demi_adapters::driver::{Driver, Hydration, Output};
 use demi_protocol::daemon::TranscriptResult;
@@ -19,6 +17,7 @@ use crate::shim::{self, Dir};
 use crate::util::{Result, ctx};
 
 pub(crate) const DEFAULT_LIMIT: usize = 200;
+pub(crate) const MAX_LIMIT: usize = 1000;
 
 pub(crate) type Selected = Vec<(TranscriptPosition, TranscriptEntry)>;
 
@@ -71,29 +70,16 @@ fn walk(
     finished: bool,
     mut f: impl FnMut(Cursor, Timestamp, Step) -> bool,
 ) -> Result<bool> {
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let records = match shim::records(path) {
+        Ok(records) => records,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("history {}: {e}", path.display())),
     };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
     let mut last: Option<Cursor> = None;
     let mut last_seq = 0;
     let mut last_at = Timestamp(0);
-    loop {
-        buf.clear();
-        if reader
-            .read_until(b'\n', &mut buf)
-            .map_err(ctx("history read"))?
-            == 0
-            || buf.pop() != Some(b'\n')
-        {
-            break;
-        }
-        let Some(r) = shim::parse_record(&buf) else {
-            continue;
-        };
+    for record in records {
+        let r = record.map_err(ctx("history read"))?;
         // Snapshots first in their record, as in the actor.
         let mut steps = Vec::new();
         let mut events = Vec::new();
@@ -178,6 +164,23 @@ fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced
     Ok(found.then_some(reduced))
 }
 
+/// Builds the log path and the launch-configured reducer used for one history
+/// launch. The caller still owns replay/finished-launch policy.
+fn launch_driver(
+    d: &Daemon,
+    rec: &AgentRecord,
+    agent_dir: &Path,
+    launch: u32,
+) -> (PathBuf, Box<dyn Driver>) {
+    let mut driver = d
+        .cfg
+        .harness
+        .driver(rec.id.clone(), launch, rec.cwd.clone());
+    driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
+    let path = agent_dir.join(demi_shim::paths::events_log(launch));
+    (path, driver)
+}
+
 /// Streams the agent's events after `since` from its launch logs, for a
 /// subscriber the ring no longer covers. The latest launch counts as
 /// finished once its shim is gone. `f` returns false to stop. Ok(false):
@@ -194,12 +197,7 @@ pub(crate) fn events_after(
     let mut open = true;
     for launch in launches.into_iter().filter(|l| l.n >= since.launch) {
         let finished = launch.exit.is_some() || launch.n < latest || !shim::alive(&dir);
-        let mut driver = d
-            .cfg
-            .harness
-            .driver(rec.id.clone(), launch.n, rec.cwd.clone());
-        driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
-        let path = dir.join(format!("events.{}.log", launch.n));
+        let (path, driver) = launch_driver(d, rec, &dir, launch.n);
         let found = walk(&path, driver, launch.n, finished, |cursor, at, step| {
             if cursor <= since {
                 return true;
@@ -254,16 +252,8 @@ pub(crate) fn page(
         if launch.n >= newest {
             continue;
         }
-        let path = d
-            .cfg
-            .paths
-            .agent_dir(&rec.id)
-            .join(format!("events.{}.log", launch.n));
-        let mut driver = d
-            .cfg
-            .harness
-            .driver(rec.id.clone(), launch.n, rec.cwd.clone());
-        driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
+        let agent_dir = d.cfg.paths.agent_dir(&rec.id);
+        let (path, driver) = launch_driver(d, &rec, &agent_dir, launch.n);
         let Some(reduced) = replay(&path, driver, launch.n)? else {
             unavailable.push(launch.n);
             continue;
@@ -300,10 +290,10 @@ pub(crate) fn page(
 /// harness session. Unknown files, attach records and shim.lock are retained.
 pub(crate) fn prune_launch(dir: &Path, n: u32) -> Result<()> {
     for name in [
-        format!("events.{n}.log"),
-        format!("stderr.{n}.log"),
-        format!("exit.{n}.json"),
-        format!("launch.{n}.json"),
+        demi_shim::paths::events_log(n),
+        demi_shim::paths::stderr_log(n),
+        demi_shim::paths::exit_json(n),
+        demi_shim::paths::launch_json(n),
     ] {
         match std::fs::remove_file(dir.join(name)) {
             Ok(()) => {}
@@ -427,7 +417,11 @@ mod tests {
             "success": true, "data": {"entries": [{"type": "message", "id": "e1",
             "parentId": null, "message": {"role": "user", "content": "hi"}}], "leafId": "e1"}});
         let log = dir.path().join("events.1.log");
-        std::fs::write(&log, format!("1\ti\t1\t{request}\n2\to\t2\t{reply}\n")).unwrap();
+        std::fs::write(
+            &log,
+            format!("1\ti\t1\t{request}\nmalformed\n2\to\t2\t{reply}\n3\to\t3\ttorn"),
+        )
+        .unwrap();
         let mut events = Vec::new();
         let found = walk(&log, driver(), 1, false, |c, _, step| {
             events.push((c, matches!(step, Step::Hydrated(_))));
@@ -443,5 +437,22 @@ mod tests {
         let reduced = replay(&log, driver(), 1).unwrap().unwrap();
         assert_eq!(reduced.cursor, Some(at));
         assert_eq!(reduced.transcript.entries().len(), 1);
+    }
+
+    #[test]
+    fn walk_keeps_missing_and_io_error_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = PiHarness::from_env(dir.path()).unwrap();
+        let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
+
+        let missing = dir.path().join("missing.log");
+        assert!(!walk(&missing, driver(), 1, false, |_, _, _| true).unwrap());
+
+        let invalid = std::path::Path::new("\0");
+        let error = walk(invalid, driver(), 1, false, |_, _, _| true).unwrap_err();
+        assert!(error.starts_with("history "), "{error}");
+
+        let error = walk(dir.path(), driver(), 1, false, |_, _, _| true).unwrap_err();
+        assert!(error.starts_with("history read: "), "{error}");
     }
 }

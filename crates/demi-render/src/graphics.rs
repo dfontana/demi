@@ -14,11 +14,13 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+pub use crate::model::Image;
+use crate::theme;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 /// The terminal confirmed kitty graphics. Cell size in pixels; 0 when the
@@ -31,15 +33,24 @@ pub struct Kitty {
 
 /// An image never takes more rows than this; wider-than-tall images are
 /// limited by the pane width instead.
-pub const MAX_ROWS: usize = 30;
-/// Larger base64 payloads are dropped by the adapter (Pi itself caps images
-/// at 4.5 MB of base64).
-pub const MAX_BASE64: usize = 6 << 20;
+const MAX_ROWS: usize = 30;
+/// Maximum width or height accepted from an image header.
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const TOO_LARGE_TO_SHOW: &str = "too large to show";
+/// Maximum number of image dimensions retained for summaries.
+const DIMENSION_CACHE_ENTRY_LIMIT: usize = 1_024;
 /// Prepared (PNG) images kept for reuse across re-renders.
-const CACHE_BYTES: usize = 64 << 20;
-const CACHE_ENTRIES: usize = 512;
+const PREPARED_CACHE_BYTE_LIMIT: usize = 64 << 20;
+const PREPARED_CACHE_ENTRY_LIMIT: usize = 512;
 /// Bytes of decoded pixels a single image may allocate.
 const DECODE_ALLOC: u64 = 128 << 20;
+/// Number of distinct placement ids representable by the placeholder encoding.
+const PLACEMENT_ID_COUNT: u32 = 255 * 256;
+/// Maximum number of image/size placement ids retained for reuse.
+const PLACEMENT_CACHE_ENTRY_LIMIT: usize = 4_096;
+/// Assumed cell metrics when the terminal doesn't report them.
+const FALLBACK_CELL_WIDTH: u16 = 8;
+const FALLBACK_CELL_HEIGHT: u16 = 16;
 const PLACEHOLDER: char = '\u{10EEEE}';
 /// Base64 bytes per transmission chunk (the protocol's maximum, a multiple of 4).
 const CHUNK: usize = 4096;
@@ -124,14 +135,6 @@ pub(crate) struct Gfx<'a> {
     pub placed: &'a mut Vec<Arc<Placement>>,
 }
 
-/// An image block from the transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    pub mime: String,
-    /// Base64; empty when the adapter dropped an oversized payload.
-    pub data: String,
-}
-
 pub(crate) fn key_of(parts: &[&str]) -> u64 {
     let mut h = DefaultHasher::new();
     parts.hash(&mut h);
@@ -145,9 +148,9 @@ struct Cache {
     bytes: usize,
 }
 
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 type Dims = HashMap<u64, Result<(u32, u32), String>>;
-static DIMS: Mutex<Option<Dims>> = Mutex::new(None);
+static DIMS: LazyLock<Mutex<Dims>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A prepared image from the cache, or `make`'s result (computed outside the
 /// lock, then cached; failures too, so a bad image isn't retried each render).
@@ -158,15 +161,15 @@ pub(crate) fn cached(
     if let Some(hit) = CACHE
         .lock()
         .ok()
-        .and_then(|c| c.as_ref()?.map.get(&key).cloned())
+        .and_then(|cache| cache.map.get(&key).cloned())
     {
         return hit;
     }
     let made = make().map(Arc::new);
-    if let Ok(mut guard) = CACHE.lock() {
-        let cache = guard.get_or_insert_with(Cache::default);
+    if let Ok(mut cache) = CACHE.lock() {
         let size = made.as_ref().map_or(0, |p| p.base64.len());
-        while (cache.bytes + size > CACHE_BYTES || cache.order.len() >= CACHE_ENTRIES)
+        while (cache.bytes + size > PREPARED_CACHE_BYTE_LIMIT
+            || cache.order.len() >= PREPARED_CACHE_ENTRY_LIMIT)
             && let Some(old) = cache.order.pop_front()
         {
             if let Some(Ok(p)) = cache.map.remove(&old) {
@@ -198,23 +201,25 @@ fn reader(bytes: &[u8]) -> Result<::image::ImageReader<Cursor<&[u8]>>, String> {
         .map_err(|e| e.to_string())?;
     let mut limits = ::image::Limits::default();
     limits.max_alloc = Some(DECODE_ALLOC);
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     r.limits(limits);
     Ok(r)
 }
 
-/// Pixel size, read from the image header.
-pub fn dimensions(img: &Image) -> Result<(u32, u32), String> {
+/// Shared empty-payload validation and image identity for the independent
+/// dimensions and prepared-image caches.
+fn image_key(img: &Image) -> Result<u64, String> {
     if img.data.is_empty() {
-        return Err("too large to show".into());
+        return Err(TOO_LARGE_TO_SHOW.into());
     }
-    let key = key_of(&[&img.mime, &img.data]);
-    if let Some(hit) = DIMS
-        .lock()
-        .ok()
-        .and_then(|d| d.as_ref()?.get(&key).cloned())
-    {
+    Ok(key_of(&[&img.mime, &img.data]))
+}
+
+/// Pixel size, read from the image header.
+fn dimensions(img: &Image) -> Result<(u32, u32), String> {
+    let key = image_key(img)?;
+    if let Some(hit) = DIMS.lock().ok().and_then(|dims| dims.get(&key).cloned()) {
         return hit;
     }
     let dims = decode(&img.data).and_then(|bytes| {
@@ -222,9 +227,8 @@ pub fn dimensions(img: &Image) -> Result<(u32, u32), String> {
             .into_dimensions()
             .map_err(|e| format!("unreadable: {e}"))
     });
-    if let Ok(mut guard) = DIMS.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        if map.len() >= 1024 {
+    if let Ok(mut map) = DIMS.lock() {
+        if map.len() >= DIMENSION_CACHE_ENTRY_LIMIT {
             map.clear();
         }
         map.insert(key, dims.clone());
@@ -235,10 +239,7 @@ pub fn dimensions(img: &Image) -> Result<(u32, u32), String> {
 /// The image as PNG for kitty. A clean base64 PNG is used as it is; anything
 /// else is decoded (bounded) and re-encoded, and the pixels are dropped.
 pub fn prepare(img: &Image) -> Result<Arc<Png>, String> {
-    if img.data.is_empty() {
-        return Err("too large to show".into());
-    }
-    let key = key_of(&[&img.mime, &img.data]);
+    let key = image_key(img)?;
     cached(key, || {
         let bytes = decode(&img.data)?;
         let reader = reader(&bytes)?;
@@ -272,7 +273,10 @@ pub fn describe(img: &Image) -> String {
 /// The text row shown instead of an image.
 pub(crate) fn label(img: &Image, width: usize) -> Vec<Line<'static>> {
     crate::wrap::wrap_line(
-        Line::from(format!("[image: {}]", describe(img)).dim().italic()),
+        Line::from(Span::styled(
+            format!("[image: {}]", describe(img)),
+            theme::MUTED_ITALIC,
+        )),
         width,
     )
 }
@@ -289,14 +293,14 @@ pub(crate) fn lines(img: &Image, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec
 /// Columns × rows for `png` in a pane `width` columns wide: its natural size
 /// (one image pixel per screen pixel), shrunk to the width and [`MAX_ROWS`].
 /// kitty fits the image into this box keeping its aspect ratio.
-pub fn fit(png: &Png, width: usize, kitty: Kitty) -> (u16, u16) {
+fn fit(png: &Png, width: usize, kitty: Kitty) -> (u16, u16) {
     let cw = u64::from(if kitty.cell_width == 0 {
-        8
+        FALLBACK_CELL_WIDTH
     } else {
         kitty.cell_width
     });
     let ch = u64::from(if kitty.cell_height == 0 {
-        16
+        FALLBACK_CELL_HEIGHT
     } else {
         kitty.cell_height
     });
@@ -314,12 +318,12 @@ pub fn fit(png: &Png, width: usize, kitty: Kitty) -> (u16, u16) {
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 /// (image, columns, rows) → id.
 type Ids = HashMap<(u64, u16, u16), u32>;
-static IDS: Mutex<Option<Ids>> = Mutex::new(None);
+static IDS: LazyLock<Mutex<Ids>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Ids fit the placeholder encoding: the low byte (1..=255) is the 256-colour
 /// foreground, the high byte the third diacritic. 65,280 ids, then they wrap.
 fn encode_id(n: u32) -> u32 {
-    let n = n % (255 * 256);
+    let n = n % PLACEMENT_ID_COUNT;
     ((n / 255) << 24) | (n % 255 + 1)
 }
 
@@ -327,11 +331,10 @@ fn encode_id(n: u32) -> u32 {
 /// streaming message re-renders whole), so it's transmitted once.
 fn id_for(key: u64, cols: u16, rows: u16) -> u32 {
     let fresh = || encode_id(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-    let Ok(mut guard) = IDS.lock() else {
+    let Ok(mut ids) = IDS.lock() else {
         return fresh();
     };
-    let ids = guard.get_or_insert_with(HashMap::new);
-    if ids.len() >= 4096 {
+    if ids.len() >= PLACEMENT_CACHE_ENTRY_LIMIT {
         ids.clear();
     }
     *ids.entry((key, cols, rows)).or_insert_with(fresh)
@@ -433,7 +436,7 @@ mod tests {
         assert_eq!(encode_id(0), 1);
         assert_eq!(encode_id(254), 255);
         assert_eq!(encode_id(255), (1 << 24) | 1);
-        assert_eq!(encode_id(255 * 256), 1);
+        assert_eq!(encode_id(PLACEMENT_ID_COUNT), 1);
     }
 
     #[test]
@@ -539,7 +542,7 @@ mod tests {
             data: String::new(),
         };
         assert_eq!(describe(&empty), "image/png, too large to show");
-        assert!(prepare(&empty).is_err());
+        assert_eq!(prepare(&empty).unwrap_err(), "too large to show");
         let junk = Image {
             mime: "image/webp".into(),
             data: "bm90IGFuIGltYWdl".into(),

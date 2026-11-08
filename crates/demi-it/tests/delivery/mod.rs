@@ -1,21 +1,7 @@
 use super::*;
 
-fn sql(w: &World, query: &str) -> Value {
-    let out = Command::new("python3").args(["-c", "import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))"])
-        .arg(w.path("home/state/demi/demi.db")).arg(query).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-fn director(c: &mut Client, _w: &World) -> String {
-    let id = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    c.idle(&id);
+fn seeded_director(c: &mut Client) -> String {
+    let id = ensure_director(c);
     c.ok("agents.send", json!({"id":id, "text":"seed director"}));
     // The prompt receipt precedes agent_start: idle alone can still describe
     // the state before the seed turn, racing the next compact/send.
@@ -103,7 +89,7 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     c.idle(&parent);
     let mut owner = w.agent_client(&parent);
     // Register a default descendants wait before dispatch. A disconnected
@@ -184,7 +170,7 @@ fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     c.idle(&parent);
     let bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/src");
     let script = w.path("abort-wait.mts");
@@ -219,11 +205,8 @@ process.stdin.on("end", () => {{ client.stop(); process.exit(0); }});
         ),
     )
     .unwrap();
-    let mut node = Command::new("node");
-    node.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", w.path("home"))
-        .args(["--experimental-strip-types", "--no-warnings"])
+    let mut node = w.cmd("node");
+    node.args(["--experimental-strip-types", "--no-warnings"])
         .arg(&script)
         .arg(w.runtime().join("demid.sock"))
         .arg(&parent)
@@ -265,7 +248,7 @@ fn result_push_idle_new_turn_busy_follow_up_and_batch() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     c.idle(&parent);
     let mut owner = w.agent_client(&parent);
     let worker = owner.spawn(&w.path("work"), "idle child");
@@ -388,7 +371,7 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     c.idle(&parent);
     // Reproduce the mandated boundary deterministically: prevent successful
     // delivered marking while allowing the harness to accept the message.
@@ -429,7 +412,7 @@ fn queued_follow_up_push_is_delivered_only_when_consumed_and_survives_interrupt_
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     let mut owner = w.agent_client(&parent);
     let state = |w: &World, worker: &str| {
         sql(
@@ -513,7 +496,7 @@ fn error_and_rate_limited_result_pushes_carry_the_error_text() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     let mut owner = w.agent_client(&parent);
     let failed = owner.spawn(&w.path("work"), &fake(json!({"error":"provider exploded"})));
     assert!(
@@ -538,7 +521,7 @@ fn refused_push_to_a_compacting_director_backs_off() {
         "fake-pi"
     ]));
     let mut c = w.client();
-    let parent = director(&mut c, &w);
+    let parent = seeded_director(&mut c);
     let mut owner = w.agent_client(&parent);
     let mut compactor = w.client();
     let id = parent.clone();

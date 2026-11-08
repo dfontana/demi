@@ -69,9 +69,8 @@ is involved.
   final line ending. Public cursor offsets and owned selection snapshots
   use Unicode scalar offsets, half-open endpoints and explicit block-cursor
   positions. Helix types never cross the public API; Rope access is
-  crate-private for rendering. `selection_text()` excludes the sentinel;
-  `Yank` projects a selected private terminator as LF for linewise yanks,
-  without normalizing any user line endings.
+  crate-private for rendering. `Yank` projects a selected private terminator
+  as LF for linewise yanks, without normalizing any user line endings.
 - `enter` / `alt+enter` return `Submit(Default|FollowUp)`. In Insert,
   `shift+enter` / `ctrl+j` run the newline command. `ctrl+g` returns
   `ExternalEditor`; Escape in Normal returns `Escape`; unclaimed keys return

@@ -336,7 +336,21 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
         &mut c,
         &[json!({"type": "extension_ui_request", "id": "u9", "method": "input", "title": "x"})],
     );
-    let (lines, events) = run(&mut c, AgentCommand::Interrupt).unwrap();
+    let encoded = c.encode_with_responses(&AgentCommand::Interrupt).unwrap();
+    assert_eq!(encoded.response_ids, ["d1", "d2"]);
+    assert_eq!(
+        encoded.lines,
+        [
+            r#"{"type":"extension_ui_response","id":"u9","cancelled":true}"#,
+            r#"{"id":"d1","type":"clear_queue"}"#,
+            r#"{"id":"d2","type":"abort"}"#,
+        ]
+    );
+    let lines = encoded.lines;
+    let events: Vec<_> = lines
+        .iter()
+        .flat_map(|line| c.decode_input(line.as_bytes(), Timestamp(7)))
+        .collect();
     assert_eq!(
         events,
         [AgentEvent::InteractionClose {
@@ -358,6 +372,23 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
     );
     assert_eq!(c.open_dialogs().count(), 0);
     assert!(lines.iter().all(|l| !l.contains('\n')));
+}
+
+#[test]
+fn send_encoding_exposes_its_prompt_response_id() {
+    let encoded = codec()
+        .encode_with_responses(&AgentCommand::Send {
+            text: "delivery text".into(),
+            mode: SendMode::FollowUp,
+            origin: Origin::Demi,
+        })
+        .unwrap();
+
+    assert_eq!(encoded.lines.len(), 1);
+    let prompt: Value = serde_json::from_str(&encoded.lines[0]).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["id"], "d1");
+    assert_eq!(encoded.response_ids, ["d1"]);
 }
 
 #[test]
@@ -463,6 +494,111 @@ fn rpc_control_commands_have_exact_shapes_and_response_ids() {
             expected
         );
         assert_eq!(encoded.response_ids, [expected["id"].as_str().unwrap()]);
+    }
+}
+
+#[test]
+fn rpc_commands_preserve_literal_wire_bytes_and_correlation() {
+    // Keep these expectations independent of the adapter's private vocabulary.
+    let cases = [
+        (AgentCommand::GetState, r#"{"id":"d1","type":"get_state"}"#),
+        (
+            AgentCommand::GetStats,
+            r#"{"id":"d1","type":"get_session_stats"}"#,
+        ),
+        (
+            AgentCommand::GetCommands,
+            r#"{"id":"d1","type":"get_commands"}"#,
+        ),
+        (
+            AgentCommand::GetModels,
+            r#"{"id":"d1","type":"get_available_models"}"#,
+        ),
+        (
+            AgentCommand::GetThinkingLevels,
+            r#"{"id":"d1","type":"get_available_thinking_levels"}"#,
+        ),
+        (
+            AgentCommand::LastAssistantText,
+            r#"{"id":"d1","type":"get_last_assistant_text"}"#,
+        ),
+        (AgentCommand::Dequeue, r#"{"id":"d1","type":"clear_queue"}"#),
+        (
+            AgentCommand::Compact { instructions: None },
+            r#"{"id":"d1","type":"compact"}"#,
+        ),
+        (
+            AgentCommand::Compact {
+                instructions: Some("keep\nplan".into()),
+            },
+            r#"{"id":"d1","type":"compact","customInstructions":"keep\nplan"}"#,
+        ),
+        (
+            AgentCommand::SetSessionName {
+                name: "name".into(),
+            },
+            r#"{"id":"d1","type":"set_session_name","name":"name"}"#,
+        ),
+        (
+            AgentCommand::ExportHtml { output_path: None },
+            r#"{"id":"d1","type":"export_html"}"#,
+        ),
+        (
+            AgentCommand::ExportHtml {
+                output_path: Some("out.html".into()),
+            },
+            r#"{"id":"d1","type":"export_html","outputPath":"out.html"}"#,
+        ),
+        (
+            AgentCommand::SetModel {
+                provider: "fake".into(),
+                model: "m".into(),
+            },
+            r#"{"id":"d1","type":"set_model","provider":"fake","modelId":"m"}"#,
+        ),
+        (
+            AgentCommand::SetThinking("high".into()),
+            r#"{"id":"d1","type":"set_thinking_level","level":"high"}"#,
+        ),
+        (
+            AgentCommand::Hydrate { since: None },
+            r#"{"id":"d1","type":"get_entries"}"#,
+        ),
+        (
+            AgentCommand::Hydrate {
+                since: Some("leaf".into()),
+            },
+            r#"{"id":"d1","type":"get_entries","since":"leaf"}"#,
+        ),
+        (
+            AgentCommand::Send {
+                text: "hi\nthere".into(),
+                mode: SendMode::Auto,
+                origin: Origin::Human,
+            },
+            r#"{"id":"d1","type":"prompt","message":"hi\nthere","streamingBehavior":"steer","_meta":{"demi":{"origin":"human"}}}"#,
+        ),
+        (
+            AgentCommand::Send {
+                text: "hi".into(),
+                mode: SendMode::Steer,
+                origin: Origin::Human,
+            },
+            r#"{"id":"d1","type":"prompt","message":"hi","streamingBehavior":"steer","_meta":{"demi":{"origin":"human"}}}"#,
+        ),
+        (
+            AgentCommand::Send {
+                text: "hi".into(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Human,
+            },
+            r#"{"id":"d1","type":"prompt","message":"hi","streamingBehavior":"followUp","_meta":{"demi":{"origin":"human"}}}"#,
+        ),
+    ];
+    for (command, expected) in cases {
+        let encoded = codec().encode_with_responses(&command).unwrap();
+        assert_eq!(encoded.lines, [expected], "{command:?}");
+        assert_eq!(encoded.response_ids, ["d1"], "{command:?}");
     }
 }
 
@@ -745,6 +881,20 @@ fn rejected_commands_and_malformed_records() {
         matches!(&raw[0], Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.severity == NoticeSeverity::Warning)
     );
     assert!(matches!(&raw[1], Decoded::Response(r) if !r.success && r.command == "parse"));
+    let unknown = c.decode(
+        br#"{"type":"response","command":"future_command","id":"d51","success":true,"data":{"new":42}}"#,
+        Timestamp(0),
+    );
+    assert!(matches!(unknown.as_slice(), [Decoded::Response(r)]
+        if r.command == "future_command" && r.id.as_deref() == Some("d51") && r.data == json!({"new":42})));
+    assert!(
+        c.decode_input(br#"{"id":"d51","type":"future_command"}"#, Timestamp(0))
+            .is_empty()
+    );
+    assert_eq!(
+        c.encode(&AgentCommand::GetState).unwrap(),
+        [r#"{"id":"d52","type":"get_state"}"#]
+    );
 
     for bad in [
         &b"not json"[..],

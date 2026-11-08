@@ -20,8 +20,8 @@ pub enum RequestBody {
 }
 
 /// An open question from an agent. It goes to the agent's parent first and
-/// appears in the owner's inbox at the same time; requests never expire on a
-/// timer (owner).
+/// appears in the owner's inbox at the same time. Demi sets no timeout of its
+/// own; a harness-imposed dialog timeout can expire the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InteractionRequest {
@@ -68,6 +68,7 @@ pub enum InteractionResponse {
 pub enum CloseOutcome {
     Answered,
     Cancelled,
-    /// The harness process died with the dialog open (resume after a crash).
+    /// The harness process died with the dialog open (resume after a crash),
+    /// or the harness-imposed dialog timeout elapsed.
     Expired,
 }

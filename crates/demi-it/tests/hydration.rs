@@ -1,55 +1,37 @@
 //! Display hydration journeys: real daemon/shim/CLI and fake Pi/zmx only.
-use demi_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
 };
-use tempfile::TempDir;
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+mod common;
+use common::{BIN, Client, World, until as wait};
 
-struct World {
-    dir: TempDir,
-    daemon: Option<Child>,
-}
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        for p in ["home", "work"] {
-            fs::create_dir(dir.path().join(p)).unwrap();
-        }
-        fs::write(dir.path().join("pi.py"), PI).unwrap();
-        fs::write(dir.path().join("zmx.py"), ZMX).unwrap();
-        let mut w = Self { dir, daemon: None };
-        w.start();
-        w
-    }
-    fn path(&self, p: &str) -> PathBuf {
-        self.dir.path().join(p)
+        let mut world = Self::socket_only();
+        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("zmx.py"), ZMX).unwrap();
+        world.extra_env.extend([
+            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
+            (
+                "DEMI_PI_COMMAND".into(),
+                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+            ),
+            (
+                "DEMI_ZMX_COMMAND".into(),
+                json!(["python3", world.path("zmx.py")]).to_string(),
+            ),
+        ]);
+        world.start();
+        world
     }
     fn command(&self) -> Command {
-        let mut c = Command::new(BIN);
-        c.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", self.path("home"))
-            .env("XDG_STATE_HOME", self.path("home/state"))
-            .env("XDG_DATA_HOME", self.path("home/data"))
-            .env("XDG_CONFIG_HOME", self.path("home/config"))
-            .env("DEMI_RUNTIME_DIR", self.path("rt"))
-            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env(
-                "DEMI_PI_COMMAND",
-                json!(["python3", self.path("pi.py"), BIN]).to_string(),
-            )
-            .env(
-                "DEMI_ZMX_COMMAND",
-                json!(["python3", self.path("zmx.py")]).to_string(),
-            );
-        c
+        let mut command = self.cmd(BIN);
+        // Preserve this suite's inherited cwd; dispatch itself supplies work/.
+        command.current_dir(std::env::current_dir().unwrap());
+        command
     }
     fn start(&mut self) {
         self.daemon = Some(
@@ -64,25 +46,8 @@ impl World {
         wait(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok());
     }
     fn restart(&mut self) {
-        if let Some(mut c) = self.daemon.take() {
-            c.kill().unwrap();
-            c.wait().unwrap();
-        }
+        self.kill_daemon();
         self.start();
-    }
-    fn client(&self) -> Client {
-        let s = UnixStream::connect(self.path("rt/demid.sock")).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        let mut c = Client {
-            r: BufReader::new(s.try_clone().unwrap()),
-            w: s,
-            n: 0,
-        };
-        c.call(
-            "hello",
-            json!({"client":"cli","protocolVersion":PROTOCOL_VERSION}),
-        );
-        c
     }
     fn attach(&self, c: &mut Client, id: &str, mode: &str) {
         self.begin_attach(id, mode);
@@ -124,58 +89,9 @@ impl World {
         requests
     }
 }
-impl Drop for World {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!(
-                "{}",
-                fs::read_to_string(self.path("daemon.log")).unwrap_or_default()
-            );
-        }
-        if let Some(mut c) = self.daemon.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        // Every harness and fake zmx command carries this unique temp path.
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.dir.path())
-            .status();
-    }
-}
-fn wait(mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < end {
-        if f() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(f(), "timed out");
-}
-struct Client {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
-    n: u64,
-}
 impl Client {
     fn call(&mut self, method: &str, params: Value) -> Value {
-        self.n += 1;
-        writeln!(
-            self.w,
-            "{}",
-            json!({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
-        )
-        .unwrap();
-        loop {
-            let mut line = String::new();
-            assert!(self.r.read_line(&mut line).unwrap() > 0);
-            let v: Value = serde_json::from_str(&line).unwrap();
-            if v["id"] == self.n {
-                assert!(v.get("error").is_none(), "{method}: {v}");
-                return v["result"].clone();
-            }
-        }
+        self.ok(method, params)
     }
     fn spawn(&mut self, w: &World) -> String {
         let dispatched = w
@@ -198,12 +114,6 @@ impl Client {
             .to_owned();
         self.idle(&id);
         id
-    }
-    fn idle(&mut self, id: &str) {
-        wait(|| {
-            let r = self.call("agents.get", json!({"id":id}));
-            r["row"]["lifecycle"]["state"] == "running" && r["row"]["status"] == "idle"
-        });
     }
     fn entries(&mut self, id: &str) -> Value {
         self.call("transcript.get", json!({"id":id}))["entries"].clone()

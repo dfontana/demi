@@ -9,7 +9,7 @@
 //! intersection. Validation-only keywords (`format`, `minimum`, `not`, ...)
 //! are dropped; any other keyword panics, so a schemars change can't
 //! silently produce wrong types. Regenerate with
-//! `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol`.
+//! `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.
 
 use serde_json::{Map, Value};
 
@@ -34,8 +34,7 @@ const IGNORED: &[&str] = &[
 
 /// `bridge/src/protocol.ts` for the current schema.
 pub fn typescript() -> String {
-    let schema: Value = serde_json::from_str(&crate::schema::json()).expect("schema parses");
-    from_schema(&schema)
+    from_schema(&crate::schema::value())
 }
 
 /// Emits one exported type per `$defs` entry, in schema order.
@@ -43,11 +42,17 @@ pub fn from_schema(schema: &Value) -> String {
     let mut out = String::from(
         "// Generated from schema/demi-protocol.schema.json by demi-protocol's `ts`\n\
          // module. Do not edit; regenerate with\n\
-         // `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol`.\n\n",
+         // `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.\n\n",
     );
     out.push_str(&format!(
-        "export const PROTOCOL_VERSION = {};\n",
-        crate::PROTOCOL_VERSION
+        "export const PROTOCOL_VERSION = {};\n\
+         /** Wait default and ceiling, in milliseconds. */\n\
+         export const MAX_WAIT_MS = {};\n\
+         /** Result display cap, in UTF-8 bytes (not characters). */\n\
+         export const RESULT_TEXT_CAP = {};\n",
+        crate::PROTOCOL_VERSION,
+        crate::delivery::MAX_WAIT_MS,
+        crate::delivery::RESULT_TEXT_CAP
     ));
     let defs = schema["$defs"].as_object().expect("schema has $defs");
     for (name, node) in defs {
@@ -72,7 +77,66 @@ pub fn from_schema(schema: &Value) -> String {
             _ => out.push_str(&format!("export type {name} = {};\n", render(&ty, 0))),
         }
     }
+    if let Some(methods) = schema.get("x-daemon-methods").and_then(Value::as_object) {
+        out.push_str("\n/** Served daemon methods (connection-scoped and ordinary). */\nexport const method = {\n");
+        for (wire, entry) in methods {
+            out.push_str(&format!(
+                "  {}: {},\n",
+                entry["constant"].as_str().unwrap(),
+                json_string(wire)
+            ));
+        }
+        out.push_str("} as const;\n\n/** Shared tolerant-reader types; result fields are not serialization-exact. */\nexport interface Methods {\n");
+        for (wire, entry) in methods {
+            out.push_str(&format!(
+                "  {}: {{ params: {}; result: {} }};\n",
+                json_string(wire),
+                render(&convert(&entry["params"]), 1),
+                render(&convert(&entry["result"]), 1)
+            ));
+        }
+        out.push_str(
+            r#"}
+
+export type Method = keyof Methods;
+export type MethodParams<M extends Method> = Methods[M]["params"];
+export type MethodResult<M extends Method> = Methods[M]["result"];
+
+// A union of complete call tuples keeps method and params correlated,
+// even for explicit generics or union-valued method variables.
+export type CallParams<M extends Method> = {} extends MethodParams<M>
+  ? [params?: MethodParams<M>] : [params: MethodParams<M>];
+export type IsolatedCallParams<M extends Method> = {} extends MethodParams<M>
+  ? [params?: MethodParams<M>, signal?: AbortSignal]
+  : [params: MethodParams<M>, signal?: AbortSignal];
+export type CallArgs = {
+  [M in Method]: [method: M, ...params: CallParams<M>]
+}[Method];
+export type IsolatedCallArgs = {
+  [M in Method]: [method: M, ...params: IsolatedCallParams<M>]
+}[Method];
+"#,
+        );
+    }
+    if let Some(branches) = schema["$defs"]["Notification"]["oneOf"].as_array() {
+        out.push_str("\n/** Notification discriminants from the Rust Notification union. */\nexport const notification = {\n");
+        for branch in branches {
+            let wire = branch["properties"]["method"]["const"]
+                .as_str()
+                .expect("notification method");
+            out.push_str(&format!(
+                "  {}: {},\n",
+                wire.replace('.', "_").to_ascii_uppercase(),
+                json_string(wire)
+            ));
+        }
+        out.push_str("} as const;\n");
+    }
     out
+}
+
+fn json_string(s: &str) -> String {
+    Value::String(s.into()).to_string()
 }
 
 /// A union definition's members, one per line, each with its branch's
@@ -239,7 +303,7 @@ fn object(obj: &Map<String, Value>) -> Ty {
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let props = obj
+    let props: Vec<Prop> = obj
         .get("properties")
         .and_then(Value::as_object)
         .map(|props| {
@@ -258,6 +322,7 @@ fn object(obj: &Map<String, Value>) -> Ty {
         })
         .unwrap_or_default();
     let index = match obj.get("additionalProperties") {
+        Some(Value::Bool(false)) if props.is_empty() => Some(Box::new(Ty::Prim("never"))),
         None | Some(Value::Bool(false)) => None,
         Some(schema) => Some(Box::new(convert(schema))),
     };

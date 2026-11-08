@@ -2,8 +2,9 @@
 //! Markdown. Envelopes become headings over Markdown bodies; other HTML is shown as
 //! inert text with the Markdown inside it recovered. Only parser-proven HTML ranges are
 //! changed: code spans/fences and autolinks stay literal/links.
+use crate::theme;
 use pulldown_cmark::{Event, Parser, Tag};
-use ratatui::style::Stylize;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -107,36 +108,48 @@ impl Envelope<'_> {
         let who = match self.kind {
             Kind::Result => {
                 let status = self.attr("status").unwrap_or_default().to_owned();
-                spans.push(" · ".dim());
-                spans.push(if self.failed() {
-                    status.red()
-                } else {
-                    status.dim()
-                });
-                spans.push(format!(" · turn {}", self.attr("turn").unwrap_or_default()).dim());
+                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
+                spans.push(Span::styled(
+                    status,
+                    if self.failed() {
+                        theme::FAILURE
+                    } else {
+                        theme::MUTED
+                    },
+                ));
+                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
+                spans.push(Span::styled(
+                    format!("turn {}", self.attr("turn").unwrap_or_default()),
+                    theme::MUTED,
+                ));
                 self.attr("name").unwrap_or(id)
             }
             Kind::Message => {
-                spans.push(" · message".dim());
+                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
+                spans.push(Span::styled("message", theme::MUTED));
                 self.attr("from").unwrap_or_default()
             }
             Kind::Request => {
-                spans.push(" · question".dim());
+                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
+                spans.push(Span::styled("question", theme::MUTED));
                 self.attr("agent").unwrap_or_default()
             }
         };
         let mut rest = String::new();
         for (key, value) in &self.attrs {
             if !matches!(*key, "id" | "name" | "from" | "agent" | "status" | "turn") {
-                write!(rest, " · {key}: {value}").unwrap();
+                write!(rest, "{}{key}: {value}", theme::MIDDLE_DOT_SEPARATOR).unwrap();
             }
         }
         if with_id && who != id {
-            write!(rest, " · {id}").unwrap();
+            write!(rest, "{}{id}", theme::MIDDLE_DOT_SEPARATOR).unwrap();
         }
-        spans.insert(0, Span::from(who.to_owned()).bold());
+        spans.insert(
+            0,
+            Span::styled(who.to_owned(), Style::new().add_modifier(Modifier::BOLD)),
+        );
         if !rest.is_empty() {
-            spans.push(rest.dim());
+            spans.push(Span::styled(rest, theme::MUTED));
         }
         Line::from(spans)
     }
@@ -187,8 +200,6 @@ fn find_str<'v>(value: &'v serde_json::Value, key: &str) -> Option<&'v str> {
         _ => None,
     }
 }
-
-impl Envelope<'_> {}
 
 /// The bridge's attribute escaping (`&amp; &quot; &lt; &gt;`), plus numeric entities.
 fn unescape(mut src: &str) -> String {

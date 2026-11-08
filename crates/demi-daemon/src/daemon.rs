@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
 use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, WorkspaceReq};
-use demi_protocol::attach::LeaseState;
+use demi_protocol::attach::{ATTACH_EXEC_COMMAND, ExitReceipt, LeaseState};
 use demi_protocol::daemon::{Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::{AgentId, WorkspaceId};
@@ -23,41 +23,24 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use crate::admission::{LaunchIntent, Prompt};
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
-use crate::registry::{AgentRecord, Registry, WorkspaceRecord};
+use crate::registry::{AgentRecord, Registry, WorkspaceRecord, WorkspaceState};
 use crate::shim;
 use crate::util::{Result, ctx, now, ulid};
 use crate::workspace::Jj;
 
 /// How often demid re-checks the admission queue on its own.
 const QUEUE_RECHECK: Duration = Duration::from_secs(2);
+/// Default display and lookup name for the global director.
+const DEFAULT_DIRECTOR_NAME: &str = "director";
+/// Number of daemon notifications retained by the broadcast channel.
+const EVENT_BROADCAST_CAPACITY: usize = 4096;
+/// Delay between metadata-driven retention sweeps.
+const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// DESIGN §4 Resume; `{reason}` and `{time}` are filled in.
-pub const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({reason}, {time}); \
+pub(crate) const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({reason}, {time}); \
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
-
-/// Pending recipient work blocks idle parking; registry errors fail closed.
-pub trait PendingDeliveryGuard: std::fmt::Debug + Send + Sync {
-    fn has_pending(&self, registry: &Registry, recipient: &AgentId) -> Result<bool>;
-}
-
-/// Reads the existing M2-05 result and M2-07 request-route stores, including
-/// reserved but not yet acknowledged batches. No parallel delivery state.
-#[derive(Debug, Default)]
-pub struct RegistryPendingDeliveries;
-
-impl PendingDeliveryGuard for RegistryPendingDeliveries {
-    fn has_pending(&self, registry: &Registry, recipient: &AgentId) -> Result<bool> {
-        Ok(registry
-            .pending_deliveries()?
-            .iter()
-            .any(|delivery| delivery.parent_id.as_ref() == Some(recipient))
-            || registry
-                .pending_request_routes()?
-                .iter()
-                .any(|(parent, _)| parent == recipient))
-    }
-}
 
 /// What a workspace forget did beyond forgetting it.
 #[derive(Debug, Default)]
@@ -81,7 +64,6 @@ pub struct Config {
     /// zmx command prefix (DEMI_ZMX_COMMAND, a JSON string array).
     pub zmx: Vec<String>,
     pub jj: Jj,
-    pub resume_message: String,
     pub logs: crate::config::Logs,
     /// `[limits]`, reloaded from config.toml when it changes (§11 Limits).
     /// `max_depth: None` means no depth limit (the default).
@@ -98,11 +80,13 @@ pub struct Config {
     /// `[director]` (DESIGN §10). Read at start, like `launch_env`.
     pub director: crate::config::Director,
     pub idle_park_minutes: u32,
-    pub idle_park_after: Duration,
-    pub pending_delivery_guard: Arc<dyn PendingDeliveryGuard>,
 }
 
 impl Config {
+    pub(crate) fn idle_park_after(&self) -> Duration {
+        Duration::from_secs(u64::from(self.idle_park_minutes) * 60)
+    }
+
     /// Paths from the XDG environment. `DEMI_SHIM_COMMAND` and
     /// `DEMI_ZMX_COMMAND` (JSON string arrays) override the commands; the
     /// harness reads its own overrides.
@@ -125,17 +109,14 @@ impl Config {
             settings.limits.clone(),
         ));
         let idle_park_minutes = settings.parking.idle_minutes.get();
-        let configured_idle_park_after = Duration::from_secs(u64::from(idle_park_minutes) * 60);
-        let idle_park_after = configured_idle_park_after;
         let pi_agent_dir = crate::pi_agent_dir::agent_dir_from_env()?;
         Ok(Config {
             paths,
             shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
-            exec: vec![exe.clone(), "attach-exec".into()],
+            exec: vec![exe.clone(), ATTACH_EXEC_COMMAND.into()],
             harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
             jj: Jj::default(),
-            resume_message: RESUME_MESSAGE.into(),
             logs: settings.logs,
             limits,
             rate_limit: settings.rate_limit,
@@ -147,8 +128,6 @@ impl Config {
             launch_env: settings.launch_env,
             director: settings.director,
             idle_park_minutes,
-            idle_park_after,
-            pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
         })
     }
 }
@@ -170,12 +149,6 @@ pub struct Daemon {
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     pub started: Instant,
     pub deliveries: crate::delivery::Router,
-}
-
-/// Creates `dir` and its parents; the Demi-owned levels are 0700.
-pub fn private_dirs(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(ctx("mkdir"))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(ctx("chmod"))
 }
 
 impl Daemon {
@@ -250,7 +223,7 @@ impl Daemon {
         // Creation failed before the directory existed: nothing to forget,
         // and nothing to tell the owner to clean up.
         let never_created = ws.as_ref().is_some_and(|w| {
-            w.state == "failed"
+            w.state == WorkspaceState::Failed
                 && std::fs::symlink_metadata(&w.path)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         });
@@ -283,9 +256,9 @@ impl Daemon {
         Ok(RemoveResult {
             workspace_id: rec.workspace_id,
             workspace_path: ws.as_ref().map(|w| w.path.clone()),
-            workspace_forgotten: ws
-                .as_ref()
-                .is_some_and(|w| workspace == RemoveWorkspace::Forget || w.state == "forgotten"),
+            workspace_forgotten: ws.as_ref().is_some_and(|w| {
+                workspace == RemoveWorkspace::Forget || w.state == WorkspaceState::Forgotten
+            }),
             jj_workspace: ws.map(|w| w.jj_name),
             kept_edits: forgot.kept_edits,
             cache_warning: forgot.cache_warning,
@@ -309,8 +282,8 @@ impl Daemon {
         delete_dir: bool,
         except: Option<&AgentId>,
     ) -> Result<Forgot> {
-        let forgotten = ws.state == "forgotten";
-        if ws.state != "active" && !(forgotten && delete_dir) {
+        let forgotten = ws.state == WorkspaceState::Forgotten;
+        if !(ws.state.is_active() || forgotten && delete_dir) {
             return Err(format!("workspace is {}", ws.state));
         }
         let users = self.workspace_users(ws, except, except.is_some())?;
@@ -460,16 +433,20 @@ impl Daemon {
         }
     }
 
-    /// Ensure the single global director exists. Concurrent TUI startups
-    /// serialize here and all receive the same agent.
-    pub async fn ensure_director(self: &Arc<Self>) -> Result<SpawnResult> {
-        let _guard = self.director_lock.lock().await;
-        let directors: Vec<_> = self
+    fn director_records(&self) -> Result<Vec<AgentRecord>> {
+        Ok(self
             .reg
             .agents()?
             .into_iter()
             .filter(|agent| agent.role == Role::Director)
-            .collect();
+            .collect())
+    }
+
+    /// Ensure the single global director exists. Concurrent TUI startups
+    /// serialize here and all receive the same agent.
+    pub async fn ensure_director(self: &Arc<Self>) -> Result<SpawnResult> {
+        let _guard = self.director_lock.lock().await;
+        let directors = self.director_records()?;
         match directors.as_slice() {
             [director] => Ok(SpawnResult {
                 id: director.id.clone(),
@@ -484,12 +461,7 @@ impl Daemon {
     /// transaction while the retired director's row and harness session remain.
     pub async fn new_director(self: &Arc<Self>) -> Result<SpawnResult> {
         let _guard = self.director_lock.lock().await;
-        let directors: Vec<_> = self
-            .reg
-            .agents()?
-            .into_iter()
-            .filter(|agent| agent.role == Role::Director)
-            .collect();
+        let directors = self.director_records()?;
         match directors.as_slice() {
             [] => self.spawn_director(None).await,
             [director] => {
@@ -522,7 +494,12 @@ impl Daemon {
     }
 
     fn check_director_name(&self, replacing: Option<&AgentId>) -> Result<()> {
-        let name = self.cfg.director.name.as_deref().unwrap_or("director");
+        let name = self
+            .cfg
+            .director
+            .name
+            .as_deref()
+            .unwrap_or(DEFAULT_DIRECTOR_NAME);
         if let Some(other) = self
             .reg
             .agents()?
@@ -540,7 +517,7 @@ impl Daemon {
     async fn spawn_director(self: &Arc<Self>, replacing: Option<&AgentId>) -> Result<SpawnResult> {
         self.check_director_name(replacing)?;
         let cwd = self.cfg.paths.data.join("director");
-        private_dirs(&cwd)?;
+        crate::util::private_dirs(&cwd)?;
         let spec = SpawnSpec {
             task: None,
             name: Some(
@@ -548,7 +525,7 @@ impl Daemon {
                     .director
                     .name
                     .as_deref()
-                    .unwrap_or("director")
+                    .unwrap_or(DEFAULT_DIRECTOR_NAME)
                     .into(),
             ),
             role: Role::Director,
@@ -565,7 +542,7 @@ impl Daemon {
             limits: None,
             no_queue: false,
         };
-        self.spawn_internal(spec, None, true, Some(AgentId(ulid())), replacing.cloned())
+        self.spawn_internal(spec, None, true, Some(AgentId(ulid()?)), replacing.cloned())
             .await
     }
 
@@ -638,9 +615,6 @@ impl Daemon {
         if spec.role == Role::Director && !allow_director {
             return Err("the global director is managed by `demi` and `demi director new`".into());
         }
-        if allow_director && spec.role != Role::Director {
-            return Err("internal director spawn requires Role::Director".into());
-        }
         if caller_id.is_some() && spec.role == Role::Director {
             return Err("an agent cannot dispatch another director".into());
         }
@@ -679,16 +653,11 @@ impl Daemon {
             }
         }
         resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
-        if let Some(thinking) = spec.thinking.as_deref()
-            && !matches!(
-                thinking,
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-            )
-        {
-            return Err(format!("unsupported Pi thinking level `{thinking}`"));
+        if let Some(thinking) = spec.thinking.as_deref() {
+            self.cfg.harness.validate_thinking(thinking)?;
         }
         if let Some(tools) = spec.tools.as_deref() {
-            validate_tool_selection(tools)?;
+            self.cfg.harness.validate_tools(tools)?;
         }
 
         let harness = self.cfg.harness.id();
@@ -720,7 +689,10 @@ impl Daemon {
                 "maximum dispatch depth {max_depth} exceeded (requested depth {depth})"
             ));
         }
-        let id = id.unwrap_or_else(|| AgentId(ulid()));
+        let id = match id {
+            Some(id) => id,
+            None => AgentId(ulid()?),
+        };
         let name = match &spec.name {
             Some(n) => n.clone(),
             None => self.reg.next_name()?,
@@ -829,9 +801,9 @@ impl Daemon {
                         && self
                             .reg
                             .workspace(ws)?
-                            .is_some_and(|w| w.state == "creating")
+                            .is_some_and(|w| w.state == WorkspaceState::Creating)
                     {
-                        self.reg.set_workspace_state(ws, "failed")?;
+                        self.reg.set_workspace_state(ws, WorkspaceState::Failed)?;
                     }
                     // No harness ever ran, so no turn is starting.
                     self.reg.set_status(&rec.id, RunStatus::Idle)?;
@@ -840,13 +812,11 @@ impl Daemon {
                     }
                 } else {
                     let n = launch.as_ref().map_or(0, |l| l.n);
-                    let exit_file = dir.join(format!("exit.{n}.json"));
+                    let exit_file = dir.join(demi_shim::paths::exit_json(n));
                     let exited = exit_file.exists();
-                    let info = std::fs::read_to_string(&exit_file)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                    let info = shim::read_exit(&exit_file);
                     if let Some(info) = &info {
-                        self.reg.set_launch_exit(&rec.id, n, info)?;
+                        self.reg.set_launch_exit(&rec.id, n, &info.to_value())?;
                     }
                     match (exited, rec.stop_intent.as_ref()) {
                         (true, Some(intent)) if intent.mode == StopMode::Park => {
@@ -958,50 +928,29 @@ fn workspace_request(
     }
 }
 
-fn validate_tool_selection(value: &str) -> Result<()> {
-    let names: Vec<&str> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
-    let has_modifier = names
-        .iter()
-        .any(|name| name.starts_with('+') || name.starts_with('-'));
-    let has_plain = names
-        .iter()
-        .any(|name| !name.starts_with('+') && !name.starts_with('-'));
-    if has_modifier && has_plain {
-        return Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into());
-    }
-    Ok(())
-}
-
 /// Lines of the harness's stderr kept in an interrupted agent's reason.
 const STDERR_TAIL: usize = 20;
+const STDERR_TAIL_MAX_BYTES: u64 = 16 << 10;
 
 /// Why launch `n` ended abnormally: its exit code or signal (or a missing
 /// exit record) plus the tail of `stderr.<n>.log`. None for a clean exit.
-pub(crate) fn crash_reason(
-    agent_dir: &Path,
-    n: u32,
-    exit: Option<&serde_json::Value>,
-) -> Option<String> {
+pub(crate) fn crash_reason(agent_dir: &Path, n: u32, exit: Option<&ExitReceipt>) -> Option<String> {
     let head = match exit {
         None => "the shim ended without recording the harness's exit".to_owned(),
-        Some(e) => match (e["code"].as_i64(), e["signal"].as_str()) {
+        Some(e) => match (e.code(), e.signal()) {
             (Some(0), _) => return None,
             (Some(code), _) => format!("exit code {code}"),
             (None, Some(sig)) => format!("killed by {sig}"),
-            (None, None) => format!("ended abnormally: {e}"),
+            (None, None) => format!("ended abnormally: {}", e.to_value()),
         },
     };
-    // Read at most 16 KiB, not the whole log (which may be arbitrarily large).
+    // Read at most STDERR_TAIL_MAX_BYTES, not the whole log (which may be arbitrarily large).
     let stderr = (|| -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(agent_dir.join(format!("stderr.{n}.log")))?;
-        let start = file.metadata()?.len().saturating_sub(16 << 10);
+        let mut file = std::fs::File::open(agent_dir.join(demi_shim::paths::stderr_log(n)))?;
+        let start = file.metadata()?.len().saturating_sub(STDERR_TAIL_MAX_BYTES);
         file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
-        file.take(16 << 10).read_to_end(&mut tail)?;
+        file.take(STDERR_TAIL_MAX_BYTES).read_to_end(&mut tail)?;
         Ok(tail)
     })()
     .unwrap_or_default();
@@ -1023,8 +972,8 @@ pub fn run(cfg: Config) -> Result<()> {
     // by hand from a shell).
     let _ = nix::unistd::setsid();
     demi_shim::private_dir(&cfg.paths.runtime)?;
-    private_dirs(&cfg.paths.state)?;
-    private_dirs(&cfg.paths.state.join("agents"))?;
+    crate::util::private_dirs(&cfg.paths.state)?;
+    crate::util::private_dirs(&cfg.paths.state.join("agents"))?;
     let lockf = OpenOptions::new()
         .write(true)
         .create(true)
@@ -1054,7 +1003,7 @@ pub fn run(cfg: Config) -> Result<()> {
         let d = Arc::new(Daemon {
             cfg,
             reg,
-            bus: broadcast::channel(4096).0,
+            bus: broadcast::channel(EVENT_BROADCAST_CAPACITY).0,
             notifications,
             push: Arc::default(),
             agents: Mutex::new(HashMap::new()),
@@ -1093,7 +1042,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 {
                     eprintln!("demid: retention: {e}");
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                tokio::time::sleep(RETENTION_SWEEP_INTERVAL).await;
             }
         });
         eprintln!("demid: ready on {}", sock.display());
@@ -1105,24 +1054,43 @@ pub fn run(cfg: Config) -> Result<()> {
 #[cfg(test)]
 mod crash_tests {
     use super::crash_reason;
-    use serde_json::json;
+    use demi_protocol::attach::ExitReceipt;
+    use serde_json::{Value, json};
+
+    fn receipt(value: Value) -> ExitReceipt {
+        serde_json::from_value(value).unwrap()
+    }
 
     #[test]
     fn a_clean_exit_is_no_crash_and_a_crash_keeps_its_stderr_tail() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(crash_reason(dir.path(), 1, Some(&json!({"code": 0}))), None);
+        let clean = receipt(json!({"code": 0}));
+        assert_eq!(crash_reason(dir.path(), 1, Some(&clean)), None);
+        let nonzero = receipt(json!({"code": 2}));
         assert_eq!(
-            crash_reason(dir.path(), 1, Some(&json!({"code": 2}))).as_deref(),
+            crash_reason(dir.path(), 1, Some(&nonzero)).as_deref(),
             Some("exit code 2")
         );
+        let error_only = receipt(json!({"error": "legacy failure"}));
+        assert_eq!(
+            crash_reason(dir.path(), 1, Some(&error_only)).as_deref(),
+            Some("ended abnormally: {\"error\":\"legacy failure\"}")
+        );
+        for (wire, reason) in [
+            (json!(null), "ended abnormally: null"),
+            (json!([1, "legacy"]), "ended abnormally: [1,\"legacy\"]"),
+            (json!("legacy"), r#"ended abnormally: "legacy""#),
+        ] {
+            let legacy = receipt(wire);
+            assert_eq!(
+                crash_reason(dir.path(), 1, Some(&legacy)).as_deref(),
+                Some(reason)
+            );
+        }
         let lines: Vec<String> = (0..25).map(|n| format!("line {n}")).collect();
         std::fs::write(dir.path().join("stderr.1.log"), lines.join("\n\n")).unwrap();
-        let reason = crash_reason(
-            dir.path(),
-            1,
-            Some(&json!({"code": null, "signal": "SIGSEGV"})),
-        )
-        .unwrap();
+        let signalled = receipt(json!({"code": null, "signal": "SIGSEGV"}));
+        let reason = crash_reason(dir.path(), 1, Some(&signalled)).unwrap();
         assert_eq!(
             reason,
             format!("killed by SIGSEGV\n{}", lines[5..].join("\n"))
@@ -1133,7 +1101,8 @@ mod crash_tests {
                 .starts_with("the shim ended without")
         );
         std::fs::write(dir.path().join("stderr.1.log"), "x".repeat(1 << 20)).unwrap();
-        let reason = crash_reason(dir.path(), 1, Some(&json!({"code": 1}))).unwrap();
+        let failure = receipt(json!({"code": 1}));
+        let reason = crash_reason(dir.path(), 1, Some(&failure)).unwrap();
         assert_eq!(reason.len(), "exit code 1\n".len() + (16 << 10));
     }
 }
@@ -1143,115 +1112,31 @@ mod crash_tests {
 mod integration_tests;
 
 #[cfg(test)]
-pub(crate) mod history_tests {
+#[path = "test_support.rs"]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) use test_support as history_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{daemon, record};
     use super::*;
-    use demi_adapters::driver::{Driver, Launch};
-    use demi_protocol::agent::SessionRef;
     use demi_protocol::ids::Timestamp;
     use serde_json::json;
 
-    /// Any attempted historical replay is a deterministic failure, independent
-    /// of timing/RSS and even if log opening would otherwise silently fail.
-    #[derive(Debug)]
-    struct NoReplay;
-    impl Harness for NoReplay {
-        fn id(&self) -> HarnessId {
-            HarnessId::Pi
-        }
-        fn new_session(&self, _: &AgentId) -> SessionRef {
-            SessionRef::Pi {
-                session_file: "/unused".into(),
-            }
-        }
-        fn argv(&self, _: &Launch) -> Result<Vec<String>> {
-            panic!("unexpected launch")
-        }
-        fn driver(&self, _: AgentId, _: u32, _: PathBuf) -> Box<dyn Driver> {
-            panic!("finished history replayed")
-        }
-        fn entry_tail(&self, _: &SessionRef) -> Option<String> {
-            panic!("unexpected entry tail")
-        }
-    }
-
-    pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
-        let paths = Paths {
-            runtime: dir.join("runtime"),
-            state: dir.join("state"),
-            data: dir.join("data"),
-            cache: dir.join("cache"),
-        };
-        Arc::new(Daemon {
-            reg: Registry::open(&paths.db()).unwrap(),
-            cfg: Config {
-                paths,
-                shim: vec![],
-                exec: vec![],
-                harness: Arc::new(NoReplay),
-                zmx: vec![],
-                jj: Jj::default(),
-                resume_message: RESUME_MESSAGE.into(),
-                logs: crate::config::Logs::default(),
-                limits: Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
-                    max_running: std::num::NonZeroU32::new(8).unwrap(),
-                    writers_per_repo: std::num::NonZeroU32::new(3).unwrap(),
-                    ..crate::config::Limits::default()
-                })),
-                rate_limit: crate::config::RateLimit::default(),
-                notify: demi_protocol::daemon::NotificationSettings::default(),
-                ntfy: None,
-                desktop_notify_command: vec![],
-                pi_agent_dir: dir.join("pi-agent"),
-                defaults: crate::config::Defaults::default(),
-                launch_env: crate::config::LaunchEnv::default(),
-                director: crate::config::Director::default(),
-                idle_park_minutes: 20,
-                idle_park_after: Duration::from_secs(20 * 60),
-                pending_delivery_guard: Arc::new(RegistryPendingDeliveries),
-            },
-            bus: broadcast::channel(16).0,
-            notifications: crate::notifications::NotificationService::new(
-                demi_protocol::daemon::NotificationSettings::default(),
-                vec![],
-            ),
-            push: Arc::default(),
-            agents: Mutex::new(HashMap::new()),
-            admission: Mutex::new(()),
-            director_lock: AsyncMutex::new(()),
-            repo_locks: Mutex::default(),
-            started: Instant::now(),
-            deliveries: crate::delivery::Router::default(),
-        })
-    }
-
-    pub(crate) fn install_handle(d: &Daemon, id: AgentId, handle: Handle) {
-        d.agents.lock().unwrap().insert(id, handle);
-    }
-
-    pub(crate) fn record(id: AgentId) -> AgentRecord {
-        let spec: SpawnSpec =
-            serde_json::from_value(json!({"role":"worker","cwd":"/unused"})).unwrap();
-        AgentRecord {
-            name: id.0.clone(),
-            id,
-            role: Role::Worker,
-            parent_id: None,
-            depth: 1,
-            harness: HarnessId::Pi,
-            model: None,
-            cwd: spec.cwd.clone(),
-            workspace_id: None,
-            session_ref: SessionRef::Pi {
-                session_file: "/unused".into(),
-            },
-            lifecycle: Lifecycle::Parked { auto: None },
-            run_status: RunStatus::Idle,
-            last_status_before_interrupt: None,
-            usage: None,
-            stop_intent: None,
-            spec,
-            created_at: now(),
-        }
+    #[test]
+    fn idle_park_duration_follows_its_configured_minutes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = daemon(temp.path()).cfg.clone();
+        assert_eq!(cfg.idle_park_after(), Duration::from_secs(20 * 60));
+        cfg.idle_park_minutes = 1;
+        assert_eq!(cfg.idle_park_after(), Duration::from_secs(60));
+        cfg.idle_park_minutes = u32::MAX;
+        assert_eq!(
+            cfg.idle_park_after(),
+            Duration::from_secs(u64::from(u32::MAX) * 60)
+        );
     }
 
     #[test]
@@ -1270,6 +1155,8 @@ pub(crate) mod history_tests {
             ("FROM_DISPATCH".into(), "dispatch".into()),
             ("DEMI_CACHE_DIR".into(), "/stale".into()),
             ("DEMI_AGENT_ID".into(), "spoof".into()),
+            ("DEMI_HEADLESS".into(), "stale".into()),
+            ("DEMI_PARENT_ID".into(), "spoof-parent".into()),
         ]);
         let places = crate::config::Places {
             cache: Some("/c/ws/w1".into()),
@@ -1280,12 +1167,19 @@ pub(crate) mod history_tests {
         assert_eq!(env["CARGO_TARGET_DIR"], "/c/ws/w1/target");
         assert_eq!(env["FROM_DISPATCH"], "config");
         assert_eq!(env["DEMI_AGENT_ID"], "A1");
+        assert_eq!(env["DEMI_HEADLESS"], "1");
+        assert_eq!(env["DEMI_PARENT_ID"], "");
         // No cache: no DEMI_CACHE_DIR (the shim removes an inherited one) and
         // no variable that needs it.
         let env = crate::attach::env(&cfg, &rec, true, &Default::default());
         assert!(!env.contains_key("DEMI_CACHE_DIR"));
         assert!(!env.contains_key("CARGO_TARGET_DIR"));
         assert_eq!(env["PLAIN"], "x");
+
+        rec.parent_id = Some(AgentId("actual-parent".into()));
+        let env = crate::attach::env(&cfg, &rec, false, &Default::default());
+        assert_eq!(env["DEMI_HEADLESS"], "");
+        assert_eq!(env["DEMI_PARENT_ID"], "actual-parent");
     }
 
     #[tokio::test]
@@ -1442,12 +1336,43 @@ pub(crate) mod history_tests {
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
         resolve_launch_fields(&mut defaulted, None, &Defaults::default());
         assert_eq!(defaulted.mcp, Some(McpSel::Inherit));
-        assert!(
-            validate_tool_selection("read,+codemode")
-                .unwrap_err()
-                .contains("cannot mix")
-        );
-        assert!(validate_tool_selection("+codemode,-write").is_ok());
+    }
+
+    #[tokio::test]
+    async fn spawn_validation_keeps_thinking_tools_harness_and_cwd_error_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let cwd = temp.path().join("missing");
+        let cwd_error = format!("cwd {} is not an absolute directory", cwd.display());
+        for (thinking, tools, harness, error) in [
+            (
+                "High",
+                "read,+edit",
+                "claude",
+                "unsupported Pi thinking level `High`",
+            ),
+            (
+                "high",
+                "read,+edit",
+                "claude",
+                "Pi --tools cannot mix a plain allowlist with +name/-name modifiers",
+            ),
+            (
+                "high",
+                "+edit,-unknown",
+                "claude",
+                "harness Claude is not supported yet",
+            ),
+            ("high", "+edit,-unknown", "pi", cwd_error.as_str()),
+        ] {
+            let spec = serde_json::from_value(json!({
+                "role": "worker", "cwd": cwd, "harness": harness,
+                "thinking": thinking, "tools": tools,
+            }))
+            .unwrap();
+            assert_eq!(d.spawn(spec, None).await.unwrap_err(), error);
+            assert!(d.reg.agents().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1545,6 +1470,57 @@ pub(crate) mod history_tests {
     }
 
     #[tokio::test]
+    async fn reconcile_stop_intent_uses_receipt_existence_not_decode_success() {
+        for mode in [StopMode::Park, StopMode::Kill] {
+            for kind in ["missing", "malformed", "unreadable", "valid"] {
+                let temp = tempfile::tempdir().unwrap();
+                let d = daemon(temp.path());
+                let mut rec = record(AgentId("receipt".into()));
+                rec.lifecycle = Lifecycle::Running;
+                rec.run_status = RunStatus::Thinking;
+                d.reg.insert_agent(&rec).unwrap();
+                d.reg.insert_launch(&rec.id, 7).unwrap();
+                d.reg.set_stop_intent(&rec.id, Some(mode)).unwrap();
+                let dir = d.cfg.paths.agent_dir(&rec.id);
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("exit.7.json");
+                match kind {
+                    "missing" => {}
+                    "malformed" => std::fs::write(&path, "{torn").unwrap(),
+                    "unreadable" => std::fs::create_dir(&path).unwrap(),
+                    "valid" => std::fs::write(&path, r#"{"code":0,"extra":"kept"}"#).unwrap(),
+                    _ => unreachable!(),
+                }
+                let exists = path.exists();
+                let decoded = shim::read_exit(&path);
+                assert_eq!(exists, kind != "missing");
+                // Actor::lost's had_exit is true only on successful decoding.
+                assert_eq!(decoded.is_some(), kind == "valid");
+
+                d.reconcile().await.unwrap();
+
+                let updated = d.reg.agent(&rec.id).unwrap().unwrap();
+                let expected = if !exists {
+                    Lifecycle::Interrupted {
+                        reason: Some("the shim ended without recording the harness's exit".into()),
+                    }
+                } else if mode == StopMode::Park {
+                    Lifecycle::Parked { auto: None }
+                } else {
+                    Lifecycle::Stopped(StopReason::User)
+                };
+                assert_eq!(updated.lifecycle, expected, "{mode:?}, {kind}");
+                assert!(updated.stop_intent.is_none());
+                assert_eq!(
+                    d.reg.latest_launch(&rec.id).unwrap().unwrap().exit,
+                    decoded.map(|receipt| receipt.to_value()),
+                    "only decoded receipts are persisted: {mode:?}, {kind}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn finished_launches_create_no_replay_tasks_or_resident_history() {
         let temp = tempfile::tempdir().unwrap();
         let d = daemon(temp.path());
@@ -1598,7 +1574,7 @@ pub(crate) mod history_tests {
                 base_commit: None,
                 colocated: None,
                 owned: true,
-                state: "active".into(),
+                state: WorkspaceState::Active,
             })
             .unwrap();
         assert!(
@@ -1619,7 +1595,7 @@ pub(crate) mod history_tests {
         let d = daemon(temp.path());
         let rec = record(AgentId("LEASE".into()));
         d.reg.insert_agent(&rec).unwrap();
-        let mut lease = crate::attach::Lease::new(&d.cfg, &rec, false);
+        let mut lease = crate::attach::Lease::new(&d.cfg, &rec, false).unwrap();
         d.reg.save_lease(&rec.id, &lease).unwrap();
         assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
         let dir = d.cfg.paths.agent_dir(&rec.id);
@@ -1637,7 +1613,7 @@ pub(crate) mod history_tests {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("shim.lock"))
+            .open(dir.join(demi_shim::paths::SHIM_LOCK))
             .unwrap();
         let held = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
         assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
@@ -1649,6 +1625,6 @@ pub(crate) mod history_tests {
         assert!(dir.join("events.1.log").exists());
         crate::history::sweep(&d, Timestamp(30 * 86_400_000 + 1000)).unwrap();
         assert!(!dir.join("events.1.log").exists());
-        assert!(dir.join("shim.lock").exists());
+        assert!(dir.join(demi_shim::paths::SHIM_LOCK).exists());
     }
 }

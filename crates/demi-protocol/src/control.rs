@@ -1,5 +1,5 @@
 //! Session controls Demi runs through the harness (M2-15): `/` completion,
-//! compaction, model and thinking. Protocol 4 only defines the shapes;
+//! compaction, model and thinking. Served by the daemon in protocol 4:
 //! `agents.commands(IdParams)` returns `[AgentCommand]` and
 //! `agents.models(IdParams)` returns `ModelsResult`.
 

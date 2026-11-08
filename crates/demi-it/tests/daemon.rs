@@ -2,13 +2,12 @@
 //! separate processes under a temporary HOME and runtime dir. No network,
 //! no credentials, nothing of the owner's.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -16,10 +15,8 @@ use demi_protocol::PROTOCOL_VERSION;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
-const WAIT: Duration = Duration::from_secs(15);
+mod common;
+use common::{BIN, Client, WAIT, World, ensure_director, fake, sql, wait, wait_for};
 
 #[test]
 fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
@@ -346,7 +343,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     let repo = w.repo("repo");
     let other_repo = w.repo("other-repo");
     let external = w.path("work/external");
-    w.jj(
+    w.repo_jj(
         &repo,
         &[
             "workspace",
@@ -570,56 +567,19 @@ mod integration_cases;
 #[path = "mcp/mod.rs"]
 mod mcp_cases;
 
-struct World {
-    tmp: TempDir,
-    daemon: Option<Child>,
-    starts: u32,
-    /// Extra environment for every daemon and client command.
-    extra_env: Vec<(String, String)>,
-}
-
 impl World {
-    fn new() -> World {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join("home")).unwrap();
-        fs::create_dir(tmp.path().join("work")).unwrap();
+    fn new() -> Self {
+        let mut world = Self::socket_only();
         fs::write(
-            tmp.path().join("jj.toml"),
+            world.path("jj.toml"),
             "[snapshot]\nauto-update-stale = false\n",
         )
         .unwrap();
-
-        World {
-            tmp,
-            daemon: None,
-            starts: 0,
-            extra_env: Vec::new(),
-        }
-    }
-
-    fn path(&self, p: &str) -> PathBuf {
-        self.tmp.path().join(p)
-    }
-
-    fn runtime(&self) -> PathBuf {
-        self.path("rt")
-    }
-
-    fn env(&self, c: &mut Command) {
-        let home = self.path("home");
-        c.current_dir(self.path("work"))
-            .env_clear()
-            .env("JJ_CONFIG", self.path("jj.toml"))
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("DEMI_RUNTIME_DIR", self.runtime())
-            .env("DEMI_SHIM_COMMAND", json!([BIN, "shim"]).to_string())
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
-            .env("DEMI_FAKE_COMPACT_DELAY_MS", "300");
-        c.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
+        world.extra_env.extend([
+            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
+            ("DEMI_FAKE_COMPACT_DELAY_MS".into(), "300".into()),
+        ]);
+        world
     }
 
     fn limits(&self, running: u32, writers: u32) {
@@ -632,7 +592,7 @@ impl World {
         .unwrap();
     }
 
-    fn jj(&self, dir: &Path, args: &[&str]) {
+    fn repo_jj(&self, dir: &Path, args: &[&str]) {
         let mut c = Command::new("jj");
         self.env(&mut c);
         let out = c
@@ -657,12 +617,12 @@ impl World {
 
     fn repo(&self, name: &str) -> PathBuf {
         let repo = self.path(&format!("work/{name}"));
-        self.jj(
+        self.repo_jj(
             &self.path("work"),
             &["git", "init", "--colocate", repo.to_str().unwrap()],
         );
         fs::write(repo.join("seed"), "base\n").unwrap();
-        self.jj(&repo, &["commit", "-m", "base"]);
+        self.repo_jj(&repo, &["commit", "-m", "base"]);
         repo
     }
 
@@ -702,53 +662,6 @@ impl World {
             .map(|n| fs::read_to_string(self.path(&format!("demid.{n}.log"))).unwrap_or_default())
             .collect()
     }
-
-    /// `kill -9`: no cleanup at all.
-    fn kill_daemon(&mut self) {
-        if let Some(mut d) = self.daemon.take() {
-            d.kill().unwrap();
-            d.wait().unwrap();
-        }
-    }
-
-    fn client(&self) -> Client {
-        let mut c = Client::connect(&self.runtime().join("demid.sock"));
-        c.call(
-            "hello",
-            json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION}),
-        )
-        .unwrap();
-        c
-    }
-
-    fn agent_client(&self, agent_id: &str) -> Client {
-        let mut c = Client::connect(&self.runtime().join("demid.sock"));
-        c.call(
-            "hello",
-            json!({
-                "client": "bridge",
-                "protocolVersion": PROTOCOL_VERSION,
-                "agentId": agent_id,
-            }),
-        )
-        .unwrap();
-        c
-    }
-
-    fn agent_dir(&self, id: &str) -> PathBuf {
-        self.path("home/state/demi/agents").join(id)
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        self.kill_daemon();
-        // Shims and fakes carry the temp path in their arguments.
-        let _ = Command::new("pkill")
-            .args(["-9", "-f"])
-            .arg(self.tmp.path())
-            .status();
-    }
 }
 
 /// What a recipient sees of another agent's send (DESIGN §5).
@@ -756,106 +669,9 @@ fn agent_msg(name: &str, id: &str, text: &str) -> String {
     format!("<agent-message from=\"{name}\" id=\"{id}\">\n{text}\n</agent-message>")
 }
 
-fn wait(f: impl FnMut() -> bool) -> bool {
-    wait_for(WAIT, f)
-}
-
-fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + timeout;
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    f()
-}
-
-struct Client {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
-    next: u64,
-    notes: VecDeque<Value>,
-}
-
 impl Client {
-    fn connect(sock: &Path) -> Client {
-        let s = UnixStream::connect(sock).unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        Client {
-            w: s.try_clone().unwrap(),
-            r: BufReader::new(s),
-            next: 0,
-            notes: VecDeque::new(),
-        }
-    }
-
-    fn line(&mut self) -> Option<Value> {
-        let mut buf = String::new();
-        match self.r.read_line(&mut buf) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(serde_json::from_str(&buf).unwrap()),
-        }
-    }
-
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        self.next += 1;
-        let id = self.next;
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.w.write_all(format!("{req}\n").as_bytes()).unwrap();
-        loop {
-            let v = self.line().expect("response");
-            if v["id"] == id {
-                return match v.get("error") {
-                    Some(e) => Err(e.clone()),
-                    None => Ok(v["result"].clone()),
-                };
-            }
-            self.notes.push_back(v);
-        }
-    }
-
-    fn ok(&mut self, method: &str, params: Value) -> Value {
-        self.call(method, params)
-            .unwrap_or_else(|e| panic!("{method}: {e}"))
-    }
-
-    fn note(&mut self) -> Option<Value> {
-        self.notes.pop_front().or_else(|| self.line())
-    }
-
-    fn get(&mut self, id: &str) -> Value {
-        self.ok("agents.get", json!({"id": id}))
-    }
-
-    fn row(&mut self, id: &str) -> Value {
-        self.get(id)["row"].clone()
-    }
-
-    fn until(&mut self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
-        self.until_for(id, what, WAIT, f)
-    }
-
-    fn until_for(
-        &mut self,
-        id: &str,
-        what: &str,
-        timeout: Duration,
-        f: impl Fn(&Value) -> bool,
-    ) -> Value {
-        let mut last = Value::Null;
-        let hit = wait_for(timeout, || {
-            last = self.row(id);
-            f(&last)
-        });
-        assert!(hit, "{what}: last row {last}");
-        last
-    }
-
-    fn idle(&mut self, id: &str) -> Value {
-        self.until(id, "idle", |r| {
-            r["lifecycle"]["state"] == "running" && r["status"] == "idle"
-        })
+        self.request(method, params)
     }
 
     /// Live and mid-turn: the state that holds a capacity slot.
@@ -882,10 +698,6 @@ impl Client {
         r["id"].as_str().unwrap().to_owned()
     }
 
-    fn transcript(&mut self, id: &str) -> Value {
-        self.ok("transcript.get", json!({"id": id}))
-    }
-
     /// The text of each message entry, as `(kind, text)`.
     fn messages(&mut self, id: &str) -> Vec<(String, String)> {
         self.transcript(id)["entries"]
@@ -900,10 +712,6 @@ impl Client {
             })
             .collect()
     }
-}
-
-fn fake(turn: Value) -> String {
-    format!("fake:{turn}")
 }
 
 /// A turn that stays busy (holding a capacity slot) until stopped.
@@ -925,15 +733,6 @@ fn ask(method: &str, extra: Value) -> String {
         json!({"tools": [{"name": "ask_user_question", "args": {}, "result": "answered", "ask": a}],
         "reply": "thanks"}),
     )
-}
-
-fn spawn_director(c: &mut Client, _w: &World, _name: &str) -> String {
-    let id = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    c.idle(&id);
-    id
 }
 
 fn request_pushes(c: &mut Client, id: &str) -> Vec<String> {
@@ -1445,6 +1244,21 @@ fn slash_commands_models_and_session_controls_use_fake_pi_rpcs() {
         json!({"model":"fake/fake-2", "thinking":"high"})
     );
 
+    let models = c.ok("agents.models", json!({"id": id}));
+    assert_eq!(models["currentModel"], "fake/fake-2");
+    assert_eq!(models["thinking"], "high");
+    assert_eq!(
+        c.ok(
+            "agents.configure",
+            json!({"id": id, "model": "fake/fake-1"})
+        ),
+        json!({"model":"fake/fake-1", "thinking":"high"})
+    );
+    assert_eq!(
+        c.ok("agents.configure", json!({"id": id, "thinking": "minimal"})),
+        json!({"model":"fake/fake-1", "thinking":"minimal"})
+    );
+
     let stats = c.ok(
         "agents.control",
         json!({"id": id, "action": {"kind":"session_stats"}}),
@@ -1457,6 +1271,13 @@ fn slash_commands_models_and_session_controls_use_fake_pi_rpcs() {
     );
     assert_eq!(name["kind"], "session_name");
     assert_eq!(name["data"]["name"], "feature");
+    assert_eq!(
+        c.ok(
+            "agents.control",
+            json!({"id": id, "action": {"kind":"get_session_name"}}),
+        ),
+        name
+    );
     let exported = c.ok(
         "agents.control",
         json!({"id": id, "action": {"kind":"export_html", "data":{"output_path":"/tmp/session.html"}}}),
@@ -1819,7 +1640,7 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
     let mut w = World::new();
     w.start();
     let mut human = w.client();
-    let director = spawn_director(&mut human, &w, "director");
+    let director = ensure_director(&mut human);
     let parent = human.spawn(&w.path("work"), &fake(json!({"reply": "parent"})));
     let sibling = human.spawn(&w.path("work"), &fake(json!({"reply": "sibling"})));
     let mut from_parent = w.agent_client(&parent);
@@ -1996,7 +1817,7 @@ fn pending_parent_request_route_survives_daemon_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = spawn_director(&mut c, &w, "director");
+    let parent = ensure_director(&mut c);
     c.idle(&parent);
     c.ok("agents.stop", json!({"id":parent,"mode":"kill"}));
     c.until(&parent, "stopped director", |r| {
@@ -2038,7 +1859,7 @@ fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox()
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = spawn_director(&mut c, &w, "director");
+    let parent = ensure_director(&mut c);
     c.idle(&parent);
     let mut director = w.agent_client(&parent);
     let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
@@ -2102,7 +1923,7 @@ fn owner_answer_wins_over_parent_answer() {
     let mut w = World::new();
     w.start();
     let mut owner = w.client();
-    let parent = spawn_director(&mut owner, &w, "director");
+    let parent = ensure_director(&mut owner);
     owner.idle(&parent);
     let mut director = w.agent_client(&parent);
     let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
@@ -2140,7 +1961,7 @@ fn concurrent_owner_and_parent_answers_are_serialized_first_wins() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = spawn_director(&mut c, &w, "director");
+    let parent = ensure_director(&mut c);
     c.idle(&parent);
     let mut director = w.agent_client(&parent);
     let worker = director.spawn(&w.path("work"), &ask("select", json!({})));
@@ -2200,7 +2021,7 @@ fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
     let mut w = World::new();
     w.start();
     let mut owner = w.client();
-    let director_a = spawn_director(&mut owner, &w, "director-a");
+    let director_a = ensure_director(&mut owner);
     // The global director is unique; an unrelated human-rooted worker forms
     // the other subtree without manufacturing a second director.
     let director_b = owner.spawn(&w.path("work"), "unrelated subtree parent");
@@ -2533,6 +2354,23 @@ fn an_interrupted_turn_resumes_only_on_request_with_the_resume_message() {
 }
 
 #[test]
+fn shutdown_works_before_and_after_hello() {
+    for greeted in [false, true] {
+        let mut w = World::new();
+        w.start();
+        let mut c = Client::connect(&w.runtime().join("demid.sock"));
+        let version = if greeted { PROTOCOL_VERSION } else { 999 };
+        let hello = c.call("hello", json!({"client":"cli", "protocolVersion":version}));
+        assert_eq!(hello.is_ok(), greeted);
+        assert_eq!(c.ok("daemon.shutdown", json!({})), json!({}));
+        let mut daemon = w.daemon.take().unwrap();
+        assert!(wait(|| daemon.try_wait().unwrap().is_some()));
+        assert!(daemon.wait().unwrap().success());
+        assert!(!w.runtime().join("demid.sock").exists());
+    }
+}
+
+#[test]
 fn one_daemon_per_user_and_hello_comes_first() {
     let mut w = World::new();
     w.start();
@@ -2591,6 +2429,12 @@ fn one_daemon_per_user_and_hello_comes_first() {
     tui.ok(
         "tui.presence",
         json!({"visible": true, "focusedAgentId": "worker"}),
+    );
+    assert_eq!(
+        tui.call("tui.presence", json!({"visible": "invalid"}))
+            .unwrap_err()["code"],
+        -32602,
+        "TUI presence still validates its payload"
     );
     assert_eq!(
         c.call("tui.presence", json!({"visible": true}))
@@ -3395,7 +3239,7 @@ fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = spawn_director(&mut c, &w, "director");
+    let director = ensure_director(&mut c);
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
     let mut from_director = w.agent_client(&director);
     let spawn = |client: &mut Client, name: &str| {
@@ -3523,7 +3367,7 @@ fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = spawn_director(&mut c, &w, "director");
+    let director = ensure_director(&mut c);
     // The director is mid-turn (as in a tool call); its wait covers its
     // descendants, of which none settles.
     c.ok(

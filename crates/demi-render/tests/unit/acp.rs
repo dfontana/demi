@@ -6,12 +6,17 @@
 use std::fs;
 use std::path::Path;
 
-use demi_protocol::acp::{SessionUpdate, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields};
+use crate::TranscriptView;
+use crate::model::{ItemBody, ToolKind, ToolOut, ToolStatus};
+use crate::view::Hit;
+use demi_protocol::acp::{
+    ContentBlock, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpKind,
+};
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::Timestamp;
+use demi_protocol::meta::{DemiMeta, ExtraToolKind};
 use demi_protocol::transcript::Transcript;
-use demi_render::TranscriptView;
-use demi_render::view::Hit;
 use ratatui::text::Line;
 use serde_json::Value;
 
@@ -55,6 +60,97 @@ fn transcripts() -> Vec<(String, Vec<TranscriptEntry>)> {
             (name, t.entries().to_vec())
         })
         .collect()
+}
+
+#[test]
+fn normalized_tool_classification_preserves_kinds_and_output_behavior() {
+    for (acp_kind, extra, expected) in [
+        (AcpKind::Read, None, ToolKind::Read),
+        (AcpKind::Search, None, ToolKind::Search),
+        (AcpKind::Edit, None, ToolKind::Edit),
+        (AcpKind::Delete, None, ToolKind::Edit),
+        (AcpKind::Move, None, ToolKind::Edit),
+        (AcpKind::Execute, None, ToolKind::Execute),
+        (AcpKind::Fetch, None, ToolKind::Fetch),
+        (AcpKind::Other, None, ToolKind::Other),
+        (
+            AcpKind::Other,
+            Some(ExtraToolKind::Delegate),
+            ToolKind::Delegate,
+        ),
+        (AcpKind::Other, Some(ExtraToolKind::Todo), ToolKind::Todo),
+        (AcpKind::Other, Some(ExtraToolKind::Mcp), ToolKind::Mcp),
+        (
+            AcpKind::Other,
+            Some(ExtraToolKind::Question),
+            ToolKind::Question,
+        ),
+        // Demi metadata takes precedence over the generic ACP kind.
+        (
+            AcpKind::Execute,
+            Some(ExtraToolKind::Delegate),
+            ToolKind::Delegate,
+        ),
+    ] {
+        let mut meta = None;
+        DemiMeta {
+            tool_kind: extra,
+            ..Default::default()
+        }
+        .write(&mut meta);
+        let entry = TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::ToolCall(
+                ToolCall::new("t", "tool params")
+                    .kind(acp_kind)
+                    .meta(meta)
+                    .content(vec![ToolCallContent::from(ContentBlock::Text(
+                        TextContent::new("**output**"),
+                    ))]),
+            ),
+        };
+        let item = crate::acp::item(0, 0, &entry);
+        let ItemBody::Tool(tool) = item.body else {
+            panic!("expected a tool");
+        };
+        assert_eq!(tool.kind, expected);
+        match (&tool.output[0], expected) {
+            (ToolOut::Terminal { text, .. }, ToolKind::Execute)
+            | (ToolOut::Markdown(text), ToolKind::Delegate | ToolKind::Fetch)
+            | (
+                ToolOut::Text(text),
+                ToolKind::Read
+                | ToolKind::Search
+                | ToolKind::Edit
+                | ToolKind::Todo
+                | ToolKind::Mcp
+                | ToolKind::Question
+                | ToolKind::Other,
+            ) => {
+                assert_eq!(text, "**output**");
+            }
+            _ => panic!("incorrect output classification for {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn normalized_tool_statuses_map_to_the_supported_render_states() {
+    for (acp_status, expected) in [
+        (ToolCallStatus::Pending, ToolStatus::Pending),
+        (ToolCallStatus::InProgress, ToolStatus::Running),
+        (ToolCallStatus::Completed, ToolStatus::Done),
+        (ToolCallStatus::Failed, ToolStatus::Failed),
+    ] {
+        let entry = TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::ToolCall(ToolCall::new("t", "tool").status(acp_status)),
+        };
+        let ItemBody::Tool(tool) = crate::acp::item(0, 0, &entry).body else {
+            panic!("expected a tool");
+        };
+        assert_eq!(tool.status, expected);
+    }
 }
 
 #[test]

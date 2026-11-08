@@ -1,3 +1,11 @@
+/** Demi launch identity and transport settings; absent outside Demi. */
+export interface BridgeEnvironment {
+  DEMI_AGENT_ID?: string;
+  DEMI_ROLE?: string;
+  DEMI_PARENT_ID?: string;
+  DEMI_SOCKET?: string;
+}
+
 /**
  * Read the shared Pi extension child-environment registry by its public
  * Symbol.for key. Keep this bridge independent of individual extensions.

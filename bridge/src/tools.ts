@@ -1,23 +1,24 @@
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
-  AgentDetail,
   AgentRow,
-  Disposition,
+  AgentResult,
   McpSel,
   SendMode,
-  SpawnResult,
   WorkspaceReq,
-  AgentResult,
   WaitResult,
   InteractionRequest,
   InteractionResponse,
   RemoveResult,
   RemoveWorkspace,
 } from "./protocol.ts";
+import { MAX_WAIT_MS, RESULT_TEXT_CAP, method } from "./protocol.ts";
 import { BridgeDisconnectedError, type BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
+
+const WAIT_RETRY_INITIAL_MS = 250;
+const WAIT_RETRY_MAX_MS = 2_000;
 
 export type SchemaBuilder = typeof import("typebox").Type;
 type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
@@ -73,8 +74,8 @@ export function registerDemiTools(
         ...(params.no_queue === undefined ? {} : { noQueue: params.no_queue }),
         ...(mcp === undefined ? {} : { mcp }),
       };
-      const spawned = await client.call<SpawnResult>("agents.spawn", spec);
-      const detail = await client.call<AgentDetail>("agents.get", { id: spawned.id });
+      const spawned = await client.call(method.AGENTS_SPAWN, spec);
+      const detail = await client.call(method.AGENTS_GET, { id: spawned.id });
       return {
         content: [{ type: "text", text: formatAgentRow(detail.row) }],
         details: { id: spawned.id, name: spawned.name, row: detail.row },
@@ -102,7 +103,7 @@ export function registerDemiTools(
     async execute(_toolCallId, params) {
       const agent = await resolveAgent(client, params.agent_id);
       const mode: SendMode = params.mode ?? "auto";
-      const disposition = await client.call<Disposition>("agents.send", {
+      const disposition = await client.call(method.AGENTS_SEND, {
         id: agent.id,
         text: params.message,
         mode,
@@ -124,7 +125,7 @@ export function registerDemiTools(
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
     }),
     async execute(_toolCallId, params) {
-      const rows = await client.call<AgentRow[]>("agents.list");
+      const rows = await client.call(method.AGENTS_LIST);
       const filter = params.filter?.trim().toLowerCase();
       const selected = filter
         ? rows.filter((row) =>
@@ -142,18 +143,28 @@ export function registerDemiTools(
     name: "wait",
     label: "Wait",
     description:
-      "Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself; the director may also wait on other agents. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most 120 seconds; a daemon restart during the wait is retried within that time.",
+      `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself; the director may also wait on other agents. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
-      timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: 120000 })),
+      timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: MAX_WAIT_MS })),
     }),
     async execute(_toolCallId, params, signal) {
       signal?.throwIfAborted();
-      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id));
+      // Capture the session before lookup's first await: stop/start while its
+      // reply is being delivered must not move this tool into the new session.
+      const cancellation = signal
+        ? AbortSignal.any([client.shutdownSignal, signal])
+        : client.shutdownSignal;
+      cancellation.throwIfAborted();
+      const ids = params.agent_ids === undefined ? undefined : await abortable(
+        Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id)),
+        cancellation,
+      );
+      cancellation.throwIfAborted();
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
-      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, signal);
+      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, cancellation);
       return { content: [{ type: "text", text: formatWait(result) }], details: result };
     },
   });
@@ -161,15 +172,15 @@ export function registerDemiTools(
   pi.registerTool({
     name: "result",
     label: "Result",
-    description: "Read an agent's last settled text, status and usage. Set full for text beyond the 16 KiB display cap.",
+    description: `Read an agent's last settled text, status and usage. Set full for text beyond the ${RESULT_TEXT_CAP / 1024} KiB display cap.`,
     parameters: TypeBox.Object({
       agent_id: TypeBox.String(),
       full: TypeBox.Optional(TypeBox.Boolean()),
     }),
     async execute(_toolCallId, params) {
       const agent = await resolveAgent(client, params.agent_id);
-      const result = await client.call<AgentResult | null>("agents.result", { id: agent.id, full: params.full ?? false });
-      return { content: [{ type: "text", text: result ? `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}\n${result.text}${result.error == null ? "" : `\nerror: ${result.error}`}` : "No settled result yet." }], details: result };
+      const result = await client.call(method.AGENTS_RESULT, { id: agent.id, full: params.full ?? false });
+      return { content: [{ type: "text", text: formatResult(result) }], details: result };
     },
   });
 
@@ -188,11 +199,11 @@ export function registerDemiTools(
     async execute(_toolCallId, params) {
       const requests: InteractionRequest[] = [];
       if (params.agent_ids === undefined) {
-        requests.push(...await client.call<InteractionRequest[]>("requests.list"));
+        requests.push(...await client.call(method.REQUESTS_LIST));
       } else {
         const agents = await Promise.all(params.agent_ids.map((id) => resolveAgent(client, id)));
         for (const agent of agents) {
-          requests.push(...await client.call<InteractionRequest[]>("requests.list", { agentId: agent.id }));
+          requests.push(...await client.call(method.REQUESTS_LIST, { agentId: agent.id }));
         }
       }
       const unique = [...new Map(requests.map((request) => [request.id, request])).values()];
@@ -239,7 +250,7 @@ export function registerDemiTools(
       answered: boolean;
       response?: InteractionResponse;
     }>> {
-      const open = await client.call<InteractionRequest[]>("requests.list");
+      const open = await client.call(method.REQUESTS_LIST);
       const request = open.find((r) => r.id === params.request_id);
       if (!request) {
         return {
@@ -248,7 +259,7 @@ export function registerDemiTools(
         };
       }
       const response = answerResponse(request, params);
-      await client.call("requests.respond", {
+      await client.call(method.REQUESTS_RESPOND, {
         requestId: params.request_id,
         response,
       });
@@ -274,8 +285,8 @@ export function registerDemiTools(
     async execute(_toolCallId, params) {
       const agent = await resolveAgent(client, params.agent_id);
       const mode = params.mode ?? "park";
-      await client.call("agents.stop", { id: agent.id, mode });
-      const detail = await client.call<AgentDetail>("agents.get", { id: agent.id });
+      await client.call(method.AGENTS_STOP, { id: agent.id, mode });
+      const detail = await client.call(method.AGENTS_GET, { id: agent.id });
       const text = `${detail.row.name}: ${lifecycle(detail.row.lifecycle)}`;
       return {
         content: [{ type: "text", text }],
@@ -299,7 +310,7 @@ export function registerDemiTools(
     async execute(_toolCallId, params) {
       const agent = await resolveAgent(client, params.agent_id);
       const workspace: RemoveWorkspace = params.forget_workspace ? "forget" : "keep";
-      const removed = await client.call<RemoveResult>("agents.remove", { id: agent.id, workspace });
+      const removed = await client.call(method.AGENTS_REMOVE, { id: agent.id, workspace });
       return {
         content: [{ type: "text", text: formatRemoval(agent.name, removed) }],
         details: { agentId: agent.id, name: agent.name, ...removed },
@@ -322,43 +333,60 @@ function formatRemoval(name: string, removed: RemoveResult): string {
   return lines.join("\n");
 }
 
-/** Pi's wait ceiling and default, as demid's `MAX_WAIT_MS`. */
-const MAX_WAIT_MS = 120_000;
-
 /**
  * `agents.wait` on its own connection, retried when that connection closes
  * before the reply (a daemon restart): demid released the wait's coverage and
  * any unwritten claim with the connection, so asking again within the
  * original deadline claims nothing twice. Refusals and aborts are not retried.
+ * The caller captures cancellation before resolving agent names; use that
+ * same signal through every retry, never a later session's lifecycle signal.
  */
 async function waitAcrossRestarts(
   client: BridgeClient,
   ids: string[] | undefined,
   timeoutMs: number | undefined,
-  signal: AbortSignal | undefined,
+  cancellation: AbortSignal,
 ): Promise<WaitResult> {
+  cancellation.throwIfAborted();
   const deadline = Date.now() + (timeoutMs ?? MAX_WAIT_MS);
-  let backoff = 250;
+  let backoff = WAIT_RETRY_INITIAL_MS;
   let first = true;
   for (;;) {
     const remaining = Math.max(0, deadline - Date.now());
     const wanted = first ? timeoutMs : remaining;
     first = false;
     try {
-      return await client.callIsolated<WaitResult>("agents.wait", {
+      return await client.callIsolated(method.AGENTS_WAIT, {
         ...(ids === undefined ? {} : { ids }),
         ...(wanted === undefined ? {} : { timeoutMs: wanted }),
-      }, signal);
+      }, cancellation);
     } catch (error) {
+      cancellation.throwIfAborted();
       if (!(error instanceof BridgeDisconnectedError)) throw error;
       const left = deadline - Date.now();
       if (left <= 0) {
         throw new Error(`${error.message}; the Demi daemon did not come back within the wait`);
       }
-      await sleep(Math.min(backoff, left), signal);
-      backoff = Math.min(2_000, backoff * 2);
+      await sleep(Math.min(backoff, left), cancellation);
+      backoff = Math.min(WAIT_RETRY_MAX_MS, backoff * 2);
     }
   }
+}
+
+/** Cancel a read-only lookup without closing the shared bridge connection.
+ * Its eventual reply/rejection is still consumed, and the abort listener is
+ * removed on success, failure and cancellation. Preserve the caller's reason. */
+function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => { cleanup(); reject(signal.reason); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => { cleanup(); resolve(value); },
+      (error: unknown) => { cleanup(); reject(error); },
+    );
+    if (signal.aborted) onAbort();
+  });
 }
 
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -374,6 +402,14 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function formatResult(result: AgentResult | null): string {
+  if (!result) return "No settled result yet.";
+  const header = `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}`;
+  // Tool output has one newline before errors, unlike pushed result envelopes.
+  const error = result.error == null ? "" : `\nerror: ${result.error}`;
+  return `${header}\n${result.text}${error}`;
 }
 
 export function formatWait(result: WaitResult): string {
@@ -393,7 +429,7 @@ function formatRequestsForTool(requests: InteractionRequest[]): string {
 }
 
 async function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
-  const rows = await client.call<AgentRow[]>("agents.list");
+  const rows = await client.call(method.AGENTS_LIST);
   const named = rows.filter((row) => row.name === value);
   if (named.length === 1) return named[0]!;
   if (named.length > 1) throw new Error(`agent name ${value} is ambiguous`);

@@ -138,6 +138,46 @@ test("worker prompt names the worker and its parent from the daemon and stays st
   assert.equal(lookups.length, 2);
 });
 
+for (const role of ["director", "worker"] as const) {
+  for (const timeoutMs of [undefined, 0, 17]) {
+    test(`${role} lookup uses ${timeoutMs ?? "default"} timeout and retries fallback`, async (context) => {
+      context.mock.timers.enable({ apis: ["setTimeout"] });
+      const timer = context.mock.method(globalThis, "setTimeout");
+      const pi = mockPi();
+      let available = false;
+      let calls = 0;
+      const lookup = async (id: string) => {
+        calls += 1;
+        return available ? agentDetail(id, "resolved", role) : new Promise<AgentDetail>(() => {});
+      };
+      const register = role === "director" ? registerDirectorPrompt : registerWorkerPrompt;
+      register(pi.api, { DEMI_ROLE: role, DEMI_AGENT_ID: "A1" }, lookup, timeoutMs);
+      const update = pi.handlers.get("before_agent_start") as (event: unknown) => Promise<void>;
+      const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+      const pending = update(event);
+      const delay = timeoutMs ?? 2000;
+      assert.equal(timer.mock.calls[0]!.arguments[1], delay);
+      if (delay > 0) {
+        context.mock.timers.tick(delay - 1);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(event.systemPromptOptions.sections, {}, "lookup remains pending before its deadline");
+        context.mock.timers.tick(1);
+      } else {
+        context.mock.timers.tick(0);
+      }
+      await pending;
+      const key = `demi_${role}`;
+      if (role === "director") assert.equal(event.systemPromptOptions.sections[key], DIRECTOR_PROMPT);
+      else assert.match(event.systemPromptOptions.sections[key]!, /You are a Demi worker: id A1/);
+      available = true;
+      await update(event);
+      assert.match(event.systemPromptOptions.sections[key]!, /resolved/);
+      await update(event);
+      assert.equal(calls, role === "worker" ? 2 : 3, "workers cache success; directors refresh each turn");
+    });
+  }
+}
+
 test("worker prompt covers owner dispatches, director parents and unreachable daemons", async () => {
   const run = async (environment: Record<string, string>, lookup: (id: string) => Promise<AgentDetail>) => {
     const pi = mockPi();

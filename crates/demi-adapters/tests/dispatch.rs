@@ -46,11 +46,12 @@ fn dispatch_title_uses_explicit_args_then_the_actual_returned_selection() {
     let SessionUpdate::ToolCall(start) = &updates[0] else {
         panic!()
     };
+    let meta = DemiMeta::read(start.meta.as_ref());
     assert_eq!(
-        DemiMeta::read(start.meta.as_ref()).tool_kind,
-        None,
+        meta.tool_kind, None,
         "dispatch output is the agent row, kept verbatim"
     );
+    assert_eq!(meta.tool_title_has_metadata, Some(true));
     let SessionUpdate::ToolCallUpdate(args) = &updates[1] else {
         panic!()
     };
@@ -81,6 +82,33 @@ fn dispatch_title_uses_explicit_args_then_the_actual_returned_selection() {
             .unwrap()
             .contains("raw row detail")
     );
+}
+
+#[test]
+fn dispatch_title_marker_is_distinct_from_wait_and_result_delegates() {
+    let mut codec = PiCodec::new(AgentId::from("w1"), 1, "s1", "/repo");
+    for name in ["dispatch", "wait", "result"] {
+        let record = json!({
+            "type":"message_update",
+            "assistantMessageEvent":{"type":"toolcall_start","id":format!("t-{name}"),"toolName":name}
+        });
+        let call = codec
+            .decode(record.to_string().as_bytes(), Timestamp(7))
+            .into_iter()
+            .find_map(|decoded| match decoded {
+                Decoded::Event(AgentEvent::Update(SessionUpdate::ToolCall(call))) => Some(call),
+                _ => None,
+            })
+            .expect("tool start");
+        let meta = DemiMeta::read(call.meta.as_ref());
+        if name == "dispatch" {
+            assert_eq!(meta.tool_title_has_metadata, Some(true));
+            assert_eq!(meta.tool_kind, None);
+        } else {
+            assert_eq!(meta.tool_title_has_metadata, None);
+            assert_eq!(meta.tool_kind, Some(ExtraToolKind::Delegate));
+        }
+    }
 }
 
 #[test]

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::Editor;
-
-const TAB_STOP: usize = 4;
+use crate::{Editor, TAB_WIDTH};
+/// A terminal cursor cell remains available after the wrapped text.
+pub(crate) const CURSOR_COLUMNS: usize = 1;
 
 /// One visual row: logical line, char range within that line, text.
 #[derive(Clone, Debug)]
@@ -21,14 +21,39 @@ pub struct Row {
 }
 
 /// Width of a grapheme at a logical display column. Tabs advance to the next
-/// four-column stop; other graphemes occupy at least one cell so zero-width
+/// `TAB_WIDTH` stop; other graphemes occupy at least one cell so zero-width
 /// standalone marks cannot stall layout.
 pub(crate) fn grapheme_width(grapheme: &str, column: usize) -> usize {
     if grapheme == "\t" {
-        TAB_STOP - column % TAB_STOP
+        TAB_WIDTH - column % TAB_WIDTH
     } else {
         grapheme.width().max(1)
     }
+}
+
+/// Render one grapheme into its display cells. A label replaces the grapheme
+/// while preserving its width; tabs expand to spaces and standalone
+/// zero-width graphemes receive a dotted-circle base. Widget styling and
+/// viewport clipping stay with the widget.
+pub(crate) fn display_grapheme(
+    grapheme: &str,
+    logical_column: usize,
+    label: Option<char>,
+) -> (String, usize) {
+    let width = grapheme_width(grapheme, logical_column);
+    let display = if let Some(label) = label {
+        let mut display = String::with_capacity(width);
+        display.push(label);
+        display.extend(std::iter::repeat_n(' ', width.saturating_sub(1)));
+        display
+    } else if grapheme == "\t" {
+        " ".repeat(width)
+    } else if grapheme.width() == 0 {
+        format!("◌{grapheme}")
+    } else {
+        grapheme.to_owned()
+    };
+    (display, width)
 }
 
 fn display_width(text: &str) -> usize {
@@ -260,18 +285,9 @@ pub(crate) fn display_row(row: &Row, overlays: &HashMap<usize, char>) -> String 
 
     for grapheme in row.text.graphemes(true) {
         let offset = row.doc_start + char_offset;
-        let width = grapheme_width(grapheme, logical_col);
-        if let Some(label) = overlays.get(&offset) {
-            rendered.push(*label);
-            rendered.extend(std::iter::repeat_n(' ', width.saturating_sub(1)));
-        } else if grapheme == "\t" {
-            rendered.extend(std::iter::repeat_n(' ', width));
-        } else if grapheme.width() == 0 {
-            rendered.push('◌');
-            rendered.push_str(grapheme);
-        } else {
-            rendered.push_str(grapheme);
-        }
+        let (display, width) =
+            display_grapheme(grapheme, logical_col, overlays.get(&offset).copied());
+        rendered.push_str(&display);
         logical_col = logical_col.saturating_add(width);
         char_offset += grapheme.chars().count();
     }
@@ -281,7 +297,7 @@ pub(crate) fn display_row(row: &Row, overlays: &HashMap<usize, char>) -> String 
 /// Plain rendered body as Pi's black-box tests see it (`render(width)` minus
 /// borders, trailing spaces trimmed). Layout reserves one column for the cursor.
 pub fn render_body(ed: &Editor, width: usize) -> Vec<String> {
-    let visual_rows = rows(ed, width.saturating_sub(1));
+    let visual_rows = rows(ed, width.saturating_sub(CURSOR_COLUMNS));
     let overlays = label_overlays(ed, &visual_rows);
     visual_rows
         .iter()

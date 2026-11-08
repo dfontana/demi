@@ -4,19 +4,18 @@
 
 use std::io::Read;
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
+mod common;
+use common::{BIN, World};
 
 #[test]
 fn cli_times_out_on_unanswered_hello_without_retrying() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let runtime = tmp.path().join("rt");
-    std::fs::create_dir_all(&home).unwrap();
+    let world = World::socket_only();
+    let runtime = world.runtime();
     std::fs::create_dir_all(&runtime).unwrap();
     let listener = UnixListener::bind(runtime.join("demid.sock")).unwrap();
 
@@ -32,15 +31,9 @@ fn cli_times_out_on_unanswered_hello_without_retrying() {
         requests_tx.send(received).unwrap();
     });
 
-    let mut child = Command::new(BIN)
+    let mut child = world
+        .cmd(BIN)
         .arg("ls")
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", &home)
-        .env("XDG_STATE_HOME", home.join("state"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("DEMI_RUNTIME_DIR", &runtime)
         .env("DEMI_RPC_TIMEOUT_MS", "200")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

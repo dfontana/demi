@@ -18,6 +18,10 @@ use crossterm::terminal::{
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 
+pub(crate) fn set_title(out: &mut impl Write, title: &str) -> io::Result<()> {
+    write!(out, "\x1b]2;{title}\x1b\\")
+}
+
 /// Accept each delivered press/repeat once, never a key release. Crossterm
 /// decodes legacy ASCII BS (0x08) as Ctrl+H, whereas DEL (0x7f) and kitty's
 /// encoded Backspace are already `Backspace`. At this boundary an explicit
@@ -48,7 +52,7 @@ fn restore_terminal() {
         return;
     }
     let mut out = io::stdout().lock();
-    let _ = out.write_all(b"\x1b]2;\x1b\\");
+    let _ = set_title(&mut out, "");
     let _ = execute!(
         out,
         PopKeyboardEnhancementFlags,
@@ -131,6 +135,14 @@ pub fn with_terminal_suspended<T>(f: impl FnOnce() -> T) -> io::Result<T> {
 mod tests {
     use super::*;
     use crossterm::event::KeyEventState;
+
+    #[test]
+    fn set_title_writes_osc_2_with_st_terminator_and_empty_reset() {
+        let mut out = Vec::new();
+        set_title(&mut out, "demi (3)").unwrap();
+        set_title(&mut out, "").unwrap();
+        assert_eq!(out, b"\x1b]2;demi (3)\x1b\\\x1b]2;\x1b\\");
+    }
 
     #[test]
     fn ascii_bs_normalization_preserves_kind_and_state_but_not_extra_modifiers() {

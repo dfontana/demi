@@ -87,15 +87,7 @@ fn normalize(id: AgentId, cwd: &Path, branch: &[&Value], at: Timestamp) -> Vec<T
             continue;
         }
         if e["type"] == "custom_message" && e["display"] == true {
-            let text = match &e["content"] {
-                Value::String(s) => s.clone(),
-                c => c
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|b| b["text"].as_str())
-                    .collect(),
-            };
+            let text = super::text::extract(&e["content"], |_| true, "");
             let title = e["customType"].as_str().unwrap_or("message");
             let notice = Notice::new(NoticeSeverity::Info, title).description(Some(text));
             transcript.apply(at, &SessionUpdate::Notice(notice));
@@ -132,7 +124,7 @@ fn normalize(id: AgentId, cwd: &Path, branch: &[&Value], at: Timestamp) -> Vec<T
         }
         records.push(json!({"type":"message_end", "message":m}));
         for r in records {
-            for d in codec.decode(r.to_string().as_bytes(), time) {
+            for d in codec.decode_value(r, time) {
                 if let Decoded::Event(AgentEvent::Update(mut u)) = d {
                     match &mut u {
                         SessionUpdate::UserMessageChunk(c)
@@ -228,6 +220,155 @@ mod tests {
         );
         assert!(text(&h).contains("typed"));
     }
+    #[test]
+    fn decoded_values_match_bytes_and_expire_before_the_record() {
+        use demi_protocol::interaction::CloseOutcome;
+
+        let dialog =
+            json!({"type":"extension_ui_request", "id":"q", "method":"input", "timeout":10});
+        for record in [
+            json!({"type":"extension_ui_request", "method":"notify", "message":"after expiry"}),
+            json!({"type":"unknown", "payload":true}),
+            json!({"type":7}),
+            json!({"untyped":"record"}),
+            json!([1, "two"]),
+            json!("raw string"),
+            json!(null),
+        ] {
+            let mut bytes = PiCodec::new(AgentId::from("a"), 1, "s", "/repo");
+            let mut values = PiCodec::new(AgentId::from("a"), 1, "s", "/repo");
+            assert_eq!(
+                bytes.decode(&serde_json::to_vec(&dialog).unwrap(), Timestamp(1)),
+                values.decode_value(dialog.clone(), Timestamp(1))
+            );
+            let decoded = values.decode_value(record.clone(), Timestamp(11));
+            assert_eq!(
+                bytes.decode(&serde_json::to_vec(&record).unwrap(), Timestamp(11)),
+                decoded
+            );
+            assert!(matches!(
+                &decoded[0],
+                Decoded::Event(AgentEvent::InteractionClose {
+                    outcome: CloseOutcome::Expired,
+                    ..
+                })
+            ));
+            if record["type"] == "extension_ui_request" {
+                assert!(
+                    matches!(&decoded[1], Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.title == "after expiry")
+                );
+            } else {
+                assert_eq!(decoded[1], Decoded::Event(AgentEvent::Raw(record)));
+            }
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(values.next_deadline(), None);
+            assert!(values.expire(Timestamp(12)).is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_bytes_keep_lossy_raw_text_after_expiry() {
+        use demi_protocol::interaction::CloseOutcome;
+
+        for line in [b"not JSON".as_slice(), b"{\"type\":", b"\xff\xfe"] {
+            let mut codec = PiCodec::new(AgentId::from("a"), 1, "s", "/repo");
+            codec.decode_value(
+                json!({"type":"extension_ui_request", "id":"q", "method":"input", "timeout":10}),
+                Timestamp(1),
+            );
+            let decoded = codec.decode(line, Timestamp(11));
+            assert_eq!(decoded.len(), 2);
+            assert!(matches!(
+                &decoded[0],
+                Decoded::Event(AgentEvent::InteractionClose {
+                    outcome: CloseOutcome::Expired,
+                    ..
+                })
+            ));
+            assert_eq!(
+                decoded[1],
+                Decoded::Event(AgentEvent::Raw(json!(String::from_utf8_lossy(line))))
+            );
+            assert_eq!(codec.next_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn hydration_preserves_order_ids_times_and_distinct_text_semantics() {
+        use demi_protocol::acp::{ContentChunk, ToolCallContent, ToolCallStatus};
+
+        // Custom messages concatenate every string text field, unlike user
+        // messages and tool results, which filter text blocks and join by LF.
+        let blocks = json!([
+            {"type":"text", "text":"first"},
+            {"type":"other", "text":"middle"},
+            {"text":"untyped"},
+            {"type":"text", "text":""},
+            {"type":"text", "text":"last"},
+            {"type":"text", "text":3}
+        ]);
+        let h = read(
+            json!({"entries":[
+            entry("u", Value::Null, json!({"role":"user", "timestamp":10, "content":blocks})),
+            entry("a", json!("u"), json!({"role":"assistant", "timestamp":20, "content":[
+                {"type":"thinking", "thinking":"think"},
+                {"type":"text", "text":"one"},
+                {"type":"text", "text":"two"},
+                {"type":"toolCall", "id":"t", "name":"read", "arguments":{"path":"a"}}
+            ]})),
+            entry("r", json!("a"), json!({"role":"toolResult", "timestamp":30, "toolCallId":"t", "toolName":"read", "content":blocks})),
+            {"type":"compaction", "id":"c", "parentId":"r", "summary":"summary"},
+            {"type":"custom_message", "id":"hidden", "parentId":"c", "display":false, "content":"hidden"},
+            {"type":"custom_message", "id":"x", "parentId":"hidden", "display":true, "customType":"ext", "content":blocks},
+            entry("fallback", json!("x"), json!({"role":"user", "timestamp":-1, "content":"fallback"}))
+        ], "leafId":"fallback"}),
+            None,
+        );
+        assert_eq!(h.entries.len(), 7);
+        assert_eq!(
+            h.entries.iter().map(|e| e.at).collect::<Vec<_>>(),
+            [10, 20, 20, 20, 1, 1, 1].map(Timestamp)
+        );
+        let check_chunk = |chunk: &ContentChunk, id: &str, text: &str| {
+            assert_eq!(chunk.message_id, Some(MessageId::new(id)));
+            assert_eq!(chunk.content, ContentBlock::Text(TextContent::new(text)));
+        };
+        let SessionUpdate::UserMessageChunk(c) = &h.entries[0].update else {
+            panic!("user")
+        };
+        check_chunk(c, "pi:u", "first\n\nlast");
+        let SessionUpdate::AgentThoughtChunk(c) = &h.entries[1].update else {
+            panic!("thought")
+        };
+        check_chunk(c, "pi:a", "think");
+        let SessionUpdate::AgentMessageChunk(c) = &h.entries[2].update else {
+            panic!("assistant")
+        };
+        check_chunk(c, "pi:a", "onetwo");
+        let SessionUpdate::ToolCall(t) = &h.entries[3].update else {
+            panic!("tool")
+        };
+        assert_eq!(t.tool_call_id.to_string(), "t");
+        assert_eq!(t.status, ToolCallStatus::Completed);
+        assert!(
+            matches!(&t.content[0], ToolCallContent::Content(c) if c.content == ContentBlock::Text(TextContent::new("first\n\nlast")))
+        );
+        let SessionUpdate::CompactionUpdate(c) = &h.entries[4].update else {
+            panic!("compaction")
+        };
+        assert_eq!(c.compaction_id.to_string(), "pi:c");
+        assert_eq!(c.status, CompactionStatus::Completed);
+        let SessionUpdate::Notice(n) = &h.entries[5].update else {
+            panic!("custom message")
+        };
+        assert_eq!(n.title, "ext");
+        assert_eq!(n.description.as_deref(), Some("firstmiddleuntypedlast"));
+        let SessionUpdate::UserMessageChunk(c) = &h.entries[6].update else {
+            panic!("fallback")
+        };
+        check_chunk(c, "pi:fallback", "fallback");
+    }
+
     #[test]
     fn tail_is_the_last_complete_entry() {
         assert_eq!(entry_tail(b""), None);

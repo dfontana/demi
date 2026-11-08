@@ -1,6 +1,7 @@
 //! Runs the dependency-free Pi bridge tests with Node's built-in runner.
 
-use std::process::Command;
+mod common;
+use common::World;
 
 #[test]
 fn bridge_node_tests() {
@@ -24,26 +25,20 @@ fn bridge_node_tests() {
         tests_dir.display()
     );
 
-    let home = tempfile::tempdir().expect("temporary HOME for Node tests");
-    let temp = home.path().join("tmp");
-    let config = home.path().join("config");
-    let data = home.path().join("data");
-    let state = home.path().join("state");
-    let pi = home.path().join("pi-agent");
+    let world = World::socket_only();
+    let home = world.path("home");
+    let temp = home.join("tmp");
+    let config = home.join("config");
+    let data = home.join("data");
+    let state = home.join("state");
+    let pi = home.join("pi-agent");
     for path in [&temp, &config, &data, &state, &pi] {
         std::fs::create_dir_all(path).unwrap();
     }
 
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut command = Command::new("node");
+    let mut command = world.cmd("node");
     command
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", home.path())
         .env("TMPDIR", &temp)
-        .env("XDG_CONFIG_HOME", &config)
-        .env("XDG_DATA_HOME", &data)
-        .env("XDG_STATE_HOME", &state)
         .env("PI_CODING_AGENT_DIR", &pi)
         .args(["--test", "--experimental-strip-types"])
         .args(&tests)

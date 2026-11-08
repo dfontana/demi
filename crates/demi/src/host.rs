@@ -1,0 +1,202 @@
+//! TUI host: connection lifetime/reconnection, not a second RPC API.
+
+use std::collections::BTreeMap;
+
+use demi_daemon::paths::Paths;
+use demi_daemon::util::Result;
+use demi_protocol::agent::Lifecycle;
+use demi_protocol::control::{
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactParams,
+    CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
+};
+use demi_protocol::daemon::{
+    Notification, RequestsListParams, RespondParams, SendMode, SendParams, StopMode, StopParams,
+    SubscribeParams, TuiPresenceParams,
+};
+use demi_protocol::history::{TranscriptPage, TranscriptParams, TranscriptPosition};
+use demi_protocol::ids::{AgentId, Cursor, RequestId};
+use demi_protocol::interaction::InteractionResponse;
+
+use crate::{Client, attach};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct TuiHost {
+    paths: Paths,
+    client: Option<Client>,
+    presence: Option<TuiPresenceParams>,
+}
+
+impl TuiHost {
+    pub(super) fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            client: None,
+            presence: None,
+        }
+    }
+
+    fn rpc<T>(&mut self, call: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        if self.client.is_none() {
+            let mut client = Client::connect_tui(&self.paths)?;
+            if let Some(presence) = &self.presence {
+                client.presence(presence.clone())?;
+            }
+            self.client = Some(client);
+        }
+        let result = call(self.client.as_mut().expect("connected"));
+        if result.is_err() {
+            // The next call reconnects and says hello again; never replay the
+            // failed operation, even when it might already have taken effect.
+            self.client = None;
+        }
+        result
+    }
+}
+
+/// The push stream has its own connection, read on the TUI's reader thread.
+struct Subscription(Client);
+
+impl demi_tui::Subscription for Subscription {
+    fn next(&mut self) -> Result<Notification> {
+        let value = self.0.notification()?;
+        serde_json::from_value(value).map_err(|e| format!("decode notification: {e}"))
+    }
+}
+
+impl demi_tui::Host for TuiHost {
+    fn subscribe(
+        &mut self,
+        since: BTreeMap<AgentId, Cursor>,
+    ) -> Result<Box<dyn demi_tui::Subscription>> {
+        let mut client = Client::connect_tui(&self.paths)?;
+        client.subscribe(SubscribeParams { ids: None, since })?;
+        Ok(Box::new(Subscription(client)))
+    }
+
+    fn snapshot(&mut self) -> Result<demi_tui::Snapshot> {
+        self.rpc(Client::director_ensure)?;
+        let agents = self.rpc(Client::agents)?;
+        let requests = self.rpc(|c| c.requests(RequestsListParams::default()))?;
+        let notification_settings = self
+            .client
+            .as_ref()
+            .expect("RPC connected")
+            .notification_settings();
+        Ok(demi_tui::Snapshot {
+            agents,
+            requests,
+            notification_settings,
+        })
+    }
+
+    fn transcript(
+        &mut self,
+        id: &AgentId,
+        before: Option<TranscriptPosition>,
+    ) -> Result<TranscriptPage> {
+        self.rpc(|c| {
+            c.transcript(TranscriptParams {
+                id: id.clone(),
+                before,
+                limit: None,
+            })
+        })
+    }
+
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<()> {
+        self.rpc(|c| {
+            c.send(SendParams {
+                id: id.clone(),
+                text,
+                mode,
+                origin: None,
+            })
+        })
+        .map(drop)
+    }
+
+    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>> {
+        self.rpc(|c| c.interrupt(id)).map(|r| r.cleared)
+    }
+
+    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>> {
+        self.rpc(|c| c.dequeue(id)).map(|r| r.cleared)
+    }
+
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle> {
+        self.rpc(|c| {
+            c.stop(StopParams {
+                id: id.clone(),
+                mode,
+            })
+        })?;
+        self.rpc(|c| c.agent(id)).map(|r| r.row.lifecycle)
+    }
+
+    fn resume(&mut self, id: &AgentId) -> Result<()> {
+        self.rpc(|c| c.resume(id)).map(drop)
+    }
+
+    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
+        self.rpc(|c| {
+            c.respond(RespondParams {
+                request_id: id.clone(),
+                response,
+            })
+        })
+        .map(drop)
+    }
+
+    fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {
+        self.rpc(|c| c.commands(id))
+    }
+
+    fn compact(&mut self, id: &AgentId, instructions: Option<String>) -> Result<CompactResult> {
+        self.rpc(|c| {
+            c.compact(CompactParams {
+                id: id.clone(),
+                instructions,
+            })
+        })
+    }
+
+    fn configure(
+        &mut self,
+        id: &AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<ConfigureResult> {
+        self.rpc(|c| {
+            c.configure(ConfigureParams {
+                id: id.clone(),
+                model,
+                thinking,
+            })
+        })
+    }
+
+    fn models(&mut self, id: &AgentId) -> Result<ModelsResult> {
+        self.rpc(|c| c.models(id))
+    }
+
+    fn control(&mut self, id: &AgentId, action: AgentControl) -> Result<AgentControlResult> {
+        self.rpc(|c| {
+            c.control(AgentControlParams {
+                id: id.clone(),
+                action,
+            })
+        })
+    }
+
+    fn action(&mut self, action: demi_tui::HostAction) -> Result<Box<dyn demi_tui::ActionJob>> {
+        let demi_tui::HostAction::Attach(id) = action;
+        Ok(Box::new(attach::TuiAttach::new(self.paths.clone(), id)))
+    }
+
+    fn presence(&mut self, presence: TuiPresenceParams) -> Result<()> {
+        self.presence = Some(presence.clone());
+        self.rpc(|c| c.presence(presence)).map(drop)
+    }
+}

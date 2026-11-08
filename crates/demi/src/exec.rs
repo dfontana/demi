@@ -13,13 +13,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 
+use demi_protocol::attach::{
+    ATTACH_EXEC_EXIT_FLAG, ATTACH_EXEC_LOCK_FLAG, ATTACH_EXEC_SEPARATOR, ExitReceipt,
+};
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{SigHandler, Signal, signal};
 
 const SIGNALS: [Signal; 3] = [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGHUP];
 
 /// Exit code when another writer holds the lock or the arguments are bad.
-pub const REFUSED: i32 = 125;
+const REFUSED: i32 = 125;
 
 pub fn main(args: &[String]) -> i32 {
     match run(args) {
@@ -34,8 +37,8 @@ pub fn main(args: &[String]) -> i32 {
 fn run(args: &[String]) -> Result<i32, String> {
     let sep = args
         .iter()
-        .position(|a| a == "--")
-        .ok_or("missing -- argv")?;
+        .position(|a| a == ATTACH_EXEC_SEPARATOR)
+        .ok_or_else(|| format!("missing {ATTACH_EXEC_SEPARATOR} argv"))?;
     let opt = |k: &str| {
         args[..sep]
             .iter()
@@ -43,7 +46,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             .and_then(|i| args.get(i + 1))
             .ok_or(format!("missing {k}"))
     };
-    let (lock, exit) = (opt("--lock")?, opt("--exit")?);
+    let (lock, exit) = (opt(ATTACH_EXEC_LOCK_FLAG)?, opt(ATTACH_EXEC_EXIT_FLAG)?);
     let (program, rest) = args[sep + 1..].split_first().ok_or("empty argv")?;
     let file = OpenOptions::new()
         .write(true)
@@ -83,7 +86,9 @@ fn run(args: &[String]) -> Result<i32, String> {
             .signal()
             .and_then(|s| Signal::try_from(s).ok())
             .map(Signal::as_str);
-        let receipt = serde_json::json!({"code": status.code(), "signal": sig});
+        let receipt = ExitReceipt::new(status.code(), sig.map(str::to_owned));
+        let receipt =
+            serde_json::to_string(&receipt).map_err(|e| format!("exit receipt {exit}: {e}"))?;
         let tmp = format!("{exit}.tmp");
         std::fs::write(&tmp, format!("{receipt}\n"))
             .and_then(|()| std::fs::rename(&tmp, exit))
@@ -103,11 +108,13 @@ mod tests {
 
     fn args(dir: &std::path::Path, argv: &[&str]) -> Vec<String> {
         let mut a = vec![
-            "--lock".into(),
-            dir.join("shim.lock").to_string_lossy().into_owned(),
-            "--exit".into(),
+            ATTACH_EXEC_LOCK_FLAG.into(),
+            dir.join(demi_shim::paths::SHIM_LOCK)
+                .to_string_lossy()
+                .into_owned(),
+            ATTACH_EXEC_EXIT_FLAG.into(),
             dir.join("receipt").to_string_lossy().into_owned(),
-            "--".into(),
+            ATTACH_EXEC_SEPARATOR.into(),
         ];
         a.extend(argv.iter().map(|s| s.to_string()));
         a
@@ -130,11 +137,28 @@ mod tests {
         assert_eq!(main(&args(dir.path(), &["sh", "-c", "exit 3"])), 3);
         let held = OpenOptions::new()
             .write(true)
-            .open(dir.path().join("shim.lock"))
+            .open(dir.path().join(demi_shim::paths::SHIM_LOCK))
             .unwrap();
         let _held = Flock::lock(held, FlockArg::LockExclusiveNonblock).unwrap();
         std::fs::remove_file(dir.path().join("receipt")).unwrap();
+        assert_eq!(REFUSED, 125);
         assert_eq!(main(&args(dir.path(), &["true"])), REFUSED);
         assert!(!dir.path().join("receipt").exists());
+    }
+
+    #[test]
+    fn flags_after_the_separator_belong_to_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            main(&args(
+                dir.path(),
+                &["sh", "-c", "test \"$1\" = --lock", "child", "--lock"],
+            )),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("receipt")).unwrap(),
+            "{\"code\":0,\"signal\":null}\n"
+        );
     }
 }

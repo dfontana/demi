@@ -1,8 +1,12 @@
 // Generated from schema/demi-protocol.schema.json by demi-protocol's `ts`
 // module. Do not edit; regenerate with
-// `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol`.
+// `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.
 
 export const PROTOCOL_VERSION = 4;
+/** Wait default and ceiling, in milliseconds. */
+export const MAX_WAIT_MS = 120000;
+/** Result display cap, in UTF-8 bytes (not characters). */
+export const RESULT_TEXT_CAP = 16384;
 
 /** The first call on every connection. */
 export interface Hello {
@@ -194,7 +198,12 @@ export interface AgentRow {
   status: RunStatus;
   usage?: UsageSnapshot | null;
   openRequests: number;
-  subagentsRunning: number;
+  /**
+   * Compatibility subagent count; demid currently reports zero.
+   * Accept omission, but keep emitting zero for protocol-4 clients that
+   * require the field. Demi-managed children are represented by `parentId`.
+   */
+  subagentsRunning?: number;
   lastActivity?: LastActivity | null;
   diffstat?: Diffstat | null;
   /** The jj workspace name of the agent's Demi workspace (`demi-scout`). */
@@ -290,6 +299,10 @@ export interface ContextUsage {
   used?: number | null;
   window: number;
   percent?: number | null;
+  /**
+   * Optional auto-compaction threshold in tokens. Current adapters do not
+   * report it; retained so populated protocol payloads round-trip unchanged.
+   */
   autoCompactAt?: number | null;
 }
 
@@ -1379,8 +1392,8 @@ export interface CompactionSummaryChunk {
 
 /**
  * An open question from an agent. It goes to the agent's parent first and
- * appears in the owner's inbox at the same time; requests never expire on a
- * timer (owner).
+ * appears in the owner's inbox at the same time. Demi sets no timeout of its
+ * own; a harness-imposed dialog timeout can expire the request.
  */
 export interface InteractionRequest {
   id: RequestId;
@@ -1976,7 +1989,10 @@ export type ElicitationUrlMode = {
 export type CloseOutcome =
   | "answered"
   | "cancelled"
-  /** The harness process died with the dialog open (resume after a crash). */
+  /**
+   * The harness process died with the dialog open (resume after a crash),
+   * or the harness-imposed dialog timeout elapsed.
+   */
   | "expired";
 
 /**
@@ -2115,10 +2131,7 @@ export interface RpcError {
   message: string;
 }
 
-/**
- * Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe),
- * and result pushes to a bridge (DESIGN §5 Result delivery).
- */
+/** Server push after `events.subscribe`, or claims for a bridge. */
 export type Notification =
   | { method: "event"; params: EventEnvelope }
   /** An agent row changed (or appeared). */
@@ -2607,3 +2620,124 @@ export interface ModelInfo {
   reasoning: boolean;
   contextWindow?: number | null;
 }
+
+/** An empty parameter or success object (`{}`), never JSON null. */
+export interface Empty { [key: string]: never }
+
+/**
+ * `workspaces.forget` success. Nullable fields are always emitted, including
+ * when no edits or cache warning were found (protocol 4).
+ */
+export interface ForgetWorkspaceResult {
+  path: string;
+  directoryDeleted: boolean;
+  keptEdits?: KeptEdits | null;
+  cacheWarning?: string | null;
+}
+
+/** Served daemon methods (connection-scoped and ordinary). */
+export const method = {
+  HELLO: "hello",
+  TUI_PRESENCE: "tui.presence",
+  DAEMON_STATUS: "daemon.status",
+  DAEMON_SHUTDOWN: "daemon.shutdown",
+  DIRECTOR_ENSURE: "director.ensure",
+  DIRECTOR_NEW: "director.new",
+  AGENTS_LIST: "agents.list",
+  AGENTS_GET: "agents.get",
+  AGENTS_SPAWN: "agents.spawn",
+  AGENTS_SEND: "agents.send",
+  AGENTS_RESULT: "agents.result",
+  AGENTS_WAIT: "agents.wait",
+  AGENTS_COMMANDS: "agents.commands",
+  AGENTS_COMPACT: "agents.compact",
+  AGENTS_CONFIGURE: "agents.configure",
+  AGENTS_MODELS: "agents.models",
+  AGENTS_CONTROL: "agents.control",
+  AGENTS_INTERRUPT: "agents.interrupt",
+  AGENTS_DEQUEUE: "agents.dequeue",
+  AGENTS_STOP: "agents.stop",
+  AGENTS_REMOVE: "agents.remove",
+  AGENTS_RESUME: "agents.resume",
+  WORKSPACES_DIFF: "workspaces.diff",
+  WORKSPACES_FORGET: "workspaces.forget",
+  ATTACH_BEGIN: "attach.begin",
+  ATTACH_END: "attach.end",
+  ATTACH_RELEASE: "attach.release",
+  ATTACH_STATUS: "attach.status",
+  TRANSCRIPT_GET: "transcript.get",
+  EVENTS_SUBSCRIBE: "events.subscribe",
+  REQUESTS_LIST: "requests.list",
+  REQUESTS_RESPOND: "requests.respond",
+  REQUESTS_ACK: "requests.ack",
+  DELIVERIES_ACK: "deliveries.ack",
+  MCP_CATALOG: "mcp.catalog",
+} as const;
+
+/** Shared tolerant-reader types; result fields are not serialization-exact. */
+export interface Methods {
+  "hello": { params: Hello; result: DaemonInfo };
+  "tui.presence": { params: TuiPresenceParams; result: Empty };
+  "daemon.status": { params: Empty; result: DaemonStatus };
+  "daemon.shutdown": { params: Empty; result: Empty };
+  "director.ensure": { params: Empty; result: SpawnResult };
+  "director.new": { params: Empty; result: SpawnResult };
+  "agents.list": { params: Empty; result: AgentRow[] };
+  "agents.get": { params: IdParams; result: AgentDetail };
+  "agents.spawn": { params: SpawnSpec; result: SpawnResult };
+  "agents.send": { params: SendParams; result: Disposition };
+  "agents.result": { params: ResultParams; result: AgentResult | null };
+  "agents.wait": { params: WaitParams; result: WaitResult };
+  "agents.commands": { params: IdParams; result: AgentCommand[] };
+  "agents.compact": { params: CompactParams; result: CompactResult };
+  "agents.configure": { params: ConfigureParams; result: ConfigureResult };
+  "agents.models": { params: IdParams; result: ModelsResult };
+  "agents.control": { params: AgentControlParams; result: AgentControlResult };
+  "agents.interrupt": { params: IdParams; result: InterruptResult };
+  "agents.dequeue": { params: IdParams; result: InterruptResult };
+  "agents.stop": { params: StopParams; result: Empty };
+  "agents.remove": { params: RemoveParams; result: RemoveResult };
+  "agents.resume": { params: IdParams; result: Empty };
+  "workspaces.diff": { params: WorkspaceParams; result: string };
+  "workspaces.forget": { params: ForgetWorkspaceParams; result: ForgetWorkspaceResult };
+  "attach.begin": { params: AttachBeginParams; result: AttachResult };
+  "attach.end": { params: AttachEndParams; result: AttachStatus };
+  "attach.release": { params: IdParams; result: AttachStatus };
+  "attach.status": { params: IdParams; result: AttachStatus | null };
+  "transcript.get": { params: TranscriptParams; result: TranscriptPage };
+  "events.subscribe": { params: SubscribeParams; result: Empty };
+  "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
+  "requests.respond": { params: RespondParams; result: Empty };
+  "requests.ack": { params: RequestsAckParams; result: Empty };
+  "deliveries.ack": { params: DeliveryAckParams; result: Empty };
+  "mcp.catalog": { params: McpCatalogParams; result: McpCatalogEntry[] };
+}
+
+export type Method = keyof Methods;
+export type MethodParams<M extends Method> = Methods[M]["params"];
+export type MethodResult<M extends Method> = Methods[M]["result"];
+
+// A union of complete call tuples keeps method and params correlated,
+// even for explicit generics or union-valued method variables.
+export type CallParams<M extends Method> = {} extends MethodParams<M>
+  ? [params?: MethodParams<M>] : [params: MethodParams<M>];
+export type IsolatedCallParams<M extends Method> = {} extends MethodParams<M>
+  ? [params?: MethodParams<M>, signal?: AbortSignal]
+  : [params: MethodParams<M>, signal?: AbortSignal];
+export type CallArgs = {
+  [M in Method]: [method: M, ...params: CallParams<M>]
+}[Method];
+export type IsolatedCallArgs = {
+  [M in Method]: [method: M, ...params: IsolatedCallParams<M>]
+}[Method];
+
+/** Notification discriminants from the Rust Notification union. */
+export const notification = {
+  EVENT: "event",
+  ROW: "row",
+  ROW_REMOVED: "row_removed",
+  RESYNC: "resync",
+  LAGGED: "lagged",
+  DELIVERIES_CLAIM: "deliveries.claim",
+  REQUESTS_CLAIM: "requests.claim",
+} as const;

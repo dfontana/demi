@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,15 +15,19 @@ use std::time::{Duration, Instant};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
-use demi_protocol::daemon::{ClientKind, DesktopEnvironment, NotificationSettings, RpcError};
+use demi_protocol::daemon::{
+    ClientKind, DaemonInfo, DesktopEnvironment, Hello, NotificationSettings, RpcError, method,
+};
 use demi_protocol::ids::AgentId;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 
-const START_WAIT: Duration = Duration::from_secs(10);
+mod api;
+
+pub(super) const START_WAIT: Duration = Duration::from_secs(10);
 const START_LOCK_WAIT: Duration = Duration::from_secs(10);
-const START_POLL: Duration = Duration::from_millis(20);
+pub(super) const START_POLL: Duration = Duration::from_millis(20);
 const CHILD_CLEANUP_WAIT: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Overrides the ordinary call deadline in milliseconds (tests, diagnosis).
@@ -36,12 +41,60 @@ const LONG_REPLIES: &[(&str, Duration)] = &[
     // commits the lease intent before waiting, and a repeated attach.begin
     // returns that lease or reports the handoff in progress, so an expired
     // wait leaves the intent in place and never starts a second writer.
-    ("attach.begin", Duration::from_secs(24 * 60 * 60)),
+    (method::ATTACH_BEGIN, Duration::from_secs(24 * 60 * 60)),
     // Pi compaction is a model call over the whole session; a long session
     // can take minutes.
-    ("agents.compact", Duration::from_secs(10 * 60)),
+    (method::AGENTS_COMPACT, Duration::from_secs(10 * 60)),
 ];
 const TIMEOUT_PREFIX: &str = "demid RPC timeout";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CallError {
+    code: Option<i64>,
+    message: String,
+}
+
+impl CallError {
+    pub(super) fn message(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn rpc(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn code(&self) -> Option<i64> {
+        self.code
+    }
+
+    pub(super) fn message_text(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for CallError {
+    fn from(message: String) -> Self {
+        Self::message(message)
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(message: &str) -> Self {
+        Self::message(message)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RpcTimeouts {
@@ -73,7 +126,7 @@ impl Default for RpcTimeouts {
     }
 }
 
-pub struct Client {
+pub(super) struct Client {
     r: UnixStream,
     w: UnixStream,
     read_buf: Vec<u8>,
@@ -104,20 +157,27 @@ impl Client {
     }
 
     /// Connects to a running daemon without starting one or saying hello.
-    pub fn raw(paths: &Paths) -> Result<Client> {
+    pub(super) fn raw(paths: &Paths) -> Result<Client> {
         Self::open(paths).map_err(|_| "demid is not running".to_owned())
+    }
+
+    /// Connects and says hello without starting a daemon.
+    pub(super) fn connect_existing(paths: &Paths) -> Result<Client> {
+        let mut c = Self::raw(paths)?;
+        c.hello(paths)?;
+        Ok(c)
     }
 
     /// Connects and says hello, starting the daemon first if none is
     /// running. Concurrent clients serialize on `start.lock`, so at most
     /// one starts a daemon; the daemon itself holds `demid.lock`.
-    pub fn connect(paths: &Paths) -> Result<Client> {
+    pub(super) fn connect(paths: &Paths) -> Result<Client> {
         Self::connect_as(paths, ClientKind::Cli)
     }
 
     /// TUI connection: reports its session environment and receives the
     /// daemon's configured notification preferences.
-    pub fn connect_tui(paths: &Paths) -> Result<Client> {
+    pub(super) fn connect_tui(paths: &Paths) -> Result<Client> {
         Self::connect_as(paths, ClientKind::Tui)
     }
 
@@ -130,67 +190,50 @@ impl Client {
         Ok(c)
     }
 
-    pub(crate) fn notification_settings(&self) -> NotificationSettings {
+    pub(super) fn notification_settings(&self) -> NotificationSettings {
         self.notification_settings
     }
 
-    pub(crate) fn hello(&mut self, paths: &Paths) -> Result<()> {
+    fn hello(&mut self, paths: &Paths) -> Result<()> {
         self.hello_as(paths, ClientKind::Cli)
     }
 
     fn hello_as(&mut self, paths: &Paths, kind: ClientKind) -> Result<()> {
-        let mut hello = json!({"client": kind, "protocolVersion": PROTOCOL_VERSION});
-        if kind == ClientKind::Tui {
-            hello["desktopEnvironment"] = serde_json::to_value(DesktopEnvironment {
+        let hello = Hello {
+            client: kind,
+            protocol_version: PROTOCOL_VERSION,
+            desktop_environment: (kind == ClientKind::Tui).then(|| DesktopEnvironment {
                 dbus_session_bus_address: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
                 display: std::env::var("DISPLAY").ok(),
                 wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
                 xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
-            })
-            .expect("desktop environment serializes");
-        }
-        if std::env::var_os("DEMI_SOCKET").as_deref() == Some(paths.socket().as_os_str())
-            && let Some(agent_id) = std::env::var("DEMI_AGENT_ID")
-                .ok()
-                .filter(|id| !id.trim().is_empty())
-        {
-            hello["agentId"] = json!(agent_id);
-        }
-        let info = self.call("hello", hello).map_err(|e| {
-            if e.contains("protocol") {
-                format!("{e}\n(the running daemon is a different version)")
-            } else {
-                e
-            }
-        })?;
-        self.notification_settings = info
-            .get("notificationSettings")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+            }),
+            agent_id: (std::env::var_os("DEMI_SOCKET").as_deref()
+                == Some(paths.socket().as_os_str()))
+            .then(|| std::env::var("DEMI_AGENT_ID").ok())
+            .flatten()
+            .filter(|id| !id.trim().is_empty())
+            .map(AgentId),
+        };
+        let info: DaemonInfo = self
+            .request_with_error(method::HELLO, &hello, "decode hello")
+            .map_err(|error| {
+                let message = error.to_string();
+                if error.code() == Some(RpcError::VERSION) {
+                    format!("{message}\n(the running daemon is a different version)")
+                } else {
+                    message
+                }
+            })?;
+        self.notification_settings = info.notification_settings;
         Ok(())
     }
 
-    /// Whether `error` came from this client's transport deadline rather
-    /// than from the daemon. The connection that timed out is closed and the
-    /// request was not retried, so a mutating call's outcome is unknown.
-    pub fn is_timeout(error: &str) -> bool {
-        error.starts_with(TIMEOUT_PREFIX)
-    }
-
-    /// The reply may take up to a day (see [`LONG_REPLIES`]). A timeout
-    /// closes the connection without retrying; the intent stays with the
-    /// daemon, and a later attach.begin reuses that lease instead of starting
-    /// another writer.
-    pub fn attach_begin(&mut self, id: &AgentId, force: bool) -> Result<Value> {
-        self.call("attach.begin", json!({"id": id, "force": force}))
-    }
-
-    pub fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> Result<Value> {
-        self.call("attach.end", json!({"id": id, "leaseId": lease_id}))
-    }
-
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, CallError> {
         let (send, reply) = (self.timeouts.call, self.timeouts.reply(method));
         self.call_with_timeout(method, params, send, reply)
     }
@@ -201,7 +244,7 @@ impl Client {
         params: Value,
         send_timeout: Duration,
         reply_timeout: Duration,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, CallError> {
         if self.poisoned {
             return Err("demid connection is unusable after a transport failure".into());
         }
@@ -218,7 +261,9 @@ impl Client {
         let mut bytes = serde_json::to_vec(&req).map_err(ctx("encode request"))?;
         bytes.push(b'\n');
         if let Err(error) = write_until(&mut self.w, &bytes, deadline) {
-            return Err(self.transport_error("sending", method, send_timeout, error));
+            return Err(self
+                .transport_error("sending", method, send_timeout, error)
+                .into());
         }
         let deadline = started + reply_timeout;
 
@@ -230,14 +275,16 @@ impl Client {
                     return Err("demid closed the connection".into());
                 }
                 Err(error) => {
-                    return Err(self.transport_error("awaiting", method, reply_timeout, error));
+                    return Err(self
+                        .transport_error("awaiting", method, reply_timeout, error)
+                        .into());
                 }
             };
             let v: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(error) => {
                     self.close();
-                    return Err(format!("bad reply: {error}"));
+                    return Err(CallError::message(format!("bad reply: {error}")));
                 }
             };
             if v.get("id").is_none() {
@@ -249,7 +296,7 @@ impl Client {
             }
             if let Some(e) = v.get("error") {
                 let e: RpcError = serde_json::from_value(e.clone()).map_err(ctx("bad error"))?;
-                return Err(e.message);
+                return Err(CallError::rpc(e.code, e.message));
             }
             return Ok(v["result"].clone());
         }
@@ -257,7 +304,7 @@ impl Client {
 
     /// The next notification after `events.subscribe`, waiting as long as it
     /// takes. An error means the connection is gone.
-    pub fn notification(&mut self) -> Result<Value> {
+    pub(super) fn notification(&mut self) -> Result<Value> {
         if let Some(v) = self.notes.pop_front() {
             return Ok(v);
         }
@@ -384,6 +431,21 @@ enum StartLock {
     Acquired(Flock<File>),
 }
 
+trait ClientPaths {
+    fn start_lock(&self) -> PathBuf;
+    fn daemon_log(&self) -> PathBuf;
+}
+
+impl ClientPaths for Paths {
+    fn start_lock(&self) -> PathBuf {
+        self.runtime.join("start.lock")
+    }
+
+    fn daemon_log(&self) -> PathBuf {
+        self.state.join("demid.log")
+    }
+}
+
 fn start(paths: &Paths) -> Result<Client> {
     demi_shim::private_dir(&paths.runtime)?;
     let f = OpenOptions::new()
@@ -391,7 +453,7 @@ fn start(paths: &Paths) -> Result<Client> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(paths.runtime.join("start.lock"))
+        .open(paths.start_lock())
         .map_err(ctx("start.lock"))?;
     let _lock = match acquire_start_lock(paths, f, START_LOCK_WAIT)? {
         StartLock::Connected(client) => return Ok(client),
@@ -403,7 +465,7 @@ fn start(paths: &Paths) -> Result<Client> {
         return Ok(c);
     }
     fs::create_dir_all(&paths.state).map_err(ctx("state dir"))?;
-    let log_path = paths.state.join("demid.log");
+    let log_path = paths.daemon_log();
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -480,7 +542,7 @@ fn wait_for_daemon(
         // binding its socket. Let that daemon finish instead of reporting the
         // startup child's expected "already running" exit as a failure.
         if let Some(status) = child_status
-            && !daemon_lock_held(paths)
+            && daemon_lock(paths) != DaemonLock::Held
         {
             if let Ok(client) = Client::open(paths) {
                 return Ok(client);
@@ -509,14 +571,33 @@ fn wait_for_daemon(
     ))
 }
 
-fn daemon_lock_held(paths: &Paths) -> bool {
+/// One probe, with the existing caller-specific error policies preserved:
+/// startup waits only for proven contention; shutdown also waits when flock
+/// failed unexpectedly, so it never claims that such a daemon has stopped.
+/// An unopenable lock file has always counted as unheld in both callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DaemonLock {
+    Unheld,
+    Held,
+    Unknown,
+}
+
+pub(super) fn daemon_lock(paths: &Paths) -> DaemonLock {
     let Ok(file) = OpenOptions::new().write(true).open(paths.lock()) else {
-        return false;
+        return DaemonLock::Unheld;
     };
-    matches!(
-        Flock::lock(file, FlockArg::LockExclusiveNonblock),
-        Err((_, error)) if error == Errno::EWOULDBLOCK
-    )
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(_) => DaemonLock::Unheld,
+        Err((_, error)) => lock_error(error),
+    }
+}
+
+fn lock_error(error: Errno) -> DaemonLock {
+    if error == Errno::EWOULDBLOCK {
+        DaemonLock::Held
+    } else {
+        DaemonLock::Unknown
+    }
 }
 
 fn stop_child(child: &mut Child) {
@@ -584,6 +665,121 @@ mod tests {
     }
 
     #[test]
+    fn startup_paths_keep_the_existing_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        assert_eq!(paths.start_lock(), tmp.path().join("runtime/start.lock"));
+        assert_eq!(paths.daemon_log(), tmp.path().join("state/demid.log"));
+    }
+
+    #[test]
+    fn daemon_lock_probe_distinguishes_contention_from_unknown_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        assert_eq!(daemon_lock(&paths), DaemonLock::Unheld);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let file = File::create(paths.lock()).unwrap();
+        assert_eq!(daemon_lock(&paths), DaemonLock::Unheld);
+        let lock = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
+        assert_eq!(daemon_lock(&paths), DaemonLock::Held);
+        drop(lock);
+        assert_eq!(daemon_lock(&paths), DaemonLock::Unheld);
+        assert_eq!(lock_error(Errno::EWOULDBLOCK), DaemonLock::Held);
+        for error in [Errno::EIO, Errno::EINTR, Errno::EBADF, Errno::EOPNOTSUPP] {
+            let probe = lock_error(error);
+            assert_eq!(probe, DaemonLock::Unknown);
+            assert!(
+                probe != DaemonLock::Held,
+                "startup does not wait on {error}"
+            );
+            assert!(
+                probe != DaemonLock::Unheld,
+                "shutdown still waits on {error}"
+            );
+        }
+        fs::remove_file(paths.lock()).unwrap();
+        fs::create_dir(paths.lock()).unwrap();
+        assert_eq!(
+            daemon_lock(&paths),
+            DaemonLock::Unheld,
+            "open errors retain existing policy"
+        );
+    }
+
+    #[test]
+    fn connect_existing_does_not_start_a_missing_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        let error = match Client::connect_existing(&paths) {
+            Ok(_) => panic!("unexpected daemon connection"),
+            Err(error) => error,
+        };
+        assert_eq!(error, "demid is not running");
+        assert!(!paths.runtime.exists(), "must not create startup files");
+    }
+
+    #[test]
+    fn connect_existing_says_cli_hello() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request: Value =
+                serde_json::from_slice(&read_request(&mut stream).unwrap()).unwrap();
+            assert_eq!(request["method"], "hello");
+            assert_eq!(request["params"]["client"], "cli");
+            assert_eq!(request["params"]["protocolVersion"], PROTOCOL_VERSION);
+            let response = json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "result": {"daemonVersion": "test", "protocolVersion": PROTOCOL_VERSION,
+                    "notificationSettings": {"desktop": false, "bell": false}}
+            });
+            writeln!(stream, "{response}").unwrap();
+        });
+        let client = Client::connect_existing(&paths).unwrap();
+        assert_eq!(
+            client.notification_settings(),
+            NotificationSettings {
+                desktop: false,
+                bell: false
+            }
+        );
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn hello_uses_the_version_error_code_instead_of_message_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request: Value =
+                serde_json::from_slice(&read_request(&mut stream).unwrap()).unwrap();
+            let response = json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "error": {"code": RpcError::VERSION, "message": "version mismatch"}
+            });
+            writeln!(stream, "{response}").unwrap();
+        });
+        let error = match Client::connect_existing(&paths) {
+            Ok(_) => panic!("version mismatch was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "version mismatch\n(the running daemon is a different version)"
+        );
+        daemon.join().unwrap();
+    }
+
+    #[test]
     fn no_hello_reply_times_out_and_closes_the_partial_connection() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = paths(&tmp);
@@ -614,7 +810,7 @@ mod tests {
         let began = Instant::now();
         let error = client.hello(&paths).unwrap_err();
         let elapsed = began.elapsed();
-        assert!(Client::is_timeout(&error), "{error}");
+        assert!(error.starts_with(TIMEOUT_PREFIX), "{error}");
         assert!(error.contains("awaiting hello"), "{error}");
         assert!(error.contains("outcome may be unknown"), "{error}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
@@ -623,6 +819,7 @@ mod tests {
             client
                 .call("daemon.status", json!({}))
                 .unwrap_err()
+                .to_string()
                 .contains("unusable")
         );
         let request = request_seen_rx.recv().unwrap();
@@ -673,9 +870,12 @@ mod tests {
         assert_eq!(timeouts.reply("agents.list"), TEST_TIMEOUT);
         let mut client = Client::from_stream(client_stream, timeouts).unwrap();
         let result = client
-            .call("agents.compact", json!({"id": "agent"}))
+            .compact(demi_protocol::control::CompactParams {
+                id: AgentId::from("agent"),
+                instructions: None,
+            })
             .unwrap();
-        assert_eq!(result["tokensBefore"], 9);
+        assert_eq!(result.tokens_before, Some(9));
         assert!(!client.poisoned);
         daemon.join().unwrap();
     }
@@ -710,8 +910,9 @@ mod tests {
         });
         let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
         let error = client.call("agents.stop", json!({})).unwrap_err();
-        assert_eq!(error, "agent is stopping");
-        assert!(!Client::is_timeout(&error));
+        assert_eq!(error.code(), Some(-32000));
+        assert_eq!(error.to_string(), "agent is stopping");
+        assert!(!error.to_string().starts_with(TIMEOUT_PREFIX));
         assert!(!client.poisoned);
         assert_eq!(client.call("agents.list", json!({})).unwrap()["ok"], true);
         daemon.join().unwrap();
@@ -742,7 +943,7 @@ mod tests {
         let error = client
             .attach_begin(&AgentId::from("agent"), false)
             .unwrap_err();
-        assert!(Client::is_timeout(&error), "{error}");
+        assert!(error.starts_with(TIMEOUT_PREFIX), "{error}");
         assert!(error.contains("awaiting attach.begin"), "{error}");
         assert!(error.contains("not retried"), "{error}");
         assert!(began.elapsed() < Duration::from_secs(2));
@@ -761,15 +962,16 @@ mod tests {
             .call("large", json!({"payload": payload}))
             .unwrap_err();
         let elapsed = began.elapsed();
-        assert!(error.contains("RPC timeout"), "{error}");
-        assert!(error.contains("sending large"), "{error}");
-        assert!(Client::is_timeout(&error), "{error}");
+        assert!(error.to_string().contains("RPC timeout"), "{error}");
+        assert!(error.to_string().contains("sending large"), "{error}");
+        assert!(error.to_string().starts_with(TIMEOUT_PREFIX), "{error}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(client.poisoned);
         assert!(
             client
                 .call("large", json!({}))
                 .unwrap_err()
+                .to_string()
                 .contains("unusable")
         );
     }

@@ -2,11 +2,13 @@
 //! read its logs, and tell whether it is alive.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use demi_protocol::attach::ExitReceipt;
 use demi_protocol::ids::Timestamp;
+use demi_shim::ShimRequest;
 use nix::fcntl::{Flock, FlockArg};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -67,26 +69,77 @@ pub fn parse_record(line: &[u8]) -> Option<Record> {
     })
 }
 
-/// Every whole record after `after` in a launch's log file (a torn tail is
-/// skipped).
-pub fn read_log(path: &Path, after: u64) -> Result<Vec<Record>> {
-    let Ok(f) = File::open(path) else {
-        return Ok(Vec::new());
-    };
-    let mut r = BufReader::new(f);
-    let (mut out, mut buf) = (Vec::new(), Vec::new());
-    loop {
-        buf.clear();
-        let n = r.read_until(b'\n', &mut buf).map_err(ctx("read log"))?;
-        if n == 0 || buf.pop() != Some(b'\n') {
-            return Ok(out);
+/// Iterates whole, well-formed records from a log file in file order.
+/// Malformed records and an unterminated tail are skipped. Opening failures
+/// are returned immediately; later read failures are yielded by the iterator.
+pub fn records(path: &Path) -> io::Result<impl Iterator<Item = io::Result<Record>>> {
+    Ok(RecordIter {
+        reader: BufReader::new(File::open(path)?),
+        buf: Vec::new(),
+        done: false,
+    })
+}
+
+struct RecordIter {
+    reader: BufReader<File>,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl Iterator for RecordIter {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
         }
-        if let Some(rec) = parse_record(&buf)
-            && rec.seq > after
-        {
-            out.push(rec);
+        loop {
+            self.buf.clear();
+            match self.reader.read_until(b'\n', &mut self.buf) {
+                Ok(0) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(_) => {
+                    if self.buf.pop() != Some(b'\n') {
+                        self.done = true;
+                        return None;
+                    }
+                    if let Some(record) = parse_record(&self.buf) {
+                        return Some(Ok(record));
+                    }
+                }
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            }
         }
     }
+}
+
+/// Every whole record after `after` in a launch's log file (a torn tail is
+/// skipped). Any file-open error continues to mean an empty log here.
+pub fn read_log(path: &Path, after: u64) -> Result<Vec<Record>> {
+    let Ok(records) = records(path) else {
+        return Ok(Vec::new());
+    };
+    let mut selected = Vec::new();
+    for record in records {
+        let record = record.map_err(ctx("read log"))?;
+        if record.seq > after {
+            selected.push(record);
+        }
+    }
+    Ok(selected)
+}
+
+/// Read a receipt, ignoring read and decode errors. Callers decide whether
+/// existence or successful decoding matters for lifecycle classification.
+pub(crate) fn read_exit(path: &Path) -> Option<ExitReceipt> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<ExitReceipt>(&text).ok())
 }
 
 /// Whether a live shim holds the agent's lock. The shim keeps the lock for
@@ -94,7 +147,7 @@ pub fn read_log(path: &Path, after: u64) -> Result<Vec<Record>> {
 pub fn alive(agent_dir: &Path) -> bool {
     let Ok(f) = OpenOptions::new()
         .write(true)
-        .open(agent_dir.join("shim.lock"))
+        .open(agent_dir.join(demi_shim::paths::SHIM_LOCK))
     else {
         return false;
     };
@@ -222,8 +275,8 @@ impl ShimConn {
         Ok(ShimConn { w, rx })
     }
 
-    pub async fn request(&mut self, v: Value) -> Result<()> {
-        let mut line = v.to_string();
+    pub async fn request(&mut self, request: ShimRequest) -> Result<()> {
+        let mut line = serde_json::to_string(&request).map_err(ctx("shim request"))?;
         line.push('\n');
         self.w
             .write_all(line.as_bytes())
@@ -239,6 +292,43 @@ impl ShimConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_exit_receipts_without_tightening_their_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exit.7.json");
+        assert!(!path.exists());
+        assert!(read_exit(&path).is_none());
+        for bytes in [&b"{torn"[..], b"{\"code\":0} trailing", b"\xff"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(path.exists());
+            assert!(read_exit(&path).is_none());
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(path.exists());
+        assert!(
+            read_exit(&path).is_none(),
+            "an existing but unreadable receipt"
+        );
+        std::fs::remove_dir(&path).unwrap();
+
+        for wire in [
+            r#"{"code":0,"extra":"kept"}"#,
+            r#"{"code":"legacy","signal":7}"#,
+            r#"{"error":"legacy failure"}"#,
+            "null",
+            "[1,\"legacy\"]",
+            "\"legacy\"",
+        ] {
+            std::fs::write(&path, wire).unwrap();
+            let receipt = read_exit(&path).unwrap();
+            assert_eq!(
+                receipt.to_value(),
+                serde_json::from_str::<Value>(wire).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn parses_records_in_both_directions() {
@@ -267,15 +357,49 @@ mod tests {
     }
 
     #[test]
-    fn reads_whole_records_and_skips_a_torn_tail() {
+    fn reads_whole_records_and_skips_malformed_and_torn_records() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("events.1.log");
-        std::fs::write(&p, "1\to\t1\ta\n2\ti\t2\tb\n3\to\t3\ttor").unwrap();
+        let p = dir.path().join(demi_shim::paths::events_log(1));
+        std::fs::write(
+            &p,
+            "3\to\t3\tc\nmalformed\n2\ti\t2\tb\n1\to\t1\ta\n4\to\t4\ttor",
+        )
+        .unwrap();
         let recs = read_log(&p, 0).unwrap();
-        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            recs.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
         assert_eq!(recs[1].dir, Dir::In);
-        assert_eq!(read_log(&p, 1).unwrap(), recs[1..]);
-        assert!(read_log(&dir.path().join("missing"), 0).unwrap().is_empty());
+        assert_eq!(
+            read_log(&p, 1).unwrap(),
+            vec![recs[0].clone(), recs[1].clone()]
+        );
+        assert_eq!(read_log(&p, 2).unwrap(), vec![recs[0].clone()]);
+
+        let missing = dir.path().join("missing");
+        let error = match records(&missing) {
+            Err(error) => error,
+            Ok(_) => panic!("missing log unexpectedly opened"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(read_log(&missing, 0).unwrap().is_empty());
         assert!(!alive(dir.path()), "no lock file: dead");
+    }
+
+    #[test]
+    fn preserves_open_and_read_error_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = std::path::Path::new("\0");
+        assert!(records(invalid).is_err());
+        assert!(read_log(invalid, 0).unwrap().is_empty());
+
+        let mut directory_records = records(dir.path()).unwrap();
+        assert!(directory_records.next().unwrap().is_err());
+        assert!(
+            read_log(dir.path(), 0)
+                .unwrap_err()
+                .starts_with("read log: ")
+        );
     }
 }

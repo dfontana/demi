@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Development-only schema and TypeScript generators; production needs only wire types.
+codegen = []
+
+[[test]]
+name = "codegen"
+required-features = ["codegen"]
+
 [dependencies]
 agent-client-protocol-schema.workspace = true
 schemars.workspace = true

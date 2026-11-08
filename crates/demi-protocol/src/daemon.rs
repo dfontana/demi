@@ -14,6 +14,13 @@ use crate::ids::{AgentId, Cursor, RequestId};
 use crate::interaction::{InteractionRequest, InteractionResponse, RequestsClaim};
 use crate::meta::Origin;
 
+pub mod method;
+
+/// An empty parameter or success object (`{}`), never JSON null.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
@@ -114,7 +121,6 @@ pub struct RpcError {
 
 impl RpcError {
     pub const PARSE: i64 = -32700;
-    pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     /// The call was valid but the daemon refused it (unknown agent, wrong
@@ -122,6 +128,14 @@ impl RpcError {
     pub const REFUSED: i64 = 1;
     /// `hello` was missing or the protocol versions differ.
     pub const VERSION: i64 = 2;
+    /// `attach.release` found no active lease to cancel.
+    pub const ATTACH_NO_ACTIVE_LEASE: i64 = 3;
+    /// The attach handoff has settled and can no longer be cancelled.
+    pub const ATTACH_TOO_LATE: i64 = 4;
+    /// A harness still owns the session lock, so release cannot proceed.
+    pub const ATTACH_SESSION_LOCKED: i64 = 5;
+    /// The zmx session still exists, so release cannot proceed.
+    pub const ATTACH_ZMX_SESSION_LIVE: i64 = 6;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         RpcError {
@@ -141,31 +155,41 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
-/// Server push after `events.subscribe` (DESIGN §5 Snapshot then subscribe),
-/// and result pushes to a bridge (DESIGN §5 Result delivery).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "method", content = "params", rename_all = "snake_case")]
-pub enum Notification {
-    Event(EventEnvelope),
+macro_rules! notifications {
+    ($($(#[$doc:meta])* $constant:ident: $wire:literal => $variant:ident $(($payload:ty))?),* $(,)?) => {
+        /// Server push after `events.subscribe`, or claims for a bridge.
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[serde(tag = "method", content = "params")]
+        pub enum Notification {
+            $($(#[$doc])* #[serde(rename = $wire)] $variant $(($payload))?,)*
+        }
+        /// Wire names from the same declarations as the notification union.
+        pub mod notification {
+            $(pub const $constant: &str = $wire;)*
+            pub const ALL: &[&str] = &[$($constant,)*];
+        }
+    };
+}
+
+notifications! {
+    EVENT: "event" => Event(EventEnvelope),
     /// An agent row changed (or appeared).
-    Row(AgentRow),
+    ROW: "row" => Row(AgentRow),
     /// The agent was removed.
-    RowRemoved(IdParams),
+    ROW_REMOVED: "row_removed" => RowRemoved(IdParams),
     /// This agent's events after the `since` cursor no longer exist (logs
     /// pruned): fetch `transcript.get` again. Later events still follow.
-    Resync(IdParams),
+    RESYNC: "resync" => Resync(IdParams),
     /// The subscriber fell too far behind and this subscription ended:
     /// subscribe again `since` the last cursor seen.
-    Lagged,
+    LAGGED: "lagged" => Lagged,
     /// Results for the bridge's own agent (M2-05), pushed only on a
     /// connection whose `hello` was `bridge` with that `agentId`. The bridge
     /// injects them into its Pi session, then calls `deliveries.ack`.
-    #[serde(rename = "deliveries.claim")]
-    DeliveriesClaim(DeliveriesClaim),
+    DELIVERIES_CLAIM: "deliveries.claim" => DeliveriesClaim(DeliveriesClaim),
     /// Open descendant requests for an attached parent's bridge (M2-07).
     /// The bridge acknowledges only after Pi processes the custom message.
-    #[serde(rename = "requests.claim")]
-    RequestsClaim(RequestsClaim),
+    REQUESTS_CLAIM: "requests.claim" => RequestsClaim(RequestsClaim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -222,7 +246,7 @@ pub struct RequestsListParams {
     pub agent_id: Option<AgentId>,
     /// With `agentId`, also its descendants' requests (a director's or
     /// parent's `inbox`, M2-07).
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub subtree: bool,
 }
 
