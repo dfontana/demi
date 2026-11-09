@@ -7,7 +7,8 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -136,6 +137,10 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<AgentControlResult>>,
     },
 }
+
+#[cfg(test)]
+#[path = "agent_push_tests.rs"]
+mod push_tests;
 
 /// How the actor begins.
 pub enum Boot {
@@ -342,12 +347,29 @@ mod ring_tests {
 pub struct Handle {
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub ring: Arc<Mutex<Ring>>,
+    notification_busy: Arc<AtomicBool>,
+    notification_restored: Arc<AtomicBool>,
+}
+
+impl Handle {
+    pub(crate) fn notification_busy(&self) -> bool {
+        self.notification_busy.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn notification_restored(&self) -> bool {
+        self.notification_restored.load(Ordering::Relaxed)
+    }
 }
 
 pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let ring = Arc::new(Mutex::new(Ring::default()));
+    let notification_busy = Arc::new(AtomicBool::new(true));
+    let notification_restored = Arc::new(AtomicBool::new(matches!(&boot, Boot::Launch(_))));
     let actor = Actor {
+        notification_busy: notification_busy.clone(),
+        notification_restored: notification_restored.clone(),
+        notification_prompts: HashSet::new(),
         d,
         id,
         launch: 0,
@@ -383,7 +405,12 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         commands: None,
     };
     tokio::spawn(actor.run(rx, boot));
-    Handle { tx, ring }
+    Handle {
+        tx,
+        ring,
+        notification_busy,
+        notification_restored,
+    }
 }
 
 /// A queue clear in flight: its caller, and whether other agents' messages
@@ -419,6 +446,12 @@ impl Stopping {
 }
 
 struct Actor {
+    notification_busy: Arc<AtomicBool>,
+    notification_restored: Arc<AtomicBool>,
+    // A started receipt may precede agent_start while the public row is Idle
+    // (Q46). Keep only notification intent until a run event/settlement, or a
+    // handled/refused receipt; never change admission or public run status.
+    notification_prompts: HashSet<String>,
     delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
     d: Arc<Daemon>,
     id: AgentId,
@@ -636,6 +669,9 @@ impl Actor {
             // Until the replay of a live launch has caught up, the codec's
             // state is partial: commands wait, and so do dialog timers.
             let caught_up = self.caught_up();
+            if caught_up && !self.notification_restored.swap(true, Ordering::Relaxed) {
+                self.d.push.check(&self.d, std::time::Instant::now());
+            }
             if caught_up
                 && std::mem::take(&mut self.probe_state)
                 && self.conn.is_some()
@@ -649,12 +685,36 @@ impl Actor {
                 .and_then(|c| c.next_deadline())
                 .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
+            // Push must not confuse the prompt receipt -> agent_start gap
+            // (or a queued command) with an idle director/tree. This is only
+            // telemetry; it never changes lifecycle, admission or the codec.
+            self.notification_busy.store(
+                !caught_up
+                    || !rx.is_empty()
+                    || self.stopping.is_some()
+                    || !self.pending.is_empty()
+                    || self.awaiting_input
+                    || self.awaiting_hydrate
+                    || !self.delivery_receipts.is_empty()
+                    || !self.answer_receipts.is_empty()
+                    || !self.pending_controls.is_empty()
+                    || !self.notification_prompts.is_empty()
+                    || (self.codec.is_some() && self.conn.is_none())
+                    || self.codec.as_ref().is_some_and(|codec| codec.is_busy()),
+                Ordering::Relaxed,
+            );
             tokio::select! {
                 cmd = rx.recv(), if caught_up => match cmd {
-                    Some(c) => self.command(c).await,
+                    Some(c) => {
+                        self.notification_busy.store(true, Ordering::Relaxed);
+                        self.command(c).await;
+                    },
                     None => break,
                 },
-                msg = next_msg(&mut self.conn) => self.shim_msg(msg).await,
+                msg = next_msg(&mut self.conn) => {
+                    self.notification_busy.store(true, Ordering::Relaxed);
+                    self.shim_msg(msg).await;
+                },
                 () = sleep_until(deadline.map(instant_of)) => {
                     // Expiry must have a place in the log, so a replay
                     // expires the dialog at the same point: ask for a tick.
@@ -1918,6 +1978,7 @@ impl Actor {
         .await;
         match ready {
             Ok((id, line)) => {
+                self.notification_prompts.insert(id.clone());
                 self.delivery_receipts.insert(id.clone(), reply);
                 self.awaiting_input = true;
                 if !self
@@ -1925,6 +1986,7 @@ impl Actor {
                     .await
                 {
                     self.delivery_receipts.remove(&id);
+                    self.notification_prompts.remove(&id);
                 }
             }
             Err(e) => {
@@ -1943,6 +2005,8 @@ impl Actor {
         };
         let encoded = codec.encode(&cmd)?;
         if matches!(cmd, AgentCommand::Send { .. }) {
+            self.notification_prompts
+                .extend(encoded.response_ids.iter().cloned());
             self.awaiting_input = true;
         }
         for line in encoded.lines {
@@ -1950,6 +2014,9 @@ impl Actor {
                 .req(json!({"op": "write", "line": line}), tag.clone())
                 .await
             {
+                for id in &encoded.response_ids {
+                    self.notification_prompts.remove(id);
+                }
                 return Err("the shim connection failed".into());
             }
         }
@@ -1976,12 +2043,14 @@ impl Actor {
             return Err(error);
         };
         if matches!(cmd, AgentCommand::Send { .. }) {
+            self.notification_prompts.insert(request_id.clone());
             self.awaiting_input = true;
         }
         self.pending_controls.insert(request_id.clone(), pending);
         for line in encoded.lines {
             if !self.req(json!({"op": "write", "line": line}), None).await {
                 let error = "the shim connection failed".to_owned();
+                self.notification_prompts.remove(&request_id);
                 if let Some(pending) = self.pending_controls.remove(&request_id) {
                     fail_control(pending, error.clone());
                 }
@@ -2558,6 +2627,7 @@ impl Actor {
                             }
                             let _ = receipt.reply.send(Err("shim refused answer write".into()));
                         }
+                        self.notification_prompts.remove(&native);
                         if let Some(reply) = self.delivery_receipts.remove(&native) {
                             let _ = reply.send(Err("shim refused delivery write".into()));
                         }
@@ -2579,17 +2649,28 @@ impl Actor {
     }
 
     async fn on_record(&mut self, r: Record) {
+        let live = r.seq > self.replay_until;
+        if live {
+            // This actor has crossed its own replay boundary. Capture the
+            // preceding root snapshot before this new record mutates it.
+            self.notification_restored.store(true, Ordering::Relaxed);
+            self.d.push.live_boundary(&self.d, &self.id);
+        }
         let Some(codec) = self.codec.as_mut() else {
             return;
         };
         let mut requeue = Vec::new();
-        let live = r.seq > self.replay_until;
         let events: Vec<AgentEvent> = match r.dir {
             Dir::Out | Dir::Oversized { .. } => {
+                let previous_run = codec.run_generation();
                 let decoded = match r.dir {
                     Dir::Oversized { bytes } => codec.decode_oversized(&r.body, bytes, r.at),
                     _ => codec.decode(&r.body, r.at),
                 };
+                let generation = codec.run_generation();
+                if live && generation != previous_run {
+                    self.d.push.run_started(&self.d, &self.id, generation);
+                }
                 // Hydration markers come first in their record, as the
                 // snapshot is applied before the record's other events.
                 let mut markers = Vec::new();
@@ -2608,11 +2689,15 @@ impl Actor {
                             }
                         }
                         Output::Accepted { id, result } => {
+                            if result.is_err() {
+                                self.notification_prompts.remove(&id);
+                            }
                             if let Some(reply) = self.delivery_receipts.remove(&id) {
                                 let _ = reply.send(result);
                             }
                         }
                         Output::Settled(settlement) => {
+                            self.notification_prompts.clear();
                             if live {
                                 // Persist before advancing the launch cursor. A repeated
                                 // record is idempotent by (worker, launch, settle seq).
@@ -2625,6 +2710,7 @@ impl Actor {
                                     self.conn = None;
                                     return;
                                 }
+                                self.d.push.settled(&self.d, &self.id, self.launch);
                             }
                         }
                         Output::Hydrated(Ok(h)) => {
@@ -2761,6 +2847,14 @@ impl Actor {
         request_id: String,
         result: std::result::Result<ControlResponse, String>,
     ) {
+        if result.is_err()
+            || matches!(
+                &result,
+                Ok(ControlResponse::Prompt(PromptDisposition::Handled))
+            )
+        {
+            self.notification_prompts.remove(&request_id);
+        }
         // Every state reply, including idle probes nobody awaits, says what
         // the harness is really running; rows show it.
         if let Ok(ControlResponse::SessionState {
@@ -3224,6 +3318,15 @@ impl Actor {
                     self.want_stats = true;
                     self.want_diffstat = true;
                 }
+                if matches!(
+                    status,
+                    RunStatus::Thinking
+                        | RunStatus::Tool
+                        | RunStatus::Compacting
+                        | RunStatus::Retrying
+                ) {
+                    self.notification_prompts.clear();
+                }
                 self.status = *status;
                 row = true;
                 let r = reg.set_status(&self.id, *status);
@@ -3258,6 +3361,16 @@ impl Actor {
                 .notifications
                 .observe(&self.d, &self.id, previous_status, &event);
         }
+        if live && publish {
+            self.d.push.observe(&self.d, &self.id, &event);
+            // Error notices need no row update; statuses and requests are
+            // checked by publish_row below. No per-token tree scans.
+            if matches!(&event, AgentEvent::Update(demi_protocol::acp::SessionUpdate::Notice(notice))
+                if notice.severity == demi_protocol::acp::NoticeSeverity::Error)
+            {
+                self.d.push.check(&self.d, std::time::Instant::now());
+            }
+        }
         self.cursor = Some(cursor);
         let env = EventEnvelope {
             agent_id: self.id.clone(),
@@ -3270,12 +3383,17 @@ impl Actor {
             let _ = self.d.bus.send(Notification::Event(env));
         }
         if row {
-            self.d.publish_row(&self.id);
+            if publish {
+                self.d.publish_row(&self.id);
+            } else {
+                self.d.publish_replayed_row(&self.id);
+            }
         }
     }
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        self.notification_prompts.clear();
         // Clean exit or lost shim alike: the process's extension UI and
         // queue went with it.
         if self.d.reg.end_live_process(&self.id) {

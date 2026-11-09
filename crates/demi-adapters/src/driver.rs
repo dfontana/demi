@@ -181,6 +181,11 @@ pub trait Driver: Send {
     fn set_rate_limit_patterns(&mut self, _patterns: &[String]) {}
     /// Running, or input sent that the harness has not started on yet.
     fn is_busy(&self) -> bool;
+    /// Monotonic per-launch outer agent-run identity. Manual compaction and
+    /// automatic retries inside an unsettled run do not advance it.
+    fn run_generation(&self) -> u64 {
+        0
+    }
     fn has_open_requests(&self) -> bool;
     fn idle(&self) -> Idle;
 }

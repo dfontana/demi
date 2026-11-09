@@ -131,6 +131,10 @@ pub struct PiCodec {
     dialogs: BTreeMap<String, Dialog>,
     status: Option<(RunStatus, Option<String>)>,
     running: bool,
+    /// The outer agent_start -> agent_settled run, distinct from manual
+    /// compaction and transient get_state/retry liveness samples.
+    run_open: bool,
+    run_generation: u64,
     /// Prompts written but not yet acknowledged by their correlated receipt.
     /// Input handlers/auth can await while Pi still reports idle.
     pending_prompts: HashSet<String>,
@@ -236,6 +240,8 @@ impl PiCodec {
             dialogs: BTreeMap::new(),
             status: None,
             running: false,
+            run_open: false,
+            run_generation: 0,
             pending_prompts: HashSet::new(),
             prompt_origins: Vec::new(),
             idle_checks: HashSet::new(),
@@ -274,6 +280,10 @@ impl PiCodec {
 
     /// Includes work written to stdin whose agent_start has not arrived yet.
     /// The driver must not close stdin for a waiting attach in this gap.
+    pub(crate) fn run_generation(&self) -> u64 {
+        self.run_generation
+    }
+
     pub fn is_busy(&self) -> bool {
         self.running || !self.pending_prompts.is_empty()
     }
@@ -514,6 +524,10 @@ impl PiCodec {
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
+                if !self.run_open {
+                    self.run_generation = self.run_generation.wrapping_add(1);
+                    self.run_open = true;
+                }
                 self.idle_confirmed = false;
                 self.idle_checks.clear();
                 if !self.running {
@@ -524,6 +538,7 @@ impl PiCodec {
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_settled" => {
+                self.run_open = false;
                 self.idle_confirmed = false;
                 self.running = false;
                 self.idle_checks.clear();

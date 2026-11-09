@@ -39,9 +39,24 @@ exclude_tools = ["subagent"]      # the director delegates only through Demi
 [limits]                          # reloads live
 max_running = 50
 writers_per_repo = 50
+
+# Optional phone push; omit this entire section to disable it.
+[notify.ntfy]
+server_url = "https://ntfy.sh"
+topic = "replace-with-your-private-random-topic"
 ```
 
 `[director]` changes apply after `demi daemon restart` with a build that supports them. An explicit `name` also renames the existing director without replacing its session or children; use that name (or its unchanged id) in CLI commands. Names are case-sensitive and must be unused by other agents. Unsetting `name` preserves an existing name; set `name = "director"` to reset it. It does not change Pi's separate `/name` session label. A director still running an older bridge needs a harness relaunch for its prompt to learn the name; metadata updates at daemon startup.
+
+### Phone notifications (opt-in)
+
+Subscribe to the same server/topic in the ntfy iOS app, configure `[notify.ntfy]` above, then restart demid. `curl` must be on demid's `PATH`. Both fields are required; a partial/invalid section refuses startup. Use an HTTP(S) server URL (an optional path prefix is supported; no credentials, query or fragment) and a 1–64 character topic containing only ASCII letters, digits, `_` or `-`. Prefer HTTPS and a long, unguessable topic: topics on ntfy.sh are public, and these alerts go to that server. No authentication settings are added here. For prompt delivery from a **self-hosted server to iOS**, configure the ntfy server's [`upstream-base-url: https://ntfy.sh`](https://docs.ntfy.sh/config/#ios-instant-notifications) (and matching `base-url`); this is server-side ntfy configuration, not a Demi setting. Without it iOS delivery may be delayed substantially.
+
+Push alerts are for the **global director**, not worker completions: a question awaiting your answer, an error/rate-limit stop, or a successfully settled turn when **all** agents have no work in progress. Busy, queued, starting or attached agents, open requests, queued messages, pending parent deliveries and in-flight harness receipts block the idle alert. Idle must remain stable for two seconds (periodic recheck every two seconds). A newly created empty director, manual interruption and stop do not count as successful completion. Errors do not also send “finished.”
+
+Phone alerts are independent of desktop/bell settings and TUI focus. Questions and errors notify independently, so a new question still alerts after an error. Each question or failed run gets one delivery attempt, including when an error is followed by final settlement; persistent states do not repeat on polling. Only new meaningful director/worker work or a new settled turn re-arms idle, not passive statistics/receipt traffic. Restarting demid silently consumes the director's historical state at its own replay boundary; fresh director questions/errors do not wait for unrelated actors to restore. Only aggregate idle waits for the whole tree's restoration. Renaming does not replay old attention. Manual compaction is activity, not a new agent run, and cannot re-alert an old failure or consume the next run's error alert. Only HTTP 2xx is success; redirects fail without being followed. Failed sends are best-effort, bounded, logged once and not retried; later transitions are still attempted. Normal daemon shutdown cancels and reaps in-flight curl processes before exit (forced OS termination is outside this cleanup). There is no durable push queue or delivery guarantee.
+
+Only an ASCII title, plain-text body (director name and generic status), emoji tag and explicit normal priority (`3`) are sent. No question/error details, transcripts, Markdown, icons, click actions or attachments are published. While the director is attached to Pi's own TUI, demid has no live question/error stream; those alerts are headless-only, and attach blocks aggregate idle. Live ntfy/iOS delivery has not been tested.
 
 ## Docs
 

@@ -2,7 +2,9 @@
 
 Current state only; keep it short. History, per-ticket evidence and review reports are in jj history (this file was rewritten in jj change `pplnkzzl`; `jj file show -r pplnkzzl- STATUS.md` has the long form). Milestones and backlog: [ROADMAP](docs/ROADMAP.md).
 
-## Now (2026-11-07)
+## Now (2026-11-09)
+
+- **Opt-in ntfy phone push** (isolated `main`-based working revision, not installed): `[notify.ntfy] server_url/topic`, direct curl delivery, director-only questions/errors/rate limits and successful settlement after the whole registry is quiet. Transition dedupe, silent restart baseline, explicit normal priority, plain title/body/emoji tag only; README and DESIGN §12 describe limits. Review fixes require HTTP 2xx, redact parser/reload diagnostics, preserve independent live root attention across unrelated replay, retain idle dedupe across stats traffic, distinguish explicit outer-run identity from compaction/activity, retain persisted error origins, and cancel/reap curl on normal shutdown; self-hosted iOS forwarding is documented. Rust 1.96.1 offline/locked, temporary HOME, `TMPDIR=/tmp`, dedicated cache target, debug/incremental off: scoped daemon checks/clippy and **81 daemon/workspace, 56 adapter and 22 protocol tests passed** (159 total), including **25** focused config/lifecycle/replay/compaction/fake-curl/local real-curl checks. No full-workspace build, live ntfy/harness, install, push or owner-state access. Next: independent re-review and built-CLI/fake-harness journey review, then owner opt-in/iOS acceptance.
 
 - **Inter-agent mail rows** (working revision, not installed): received envelopes now share tool/thinking indentation and have no `›`; sent messages remain ordinary `send` tool rows. Focused render/TUI tests, fmt and scoped clippy pass offline on Rust 1.96.1. Next: independent review and owner visual acceptance.
 

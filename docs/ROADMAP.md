@@ -14,6 +14,8 @@ What is built, what is next, and the backlog. Behaviour is specified in [DESIGN.
 
 **Images and Mermaid diagrams** (built 2026-11-07, display only; moved out of Later): kitty graphics detection that fails closed, Pi image blocks in tool results and user messages, and complete Mermaid blocks as images, drawn with kitty Unicode placeholders; text and ASCII fallbacks otherwise (DESIGN §12). Live terminal behaviour is an owner check (STATUS).
 
+**Opt-in phone push** (implemented on mainline in an isolated workspace, not installed): `[notify.ntfy]` configures a server URL/topic for curl delivery of global director questions, errors/rate limits and aggregate idle. iOS-compatible title/plain text/emoji tag only, normal priority; focused fake-curl/config/lifecycle checks, not live delivery (DESIGN §12).
+
 ## M3 · Review (in progress)
 
 The built review-workflow improvements below remain in M3 for owner acceptance. The unstarted review and workspace actions move to M6; conflict surfacing remains Later (owner).
@@ -56,5 +58,5 @@ After M5: make reviewing an agent's diff and entering its workspace more conveni
 
 ## Later
 
-The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); a session-file fallback for expired launch logs; phone push (owner).
+The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); a session-file fallback for expired launch logs.
 

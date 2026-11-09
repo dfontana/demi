@@ -88,6 +88,7 @@ pub struct Config {
     pub limits: Arc<crate::config::LiveLimits>,
     pub rate_limit: crate::config::RateLimit,
     pub notify: demi_protocol::daemon::NotificationSettings,
+    pub ntfy: Option<crate::config::Ntfy>,
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
@@ -139,6 +140,7 @@ impl Config {
             limits,
             rate_limit: settings.rate_limit,
             notify: settings.notify,
+            ntfy: settings.ntfy,
             desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             defaults: settings.defaults,
@@ -156,6 +158,7 @@ pub struct Daemon {
     pub reg: Registry,
     pub bus: broadcast::Sender<Notification>,
     pub notifications: crate::notifications::NotificationService,
+    pub(crate) push: Arc<crate::push::PushService>,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub(crate) admission: Mutex<()>,
     /// Serializes global director ensure/replace operations in one daemon.
@@ -416,7 +419,25 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn notification_actor_restored(&self, id: &AgentId) -> bool {
+        self.existing_handle(id)
+            .is_none_or(|handle| handle.notification_restored())
+    }
+
+    pub(crate) fn notifications_restored(&self) -> bool {
+        self.agents
+            .lock()
+            .unwrap()
+            .values()
+            .all(Handle::notification_restored)
+    }
+
     pub fn publish_row(&self, id: &AgentId) {
+        self.publish_replayed_row(id);
+        self.push.check(self, Instant::now());
+    }
+
+    pub(crate) fn publish_replayed_row(&self, id: &AgentId) {
         if let Ok(Some(rec)) = self.reg.agent(id)
             && let Ok(row) = self.reg.row(&rec)
         {
@@ -1020,6 +1041,7 @@ pub fn run(cfg: Config) -> Result<()> {
             reg,
             bus: broadcast::channel(4096).0,
             notifications,
+            push: Arc::default(),
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
@@ -1028,6 +1050,8 @@ pub fn run(cfg: Config) -> Result<()> {
             deliveries: crate::delivery::Router::default(),
         });
         d.reconcile().await?;
+        d.push.start(&d, Instant::now());
+        d.push.check(&d, Instant::now());
         // Queued intents are explicit pending requests, not interrupted turns.
         d.drain_queue();
         // A periodic drain admits queued work after a [limits] edit (the
@@ -1037,6 +1061,7 @@ pub fn run(cfg: Config) -> Result<()> {
             loop {
                 tokio::time::sleep(QUEUE_RECHECK).await;
                 drainer.drain_queue();
+                drainer.push.check(&drainer, Instant::now());
             }
         });
         crate::delivery::start(d.clone());
@@ -1103,7 +1128,7 @@ mod crash_tests {
 mod integration_tests;
 
 #[cfg(test)]
-mod history_tests {
+pub(crate) mod history_tests {
     use super::*;
     use demi_adapters::driver::{Driver, Launch};
     use demi_protocol::agent::SessionRef;
@@ -1134,7 +1159,7 @@ mod history_tests {
         }
     }
 
-    pub(super) fn daemon(dir: &Path) -> Arc<Daemon> {
+    pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         let paths = Paths {
             runtime: dir.join("runtime"),
             state: dir.join("state"),
@@ -1159,6 +1184,7 @@ mod history_tests {
                 })),
                 rate_limit: crate::config::RateLimit::default(),
                 notify: demi_protocol::daemon::NotificationSettings::default(),
+                ntfy: None,
                 desktop_notify_command: vec![],
                 pi_agent_dir: dir.join("pi-agent"),
                 defaults: crate::config::Defaults::default(),
@@ -1173,6 +1199,7 @@ mod history_tests {
                 demi_protocol::daemon::NotificationSettings::default(),
                 vec![],
             ),
+            push: Arc::default(),
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             director_lock: AsyncMutex::new(()),
@@ -1182,7 +1209,11 @@ mod history_tests {
         })
     }
 
-    pub(super) fn record(id: AgentId) -> AgentRecord {
+    pub(crate) fn install_handle(d: &Daemon, id: AgentId, handle: Handle) {
+        d.agents.lock().unwrap().insert(id, handle);
+    }
+
+    pub(crate) fn record(id: AgentId) -> AgentRecord {
         let spec: SpawnSpec =
             serde_json::from_value(json!({"role":"worker","cwd":"/unused"})).unwrap();
         AgentRecord {

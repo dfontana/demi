@@ -14,6 +14,7 @@ mod mcp;
 mod notifications;
 pub mod paths;
 mod pi_agent_dir;
+mod push;
 pub mod registry;
 mod server;
 mod shim;

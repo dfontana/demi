@@ -230,6 +230,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 }
                 // Let the reply go out; shims and agents keep running.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                d.push.shutdown().await;
                 let _ = std::fs::remove_file(d.cfg.paths.socket());
                 std::process::exit(0);
             }

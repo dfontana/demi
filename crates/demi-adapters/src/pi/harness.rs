@@ -353,6 +353,10 @@ impl Driver for PiDriver {
         self.codec.is_busy()
     }
 
+    fn run_generation(&self) -> u64 {
+        self.codec.run_generation()
+    }
+
     fn has_open_requests(&self) -> bool {
         self.codec.open_dialogs().next().is_some()
     }
@@ -467,12 +471,54 @@ mod tests {
     use super::*;
     use crate::command::SendMode;
     use demi_protocol::control::{CommandAction, CommandSource};
+    use serde_json::json;
 
     fn harness(dir: &Path) -> PiHarness {
         PiHarness {
             command: vec!["pi".into()],
             data: dir.join("data"),
         }
+    }
+
+    #[test]
+    fn ntfy_run_generation_ignores_compaction_retries_and_idle_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driver = harness(dir.path()).driver("agent".into(), 1, dir.path().to_path_buf());
+        let at = demi_protocol::ids::Timestamp(1);
+        for value in [
+            json!({"type":"compaction_start","reason":"manual"}),
+            json!({"type":"compaction_end","result":{"summary":"done"}}),
+        ] {
+            driver.decode(&serde_json::to_vec(&value).unwrap(), at);
+        }
+        assert_eq!(driver.run_generation(), 0);
+        driver.decode(br#"{"type":"agent_start"}"#, at);
+        assert_eq!(driver.run_generation(), 1);
+        let probe = driver.encode(&AgentCommand::GetState).unwrap();
+        driver.decode_input(probe.lines[0].as_bytes(), at);
+        driver.decode(&serde_json::to_vec(&json!({"type":"response","command":"get_state","id":probe.response_ids[0],"success":true,"data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}})).unwrap(), at);
+        for value in [
+            json!({"type":"auto_retry_start","attempt":1,"maxAttempts":2,"delayMs":1,"errorMessage":"network"}),
+            json!({"type":"agent_start"}),
+            json!({"type":"compaction_start","reason":"automatic"}),
+            json!({"type":"compaction_end","result":{"summary":"done"}}),
+        ] {
+            driver.decode(&serde_json::to_vec(&value).unwrap(), at);
+        }
+        assert_eq!(
+            driver.run_generation(),
+            1,
+            "low-level retry is the same unsettled run"
+        );
+        driver.decode(br#"{"type":"agent_settled","aborted":false}"#, at);
+        driver.decode(br#"{"type":"compaction_start","reason":"manual"}"#, at);
+        driver.decode(
+            br#"{"type":"compaction_end","result":{"summary":"done"}}"#,
+            at,
+        );
+        assert_eq!(driver.run_generation(), 1);
+        driver.decode(br#"{"type":"agent_start"}"#, at);
+        assert_eq!(driver.run_generation(), 2);
     }
 
     #[test]

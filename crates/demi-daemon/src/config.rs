@@ -169,6 +169,7 @@ pub struct Settings {
     pub rate_limit: RateLimit,
     pub parking: Parking,
     pub notify: NotificationSettings,
+    pub ntfy: Option<Ntfy>,
     pub defaults: Defaults,
     pub launch_env: LaunchEnv,
     pub director: Director,
@@ -221,7 +222,7 @@ struct FileConfig {
     #[serde(default)]
     park: Parking,
     #[serde(default)]
-    notify: NotificationSettings,
+    notify: RawNotify,
     #[serde(default)]
     defaults: RawDefaults,
     #[serde(default)]
@@ -231,6 +232,28 @@ struct FileConfig {
     #[serde(default)]
     director: RawDirector,
 }
+
+// Keep the push endpoint/topic daemon-local, not in the public hello schema.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawNotify {
+    desktop: bool,
+    bell: bool,
+    ntfy: Option<Ntfy>,
+}
+
+impl Default for RawNotify {
+    fn default() -> Self {
+        let defaults = NotificationSettings::default();
+        Self {
+            desktop: defaults.desktop,
+            bell: defaults.bell,
+            ntfy: None,
+        }
+    }
+}
+
+pub use crate::push::Ntfy;
 
 pub fn config_path() -> Result<PathBuf> {
     let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
@@ -256,8 +279,8 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
         Err(e) => return Err(format!("config {}: {e}", path.display())),
     };
-    let parsed = toml::from_str::<FileConfig>(&text)
-        .map_err(|e| format!("config {}: {e}", path.display()))?;
+    let parsed =
+        toml::from_str::<FileConfig>(&text).map_err(|e| config_parse_error(path, &text, &e))?;
     let defaults =
         parse_defaults(parsed.defaults).map_err(|e| format!("config {}: {e}", path.display()))?;
     let launch_env = parse_launch_env(parsed.launch, parsed.repos)
@@ -269,11 +292,66 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
         limits: parsed.limits,
         rate_limit: parsed.rate_limit,
         parking: parsed.park,
-        notify: parsed.notify,
+        notify: NotificationSettings {
+            desktop: parsed.notify.desktop,
+            bell: parsed.notify.bell,
+        },
+        ntfy: parsed.notify.ntfy,
         defaults,
         launch_env,
         director,
     })
+}
+
+/// TOML's Display/Debug include the source line, and even message() can
+/// quote input values. Report only a location and fixed, safe categories.
+/// Startup and LiveLimits reload both go through this one formatter.
+fn config_parse_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let safe = if message.starts_with("notify.ntfy.server_url:") {
+        "invalid notify.ntfy.server_url: expected an HTTP(S) base URL without whitespace, credentials, query or fragment"
+    } else if message.starts_with("notify.ntfy.topic:") {
+        "invalid notify.ntfy.topic: expected 1–64 ASCII letters, digits, underscores or dashes"
+    } else if message == "missing field `server_url`" {
+        "missing notify.ntfy.server_url"
+    } else if message == "missing field `topic`" {
+        "missing notify.ntfy.topic"
+    } else if message.starts_with("invalid type:") {
+        match message
+            .split_once(", expected ")
+            .map(|(_, expected)| expected)
+        {
+            Some("a string") => "invalid configuration type: expected a string",
+            Some("a boolean") => "invalid configuration type: expected a boolean",
+            Some("a sequence") => "invalid configuration type: expected a list",
+            _ => "invalid configuration value type",
+        }
+    } else if message.starts_with("missing field") {
+        "missing required configuration field"
+    } else if message.starts_with("unknown field") {
+        "unknown configuration field"
+    } else if message.starts_with("unknown variant") {
+        "unsupported configuration choice"
+    } else if message.starts_with("duplicate key") {
+        "duplicate TOML key"
+    } else if message.starts_with("invalid value:") {
+        "invalid configuration value"
+    } else if message.contains("string") {
+        "invalid TOML string (check quotes and escapes)"
+    } else {
+        "invalid TOML syntax or configuration value"
+    };
+    let location = error
+        .span()
+        .map(|span| {
+            let at = text.floor_char_boundary(span.start.min(text.len()));
+            let prefix = &text[..at];
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("line {line}, column {column}: ")
+        })
+        .unwrap_or_default();
+    format!("config {}: {location}{safe}", path.display())
 }
 
 fn parse_director(raw: RawDirector) -> Result<Director> {
@@ -759,7 +837,14 @@ mod tests {
             std::fs::write(&path, format!("[director]\nname = {name}\n")).unwrap();
             let error = read_settings(&path).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
-            assert!(error.contains("name"), "{error}");
+            if name == "17" {
+                // Wrong-type diagnostics identify the location without
+                // echoing any source/value from the configuration.
+                assert!(error.contains("line 2, column 8"), "{error}");
+                assert!(error.contains("expected a string"), "{error}");
+            } else {
+                assert!(error.contains("name"), "{error}");
+            }
         }
     }
 
@@ -900,6 +985,11 @@ mod tests {
         assert_eq!(configured.patterns, ["Limit A", "remaining"]);
 
         std::fs::write(&path, "[rate_limit]\npattern = '429'").unwrap();
-        assert!(read(&path).unwrap_err().contains("pattern"));
+        let error = read(&path).unwrap_err();
+        assert!(error.contains("unknown configuration field"), "{error}");
+        assert!(
+            error.contains("line ") && error.contains(", column "),
+            "{error}"
+        );
     }
 }
