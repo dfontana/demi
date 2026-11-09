@@ -1,5 +1,6 @@
 //! Styled, grapheme-aware greedy wrap. Returned lines are physical screen rows, never
 //! implicitly wrapped again by ratatui. Oversized graphemes become `�` at width one.
+use crate::selection::{CopyRow, Row};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,14 +20,14 @@ fn hang(text: &str) -> usize {
 }
 
 // Flatten before grapheme segmentation: a styled span boundary need not be a grapheme boundary.
-fn units(line: &Line<'_>) -> Vec<(String, Style)> {
+fn source_units(line: &Line<'_>) -> Vec<(String, Style)> {
     let mut text = String::new();
     let mut styles = Vec::new();
     for sp in &line.spans {
         let start = text.len();
         for c in sp.content.chars() {
             match c {
-                '\t' => text.push_str("    "),
+                '\t' => text.push('\t'),
                 '\n' => text.push('\n'),
                 c if c.is_control() => {}
                 c => text.push(c),
@@ -45,6 +46,23 @@ fn units(line: &Line<'_>) -> Vec<(String, Style)> {
         .collect()
 }
 
+fn units(line: &Line<'_>) -> Vec<(String, Style)> {
+    source_units(line)
+        .into_iter()
+        .flat_map(|(g, style)| {
+            if g == "\t" {
+                vec![(" ".to_owned(), style); 4]
+            } else {
+                vec![(g, style)]
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn wrap_rows(line: Line<'static>, width: usize) -> Vec<Row> {
+    wrap_rows_indent(line, width, None)
+}
+
 pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     wrap_line_indent(line, width, None)
 }
@@ -54,6 +72,35 @@ pub fn wrap_line_indent(
     width: usize,
     indent: Option<usize>,
 ) -> Vec<Line<'static>> {
+    wrap_rows_indent(line, width, indent)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+pub(crate) fn wrap_rows_indent(
+    line: Line<'static>,
+    width: usize,
+    indent: Option<usize>,
+) -> Vec<Row> {
+    wrap_rows_inner(line, width, indent, &[])
+}
+
+/// Markdown's parser soft breaks display as spaces but retain source newlines.
+pub(crate) fn wrap_markdown_row(
+    line: Line<'static>,
+    width: usize,
+    soft_breaks: &[usize],
+) -> Vec<Row> {
+    wrap_rows_inner(line, width, None, soft_breaks)
+}
+
+fn wrap_rows_inner(
+    line: Line<'static>,
+    width: usize,
+    indent: Option<usize>,
+    soft_breaks: &[usize],
+) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
@@ -66,14 +113,41 @@ pub fn wrap_line_indent(
     let mut cur = Vec::new();
     let mut w = 0;
     let mut continuation = false;
-    let flush = |out: &mut Vec<Line<'static>>, cur: &mut Vec<Span<'static>>| {
-        out.push(Line::from(std::mem::take(cur)).style(line.style));
+    let mut copy = CopyRow::default();
+    let flush = |out: &mut Vec<Row>, cur: &mut Vec<Span<'static>>, copy: &mut CopyRow, newline| {
+        copy.newline = newline;
+        out.push(Row {
+            line: Line::from(std::mem::take(cur)).style(line.style),
+            copy: std::mem::take(copy),
+        });
     };
-    let glyphs = units(&line);
+    // A tab displays as four spaces but remains one source character.
+    let mut offset = 0;
+    let glyphs: Vec<_> = source_units(&line)
+        .into_iter()
+        .flat_map(|(g, style)| {
+            let source = if soft_breaks.binary_search(&offset).is_ok() && g.starts_with(' ') {
+                format!("\n{}", &g[1..])
+            } else {
+                g.clone()
+            };
+            offset += g.len();
+            if g == "\t" {
+                vec![
+                    (" ".to_owned(), style, "\t".to_owned()),
+                    (" ".to_owned(), style, String::new()),
+                    (" ".to_owned(), style, String::new()),
+                    (" ".to_owned(), style, String::new()),
+                ]
+            } else {
+                vec![(g, style, source)]
+            }
+        })
+        .collect();
     let mut i = 0;
     while i < glyphs.len() {
         if glyphs[i].0 == "\n" {
-            flush(&mut out, &mut cur);
+            flush(&mut out, &mut cur, &mut copy, true);
             w = 0;
             continuation = false;
             i += 1;
@@ -83,9 +157,15 @@ pub fn wrap_line_indent(
         let end = (i + 1..glyphs.len())
             .find(|&j| (glyphs[j].0 == " ") != space || glyphs[j].0 == "\n")
             .unwrap_or(glyphs.len());
-        let tw: usize = glyphs[i..end].iter().map(|(g, _)| g.width()).sum();
+        let tw: usize = glyphs[i..end].iter().map(|(g, _, _)| g.width()).sum();
         if w + tw > width && w > indent && (space || tw <= width - indent) {
-            flush(&mut out, &mut cur);
+            if space {
+                // The whitespace is visually elided at a wrap, not deleted from the source.
+                for (_, _, source) in &glyphs[i..end] {
+                    copy.text.push_str(source);
+                }
+            }
+            flush(&mut out, &mut cur, &mut copy, false);
             w = 0;
             continuation = true;
             if space {
@@ -93,10 +173,10 @@ pub fn wrap_line_indent(
                 continue;
             }
         }
-        for (g, style) in &glyphs[i..end] {
+        for (g, style, source) in &glyphs[i..end] {
             let g = if g.width() > width { "�" } else { g.as_str() };
             if w + g.width() > width {
-                flush(&mut out, &mut cur);
+                flush(&mut out, &mut cur, &mut copy, false);
                 w = 0;
                 continuation = true;
             }
@@ -110,12 +190,17 @@ pub fn wrap_line_indent(
                 continuation = false;
             }
             cur.push(Span::styled(g.to_owned(), *style));
+            copy.push(source, w, g.width());
             w += g.width();
         }
         i = end;
     }
     if !cur.is_empty() || out.is_empty() {
-        flush(&mut out, &mut cur);
+        flush(&mut out, &mut cur, &mut copy, true);
+    }
+    // The final physical row ends the logical input even if trailing spaces were elided.
+    if let Some(last) = out.last_mut() {
+        last.copy.newline = true;
     }
     out
 }

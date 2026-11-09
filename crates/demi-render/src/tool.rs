@@ -2,7 +2,8 @@
 //! width (params shrink first). Expanded: the row plus a kind-specific body indented 2 columns.
 use crate::graphics::Gfx;
 use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
-use crate::wrap::{truncate, wrap_line};
+use crate::selection::Row;
+use crate::wrap::{truncate, wrap_rows as wrap_line};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -124,17 +125,22 @@ pub fn header(t: &Tool, width: usize, focused: bool) -> Line<'static> {
     l
 }
 
-fn cap(mut v: Vec<Line<'static>>, from_end: bool) -> Vec<Line<'static>> {
+fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
     if v.len() <= BODY_CAP {
         return v;
     }
     let hidden = v.len() - BODY_CAP;
-    let note = Line::from(format!("… {hidden} more rows (attach for full output)").dim());
+    let note = Row::from(Line::from(
+        format!("… {hidden} more rows (attach for full output)").dim(),
+    ));
     if from_end {
         v.drain(..hidden);
         v.insert(0, note);
     } else {
         v.truncate(BODY_CAP);
+        if let Some(last) = v.last_mut() {
+            last.copy.newline = true;
+        }
         v.push(note);
     }
     v
@@ -142,14 +148,13 @@ fn cap(mut v: Vec<Line<'static>>, from_end: bool) -> Vec<Line<'static>> {
 
 pub fn body(t: &Tool, width: usize) -> Vec<Line<'static>> {
     body_gfx(t, width, None)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 /// [`body`], drawing images (and Mermaid in prose) when `gfx` is given.
-pub(crate) fn body_gfx(
-    t: &Tool,
-    width: usize,
-    mut gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
@@ -158,14 +163,23 @@ pub(crate) fn body_gfx(
     let cap = |v, end| {
         cap(v, end)
             .into_iter()
-            .map(|l| truncate(l, w))
+            .map(|mut row| {
+                let clipped = row.line.width() > w;
+                row.line = truncate(row.line, w);
+                if clipped {
+                    // Cap notices, unlike wrapped source rows, may still be too wide.
+                    // Their invisible suffix must not leak into a drag copy.
+                    row.copy = Row::from(row.line.clone()).copy;
+                }
+                row
+            })
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
     for o in &t.output {
         let lines = match o {
             ToolOut::Diff { path, old, new } => {
-                crate::diff::diff_lines(&path.to_string_lossy(), old.as_deref(), new, w)
+                crate::diff::diff_rows(&path.to_string_lossy(), old.as_deref(), new, w)
             }
             ToolOut::Terminal { text, exit_code } => {
                 let mut v: Vec<_> = text
@@ -173,12 +187,12 @@ pub(crate) fn body_gfx(
                     .flat_map(|l| wrap_line(Line::from(l.to_string()).dim(), w))
                     .collect();
                 if let Some(c) = exit_code.filter(|c| *c != 0) {
-                    v.push(Line::from(format!("exit {c}").red()));
+                    v.push(Row::from(Line::from(format!("exit {c}").red())));
                 }
                 cap(v, true)
             }
             ToolOut::Text(s) if t.kind == ToolKind::Read => cap(
-                crate::markdown::code_block(s, crate::highlight::lang_for_path(&t.params), w),
+                crate::markdown::code_rows(s, crate::highlight::lang_for_path(&t.params), w),
                 false,
             ),
             ToolOut::Text(s) => cap(
@@ -191,19 +205,24 @@ pub(crate) fn body_gfx(
                 crate::markdown::markdown_gfx(m, w, gfx.as_deref_mut())
                     .into_iter()
                     .map(|l| {
-                        if crate::graphics::is_image_row(&l) {
+                        if crate::graphics::is_image_row(&l.line) {
                             return l;
                         }
-                        let style = l.style.dim();
-                        l.style(style)
+                        let style = l.line.style.dim();
+                        let mut l = l;
+                        l.line = l.line.style(style);
+                        l
                     })
                     .collect(),
                 false,
             ),
-            ToolOut::Image(img) => crate::graphics::lines(img, w, gfx.as_deref_mut()),
+            ToolOut::Image(img) => crate::graphics::lines(img, w, gfx.as_deref_mut())
+                .into_iter()
+                .map(Row::image)
+                .collect(),
         };
         out.extend(lines.into_iter().map(|mut l| {
-            l.spans.insert(0, Span::raw(" ".repeat(indent)));
+            l.indent(indent);
             l
         }));
     }
@@ -221,6 +240,22 @@ pub fn thinking_lines(
     if width == 0 {
         return Vec::new();
     }
+    thinking_rows(text, redacted, width, expanded, focused)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+pub(crate) fn thinking_rows(
+    text: &str,
+    redacted: bool,
+    width: usize,
+    expanded: bool,
+    focused: bool,
+) -> Vec<Row> {
+    if width == 0 {
+        return Vec::new();
+    }
     let text = if redacted { "(redacted)" } else { text };
     let style = Style::new().dim().italic().fg(THINKING_GRAY);
     let spans = crate::markdown::gist(text)
@@ -235,20 +270,20 @@ pub fn thinking_lines(
         // The whole body replaces the one-row gist, so its opening isn't
         // shown twice; its first row is the row to focus and click.
         let indent = width.saturating_sub(1).min(2);
-        let mut body: Vec<Line<'static>> = crate::markdown(text, width - indent)
+        let mut body: Vec<Row> = crate::markdown::markdown_gfx(text, width - indent, None)
             .into_iter()
             .map(|mut l| {
-                l.style = l.style.patch(style);
-                for span in &mut l.spans {
+                l.line.style = l.line.style.patch(style);
+                for span in &mut l.line.spans {
                     span.style = span.style.patch(style);
                 }
-                l.spans.insert(0, Span::raw(" ".repeat(indent)));
+                l.indent(indent);
                 l
             })
             .collect();
         if let Some(first) = body.first_mut() {
             if focused {
-                first.style = first.style.reversed();
+                first.line.style = first.line.style.reversed();
             }
             return body;
         }
@@ -258,7 +293,7 @@ pub fn thinking_lines(
     if focused {
         head.style = head.style.reversed();
     }
-    vec![head]
+    vec![Row::from(head)]
 }
 
 /// Mail (pushed results, agent messages, requests): collapsed, one
@@ -270,23 +305,26 @@ pub(crate) fn mail_lines(
     expanded: bool,
     focused: bool,
     gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
-    let mut v: Vec<Line<'static>> = if expanded && width > 2 {
+    let mut v: Vec<Row> = if expanded && width > 2 {
         crate::markdown::markdown_gfx(text, width, gfx)
     } else {
-        vec![truncate(crate::markdown::gist(text), width)]
+        vec![Row::from(truncate(crate::markdown::gist(text), width))]
     };
     if focused && let Some(first) = v.first_mut() {
-        first.style = first.style.reversed();
+        first.line.style = first.line.style.reversed();
     }
     v
 }
 
 pub fn tool_lines(t: &Tool, width: usize, expanded: bool, focused: bool) -> Vec<Line<'static>> {
     tool_lines_gfx(t, width, expanded, focused, None)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 pub(crate) fn tool_lines_gfx(
@@ -295,11 +333,11 @@ pub(crate) fn tool_lines_gfx(
     expanded: bool,
     focused: bool,
     gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
-    let mut v = vec![header(t, width, focused)];
+    let mut v = vec![Row::from(header(t, width, focused))];
     if expanded {
         v.extend(body_gfx(t, width, gfx));
     }

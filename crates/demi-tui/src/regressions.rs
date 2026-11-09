@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "transcript_selection_tests.rs"]
+mod transcript_selection;
 use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1000,6 +1003,15 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
             top,
         );
         assert_eq!(app.focus, Focus::Transcript);
+        assert_eq!(
+            app.transcript.focused, None,
+            "a press must not reflow a possible drag"
+        );
+        app.mouse(
+            MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            content_x,
+            top,
+        );
         assert_eq!(app.transcript.focused, Some(first_visible));
         assert!(app.transcript.expanded.contains(&first_visible));
         app.key(key('.'));

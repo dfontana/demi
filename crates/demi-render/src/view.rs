@@ -2,7 +2,8 @@
 //! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
-use crate::wrap::{wrap_line, wrap_line_indent};
+use crate::selection::{CopyRow, Row};
+use crate::wrap::{wrap_rows as wrap_line, wrap_rows_indent as wrap_line_indent};
 use demi_protocol::event::TranscriptEntry;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -26,7 +27,7 @@ type Key = (u64, usize, bool, bool, Option<Kitty>); // rev, width, expanded, foc
 
 struct Rendered {
     key: Key,
-    lines: Vec<Line<'static>>,
+    lines: Vec<Row>,
     /// Images the lines draw (kitty placeholders).
     images: Vec<Arc<Placement>>,
 }
@@ -44,6 +45,7 @@ pub struct TranscriptView {
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
+    copy_rows: Vec<CopyRow>,
     placed: Vec<Placed>,
     /// What `rows` was last built from; an unchanged view skips re-flattening.
     stamp: Option<Stamp>,
@@ -81,7 +83,7 @@ fn class(body: &ItemBody) -> Class {
 
 /// `lines` (rendered `indent` narrower) moved `indent` columns right; the indent never
 /// takes the line's focus highlight.
-fn indented(lines: Vec<Line<'static>>, indent: usize) -> Vec<Line<'static>> {
+fn indented(lines: Vec<Row>, indent: usize) -> Vec<Row> {
     if indent == 0 {
         return lines;
     }
@@ -89,7 +91,8 @@ fn indented(lines: Vec<Line<'static>>, indent: usize) -> Vec<Line<'static>> {
         .into_iter()
         .map(|mut l| {
             let pad = Style::new().not_reversed();
-            l.spans.insert(0, Span::styled(" ".repeat(indent), pad));
+            l.indent(indent);
+            l.line.spans[0].style = pad;
             l
         })
         .collect()
@@ -101,7 +104,7 @@ fn render_item(
     expanded: bool,
     focused: bool,
     gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     // Blocks render narrower, then shift right (only once there's room to).
     let indent = if class(&item.body) == Class::Block && width > BLOCK_INDENT + 1 {
         BLOCK_INDENT
@@ -117,13 +120,18 @@ fn render_item(
             indent,
         ),
         // Bold in the agent name's cyan, flush left, so the owner's turns stand out.
-        ItemBody::User(text) => {
-            wrap_line_indent(Line::from(text.clone()).cyan().bold(), width, Some(0))
-        }
+        ItemBody::User(text) => wrap_line_indent(
+            Line::from(Span::raw(text.clone())).cyan().bold(),
+            width,
+            Some(0),
+        ),
         ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
-        ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
+        ItemBody::Image(img) => crate::graphics::lines(img, width, gfx)
+            .into_iter()
+            .map(Row::image)
+            .collect(),
         ItemBody::Thinking { text, redacted } => indented(
-            crate::tool::thinking_lines(text, *redacted, inner, expanded, focused),
+            crate::tool::thinking_rows(text, *redacted, inner, expanded, focused),
             indent,
         ),
         ItemBody::Tool(t) => indented(
@@ -209,6 +217,7 @@ impl TranscriptView {
             items: self.items.iter().map(|item| (item.id, item.rev)).collect(),
         });
         self.rows.clear();
+        self.copy_rows.clear();
         self.placed.clear();
         let live_ids: HashSet<_> = self.items.iter().map(|item| item.id).collect();
         self.cache.retain(|id, _| live_ids.contains(id));
@@ -225,6 +234,10 @@ impl TranscriptView {
             let owner = matches!(item.body, ItemBody::User(_));
             if changed || after_owner || owner && !self.rows.is_empty() {
                 self.rows.push(Line::default());
+                self.copy_rows.push(CopyRow {
+                    newline: true,
+                    ..CopyRow::default()
+                });
             }
             if here != Class::Notice {
                 previous = Some(here);
@@ -261,7 +274,10 @@ impl TranscriptView {
                 len: entry.lines.len(),
                 tool,
             });
-            self.rows.extend(entry.lines.iter().cloned());
+            self.rows
+                .extend(entry.lines.iter().map(|row| row.line.clone()));
+            self.copy_rows
+                .extend(entry.lines.iter().map(|row| row.copy.clone()));
         }
         &self.rows
     }
@@ -269,6 +285,12 @@ impl TranscriptView {
     pub fn visible(&self, height: usize) -> &[Line<'static>] {
         let s = self.scroll.min(self.rows.len());
         &self.rows[s..s.saturating_add(height).min(self.rows.len())]
+    }
+
+    /// Copy provenance for exactly the same visible rows as [`Self::visible`].
+    pub fn visible_copy_rows(&self, height: usize) -> &[CopyRow] {
+        let start = self.scroll.min(self.copy_rows.len());
+        &self.copy_rows[start..start.saturating_add(height).min(self.copy_rows.len())]
     }
 
     /// Images drawn by items that overlap the viewport (as last laid out):

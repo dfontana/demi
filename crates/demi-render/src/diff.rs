@@ -2,7 +2,8 @@
 //! green gutter (line number and sign), not a background tint, so they read on any terminal
 //! theme; removed code is also dimmed.
 use crate::highlight::{highlight, lang_for_path};
-use crate::wrap::wrap_line_indent;
+use crate::selection::Row;
+use crate::wrap::wrap_rows_indent as wrap_line_indent;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
@@ -18,6 +19,13 @@ pub fn counts(old: &str, new: &str) -> (usize, usize) {
 }
 
 pub fn diff_lines(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec<Line<'static>> {
+    diff_rows(path, old, new, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
@@ -57,7 +65,15 @@ pub fn diff_lines(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec
                 } else {
                     row.extend(code);
                 }
-                out.extend(wrap_line_indent(Line::from(row), width, Some(num_w + 3)));
+                let gutter_bytes = row[0].content.len();
+                let mut rows = wrap_line_indent(Line::from(row), width, Some(num_w + 3));
+                let mut remaining = gutter_bytes;
+                for row in &mut rows {
+                    let omitted = remaining.min(row.copy.text.len());
+                    row.copy.omit_prefix(omitted);
+                    remaining -= omitted;
+                }
+                out.extend(rows);
                 if c.missing_newline() {
                     out.extend(wrap_line_indent(
                         Line::from("\\ No newline at end of file").dim(),

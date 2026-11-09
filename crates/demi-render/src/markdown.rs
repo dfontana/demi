@@ -2,12 +2,16 @@
 //! routed to merman); everything else goes through tui-markdown, then gets wrapped to width.
 use crate::graphics::Gfx;
 use crate::highlight::highlight;
-use crate::wrap::wrap_line;
+use crate::selection::Row;
+use crate::wrap::wrap_rows as wrap_line;
 use pulldown_cmark::{CodeBlockKind, Event, Options as P, Parser, Tag, TagEnd};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::fmt::Write as _;
 use tui_markdown::{Options, StyleSheet};
+
+#[path = "markdown_selection.rs"]
+mod selection;
 
 #[derive(Clone)]
 struct DemiStyle;
@@ -121,36 +125,44 @@ fn owned(l: Line<'_>) -> Line<'static> {
 }
 
 pub fn code_block(body: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
+    code_rows(body, lang, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+pub(crate) fn code_rows(body: &str, lang: &str, width: usize) -> Vec<Row> {
     // Code is hard-wrapped (no hanging indent) so copied text keeps its own indentation.
     highlight(body, lang)
         .into_iter()
-        .flat_map(|spans| crate::wrap::wrap_line_indent(Line::from(spans), width, Some(0)))
+        .flat_map(|spans| crate::wrap::wrap_rows_indent(Line::from(spans), width, Some(0)))
         .collect()
 }
 
 /// A diagram: an image when the terminal has kitty graphics and the block is
 /// complete, else merman's ASCII, else a notice and the source.
-fn mermaid(
-    body: &str,
-    width: usize,
-    closed: bool,
-    gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+fn mermaid(body: &str, width: usize, closed: bool, gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     if let Some(gfx) = gfx
         && closed
         && let Ok(png) = crate::mermaid::raster(body)
     {
-        return crate::graphics::place(png, width, gfx);
+        return crate::graphics::place(png, width, gfx)
+            .into_iter()
+            .map(Row::image)
+            .collect();
     }
     let r = crate::mermaid::render(body, width);
     match r {
-        Ok(t) => t.lines().map(|l| Line::from(l.to_string())).collect(),
+        Ok(t) => t
+            .lines()
+            .map(|l| Row::from(Line::from(l.to_string())))
+            .collect(),
         Err(e) => {
             let mut v = wrap_line(
                 Line::from(format!("mermaid: {e}; showing source").dim().italic()),
                 width,
             );
-            v.extend(code_block(body, "mermaid", width));
+            v.extend(code_rows(body, "mermaid", width));
             v
         }
     }
@@ -189,14 +201,13 @@ fn reference_definitions(src: &str) -> String {
 /// agent messages, requests) renders as a heading per envelope over its Markdown body.
 pub fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
     markdown_gfx(src, width, None)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 /// [`markdown`], drawing Mermaid as images when `gfx` is given.
-pub(crate) fn markdown_gfx(
-    src: &str,
-    width: usize,
-    mut gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Line<'static>> {
+pub(crate) fn markdown_gfx(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
     }
@@ -206,7 +217,7 @@ pub(crate) fn markdown_gfx(
     let mut out = Vec::new();
     for e in envelopes {
         if !out.is_empty() {
-            out.push(Line::default());
+            out.push(Row::from(Line::default()));
         }
         out.extend(wrap_line(e.heading(true), width));
         out.extend(document(&e.markdown(), width, gfx.as_deref_mut()));
@@ -214,39 +225,35 @@ pub(crate) fn markdown_gfx(
     out
 }
 
-fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Line<'static>> {
+fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     let readable = crate::markup::readable(src);
     let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
     // Preserve document-wide link definitions across our top-level code segments.
     // Footnote numbering across fences is still a spike limitation.
     let definitions = reference_definitions(src);
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut out: Vec<Row> = Vec::new();
     for seg in segments(src) {
-        let mut lines: Vec<Line<'static>> = match seg {
+        let mut lines: Vec<Row> = match seg {
             Seg::Md(s) if s.trim().is_empty() => continue,
             Seg::Md(s) => {
                 // Markdown resolves duplicate labels to their first definition in the document.
                 let document = format!("{definitions}\n\n{s}");
-                tui_markdown::from_str_with_options(&document, &opts)
-                    .lines
-                    .into_iter()
-                    .flat_map(|l| wrap_line(owned(l), width))
-                    .collect()
+                selection::rows(&document, width, &opts)
             }
             Seg::Code { lang, body, closed } if lang == "mermaid" => {
                 mermaid(&body, width, closed, gfx.as_deref_mut())
             }
-            Seg::Code { lang, body, .. } => code_block(&body, &lang, width),
+            Seg::Code { lang, body, .. } => code_rows(&body, &lang, width),
         };
-        while lines.first().is_some_and(|l| l.width() == 0) {
+        while lines.first().is_some_and(|l| l.line.width() == 0) {
             lines.remove(0);
         }
-        while lines.last().is_some_and(|l| l.width() == 0) {
+        while lines.last().is_some_and(|l| l.line.width() == 0) {
             lines.pop();
         }
         if !out.is_empty() && !lines.is_empty() {
-            out.push(Line::default());
+            out.push(Row::from(Line::default()));
         }
         out.extend(lines);
     }

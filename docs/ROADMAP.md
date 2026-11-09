@@ -35,7 +35,7 @@ The built review-workflow improvements below remain in M3 for owner acceptance. 
 - **TUI leader actions**: `w` workspace diff/forget, `c` compact, `m` model; `gd`/`gp`/`gi`/`gw` chords outside the input.
 - **Config files**: one TOML keymap, Demi's theme file with optional Pi theme import.
 - **Clipboard**: OSC 52 copy (arboard can lose the clipboard on Linux without a manager).
-- **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Unverified: terminal text selection while Demi captures the mouse.
+- **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Transcript drag-to-copy is built (DESIGN §12); owner clipboard/terminal acceptance remains.
 - **Engineering debt**: tests that send and then wait for an idle row can pass early: a send returns at Pi's receipt and the row stays idle until `agent_start` (STATUS › Known limits; Q46). An attached-restart test's reported ConnectionReset is still unexplained (STATUS › Validation).
 
 What Demi won't do is in [SCOPE](SCOPE.md).

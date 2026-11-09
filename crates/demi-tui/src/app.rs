@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
-use arboard::Clipboard;
 use crossterm::event::{
     self, Event, KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers, MouseEventKind,
 };
@@ -27,6 +26,7 @@ use demi_protocol::interaction::{InteractionRequest, InteractionResponse, Reques
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
 use demi_render::graphics::Placement;
+use demi_render::selection::{CopyRow, selected_cells, selected_text};
 use demi_render::{Kitty, TranscriptView};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -36,6 +36,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde_json::{Value, json};
 
+use crate::clipboard::{SystemClipboard, TextClipboard};
 use crate::files::{self, AtToken, Entry, Query, Source};
 use crate::graphics::{self, Images};
 use crate::terminal::{TerminalGuard, input_key, with_terminal_suspended};
@@ -47,6 +48,7 @@ const EVENT_POLL: Duration = Duration::from_millis(35);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
+const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How soon a lost subscription is retried.
 const RECONNECT: Duration = Duration::from_millis(500);
@@ -244,6 +246,34 @@ enum AtState {
     Ready(Vec<Entry>),
 }
 
+/// Frozen visible viewport: cancel rather than retarget after reflow or scrolling.
+struct TranscriptDrag {
+    rows: Vec<CopyRow>,
+    rect: Rect,
+    scroll: usize,
+    agent: Option<AgentId>,
+    anchor: (usize, usize),
+    end: (usize, usize),
+    selectable: bool,
+    moved: bool,
+}
+
+impl TranscriptDrag {
+    fn endpoint(&self, x: u16, y: u16) -> (usize, usize) {
+        let last = self.rows.len().saturating_sub(1);
+        if y < self.rect.y {
+            return (0, 0);
+        }
+        if usize::from(y - self.rect.y) > last {
+            return (last, usize::MAX);
+        }
+        (
+            usize::from(y - self.rect.y),
+            usize::from(x.saturating_sub(self.rect.x)),
+        )
+    }
+}
+
 struct App {
     agents: Vec<AgentRow>,
     requests: Vec<InteractionRequest>,
@@ -333,6 +363,9 @@ struct App {
     /// `transcript_inner` is stale and must not take clicks.
     transcript_hidden: bool,
     transcript_inner: Rect,
+    transcript_drag: Option<TranscriptDrag>,
+    copied_until: Option<Instant>,
+    clipboard: Box<dyn TextClipboard>,
     input_rect: Rect,
     /// The highlighted row of the slash-command popup, and whether the
     /// owner chose it (↑/↓ or a click) rather than it being the default.
@@ -441,6 +474,9 @@ impl Default for App {
             narrow: false,
             transcript_hidden: false,
             transcript_inner: Rect::default(),
+            transcript_drag: None,
+            copied_until: None,
+            clipboard: Box::<SystemClipboard>::default(),
             input_rect: Rect::default(),
             slash_index: 0,
             slash_chosen: false,
@@ -624,6 +660,14 @@ impl App {
         true
     }
 
+    fn expire_copy_toast(&mut self, now: Instant) -> bool {
+        if self.copied_until.is_some_and(|until| now >= until) {
+            self.copied_until = None;
+            return true;
+        }
+        false
+    }
+
     fn mail_style(&self) -> Style {
         if self.requests.is_empty() {
             MUTED
@@ -673,6 +717,7 @@ impl App {
             self.dirty |= self.expire_leader(now);
             self.dirty |= self.tick_spinner(now);
             self.dirty |= self.tick_mail_pulse(now);
+            self.dirty |= self.expire_copy_toast(now);
             if self.dirty {
                 // Images go out inside the draw, before ratatui flushes the
                 // rows that show them (same stdout, so in order).
@@ -718,10 +763,13 @@ impl App {
                     // ratatui clears the screen on resize (`ESC[2J`, which kitty
                     // says clears images), so the visible ones are sent again.
                     Event::Resize(_, _) if self.kitty.is_some() => {
+                        self.transcript_drag = None;
                         self.kitty = Some(graphics::kitty_cells());
                         self.images.forget();
                     }
-                    Event::Resize(_, _) => {}
+                    Event::Resize(_, _) => {
+                        self.transcript_drag = None;
+                    }
                     _ => {}
                 }
             }
@@ -729,6 +777,7 @@ impl App {
     }
 
     fn start_action(&mut self, action: HostAction) {
+        self.transcript_drag = None;
         let HostAction::Attach(agent) = &action;
         if let Some(pending) = &self.action {
             self.status = format!(
@@ -897,6 +946,8 @@ impl App {
     }
 
     fn reset_transcript(&mut self) {
+        self.transcript_drag = None;
+        self.copied_until = None;
         self.transcript = TranscriptView::default();
         self.transcript.graphics = self.kitty;
         self.transcript_agent = None;
@@ -1568,8 +1619,9 @@ impl App {
                     AgentControlResult::Exported { path } => {
                         Ok(format!("{name}: exported to {path}"))
                     }
-                    AgentControlResult::AssistantText { text: Some(text) } => Clipboard::new()
-                        .and_then(|mut clipboard| clipboard.set_text(text))
+                    AgentControlResult::AssistantText { text: Some(text) } => self
+                        .clipboard
+                        .set_text(text)
                         .map(|()| format!("Copied {}'s last assistant response", name))
                         .map_err(|error| format!("clipboard unavailable: {error}")),
                     AgentControlResult::AssistantText { text: None } => {
@@ -1695,6 +1747,7 @@ impl App {
 
     fn key_with_worker(&mut self, key: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
         let key = input_key(key)?;
+        self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
         // Cancel the prefix before modal/focus routing, but let Esc continue to
@@ -2202,7 +2255,7 @@ impl App {
                     Err(error) => self.status = error,
                 }
             }
-            Outcome::Yank(text) => match Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Outcome::Yank(text) => match self.clipboard.set_text(text) {
                 Ok(()) => self.status = "Copied to clipboard".into(),
                 Err(error) => self.status = format!("Clipboard unavailable: {error}"),
             },
@@ -2405,6 +2458,7 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        self.transcript_drag = None;
         if self.kill_armed() {
             self.cancel_kill();
             return;
@@ -2427,11 +2481,16 @@ impl App {
 
     fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
         if self.kill_armed() {
+            self.transcript_drag = None;
             self.cancel_kill();
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
         if self.help || self.picker.is_some() {
+            self.transcript_drag = None;
+            return;
+        }
+        if self.drag_mouse(kind, x, y, Instant::now()) {
             return;
         }
         if self.focus == Focus::Inbox
@@ -2503,8 +2562,31 @@ impl App {
                         self.focus = Focus::Tree;
                     }
                 } else if self.transcript_visible(x, y) {
+                    // The toast is chrome, not transcript text. A new drag dismisses it.
+                    if self.copied_until.take().is_some()
+                        && y == self.transcript_inner.y
+                        && self.transcript_inner.width >= 7
+                        && x >= self.transcript_inner.right() - 7
+                    {
+                        return;
+                    }
                     let row = y.saturating_sub(self.transcript_inner.y) as usize;
-                    self.transcript.click(row);
+                    let rows = self
+                        .transcript
+                        .visible_copy_rows(self.transcript_inner.height as usize)
+                        .to_vec();
+                    let column = usize::from(x - self.transcript_inner.x);
+                    let selectable = rows.get(row).is_some_and(|r| r.contains(column));
+                    self.transcript_drag = Some(TranscriptDrag {
+                        rows,
+                        rect: self.transcript_inner,
+                        scroll: self.transcript.scroll,
+                        agent: self.selected.clone(),
+                        anchor: (row, column),
+                        end: (row, column),
+                        selectable,
+                        moved: false,
+                    });
                     self.focus = Focus::Transcript;
                 } else if self.input_rect.contains(Position::new(x, y)) {
                     self.focus = Focus::Input;
@@ -2526,6 +2608,55 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Drag/release is captured even outside the transcript, never activating another pane.
+    fn drag_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) -> bool {
+        use crossterm::event::MouseButton::Left;
+        if !matches!(kind, MouseEventKind::Drag(Left) | MouseEventKind::Up(Left)) {
+            if !matches!(kind, MouseEventKind::Moved) {
+                self.transcript_drag = None;
+            }
+            return false;
+        }
+        let Some(mut drag) = self.transcript_drag.take() else {
+            return false;
+        };
+        if !self.drag_matches(&drag) {
+            return true;
+        }
+        drag.end = drag.endpoint(x, y);
+        drag.moved |= drag.end != drag.anchor;
+        if kind == MouseEventKind::Up(Left) {
+            if drag.moved && drag.selectable {
+                let text = selected_text(&drag.rows, drag.anchor, drag.end);
+                if !text.is_empty() {
+                    self.copied_until = None;
+                    match self.clipboard.set_text(text) {
+                        Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
+                        Err(error) => self.status = format!("Clipboard unavailable: {error}"),
+                    }
+                }
+            } else if !drag.moved && self.transcript_visible(x, y) {
+                // Defer a click until release: expanding on press would reflow a selection.
+                self.transcript.click(drag.anchor.0);
+            }
+        } else {
+            self.transcript_drag = Some(drag);
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn drag_matches(&self, drag: &TranscriptDrag) -> bool {
+        !self.transcript_hidden
+            && drag.rect == self.transcript_inner
+            && drag.scroll == self.transcript.scroll
+            && drag.agent == self.selected
+            && drag.rows
+                == self
+                    .transcript
+                    .visible_copy_rows(self.transcript_inner.height as usize)
     }
 
     fn transcript_visible(&self, x: u16, y: u16) -> bool {
@@ -3065,7 +3196,7 @@ impl App {
                         Err(error) => self.status = error,
                     }
                 }
-                Outcome::Yank(text) => match Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                Outcome::Yank(text) => match self.clipboard.set_text(text) {
                     Ok(()) => self.status = "Copied to clipboard".into(),
                     Err(error) => self.status = format!("Clipboard unavailable: {error}"),
                 },
@@ -3682,6 +3813,34 @@ impl App {
         }
         let visible = self.transcript.visible(height).to_vec();
         frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+        if self
+            .transcript_drag
+            .as_ref()
+            .is_some_and(|drag| !self.drag_matches(drag))
+        {
+            self.transcript_drag = None;
+        }
+        if let Some(drag) = &self.transcript_drag
+            && drag.moved
+            && drag.selectable
+        {
+            for (y, columns) in selected_cells(&drag.rows, drag.anchor, drag.end) {
+                for x in columns.take(inner.width as usize) {
+                    if x < inner.width as usize {
+                        frame.buffer_mut()[(inner.x + x as u16, inner.y + y as u16)]
+                            .set_style(Style::new().reversed());
+                    }
+                }
+            }
+        }
+        if self.copied_until.is_some() && inner.height > 0 && inner.width >= 7 {
+            let toast = Rect::new(inner.right() - 7, inner.y, 7, 1);
+            frame.render_widget(Clear, toast);
+            frame.render_widget(
+                Paragraph::new("Copied!").style(Style::new().green().bold()),
+                toast,
+            );
+        }
     }
 
     fn draw_picker(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {

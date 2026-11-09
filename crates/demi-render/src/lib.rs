@@ -17,6 +17,7 @@ pub mod markdown;
 mod markup;
 pub mod mermaid;
 pub mod model;
+pub mod selection;
 pub mod stream;
 pub mod tool;
 pub mod view;

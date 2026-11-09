@@ -3,6 +3,7 @@
 //! actions. It never connects to a daemon or harness itself.
 
 mod app;
+mod clipboard;
 mod files;
 mod graphics;
 mod terminal;
