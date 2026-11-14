@@ -33,6 +33,107 @@ fn physical(lines: &[Line<'_>], width: usize) {
     }
 }
 
+fn test_backend_rows(lines: &[Line<'_>], width: usize) -> Vec<String> {
+    test_backend_cells(lines, width)
+        .into_iter()
+        .map(|cells| {
+            let mut row = String::new();
+            for symbol in cells {
+                row.push_str(&symbol);
+            }
+            row.trim_end().to_owned()
+        })
+        .collect()
+}
+
+fn test_backend_buffer(lines: &[Line<'_>], width: usize) -> ratatui::buffer::Buffer {
+    let mut terminal =
+        ratatui::Terminal::new(TestBackend::new(width as u16, lines.len() as u16)).unwrap();
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new(lines.to_vec()), frame.area()))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn test_backend_cells(lines: &[Line<'_>], width: usize) -> Vec<Vec<String>> {
+    if width == 0 || lines.is_empty() {
+        return Vec::new();
+    }
+    let buffer = test_backend_buffer(lines, width);
+    (0..lines.len())
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x as u16, y as u16)].symbol().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+// The former body_gfx pipeline, kept in tests as a visible-output oracle for wrapped strings.
+fn legacy_cap_and_truncate(
+    mut lines: Vec<Line<'static>>,
+    width: usize,
+    from_end: bool,
+) -> Vec<Line<'static>> {
+    const BODY_CAP: usize = 40;
+    if lines.len() > BODY_CAP {
+        let hidden = lines.len() - BODY_CAP;
+        let note = Line::from(Span::styled(
+            format!(
+                "{} {hidden} more rows (attach for full output)",
+                crate::theme::ELLIPSIS
+            ),
+            crate::theme::MUTED,
+        ));
+        if from_end {
+            lines.drain(..hidden);
+            lines.insert(0, note);
+        } else {
+            lines.truncate(BODY_CAP);
+            lines.push(note);
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| crate::wrap::truncate(line, width))
+        .collect()
+}
+
+fn legacy_wrapped_body(
+    text: &str,
+    exit_code: Option<i32>,
+    width: usize,
+    from_end: bool,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let indent = width.saturating_sub(1).min(crate::tool::BLOCK_INDENT);
+    let inner_width = width - indent;
+    let mut lines: Vec<_> = text
+        .lines()
+        .flat_map(|line| {
+            crate::wrap::wrap_line(
+                Line::from(line.to_string()).style(crate::theme::MUTED),
+                inner_width,
+            )
+        })
+        .collect();
+    if let Some(code) = exit_code.filter(|code| *code != 0) {
+        lines.push(Line::from(Span::styled(
+            format!("exit {code}"),
+            crate::theme::FAILURE,
+        )));
+    }
+    legacy_cap_and_truncate(lines, inner_width, from_end)
+        .into_iter()
+        .map(|mut line| {
+            line.spans.insert(0, Span::raw(" ".repeat(indent)));
+            line
+        })
+        .collect()
+}
+
 #[test]
 fn fixture_widths_including_tiny_and_zero_are_physical_rows() {
     for make in [fixtures::pi, fixtures::claude, fixtures::dense] {
@@ -71,6 +172,179 @@ fn graphemes_survive_wrap_truncation_and_style_boundaries() {
     );
     physical(&crate::wrap::wrap_line(Line::from("界界"), 1), 1);
     assert_eq!(crate::wrap::truncate(Line::from("x"), 0).width(), 0);
+}
+
+fn test_body(
+    t: &Tool,
+    width: usize,
+    gfx: Option<&mut crate::graphics::Gfx<'_>>,
+) -> Vec<Line<'static>> {
+    crate::tool::body_gfx(t, width, gfx)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+#[test]
+fn wrapped_body_gfx_rows_match_legacy_output_for_unicode_and_exact_fit() {
+    let cases = [
+        ("CJK exact fit", "界界界界", 10),
+        ("combining and ZWJ", "e\u{301}👩‍💻界界", 8),
+        ("tabs and controls", "A\t界\r\u{7}e\u{301}", 12),
+    ];
+    for (name, text, width) in cases {
+        let tool = Tool {
+            name: "tool".into(),
+            kind: ToolKind::Execute,
+            params: String::new(),
+            status: ToolStatus::Done,
+            output: vec![ToolOut::Text(text.into())],
+            summary: None,
+        };
+        let actual = test_body(&tool, width, None);
+        let expected = legacy_wrapped_body(text, None, width, false);
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(
+            test_backend_rows(&actual, width),
+            test_backend_rows(&expected, width),
+            "{name}"
+        );
+        physical(&actual, width);
+    }
+
+    let exact = test_body(
+        &Tool {
+            name: "tool".into(),
+            kind: ToolKind::Execute,
+            params: String::new(),
+            status: ToolStatus::Done,
+            output: vec![ToolOut::Text("界界界界".into())],
+            summary: None,
+        },
+        10,
+        None,
+    );
+    assert_eq!(plain(&exact), "  界界界界");
+    assert_eq!(exact.len(), 1);
+}
+
+#[test]
+fn body_gfx_preserves_continuation_indent_combining_cell_placement() {
+    let text = "  \u{200b}ःःa";
+    let width = 5;
+    let tool = Tool {
+        name: "tool".into(),
+        kind: ToolKind::Execute,
+        params: String::new(),
+        status: ToolStatus::Done,
+        output: vec![ToolOut::Text(text.into())],
+        summary: None,
+    };
+    let actual = test_body(&tool, width, None);
+    let expected = legacy_wrapped_body(text, None, width, false);
+    let expected_cells = test_backend_cells(&expected, width);
+    assert_eq!(expected_cells[1][2], " ःः");
+    assert_eq!(expected_cells[1][3], " ");
+    assert_eq!(
+        test_backend_cells(&actual, width),
+        expected_cells,
+        "wrap continuation spaces can resegment with following marks"
+    );
+    assert_eq!(
+        test_backend_buffer(&actual, width),
+        test_backend_buffer(&expected, width),
+        "the full TestBackend buffer must match legacy truncate output"
+    );
+}
+
+#[test]
+fn wrapped_cross_style_zwj_grapheme_matches_legacy_backend_output() {
+    let emoji = "👩‍💻";
+    let source = Line::from(vec![
+        Span::styled("👩", Style::new().fg(Color::Red)),
+        Span::styled("‍💻", Style::new().fg(Color::Green)),
+    ]);
+    // Span widths count the two emoji independently; flattening finds one 2-cell grapheme.
+    assert_eq!(source.width(), 4);
+    let wrapped = crate::wrap::wrap_line(source, 2);
+    let legacy: Vec<_> = wrapped
+        .iter()
+        .cloned()
+        .map(|line| crate::wrap::truncate(line, 2))
+        .collect();
+    assert_eq!(plain(&wrapped), emoji);
+    assert_eq!(wrapped[0].width(), 2);
+    assert_eq!(wrapped[0].spans[0].content, emoji);
+    assert_eq!(wrapped[0].spans[0].style, Style::new().fg(Color::Red));
+    assert_eq!(wrapped, legacy);
+    assert_eq!(
+        test_backend_rows(&wrapped, 2),
+        test_backend_rows(&legacy, 2)
+    );
+}
+
+#[test]
+fn body_gfx_zero_width_exit_code_and_capped_notice_match_legacy_output() {
+    let zero_width = Tool {
+        name: "tool".into(),
+        kind: ToolKind::Execute,
+        params: String::new(),
+        status: ToolStatus::Done,
+        output: vec![ToolOut::Text("界e\u{301}👩‍💻".into())],
+        summary: None,
+    };
+    assert!(test_body(&zero_width, 0, None).is_empty());
+
+    let terminal = Tool {
+        name: "tool".into(),
+        kind: ToolKind::Execute,
+        params: String::new(),
+        status: ToolStatus::Failed,
+        output: vec![ToolOut::Terminal {
+            text: "row\n".repeat(41),
+            exit_code: Some(123456),
+        }],
+        summary: None,
+    };
+    let actual = test_body(&terminal, 6, None);
+    let expected = legacy_wrapped_body("row\n".repeat(41).as_str(), Some(123456), 6, true);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        test_backend_rows(&actual, 6),
+        test_backend_rows(&expected, 6)
+    );
+    assert_eq!(actual.len(), 41);
+    assert_eq!(plain(&actual).lines().next(), Some("  … 2…"));
+    assert_eq!(plain(&actual).lines().last(), Some("  exi…"));
+
+    let capped_text = (0..41)
+        .map(|i| format!("row{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let capped = Tool {
+        name: "tool".into(),
+        kind: ToolKind::Execute,
+        params: String::new(),
+        status: ToolStatus::Done,
+        output: vec![ToolOut::Text(capped_text.clone())],
+        summary: None,
+    };
+    let actual = test_body(&capped, 14, None);
+    let expected = legacy_wrapped_body(&capped_text, None, 14, false);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        test_backend_rows(&actual, 14),
+        test_backend_rows(&expected, 14)
+    );
+    assert_eq!(actual.len(), 41);
+    assert!(
+        plain(&actual)
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("  … 1 more")
+    );
+    physical(&actual, 14);
 }
 
 #[test]

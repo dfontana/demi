@@ -1,6 +1,6 @@
 use super::*;
 
-#[path = "transcript_selection_tests.rs"]
+#[path = "../transcript_selection_tests.rs"]
 mod transcript_selection;
 use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
@@ -23,6 +23,12 @@ fn row(id: &str) -> AgentRow {
         "openRequests":0,"subagentsRunning":0}))
     .unwrap()
 }
+fn tree_agent(id: &str, name: &str, parent: Option<&str>) -> AgentRow {
+    let mut agent = row(id);
+    agent.name = name.into();
+    agent.parent_id = parent.map(AgentId::from);
+    agent
+}
 fn request(id: &str, agent: &str, property: Value) -> InteractionRequest {
     serde_json::from_value(json!({"id":id,"agentId":agent,"createdAt":1,"nativeId":id,
         "body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s",
@@ -35,12 +41,25 @@ fn text_request(id: &str, agent: &str) -> InteractionRequest {
         json!({"type":"string","default":format!("default-{id}")}),
     )
 }
+fn updated_request(
+    request: &InteractionRequest,
+    message: &str,
+    answer_schema: Value,
+) -> InteractionRequest {
+    let mut wire = serde_json::to_value(request).unwrap();
+    wire["body"]["request"]["message"] = json!(message);
+    wire["body"]["request"]["requestedSchema"]["properties"]["answer"] = answer_schema;
+    serde_json::from_value(wire).unwrap()
+}
 fn app() -> App {
     App {
         agents: vec![row("agent-a"), row("agent-b")],
         selected: Some("agent-a".into()),
         editor_agent: Some("agent-a".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     }
 }
@@ -56,6 +75,104 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+struct ExternalEditorResult {
+    original: String,
+    result: Result<String, String>,
+}
+
+thread_local! {
+    // A one-shot, thread-local replacement avoids both terminal handoff and
+    // process-global $EDITOR changes in the key-routing unit tests.
+    static EXTERNAL_EDITOR_RESULT: RefCell<Option<ExternalEditorResult>> = const { RefCell::new(None) };
+}
+
+pub(super) fn external_editor_result(app: &App, text: &str) -> Option<Result<String, String>> {
+    EXTERNAL_EDITOR_RESULT.with(|slot| {
+        slot.borrow_mut().take().map(|stub| {
+            assert!(
+                app.redraw_after_external,
+                "redraw must be armed before invocation"
+            );
+            assert_eq!(text, stub.original, "the caller must send its own draft");
+            stub.result
+        })
+    })
+}
+
+fn check_external_editor_key(focus: Focus, result: Result<String, String>) {
+    let mut app = app();
+    app.inbox.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    app.focus = focus;
+    app.editor.set_text("input draft");
+    app.inbox.inbox_editor.set_text("inbox draft");
+    app.editor_revision = 7;
+    app.inbox.inbox_revision = 19;
+    app.set_status_kind(StatusKind::Disconnected, "existing status".into());
+    let input = focus == Focus::Input;
+    let original = if input { "input draft" } else { "inbox draft" };
+    EXTERNAL_EDITOR_RESULT.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(ExternalEditorResult {
+            original: original.into(),
+            result: result.clone(),
+        });
+    });
+
+    assert!(app.key(ctrl('g')).is_none());
+
+    EXTERNAL_EDITOR_RESULT.with(|slot| assert!(slot.borrow().is_none(), "editor was invoked"));
+    assert!(app.redraw_after_external);
+    let (expected_text, increment, status, kind) = match &result {
+        Ok(text) => (
+            text.as_str(),
+            1,
+            "existing status",
+            StatusKind::Disconnected,
+        ),
+        Err(error) => (original, 0, error.as_str(), StatusKind::Message),
+    };
+    assert_eq!(
+        app.editor.text(),
+        if input { expected_text } else { "input draft" }
+    );
+    assert_eq!(
+        app.inbox.inbox_editor.text(),
+        if input { "inbox draft" } else { expected_text }
+    );
+    assert_eq!(app.editor_revision, 7 + if input { increment } else { 0 });
+    assert_eq!(
+        app.inbox.inbox_revision,
+        19 + if input { 0 } else { increment }
+    );
+    assert_eq!(app.status, status);
+    assert_eq!(app.status_kind, kind);
+    assert_eq!(app.focus, focus);
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn input_external_editor_success_unchanged_and_error_preserve_target_and_status() {
+    for result in [
+        Ok("edited input".into()),
+        Ok("input draft".into()),
+        Err("editor failed".into()),
+    ] {
+        check_external_editor_key(Focus::Input, result);
+    }
+}
+
+#[test]
+fn inbox_external_editor_success_unchanged_and_error_preserve_target_and_status() {
+    for result in [
+        Ok("edited answer".into()),
+        Ok("inbox draft".into()),
+        Err("editor failed".into()),
+    ] {
+        check_external_editor_key(Focus::Inbox, result);
+    }
 }
 
 #[test]
@@ -99,34 +216,34 @@ fn tree_zero_height_keeps_the_existing_selected_row_scroll_result() {
 #[test]
 fn inbox_zero_height_leaves_the_clamped_offset_unchanged() {
     let mut app = app();
-    app.requests = (0..4)
+    app.inbox.requests = (0..4)
         .map(|i| text_request(&i.to_string(), "agent-a"))
         .collect();
-    app.inbox_scroll = usize::MAX;
-    app.inbox_index = 0;
+    app.inbox.inbox_scroll = usize::MAX;
+    app.inbox.inbox_index = 0;
     let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
     terminal
         .draw(|frame| app.draw_inbox(frame, frame.area()))
         .unwrap();
-    assert_eq!(app.inbox_list_rect.height, 0);
-    assert_eq!(app.inbox_scroll, app.requests.len());
+    assert_eq!(app.hit_rects.inbox_list_rect.height, 0);
+    assert_eq!(app.inbox.inbox_scroll, app.inbox.requests.len());
 }
 
 #[test]
 fn choices_zero_height_preserves_two_independent_if_result() {
     let mut app = app();
-    app.requests = vec![request(
+    app.inbox.requests = vec![request(
         "choice",
         "agent-a",
         json!({"type":"string","enum":["one","two","three"]}),
     )];
-    app.choice_index = 2;
-    app.choice_scroll = 0;
+    app.inbox.choice_index = 2;
+    app.inbox.choice_scroll = 0;
     let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
     terminal
         .draw(|frame| app.draw_inbox(frame, frame.area()))
         .unwrap();
-    assert_eq!(app.choice_scroll, 3);
+    assert_eq!(app.inbox.choice_scroll, 3);
 }
 
 fn header_lines(agent: &AgentRow, width: u16) -> [String; 2] {
@@ -213,8 +330,8 @@ fn reconnect_replaces_only_connection_status_kinds_regardless_of_wording() {
                     kind.clone()
                 }
             );
-            assert!(app.connected && app.link == Link::Up);
-            assert!(app.lists_due && app.hydrate_due);
+            assert!(app.link_state.connected && app.link_state.link == Link::Up);
+            assert!(app.link_state.lists_due && app.transcript_state.hydrate_due);
             drop(tx);
         }
     }
@@ -230,13 +347,13 @@ fn losing_the_connection_sets_its_kind_and_preserves_the_reconnect_delay() {
     let after = Instant::now();
     assert_eq!(app.status, "new connection-loss wording");
     assert_eq!(app.status_kind, StatusKind::Disconnected);
-    assert!(!app.connected && !app.kill_armed());
+    assert!(!app.link_state.connected && !app.kill_armed());
     assert!(
-        matches!(app.link, Link::Down(at) if at >= before + RECONNECT && at <= after + RECONNECT)
+        matches!(app.link_state.link, Link::Down(at) if at >= before + RECONNECT && at <= after + RECONNECT)
     );
-    app.link = Link::Subscribing;
+    app.link_state.link = Link::Subscribing;
     app.lost("another loss while reconnecting".into());
-    assert_eq!(app.link, Link::Subscribing);
+    assert_eq!(app.link_state.link, Link::Subscribing);
     assert_eq!(app.status_kind, StatusKind::Disconnected);
 }
 
@@ -343,7 +460,7 @@ fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
                 }
             );
             assert_eq!(app.editor.text(), "/custom edited");
-            assert!(app.pending.is_none() && app.deferred_slash.is_none());
+            assert!(app.pending.is_none() && app.popup.deferred_slash.is_none());
         }
     }
 }
@@ -363,7 +480,7 @@ fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
     );
     assert_eq!(app.status_kind, StatusKind::Message);
     assert_eq!(app.editor.text(), "/custom");
-    assert!(app.deferred_slash.is_none());
+    assert!(app.popup.deferred_slash.is_none());
 }
 
 #[test]
@@ -385,15 +502,15 @@ fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() 
         ] {
             let mut app = app();
             if inbox {
-                app.requests = vec![text_request("A", "agent-a")];
+                app.inbox.requests = vec![text_request("A", "agent-a")];
                 app.open_inbox();
-                app.inbox_editor.set_text("abcdef");
+                app.inbox.inbox_editor.set_text("abcdef");
             } else {
                 app.focus = Focus::Input;
                 app.editor.set_text("abcdef");
             }
             let revision = if inbox {
-                app.inbox_revision
+                app.inbox.inbox_revision
             } else {
                 app.editor_revision
             };
@@ -405,7 +522,7 @@ fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() 
             ] {
                 app.key(KeyEvent::new_with_kind(code, modifiers, kind));
                 let text = if inbox {
-                    app.inbox_editor.text()
+                    app.inbox.inbox_editor.text()
                 } else {
                     app.editor.text()
                 };
@@ -414,7 +531,7 @@ fn backspace_press_repeat_and_release_use_common_dispatch_in_prompt_and_inbox() 
             }
             assert_eq!(
                 if inbox {
-                    app.inbox_revision
+                    app.inbox.inbox_revision
                 } else {
                     app.editor_revision
                 },
@@ -640,12 +757,12 @@ fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
     assert!(app.tick_spinner(start + Duration::from_millis(100)));
     assert_eq!(app.spinner_glyph(), Some("⠙"));
 
-    app.lists_due = true;
+    app.link_state.lists_due = true;
     assert!(!app.spinner_active(), "a reconnect waits for its new list");
-    app.lists_due = false;
-    app.snapshot_inflight = true;
+    app.link_state.lists_due = false;
+    app.link_state.snapshot_inflight = true;
     assert!(!app.spinner_active(), "old active rows are stale in flight");
-    app.snapshot_inflight = false;
+    app.link_state.snapshot_inflight = false;
     assert!(app.spinner_active());
 }
 
@@ -654,18 +771,18 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
     let mut app = app();
     let a = text_request("A", "agent-a");
     let b = text_request("B", "agent-b");
-    app.requests = vec![a.clone(), b.clone()];
+    app.inbox.requests = vec![a.clone(), b.clone()];
     app.open_inbox();
     app.paste("draft for A");
-    let draft = app.inbox_editor.text();
-    app.requests = vec![b.clone(), a];
+    let draft = app.inbox.inbox_editor.text();
+    app.inbox.requests = vec![b.clone(), a];
     app.clamp_inbox();
-    assert_eq!(app.inbox_index, 1);
-    assert_eq!(app.inbox_editor.text(), draft);
-    app.requests = vec![b];
+    assert_eq!(app.inbox.inbox_index, 1);
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
+    app.inbox.requests = vec![b];
     app.clamp_inbox();
-    assert_eq!(app.inbox_request, Some("B".into()));
-    assert_eq!(app.inbox_editor.text(), "default-B");
+    assert_eq!(app.inbox.inbox_request, Some("B".into()));
+    assert_eq!(app.inbox.inbox_editor.text(), "default-B");
     app.answer_inbox(false);
     let Some(Work::Respond { id, response, .. }) = app.pending else {
         panic!("no answer")
@@ -675,6 +792,178 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
         serde_json::to_value(response).unwrap()["response"]["content"]["answer"],
         "default-B"
     );
+}
+
+#[test]
+fn inbox_list_rows_render_request_messages_without_materializing_forms() {
+    let mut app = app();
+    app.inbox.requests = vec![request(
+        "A",
+        "agent-a",
+        json!({"type":"string","default":"unused form"}),
+    )];
+    app.hit_rects.narrow = true;
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            app.draw_inbox(frame, area);
+        })
+        .unwrap();
+
+    let buffer = terminal.backend().buffer();
+    let rendered = (0..12)
+        .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("question-A"), "{rendered}");
+    assert_eq!(app.inbox.selected_form_cache.conversions.get(), 0);
+}
+
+#[test]
+fn selected_form_cache_reuses_only_an_identical_full_request() {
+    let cache = SelectedFormCache::default();
+    let original = request(
+        "same-id",
+        "agent-a",
+        json!({"type":"string","default":"original"}),
+    );
+    let first = cache.get(&original);
+    let repeated = cache.get(&original);
+    assert!(Arc::ptr_eq(&first, &repeated));
+    assert_eq!(cache.conversions.get(), 1);
+
+    let changed = updated_request(
+        &original,
+        "changed prompt",
+        json!({"type":"string","default":"changed"}),
+    );
+    let refreshed = cache.get(&changed);
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+    assert_eq!(refreshed.message, "changed prompt");
+    assert_eq!(refreshed.initial_text.as_deref(), Some("changed"));
+    assert_eq!(cache.conversions.get(), 2);
+}
+
+#[test]
+fn inbox_same_id_snapshot_refreshes_form_without_resetting_selection_or_draft() {
+    let mut app = app();
+    let snapshot = |requests| Snapshot {
+        agents: vec![row("agent-a"), row("agent-b")],
+        requests,
+        ..Snapshot::default()
+    };
+    let original = request(
+        "same-id",
+        "agent-a",
+        json!({"type":"string","default":"initial default"}),
+    );
+    app.apply_snapshot(Ok(snapshot(vec![original.clone()])));
+    app.open_inbox();
+    app.paste("unfinished draft");
+    let request_id = app.inbox.inbox_request.clone();
+    let draft = app.inbox.inbox_editor.text();
+    let revision = app.inbox.inbox_revision;
+    assert_eq!(
+        app.selected_form().unwrap().initial_text.as_deref(),
+        Some("initial default")
+    );
+    assert_eq!(app.inbox.selected_form_cache.conversions.get(), 1);
+
+    let changed = updated_request(
+        &original,
+        "updated question",
+        json!({"type":"string","default":"updated default"}),
+    );
+    app.apply_snapshot(Ok(snapshot(vec![changed])));
+    let form = app.selected_form().unwrap();
+    assert_eq!(form.message, "updated question");
+    assert_eq!(form.initial_text.as_deref(), Some("updated default"));
+    assert_eq!(app.inbox.selected_form_cache.conversions.get(), 2);
+    assert_eq!(app.inbox.inbox_index, 0);
+    assert_eq!(app.inbox.inbox_request, request_id);
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
+    assert_eq!(app.inbox.inbox_revision, revision);
+}
+
+#[test]
+fn inbox_same_id_snapshot_preserves_choice_index_and_answers_refreshed_choice() {
+    let mut app = app();
+    let snapshot = |requests| Snapshot {
+        agents: vec![row("agent-a"), row("agent-b")],
+        requests,
+        ..Snapshot::default()
+    };
+    let original = request(
+        "choice-id",
+        "agent-a",
+        json!({"type":"string","enum":["red","blue"]}),
+    );
+    app.apply_snapshot(Ok(snapshot(vec![original.clone()])));
+    app.open_inbox();
+    app.inbox.choice_index = 1;
+    let revision = app.inbox.inbox_revision;
+
+    let changed = updated_request(
+        &original,
+        "updated choices",
+        json!({"type":"string","enum":["green","amber"]}),
+    );
+    app.apply_snapshot(Ok(snapshot(vec![changed])));
+    let form = app.selected_form().unwrap();
+    assert_eq!(form.message, "updated choices");
+    assert_eq!(form.choices[1].label, "amber");
+    assert_eq!(app.inbox.choice_index, 1);
+    assert_eq!(app.inbox.inbox_revision, revision);
+
+    app.answer_inbox(false);
+    let Some(Work::Respond { response, .. }) = app.pending else {
+        panic!("no answer")
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["response"]["content"]["answer"],
+        "amber"
+    );
+}
+
+#[test]
+fn interaction_close_and_row_removal_evict_selected_form_cache() {
+    let mut app = app();
+    let original = text_request("same-id", "agent-a");
+    app.inbox.requests = vec![original.clone()];
+    app.open_inbox();
+    assert!(app.inbox.selected_form_cache.entry.borrow().is_some());
+
+    // A duplicate open invalidates only the matching converted form.
+    app.notify(opened(original.clone(), 1));
+    assert!(app.inbox.selected_form_cache.entry.borrow().is_none());
+    assert_eq!(
+        app.inbox.requests.as_slice(),
+        std::slice::from_ref(&original)
+    );
+    app.selected_form();
+    assert_eq!(app.inbox.selected_form_cache.conversions.get(), 2);
+
+    app.notify(closed("same-id", 2));
+    assert!(app.inbox.requests.is_empty());
+    assert!(app.inbox.selected_form_cache.entry.borrow().is_none());
+
+    // Reusing the closed ID with new body content cannot reuse its old form.
+    let reopened = updated_request(
+        &original,
+        "reopened question",
+        json!({"type":"string","default":"reopened default"}),
+    );
+    app.notify(opened(reopened.clone(), 3));
+    let form = app.selected_form().unwrap();
+    assert_eq!(form.message, "reopened question");
+    assert_eq!(form.initial_text.as_deref(), Some("reopened default"));
+
+    app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+        id: "agent-a".into(),
+    }));
+    assert!(app.inbox.requests.is_empty());
+    assert!(app.inbox.selected_form_cache.entry.borrow().is_none());
 }
 
 #[test]
@@ -691,32 +980,35 @@ fn inbox_snapshot_and_pushes_clamp_selection_without_spurious_redraws() {
     ])));
     app.open_inbox();
     app.paste("draft for A");
-    let draft = app.inbox_editor.text();
+    let draft = app.inbox.inbox_editor.text();
     app.dirty = false;
-    app.apply_snapshot(Ok(snapshot(app.requests.clone())));
+    app.apply_snapshot(Ok(snapshot(app.inbox.requests.clone())));
     assert!(!app.dirty, "an identical snapshot must not redraw");
-    assert_eq!(app.inbox_editor.text(), draft);
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
 
     app.apply_snapshot(Ok(snapshot(vec![text_request("B", "agent-b")])));
     assert!(std::mem::take(&mut app.dirty));
-    assert_eq!(app.inbox_request, Some("B".into()));
-    assert_eq!(app.inbox_editor.text(), "default-B");
+    assert_eq!(app.inbox.inbox_request, Some("B".into()));
+    assert_eq!(app.inbox.inbox_editor.text(), "default-B");
     app.paste(" draft for B");
-    let draft = app.inbox_editor.text();
+    let draft = app.inbox.inbox_editor.text();
     let mut earlier = text_request("C", "agent-a");
     earlier.created_at = demi_protocol::ids::Timestamp(0);
     app.notify(opened(earlier.clone(), 1));
     assert!(std::mem::take(&mut app.dirty));
-    assert_eq!(app.inbox_index, 1, "insertion preserves selected identity");
-    assert_eq!(app.inbox_editor.text(), draft);
+    assert_eq!(
+        app.inbox.inbox_index, 1,
+        "insertion preserves selected identity"
+    );
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
     app.notify(opened(earlier, 2));
     assert!(!app.dirty, "a duplicate open must not redraw");
 
     app.notify(closed("B", 3));
     assert!(std::mem::take(&mut app.dirty));
-    assert_eq!(app.inbox_index, 0);
-    assert_eq!(app.inbox_request, Some("C".into()));
-    assert_eq!(app.inbox_editor.text(), "default-C");
+    assert_eq!(app.inbox.inbox_index, 0);
+    assert_eq!(app.inbox.inbox_request, Some("C".into()));
+    assert_eq!(app.inbox.inbox_editor.text(), "default-C");
     app.notify(closed("B", 4));
     assert!(!app.dirty, "a duplicate close must not redraw");
 
@@ -724,9 +1016,9 @@ fn inbox_snapshot_and_pushes_clamp_selection_without_spurious_redraws() {
         id: "agent-a".into(),
     }));
     assert!(app.dirty);
-    assert_eq!(app.inbox_index, 0);
-    assert!(app.inbox_request.is_none());
-    assert!(app.inbox_editor.text().is_empty());
+    assert_eq!(app.inbox.inbox_index, 0);
+    assert!(app.inbox.inbox_request.is_none());
+    assert!(app.inbox.inbox_editor.text().is_empty());
 }
 
 #[test]
@@ -740,84 +1032,98 @@ fn snapshot_request_accounting_replays_buffered_events_against_the_saved_baselin
     let baseline = text_request("baseline", "agent-a");
     app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
     assert!(
-        !app.bell,
+        !app.inbox.bell,
         "startup requests establish the baseline silently"
     );
     assert_eq!(
-        app.known_requests,
+        app.inbox.known_requests,
         Some(HashSet::from([RequestId::from("baseline")]))
     );
 
     let (notes, feed) = mpsc::sync_channel(16);
-    app.feed = Some(feed);
-    app.snapshot_inflight = true;
+    app.link_state.feed = Some(feed);
+    app.link_state.snapshot_inflight = true;
     notes
         .send(Feed::Note(opened(text_request("transient", "agent-b"), 1)))
         .unwrap();
     notes.send(Feed::Note(closed("transient", 2))).unwrap();
     app.drain_feed();
-    assert_eq!(app.snapshot_notifications.len(), 2);
+    assert_eq!(app.link_state.snapshot_notifications.len(), 2);
     assert_eq!(
-        app.known_requests,
+        app.inbox.known_requests,
         Some(HashSet::from([RequestId::from("baseline")]))
     );
     app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
-    assert_eq!(app.requests.as_slice(), std::slice::from_ref(&baseline));
+    assert_eq!(
+        app.inbox.requests.as_slice(),
+        std::slice::from_ref(&baseline)
+    );
     assert!(
-        !app.bell,
+        !app.inbox.bell,
         "an open/close pair during the fetch does not ring"
     );
 
     // A repeated snapshot neither rings nor forgets the established baseline.
     app.apply_snapshot(Ok(snapshot(vec![baseline.clone()])));
-    assert!(!app.bell);
+    assert!(!app.inbox.bell);
     assert_eq!(
-        app.known_requests,
+        app.inbox.known_requests,
         Some(HashSet::from([RequestId::from("baseline")]))
     );
 
     let surviving = text_request("surviving", "agent-b");
-    app.snapshot_inflight = true;
+    app.link_state.snapshot_inflight = true;
     notes
         .send(Feed::Note(opened(surviving.clone(), 3)))
         .unwrap();
     app.drain_feed();
     app.apply_snapshot(Ok(snapshot(vec![baseline.clone(), surviving.clone()])));
     assert!(
-        std::mem::take(&mut app.bell),
+        std::mem::take(&mut app.inbox.bell),
         "a new surviving request rings"
     );
-    assert_eq!(app.requests, [baseline.clone(), surviving.clone()]);
+    assert_eq!(app.inbox.requests, [baseline.clone(), surviving.clone()]);
 
     app.apply_snapshot(Ok(snapshot(vec![baseline.clone(), surviving.clone()])));
-    assert!(!app.bell, "a repeated snapshot deduplicates the request");
+    assert!(
+        !app.inbox.bell,
+        "a repeated snapshot deduplicates the request"
+    );
 
     let focused = text_request("focused", "agent-a");
     app.apply_snapshot(Ok(snapshot(vec![baseline, surviving, focused.clone()])));
-    assert!(!app.bell, "the focused agent's new request is suppressed");
-    assert!(app.requests.iter().any(|request| request.id == focused.id));
+    assert!(
+        !app.inbox.bell,
+        "the focused agent's new request is suppressed"
+    );
+    assert!(
+        app.inbox
+            .requests
+            .iter()
+            .any(|request| request.id == focused.id)
+    );
 }
 
 #[test]
 fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
     for narrow in [false, true] {
         let mut app = app();
-        app.requests = vec![text_request("B", "agent-b")];
+        app.inbox.requests = vec![text_request("B", "agent-b")];
         app.open_inbox();
-        app.narrow = narrow;
-        app.inbox_detail_open = narrow;
+        app.hit_rects.narrow = narrow;
+        app.inbox.inbox_detail_open = narrow;
         app.key(ctrl('c'));
         assert!(
             matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
         );
         app.mutation_pending = false;
-        let revision = app.inbox_revision;
+        let revision = app.inbox.inbox_revision;
         for ch in "[]x".chars() {
             app.key(key(ch));
         }
-        assert_eq!(app.inbox_editor.text(), "default-B[]x");
-        assert_eq!(app.inbox_revision, revision + 3);
-        assert_eq!(app.inbox_request, Some("B".into()));
+        assert_eq!(app.inbox.inbox_editor.text(), "default-B[]x");
+        assert_eq!(app.inbox.inbox_revision, revision + 3);
+        assert_eq!(app.inbox.inbox_request, Some("B".into()));
         assert!(app.pending.is_none());
         app.key(ctrl('x'));
         let Some(Work::Respond {
@@ -879,7 +1185,10 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
         agents: vec![row("w1"), row("w2")],
         selected: Some("w1".into()),
         editor_agent: Some("w1".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     app.focus = Focus::Input;
@@ -950,7 +1259,7 @@ fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() 
 #[test]
 fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
     let mut app = app();
-    app.requests = vec![text_request("B", "agent-b")];
+    app.inbox.requests = vec![text_request("B", "agent-b")];
     app.open_inbox();
     app.key(ctrl('c'));
     assert!(
@@ -972,7 +1281,7 @@ fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
 #[test]
 fn x_cancels_choices_but_remains_literal_in_text() {
     let mut app = app();
-    app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
     app.open_inbox();
     app.key(key('x'));
     assert!(matches!(app.pending, Some(Work::Respond { .. })));
@@ -983,11 +1292,11 @@ fn x_cancels_choices_but_remains_literal_in_text() {
 fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
     for narrow in [false, true] {
         let mut app = app();
-        app.requests = vec![text_request("A", "agent-a")];
+        app.inbox.requests = vec![text_request("A", "agent-a")];
         app.open_inbox();
-        app.narrow = narrow;
-        app.inbox_detail_open = narrow;
-        let revision = app.inbox_revision;
+        app.hit_rects.narrow = narrow;
+        app.inbox.inbox_detail_open = narrow;
+        let revision = app.inbox.inbox_revision;
 
         for key_event in [
             code(CrosstermKeyCode::Esc),
@@ -1000,11 +1309,11 @@ fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
             app.key(key_event);
         }
 
-        assert!(!app.help);
+        assert!(!app.popup.help);
         assert_eq!(app.focus, Focus::Inbox);
-        assert_eq!(app.inbox_detail_open, narrow);
-        assert_eq!(app.inbox_editor.text(), "?efault-A");
-        assert_eq!(app.inbox_revision, revision + 1);
+        assert_eq!(app.inbox.inbox_detail_open, narrow);
+        assert_eq!(app.inbox.inbox_editor.text(), "?efault-A");
+        assert_eq!(app.inbox.inbox_revision, revision + 1);
         assert!(app.pending.is_none());
     }
 }
@@ -1024,8 +1333,8 @@ fn input_navigation_uses_the_rendered_width_and_cursor_row() {
 
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let cursor = terminal.backend_mut().get_cursor_position().unwrap();
-    assert_eq!(cursor.x, app.input_rect.x + 2);
-    assert_eq!(cursor.y, app.input_rect.y + 1);
+    assert_eq!(cursor.x, app.hit_rects.input_rect.x + 2);
+    assert_eq!(cursor.y, app.hit_rects.input_rect.y + 1);
 }
 
 #[test]
@@ -1051,17 +1360,17 @@ fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
 #[test]
 fn inbox_text_navigation_uses_the_rendered_editor_width() {
     let mut app = app();
-    app.requests = vec![text_request("A", "agent-a")];
+    app.inbox.requests = vec![text_request("A", "agent-a")];
     app.open_inbox();
-    app.inbox_editor =
+    app.inbox.inbox_editor =
         Editor::new("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
     let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
 
     terminal.draw(|frame| app.draw(frame)).unwrap();
-    let end = app.inbox_editor.text().len();
+    let end = app.inbox.inbox_editor.text().len();
     app.key(code(CrosstermKeyCode::Up));
     assert!(
-        app.inbox_editor.cursor_offset() < end,
+        app.inbox.inbox_editor.cursor_offset() < end,
         "Up follows the editor's rendered wrap width"
     );
 }
@@ -1082,10 +1391,10 @@ fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
         assert_eq!(app.editor.text().replacen(pasted, "", 1), "PRIVATE DRAFT");
         assert!(!app.mutation_pending);
         assert!(!app.quit);
-        app.requests = vec![text_request("A", "agent-a")];
+        app.inbox.requests = vec![text_request("A", "agent-a")];
         app.open_inbox();
         app.paste("[]x\r\n");
-        assert!(app.inbox_editor.text().ends_with("[]x\n"));
+        assert!(app.inbox.inbox_editor.text().ends_with("[]x\n"));
         assert!(!app.mutation_pending);
     }
 }
@@ -1155,7 +1464,10 @@ fn leader_modifier_and_unknown_key_boundaries_are_literal_not_table_derived() {
                 },
                 "{event:?}"
             );
-            assert_eq!(app.help, !control && code == CrosstermKeyCode::Char('?'));
+            assert_eq!(
+                app.popup.help,
+                !control && code == CrosstermKeyCode::Char('?')
+            );
             assert_eq!(
                 app.focus == Focus::Inbox,
                 !control && code == CrosstermKeyCode::Char('r')
@@ -1204,7 +1516,7 @@ fn leader_press_repeat_release_and_selection_route_in_every_pane() {
         for focus in [Focus::Tree, Focus::Transcript, Focus::Input, Focus::Inbox] {
             for ch in ['a', 's', 'x', 'R'] {
                 let mut app = app();
-                app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+                app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
                 app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
                 app.key(KeyEvent {
                     kind: KeyEventKind::Release,
@@ -1339,7 +1651,7 @@ fn leader_inbox_help_and_resume_all_do_not_require_a_selection() {
             assert_eq!(app.focus, Focus::Inbox);
             assert!(app.pending.is_none());
         } else if event == key('?') {
-            assert!(app.help && app.pending.is_none());
+            assert!(app.popup.help && app.pending.is_none());
         } else {
             assert!(matches!(app.pending, Some(Work::Resume(ref ids))
                 if ids == &[AgentId::from("agent-b")]));
@@ -1351,7 +1663,7 @@ fn leader_inbox_help_and_resume_all_do_not_require_a_selection() {
 #[test]
 fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
     let mut app = app();
-    app.requests = vec![text_request("B", "agent-b")];
+    app.inbox.requests = vec![text_request("B", "agent-b")];
     app.open_inbox();
     app.key(key(' '));
     let deadline = app.leader_deadline;
@@ -1360,13 +1672,13 @@ fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
         matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
     );
     assert_eq!(app.leader_deadline, deadline);
-    app.help = true;
+    app.popup.help = true;
     app.key(key('x'));
     assert!(!app.kill_armed());
-    assert!(app.help);
+    assert!(app.popup.help);
     assert_eq!(app.leader_deadline, deadline);
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help && app.leader_deadline.is_none());
+    assert!(!app.popup.help && app.leader_deadline.is_none());
 }
 
 #[test]
@@ -1461,7 +1773,7 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     let mut app = app();
     let status = app.status.clone();
     app.focus = Focus::Transcript;
-    app.narrow = true;
+    app.hit_rects.narrow = true;
     app.key(key(' '));
     assert!(app.leader_deadline.is_some());
 
@@ -1504,11 +1816,11 @@ fn leader_sequence_succeeds_before_its_deadline() {
 #[test]
 fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scroll() {
     let mut app = app();
-    app.requests = (0..45).map(|i| request(&i.to_string(), "agent-a", json!({
+    app.inbox.requests = (0..45).map(|i| request(&i.to_string(), "agent-a", json!({
         "type":"string", "enum": (0..45).map(|n| format!("option-{n:02}")).collect::<Vec<_>>()
     }))).collect();
     // Keep a prompt much taller than the viewport, independently of choices.
-    if let RequestBody::Elicitation(ref mut elicitation) = app.requests[0].body {
+    if let RequestBody::Elicitation(ref mut elicitation) = app.inbox.requests[0].body {
         let mut wire = serde_json::to_value(&*elicitation).unwrap();
         wire["message"] = json!(
             (0..100)
@@ -1542,7 +1854,161 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
     }
     let text = screen(&mut app, 110, 28);
     assert!(text.contains("question-40"), "{text}");
-    assert!(app.inbox_scroll > 0);
+    assert!(app.inbox.inbox_scroll > 0);
+}
+
+#[test]
+fn visible_tree_rows_preserve_natural_order_levels_and_invalid_fallbacks() {
+    let mut app = App {
+        agents: vec![
+            tree_agent("root", "director", None),
+            tree_agent("ten", "worker-10", Some("root")),
+            tree_agent("two", "worker-2", Some("root")),
+            tree_agent("two-later", "worker-2", Some("root")),
+            tree_agent("nested", "nested", Some("two")),
+            tree_agent("stray-child", "stray-child", Some("orphan")),
+            tree_agent("orphan", "orphan", Some("missing")),
+            tree_agent("cycle-a", "cycle-a", Some("cycle-b")),
+            tree_agent("cycle-b", "cycle-b", Some("cycle-a")),
+            tree_agent("cycle-child", "cycle-child", Some("cycle-a")),
+        ],
+        ..App::default()
+    };
+
+    let rows: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, level, has_children)| {
+            (row.id.0.as_str(), row.name.as_str(), *level, *has_children)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("root", "director", 0, true),
+            ("two", "worker-2", 1, true),
+            ("nested", "nested", 2, false),
+            ("two-later", "worker-2", 1, false),
+            ("ten", "worker-10", 1, false),
+            ("stray-child", "stray-child", 1, false),
+            ("orphan", "orphan", 0, true),
+            ("cycle-a", "cycle-a", 10, true),
+            ("cycle-b", "cycle-b", 10, true),
+            ("cycle-child", "cycle-child", 10, false),
+        ]
+    );
+
+    app.collapsed.insert("root".into());
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, _, _)| row.id.0.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "root",
+            "stray-child",
+            "orphan",
+            "cycle-a",
+            "cycle-b",
+            "cycle-child"
+        ]
+    );
+
+    app.collapsed.clear();
+    app.collapsed.insert("orphan".into());
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, _, _)| row.id.0.as_str())
+        .collect();
+    assert!(!names.contains(&"stray-child"));
+    assert!(names.contains(&"orphan"));
+
+    app.collapsed.clear();
+    app.collapsed.insert("cycle-a".into());
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, _, _)| row.id.0.as_str())
+        .collect();
+    assert!(!names.contains(&"cycle-a"));
+    assert!(!names.contains(&"cycle-b"));
+    assert!(!names.contains(&"cycle-child"));
+}
+
+#[test]
+fn duplicate_ids_do_not_hide_an_unrelated_fallback_row() {
+    let app = App {
+        agents: vec![
+            tree_agent("collapsed", "collapsed", None),
+            tree_agent("duplicate", "collapsed-child", Some("collapsed")),
+            tree_agent("duplicate", "unrelated-fallback", Some("missing")),
+        ],
+        collapsed: [AgentId::from("collapsed")].into(),
+        ..App::default()
+    };
+
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, _, _)| row.name.as_str())
+        .collect();
+    assert_eq!(names, ["collapsed", "unrelated-fallback"]);
+}
+
+#[test]
+fn duplicate_id_fallback_uses_first_parent_and_stops_at_repeated_ids() {
+    let app = App {
+        agents: vec![
+            tree_agent("root", "root", None),
+            tree_agent("dup", "first-dup", Some("dup")),
+            tree_agent("dup", "root-child-dup", Some("root")),
+            tree_agent("dup", "orphan-dup", Some("missing")),
+        ],
+        collapsed: [AgentId::from("root")].into(),
+        ..App::default()
+    };
+
+    let names: Vec<_> = app
+        .visible_agents()
+        .iter()
+        .map(|(row, _, _)| row.name.as_str())
+        .collect();
+    assert_eq!(names, ["root", "first-dup"]);
+}
+
+#[test]
+fn tree_click_selects_the_row_at_its_rendered_fallback_position() {
+    let mut app = App {
+        agents: vec![
+            tree_agent("child", "child", Some("orphan")),
+            tree_agent("root", "root", None),
+            tree_agent("orphan", "orphan", Some("missing")),
+        ],
+        selected: Some("root".into()),
+        focus: Focus::Tree,
+        ..App::default()
+    };
+    let rendered = screen(&mut app, 120, 14);
+    let (y, x) = tree_column(&rendered, "child");
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        x as u16,
+        y as u16,
+    );
+    assert_eq!(app.selected, Some("child".into()));
+
+    let rendered = screen(&mut app, 120, 14);
+    let (y, x) = tree_column(&rendered, "child");
+    let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(
+        terminal.backend().buffer()[(x as u16, y as u16)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
 }
 
 #[test]
@@ -1587,7 +2053,10 @@ fn nested_app() -> App {
         agents: vec![director, worker, sub, row("solo")],
         selected: Some("director".into()),
         editor_agent: Some("director".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     }
 }
@@ -1608,7 +2077,7 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
         let narrow = width < 92;
         let mut app = app();
         app.focus = Focus::Transcript;
-        app.connected = false;
+        app.link_state.connected = false;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
@@ -1619,19 +2088,22 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
         let transcript_y = pane_y + 2;
         let transcript_height = pane_height - 5; // header, input content and its two borders
         assert_eq!(
-            app.transcript_inner,
+            app.hit_rects.transcript_inner,
             Rect::new(pane_x + 1, transcript_y, pane_width - 2, transcript_height,),
             "one-column side insets, with no top/bottom border rows ({width}x{height})"
         );
         assert_eq!(
-            app.input_rect.y,
-            app.transcript_inner.y + app.transcript_inner.height,
+            app.hit_rects.input_rect.y,
+            app.hit_rects.transcript_inner.y + app.hit_rects.transcript_inner.height,
             "no empty row between transcript and input"
         );
-        assert_eq!(app.input_rect.height, 3, "the input frame remains");
+        assert_eq!(
+            app.hit_rects.input_rect.height, 3,
+            "the input frame remains"
+        );
 
         let buffer = terminal.backend().buffer();
-        for y in app.transcript_inner.y..app.input_rect.y {
+        for y in app.hit_rects.transcript_inner.y..app.hit_rects.input_rect.y {
             assert_eq!(buffer[(pane_x, y)].symbol(), " ", "left frame at row {y}");
             assert_eq!(
                 buffer[(pane_x + pane_width - 1, y)].symbol(),
@@ -1651,7 +2123,7 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
     for (width, height) in [(60, 30), (40, 20)] {
         let mut app = nested_app();
         // Tab visits the inbox only while it has requests.
-        app.requests = vec![request("A", "worker-1", json!({"type":"boolean"}))];
+        app.inbox.requests = vec![request("A", "worker-1", json!({"type":"boolean"}))];
         app.focus = Focus::Tree;
         let tree = screen(&mut app, width, height);
         assert!(tree.lines().next().unwrap().contains("Agents"), "{tree}");
@@ -1664,8 +2136,15 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         assert!(worker > director && sub > worker, "{tree}");
         assert_eq!(solo, director, "top-level rows line up: {tree}");
         assert!(tree.contains("?2"), "{tree}");
-        assert!(app.input_rect.height >= 3, "the input stays below the tree");
-        assert!(app.tree_rect.height > 3, "{:?}", app.tree_rect);
+        assert!(
+            app.hit_rects.input_rect.height >= 3,
+            "the input stays below the tree"
+        );
+        assert!(
+            app.hit_rects.tree_rect.height > 3,
+            "{:?}",
+            app.hit_rects.tree_rect
+        );
 
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.focus, Focus::Transcript);
@@ -1676,7 +2155,7 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         );
         assert!(!transcript.contains("Agents"), "{transcript}");
         assert_eq!(
-            app.tree_rect,
+            app.hit_rects.tree_rect,
             Rect::default(),
             "no hidden tree takes clicks"
         );
@@ -1687,7 +2166,7 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
         assert!(inbox.contains("Inbox"), "{inbox}");
         assert!(!inbox.contains("Transcript"), "{inbox}");
         assert_eq!(
-            app.tree_rect,
+            app.hit_rects.tree_rect,
             Rect::default(),
             "no hidden tree takes clicks"
         );
@@ -1700,7 +2179,7 @@ fn narrow_tab_cycles_tree_transcript_inbox_and_input_panes() {
             "footer: {input}"
         );
         assert!(
-            app.transcript_inner.height > 0,
+            app.hit_rects.transcript_inner.height > 0,
             "the transcript stays visible"
         );
         // Insert mode keeps Tab for the editor; Esc enters Normal mode,
@@ -1719,7 +2198,7 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
     for (width, height) in [(120, 16), (60, 16)] {
         let mut app = app();
         app.focus = Focus::Transcript;
-        app.transcript = TranscriptView::new(
+        app.transcript_state.transcript = TranscriptView::new(
             (0..40)
                 .map(|id| Item {
                     id,
@@ -1736,17 +2215,24 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
                 .collect(),
         );
         screen(&mut app, width, height);
-        let bottom = app.previous_transcript_max;
+        let bottom = app.transcript_state.previous_transcript_max;
         assert!(bottom > 3, "fixture should scroll at {width}x{height}");
-        let top = app.transcript_inner.y;
-        let gutter_x = app.transcript_inner.x - 1;
-        let content_x = app.transcript_inner.x;
+        let top = app.hit_rects.transcript_inner.y;
+        let gutter_x = app.hit_rects.transcript_inner.x - 1;
+        let content_x = app.hit_rects.transcript_inner.x;
         app.mouse(MouseEventKind::ScrollUp, gutter_x, top);
-        assert_eq!(app.transcript.scroll, bottom, "gutter is not the viewport");
+        assert_eq!(
+            app.transcript_state.transcript.scroll, bottom,
+            "gutter is not the viewport"
+        );
         app.mouse(MouseEventKind::ScrollUp, content_x, top);
-        assert_eq!(app.transcript.scroll, bottom - 3, "content wheel scrolls");
+        assert_eq!(
+            app.transcript_state.transcript.scroll,
+            bottom - 3,
+            "content wheel scrolls"
+        );
 
-        let first_visible = app.transcript.scroll as u64;
+        let first_visible = app.transcript_state.transcript.scroll as u64;
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
             content_x,
@@ -1754,7 +2240,7 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
         );
         assert_eq!(app.focus, Focus::Transcript);
         assert_eq!(
-            app.transcript.focused, None,
+            app.transcript_state.transcript.focused, None,
             "a press must not reflow a possible drag"
         );
         app.mouse(
@@ -1762,12 +2248,25 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
             content_x,
             top,
         );
-        assert_eq!(app.transcript.focused, Some(first_visible));
-        assert!(app.transcript.expanded.contains(&first_visible));
+        assert_eq!(app.transcript_state.transcript.focused, Some(first_visible));
+        assert!(
+            app.transcript_state
+                .transcript
+                .expanded
+                .contains(&first_visible)
+        );
         app.key(key('.'));
-        assert_eq!(app.transcript.focused, Some(first_visible + 1));
+        assert_eq!(
+            app.transcript_state.transcript.focused,
+            Some(first_visible + 1)
+        );
         app.key(code(CrosstermKeyCode::Enter));
-        assert!(app.transcript.expanded.contains(&(first_visible + 1)));
+        assert!(
+            app.transcript_state
+                .transcript
+                .expanded
+                .contains(&(first_visible + 1))
+        );
     }
 }
 
@@ -1777,7 +2276,7 @@ fn transcript_draw_reflows_before_clamping_and_keeps_tail_or_scrollback() {
 
     let mut app = app();
     app.focus = Focus::Transcript;
-    app.transcript = TranscriptView::new(
+    app.transcript_state.transcript = TranscriptView::new(
         (0..8)
             .map(|id| Item {
                 id,
@@ -1787,27 +2286,30 @@ fn transcript_draw_reflows_before_clamping_and_keeps_tail_or_scrollback() {
             .collect(),
     );
     assert!(screen(&mut app, 120, 16).contains("TAIL-7"));
-    let wide_max = app.previous_transcript_max;
+    let wide_max = app.transcript_state.previous_transcript_max;
     assert!(wide_max > 1);
-    assert_eq!(app.transcript.scroll, wide_max);
+    assert_eq!(app.transcript_state.transcript.scroll, wide_max);
 
     assert!(screen(&mut app, 40, 16).contains("TAIL-7"));
     assert!(
-        app.previous_transcript_max > wide_max,
+        app.transcript_state.previous_transcript_max > wide_max,
         "narrow text reflows"
     );
-    assert_eq!(app.transcript.scroll, app.previous_transcript_max);
+    assert_eq!(
+        app.transcript_state.transcript.scroll,
+        app.transcript_state.previous_transcript_max
+    );
 
-    app.transcript.scroll = 1;
+    app.transcript_state.transcript.scroll = 1;
     assert!(!screen(&mut app, 120, 16).contains("TAIL-7"));
     assert_eq!(
-        app.transcript.scroll, 1,
+        app.transcript_state.transcript.scroll, 1,
         "scrollback does not follow the tail"
     );
     assert!(screen(&mut app, 120, 100).contains("TAIL-7"));
-    assert_eq!(app.previous_transcript_max, 0);
+    assert_eq!(app.transcript_state.previous_transcript_max, 0);
     assert_eq!(
-        app.transcript.scroll, 0,
+        app.transcript_state.transcript.scroll, 0,
         "scrollback clamps to the new bounds"
     );
 }
@@ -1816,7 +2318,7 @@ fn transcript_draw_reflows_before_clamping_and_keeps_tail_or_scrollback() {
 fn inbox_layout_shows_full_pane_navigation_only_on_narrow_terminals() {
     for (width, height) in [(50, 30), (120, 30)] {
         let mut app = app();
-        app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+        app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
         app.open_inbox();
         let rendered = screen(&mut app, width, height);
         assert!(rendered.contains("Inbox"), "{width}x{height}: {rendered}");
@@ -1824,20 +2326,24 @@ fn inbox_layout_shows_full_pane_navigation_only_on_narrow_terminals() {
             rendered.contains("question-A"),
             "{width}x{height}: {rendered}"
         );
-        assert!(app.input_rect.height >= 3, "{width}: {:?}", app.input_rect);
+        assert!(
+            app.hit_rects.input_rect.height >= 3,
+            "{width}: {:?}",
+            app.hit_rects.input_rect
+        );
 
         assert!(rendered.contains("question-B"), "{rendered}");
         if width < 92 {
             assert!(!rendered.contains("default-A"), "list only: {rendered}");
             assert!(
-                app.inbox_list_rect.height > 10,
+                app.hit_rects.inbox_list_rect.height > 10,
                 "list should use the pane: {rendered}"
             );
             app.key(code(CrosstermKeyCode::Enter));
             let detail = screen(&mut app, width, height);
             assert!(detail.contains("question-A"), "{detail}");
             assert!(!detail.contains("question-B"), "detail only: {detail}");
-            assert_eq!(app.inbox_list_rect, Rect::default());
+            assert_eq!(app.hit_rects.inbox_list_rect, Rect::default());
             let answer_row = detail
                 .lines()
                 .position(|line| line.contains("default-A"))
@@ -1886,12 +2392,12 @@ fn narrow_inbox_list_opens_readable_full_pane_detail_and_esc_returns_in_steps() 
         );
         *elicitation = serde_json::from_value(wire).unwrap();
     }
-    app.requests = vec![text_request("other", "agent-b"), select];
+    app.inbox.requests = vec![text_request("other", "agent-b"), select];
     app.open_inbox();
     let list = screen(&mut app, 46, 22);
     assert!(list.contains("question-other"), "{list}");
     app.key(key('j'));
-    assert_eq!(app.inbox_index, 1);
+    assert_eq!(app.inbox.inbox_index, 1);
     app.key(code(CrosstermKeyCode::Enter));
     let detail = screen(&mut app, 46, 22);
     assert!(detail.contains("deliberately long question"), "{detail}");
@@ -1910,7 +2416,7 @@ fn narrow_inbox_list_opens_readable_full_pane_detail_and_esc_returns_in_steps() 
         "no nested list box: {detail}"
     );
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.inbox_detail_open);
+    assert!(!app.inbox.inbox_detail_open);
     assert_eq!(app.focus, Focus::Inbox);
     app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(app.focus, app.prior_focus);
@@ -1919,7 +2425,7 @@ fn narrow_inbox_list_opens_readable_full_pane_detail_and_esc_returns_in_steps() 
 #[test]
 fn narrow_permission_details_keep_long_option_names_visible() {
     let mut app = app();
-    app.requests = vec![serde_json::from_value(json!({
+    app.inbox.requests = vec![serde_json::from_value(json!({
         "id":"permission", "agentId":"agent-b", "createdAt":1, "nativeId":"native",
         "body":{"kind":"permission","request":{
             "sessionId":"s", "toolCall":{"toolCallId":"tool","title":"bash"},
@@ -1939,18 +2445,18 @@ fn narrow_permission_details_keep_long_option_names_visible() {
 #[test]
 fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode() {
     let mut app = app();
-    app.requests = vec![text_request("text", "agent-a")];
+    app.inbox.requests = vec![text_request("text", "agent-a")];
     app.open_inbox();
     screen(&mut app, 60, 18);
-    let draft = app.inbox_editor.text().to_owned();
+    let draft = app.inbox.inbox_editor.text().to_owned();
     app.paste("PRIVATE CLIPBOARD");
     assert_eq!(
-        app.inbox_editor.text(),
+        app.inbox.inbox_editor.text(),
         draft,
         "list view has no hidden editing"
     );
-    let revision = app.inbox_revision;
-    app.prompt_scroll = 6;
+    let revision = app.inbox.inbox_revision;
+    app.inbox.prompt_scroll = 6;
     for event in [
         ctrl('x'),
         ctrl('g'),
@@ -1965,31 +2471,37 @@ fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode
         code(CrosstermKeyCode::Right),
     ] {
         app.key(event);
-        assert_eq!(app.inbox_editor.text(), draft, "{event:?}");
-        assert_eq!(app.inbox_revision, revision, "{event:?}");
-        assert_eq!(app.prompt_scroll, 6, "{event:?}");
+        assert_eq!(app.inbox.inbox_editor.text(), draft, "{event:?}");
+        assert_eq!(app.inbox.inbox_revision, revision, "{event:?}");
+        assert_eq!(app.inbox.prompt_scroll, 6, "{event:?}");
         assert_eq!(app.focus, Focus::Inbox, "{event:?}");
-        assert!(app.inbox_editor.is_inserting(), "{event:?}");
-        assert!(!app.inbox_detail_open, "{event:?}");
+        assert!(app.inbox.inbox_editor.is_inserting(), "{event:?}");
+        assert!(!app.inbox.inbox_detail_open, "{event:?}");
         assert!(app.pending.is_none(), "{event:?}");
         assert!(app.leader_deadline.is_none(), "{event:?}");
         assert!(!app.redraw_after_external, "{event:?}");
     }
     app.key(code(CrosstermKeyCode::Enter));
     app.key(code(CrosstermKeyCode::PageDown));
-    assert_eq!(app.prompt_scroll, 9, "detail alone scrolls the prompt");
+    assert_eq!(
+        app.inbox.prompt_scroll, 9,
+        "detail alone scrolls the prompt"
+    );
     app.key(code(CrosstermKeyCode::PageUp));
-    assert_eq!(app.prompt_scroll, 6);
+    assert_eq!(app.inbox.prompt_scroll, 6);
     app.paste("answer");
-    assert_eq!(app.inbox_editor.text(), format!("{draft}answer"));
+    assert_eq!(app.inbox.inbox_editor.text(), format!("{draft}answer"));
     app.key(code(CrosstermKeyCode::Esc));
     assert!(
-        app.inbox_detail_open,
+        app.inbox.inbox_detail_open,
         "first Esc retains Helix Insert→Normal"
     );
-    assert_eq!(app.inbox_editor.mode(), demi_editor::Mode::Normal);
+    assert_eq!(app.inbox.inbox_editor.mode(), demi_editor::Mode::Normal);
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.inbox_detail_open, "second Esc returns to the list");
+    assert!(
+        !app.inbox.inbox_detail_open,
+        "second Esc returns to the list"
+    );
 }
 
 #[test]
@@ -2021,7 +2533,7 @@ fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
         assert!(!buffer[(x + 7, 0)].modifier.contains(Modifier::REVERSED));
         assert!(row(17).starts_with("✉"), "{}", row(17));
     }
-    app.requests = vec![text_request("waiting", "agent-a")];
+    app.inbox.requests = vec![text_request("waiting", "agent-a")];
     app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
     let long_name = screen(&mut app, 40, 18);
     let footer = long_name.lines().last().unwrap();
@@ -2041,12 +2553,12 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     assert!(!app.spinner_active());
     assert_eq!(app.spinner_glyph(), None);
 
-    app.requests = vec![text_request("waiting", "agent-a")];
+    app.inbox.requests = vec![text_request("waiting", "agent-a")];
     app.agents
         .iter_mut()
         .for_each(|row| row.status = RunStatus::Idle);
-    app.narrow = true;
-    app.link = Link::Up;
+    app.hit_rects.narrow = true;
+    app.link_state.link = Link::Up;
     let start = Instant::now();
     assert!(
         !app.tick_mail_pulse(start),
@@ -2069,7 +2581,7 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     // stop the pulse and reset its frame/timer independently.
     app.mail_pulse_frame = true;
     app.mail_pulse_next_tick = Some(start + 3 * MAIL_PULSE_INTERVAL);
-    app.snapshot_inflight = true;
+    app.link_state.snapshot_inflight = true;
     assert!(
         app.tick_mail_pulse(start + 3 * MAIL_PULSE_INTERVAL),
         "phase reset requests redraw"
@@ -2079,14 +2591,14 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
 
     // A lagged feed drops the subscription and freezes mail animation until
     // the resubscription establishes a current snapshot.
-    app.snapshot_inflight = false;
+    app.link_state.snapshot_inflight = false;
     app.mail_pulse_frame = true;
-    app.link = Link::Up;
+    app.link_state.link = Link::Up;
     let (tx, rx) = mpsc::channel();
-    app.feed = Some(rx);
+    app.link_state.feed = Some(rx);
     tx.send(Feed::Note(Notification::Lagged)).unwrap();
     app.drain_feed();
-    assert!(matches!(app.link, Link::Down(_)));
+    assert!(matches!(app.link_state.link, Link::Down(_)));
     assert!(
         app.tick_mail_pulse(start + 4 * MAIL_PULSE_INTERVAL),
         "lagged phase reset redraws"
@@ -2094,10 +2606,10 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     assert!(!app.mail_pulse_frame);
 
     // The disconnected gate is independent of the stale-snapshot gate.
-    app.link = Link::Up;
+    app.link_state.link = Link::Up;
     app.mail_pulse_frame = true;
     app.mail_pulse_next_tick = Some(start + 5 * MAIL_PULSE_INTERVAL);
-    app.connected = false;
+    app.link_state.connected = false;
     assert!(app.tick_mail_pulse(start + 5 * MAIL_PULSE_INTERVAL));
     assert!(
         !app.mail_pulse_frame,
@@ -2110,7 +2622,7 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     );
 
     // Reconnect re-arms a fresh interval rather than immediately toggling.
-    app.connected = true;
+    app.link_state.connected = true;
     assert!(!app.tick_mail_pulse(start + 6 * MAIL_PULSE_INTERVAL));
     assert!(app.tick_mail_pulse(start + 7 * MAIL_PULSE_INTERVAL));
     assert_eq!(app.mail_style().fg, Some(Color::Magenta));
@@ -2126,19 +2638,19 @@ fn inbox_tabs_precede_list_detail_and_text_form_routing() {
         ] {
             for code in [CrosstermKeyCode::Tab, CrosstermKeyCode::BackTab] {
                 let mut app = app();
-                app.requests = requests.clone();
+                app.inbox.requests = requests.clone();
                 app.open_inbox();
-                app.narrow = narrow;
-                app.inbox_detail_open = detail;
-                let draft = app.inbox_editor.text();
-                let revision = app.inbox_revision;
+                app.hit_rects.narrow = narrow;
+                app.inbox.inbox_detail_open = detail;
+                let draft = app.inbox.inbox_editor.text();
+                let revision = app.inbox.inbox_revision;
                 app.key(KeyEvent::new(
                     code,
                     KeyModifiers::ALT | KeyModifiers::CONTROL,
                 ));
-                assert_eq!(app.inbox_editor.text(), draft);
-                assert_eq!(app.inbox_revision, revision);
-                assert_eq!(app.inbox_detail_open, detail);
+                assert_eq!(app.inbox.inbox_editor.text(), draft);
+                assert_eq!(app.inbox.inbox_revision, revision);
+                assert_eq!(app.inbox.inbox_detail_open, detail);
                 if code == CrosstermKeyCode::Tab {
                     assert_eq!(app.focus, Focus::Input);
                     assert!(app.pending.is_none());
@@ -2163,7 +2675,7 @@ fn inbox_alt_arrows_share_request_navigation_and_reset_once_in_every_view() {
             ] {
                 for (code, index) in [(CrosstermKeyCode::Left, 2), (CrosstermKeyCode::Right, 1)] {
                     let mut app = app();
-                    app.requests = ["A", "B", "C"]
+                    app.inbox.requests = ["A", "B", "C"]
                         .map(|id| {
                             if text {
                                 text_request(id, "agent-b")
@@ -2173,26 +2685,29 @@ fn inbox_alt_arrows_share_request_navigation_and_reset_once_in_every_view() {
                         })
                         .to_vec();
                     app.open_inbox();
-                    app.narrow = narrow;
-                    app.inbox_detail_open = detail;
-                    app.inbox_editor.set_text("discard this draft");
-                    app.choice_index = 1;
-                    app.choice_scroll = 3;
-                    app.prompt_scroll = 6;
-                    app.inbox_free_scroll = true;
-                    let revision = app.inbox_revision;
+                    app.hit_rects.narrow = narrow;
+                    app.inbox.inbox_detail_open = detail;
+                    app.inbox.inbox_editor.set_text("discard this draft");
+                    app.inbox.choice_index = 1;
+                    app.inbox.choice_scroll = 3;
+                    app.inbox.prompt_scroll = 6;
+                    app.inbox.inbox_free_scroll = true;
+                    let revision = app.inbox.inbox_revision;
                     app.key(KeyEvent::new(code, modifiers));
-                    assert_eq!(app.inbox_index, index);
-                    assert_eq!(app.inbox_request.as_ref(), Some(&app.requests[index].id));
-                    assert_eq!(app.inbox_revision, revision + 1);
-                    assert_eq!(app.choice_index, 0);
-                    assert_eq!(app.choice_scroll, 0);
-                    assert_eq!(app.prompt_scroll, 0);
-                    assert!(!app.inbox_free_scroll);
-                    assert_eq!(app.inbox_detail_open, detail);
+                    assert_eq!(app.inbox.inbox_index, index);
+                    assert_eq!(
+                        app.inbox.inbox_request.as_ref(),
+                        Some(&app.inbox.requests[index].id)
+                    );
+                    assert_eq!(app.inbox.inbox_revision, revision + 1);
+                    assert_eq!(app.inbox.choice_index, 0);
+                    assert_eq!(app.inbox.choice_scroll, 0);
+                    assert_eq!(app.inbox.prompt_scroll, 0);
+                    assert!(!app.inbox.inbox_free_scroll);
+                    assert_eq!(app.inbox.inbox_detail_open, detail);
                     assert_eq!(app.focus, Focus::Inbox);
                     assert_eq!(
-                        app.inbox_editor.text(),
+                        app.inbox.inbox_editor.text(),
                         if text {
                             format!("default-{}", ["A", "B", "C"][index])
                         } else {
@@ -2214,26 +2729,26 @@ fn inbox_empty_and_choice_views_keep_common_help_and_escape_routing() {
             vec![request("A", "agent-b", json!({"type":"boolean"}))],
         ] {
             let mut app = app();
-            app.requests = requests;
+            app.inbox.requests = requests;
             app.focus = Focus::Transcript;
             app.open_inbox();
-            app.narrow = narrow;
-            app.inbox_detail_open = detail;
-            let revision = app.inbox_revision;
+            app.hit_rects.narrow = narrow;
+            app.inbox.inbox_detail_open = detail;
+            let revision = app.inbox.inbox_revision;
             app.key(key('?'));
-            assert!(app.help);
+            assert!(app.popup.help);
             app.key(code(CrosstermKeyCode::Esc));
-            assert!(!app.help, "the first Esc only closes help");
-            assert_eq!(app.inbox_detail_open, detail);
+            assert!(!app.popup.help, "the first Esc only closes help");
+            assert_eq!(app.inbox.inbox_detail_open, detail);
             assert_eq!(app.focus, Focus::Inbox);
             app.key(code(CrosstermKeyCode::Esc));
             if narrow && detail {
-                assert!(!app.inbox_detail_open);
+                assert!(!app.inbox.inbox_detail_open);
                 assert_eq!(app.focus, Focus::Inbox);
                 app.key(code(CrosstermKeyCode::Esc));
             }
             assert_eq!(app.focus, Focus::Transcript);
-            assert_eq!(app.inbox_revision, revision);
+            assert_eq!(app.inbox.inbox_revision, revision);
             assert!(app.pending.is_none());
         }
     }
@@ -2242,13 +2757,19 @@ fn inbox_empty_and_choice_views_keep_common_help_and_escape_routing() {
 #[test]
 fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
     let mut app = app();
-    app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
     app.key(key('r'));
     assert_eq!(app.focus, Focus::Inbox, "r focuses the inbox pane");
     let rendered = screen(&mut app, 120, 30);
     assert!(rendered.contains("question-A"), "{rendered}");
-    assert!(app.tree_rect.width > 0, "the agent tree remains visible");
-    assert!(app.input_rect.height >= 3, "the input remains visible");
+    assert!(
+        app.hit_rects.tree_rect.width > 0,
+        "the agent tree remains visible"
+    );
+    assert!(
+        app.hit_rects.input_rect.height >= 3,
+        "the input remains visible"
+    );
 
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.focus, Focus::Input);
@@ -2273,7 +2794,7 @@ fn tab_skips_an_empty_inbox() {
     app.focus = Focus::Transcript;
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.focus, Focus::Input, "no requests: transcript → input");
-    app.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
     app.focus = Focus::Transcript;
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.focus, Focus::Inbox);
@@ -2282,20 +2803,20 @@ fn tab_skips_an_empty_inbox() {
 #[test]
 fn answering_the_last_request_returns_to_the_prior_pane() {
     let mut app = app();
-    app.requests = vec![
+    app.inbox.requests = vec![
         request("A", "agent-a", json!({"type":"boolean"})),
         request("B", "agent-b", json!({"type":"boolean"})),
     ];
     app.focus = Focus::Transcript;
     app.key(key('r'));
-    let revision = app.inbox_revision;
+    let revision = app.inbox.inbox_revision;
     app.complete(Completion::Responded {
         id: "A".into(),
         revision,
         result: Ok(()),
     });
     assert_eq!(app.focus, Focus::Inbox, "another request is still open");
-    app.requests.retain(|r| r.id != "A".into());
+    app.inbox.requests.retain(|r| r.id != "A".into());
     app.complete(Completion::Responded {
         id: "B".into(),
         revision,
@@ -2307,7 +2828,7 @@ fn answering_the_last_request_returns_to_the_prior_pane() {
 #[test]
 fn space_x_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
     let mut app = app();
-    app.requests = vec![request(
+    app.inbox.requests = vec![request(
         "A",
         "agent-a",
         json!({"type":"string","enum":["red","blue"]}),
@@ -2405,7 +2926,7 @@ fn footer_has_no_leading_separator_without_a_status() {
 #[test]
 fn wide_help_shows_every_entry_whole() {
     let mut app = app();
-    app.help = true;
+    app.popup.help = true;
     let rendered = screen(&mut app, 160, 40);
     assert!(
         rendered.contains("slash commands: ↑/↓ choose, tab complete"),
@@ -2476,39 +2997,39 @@ fn scrolling_narrow_help_shows_all_leader_descriptions_and_page_step() {
     ] {
         assert!(seen.contains(expected), "missing {expected}");
     }
-    assert!(app.help_scroll > 0);
+    assert!(app.popup.help_scroll > 0);
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help && app.help_scroll == 0);
+    assert!(!app.popup.help && app.popup.help_scroll == 0);
 }
 
 #[test]
 fn inbox_list_click_selects_a_request_and_input_click_changes_pane() {
     let mut app = app();
-    app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+    app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
     app.open_inbox();
     screen(&mut app, 60, 30);
-    let list = app.inbox_list_rect;
+    let list = app.hit_rects.inbox_list_rect;
     assert!(list.height >= 2, "visible request rows: {list:?}");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         list.x,
         list.y,
     );
-    assert_eq!(app.inbox_editor.text(), "default-A");
+    assert_eq!(app.inbox.inbox_editor.text(), "default-A");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         list.x,
         list.y + 1,
     );
-    assert_eq!(app.inbox_index, 1);
-    assert_eq!(app.inbox_request, Some("B".into()));
-    assert_eq!(app.inbox_editor.text(), "default-B");
+    assert_eq!(app.inbox.inbox_index, 1);
+    assert_eq!(app.inbox.inbox_request, Some("B".into()));
+    assert_eq!(app.inbox.inbox_editor.text(), "default-B");
     app.key(code(CrosstermKeyCode::Enter));
     screen(&mut app, 60, 30);
     app.paste("edit-B");
-    assert_eq!(app.inbox_editor.text(), "default-Bedit-B");
+    assert_eq!(app.inbox.inbox_editor.text(), "default-Bedit-B");
 
-    let input = app.input_rect;
+    let input = app.hit_rects.input_rect;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         input.x + 2,
@@ -2520,21 +3041,24 @@ fn inbox_list_click_selects_a_request_and_input_click_changes_pane() {
 #[test]
 fn inbox_wheel_scrolls_without_selection_and_the_next_key_reveals_selection() {
     let mut app = app();
-    app.requests = (0..12)
+    app.inbox.requests = (0..12)
         .map(|n| text_request(&format!("{n:02}"), "agent-a"))
         .collect();
     app.open_inbox();
     screen(&mut app, 120, 16);
-    let list = app.inbox_list_rect;
+    let list = app.hit_rects.inbox_list_rect;
     app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
     screen(&mut app, 120, 16);
-    assert!(app.inbox_scroll > 0);
-    assert_eq!(app.inbox_index, 0, "the wheel only scrolls");
+    assert!(app.inbox.inbox_scroll > 0);
+    assert_eq!(app.inbox.inbox_index, 0, "the wheel only scrolls");
 
     app.key(KeyEvent::new(CrosstermKeyCode::Right, KeyModifiers::ALT));
-    assert_eq!(app.inbox_index, 1);
+    assert_eq!(app.inbox.inbox_index, 1);
     screen(&mut app, 120, 16);
-    assert_eq!(app.inbox_scroll, 1, "request navigation reveals selection");
+    assert_eq!(
+        app.inbox.inbox_scroll, 1,
+        "request navigation reveals selection"
+    );
 }
 
 #[test]
@@ -2609,7 +3133,7 @@ fn narrow_clicks_hit_the_rows_drawn() {
         !rendered.lines().last().unwrap().contains("TRANSCRIPT"),
         "footer: {rendered}"
     );
-    assert_eq!(app.tree_rect, Rect::default());
+    assert_eq!(app.hit_rects.tree_rect, Rect::default());
     app.key(code(CrosstermKeyCode::Esc));
     let rendered = screen(&mut app, 60, 30);
     let (y, x) = tree_column(&rendered, "solo");
@@ -2622,7 +3146,7 @@ fn narrow_clicks_hit_the_rows_drawn() {
     assert_eq!(app.focus, Focus::Transcript);
     screen(&mut app, 60, 30);
     // Where tree rows were drawn a click now reaches the transcript.
-    let transcript = app.transcript_inner;
+    let transcript = app.hit_rects.transcript_inner;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         transcript.x + 1,
@@ -2631,7 +3155,7 @@ fn narrow_clicks_hit_the_rows_drawn() {
     assert_eq!(app.focus, Focus::Transcript);
     assert_eq!(app.selected, Some("solo".into()));
     // A click on the input focuses it; the transcript stays.
-    let input = app.input_rect;
+    let input = app.hit_rects.input_rect;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         input.x + 2,
@@ -2644,7 +3168,7 @@ fn narrow_clicks_hit_the_rows_drawn() {
         "footer: {rendered}"
     );
     assert!(
-        app.transcript_inner.height > 0,
+        app.hit_rects.transcript_inner.height > 0,
         "the transcript stays visible"
     );
     // Header rows identify the selection but no longer act as agent tabs.
@@ -2665,7 +3189,7 @@ fn the_wheel_scrolls_the_tree_in_both_layouts() {
         app.selected = Some("agent-00".into());
         app.focus = Focus::Tree;
         screen(&mut app, width, height);
-        let tree = app.tree_rect;
+        let tree = app.hit_rects.tree_rect;
         app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
         app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
         let rendered = screen(&mut app, width, height);
@@ -2706,7 +3230,7 @@ fn the_wheel_scrolls_the_tree_in_both_layouts() {
 #[test]
 fn narrow_help_is_one_column_that_scrolls() {
     let mut app = nested_app();
-    app.help = true;
+    app.popup.help = true;
     let rendered = screen(&mut app, 40, 20);
     assert!(rendered.contains("Keys"), "{rendered}");
     assert!(rendered.contains("next pane / focus pane"), "{rendered}");
@@ -2716,7 +3240,7 @@ fn narrow_help_is_one_column_that_scrolls() {
         screen(&mut app, 40, 20);
     }
     let rendered = screen(&mut app, 40, 20);
-    assert!(app.help_scroll > 0);
+    assert!(app.popup.help_scroll > 0);
     assert!(
         rendered.contains("decline"),
         "scrolled to the inbox keys: {rendered}"
@@ -2730,10 +3254,10 @@ fn narrow_help_is_one_column_that_scrolls() {
         assert!(rendered.contains(expected), "{expected}: {rendered}");
     }
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help);
-    assert_eq!(app.help_scroll, 0);
+    assert!(!app.popup.help);
+    assert_eq!(app.popup.help_scroll, 0);
     // Wide terminals keep the two-column overlay.
-    app.help = true;
+    app.popup.help = true;
     let rendered = screen(&mut app, 120, 30);
     assert!(rendered.contains("fold/unfold subagents"), "{rendered}");
     assert!(rendered.contains("back to agents (narrow)"), "{rendered}");
@@ -2747,7 +3271,11 @@ fn a_short_narrow_terminal_keeps_tree_rows_and_the_input() {
     let rendered = screen(&mut app, 60, 12);
     assert!(rendered.contains("director"), "{rendered}");
     assert!(rendered.contains("DRAFT-TEXT"), "{rendered}");
-    assert!(app.input_rect.height >= 3, "{:?}", app.input_rect);
+    assert!(
+        app.hit_rects.input_rect.height >= 3,
+        "{:?}",
+        app.hit_rects.input_rect
+    );
     // Moving past the visible rows scrolls the tree.
     for _ in 0..3 {
         app.key(key('j'));
@@ -2824,13 +3352,16 @@ fn slash_popup_literal_rows_preserve_exact_first_order_description_styles_and_se
                     ("copy-tree", "prompt"),
                 ]);
                 catalog[3].description = None;
-                app.commands.insert("agent-a".into(), catalog);
+                app.popup.commands.insert("agent-a".into(), catalog);
                 app.editor.set_text("/copy");
-                app.slash_index = index;
-                app.slash_chosen = chosen;
+                app.popup.slash_index = index;
+                app.popup.slash_chosen = chosen;
                 let buffer = popup_buffer(&mut app, width, height);
-                assert_eq!(app.slash_popup, Some((area, 0)));
-                assert_eq!((app.slash_index, app.slash_chosen), (index, chosen));
+                assert_eq!(app.hit_rects.slash_popup, Some((area, 0)));
+                assert_eq!(
+                    (app.popup.slash_index, app.popup.slash_chosen),
+                    (index, chosen)
+                );
                 assert_popup_output(
                     &buffer,
                     area,
@@ -2877,7 +3408,7 @@ fn path_popup_literal_rows_preserve_listing_order_prefixes_and_file_directory_st
                 let mut app = at_app(root.path());
                 app.editor.set_text(text);
                 let (_, query) = app.at_query().unwrap();
-                app.listings.insert(
+                app.popup.listings.insert(
                     query.source,
                     Listing::Ready(
                         ["zeta.rs", "docs/", "alpha-long-file-name.rs"]
@@ -2885,15 +3416,15 @@ fn path_popup_literal_rows_preserve_listing_order_prefixes_and_file_directory_st
                             .to_vec(),
                     ),
                 );
-                app.slash_index = index;
+                app.popup.slash_index = index;
                 let buffer = popup_buffer(&mut app, width, height);
-                assert_eq!(app.slash_popup, Some((area, 0)));
+                assert_eq!(app.hit_rects.slash_popup, Some((area, 0)));
                 assert_eq!(
-                    app.slash_index, index,
+                    app.popup.slash_index, index,
                     "drawing must not clamp stored selection"
                 );
                 assert!(
-                    !app.slash_chosen,
+                    !app.popup.slash_chosen,
                     "highlight does not imply an explicit choice"
                 );
                 assert_popup_output(
@@ -2926,7 +3457,7 @@ fn overflowing_popup(root: &std::path::Path, paths: bool) -> App {
     } else {
         let mut app = slash_app();
         app.editor.set_text("/");
-        app.commands.insert(
+        app.popup.commands.insert(
             "agent-a".into(),
             commands(&[
                 ("c00", "prompt"),
@@ -2988,11 +3519,11 @@ fn both_popup_windows_preserve_literal_overflow_starts_clipping_and_scroll_polic
                 [(0, 0, 0), (7, 0, 7), (8, 1, 7), (9, 2, 7), (99, 4, 7)]
             {
                 let mut app = overflowing_popup(root.path(), paths);
-                app.slash_index = index;
+                app.popup.slash_index = index;
                 let buffer = popup_buffer(&mut app, width, height);
-                assert_eq!(app.slash_popup, Some((area, first)));
-                assert_eq!(app.input_rect.y, area.bottom());
-                assert_eq!(app.slash_index, index);
+                assert_eq!(app.hit_rects.slash_popup, Some((area, first)));
+                assert_eq!(app.hit_rects.input_rect.y, area.bottom());
+                assert_eq!(app.popup.slash_index, index);
                 assert_popup_output(
                     &buffer,
                     area,
@@ -3001,24 +3532,30 @@ fn both_popup_windows_preserve_literal_overflow_starts_clipping_and_scroll_polic
                     (selected_row < visible).then_some(selected_row),
                 );
                 // Wheel events still scroll the transcript, not the popup's selection.
-                let scroll = app.transcript.scroll;
+                let scroll = app.transcript_state.transcript.scroll;
                 app.mouse(MouseEventKind::ScrollDown, area.x + 2, area.y + 1);
-                assert_eq!(app.transcript.scroll, scroll + 3);
+                assert_eq!(app.transcript_state.transcript.scroll, scroll + 3);
                 app.mouse(MouseEventKind::ScrollUp, area.x + 2, area.y + 1);
-                assert_eq!(app.transcript.scroll, scroll);
-                assert_eq!(app.slash_index, index);
-                assert!(!app.slash_chosen);
+                assert_eq!(app.transcript_state.transcript.scroll, scroll);
+                assert_eq!(app.popup.slash_index, index);
+                assert!(!app.popup.slash_chosen);
             }
         }
         // Keyboard movement still rewindows identically in either direction.
         let mut app = overflowing_popup(root.path(), paths);
-        app.slash_index = 7;
+        app.popup.slash_index = 7;
         app.key(code(CrosstermKeyCode::Down));
         popup_buffer(&mut app, 120, 30);
-        assert_eq!(app.slash_popup, Some((Rect::new(40, 16, 80, 10), 1)));
+        assert_eq!(
+            app.hit_rects.slash_popup,
+            Some((Rect::new(40, 16, 80, 10), 1))
+        );
         app.key(code(CrosstermKeyCode::Up));
         popup_buffer(&mut app, 120, 30);
-        assert_eq!(app.slash_popup, Some((Rect::new(40, 16, 80, 10), 0)));
+        assert_eq!(
+            app.hit_rects.slash_popup,
+            Some((Rect::new(40, 16, 80, 10), 0))
+        );
     }
 }
 
@@ -3047,16 +3584,20 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
             }
             for (x, y, selected) in clicks {
                 let mut app = overflowing_popup(root.path(), paths);
-                app.slash_index = 9;
+                app.popup.slash_index = 9;
                 popup_buffer(&mut app, width, height);
-                assert_eq!(app.slash_popup, Some((area, 2)));
+                assert_eq!(app.hit_rects.slash_popup, Some((area, 2)));
                 app.mouse(
                     MouseEventKind::Down(crossterm::event::MouseButton::Left),
                     x,
                     y,
                 );
-                assert_eq!(app.slash_index, selected.unwrap_or(9), "{paths} {x},{y}");
-                assert_eq!(app.slash_chosen, selected.is_some());
+                assert_eq!(
+                    app.popup.slash_index,
+                    selected.unwrap_or(9),
+                    "{paths} {x},{y}"
+                );
+                assert_eq!(app.popup.slash_chosen, selected.is_some());
                 if area.contains(Position::new(x, y)) {
                     assert_eq!(
                         app.focus,
@@ -3119,10 +3660,12 @@ fn popup_empty_loading_waiting_and_error_rows_keep_distinct_literal_output() {
                     None,
                 ),
             );
-            app.transcript.sync(app.model.entries());
+            app.transcript_state
+                .transcript
+                .sync(app.transcript_state.model.entries());
             match state {
                 1 => {
-                    app.commands.insert("agent-a".into(), vec![]);
+                    app.popup.commands.insert("agent-a".into(), vec![]);
                 }
                 2 | 3 => {
                     app.key(code(CrosstermKeyCode::Enter));
@@ -3138,19 +3681,20 @@ fn popup_empty_loading_waiting_and_error_rows_keep_distinct_literal_output() {
                         assert_eq!(app.status, "Slash commands unavailable: catalog failed");
                     }
                 }
-                4 => app.listings.clear(),
+                4 => app.popup.listings.clear(),
                 6 => {
                     let (_, query) = app.at_query().unwrap();
-                    app.listings
+                    app.popup
+                        .listings
                         .insert(query.source, Listing::Failed("permission denied".into()));
                 }
                 _ => {}
             }
-            app.slash_index = 99;
+            app.popup.slash_index = 99;
             let status = app.status.clone();
             let draft = app.editor.text();
             let buffer = popup_buffer(&mut app, width, height);
-            assert_eq!(app.slash_popup, Some((area, 0)));
+            assert_eq!(app.hit_rects.slash_popup, Some((area, 0)));
             assert_popup_output(
                 &buffer,
                 area,
@@ -3173,8 +3717,8 @@ fn popup_empty_loading_waiting_and_error_rows_keep_distinct_literal_output() {
                     area.x + 2,
                     y,
                 );
-                assert_eq!(app.slash_index, 99);
-                assert!(!app.slash_chosen);
+                assert_eq!(app.popup.slash_index, 99);
+                assert!(!app.popup.slash_chosen);
                 assert_eq!(app.focus, Focus::Input);
             }
             assert_eq!(app.status, status);
@@ -3190,17 +3734,17 @@ fn both_popups_clear_stale_hit_rects_when_closed_or_too_short_to_draw() {
         for width in [60, 120] {
             let mut app = overflowing_popup(root.path(), paths);
             popup_buffer(&mut app, width, 20);
-            assert!(app.slash_popup.is_some());
+            assert!(app.hit_rects.slash_popup.is_some());
             popup_buffer(&mut app, width, 8);
             assert!(
-                app.slash_popup.is_none(),
+                app.hit_rects.slash_popup.is_none(),
                 "two transcript rows cannot fit a popup"
             );
             popup_buffer(&mut app, width, 20);
-            assert!(app.slash_popup.is_some());
+            assert!(app.hit_rects.slash_popup.is_some());
             app.editor.set_text("ordinary text");
             popup_buffer(&mut app, width, 20);
-            assert!(app.slash_popup.is_none());
+            assert!(app.hit_rects.slash_popup.is_none());
         }
     }
 }
@@ -3219,18 +3763,18 @@ fn slash_popup_stays_between_the_transcript_and_input_in_both_layouts() {
     ]);
     for (width, height) in [(120, 12), (60, 12)] {
         let mut app = slash_app();
-        app.commands.insert("agent-a".into(), many.clone());
+        app.popup.commands.insert("agent-a".into(), many.clone());
         app.key(key('/'));
         screen(&mut app, width, height);
-        let (popup, _) = app.slash_popup.expect("slash popup drawn");
+        let (popup, _) = app.hit_rects.slash_popup.expect("slash popup drawn");
         assert!(
-            popup.y >= app.transcript_inner.y,
+            popup.y >= app.hit_rects.transcript_inner.y,
             "popup must not cover the agent header: {popup:?}, transcript {:?}",
-            app.transcript_inner
+            app.hit_rects.transcript_inner
         );
         assert_eq!(
             popup.y + popup.height,
-            app.input_rect.y,
+            app.hit_rects.input_rect.y,
             "popup ends at the input boundary"
         );
     }
@@ -3250,14 +3794,14 @@ fn slash_loading_status_and_popup_render_exactly() {
         assert_eq!(app.status_kind, StatusKind::Message);
 
         app.key(code(CrosstermKeyCode::Tab));
-        assert!(app.commands_due);
+        assert!(app.popup.commands_due);
         assert_eq!(app.status, "Loading slash commands…");
         assert_eq!(app.status_kind, StatusKind::Message);
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        let (popup, _) = app.slash_popup.expect("loading popup drawn");
+        let (popup, _) = app.hit_rects.slash_popup.expect("loading popup drawn");
         let popup_row: String = (popup.x + 1..popup.x + popup.width - 1)
             .map(|x| buffer[(x, popup.y + 1)].symbol())
             .collect();
@@ -3305,11 +3849,11 @@ fn slash_loading_and_path_completion_preserve_unicode_whitespace() {
 fn narrow_overlays_and_popups_still_draw() {
     let mut app = nested_app();
     app.focus = Focus::Tree;
-    app.help = true;
+    app.popup.help = true;
     let rendered = screen(&mut app, 40, 20);
     assert!(rendered.contains("Keys"), "{rendered}");
-    app.help = false;
-    app.requests = vec![text_request("A", "director")];
+    app.popup.help = false;
+    app.inbox.requests = vec![text_request("A", "director")];
     app.open_inbox();
     let rendered = screen(&mut app, 40, 20);
     assert!(rendered.contains("question-A"), "{rendered}");
@@ -3320,7 +3864,7 @@ fn narrow_overlays_and_popups_still_draw() {
         rendered.contains("Loading slash commands"),
         "the popup sits over the transcript: {rendered}"
     );
-    assert!(app.slash_popup.is_some());
+    assert!(app.hit_rects.slash_popup.is_some());
 }
 
 struct FakeHost {
@@ -3555,28 +4099,50 @@ fn a_refused_session_control_keeps_its_input_draft() {
 }
 
 #[test]
+fn successful_session_name_control_reports_agent_and_clears_its_draft() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/session");
+    app.editor_revision = 3;
+    app.mutation_pending = true;
+    app.complete(Completion::Controlled {
+        id: "agent-a".into(),
+        action: AgentControl::SetSessionName {
+            name: "daily".into(),
+        },
+        revision: 3,
+        result: Ok(AgentControlResult::SessionName {
+            name: Some("daily".into()),
+        }),
+    });
+    assert_eq!(app.editor.text(), "");
+    assert_eq!(app.status, "Updated agent-a's session name to daily");
+    assert!(!app.mutation_pending);
+}
+
+#[test]
 fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     let mut app = app();
-    app.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+    app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
     app.open_inbox();
-    let revision = app.inbox_revision;
+    let revision = app.inbox.inbox_revision;
     app.change_request(1);
     app.paste("B draft");
-    let draft = app.inbox_editor.text();
+    let draft = app.inbox.inbox_editor.text();
     app.complete(Completion::Responded {
         id: "A".into(),
         revision,
         result: Ok(()),
     });
-    assert_eq!(app.inbox_editor.text(), draft);
-    let revision = app.inbox_revision;
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
+    let revision = app.inbox.inbox_revision;
     app.paste(" edited");
     app.complete(Completion::Responded {
         id: "B".into(),
         revision,
         result: Ok(()),
     });
-    assert!(app.inbox_editor.text().ends_with(" edited"));
+    assert!(app.inbox.inbox_editor.text().ends_with(" edited"));
 }
 
 fn cursor(seq: u64) -> Cursor {
@@ -3616,7 +4182,8 @@ fn page(
     .unwrap()
 }
 fn texts(app: &App) -> Vec<String> {
-    app.model
+    app.transcript_state
+        .model
         .entries()
         .iter()
         .map(|e| serde_json::to_value(&e.update).unwrap()["content"]["text"].to_string())
@@ -3664,7 +4231,7 @@ fn pushed_rows_and_inbox_events_survive_an_in_flight_snapshot_in_order() {
     notes.send(opened(text_request("R", "agent-b"), 1)).unwrap();
     notes.send(closed("R", 2)).unwrap();
     notes.send(opened(text_request("S", "agent-b"), 3)).unwrap();
-    while app.snapshot_notifications.len() < 5 {
+    while app.link_state.snapshot_notifications.len() < 5 {
         app.drain_feed();
         assert!(Instant::now() < end, "notifications were not drained");
         std::thread::sleep(Duration::from_millis(1));
@@ -3673,26 +4240,32 @@ fn pushed_rows_and_inbox_events_survive_an_in_flight_snapshot_in_order() {
         app.agents.is_empty(),
         "pushes wait behind the list snapshot"
     );
-    assert!(app.requests.is_empty());
+    assert!(app.inbox.requests.is_empty());
 
     release_snapshot.send(()).unwrap();
-    pump_until(&mut app, &worker, |a| !a.busy && !a.snapshot_inflight);
+    pump_until(&mut app, &worker, |a| {
+        !a.busy && !a.link_state.snapshot_inflight
+    });
     assert_eq!(app.agents, [busy]);
-    assert_eq!(app.requests, [text_request("S", "agent-b")]);
+    assert_eq!(app.inbox.requests, [text_request("S", "agent-b")]);
     assert!(
-        app.known_requests
+        app.inbox
+            .known_requests
             .as_ref()
             .unwrap()
             .contains(&RequestId::from("S"))
     );
-    assert!(!app.bell, "the first list establishes the inbox baseline");
+    assert!(
+        !app.inbox.bell,
+        "the first list establishes the inbox baseline"
+    );
     assert_eq!(app.selected, Some("agent-b".into()));
 }
 
 #[test]
 fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
     let mut app = app();
-    app.transcript_agent = Some("agent-a".into());
+    app.transcript_state.transcript_agent = Some("agent-a".into());
     let mut initial = vec![tool_call(
         "agent-a",
         1,
@@ -3708,17 +4281,19 @@ fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
         )
     }));
     app.hydrated(None, page(initial, Some(cursor(101)), None));
-    app.transcript.sync(app.model.entries());
-    app.transcript.expanded.insert(0);
-    app.transcript.focused = Some(0);
+    app.transcript_state
+        .transcript
+        .sync(app.transcript_state.model.entries());
+    app.transcript_state.transcript.expanded.insert(0);
+    app.transcript_state.transcript.focused = Some(0);
     let _ = screen(&mut app, 100, 25);
-    assert!(app.transcript.scroll > 0);
-    app.transcript.scroll = 0;
+    assert!(app.transcript_state.transcript.scroll > 0);
+    app.transcript_state.transcript.scroll = 0;
     assert!(screen(&mut app, 100, 25).contains("OLD_FIRST"));
-    app.transcript.scroll = 5;
+    app.transcript_state.transcript.scroll = 5;
 
     app.rehydrate();
-    app.hydrate_due = false;
+    app.transcript_state.hydrate_due = false;
     let mut replacement = vec![tool_call(
         "agent-a",
         1,
@@ -3734,17 +4309,20 @@ fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
         )
     }));
     app.hydrated(None, page(replacement, Some(cursor(101)), None));
-    app.transcript.sync(app.model.entries());
-    assert!(app.transcript.expanded.is_empty());
-    assert_eq!(app.transcript.focused, None);
+    app.transcript_state
+        .transcript
+        .sync(app.transcript_state.model.entries());
+    assert!(app.transcript_state.transcript.expanded.is_empty());
+    assert_eq!(app.transcript_state.transcript.focused, None);
     let _ = screen(&mut app, 100, 25);
     assert_eq!(
-        app.transcript.scroll,
-        app.transcript
-            .max_scroll(app.transcript_inner.height as usize),
+        app.transcript_state.transcript.scroll,
+        app.transcript_state
+            .transcript
+            .max_scroll(app.hit_rects.transcript_inner.height as usize),
         "newest-page hydration follows the tail after reconnect"
     );
-    app.transcript.scroll = 0;
+    app.transcript_state.transcript.scroll = 0;
     assert!(
         !screen(&mut app, 100, 25).contains("NEW_FIRST"),
         "replacement tool is collapsed"
@@ -3764,17 +4342,19 @@ fn focus_change_resets_tail_follow_and_requests_one_hydration() {
     })
     .unwrap();
     let mut app = app();
-    app.link = Link::Up;
-    app.previous_transcript_max = 900;
-    app.transcript.scroll = 50;
-    app.transcript_agent = Some("agent-a".into());
-    app.hydration = Hydration::Ready(Some(cursor(3)));
+    app.link_state.link = Link::Up;
+    app.transcript_state.previous_transcript_max = 900;
+    app.transcript_state.transcript.scroll = 50;
+    app.transcript_state.transcript_agent = Some("agent-a".into());
+    app.transcript_state.hydration = Hydration::Ready(Some(cursor(3)));
     app.selected = Some("agent-b".into());
     app.pump(&worker);
-    assert_eq!(app.previous_transcript_max, 0);
-    assert_eq!(app.transcript.scroll, 0);
-    assert_eq!(app.hydration, Hydration::Loading(vec![]));
-    pump_until(&mut app, &worker, |a| a.hydration == Hydration::Ready(None));
+    assert_eq!(app.transcript_state.previous_transcript_max, 0);
+    assert_eq!(app.transcript_state.transcript.scroll, 0);
+    assert_eq!(app.transcript_state.hydration, Hydration::Loading(vec![]));
+    pump_until(&mut app, &worker, |a| {
+        a.transcript_state.hydration == Hydration::Ready(None)
+    });
     for _ in 0..20 {
         app.pump(&worker);
         std::thread::sleep(Duration::from_millis(1));
@@ -3786,7 +4366,7 @@ fn focus_change_resets_tail_follow_and_requests_one_hydration() {
 #[test]
 fn pushed_events_wait_for_the_page_then_apply_once_in_cursor_order() {
     let mut app = app();
-    app.transcript_agent = Some("agent-a".into());
+    app.transcript_state.transcript_agent = Some("agent-a".into());
     // Pushed while the page is in flight: kept, then filtered by its cursor.
     app.event(say("agent-a", 2, "m1", "lo"));
     app.event(say("agent-a", 3, "m2", "next"));
@@ -3808,17 +4388,20 @@ fn pushed_events_wait_for_the_page_then_apply_once_in_cursor_order() {
     app.event(say("agent-a", 5, "m2", "!"));
     assert_eq!(texts(&app), ["\"Hello\"", "\"next!\""]);
     assert_eq!(app.since(), BTreeMap::from([("agent-a".into(), cursor(5))]));
-    assert!(app.model_changed);
+    assert!(app.transcript_state.model_changed);
     // A snapshot changed the transcript out of band: fetch it again.
     let mut marker = say("agent-a", 6, "m2", "");
     marker.event = AgentEvent::Hydrated;
     app.event(marker);
-    assert!(app.hydrate_due && matches!(app.hydration, Hydration::Loading(_)));
+    assert!(
+        app.transcript_state.hydrate_due
+            && matches!(app.transcript_state.hydration, Hydration::Loading(_))
+    );
     assert!(app.since().is_empty(), "nothing to resume until it is back");
     // The worker starts the queued fetch; any earlier response is stale.
     app.hydrated(None, page(vec![], Some(cursor(5)), None));
-    assert!(app.hydrate_due);
-    app.hydrate_due = false;
+    assert!(app.transcript_state.hydrate_due);
+    app.transcript_state.hydrate_due = false;
     app.hydrated(
         None,
         page(vec![say("agent-a", 6, "x", "fresh")], Some(cursor(6)), None),
@@ -3827,13 +4410,16 @@ fn pushed_events_wait_for_the_page_then_apply_once_in_cursor_order() {
     app.notify(Notification::Resync(demi_protocol::daemon::IdParams {
         id: "agent-a".into(),
     }));
-    assert!(matches!(app.hydration, Hydration::Loading(_)));
+    assert!(matches!(
+        app.transcript_state.hydration,
+        Hydration::Loading(_)
+    ));
 }
 
 #[test]
 fn scrolling_above_the_page_prepends_older_history_in_place() {
     let mut app = app();
-    app.transcript_agent = Some("agent-a".into());
+    app.transcript_state.transcript_agent = Some("agent-a".into());
     let older = TranscriptPosition {
         launch: 1,
         index: 1,
@@ -3846,14 +4432,16 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
             Some(older),
         ),
     );
-    app.transcript.sync(app.model.entries());
-    app.transcript.expanded.insert(0);
+    app.transcript_state
+        .transcript
+        .sync(app.transcript_state.model.entries());
+    app.transcript_state.transcript.expanded.insert(0);
     app.focus = Focus::Transcript;
     screen(&mut app, 100, 30);
-    app.transcript.scroll = 0;
+    app.transcript_state.transcript.scroll = 0;
     app.key(key('k'));
     assert!(
-        app.older_due && app.status.contains("older"),
+        app.transcript_state.older_due && app.status.contains("older"),
         "{}",
         app.status
     );
@@ -3862,9 +4450,9 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
         page(vec![say("agent-a", 1, "m1", "old")], None, None),
     );
     assert_eq!(texts(&app), ["\"old\"", "\"new\""]);
-    assert_eq!(app.older, None);
+    assert_eq!(app.transcript_state.older, None);
     assert!(
-        app.transcript.expanded.contains(&1),
+        app.transcript_state.transcript.expanded.contains(&1),
         "expansion follows its entry"
     );
     assert_eq!(app.status, "Start of history");
@@ -3881,7 +4469,7 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
 #[test]
 fn a_page_repeating_message_keys_is_shown_as_served() {
     let mut app = app();
-    app.transcript_agent = Some("agent-a".into());
+    app.transcript_state.transcript_agent = Some("agent-a".into());
     let shown = || page(vec![say("agent-a", 1, "pi:e1", "attached 1")], None, None);
     let mut newest = shown();
     newest.transcript.entries.extend(shown().transcript.entries);
@@ -3905,7 +4493,7 @@ fn a_page_repeating_message_keys_is_shown_as_served() {
 #[test]
 fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalling() {
     let mut app = app();
-    app.transcript_agent = Some("agent-a".into());
+    app.transcript_state.transcript_agent = Some("agent-a".into());
     let mut missing = page(vec![], None, None);
     missing.unavailable_launches = vec![1, 2];
     app.hydrated(None, missing);
@@ -3915,7 +4503,7 @@ fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalli
         before: None,
         result: Err("connection closed".into()),
     });
-    assert!(matches!(app.link, Link::Down(_)));
+    assert!(matches!(app.link_state.link, Link::Down(_)));
     assert!(app.status.contains("reconnecting"));
 }
 
@@ -3923,10 +4511,10 @@ fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalli
 fn rows_and_removals_are_pushed_and_a_lost_stream_resubscribes_from_the_cursor() {
     let mut app = app();
     let (tx, feed) = mpsc::sync_channel(16);
-    app.feed = Some(feed);
-    app.link = Link::Up;
-    app.transcript_agent = Some("agent-a".into());
-    app.hydration = Hydration::Ready(Some(cursor(7)));
+    app.link_state.feed = Some(feed);
+    app.link_state.link = Link::Up;
+    app.transcript_state.transcript_agent = Some("agent-a".into());
+    app.transcript_state.hydration = Hydration::Ready(Some(cursor(7)));
     let mut busy = row("agent-b");
     busy.status = RunStatus::Thinking;
     tx.send(Feed::Note(Notification::Row(busy.clone())))
@@ -3956,16 +4544,16 @@ fn rows_and_removals_are_pushed_and_a_lost_stream_resubscribes_from_the_cursor()
     tx.send(Feed::Closed("demid closed the connection".into()))
         .unwrap();
     app.drain_feed();
-    assert!(!app.connected && app.feed.is_none());
-    assert!(matches!(app.link, Link::Down(_)));
+    assert!(!app.link_state.connected && app.link_state.feed.is_none());
+    assert!(matches!(app.link_state.link, Link::Down(_)));
     assert_eq!(app.since(), BTreeMap::from([("agent-a".into(), cursor(7))]));
     // Lagged resubscribes at once, still from the cursor.
     let (tx, feed) = mpsc::sync_channel(16);
-    app.feed = Some(feed);
-    app.link = Link::Up;
+    app.link_state.feed = Some(feed);
+    app.link_state.link = Link::Up;
     tx.send(Feed::Note(Notification::Lagged)).unwrap();
     app.drain_feed();
-    assert!(matches!(app.link, Link::Down(at) if at <= Instant::now()));
+    assert!(matches!(app.link_state.link, Link::Down(at) if at <= Instant::now()));
 }
 
 /// Pumps until `until` holds for the host events seen; no foreground may run.
@@ -4113,7 +4701,10 @@ fn tree_rows_preserve_names_selection_and_question_badges_under_metadata_pressur
     let mut app = App {
         agents: vec![row("w1"), row("w2"), waiting],
         selected: Some("w3".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     for width in [100, 92] {
@@ -4146,7 +4737,7 @@ fn tree_rows_preserve_names_selection_and_question_badges_under_metadata_pressur
     );
     app.agents = vec![row("w1"), tool_agent, row("w3")];
     app.selected = Some("w2".into());
-    app.transcript = TranscriptView::new(vec![demi_render::model::Item {
+    app.transcript_state.transcript = TranscriptView::new(vec![demi_render::model::Item {
         id: 0,
         rev: 0,
         body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
@@ -4186,7 +4777,10 @@ fn tree_rows_keep_common_prefix_names_distinguishable_before_optional_metadata()
             })
             .collect(),
         selected: Some("backend-tests".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     for width in [92, 100, 120] {
@@ -4207,10 +4801,10 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
     app.agents = vec![row("w1"), row("w2"), row("w3")];
     app.selected = Some("w2".into());
     screen(&mut app, 100, 28);
-    app.help = true;
-    let tree = app.tree_rect;
-    let transcript = app.transcript_inner;
-    app.transcript.scroll = 4;
+    app.popup.help = true;
+    let tree = app.hit_rects.tree_rect;
+    let transcript = app.hit_rects.transcript_inner;
+    app.transcript_state.transcript.scroll = 4;
 
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -4225,27 +4819,30 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
 
     assert_eq!(app.selected, Some("w2".into()));
     assert_eq!(app.focus, Focus::Tree);
-    assert_eq!(app.transcript.scroll, 4);
+    assert_eq!(app.transcript_state.transcript.scroll, 4);
 
-    app.requests = vec![text_request("A", "agent-a")];
+    app.inbox.requests = vec![text_request("A", "agent-a")];
     app.open_inbox();
-    let draft = app.inbox_editor.text();
+    let draft = app.inbox.inbox_editor.text();
     app.paste("hidden paste");
-    assert_eq!(app.inbox_editor.text(), draft);
+    assert_eq!(app.inbox.inbox_editor.text(), draft);
 }
 
 #[test]
 fn selected_picker_marker_keeps_its_exact_glyph_and_space() {
     let app = App {
-        picker: Some(Picker::new(
-            "agent-a".into(),
-            PickerKind::Thinking,
-            ModelsResult {
-                thinking: Some("high".into()),
-                ..thinking_levels()
-            },
-            0,
-        )),
+        popup: PopupState {
+            picker: Some(Picker::new(
+                "agent-a".into(),
+                PickerKind::Thinking,
+                ModelsResult {
+                    thinking: Some("high".into()),
+                    ..thinking_levels()
+                },
+                0,
+            )),
+            ..PopupState::default()
+        },
         ..App::default()
     };
     let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -4293,13 +4890,16 @@ fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
             agent("w3", json!({"state":"parked"}), "idle", usage(80.0, 12.5)),
         ],
         selected: Some("w1".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     let names: Vec<_> = app
         .visible_agents()
         .iter()
-        .map(|a| a.name.clone())
+        .map(|(row, _, _)| row.name.clone())
         .collect();
     assert_eq!(names, ["w1", "w2", "w3", "w10"]);
     let rows = |app: &mut App| -> Vec<String> {
@@ -4320,7 +4920,7 @@ fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
     assert!(text[3].contains("○ idle 12% $0.50"), "{text:?}");
     assert!(!text.iter().any(|l| l.contains("running")), "{text:?}");
     // The focused agent's running tool replaces the bare "tool".
-    app.transcript = TranscriptView::new(vec![demi_render::model::Item {
+    app.transcript_state.transcript = TranscriptView::new(vec![demi_render::model::Item {
         id: 0,
         rev: 0,
         body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
@@ -4356,7 +4956,7 @@ fn closed(id: &str, seq: u64) -> Notification {
 fn a_new_open_question_rings_once() {
     let mut app = app();
     let (tx, feed) = mpsc::sync_channel(16);
-    app.feed = Some(feed);
+    app.link_state.feed = Some(feed);
     // Pushes before the first list don't ring, nor do questions already
     // open when the TUI starts.
     tx.send(Feed::Note(opened(text_request("A", "agent-a"), 1)))
@@ -4367,28 +4967,28 @@ fn a_new_open_question_rings_once() {
         requests: vec![text_request("A", "agent-a")],
         ..Snapshot::default()
     }));
-    assert!(!std::mem::take(&mut app.bell));
-    assert_eq!(app.requests.len(), 1);
+    assert!(!std::mem::take(&mut app.inbox.bell));
+    assert_eq!(app.inbox.requests.len(), 1);
     tx.send(Feed::Note(opened(text_request("A", "agent-a"), 2)))
         .unwrap();
     app.drain_feed();
-    assert!(!std::mem::take(&mut app.bell));
-    assert_eq!(app.requests.len(), 1, "no duplicate");
+    assert!(!std::mem::take(&mut app.inbox.bell));
+    assert_eq!(app.inbox.requests.len(), 1, "no duplicate");
     tx.send(Feed::Note(opened(text_request("B", "agent-b"), 3)))
         .unwrap();
     app.drain_feed();
-    assert!(std::mem::take(&mut app.bell));
-    assert_eq!(app.requests.len(), 2);
+    assert!(std::mem::take(&mut app.inbox.bell));
+    assert_eq!(app.inbox.requests.len(), 2);
     tx.send(Feed::Note(closed("B", 4))).unwrap();
     app.drain_feed();
-    assert_eq!(app.requests.len(), 1);
+    assert_eq!(app.inbox.requests.len(), 1);
     // Opened and closed within one batch (a replay): no ring.
     tx.send(Feed::Note(opened(text_request("C", "agent-b"), 5)))
         .unwrap();
     tx.send(Feed::Note(closed("C", 6))).unwrap();
     app.drain_feed();
-    assert!(!std::mem::take(&mut app.bell));
-    assert_eq!(app.requests.len(), 1);
+    assert!(!std::mem::take(&mut app.inbox.bell));
+    assert_eq!(app.inbox.requests.len(), 1);
 }
 
 #[test]
@@ -4434,18 +5034,18 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     }
     // Pane-local keys are swallowed until the overlay closes.
     app.key(key('i'));
-    assert!(app.help && app.focus == Focus::Transcript);
+    assert!(app.popup.help && app.focus == Focus::Transcript);
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help);
+    assert!(!app.popup.help);
     app.key(key(' '));
     app.key(key('?'));
-    assert!(app.help);
+    assert!(app.popup.help);
     app.key(key('q'));
-    assert!(!app.help && !app.quit);
+    assert!(!app.popup.help && !app.quit);
     // The input box keeps `?` as text.
     app.key(key('i'));
     app.key(key('?'));
-    assert!(!app.help && app.editor.text().ends_with('?'));
+    assert!(!app.popup.help && app.editor.text().ends_with('?'));
     let text = screen(&mut app, 100, 30);
     assert!(
         !text.lines().last().unwrap().ends_with("· ? help"),
@@ -4453,7 +5053,7 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     );
     app.focus = Focus::Inbox;
     app.key(key('?'));
-    assert!(app.help);
+    assert!(app.popup.help);
 }
 
 #[test]
@@ -4463,19 +5063,22 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
     for expanded in [false, true] {
         for focused in [false, true] {
             let mut app = App {
-                transcript: TranscriptView::new(vec![Item {
-                    id: 0,
-                    rev: 0,
-                    body: ItemBody::Thinking {
-                        text: "A long **plan** with `code`".into(),
-                    },
-                }]),
+                transcript_state: TranscriptState {
+                    transcript: TranscriptView::new(vec![Item {
+                        id: 0,
+                        rev: 0,
+                        body: ItemBody::Thinking {
+                            text: "A long **plan** with `code`".into(),
+                        },
+                    }]),
+                    ..TranscriptState::default()
+                },
                 ..App::default()
             };
             if expanded {
-                app.transcript.expanded.insert(0);
+                app.transcript_state.transcript.expanded.insert(0);
             }
-            app.transcript.focused = focused.then_some(0);
+            app.transcript_state.transcript.focused = focused.then_some(0);
             let mut terminal = Terminal::new(TestBackend::new(12, 10)).unwrap();
             terminal
                 .draw(|frame| app.draw_transcript(frame, frame.area()))
@@ -4591,22 +5194,28 @@ fn full_screen_uses_the_terminal_background_and_palette() {
             agent("w3", json!({"state":"parked"}), "idle", usage(12.0, 0.05)),
         ],
         selected: Some("w2".into()),
-        connected: true,
-        transcript: TranscriptView::new(
-            bodies
-                .into_iter()
-                .enumerate()
-                .map(|(i, body)| Item {
-                    id: i as u64,
-                    rev: 0,
-                    body,
-                })
-                .collect(),
-        ),
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
+        transcript_state: TranscriptState {
+            transcript: TranscriptView::new(
+                bodies
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, body)| Item {
+                        id: i as u64,
+                        rev: 0,
+                        body,
+                    })
+                    .collect(),
+            ),
+            ..TranscriptState::default()
+        },
         ..App::default()
     };
-    app.transcript.expanded.insert(4);
-    app.transcript.focused = Some(5);
+    app.transcript_state.transcript.expanded.insert(4);
+    app.transcript_state.transcript.focused = Some(5);
     app.set_status("Connected".into());
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
@@ -4679,9 +5288,15 @@ fn a_directors_mail_collapses_and_its_screen_keeps_the_terminal_background() {
             agent("w2", running, "idle", json!({})),
         ],
         selected: Some("director".into()),
-        transcript_agent: Some("director".into()),
-        connected: true,
-        transcript: TranscriptView::new(items),
+        transcript_state: TranscriptState {
+            transcript_agent: Some("director".into()),
+            transcript: TranscriptView::new(items),
+            ..TranscriptState::default()
+        },
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     let width = 100;
@@ -4731,7 +5346,10 @@ fn stopped_agents_show_user_facing_reason_labels_in_the_tree() {
         let mut app = App {
             agents: vec![stopped],
             selected: Some("w1".into()),
-            connected: true,
+            link_state: LinkState {
+                connected: true,
+                ..LinkState::default()
+            },
             ..App::default()
         };
         for width in [40, 160] {
@@ -4963,7 +5581,10 @@ fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
     let mut app = App {
         agents: vec![failed],
         selected: Some("bad".into()),
-        connected: true,
+        link_state: LinkState {
+            connected: true,
+            ..LinkState::default()
+        },
         ..App::default()
     };
     let text = screen(&mut app, 140, 28);
@@ -4985,7 +5606,7 @@ fn commands(names: &[(&str, &str)]) -> Vec<AgentCommand> {
 
 fn slash_app() -> App {
     let mut app = app();
-    app.commands.insert(
+    app.popup.commands.insert(
         "agent-a".into(),
         commands(&[
             ("compact", "compact"),
@@ -5161,7 +5782,7 @@ fn typing_slash_lists_matching_commands_and_enter_runs_the_highlighted_one() {
 
     app.editor.set_text("/mo");
     app.editor_revision += 1;
-    app.slash_index = 0;
+    app.popup.slash_index = 0;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(
@@ -5206,7 +5827,8 @@ fn space_after_model_or_thinking_opens_the_picker() {
 
     // A prompt-forwarding command takes arguments as usual.
     let mut app = slash_app();
-    app.commands
+    app.popup
+        .commands
         .insert("agent-a".into(), commands(&[("review", "prompt")]));
     for c in "/review ".chars() {
         app.key(key(c));
@@ -5251,7 +5873,7 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
         cycle: true,
         result: Ok(models),
     });
-    assert!(app.picker.is_none());
+    assert!(app.popup.picker.is_none());
     let Some(Work::Configure {
         thinking,
         revision,
@@ -5281,21 +5903,21 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
 fn clicking_a_pane_focuses_it() {
     let mut app = app();
     screen(&mut app, 120, 30);
-    let input = app.input_rect;
+    let input = app.hit_rects.input_rect;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         input.x + 2,
         input.y + 1,
     );
     assert_eq!(app.focus, Focus::Input);
-    let transcript = app.transcript_inner;
+    let transcript = app.hit_rects.transcript_inner;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         transcript.x + 1,
         transcript.y + transcript.height - 1,
     );
     assert_eq!(app.focus, Focus::Transcript);
-    let tree = app.tree_rect;
+    let tree = app.hit_rects.tree_rect;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         tree.x + 1,
@@ -5359,7 +5981,7 @@ fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
     ] {
         let mut app = slash_app();
         let revision = open_picker(&mut app, "model", picker_models());
-        let picker = app.picker.as_ref().unwrap();
+        let picker = app.popup.picker.as_ref().unwrap();
         assert_eq!(picker.index, 1, "selects the current provider/id");
         assert_eq!(picker.options.len(), 3);
         let rendered = screen(&mut app, 120, 30);
@@ -5371,9 +5993,9 @@ fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
         ] {
             assert!(rendered.contains(label), "{rendered}");
         }
-        app.picker.as_mut().unwrap().index = index;
+        app.popup.picker.as_mut().unwrap().index = index;
         app.key(code(CrosstermKeyCode::Enter));
-        assert!(app.picker.is_none());
+        assert!(app.popup.picker.is_none());
         assert_eq!(
             app.status,
             format!("Switching model for agent-a to {status}…")
@@ -5394,7 +6016,11 @@ fn picker_selection_defaults_to_first_option_for_missing_or_unknown_current() {
             models.thinking = current.map(str::to_owned);
             let mut app = slash_app();
             open_picker(&mut app, name, models);
-            assert_eq!(app.picker.as_ref().unwrap().index, 0, "{name}: {current:?}");
+            assert_eq!(
+                app.popup.picker.as_ref().unwrap().index,
+                0,
+                "{name}: {current:?}"
+            );
         }
     }
 }
@@ -5403,7 +6029,7 @@ fn picker_selection_defaults_to_first_option_for_missing_or_unknown_current() {
 fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payload() {
     let mut app = slash_app();
     let revision = open_picker(&mut app, "thinking", picker_models());
-    let picker = app.picker.as_ref().unwrap();
+    let picker = app.popup.picker.as_ref().unwrap();
     assert_eq!(picker.index, 2);
     let options = picker
         .options
@@ -5429,11 +6055,11 @@ fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payloa
     assert!(rendered.contains("› high  "), "{rendered}");
     assert!(!rendered.contains("Human Model"), "{rendered}");
     app.key(code(CrosstermKeyCode::Down));
-    assert_eq!(app.picker.as_ref().unwrap().index, 2);
+    assert_eq!(app.popup.picker.as_ref().unwrap().index, 2);
     app.key(key('k'));
     app.key(code(CrosstermKeyCode::Up));
     app.key(code(CrosstermKeyCode::Up));
-    assert_eq!(app.picker.as_ref().unwrap().index, 0);
+    assert_eq!(app.popup.picker.as_ref().unwrap().index, 0);
     app.key(key('j'));
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.status, "Setting agent-a thinking to low…");
@@ -5456,7 +6082,7 @@ fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
         }
         let mut app = slash_app();
         open_picker(&mut app, name, models);
-        assert!(app.picker.is_none());
+        assert!(app.popup.picker.is_none());
         assert!(app.pending.is_none());
         assert!(!app.mutation_pending);
         assert_eq!(app.status, status);
@@ -5470,7 +6096,7 @@ fn escape_closes_each_picker_without_changing_the_draft_or_revision() {
         let mut app = slash_app();
         let revision = open_picker(&mut app, name, picker_models());
         app.key(code(CrosstermKeyCode::Esc));
-        assert!(app.picker.is_none());
+        assert!(app.popup.picker.is_none());
         assert!(app.pending.is_none());
         assert_eq!(app.editor.text(), format!("/{name} "));
         assert_eq!(app.editor_revision, revision);
@@ -5544,7 +6170,7 @@ fn stale_picker_loads_do_not_open_over_an_edited_draft_or_another_agent() {
                 cycle,
                 result: Ok(picker_models()),
             });
-            assert!(app.picker.is_none());
+            assert!(app.popup.picker.is_none());
             assert!(app.pending.is_none());
             assert_eq!(app.editor.text(), draft);
         }
@@ -5571,7 +6197,10 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         cycle: false,
         result: Ok(thinking_levels()),
     });
-    assert!(app.picker.is_none(), "a draft that moved on gets no picker");
+    assert!(
+        app.popup.picker.is_none(),
+        "a draft that moved on gets no picker"
+    );
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
@@ -5597,7 +6226,7 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         cycle: false,
         result: Ok(thinking_levels()),
     });
-    assert!(app.picker.is_none());
+    assert!(app.popup.picker.is_none());
     assert!(
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
     );
@@ -5606,7 +6235,7 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
 #[test]
 fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
     let mut app = slash_app();
-    app.commands.insert(
+    app.popup.commands.insert(
         "agent-a".into(),
         commands(&[
             ("copy-diff", "prompt"),
@@ -5647,8 +6276,8 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
 
     app.editor.set_text("/");
     app.editor_revision += 1;
-    app.slash_index = 0;
-    app.slash_chosen = false;
+    app.popup.slash_index = 0;
+    app.popup.slash_chosen = false;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         app.pending.is_none(),
@@ -5671,34 +6300,34 @@ fn slash_popup_steps_bounds_stale_indices_and_selection() {
     ] {
         let mut app = slash_app();
         app.editor.set_text("/");
-        app.slash_index = index;
+        app.popup.slash_index = index;
         app.key(code(direction));
-        assert_eq!(app.slash_index, expected, "{index} {direction:?}");
-        assert!(app.slash_chosen);
+        assert_eq!(app.popup.slash_index, expected, "{index} {direction:?}");
+        assert!(app.popup.slash_chosen);
         assert_eq!(app.editor.text(), "/");
     }
 
     let mut app = slash_app();
     app.editor.set_text("/no-match");
-    app.slash_index = 8;
+    app.popup.slash_index = 8;
     for direction in [CrosstermKeyCode::Up, CrosstermKeyCode::Down] {
         app.key(code(direction));
-        assert_eq!(app.slash_index, 8);
-        assert!(!app.slash_chosen);
+        assert_eq!(app.popup.slash_index, 8);
+        assert!(!app.popup.slash_chosen);
     }
 
     let mut app = slash_app();
     app.editor.set_text("/co");
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
-    assert_eq!(app.slash_index, 0);
-    assert!(!app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 0);
+    assert!(!app.popup.slash_chosen);
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
-    assert_eq!(app.slash_index, 1);
-    assert!(app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 1);
+    assert!(app.popup.slash_chosen);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "/copy");
-    assert_eq!(app.slash_index, 0);
-    assert!(!app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 0);
+    assert!(!app.popup.slash_chosen);
 
     let mut app = slash_app();
     app.editor.set_text("/co");
@@ -5706,7 +6335,7 @@ fn slash_popup_steps_bounds_stale_indices_and_selection() {
     app.key(KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::SHIFT));
     assert_eq!(app.editor.text(), "/co\n");
     assert!(app.pending.is_none());
-    assert!(!app.slash_chosen);
+    assert!(!app.popup.slash_chosen);
 }
 
 #[test]
@@ -5714,7 +6343,7 @@ fn popup_clicks_keep_typing_focus_and_inbox_is_not_modal() {
     let mut app = slash_app();
     app.key(key('/'));
     screen(&mut app, 120, 30);
-    let (popup, start) = app.slash_popup.expect("popup drawn");
+    let (popup, start) = app.hit_rects.slash_popup.expect("popup drawn");
     assert_eq!(start, 0);
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -5722,14 +6351,14 @@ fn popup_clicks_keep_typing_focus_and_inbox_is_not_modal() {
         popup.y + 3,
     );
     assert_eq!(app.focus, Focus::Input, "a popup click keeps typing focus");
-    assert_eq!(app.slash_index, 2);
+    assert_eq!(app.popup.slash_index, 2);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "/model");
 
-    app.requests = vec![text_request("q1", "agent-a")];
+    app.inbox.requests = vec![text_request("q1", "agent-a")];
     app.open_inbox();
     assert_eq!(app.focus, Focus::Inbox);
-    let input = app.input_rect;
+    let input = app.hit_rects.input_rect;
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         input.x + 2,
@@ -5834,9 +6463,9 @@ fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles(
     normal.agents[0] = agent();
     normal.focus = Focus::Transcript;
     let rendered = screen(&mut normal, 120, 30);
-    assert_eq!(normal.tree_rect, Rect::new(0, 0, 40, 29));
-    assert_eq!(normal.transcript_inner, Rect::new(41, 2, 78, 21));
-    assert_eq!(normal.input_rect, Rect::new(40, 24, 80, 3));
+    assert_eq!(normal.hit_rects.tree_rect, Rect::new(0, 0, 40, 29));
+    assert_eq!(normal.hit_rects.transcript_inner, Rect::new(41, 2, 78, 21));
+    assert_eq!(normal.hit_rects.input_rect, Rect::new(40, 24, 80, 3));
     let rows: Vec<_> = rendered.lines().collect();
     assert!(
         rows[0]
@@ -5863,8 +6492,8 @@ fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles(
     tree.agents[0] = agent();
     tree.focus = Focus::Tree;
     let rendered = screen(&mut tree, 60, 30);
-    assert_eq!(tree.tree_rect, Rect::new(0, 0, 60, 23));
-    assert_eq!(tree.input_rect, Rect::new(0, 24, 60, 3));
+    assert_eq!(tree.hit_rects.tree_rect, Rect::new(0, 0, 60, 23));
+    assert_eq!(tree.hit_rects.input_rect, Rect::new(0, 24, 60, 3));
     let rows: Vec<_> = rendered.lines().collect();
     assert!(rows[0].contains("Agents"), "tree header: {}", rows[0]);
     assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
@@ -5881,11 +6510,11 @@ fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles(
 
     let mut inbox = app();
     inbox.agents[0] = agent();
-    inbox.requests = vec![text_request("A", "agent-a")];
+    inbox.inbox.requests = vec![text_request("A", "agent-a")];
     inbox.open_inbox();
     let rendered = screen(&mut inbox, 60, 30);
-    assert_eq!(inbox.input_rect, Rect::new(0, 24, 60, 3));
-    assert_eq!(inbox.inbox_list_rect, Rect::new(1, 1, 58, 22));
+    assert_eq!(inbox.hit_rects.input_rect, Rect::new(0, 24, 60, 3));
+    assert_eq!(inbox.hit_rects.inbox_list_rect, Rect::new(1, 1, 58, 22));
     assert!(rendered.contains("Inbox"), "{rendered}");
     assert!(rendered.contains("question-A"), "{rendered}");
     assert!(
@@ -6008,7 +6637,11 @@ fn a_short_pane_keeps_the_input_and_the_status_line() {
         "the input keeps a content row: {rendered}"
     );
     assert!(rendered.contains("STATUS-LINE"), "{rendered}");
-    assert!(app.input_rect.height >= 3, "{:?}", app.input_rect);
+    assert!(
+        app.hit_rects.input_rect.height >= 3,
+        "{:?}",
+        app.hit_rects.input_rect
+    );
 }
 
 #[test]
@@ -6044,7 +6677,7 @@ fn at_app(root: &std::path::Path) -> App {
     std::fs::write(root.join("repo/.gitignore"), "target\n").unwrap();
     let mut app = app();
     app.agents[0].cwd = root.join("repo");
-    app.home = Some(root.join("home"));
+    app.popup.home = Some(root.join("home"));
     app.focus = Focus::Input;
     app
 }
@@ -6061,6 +6694,7 @@ fn listed(app: &mut App) {
     loop {
         app.refresh_listings();
         if !app
+            .popup
             .listings
             .values()
             .any(|l| matches!(l, Listing::Loading(_)))
@@ -6077,7 +6711,7 @@ fn path_navigation_app(root: &std::path::Path, paths: &[&str]) -> App {
     let mut app = at_app(root);
     app.editor.set_text("@");
     let (_, query) = app.at_query().unwrap();
-    app.listings.insert(
+    app.popup.listings.insert(
         query.source,
         Listing::Ready(
             paths
@@ -6103,10 +6737,10 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
         (99, CrosstermKeyCode::Down, 2),
     ] {
         let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
-        app.slash_index = index;
+        app.popup.slash_index = index;
         app.key(code(direction));
-        assert_eq!(app.slash_index, expected, "{index} {direction:?}");
-        assert!(app.slash_chosen);
+        assert_eq!(app.popup.slash_index, expected, "{index} {direction:?}");
+        assert!(app.popup.slash_chosen);
         assert_eq!(app.editor.text(), "@");
     }
 
@@ -6115,15 +6749,15 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     assert_eq!(app.status_kind, StatusKind::PathChoice);
     assert_eq!(app.editor.text(), "@");
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
-    assert_eq!(app.slash_index, 0);
-    assert!(!app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 0);
+    assert!(!app.popup.slash_chosen);
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
-    assert_eq!(app.slash_index, 1);
-    assert!(app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 1);
+    assert!(app.popup.slash_chosen);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@b ");
-    assert_eq!(app.slash_index, 0);
-    assert!(!app.slash_chosen);
+    assert_eq!(app.popup.slash_index, 0);
+    assert!(!app.popup.slash_chosen);
     assert!(app.pending.is_none());
 
     let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
@@ -6131,7 +6765,7 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     app.key(KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::SHIFT));
     assert_eq!(app.editor.text(), "@\n");
     assert!(app.pending.is_none());
-    assert!(!app.slash_chosen);
+    assert!(!app.popup.slash_chosen);
 }
 
 #[test]
@@ -6140,13 +6774,13 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
     for loading in [false, true] {
         let mut app = path_navigation_app(root.path(), &[]);
         if loading {
-            app.listings.clear();
+            app.popup.listings.clear();
         }
-        app.slash_index = 8;
+        app.popup.slash_index = 8;
         for direction in [CrosstermKeyCode::Up, CrosstermKeyCode::Down] {
             app.key(code(direction));
-            assert_eq!(app.slash_index, 8);
-            assert!(!app.slash_chosen);
+            assert_eq!(app.popup.slash_index, 8);
+            assert!(!app.popup.slash_chosen);
         }
         app.key(KeyEvent::new(CrosstermKeyCode::Tab, KeyModifiers::SHIFT));
         assert_eq!(app.status_kind, StatusKind::PathWaiting);
@@ -6158,7 +6792,7 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
 
         let mut app = path_navigation_app(root.path(), &[]);
         if loading {
-            app.listings.clear();
+            app.popup.listings.clear();
         }
         app.key(code(CrosstermKeyCode::Enter));
         assert!(matches!(app.pending, Some(Work::Send { ref text, .. }) if text == "@"));
@@ -6210,7 +6844,7 @@ fn path_popup_keeps_directories_cyan_and_files_uncolored_for_both_sources() {
         listed(&mut app);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        let (popup, _) = app.slash_popup.expect("path popup drawn");
+        let (popup, _) = app.hit_rects.slash_popup.expect("path popup drawn");
         let buffer = terminal.backend().buffer();
         for (name, expected) in [("docs/", Color::Cyan), (".gitignore", Color::Reset)] {
             let shown = format!("{prefix}{name}");
@@ -6236,8 +6870,8 @@ fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
     std::fs::create_dir_all(&private).unwrap();
     app.agents[0].role = Role::Director;
     app.agents[0].cwd = private;
-    app.launch_dir = Some(root.path().join("repo"));
-    app.home = Some(root.path().to_path_buf());
+    app.popup.launch_dir = Some(root.path().join("repo"));
+    app.popup.home = Some(root.path().to_path_buf());
 
     type_text(&mut app, "@main");
     listed(&mut app);
@@ -6254,7 +6888,7 @@ fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
     );
 
     // Outside home the launch directory is written absolute.
-    app.home = Some(root.path().join("home"));
+    app.popup.home = Some(root.path().join("home"));
     app.editor.set_text("@deepn");
     app.editor_revision += 1;
     listed(&mut app);
@@ -6279,7 +6913,7 @@ fn bare_at_waits_for_a_choice_and_directories_continue() {
 
     // Rows: .gitignore, docs/, src/, … — click the second, then enter.
     screen(&mut app, 120, 30);
-    let (popup, _) = app.slash_popup.expect("popup drawn");
+    let (popup, _) = app.hit_rects.slash_popup.expect("popup drawn");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         popup.x + 2,
@@ -6419,8 +7053,8 @@ fn reworded_path_hints_still_clear_before_selection_and_preserve_the_cursor() {
     app.key(code(CrosstermKeyCode::Down));
     assert!(app.status.is_empty());
     assert_eq!(app.status_kind, StatusKind::Message);
-    assert!(app.slash_chosen);
-    assert_eq!(app.slash_index, 1);
+    assert!(app.popup.slash_chosen);
+    assert_eq!(app.popup.slash_index, 1);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@docs/");
     assert_eq!(app.editor.cursor_offset(), 6);
@@ -6465,18 +7099,21 @@ fn image_app(kitty: Option<Kitty>) -> App {
     bodies.push(ItemBody::Image(png_image(100, 100)));
     bodies.extend((0..40).map(|i| ItemBody::Assistant(format!("after {i}"))));
     App {
-        kitty,
-        transcript: TranscriptView::new(
-            bodies
-                .into_iter()
-                .enumerate()
-                .map(|(i, body)| Item {
-                    id: i as u64,
-                    rev: 0,
-                    body,
-                })
-                .collect(),
-        ),
+        transcript_state: TranscriptState {
+            kitty,
+            transcript: TranscriptView::new(
+                bodies
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, body)| Item {
+                        id: i as u64,
+                        rev: 0,
+                        body,
+                    })
+                    .collect(),
+            ),
+            ..TranscriptState::default()
+        },
         ..app()
     }
 }
@@ -6518,7 +7155,7 @@ fn images_are_placed_while_visible_and_cleared_when_scrolled_or_resized() {
     let mut app = image_app(Some(kitty));
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     // Scrolled to the top (not following the bottom): the image is visible.
-    app.previous_transcript_max = usize::MAX;
+    app.transcript_state.previous_transcript_max = usize::MAX;
     let sent = draw_images(&mut app, &mut terminal);
     let first = String::from_utf8(sent).unwrap();
     assert!(first.starts_with("\x1b_Ga=T,U=1,f=100,t=d,i="), "{first:?}");
@@ -6543,18 +7180,18 @@ fn images_are_placed_while_visible_and_cleared_when_scrolled_or_resized() {
 
     // Scrolled so only the image's lower rows show: they are drawn, and the
     // image isn't re-sent.
-    app.transcript.scroll = 3;
+    app.transcript_state.transcript.scroll = 3;
     assert!(draw_images(&mut app, &mut terminal).is_empty());
     assert_eq!(placeholder_cells(&terminal).len(), 30);
 
     // Scrolled past: no placeholder cells remain, and nothing is deleted
     // (the layout still has it, so scrolling back needs no resend).
-    app.transcript.scroll = 6;
+    app.transcript_state.transcript.scroll = 6;
     assert!(draw_images(&mut app, &mut terminal).is_empty());
     assert!(placeholder_cells(&terminal).is_empty());
 
     // A narrow pane re-fits the image: the new size is sent, the old deleted.
-    app.transcript.scroll = 0;
+    app.transcript_state.transcript.scroll = 0;
     app.focus = Focus::Transcript;
     let mut narrow = Terminal::new(TestBackend::new(9, 30)).unwrap();
     let resent = String::from_utf8(draw_images(&mut app, &mut narrow)).unwrap();
@@ -6565,7 +7202,7 @@ fn images_are_placed_while_visible_and_cleared_when_scrolled_or_resized() {
     assert!(resent.contains("\x1b_Ga=T,U=1,f=100,"));
 
     // After an attach or $EDITOR the screen was re-entered: sent again.
-    app.images.forget();
+    app.transcript_state.images.forget();
     let again = String::from_utf8(draw_images(&mut app, &mut narrow)).unwrap();
     assert!(again.starts_with("\x1b_Ga=d,d=I,i="), "{again:?}");
     assert!(again.contains("\x1b_Ga=T,U=1,"), "{again:?}");
@@ -6574,7 +7211,7 @@ fn images_are_placed_while_visible_and_cleared_when_scrolled_or_resized() {
 #[test]
 fn without_confirmed_graphics_images_are_text_and_no_escapes_are_written() {
     let mut app = image_app(None);
-    app.previous_transcript_max = usize::MAX;
+    app.transcript_state.previous_transcript_max = usize::MAX;
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     assert!(draw_images(&mut app, &mut terminal).is_empty());
     assert!(placeholder_cells(&terminal).is_empty());

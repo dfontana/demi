@@ -1,7 +1,9 @@
 //! Notification-only intent must bridge the observed receipt/start status gap
 //! without changing public run status or admission (Q46).
+use super::log::EmitMode;
 use super::*;
 use crate::daemon::history_tests::{daemon, record};
+use demi_adapters::driver::PromptDisposition;
 
 fn actor(dir: &std::path::Path) -> Actor {
     let d = daemon(dir);

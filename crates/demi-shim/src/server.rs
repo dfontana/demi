@@ -47,18 +47,18 @@ struct Shared {
     socks: [PathBuf; 2],
 }
 
-fn now() -> u64 {
+fn duration_since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+fn now() -> u64 {
+    duration_since_epoch().as_secs()
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    duration_since_epoch().as_millis() as u64
 }
 
 impl Shared {

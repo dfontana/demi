@@ -23,7 +23,7 @@ fn fixture(body: ItemBody) -> (App, FakeClipboard) {
     let mut app = app();
     app.focus = Focus::Transcript;
     app.clipboard = Box::new(clipboard.clone());
-    app.transcript = TranscriptView::new(vec![Item {
+    app.transcript_state.transcript = TranscriptView::new(vec![Item {
         id: 0,
         rev: 0,
         body,
@@ -35,8 +35,8 @@ fn text_fixture(text: &str) -> (App, FakeClipboard) {
 }
 fn position(app: &App, row: usize, column: usize) -> (u16, u16) {
     (
-        app.transcript_inner.x + column as u16,
-        app.transcript_inner.y + row as u16,
+        app.hit_rects.transcript_inner.x + column as u16,
+        app.hit_rects.transcript_inner.y + row as u16,
     )
 }
 fn press(app: &mut App, row: usize, column: usize) {
@@ -55,7 +55,7 @@ fn drag_copies_on_release_in_both_directions_and_toast_expires_at_two_seconds() 
         for reverse in [false, true] {
             let (mut app, clipboard) = text_fixture(&text);
             let initial = screen(&mut app, width, 20);
-            let rows = app.transcript.visible_copy_rows(100);
+            let rows = app.transcript_state.transcript.visible_copy_rows(100);
             let end = (
                 rows.len() - 1,
                 rows.last().unwrap().cells.last().unwrap().columns.start,
@@ -77,7 +77,7 @@ fn drag_copies_on_release_in_both_directions_and_toast_expires_at_two_seconds() 
             release(&mut app, end.0, end.1, now);
             assert_eq!(&*clipboard.copied.borrow(), std::slice::from_ref(&text));
             assert!(app.transcript_drag.is_none());
-            let inner = app.transcript_inner;
+            let inner = app.hit_rects.transcript_inner;
             let rendered = screen(&mut app, width, 20);
             let row = rendered.lines().nth(inner.y as usize).unwrap();
             assert_eq!(
@@ -121,7 +121,7 @@ fn unicode_endpoint_cells_copy_whole_graphemes_without_ctrl_c() {
 fn edge_drags_clamp_but_gutters_and_padding_do_not_start_selection() {
     let (mut app, clipboard) = text_fixture("first\nsecond");
     screen(&mut app, 60, 15);
-    let rect = app.transcript_inner;
+    let rect = app.hit_rects.transcript_inner;
     app.mouse(MouseEventKind::Down(Left), rect.x - 1, rect.y);
     app.mouse(MouseEventKind::Up(Left), rect.right(), rect.bottom());
     assert!(clipboard.copied.borrow().is_empty());
@@ -156,9 +156,9 @@ fn click_toggles_tools_but_drag_does_not_and_expanded_output_has_no_gutters() {
     }));
     screen(&mut app, 60, 16);
     press(&mut app, 0, 3);
-    assert!(!app.transcript.expanded.contains(&0));
+    assert!(!app.transcript_state.transcript.expanded.contains(&0));
     release(&mut app, 0, 3, Instant::now());
-    assert!(app.transcript.expanded.contains(&0));
+    assert!(app.transcript_state.transcript.expanded.contains(&0));
     assert!(clipboard.copied.borrow().is_empty());
     screen(&mut app, 60, 16);
     press(&mut app, 1, 4);
@@ -168,7 +168,7 @@ fn click_toggles_tools_but_drag_does_not_and_expanded_output_has_no_gutters() {
         &["first output\nsecond output"]
     );
     assert!(
-        app.transcript.expanded.contains(&0),
+        app.transcript_state.transcript.expanded.contains(&0),
         "drag must not collapse its source"
     );
 }
@@ -181,6 +181,7 @@ fn reviewed_table_drag_copies_logical_cell_without_border_highlighting() {
     let mut terminal = Terminal::new(TestBackend::new(14, 20)).unwrap();
     terminal.draw(|f| app.draw_transcript(f, f.area())).unwrap();
     let plain: Vec<String> = app
+        .transcript_state
         .transcript
         .visible(20)
         .iter()
@@ -192,7 +193,7 @@ fn reviewed_table_drag_copies_logical_cell_without_border_highlighting() {
     let (x, y) = position(&app, end, 6);
     app.mouse(MouseEventKind::Drag(Left), x, y);
     terminal.draw(|f| app.draw_transcript(f, f.area())).unwrap();
-    let rect = app.transcript_inner;
+    let rect = app.hit_rects.transcript_inner;
     assert!(
         !terminal.backend().buffer()[(rect.x, rect.y + start as u16)]
             .modifier
@@ -236,14 +237,14 @@ fn modal_navigation_scroll_reflow_and_stream_changes_cancel_pending_drags() {
                 app.key(key('?'));
             }
             1 => {
-                app.transcript.scroll = 1;
+                app.transcript_state.transcript.scroll = 1;
             }
             2 => {
                 screen(&mut app, 50, 15);
             }
             3 => {
-                app.transcript.items[0].body = ItemBody::User("changed".into());
-                app.transcript.items[0].rev += 1;
+                app.transcript_state.transcript.items[0].body = ItemBody::User("changed".into());
+                app.transcript_state.transcript.items[0].rev += 1;
                 screen(&mut app, 60, 15);
             }
             4 => {
@@ -255,8 +256,8 @@ fn modal_navigation_scroll_reflow_and_stream_changes_cancel_pending_drags() {
             _ => {
                 app.mouse(
                     MouseEventKind::ScrollUp,
-                    app.transcript_inner.x,
-                    app.transcript_inner.y,
+                    app.hit_rects.transcript_inner.x,
+                    app.hit_rects.transcript_inner.y,
                 );
             }
         }
@@ -283,9 +284,9 @@ fn transcript_drag_pty_child() {
     let text = format!("first {}\nsecond 界e\u{301}🙂", "wrapword ".repeat(9));
     let (mut app, _) = text_fixture(&text);
     app.clipboard = Box::new(FileClipboard(path.into()));
-    app.transcript_agent = app.selected.clone();
-    app.hydration = Hydration::Ready(None);
-    app.link = Link::Up;
+    app.transcript_state.transcript_agent = app.selected.clone();
+    app.transcript_state.hydration = Hydration::Ready(None);
+    app.link_state.link = Link::Up;
     let (events, _rx) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,

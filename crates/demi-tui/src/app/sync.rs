@@ -1,0 +1,916 @@
+use super::*;
+
+impl App {
+    pub(super) fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
+        match result {
+            Ok(mut snapshot) => {
+                // Keep the established baseline out of the replacement/replay
+                // window, then account for the final request set once.
+                let known_requests = self.inbox.known_requests.take();
+                self.inbox.selected_form_cache.clear();
+                snapshot.requests.sort_by_key(|r| r.created_at);
+                self.dirty |=
+                    self.agents != snapshot.agents || self.inbox.requests != snapshot.requests;
+                self.agents = snapshot.agents;
+                self.inbox.requests = snapshot.requests;
+                self.inbox.bell_enabled = snapshot.notification_settings.bell;
+                self.agents_changed();
+                self.clamp_inbox();
+                self.link_state.snapshot_inflight = false;
+                for notification in std::mem::take(&mut self.link_state.snapshot_notifications) {
+                    self.notify(notification);
+                }
+                self.inbox.known_requests = known_requests;
+                self.note_requests(true);
+            }
+            Err(error) => {
+                self.link_state.snapshot_inflight = false;
+                self.link_state.snapshot_notifications.clear();
+                self.lost(disconnected_status(error));
+            }
+        }
+    }
+
+    /// The subscription is gone: subscribe again from the last cursor.
+    pub(super) fn lost(&mut self, status: String) {
+        self.link_state.feed = None;
+        if self.link_state.link != Link::Subscribing {
+            self.link_state.link = Link::Down(Instant::now() + RECONNECT);
+        }
+        self.link_state.lists_due = false;
+        self.dirty |= self.link_state.connected || self.status != status;
+        self.link_state.connected = false;
+        self.set_status_kind(StatusKind::Disconnected, status);
+    }
+
+    fn agents_changed(&mut self) {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|id| !self.agents.iter().any(|r| &r.id == id))
+        {
+            self.selected = self
+                .agents
+                .iter()
+                .find(|row| row.role == Role::Director)
+                .or_else(|| self.agents.first())
+                .map(|row| row.id.clone());
+        }
+        self.sync_editor_agent();
+        self.popup
+            .commands
+            .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
+        self.clamp_tree_scroll();
+    }
+
+    /// Rings for open questions not seen before. The first list only marks
+    /// what is already open; pushes before it don't count.
+    fn note_requests(&mut self, from_list: bool) {
+        if self.inbox.known_requests.is_none() && !from_list {
+            return;
+        }
+        let ids: HashSet<RequestId> = self.inbox.requests.iter().map(|r| r.id.clone()).collect();
+        if let Some(known) = &self.inbox.known_requests {
+            let new_agents: Vec<AgentId> = self
+                .inbox
+                .requests
+                .iter()
+                .filter(|request| !known.contains(&request.id))
+                .map(|request| request.agent_id.clone())
+                .collect();
+            for agent in new_agents {
+                self.inbox.bell |= self.should_ring_for(&agent);
+            }
+        }
+        self.inbox.known_requests = Some(ids);
+    }
+
+    fn reset_transcript(&mut self) {
+        self.transcript_drag = None;
+        self.copied_until = None;
+        self.transcript_state.transcript = TranscriptView::default();
+        self.transcript_state.transcript.graphics = self.transcript_state.kitty;
+        self.transcript_state.transcript_agent = None;
+        self.transcript_state.model = Transcript::default();
+        self.transcript_state.model_changed = false;
+        self.transcript_state.hydration = Hydration::Loading(Vec::new());
+        self.transcript_state.hydrate_due = false;
+        self.transcript_state.older = None;
+        self.transcript_state.older_due = false;
+        self.transcript_state.previous_transcript_max = 0;
+        self.dirty = true;
+    }
+
+    /// Fetch the newest page again; events meanwhile wait for it.
+    pub(super) fn rehydrate(&mut self) {
+        self.transcript_state.hydration = Hydration::Loading(Vec::new());
+        self.transcript_state.hydrate_due = true;
+        self.transcript_state.older_due = false;
+    }
+
+    /// Where to resume the focused agent's events after a reconnect.
+    pub(super) fn since(&self) -> BTreeMap<AgentId, Cursor> {
+        let zero = Cursor {
+            launch: 0,
+            seq: 0,
+            idx: 0,
+        };
+        match (
+            &self.transcript_state.transcript_agent,
+            &self.transcript_state.hydration,
+        ) {
+            (Some(id), Hydration::Ready(cursor)) => {
+                BTreeMap::from([(id.clone(), cursor.unwrap_or(zero))])
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn drain_feed(&mut self) {
+        let mut ended = None;
+        let mut any = false;
+        if let Some(feed) = &self.link_state.feed {
+            let mut notes = Vec::new();
+            while notes.len() < NOTES_PER_TURN {
+                match feed.try_recv() {
+                    Ok(Feed::Note(n)) => notes.push(n),
+                    Ok(Feed::Closed(e)) => {
+                        ended = Some(disconnected_status(e));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        ended = Some("Disconnected; reconnecting…".into());
+                        break;
+                    }
+                }
+            }
+            any = !notes.is_empty();
+            for n in notes {
+                if n == Notification::Lagged {
+                    // Not a lost daemon: resubscribe at once.
+                    self.link_state.feed = None;
+                    self.link_state.link = Link::Down(Instant::now());
+                    break;
+                }
+                self.notify(n);
+            }
+        }
+        if any {
+            self.note_requests(false);
+        }
+        if let Some(status) = ended {
+            self.lost(status);
+        }
+    }
+
+    pub(super) fn notify(&mut self, n: Notification) {
+        if self.link_state.snapshot_inflight {
+            self.link_state.snapshot_notifications.push(n);
+            return;
+        }
+        match n {
+            Notification::Event(e) => self.event(e),
+            Notification::Row(row) => {
+                match self.agents.iter_mut().find(|r| r.id == row.id) {
+                    Some(old) if *old == row => return,
+                    Some(old) => *old = row,
+                    None => self.agents.push(row),
+                }
+                self.agents_changed();
+                self.dirty = true;
+            }
+            Notification::RowRemoved(p) => {
+                self.agents.retain(|r| r.id != p.id);
+                self.inbox.selected_form_cache.evict_agent(&p.id);
+                self.inbox.requests.retain(|r| r.agent_id != p.id);
+                self.agents_changed();
+                self.clamp_inbox();
+                self.dirty = true;
+            }
+            Notification::Resync(p) => {
+                if self.transcript_state.transcript_agent.as_ref() == Some(&p.id) {
+                    self.set_status("Event history unavailable; refreshing transcript…".into());
+                    self.dirty = true;
+                    self.rehydrate();
+                }
+            }
+            // Bridge-only pushes; the TUI never subscribes to them.
+            Notification::Lagged
+            | Notification::DeliveriesClaim(_)
+            | Notification::RequestsClaim(_) => {}
+        }
+    }
+
+    pub(super) fn event(&mut self, e: EventEnvelope) {
+        match &e.event {
+            AgentEvent::InteractionOpen(req) => {
+                self.inbox.selected_form_cache.evict_request(&req.id);
+                if !self.inbox.requests.iter().any(|r| r.id == req.id) {
+                    let at = self
+                        .inbox
+                        .requests
+                        .partition_point(|r| r.created_at <= req.created_at);
+                    self.inbox.requests.insert(at, req.clone());
+                    self.clamp_inbox();
+                    self.dirty = true;
+                }
+            }
+            AgentEvent::InteractionClose { request_id, .. } => {
+                self.inbox.selected_form_cache.evict_request(request_id);
+                if self.inbox.requests.iter().any(|r| &r.id == request_id) {
+                    self.inbox.requests.retain(|r| &r.id != request_id);
+                    self.clamp_inbox();
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        if self.transcript_state.transcript_agent.as_ref() != Some(&e.agent_id) {
+            return;
+        }
+        match &mut self.transcript_state.hydration {
+            Hydration::Loading(buffer) => buffer.push(e),
+            Hydration::Ready(cursor) => {
+                if cursor.is_some_and(|c| e.cursor <= c) {
+                    return;
+                }
+                *cursor = Some(e.cursor);
+                self.apply_event(e);
+            }
+        }
+    }
+
+    /// One new event for the focused transcript (already deduplicated).
+    fn apply_event(&mut self, e: EventEnvelope) {
+        match e.event {
+            AgentEvent::Update(u) => {
+                self.transcript_state.model.apply(e.at, &u);
+                self.transcript_state.model_changed = true;
+            }
+            AgentEvent::Hydrated => self.rehydrate(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn hydrated(&mut self, before: Option<TranscriptPosition>, page: TranscriptPage) {
+        let unavailable = (!page.unavailable_launches.is_empty()).then(|| {
+            format!(
+                "History unavailable for launches {:?} (logs expired)",
+                page.unavailable_launches
+            )
+        });
+        if before.is_some() {
+            // An older page: only onto the history it was asked for.
+            if !matches!(self.transcript_state.hydration, Hydration::Ready(_))
+                || self.transcript_state.older != before
+            {
+                return;
+            }
+            let added = page.transcript.entries.len();
+            let width = self.hit_rects.transcript_inner.width as usize;
+            let rows = self.transcript_state.transcript.layout(width).len();
+            self.transcript_state
+                .model
+                .prepend(&page.transcript.entries);
+            self.transcript_state.older = page.before;
+            self.transcript_state.transcript.expanded = self
+                .transcript_state
+                .transcript
+                .expanded
+                .iter()
+                .map(|i| i + added as u64)
+                .collect();
+            self.transcript_state.transcript.focused = self
+                .transcript_state
+                .transcript
+                .focused
+                .map(|i| i + added as u64);
+            self.transcript_state
+                .transcript
+                .sync(self.transcript_state.model.entries());
+            let grown = self
+                .transcript_state
+                .transcript
+                .layout(width)
+                .len()
+                .saturating_sub(rows);
+            self.transcript_state.transcript.scroll += grown;
+            self.transcript_state.previous_transcript_max += grown;
+            self.set_status(unavailable.unwrap_or_else(|| {
+                if self.transcript_state.older.is_some() {
+                    format!("Loaded {added} older entries")
+                } else {
+                    "Start of history".into()
+                }
+            }));
+            self.dirty = true;
+            return;
+        }
+        // A resync/reconnect arrived after this fetch started. The next
+        // queued fetch must cover it; do not install the now-stale page.
+        if self.transcript_state.hydrate_due {
+            return;
+        }
+        let Hydration::Loading(buffer) = &mut self.transcript_state.hydration else {
+            return;
+        };
+        let buffer = std::mem::take(buffer);
+        self.transcript_state.transcript.expanded.clear();
+        self.transcript_state.transcript.focused = None;
+        self.transcript_state.transcript.scroll = 0;
+        self.transcript_state.previous_transcript_max = 0;
+        self.transcript_state.model = Transcript::from_entries(page.transcript.entries);
+        self.transcript_state.older = page.before;
+        self.transcript_state.hydration = Hydration::Ready(page.transcript.cursor);
+        self.transcript_state.model_changed = true;
+        for e in buffer {
+            self.event(e);
+        }
+        if let Some(notice) = unavailable {
+            self.set_status(notice);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn queue(&mut self, work: Work) -> bool {
+        if self.mutation_pending {
+            self.set_status("Action pending; not sent again. Draft retained.".into());
+            return false;
+        }
+        self.pending = Some(work);
+        self.mutation_pending = true;
+        self.set_status("Action pending; draft retained until confirmed".into());
+        true
+    }
+
+    pub(super) fn queue_lifecycle(&mut self, work: Work, status: String) {
+        if self.mutation_pending {
+            self.set_status("Another action is in progress; try again".into());
+        } else if self.queue(work) {
+            self.set_status(status);
+        }
+    }
+
+    pub(super) fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
+        self.sync_editor_agent();
+        self.refresh_listings();
+        if let Some(foreground) = self.action_event() {
+            return Some(foreground);
+        }
+        if let Ok(reply) = worker.replies.try_recv() {
+            self.busy = false;
+            self.dirty = true;
+            self.complete(reply);
+        }
+        if self.transcript_state.transcript_agent != self.selected {
+            self.reset_transcript();
+            self.transcript_state.transcript_agent = self.selected.clone();
+            self.transcript_state.hydrate_due =
+                self.selected.is_some() && self.link_state.link == Link::Up;
+        }
+        if self.busy {
+            return None;
+        }
+        let work = if let Some(work) = self.pending.take() {
+            Some(work)
+        } else if let Some(action) = self.action.as_mut().and_then(|a| a.request.take()) {
+            Some(Work::Action(action))
+        } else if self.mutation_pending {
+            None
+        } else if matches!(self.link_state.link, Link::Down(at) if Instant::now() >= at) {
+            self.link_state.link = Link::Subscribing;
+            Some(Work::Subscribe(self.since()))
+        } else if self.link_state.link != Link::Up {
+            None
+        } else if self.link_state.reported_presence.as_ref() != Some(&self.presence()) {
+            Some(Work::Presence(self.presence()))
+        } else if std::mem::take(&mut self.link_state.lists_due) {
+            Some(Work::Snapshot)
+        } else if self.popup.commands_due
+            && let Some(id) = self.selected.clone()
+        {
+            self.popup.commands_due = false;
+            Some(Work::Commands(id))
+        } else if self.transcript_state.hydrate_due && self.selected.is_some() {
+            self.transcript_state.hydrate_due = false;
+            self.selected
+                .clone()
+                .map(|id| Work::Hydrate { id, before: None })
+        } else if std::mem::take(&mut self.transcript_state.older_due)
+            && self.transcript_state.older.is_some()
+        {
+            self.selected.clone().map(|id| Work::Hydrate {
+                id,
+                before: self.transcript_state.older,
+            })
+        } else {
+            None
+        };
+        if let Some(work) = work {
+            let snapshot = matches!(&work, Work::Snapshot);
+            match worker.commands.try_send(work) {
+                Ok(()) => {
+                    self.busy = true;
+                    if snapshot {
+                        self.link_state.snapshot_inflight = true;
+                    }
+                }
+                Err(error) => {
+                    self.mutation_pending = false;
+                    let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
+                    if matches!(work, Work::Action(_)) {
+                        self.action = None;
+                    }
+                    if matches!(work, Work::Commands(_)) {
+                        self.popup.commands_due = true;
+                    }
+                    self.report(Err("Host worker unavailable".into()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn subscribed(&mut self, result: Result<Box<dyn Subscription>, String>) {
+        match result.and_then(spawn_feed) {
+            Ok(feed) => {
+                self.link_state.feed = Some(feed);
+                self.link_state.link = Link::Up;
+                self.link_state.lists_due = true;
+                self.link_state.connected = true;
+                if matches!(
+                    self.status_kind,
+                    StatusKind::Disconnected | StatusKind::Connecting
+                ) {
+                    self.set_status("Connected".into());
+                }
+                // Resume the wire from the last cursor, and refresh the page
+                // once per connection. Events arriving meanwhile are buffered
+                // and deduplicated against that page's boundary.
+                self.rehydrate();
+            }
+            Err(error) => {
+                self.link_state.link = Link::Down(Instant::now() + RECONNECT);
+                self.lost(disconnected_status(error));
+            }
+        }
+    }
+
+    fn action_event(&mut self) -> Option<Foreground> {
+        let pending = self.action.as_mut()?;
+        let event = match pending.events.as_ref()?.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                ActionEvent::Done(Err("host action ended without a result".into()))
+            }
+        };
+        match event {
+            ActionEvent::Ready(action, done) => {
+                pending.ready = true;
+                Some(Foreground { action, done })
+            }
+            ActionEvent::Done(result) => {
+                self.action = None;
+                self.set_status(result.unwrap_or_else(|error| format!("Attach failed: {error}")));
+                self.dirty = true;
+                None
+            }
+        }
+    }
+
+    pub(super) fn complete(&mut self, reply: Completion) {
+        self.sync_editor_agent();
+        match reply {
+            Completion::Subscribed(result) => self.subscribed(result),
+            Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::Hydrated { id, before, result }
+                if self.transcript_state.transcript_agent.as_ref() == Some(&id) =>
+            {
+                match result {
+                    Ok(page) => self.hydrated(before, page),
+                    Err(error) => {
+                        self.lost(disconnected_status(format_args!("transcript: {error}")))
+                    }
+                }
+            }
+            Completion::Hydrated { .. } => {}
+            Completion::Sent {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
+                }
+                self.report(result.map(|()| "Message accepted".into()));
+            }
+            Completion::Responded {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok()
+                    && self.inbox.inbox_request.as_ref() == Some(&id)
+                    && revision == self.inbox.inbox_revision
+                {
+                    self.inbox.inbox_editor.clear();
+                    self.inbox.inbox_revision += 1;
+                }
+                // Answering the last open request returns to where the owner
+                // came from rather than leaving them on an empty inbox.
+                if result.is_ok()
+                    && self.focus == Focus::Inbox
+                    && self.inbox.requests.iter().all(|r| r.id == id)
+                {
+                    self.focus = self.prior_focus;
+                    self.inbox.inbox_detail_open = false;
+                }
+                self.report(result.map(|()| "Inbox response accepted".into()));
+            }
+            Completion::Dequeued { id, result } => {
+                self.mutation_pending = false;
+                let name = self.agent_name(&id);
+                let result = result.map(|cleared| self.restore_queue(&id, cleared));
+                self.report(result.map(|n| match n {
+                    0 => format!("Nothing of yours is queued for {name}"),
+                    n => format!("{n} queued message(s) returned to {name}'s draft"),
+                }));
+            }
+            Completion::Interrupted { id, result } => self.on_interrupted(id, result),
+            Completion::Stopped {
+                id,
+                mode,
+                before,
+                result,
+            } => {
+                self.mutation_pending = false;
+                let name = self.agent_name(&id);
+                let verb = match mode {
+                    StopMode::Park => "Park",
+                    StopMode::Kill => "Kill",
+                };
+                self.set_status(match (mode, result) {
+                    (_, Err(error)) => format!("{verb} {name} refused: {error}"),
+                    (StopMode::Park, Ok(now @ Lifecycle::Parked { .. }))
+                        if before.as_ref() != Some(&now) =>
+                    {
+                        format!("Parked {name}")
+                    }
+                    (StopMode::Kill, Ok(now @ Lifecycle::Stopped(_)))
+                        if before.as_ref() != Some(&now) =>
+                    {
+                        format!("Killed {name}")
+                    }
+                    (_, Ok(now)) => format!(
+                        "{verb} {name} changed nothing: it is {}",
+                        lifecycle_name(&now)
+                    ),
+                });
+                self.dirty = true;
+            }
+            Completion::Resumed(results) => {
+                self.mutation_pending = false;
+                let failed: Vec<String> = results
+                    .iter()
+                    .filter_map(|(id, r)| {
+                        r.as_ref()
+                            .err()
+                            .map(|e| format!("{}: {e}", self.agent_name(id)))
+                    })
+                    .collect();
+                self.set_status(match results.as_slice() {
+                    [(id, Ok(()))] => format!("Resumed {}", self.agent_name(id)),
+                    [(id, Err(error))] => {
+                        format!("Resume {} refused: {error}", self.agent_name(id))
+                    }
+                    _ if failed.is_empty() => {
+                        format!("Resumed all {} interrupted agents", results.len())
+                    }
+                    _ => format!(
+                        "Resumed {} of {} interrupted agents; refused: {}",
+                        results.len() - failed.len(),
+                        results.len(),
+                        failed.join("; ")
+                    ),
+                });
+                self.dirty = true;
+            }
+            Completion::Commands { id, result } => {
+                let deferred = self
+                    .popup
+                    .deferred_slash
+                    .take_if(|deferred| deferred.agent == id);
+                match result {
+                    Ok(commands) => {
+                        self.popup.commands.insert(id.clone(), commands);
+                        if let Some(PendingSubmit {
+                            text,
+                            mode,
+                            revision,
+                            ..
+                        }) = deferred
+                        {
+                            let selected_draft = self.selected.as_ref() == Some(&id)
+                                && self.editor_agent.as_ref() == Some(&id);
+                            if selected_draft && self.editor_revision == revision {
+                                self.submit_input(id, text, mode, revision);
+                            } else if self.status_kind == StatusKind::SlashWaiting {
+                                // Keep an edited draft actionable, but clear a switched-away notice.
+                                self.set_status(
+                                    if selected_draft {
+                                        "Slash commands loaded; press Enter to run"
+                                    } else {
+                                        ""
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) if self.selected.as_ref() == Some(&id) => {
+                        self.set_status(format!("Slash commands unavailable: {error}"));
+                    }
+                    Err(_) => {}
+                }
+                self.dirty = true;
+            }
+            Completion::Compacted {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok() {
+                    self.clear_sent_draft(&id, revision);
+                }
+                let name = self.agent_name(&id);
+                self.report(result.map(|r| {
+                    let before = r
+                        .tokens_before
+                        .map_or_else(|| "?".into(), |n| n.to_string());
+                    let after = r
+                        .estimated_tokens_after
+                        .map_or_else(|| "?".into(), |n| n.to_string());
+                    format!("Compacted {name} ({before} tokens before; ~{after} after)")
+                }));
+            }
+            Completion::Configured {
+                id,
+                revision,
+                result,
+            } => {
+                self.mutation_pending = false;
+                if result.is_ok()
+                    && let Some(revision) = revision
+                {
+                    self.clear_sent_draft(&id, revision);
+                }
+                let name = self.agent_name(&id);
+                self.report(result.map(|r| {
+                    let model = r
+                        .model
+                        .map_or_else(|| "model unchanged".into(), |m| format!("model {m}"));
+                    let thinking = r
+                        .thinking
+                        .map_or_else(String::new, |t| format!(" · thinking {t}"));
+                    format!("Configured {name}: {model}{thinking}")
+                }));
+            }
+            Completion::Models {
+                id,
+                kind,
+                revision,
+                cycle,
+                result,
+            } => self.on_models(id, kind, revision, cycle, result),
+            Completion::Controlled {
+                id,
+                action,
+                revision,
+                result,
+            } => self.on_controlled(id, action, revision, result),
+            Completion::Presence { presence, result } => {
+                self.link_state.reported_presence = Some(presence);
+                if let Err(error) = result {
+                    eprintln!("demi: TUI presence telemetry: {error}");
+                }
+            }
+            Completion::Action(result) => match result.and_then(spawn_action) {
+                Ok(events) => {
+                    if let Some(pending) = &mut self.action {
+                        pending.events = Some(events);
+                    }
+                }
+                Err(error) => {
+                    self.action = None;
+                    self.set_status(format!("Attach failed: {error}"));
+                }
+            },
+        }
+    }
+
+    fn on_interrupted(&mut self, id: AgentId, result: Result<Vec<String>, String>) {
+        self.mutation_pending = false;
+        let during_attach = std::mem::take(&mut self.interrupt_during_attach);
+        let name = self.agent_name(&id);
+        let result = result.map(|cleared| self.restore_queue(&id, cleared));
+        match (&self.action, result) {
+            (_, Err(error)) => self.report(Err(error)),
+            (Some(pending), Ok(n)) if !pending.ready => {
+                let restored = if n == 0 {
+                    String::new()
+                } else {
+                    format!("; {n} queued message(s) returned to {name}'s draft")
+                };
+                self.set_status(format!(
+                    "Interrupt sent to {name}{restored}; attach to {} proceeds once the turn settles",
+                    self.agent_name(&pending.agent)
+                ));
+                self.dirty = true;
+            }
+            // The attach it ended may already have reported its outcome.
+            (_, Ok(0)) if during_attach => {}
+            (_, Ok(0)) => self.report(Ok(format!("Interrupt confirmed for {name}"))),
+            (_, Ok(n)) => self.report(Ok(format!(
+                "Interrupted {name}; {n} queued message(s) returned to {name}'s draft"
+            ))),
+        }
+    }
+
+    fn on_controlled(
+        &mut self,
+        id: AgentId,
+        action: AgentControl,
+        revision: u64,
+        result: Result<AgentControlResult, String>,
+    ) {
+        self.mutation_pending = false;
+        let name = self.agent_name(&id);
+        let result = result.and_then(|value| match value {
+            AgentControlResult::SessionStats(stats) => {
+                Ok(format!("{name}: {}", session_summary(&stats)))
+            }
+            AgentControlResult::SessionName { name: current } => match action {
+                AgentControl::SetSessionName { name: session_name } => {
+                    Ok(format!("Updated {name}'s session name to {session_name}"))
+                }
+                _ => Ok(current.map_or_else(
+                    || format!("{name}: session has no display name"),
+                    |current| format!("{name}: session {current}"),
+                )),
+            },
+            AgentControlResult::Exported { path } => Ok(format!("{name}: exported to {path}")),
+            AgentControlResult::AssistantText { text: Some(text) } => self
+                .clipboard
+                .set_text(text)
+                .map(|()| format!("Copied {}'s last assistant response", name))
+                .map_err(|error| format!("clipboard unavailable: {error}")),
+            AgentControlResult::AssistantText { text: None } => {
+                Ok(format!("{name}: no assistant response to copy"))
+            }
+        });
+        if result.is_ok() {
+            self.clear_sent_draft(&id, revision);
+        }
+        self.report(result);
+    }
+
+    fn on_models(
+        &mut self,
+        id: AgentId,
+        kind: PickerKind,
+        revision: Option<u64>,
+        cycle: bool,
+        result: Result<ModelsResult, String>,
+    ) {
+        self.mutation_pending = false;
+        if cycle {
+            self.apply_next_thinking(id, result);
+            return;
+        }
+        self.popup.picker_load = None;
+        if let Some(PendingSubmit {
+            agent: owner,
+            text,
+            mode,
+            revision: submitted,
+        }) = self.popup.submit_after_picker.take()
+        {
+            if self.editor_agent.as_ref() == Some(&owner) && self.editor_revision == submitted {
+                self.submit_input(owner, text, mode, submitted);
+            }
+            return;
+        }
+        let Some(revision) = revision.filter(|revision| *revision == self.editor_revision) else {
+            // The draft moved on (e.g. arguments typed): no picker.
+            self.set_status(String::new());
+            return;
+        };
+        match result {
+            Ok(models) if self.selected.as_ref() == Some(&id) => {
+                let picker = Picker::new(id, kind, models, revision);
+                if picker.options.is_empty() {
+                    self.set_status(match kind {
+                        PickerKind::Model => "No models are configured in Pi".into(),
+                        PickerKind::Thinking => NO_THINKING_LEVELS.into(),
+                    });
+                } else {
+                    self.popup.picker = Some(picker);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => self.report(Err(error)),
+        }
+    }
+
+    /// Switches the shared editor to the selected agent, keeping each draft
+    /// and revision bound to its owner.
+    pub(super) fn sync_editor_agent(&mut self) {
+        if self.editor_agent == self.selected {
+            return;
+        }
+        self.popup.commands_due = self.selected.is_some();
+        self.popup.picker = None;
+
+        let was_unbound = self.editor_agent.is_none();
+        if let Some(previous) = self.editor_agent.take() {
+            self.drafts.insert(
+                previous,
+                AgentDraft {
+                    text: self.editor.text(),
+                    revision: self.editor_revision,
+                },
+            );
+        }
+
+        if let Some(next) = self.selected.clone() {
+            if let Some(draft) = self.drafts.remove(&next) {
+                self.editor.set_text(&draft.text);
+                self.editor_revision = draft.revision;
+            } else if !was_unbound {
+                self.editor.clear();
+                self.editor_revision = 0;
+            }
+        } else {
+            self.editor.clear();
+            self.editor_revision = 0;
+        }
+        self.editor_agent = self.selected.clone();
+        self.dirty = true;
+    }
+
+    fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
+        if self.editor_agent.as_ref() == Some(id) {
+            if self.editor_revision == revision {
+                self.editor.clear();
+                self.editor_revision += 1;
+            }
+        } else if let Some(draft) = self.drafts.get_mut(id)
+            && draft.revision == revision
+        {
+            draft.text.clear();
+            draft.revision += 1;
+        }
+    }
+
+    /// Appends an interrupt's cleared texts to the originating agent's draft.
+    fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
+        if cleared.is_empty() {
+            return 0;
+        }
+
+        let active = self.editor_agent.as_ref() == Some(id);
+        let (mut draft, revision) = if active {
+            (self.editor.text(), self.editor_revision)
+        } else {
+            let draft = self.drafts.remove(id).unwrap_or_default();
+            (draft.text, draft.revision)
+        };
+        // As in Pi: the queued messages first, then whatever was being typed.
+        let mut restored = cleared.join("\n\n");
+        if !draft.trim().is_empty() {
+            restored.push_str("\n\n");
+            restored.push_str(&draft);
+        }
+        draft = restored;
+        let revision = revision + 1;
+        if active {
+            self.editor.set_text(&draft);
+            self.editor_revision = revision;
+        } else {
+            self.drafts.insert(
+                id.clone(),
+                AgentDraft {
+                    text: draft,
+                    revision,
+                },
+            );
+        }
+        self.dirty = true;
+        cleared.len()
+    }
+}

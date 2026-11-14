@@ -128,25 +128,49 @@ pub fn header(t: &Tool, width: usize) -> Line<'static> {
     truncate(Line::from(spans), width)
 }
 
-fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
+struct BodyRow {
+    row: Row,
+    /// The first row from `wrap_line` has no synthesized continuation indentation.
+    fitted: bool,
+}
+
+impl BodyRow {
+    fn fitted(row: Row) -> Self {
+        Self { row, fitted: true }
+    }
+
+    fn needs_truncation(row: Row) -> Self {
+        Self { row, fitted: false }
+    }
+}
+
+/// Wrap a source line while marking only its first physical row as safe to skip truncation.
+/// Later rows have synthetic continuation indentation that can resegment with following marks.
+fn wrapped_body_rows(line: Line<'static>, width: usize) -> impl Iterator<Item = BodyRow> {
+    let mut rows = wrap_line(line, width).into_iter();
+    let first = rows.next().map(BodyRow::fitted);
+    first.into_iter().chain(rows.map(BodyRow::needs_truncation))
+}
+
+fn cap(mut v: Vec<BodyRow>, from_end: bool) -> Vec<BodyRow> {
     if v.len() <= BODY_CAP {
         return v;
     }
     let hidden = v.len() - BODY_CAP;
-    let note = Row::from(Line::from(Span::styled(
+    let note = BodyRow::needs_truncation(Row::from(Line::from(Span::styled(
         format!(
             "{} {hidden} more rows (attach for full output)",
             theme::ELLIPSIS
         ),
         theme::MUTED,
-    )));
+    ))));
     if from_end {
         v.drain(..hidden);
         v.insert(0, note);
     } else {
         v.truncate(BODY_CAP);
         if let Some(last) = v.last_mut() {
-            last.copy.newline = true;
+            last.row.copy.newline = true;
         }
         v.push(note);
     }
@@ -160,16 +184,21 @@ pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) ->
     }
     let indent = width.saturating_sub(1).min(2);
     let w = width - indent;
-    let cap_and_truncate = |v, end| {
+    // Only the first row from `wrap_line` is marked fitted: continuation rows can resegment
+    // synthetic indentation with following marks. Do not infer fit from `Line::width()`: it sums
+    // spans while `truncate` segments flattened graphemes. Capping remains first; notices, exit
+    // codes, and all other output sources retain the historical flatten-and-truncate path.
+    let cap_and_truncate = |v: Vec<BodyRow>, end| {
         cap(v, end)
             .into_iter()
-            .map(|mut row| {
-                let clipped = row.line.width() > w;
-                row.line = truncate(row.line, w);
-                if clipped {
-                    // Cap notices, unlike wrapped source rows, may still be too wide.
-                    // Their invisible suffix must not leak into a drag copy.
-                    row.copy = Row::from(row.line.clone()).copy;
+            .map(|body| {
+                let mut row = body.row;
+                if !body.fitted {
+                    let clipped = row.line.width() > w;
+                    row.line = truncate(row.line, w);
+                    if clipped {
+                        row.copy = Row::from(row.line.clone()).copy;
+                    }
                 }
                 row
             })
@@ -184,23 +213,29 @@ pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) ->
             ToolOut::Terminal { text, exit_code } => {
                 let mut v: Vec<_> = text
                     .lines()
-                    .flat_map(|l| wrap_line(Line::from(l.to_string()).style(theme::MUTED), w))
+                    .flat_map(|l| {
+                        wrapped_body_rows(Line::from(l.to_string()).style(theme::MUTED), w)
+                    })
                     .collect();
                 if let Some(c) = exit_code.filter(|c| *c != 0) {
-                    v.push(Row::from(Line::from(Span::styled(
-                        format!("exit {c}"),
-                        theme::FAILURE,
+                    v.push(BodyRow::needs_truncation(Row::from(Line::from(
+                        Span::styled(format!("exit {c}"), theme::FAILURE),
                     ))));
                 }
                 cap_and_truncate(v, true)
             }
             ToolOut::Text(s) if t.kind == ToolKind::Read => cap_and_truncate(
-                crate::markdown::code_rows(s, crate::highlight::lang_for_path(&t.params), w),
+                crate::markdown::code_rows(s, crate::highlight::lang_for_path(&t.params), w)
+                    .into_iter()
+                    .map(BodyRow::needs_truncation)
+                    .collect(),
                 false,
             ),
             ToolOut::Text(s) => cap_and_truncate(
                 s.lines()
-                    .flat_map(|l| wrap_line(Line::from(l.to_string()).style(theme::MUTED), w))
+                    .flat_map(|l| {
+                        wrapped_body_rows(Line::from(l.to_string()).style(theme::MUTED), w)
+                    })
                     .collect(),
                 false,
             ),
@@ -208,13 +243,12 @@ pub(crate) fn body_gfx(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) ->
                 crate::markdown::markdown_gfx(m, w, gfx.as_deref_mut())
                     .into_iter()
                     .map(|l| {
-                        if crate::graphics::is_image_row(&l.line) {
-                            return l;
-                        }
-                        let style = l.line.style.patch(theme::MUTED);
                         let mut l = l;
-                        l.line = l.line.style(style);
-                        l
+                        if !crate::graphics::is_image_row(&l.line) {
+                            let style = l.line.style.patch(theme::MUTED);
+                            l.line = l.line.style(style);
+                        }
+                        BodyRow::needs_truncation(l)
                     })
                     .collect(),
                 false,

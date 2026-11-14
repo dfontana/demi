@@ -252,7 +252,8 @@ async fn actor_waits_for_reserved_results_and_pending_request_routes_before_park
     let intent = w.actor.record().unwrap().stop_intent.unwrap();
     assert_eq!(intent.mode, StopMode::Park);
     assert_eq!(intent.auto_park.unwrap().idle_minutes, 20);
-    assert!(w.actor.stopping.is_some());
+    let stopping = w.actor.stopping.as_ref().unwrap();
+    assert!(stopping.replies.is_empty());
     assert_eq!(w.shim_request().await, json!({"op":"close_stdin"}));
 }
 

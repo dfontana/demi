@@ -1,0 +1,88 @@
+use super::*;
+
+/// Agent rows and the open inbox, fetched once per subscription; pushed
+/// rows and request events keep them current afterwards.
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub agents: Vec<AgentRow>,
+    pub requests: Vec<InteractionRequest>,
+    pub notification_settings: NotificationSettings,
+}
+
+/// The daemon's push stream (`events.subscribe`).
+pub trait Subscription: Send {
+    /// Blocks for the next notification. An error means the connection is
+    /// gone; the app subscribes again from its last cursor.
+    fn next(&mut self) -> Result<Notification, String>;
+}
+
+/// Actions which require the embedding CLI or terminal host. The TUI does not
+/// know the attach lease protocol: the host owns this callback boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAction {
+    Attach(AgentId),
+}
+
+/// Operations supplied by the `demi` host. Keep daemon transport and CLI
+/// concerns out of this crate. Nothing here is polled: the app subscribes,
+/// fetches the lists and the focused transcript once, then applies pushes.
+pub trait Host {
+    /// Open the push stream: every agent's rows and events, replaying each
+    /// `since` agent's events after its cursor first.
+    fn subscribe(
+        &mut self,
+        since: BTreeMap<AgentId, Cursor>,
+    ) -> Result<Box<dyn Subscription>, String>;
+    /// Fetch rows and the open inbox.
+    fn snapshot(&mut self) -> Result<Snapshot, String>;
+    /// The newest transcript page, or the page before `before`.
+    fn transcript(
+        &mut self,
+        id: &AgentId,
+        before: Option<TranscriptPosition>,
+    ) -> Result<TranscriptPage, String>;
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
+    /// Returns the queued messages the interrupt cleared, so they are not lost.
+    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    /// Returns the queued messages taken back; the running turn continues.
+    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    /// Park or kill; returns the agent's lifecycle afterwards, since stopping
+    /// an agent that isn't running may change nothing.
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
+    fn resume(&mut self, id: &AgentId) -> Result<(), String>;
+    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
+    fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
+    fn compact(
+        &mut self,
+        id: &AgentId,
+        instructions: Option<String>,
+    ) -> Result<CompactResult, String>;
+    fn configure(
+        &mut self,
+        id: &AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<ConfigureResult, String>;
+    fn models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
+    fn control(&mut self, id: &AgentId, action: AgentControl)
+    -> Result<AgentControlResult, String>;
+    /// Create the job for an action without blocking: it is called on the
+    /// host worker thread, and the job then runs on its own thread and transport.
+    fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
+    /// Report which agent is selected and whether Demi currently occupies the
+    /// terminal. The server scopes this state to the TUI connection.
+    fn presence(&mut self, presence: TuiPresenceParams) -> Result<(), String>;
+}
+
+/// A host action that may wait, e.g. attach waiting for a turn to settle.
+/// Pushed updates, hydration and interrupts continue meanwhile.
+pub trait ActionJob: Send {
+    /// May block. Only the returned interactive foreground command runs with
+    /// the terminal suspended.
+    fn prepare(&mut self) -> Result<ForegroundAction, String>;
+    /// Called once with the foreground command's result, without retries
+    /// (e.g. the lease notification). Returns the status-line message.
+    fn finish(&mut self, result: Result<(), String>) -> Result<String, String>;
+}
+
+pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BridgeClient } from "./client.ts";
 import { registerAckedPush } from "./acked-push.ts";
 import { method, notification, type InteractionRequest, type InteractionResponse, type RoutedRequest } from "./protocol.ts";
-import { escape, isRecord as isObject } from "./util.ts";
+import { escape, isRecord } from "./util.ts";
 
 /** Acknowledge the request claim only after Pi consumes its matching message. */
 export function registerRequestPush(pi: ExtensionAPI, client: BridgeClient): void {
@@ -55,28 +55,28 @@ const PERMISSION_SHAPE = `{"option_id":"<optionId>"} or {"action":"cancel"}`;
  * envelope for the request's kind. A full envelope passes through unchanged. */
 export function answerResponse(request: InteractionRequest | undefined, input: AnswerInput): InteractionResponse {
   const raw = input.response;
-  if (isObject(raw) && (raw.kind === "elicitation" || raw.kind === "permission") && isObject(raw.response)) {
+  if (isRecord(raw) && (raw.kind === "elicitation" || raw.kind === "permission") && isRecord(raw.response)) {
     const inner = raw.response;
-    if ((raw.kind === "elicitation" && typeof inner.action === "string") || (raw.kind === "permission" && isObject(inner.outcome))) {
+    if ((raw.kind === "elicitation" && typeof inner.action === "string") || (raw.kind === "permission" && isRecord(inner.outcome))) {
       return raw as InteractionResponse;
     }
   }
-  const kind = request?.body.kind ?? (isObject(raw) && (raw.kind === "elicitation" || raw.kind === "permission") ? raw.kind : undefined);
+  const kind = request?.body.kind ?? (isRecord(raw) && (raw.kind === "elicitation" || raw.kind === "permission") ? raw.kind : undefined);
   if (kind === undefined) {
     throw new Error(`request is not open in your subtree; for an open request pass ${ELICITATION_SHAPE}, or ${PERMISSION_SHAPE} for a permission`);
   }
   // Fold `response` (a bare value, a simple object, or an envelope whose
   // inner response is simple) into the simple fields; explicit fields win.
   let inner: unknown = raw;
-  if (isObject(raw) && raw.kind === kind && "response" in raw) inner = raw.response;
+  if (isRecord(raw) && raw.kind === kind && "response" in raw) inner = raw.response;
   let { answer, content, action, option_id: optionId } = input;
-  if (isObject(inner)) {
+  if (isRecord(inner)) {
     const { action: a, content: c, optionId: o1, option_id: o2, outcome, answer: v, ...rest } = inner;
     action ??= typeof a === "string" ? a : undefined;
-    content ??= isObject(c) ? c : undefined;
+    content ??= isRecord(c) ? c : undefined;
     optionId ??= typeof o1 === "string" ? o1 : typeof o2 === "string" ? o2 : undefined;
-    if (isObject(outcome) && typeof outcome.optionId === "string") optionId ??= outcome.optionId;
-    if (isObject(outcome) && outcome.outcome === "cancelled") action ??= "cancel";
+    if (isRecord(outcome) && typeof outcome.optionId === "string") optionId ??= outcome.optionId;
+    if (isRecord(outcome) && outcome.outcome === "cancelled") action ??= "cancel";
     if (v !== undefined) answer ??= v;
     if (kind === "elicitation" && content === undefined && answer === undefined && Object.keys(rest).length) content = rest;
   } else if (inner !== undefined) {
@@ -118,7 +118,7 @@ function validateOptions(request: InteractionRequest | undefined, content: Recor
     const choices: unknown[] = "enum" in property && Array.isArray(property.enum)
       ? property.enum
       : "oneOf" in property && Array.isArray(property.oneOf)
-        ? property.oneOf.map((option: unknown) => isObject(option) ? option.const : undefined)
+        ? property.oneOf.map((option: unknown) => isRecord(option) ? option.const : undefined)
         : [];
     const options = choices.filter((option): option is string => typeof option === "string");
     if (options.length > 0 && (typeof value !== "string" || !options.includes(value))) {
