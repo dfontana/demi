@@ -1,5 +1,18 @@
-use super::*;
-use demi_adapters::driver::PromptDisposition;
+use super::{AGENT_NOT_RUNNING, Actor, SHIM_CONNECTION_FAILED, answer, reply_error};
+use crate::registry::Reported;
+use crate::util::Result;
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::ControlResponse;
+use demi_protocol::agent::RunStatus;
+use demi_protocol::daemon::{Disposition, SendMode};
+use demi_protocol::meta::Origin;
+use demi_shim::ShimRequest;
+use tokio::sync::oneshot;
+
+use demi_protocol::control::AgentCommand;
+use demi_protocol::control::{
+    AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelInfo, ModelsResult,
+};
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PendingControl {
@@ -7,7 +20,7 @@ pub(super) enum PendingControl {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         disposition: Disposition,
     },
-    Commands(oneshot::Sender<Result<Vec<CommandInfo>>>),
+    Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     SendPreflight {
         text: String,
         mode: SendMode,
@@ -31,18 +44,14 @@ pub(super) enum PendingControl {
     },
 }
 
-pub(super) fn fail_control(pending: PendingControl, error: String) {
+fn fail_control(pending: PendingControl, error: String) {
     match pending {
         PendingControl::Prompt { reply, .. } => {
-            if let Some(reply) = reply {
-                reply_error(reply, error);
-            }
+            answer(reply, Err(error));
         }
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
-            if let Some(reply) = reply {
-                reply_error(reply, error);
-            }
+            answer(reply, Err(error));
         }
         PendingControl::Compact(reply) => reply_error(reply, error),
         PendingControl::Models { reply, .. } => reply_error(reply, error),
@@ -56,7 +65,7 @@ impl Actor {
     /// decodes the response from the shim log.
     pub(super) async fn write_control(
         &mut self,
-        cmd: AgentCommand,
+        cmd: HarnessCommand,
         pending: PendingControl,
     ) -> Result<()> {
         let encoded = match self.codec.as_mut() {
@@ -75,13 +84,11 @@ impl Actor {
             fail_control(pending, error.clone());
             return Err(error);
         };
-        if matches!(cmd, AgentCommand::Send { .. }) {
+        if matches!(cmd, HarnessCommand::Send { .. }) {
             self.notification_prompts.insert(request_id.clone());
             self.awaiting_input = true;
         }
-        self.receipts
-            .pending_controls
-            .insert(request_id.clone(), pending);
+        self.receipts.controls.insert(request_id.clone(), pending);
         for line in encoded.lines {
             if !self
                 .req(ShimRequest::Write { line: Some(line) }, None)
@@ -89,7 +96,7 @@ impl Actor {
             {
                 let error = SHIM_CONNECTION_FAILED.to_owned();
                 self.notification_prompts.remove(&request_id);
-                if let Some(pending) = self.receipts.pending_controls.remove(&request_id) {
+                if let Some(pending) = self.receipts.controls.remove(&request_id) {
                     fail_control(pending, error.clone());
                 }
                 return Err(error);
@@ -109,7 +116,7 @@ impl Actor {
             return Err(error.into());
         }
         self.write_control(
-            AgentCommand::Compact { instructions },
+            HarnessCommand::Compact { instructions },
             PendingControl::Compact(reply),
         )
         .await
@@ -118,7 +125,9 @@ impl Actor {
     fn control_busy(&self) -> bool {
         self.awaiting_input
             || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
-            || self.status.blocks_compaction()
+            // Error blocks compaction too, though it is not mid-turn.
+            || self.status.is_mid_turn()
+            || self.status == RunStatus::Error
     }
 
     pub(super) async fn configure(
@@ -134,7 +143,7 @@ impl Actor {
         let first = if let Some(model_name) = model.as_deref() {
             match model_name.split_once('/') {
                 Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
-                    AgentCommand::SetModel {
+                    HarnessCommand::SetModel {
                         provider: provider.to_owned(),
                         model: model.to_owned(),
                     }
@@ -145,7 +154,7 @@ impl Actor {
                 }
             }
         } else {
-            AgentCommand::SetThinking(thinking.clone().unwrap_or_default())
+            HarnessCommand::SetThinking(thinking.clone().unwrap_or_default())
         };
         let pending = PendingControl::Configure { reply, thinking };
         if let Err(error) = self.write_control(first, pending).await {
@@ -159,7 +168,7 @@ impl Actor {
             models: None,
             thinking_levels: None,
         };
-        if let Err(error) = self.write_control(AgentCommand::GetModels, pending).await {
+        if let Err(error) = self.write_control(HarnessCommand::GetModels, pending).await {
             eprintln!("demid: {}: model discovery: {error}", self.id);
         }
     }
@@ -170,15 +179,15 @@ impl Actor {
         reply: oneshot::Sender<Result<AgentControlResult>>,
     ) {
         let command = match &action {
-            AgentControl::SessionStats => AgentCommand::GetStats,
-            AgentControl::GetSessionName => AgentCommand::GetState,
+            AgentControl::SessionStats => HarnessCommand::GetStats,
+            AgentControl::GetSessionName => HarnessCommand::GetState,
             AgentControl::SetSessionName { name } => {
-                AgentCommand::SetSessionName { name: name.clone() }
+                HarnessCommand::SetSessionName { name: name.clone() }
             }
-            AgentControl::ExportHtml { output_path } => AgentCommand::ExportHtml {
+            AgentControl::ExportHtml { output_path } => HarnessCommand::ExportHtml {
                 output_path: output_path.clone(),
             },
-            AgentControl::CopyAssistantText => AgentCommand::LastAssistantText,
+            AgentControl::CopyAssistantText => HarnessCommand::LastAssistantText,
         };
         let pending = PendingControl::Control { reply, action };
         if let Err(error) = self.write_control(command, pending).await {
@@ -191,12 +200,7 @@ impl Actor {
         request_id: String,
         result: std::result::Result<ControlResponse, String>,
     ) {
-        if result.is_err()
-            || matches!(
-                &result,
-                Ok(ControlResponse::Prompt(PromptDisposition::Handled))
-            )
-        {
+        if result.is_err() || matches!(&result, Ok(ControlResponse::Prompt { handled: true })) {
             self.notification_prompts.remove(&request_id);
         }
         // Every state reply, including idle probes nobody awaits, says what
@@ -214,7 +218,7 @@ impl Actor {
         {
             self.d.publish_row(&self.id);
         }
-        let Some(pending) = self.receipts.pending_controls.remove(&request_id) else {
+        let Some(pending) = self.receipts.controls.remove(&request_id) else {
             return;
         };
         let response = match result {
@@ -225,12 +229,10 @@ impl Actor {
             }
         };
         match (pending, response) {
-            (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt(_)) => {
+            (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt { .. }) => {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.
-                if let Some(reply) = reply {
-                    let _ = reply.send(Ok(disposition));
-                }
+                answer(reply, Ok(disposition));
             }
             (PendingControl::Commands(reply), ControlResponse::Commands(commands)) => {
                 self.commands = Some(commands.clone());
@@ -248,14 +250,12 @@ impl Actor {
             ) => {
                 self.commands = Some(commands.clone());
                 if let Err(error) = self.validate_prompt_with_commands(&text, &commands) {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(error));
-                    }
+                    answer(reply, Err(error));
                     return;
                 }
                 let pending = PendingControl::Prompt { reply, disposition };
                 let _ = self
-                    .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                    .write_control(HarnessCommand::Send { text, mode, origin }, pending)
                     .await;
             }
             (PendingControl::Compact(reply), ControlResponse::Compact(result)) => {
@@ -275,7 +275,7 @@ impl Actor {
                     thinking_levels,
                 };
                 let _ = self
-                    .write_control(AgentCommand::GetThinkingLevels, pending)
+                    .write_control(HarnessCommand::GetThinkingLevels, pending)
                     .await;
             }
             (
@@ -291,7 +291,7 @@ impl Actor {
                     models,
                     thinking_levels: Some(levels),
                 };
-                let _ = self.write_control(AgentCommand::GetState, pending).await;
+                let _ = self.write_control(HarnessCommand::GetState, pending).await;
             }
             (
                 PendingControl::Models {
@@ -324,7 +324,7 @@ impl Actor {
                     thinking: Some(level.clone()),
                 };
                 let _ = self
-                    .write_control(AgentCommand::SetThinking(level), pending)
+                    .write_control(HarnessCommand::SetThinking(level), pending)
                     .await;
             }
             (
@@ -332,7 +332,7 @@ impl Actor {
                 ControlResponse::ModelChanged(_) | ControlResponse::ThinkingChanged,
             ) => {
                 let pending = PendingControl::Configure { reply, thinking };
-                let _ = self.write_control(AgentCommand::GetState, pending).await;
+                let _ = self.write_control(HarnessCommand::GetState, pending).await;
             }
             (
                 PendingControl::Configure { reply, thinking: _ },
@@ -386,7 +386,7 @@ impl Actor {
                     reply,
                     action: AgentControl::GetSessionName,
                 };
-                let _ = self.write_control(AgentCommand::GetState, pending).await;
+                let _ = self.write_control(HarnessCommand::GetState, pending).await;
             }
             (
                 PendingControl::Control {
@@ -413,7 +413,7 @@ impl Actor {
     }
 
     pub(super) fn fail_controls(&mut self, error: &str) {
-        for (_, pending) in self.receipts.pending_controls.drain() {
+        for (_, pending) in self.receipts.controls.drain() {
             fail_control(pending, error.to_owned());
         }
     }

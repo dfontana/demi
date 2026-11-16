@@ -17,7 +17,7 @@ use demi_protocol::acp::{
     SessionUpdate, StringPropertySchema, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields,
 };
-use demi_protocol::agent::{ContextUsage, RunStatus, UsageSnapshot};
+use demi_protocol::agent::{RunStatus, UsageSnapshot};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::{AgentEvent, QueuedMessage, WidgetPlacement};
 use demi_protocol::ids::{AgentId, RequestId, Timestamp};
@@ -27,12 +27,14 @@ use demi_protocol::interaction::{
 use demi_protocol::meta::{DemiMeta, Origin};
 use serde_json::{Value, json};
 
+use super::harness::PiSessionStats;
 use super::{RECORD_CAP_LABEL, wire};
-use crate::command::{AgentCommand, SendMode};
+use crate::command::{HarnessCommand, SendMode};
 use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
+use serde::Deserialize;
 
 /// The form property that carries a dialog's answer.
-pub const ANSWER: &str = "answer";
+pub(crate) const ANSWER: &str = "answer";
 
 /// Default case-insensitive substring patterns for Pi rate-limit errors.
 pub const DEFAULT_RATE_LIMIT_PATTERNS: &[&str] = &["429", "rate limit", "usage limit", "quota"];
@@ -52,13 +54,11 @@ pub enum Decoded {
     /// One model turn (an assistant message and its tool results) ended;
     /// the run may continue. The daemon may refresh session stats here.
     TurnEnded,
-    /// `clear_queue` removed this queued prompt before Pi consumed it.
-    Cleared {
-        id: String,
-        text: String,
-        origin: Option<Origin>,
-        follow_up: bool,
-    },
+    /// `clear_queue` removed this queued prompt (its id) before Pi consumed it.
+    Cleared(String),
+    /// Everything one `clear_queue` took out of Pi's queue, in order, each
+    /// with the origin Demi sent it with (`None`: not sent through Demi).
+    QueueCleared(Vec<QueuedMessage>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,7 +283,7 @@ impl PiCodec {
 
     /// Prompts written whose correlated receipt has not arrived. A get_state
     /// requested meanwhile cannot confirm idle.
-    pub fn awaiting_receipts(&self) -> bool {
+    pub(crate) fn awaiting_receipts(&self) -> bool {
         !self.pending_prompts.is_empty()
     }
 
@@ -323,16 +323,20 @@ impl PiCodec {
             .collect();
         for native in due {
             self.dialogs.remove(&native);
-            let request_id = self.request_id(&native);
-            Self::event(
-                out,
-                AgentEvent::InteractionClose {
-                    request_id,
-                    outcome: CloseOutcome::Expired,
-                },
-            );
+            self.close_dialog(&native, CloseOutcome::Expired, out);
             self.dialog_resolved(out);
         }
+    }
+
+    fn close_dialog(&self, native: &str, outcome: CloseOutcome, out: &mut Vec<Decoded>) {
+        let request_id = self.request_id(native);
+        Self::event(
+            out,
+            AgentEvent::InteractionClose {
+                request_id,
+                outcome,
+            },
+        );
     }
 
     /// The earliest dialog deadline, for the daemon's expiry timer.
@@ -353,14 +357,7 @@ impl PiCodec {
         let mut out = Vec::new();
         self.close_tools(&mut out);
         for native in std::mem::take(&mut self.dialogs).into_keys() {
-            let request_id = self.request_id(&native);
-            Self::event(
-                &mut out,
-                AgentEvent::InteractionClose {
-                    request_id,
-                    outcome: CloseOutcome::Expired,
-                },
-            );
+            self.close_dialog(&native, CloseOutcome::Expired, &mut out);
         }
         self.running = false;
         self.pending_prompts.clear();
@@ -471,14 +468,7 @@ impl PiCodec {
             } else {
                 CloseOutcome::Answered
             };
-            let request_id = self.request_id(native);
-            Self::event(
-                &mut out,
-                AgentEvent::InteractionClose {
-                    request_id,
-                    outcome,
-                },
-            );
+            self.close_dialog(native, outcome, &mut out);
             self.dialog_resolved(&mut out);
         }
         events_only(out)
@@ -566,9 +556,7 @@ impl PiCodec {
                     self.set_status(out, RunStatus::Thinking, None);
                 } else {
                     let error = s("finalError").unwrap_or("retries exhausted").to_owned();
-                    if !self.pending_errors.contains(&error) {
-                        self.pending_errors.push(error.clone());
-                    }
+                    self.add_error(error.clone());
                     // Hold the notice until agent_settled: this may be an
                     // abort during retry backoff, and the assistant error
                     // may carry the same finalError.
@@ -590,8 +578,11 @@ impl PiCodec {
             }
             "extension_ui_request" => self.ui_request(r, at, out),
             "response" => {
-                self.response_bookkeeping(r, out);
+                let cleared = self.response_bookkeeping(r, out);
                 self.response(r, at, out);
+                if let Some(cleared) = cleared {
+                    out.push(Decoded::QueueCleared(cleared));
+                }
             }
             // The whole current queue, shown above the input. Texts Demi
             // queued carry their origin so its own pushes are labelled.
@@ -653,15 +644,16 @@ impl PiCodec {
             }),
         }));
         if aborted {
-            self.set_status(out, RunStatus::Idle, Some("interrupted".into()));
-        } else if let Some(error) = rate_limit_error {
-            Self::notice(
+            self.set_status(
                 out,
-                NoticeSeverity::Error,
-                "rate limited",
-                Some(error.clone()),
+                RunStatus::Idle,
+                Some(RunStatus::INTERRUPTED_DETAIL.into()),
             );
-            self.set_status(out, RunStatus::RateLimited, Some(error));
+        } else if let Some(error) = rate_limit_error {
+            // The status goes first so observers classify the alert by it,
+            // never by this notice's title.
+            self.set_status(out, RunStatus::RateLimited, Some(error.clone()));
+            Self::notice(out, NoticeSeverity::Error, "rate limited", Some(error));
         } else {
             if let Some(error) = errors.first() {
                 Self::notice(
@@ -675,7 +667,13 @@ impl PiCodec {
         }
     }
 
-    fn response_bookkeeping(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+    /// Correlated-response state. A `clear_queue` response returns what it
+    /// cleared, emitted after the response itself.
+    fn response_bookkeeping(
+        &mut self,
+        r: &Value,
+        out: &mut Vec<Decoded>,
+    ) -> Option<Vec<QueuedMessage>> {
         if r["command"] == wire::GET_STATE {
             self.idle_confirmed = r["id"]
                 .as_str()
@@ -712,29 +710,38 @@ impl PiCodec {
                 p.queued = true;
             }
         }
-        if r["command"] == wire::CLEAR_QUEUE && r["success"] == true {
+        if r["command"] == wire::CLEAR_QUEUE {
             // The response names exactly the cancelled texts, unlike
-            // queue_update (which also fires when work is consumed).
+            // queue_update (which also fires when work is consumed). Pi
+            // answers `{steering:[…], followUp:[…]}`; steers were due first.
+            let mut cleared = Vec::new();
             for (key, follow_up) in wire::QUEUE_KEYS {
-                if let Some(texts) = r["data"][key].as_array() {
-                    for text in texts {
-                        // Match the queue it was in too: the owner and an
-                        // agent can queue the same text in different modes.
-                        if let Some(i) = self.prompt_origins.iter().position(|p| {
-                            p.queued && p.follow_up == follow_up && text.as_str() == Some(&p.text)
-                        }) {
-                            let p = self.prompt_origins.remove(i);
-                            out.push(Decoded::Cleared {
-                                id: p.id,
-                                text: p.text,
-                                origin: p.origin,
-                                follow_up,
-                            });
-                        }
+                for text in r["data"][key].as_array().into_iter().flatten() {
+                    let Some(text) = text.as_str() else { continue };
+                    // Match the queue it was in too: the owner and an
+                    // agent can queue the same text in different modes.
+                    let sent = (r["success"] == true)
+                        .then(|| {
+                            self.prompt_origins.iter().position(|p| {
+                                p.queued && p.follow_up == follow_up && p.text == text
+                            })
+                        })
+                        .flatten()
+                        .map(|i| self.prompt_origins.remove(i));
+                    let origin = sent.as_ref().and_then(|p| p.origin);
+                    if let Some(p) = sent {
+                        out.push(Decoded::Cleared(p.id));
                     }
+                    cleared.push(QueuedMessage {
+                        text: text.to_owned(),
+                        follow_up,
+                        origin,
+                    });
                 }
             }
+            return Some(cleared);
         }
+        None
     }
 
     fn queue_update(&mut self, r: &Value, out: &mut Vec<Decoded>) {
@@ -826,15 +833,19 @@ impl PiCodec {
                         .as_str()
                         .unwrap_or("provider error")
                         .to_owned();
-                    if !self.pending_errors.contains(&error) {
-                        self.pending_errors.push(error);
-                    }
+                    self.add_error(error);
                 }
                 self.message = None;
             }
             // The session's system prompt, tool results (covered by tool
             // events) and extension messages are not transcript text.
             _ => {}
+        }
+    }
+
+    fn add_error(&mut self, error: String) {
+        if !self.pending_errors.contains(&error) {
+            self.pending_errors.push(error);
         }
     }
 
@@ -859,16 +870,15 @@ impl PiCodec {
     fn message_update(&mut self, e: &Value, out: &mut Vec<Decoded>) {
         let msg = self.message.clone().map(MessageId::new);
         match e["type"].as_str().unwrap_or_default() {
-            "text_delta" => {
+            kind @ ("text_delta" | "thinking_delta") => {
                 let chunk = ContentChunk::new(text_block(e["delta"].as_str().unwrap_or("")))
                     .message_id(msg);
-                Self::update(out, SessionUpdate::AgentMessageChunk(chunk));
-                self.set_status(out, RunStatus::Thinking, None);
-            }
-            "thinking_delta" => {
-                let chunk = ContentChunk::new(text_block(e["delta"].as_str().unwrap_or("")))
-                    .message_id(msg);
-                Self::update(out, SessionUpdate::AgentThoughtChunk(chunk));
+                let update = if kind == "text_delta" {
+                    SessionUpdate::AgentMessageChunk(chunk)
+                } else {
+                    SessionUpdate::AgentThoughtChunk(chunk)
+                };
+                Self::update(out, update);
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "toolcall_start" => {
@@ -1188,7 +1198,9 @@ impl PiCodec {
             error: r["error"].as_str().map(str::to_owned),
         };
         if resp.success && resp.command == wire::GET_SESSION_STATS {
-            Self::event(out, AgentEvent::Usage(self.usage(&resp.data, at)));
+            // Malformed stats count as empty: the usage line is display-only.
+            let stats = PiSessionStats::deserialize(&resp.data).unwrap_or_default();
+            Self::event(out, AgentEvent::Usage(stats.usage(self.model.clone(), at)));
         }
         if !resp.success {
             let title = format!("pi rejected {}", resp.command);
@@ -1197,186 +1209,119 @@ impl PiCodec {
         out.push(Decoded::Response(resp));
     }
 
-    fn usage(&self, d: &Value, at: Timestamp) -> UsageSnapshot {
-        let t = &d["tokens"];
-        let n = |v: &Value| v.as_u64().unwrap_or(0);
-        let c = &d["contextUsage"];
-        UsageSnapshot {
-            input: n(&t["input"]),
-            output: n(&t["output"]),
-            cache_read: n(&t["cacheRead"]),
-            cache_write: n(&t["cacheWrite"]),
-            cost_usd: d["cost"].as_f64(),
-            // Pi's percent is already in percent units.
-            context: c["contextWindow"].as_u64().map(|window| ContextUsage {
-                used: c["tokens"].as_u64(),
-                window,
-                percent: c["percent"].as_f64().map(|p| p as f32),
-                auto_compact_at: None,
-            }),
-            model: self.model.clone(),
-            at,
-        }
-    }
-
     fn next_id(&mut self) -> String {
         self.commands += 1;
         format!("d{}", self.commands)
     }
 
-    /// Encodes a command as stdin lines (no LF; ids are `d<n>`). Only the id
-    /// counter changes; what the lines do (closing dialogs) takes effect when
-    /// they are decoded back from the log with `decode_input`.
-    pub fn encode(&mut self, cmd: &AgentCommand) -> Result<Vec<String>, EncodeError> {
-        self.encode_with_responses(cmd).map(|encoded| encoded.lines)
-    }
-
-    /// Like `encode`, but also returns ids for RPC lines with correlated
-    /// responses. The ids are collected here so the daemon stays Pi-agnostic.
+    /// Encodes a command as stdin lines (no LF; ids are `d<n>`) plus ids for
+    /// RPC lines with correlated responses. Only the id counter changes; what
+    /// the lines do (closing dialogs) takes effect when they are decoded back
+    /// from the log with `decode_input`. The ids are collected here so the daemon stays Pi-agnostic.
     pub fn encode_with_responses(
         &mut self,
-        cmd: &AgentCommand,
+        cmd: &HarnessCommand,
     ) -> Result<crate::driver::EncodedCommand, EncodeError> {
-        fn line(v: Value, response_ids: &mut Vec<String>) -> String {
-            // Match the former parsed-line filter: only string ids on
-            // non-extension-UI responses are correlated.
-            if v["type"] != wire::EXTENSION_UI_RESPONSE
-                && let Some(id) = v["id"].as_str()
-            {
-                response_ids.push(id.to_owned());
-            }
-            v.to_string()
-        }
-        let mut response_ids = Vec::new();
-        let lines = match cmd {
+        let values: Vec<Value> = match cmd {
             // Always `prompt`: Pi ignores streamingBehavior when idle and
             // rejects a busy prompt without it. `steer`/`follow_up` on an
             // idle agent only queue (S3).
-            AgentCommand::Send { text, mode, origin } => {
+            HarnessCommand::Send { text, mode, origin } => {
                 let behavior = match mode {
                     SendMode::Auto | SendMode::Steer => "steer",
                     SendMode::FollowUp => "followUp",
                 };
-                let id = self.next_id();
                 // `_meta` is a shim-log annotation, NOT a supported Pi
                 // passthrough. decode_input correlates it to normalized users.
-                vec![line(
-                    json!({"id": id, "type": wire::PROMPT, "message": text, "streamingBehavior": behavior,
-                        "_meta": {"demi": {"origin": origin}}}),
-                    &mut response_ids,
-                )]
+                let mut v = self.simple(wire::PROMPT);
+                v["message"] = json!(text);
+                v["streamingBehavior"] = json!(behavior);
+                v["_meta"] = json!({"demi": {"origin": origin}});
+                vec![v]
             }
             // `abort` neither cancels a pending dialog nor runs queued
             // follow-ups, so cancel dialogs and clear the queue first.
-            AgentCommand::Interrupt => {
-                let mut v: Vec<String> = self
+            HarnessCommand::Interrupt => {
+                let mut v: Vec<Value> = self
                     .dialogs
                     .keys()
                     .map(|native| {
-                        line(
-                            json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "cancelled": true}),
-                            &mut response_ids,
-                        )
+                        json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "cancelled": true})
                     })
                     .collect();
-                let (a, b) = (self.next_id(), self.next_id());
-                v.push(line(
-                    json!({"id": a, "type": wire::CLEAR_QUEUE}),
-                    &mut response_ids,
-                ));
-                v.push(line(
-                    json!({"id": b, "type": wire::ABORT}),
-                    &mut response_ids,
-                ));
+                v.push(self.simple(wire::CLEAR_QUEUE));
+                v.push(self.simple(wire::ABORT));
                 v
             }
-            AgentCommand::Dequeue => {
-                vec![line(
-                    json!({"id": self.next_id(), "type": wire::CLEAR_QUEUE}),
-                    &mut response_ids,
-                )]
-            }
-            AgentCommand::Compact { instructions } => {
-                let id = self.next_id();
-                let mut v = json!({"id": id, "type": wire::COMPACT});
+            HarnessCommand::Dequeue => vec![self.simple(wire::CLEAR_QUEUE)],
+            HarnessCommand::Compact { instructions } => {
+                let mut v = self.simple(wire::COMPACT);
                 if let Some(i) = instructions {
                     v["customInstructions"] = json!(i);
                 }
-                vec![line(v, &mut response_ids)]
+                vec![v]
             }
-            AgentCommand::SetSessionName { name } => {
-                let id = self.next_id();
-                vec![line(
-                    json!({"id": id, "type": wire::SET_SESSION_NAME, "name": name}),
-                    &mut response_ids,
-                )]
+            HarnessCommand::SetSessionName { name } => {
+                let mut v = self.simple(wire::SET_SESSION_NAME);
+                v["name"] = json!(name);
+                vec![v]
             }
-            AgentCommand::ExportHtml { output_path } => {
-                let id = self.next_id();
-                let mut v = json!({"id": id, "type": wire::EXPORT_HTML});
+            HarnessCommand::ExportHtml { output_path } => {
+                let mut v = self.simple(wire::EXPORT_HTML);
                 if let Some(path) = output_path {
                     v["outputPath"] = json!(path);
                 }
-                vec![line(v, &mut response_ids)]
+                vec![v]
             }
-            AgentCommand::LastAssistantText => {
-                vec![line(
-                    self.simple(wire::GET_LAST_ASSISTANT_TEXT),
-                    &mut response_ids,
-                )]
+            HarnessCommand::LastAssistantText => {
+                vec![self.simple(wire::GET_LAST_ASSISTANT_TEXT)]
             }
-            AgentCommand::GetModels => {
-                vec![line(
-                    self.simple(wire::GET_AVAILABLE_MODELS),
-                    &mut response_ids,
-                )]
+            HarnessCommand::GetModels => {
+                vec![self.simple(wire::GET_AVAILABLE_MODELS)]
             }
-            AgentCommand::GetThinkingLevels => {
-                vec![line(
-                    self.simple(wire::GET_AVAILABLE_THINKING_LEVELS),
-                    &mut response_ids,
-                )]
+            HarnessCommand::GetThinkingLevels => {
+                vec![self.simple(wire::GET_AVAILABLE_THINKING_LEVELS)]
             }
-            AgentCommand::SetModel { provider, model } => {
-                let id = self.next_id();
-                vec![line(
-                    json!({"id": id, "type": wire::SET_MODEL, "provider": provider, "modelId": model}),
-                    &mut response_ids,
-                )]
+            HarnessCommand::SetModel { provider, model } => {
+                let mut v = self.simple(wire::SET_MODEL);
+                v["provider"] = json!(provider);
+                v["modelId"] = json!(model);
+                vec![v]
             }
-            AgentCommand::SetThinking(level) => {
-                let id = self.next_id();
-                vec![line(
-                    json!({"id": id, "type": wire::SET_THINKING_LEVEL, "level": level}),
-                    &mut response_ids,
-                )]
+            HarnessCommand::SetThinking(level) => {
+                let mut v = self.simple(wire::SET_THINKING_LEVEL);
+                v["level"] = json!(level);
+                vec![v]
             }
-            AgentCommand::Respond {
+            HarnessCommand::Respond {
                 native_id,
                 response,
-            } => vec![line(self.respond(native_id, response)?, &mut response_ids)],
-            AgentCommand::GetState => {
-                vec![line(self.simple(wire::GET_STATE), &mut response_ids)]
+            } => vec![self.respond(native_id, response)?],
+            HarnessCommand::GetState => {
+                vec![self.simple(wire::GET_STATE)]
             }
-            AgentCommand::GetStats => {
-                vec![line(
-                    self.simple(wire::GET_SESSION_STATS),
-                    &mut response_ids,
-                )]
+            HarnessCommand::GetStats => {
+                vec![self.simple(wire::GET_SESSION_STATS)]
             }
-            AgentCommand::GetCommands => {
-                vec![line(self.simple(wire::GET_COMMANDS), &mut response_ids)]
+            HarnessCommand::GetCommands => {
+                vec![self.simple(wire::GET_COMMANDS)]
             }
-            AgentCommand::Hydrate { since } => {
-                let mut v = json!({"id":self.next_id(), "type":wire::GET_ENTRIES});
+            HarnessCommand::Hydrate { since } => {
+                let mut v = self.simple(wire::GET_ENTRIES);
                 if let Some(since) = since {
                     v["since"] = json!(since);
                 }
-                vec![line(v, &mut response_ids)]
+                vec![v]
             }
         };
+        // Only string ids on non-extension-UI responses are correlated.
+        let response_ids = values
+            .iter()
+            .filter(|v| v["type"] != wire::EXTENSION_UI_RESPONSE)
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
         Ok(crate::driver::EncodedCommand {
-            lines,
+            lines: values.iter().map(Value::to_string).collect(),
             response_ids,
         })
     }
@@ -1396,7 +1341,7 @@ impl PiCodec {
                 "Pi dialogs take form answers".into(),
             ));
         };
-        let reply = match &resp.action {
+        let (key, val) = match &resp.action {
             ElicitationAction::Accept(accept) => {
                 let answer = accept.content.as_ref().and_then(|c| c.get(ANSWER));
                 let bad = |what: &str| EncodeError::BadResponse(format!("{what} for {native}"));
@@ -1406,23 +1351,26 @@ impl PiCodec {
                 match dialog.method {
                     Method::Confirm => {
                         let b = answer.as_bool().ok_or_else(|| bad("expected a boolean"))?;
-                        json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "confirmed": b})
+                        ("confirmed", json!(b))
                     }
                     Method::Select => {
                         let v = answer
                             .as_str()
                             .filter(|v| dialog.options.iter().any(|o| o == v));
-                        let v = v.ok_or_else(|| bad("expected one of the options"))?;
-                        json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "value": v})
+                        (
+                            "value",
+                            json!(v.ok_or_else(|| bad("expected one of the options"))?),
+                        )
                     }
                     Method::Input | Method::Editor => {
                         let v = answer.as_str().ok_or_else(|| bad("expected text"))?;
-                        json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "value": v})
+                        ("value", json!(v))
                     }
                 }
             }
-            _ => json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, "cancelled": true}),
+            _ => ("cancelled", json!(true)),
         };
+        let reply = json!({"type": wire::EXTENSION_UI_RESPONSE, "id": native, key: val});
         Ok(reply)
     }
 }

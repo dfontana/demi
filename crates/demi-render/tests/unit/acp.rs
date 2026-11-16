@@ -6,33 +6,18 @@
 use std::fs;
 use std::path::Path;
 
+use super::plain_lines;
 use crate::TranscriptView;
-use crate::model::{ItemBody, ToolKind, ToolOut, ToolStatus};
+use crate::model::{ItemBody, ToolKind, ToolOut};
 use crate::view::Hit;
 use demi_protocol::acp::{
-    ContentBlock, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpKind,
+    ContentBlock, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolKind as AcpKind,
 };
 use demi_protocol::event::{AgentEvent, TranscriptEntry};
 use demi_protocol::ids::Timestamp;
 use demi_protocol::meta::{DemiMeta, ExtraToolKind};
 use demi_protocol::transcript::Transcript;
-use ratatui::text::Line;
 use serde_json::Value;
-
-fn plain(lines: &[Line<'_>]) -> String {
-    lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-        })
-        .map(|l| l.trim_end().to_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 fn transcripts() -> Vec<(String, Vec<TranscriptEntry>)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../demi-adapters/tests/snapshots/pi");
@@ -65,31 +50,13 @@ fn transcripts() -> Vec<(String, Vec<TranscriptEntry>)> {
 #[test]
 fn normalized_tool_classification_preserves_kinds_and_output_behavior() {
     for (acp_kind, extra, expected) in [
-        (AcpKind::Read, None, ToolKind::Read),
-        (AcpKind::Search, None, ToolKind::Search),
-        (AcpKind::Edit, None, ToolKind::Edit),
-        (AcpKind::Delete, None, ToolKind::Edit),
-        (AcpKind::Move, None, ToolKind::Edit),
         (AcpKind::Execute, None, ToolKind::Execute),
-        (AcpKind::Fetch, None, ToolKind::Fetch),
-        (AcpKind::Other, None, ToolKind::Other),
-        (
-            AcpKind::Other,
-            Some(ExtraToolKind::Delegate),
-            ToolKind::Delegate,
-        ),
-        (AcpKind::Other, Some(ExtraToolKind::Todo), ToolKind::Todo),
-        (AcpKind::Other, Some(ExtraToolKind::Mcp), ToolKind::Mcp),
-        (
-            AcpKind::Other,
-            Some(ExtraToolKind::Question),
-            ToolKind::Question,
-        ),
+        (AcpKind::Fetch, None, ToolKind::Prose),
         // Demi metadata takes precedence over the generic ACP kind.
         (
             AcpKind::Execute,
             Some(ExtraToolKind::Delegate),
-            ToolKind::Delegate,
+            ToolKind::Prose,
         ),
     ] {
         let mut meta = None;
@@ -115,41 +82,13 @@ fn normalized_tool_classification_preserves_kinds_and_output_behavior() {
         };
         assert_eq!(tool.kind, expected);
         match (&tool.output[0], expected) {
-            (ToolOut::Terminal { text, .. }, ToolKind::Execute)
-            | (ToolOut::Markdown(text), ToolKind::Delegate | ToolKind::Fetch)
-            | (
-                ToolOut::Text(text),
-                ToolKind::Read
-                | ToolKind::Search
-                | ToolKind::Edit
-                | ToolKind::Todo
-                | ToolKind::Mcp
-                | ToolKind::Question
-                | ToolKind::Other,
-            ) => {
+            (ToolOut::Terminal(text), ToolKind::Execute)
+            | (ToolOut::Markdown(text), ToolKind::Prose)
+            | (ToolOut::Text(text), ToolKind::Read | ToolKind::Search | ToolKind::Other) => {
                 assert_eq!(text, "**output**");
             }
             _ => panic!("incorrect output classification for {expected:?}"),
         }
-    }
-}
-
-#[test]
-fn normalized_tool_statuses_map_to_the_supported_render_states() {
-    for (acp_status, expected) in [
-        (ToolCallStatus::Pending, ToolStatus::Pending),
-        (ToolCallStatus::InProgress, ToolStatus::Running),
-        (ToolCallStatus::Completed, ToolStatus::Done),
-        (ToolCallStatus::Failed, ToolStatus::Failed),
-    ] {
-        let entry = TranscriptEntry {
-            at: Timestamp(1),
-            update: SessionUpdate::ToolCall(ToolCall::new("t", "tool").status(acp_status)),
-        };
-        let ItemBody::Tool(tool) = crate::acp::item(0, 0, &entry).body else {
-            panic!("expected a tool");
-        };
-        assert_eq!(tool.status, expected);
     }
 }
 
@@ -184,7 +123,12 @@ fn recorded_pi_sessions_match_golden_text() {
     let mut stale = Vec::new();
     for (name, entries) in transcripts() {
         let mut v = TranscriptView::from_entries(&entries);
-        let text = plain(v.layout(80)) + "\n";
+        let text = plain_lines(v.layout(80))
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
         let path = dir.join(format!("{name}.txt"));
         if update {
             fs::write(&path, &text).unwrap();
@@ -197,44 +141,4 @@ fn recorded_pi_sessions_match_golden_text() {
         stale.is_empty(),
         "stale {stale:?}; rerun with DEMI_UPDATE_SNAPSHOTS=1"
     );
-}
-
-#[test]
-fn sync_rerenders_only_changed_entries() {
-    let (_, mut entries) = transcripts()
-        .into_iter()
-        .find(|(n, _)| n == "pi-rpc-queue-abort")
-        .unwrap();
-    let mut v = TranscriptView::from_entries(&entries);
-    let revs: Vec<u64> = v.items.iter().map(|i| i.rev).collect();
-    let tool = entries
-        .iter()
-        .position(|e| matches!(e.update, SessionUpdate::ToolCall(_)))
-        .expect("a tool call");
-    if let SessionUpdate::ToolCall(t) = &mut entries[tool].update {
-        t.update(ToolCallUpdateFields::new().status(ToolCallStatus::Failed));
-    }
-    let _ = ToolCallUpdate::new("unused", ToolCallUpdateFields::new());
-    v.sync(&entries);
-    for (i, item) in v.items.iter().enumerate() {
-        let bumped = item.rev != revs[i];
-        assert_eq!(bumped, i == tool, "item {i}");
-    }
-    // Appending keeps the existing items.
-    entries.push(entries[0].clone());
-    v.sync(&entries);
-    assert_eq!(v.items.len(), revs.len() + 1);
-}
-
-#[test]
-fn shorter_rehydrated_transcript_never_reuses_stale_cached_lines() {
-    let mut all = transcripts();
-    all.sort_by_key(|(_, entries)| entries.len());
-    let (short, long) = (&all[0].1, &all[all.len() - 1].1);
-    assert!(short.len() < long.len());
-    let mut v = TranscriptView::from_entries(long);
-    v.layout(80);
-    v.sync(short);
-    let fresh = plain(TranscriptView::from_entries(short).layout(80));
-    assert_eq!(plain(v.layout(80)), fresh);
 }

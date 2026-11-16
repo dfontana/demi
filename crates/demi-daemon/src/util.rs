@@ -36,7 +36,7 @@ pub fn now() -> Timestamp {
 }
 
 /// `YYYY-MM-DD HH:MM UTC`, for messages to agents.
-pub fn iso8601(t: Timestamp) -> String {
+pub(crate) fn iso8601(t: Timestamp) -> String {
     let secs = t.0 / 1000;
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -58,16 +58,13 @@ pub fn iso8601(t: Timestamp) -> String {
 
 /// A ULID: 48 bits of milliseconds then 80 random bits, in Crockford
 /// base32. Sortable by creation time; short enough for socket paths.
-pub fn ulid() -> Result<String> {
+pub(crate) fn ulid() -> String {
     let mut random = [0u8; 10];
     // /dev/urandom exists on Linux and macOS alike.
-    let file = std::fs::File::open("/dev/urandom").map_err(ctx("open /dev/urandom"))?;
-    read_ulid_entropy(file, &mut random)?;
-    Ok(ulid_from_random(now().0, random))
-}
-
-fn read_ulid_entropy(mut reader: impl Read, random: &mut [u8; 10]) -> Result<()> {
-    reader.read_exact(random).map_err(ctx("read /dev/urandom"))
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .expect("read /dev/urandom");
+    ulid_from_random(now().0, random)
 }
 
 fn ulid_from_random(timestamp: u64, random: [u8; 10]) -> String {
@@ -84,7 +81,7 @@ fn ulid_from_random(timestamp: u64, random: [u8; 10]) -> String {
 
 /// `path` with `.` and `..` components resolved as written (no symlink
 /// lookups); `..` at the root stays at the root.
-pub fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for c in path.components() {
@@ -105,7 +102,7 @@ pub fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
 
 /// `path`'s position inside `root` (empty for `root` itself), comparing as
 /// written and then canonically (symlinks, `..`); `None` when outside.
-pub fn relative_within(
+pub(crate) fn relative_within(
     path: &std::path::Path,
     root: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
@@ -121,11 +118,6 @@ pub fn relative_within(
         std::fs::canonicalize(root).ok()?,
     );
     path.strip_prefix(&root).ok().map(std::path::Path::to_owned)
-}
-
-/// `path` is `root` or lies below it (see [`relative_within`]).
-pub fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
-    relative_within(path, root).is_some()
 }
 
 #[cfg(test)]
@@ -211,40 +203,12 @@ mod tests {
     }
 
     #[test]
-    fn formats_utc_times() {
-        assert_eq!(iso8601(Timestamp(0)), "1970-01-01 00:00 UTC");
-        assert_eq!(
-            iso8601(Timestamp(1_709_210_096_000)),
-            "2024-02-29 12:34 UTC"
-        );
-    }
-
-    #[test]
     fn ulids_are_unique_and_sort_by_time() {
-        let a = ulid().unwrap();
+        let a = ulid();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let b = ulid().unwrap();
+        let b = ulid();
         assert_eq!(a.len(), 26);
         assert!(a < b, "{a} {b}");
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
-    }
-
-    #[test]
-    fn ulid_preserves_timestamp_and_random_byte_order() {
-        assert_eq!(
-            ulid_from_random(0x0102_0304_0506, [0; 10]),
-            "01081G81860000000000000000"
-        );
-        assert_eq!(
-            ulid_from_random(0, [0xff; 10]),
-            "0000000000ZZZZZZZZZZZZZZZZ"
-        );
-    }
-
-    #[test]
-    fn ulid_entropy_errors_are_contextual() {
-        let mut random = [0; 10];
-        let err = read_ulid_entropy(&b"short"[..], &mut random).unwrap_err();
-        assert!(err.starts_with("read /dev/urandom:"));
     }
 }

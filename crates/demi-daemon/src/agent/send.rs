@@ -1,5 +1,22 @@
+use super::control::PendingControl;
 use super::launch::LaunchPrompts;
-use super::*;
+use crate::admission::{LaunchIntent, Prompt};
+use crate::daemon::RESUME_MESSAGE;
+use crate::registry::AgentRecord;
+use crate::util::Result;
+use demi_adapters::command::HarnessCommand;
+use demi_protocol::agent::{Lifecycle, StopReason};
+use demi_protocol::control::{CommandAction, CommandSource};
+use demi_protocol::daemon::{Disposition, SendMode};
+use demi_protocol::meta::Origin;
+use demi_shim::ShimRequest;
+use tokio::sync::oneshot;
+
+use super::{
+    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL,
+    SHIM_CONNECTION_FAILED, answer,
+};
+use demi_protocol::control::AgentCommand;
 
 impl Actor {
     /// Cancel dialogs, clear the queue and abort; `reply` gets the cleared
@@ -8,12 +25,23 @@ impl Actor {
         &mut self,
         reply: Option<oneshot::Sender<Result<Vec<String>>>>,
     ) -> Result<()> {
-        match self.write_cmd(AgentCommand::Interrupt).await {
+        self.clear_queue(HarnessCommand::Interrupt, false, reply)
+            .await
+    }
+
+    /// Write `command` and park `reply` until the harness reports the
+    /// cleared texts; `requeue` marks them for the editor.
+    pub(super) async fn clear_queue(
+        &mut self,
+        command: HarnessCommand,
+        requeue: bool,
+        reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+    ) -> Result<()> {
+        match self.write_cmd(command).await {
             Ok(()) => {
-                self.receipts.clearing.push_back(Clearing {
-                    reply,
-                    requeue: false,
-                });
+                self.receipts
+                    .clearing
+                    .push_back(Clearing { reply, requeue });
                 Ok(())
             }
             Err(e) => {
@@ -44,7 +72,7 @@ impl Actor {
             }
             let text = self.with_stale_note(text);
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
-            let encoded = codec.encode(&AgentCommand::Send {
+            let encoded = codec.encode(&HarnessCommand::Send {
                 text,
                 mode: SendMode::FollowUp,
                 origin: Origin::Demi,
@@ -53,21 +81,21 @@ impl Actor {
                 return Err("delivery requires one correlated send".into());
             }
             let line = encoded.lines.into_iter().next().unwrap();
-            let id = delivery_response_id(&encoded.response_ids, || codec.send_id(&line))
-                .ok_or(DELIVERY_ACK_REFUSAL)?;
+            let [id] =
+                <[String; 1]>::try_from(encoded.response_ids).map_err(|_| DELIVERY_ACK_REFUSAL)?;
             Ok((id, line))
         }
         .await;
         match ready {
             Ok((id, line)) => {
                 self.notification_prompts.insert(id.clone());
-                self.receipts.delivery_receipts.insert(id.clone(), reply);
+                self.receipts.delivery.insert(id.clone(), reply);
                 self.awaiting_input = true;
                 if !self
                     .req(ShimRequest::Write { line: Some(line) }, Some(id.clone()))
                     .await
                 {
-                    self.receipts.delivery_receipts.remove(&id);
+                    self.receipts.delivery.remove(&id);
                     self.notification_prompts.remove(&id);
                 }
             }
@@ -77,20 +105,20 @@ impl Actor {
         }
     }
 
-    pub(super) async fn write_cmd(&mut self, cmd: AgentCommand) -> Result<()> {
+    pub(super) async fn write_cmd(&mut self, cmd: HarnessCommand) -> Result<()> {
         self.write_tagged(cmd, None).await
     }
 
     pub(super) async fn write_tagged(
         &mut self,
-        cmd: AgentCommand,
+        cmd: HarnessCommand,
         tag: Option<String>,
     ) -> Result<()> {
         let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
             return Err(AGENT_NOT_RUNNING.into());
         };
         let encoded = codec.encode(&cmd)?;
-        if matches!(cmd, AgentCommand::Send { .. }) {
+        if matches!(cmd, HarnessCommand::Send { .. }) {
             self.notification_prompts
                 .extend(encoded.response_ids.iter().cloned());
             self.awaiting_input = true;
@@ -109,10 +137,17 @@ impl Actor {
         Ok(())
     }
 
+    fn validate_prompt(&self, text: &str) -> Result<()> {
+        match &self.commands {
+            Some(commands) => self.validate_prompt_with_commands(text, commands),
+            None => self.d.cfg.harness.validate_prompt(text),
+        }
+    }
+
     pub(super) fn validate_prompt_with_commands(
         &self,
         text: &str,
-        commands: &[CommandInfo],
+        commands: &[AgentCommand],
     ) -> Result<()> {
         let name = text
             .trim_start()
@@ -149,11 +184,7 @@ impl Actor {
             }
             let mut disposition = Disposition::Sent;
             if self.conn.is_none() {
-                if let Some(commands) = &self.commands {
-                    self.validate_prompt_with_commands(&text, commands)?;
-                } else {
-                    self.d.cfg.harness.validate_prompt(&text)?;
-                }
+                self.validate_prompt(&text)?;
                 let rec = self.record()?;
                 match rec.lifecycle {
                     Lifecycle::Attached => return Err("the agent is attached".into()),
@@ -262,23 +293,18 @@ impl Actor {
                 disposition,
                 reply,
             };
-            let _ = self.write_control(AgentCommand::GetCommands, pending).await;
+            let _ = self
+                .write_control(HarnessCommand::GetCommands, pending)
+                .await;
         } else {
-            let validation = if let Some(commands) = &self.commands {
-                self.validate_prompt_with_commands(&text, commands)
-            } else {
-                self.d.cfg.harness.validate_prompt(&text)
-            };
-            if let Err(error) = validation {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(error));
-                }
+            if let Err(error) = self.validate_prompt(&text) {
+                answer(reply, Err(error));
                 return;
             }
             let text = self.with_stale_note(text);
             let pending = PendingControl::Prompt { reply, disposition };
             let _ = self
-                .write_control(AgentCommand::Send { text, mode, origin }, pending)
+                .write_control(HarnessCommand::Send { text, mode, origin }, pending)
                 .await;
         }
     }
@@ -289,27 +315,25 @@ impl Actor {
             rec.lifecycle,
             Lifecycle::Stopped(StopReason::RateLimited { .. })
         );
-        let Lifecycle::Interrupted { reason } = &rec.lifecycle else {
-            return rate_limited.then(|| {
-                RESUME_MESSAGE
-                    .replace("{reason}", "the previous turn stopped on a rate limit")
-                    .replace(
-                        "{time}",
-                        &crate::util::iso8601(self.last_at.unwrap_or(rec.created_at)),
-                    )
-            });
+        let (why, ready) = if let Lifecycle::Interrupted { reason } = &rec.lifecycle {
+            let why = reason
+                .as_deref()
+                .and_then(|r| r.lines().next())
+                .map_or("its process ended".into(), |r| {
+                    format!("its process ended: {r}")
+                });
+            let mid_turn = rec
+                .last_status_before_interrupt
+                .is_some_and(|status| status.is_mid_turn());
+            (why, mid_turn)
+        } else {
+            (
+                "the previous turn stopped on a rate limit".into(),
+                rate_limited,
+            )
         };
-        let mid_turn = rec
-            .last_status_before_interrupt
-            .is_some_and(|status| status.is_mid_turn());
-        let why = reason
-            .as_deref()
-            .and_then(|r| r.lines().next())
-            .map_or("its process ended".into(), |r| {
-                format!("its process ended: {r}")
-            });
         let when = self.last_at.unwrap_or(rec.created_at);
-        mid_turn.then(|| {
+        ready.then(|| {
             RESUME_MESSAGE
                 .replace("{reason}", &why)
                 .replace("{time}", &crate::util::iso8601(when))
@@ -347,6 +371,30 @@ impl Actor {
         Ok(())
     }
 
+    /// A settled status with a driver and no open dialogs allows diffstat
+    /// capture and park completion. Unlike new-turn readiness, pending
+    /// prompts/input and driver busy state do not block these actions.
+    pub(super) fn ready_for_post_record_actions(&self) -> bool {
+        self.status.is_settled() && self.codec.as_ref().is_some_and(|c| !c.has_open_requests())
+    }
+
+    /// Whether push notifications must treat this agent as busy
+    /// (`commands_waiting`: its command queue is not empty). Broader than
+    /// both readiness notions: it also covers the prompt receipt to
+    /// `agent_start` gap, replay and a lost connection. Telemetry only; it
+    /// never changes lifecycle, admission or the codec.
+    pub(super) fn busy_for_notifications(&self, commands_waiting: bool) -> bool {
+        !self.caught_up()
+            || commands_waiting
+            || self.stopping.is_some()
+            || self.receipts.outstanding()
+            || self.awaiting_input
+            || self.attach.awaiting_hydrate
+            || !self.notification_prompts.is_empty()
+            || (self.codec.is_some() && self.conn.is_none())
+            || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
+    }
+
     /// No turn is running or waiting to start: the next prompt starts one.
     /// Unlike post-record actions, this waits for pending prompts/input and
     /// a non-busy driver, but permits an absent driver.
@@ -357,7 +405,7 @@ impl Actor {
                 .codec
                 .as_ref()
                 .is_none_or(|c| !c.has_open_requests() && !c.is_busy())
-            && !self.receipts.pending_controls.values().any(|p| {
+            && !self.receipts.controls.values().any(|p| {
                 matches!(
                     p,
                     PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }

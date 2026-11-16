@@ -104,7 +104,6 @@ pub fn builtin_commands() -> Vec<AgentCommand> {
 /// extensions register duplicate command names.
 pub(super) fn discover_commands(data: &Value) -> Vec<AgentCommand> {
     let mut commands = Vec::new();
-    let mut names = Vec::new();
     for command in data["commands"].as_array().into_iter().flatten() {
         let Some(name) = command["name"].as_str() else {
             continue;
@@ -120,7 +119,6 @@ pub(super) fn discover_commands(data: &Value) -> Vec<AgentCommand> {
         } else {
             CommandAction::Prompt
         };
-        names.push(name.to_owned());
         commands.push(AgentCommand {
             name: name.to_owned(),
             description,
@@ -130,11 +128,11 @@ pub(super) fn discover_commands(data: &Value) -> Vec<AgentCommand> {
     }
     // Extensions/templates/skills use the exact invocation name Pi returned.
     // Don't shadow one with Demi's command of the same name.
-    commands.extend(
-        builtin_commands()
-            .into_iter()
-            .filter(|builtin| !names.iter().any(|name| name == &builtin.name)),
-    );
+    let builtins: Vec<_> = builtin_commands()
+        .into_iter()
+        .filter(|builtin| !commands.iter().any(|c| c.name == builtin.name))
+        .collect();
+    commands.extend(builtins);
     commands
 }
 

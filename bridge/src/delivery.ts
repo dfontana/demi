@@ -27,8 +27,12 @@ export function formatResults(deliveries: Delivery[]): string {
   ).join("\n");
 }
 
-/** The settled text, plus the error of an error/rate_limited turn (as demid's `result_body`). */
+/** The settled text, plus the error of an error/rate_limited turn (as demid's
+ * `result_body`); a closing tag is written `<\/agent-result` so the body
+ * cannot end its envelope early. */
 function resultBody(v: Delivery): string {
-  if (v.error == null) return v.text;
-  return v.text === "" ? `error: ${v.error}` : `${v.text}\n\nerror: ${v.error}`;
+  const body = v.error == null || v.error === ""
+    ? v.text
+    : v.text === "" ? `error: ${v.error}` : `${v.text}\n\nerror: ${v.error}`;
+  return body.replaceAll("</agent-result", "<\\/agent-result");
 }

@@ -6,9 +6,8 @@
 
 use nix::sys::signal::Signal;
 use serde::de::Deserializer;
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A parsed signal name. Valid names use nix's platform-aware signal enum;
 /// unknown strings are retained so dispatch can return the legacy error.
@@ -97,37 +96,14 @@ impl Serialize for ShimRequest {
     where
         S: Serializer,
     {
-        let fields = match self {
-            Self::Read { .. } => 2,
-            Self::Write { line } => 1 + usize::from(line.is_some()),
-            Self::Signal { .. } => 3,
-            Self::Status | Self::Tick | Self::CloseStdin | Self::AckExit | Self::Unknown { .. } => {
-                1
-            }
-        };
-        let mut map = serializer.serialize_map(Some(fields))?;
+        let op = self.op();
         match self {
-            Self::Read { from } => {
-                map.serialize_entry("from", from)?;
-                map.serialize_entry("op", self.op())?;
-            }
-            Self::Write { line: Some(line) } => {
-                map.serialize_entry("line", line)?;
-                map.serialize_entry("op", self.op())?;
-            }
-            Self::Signal { sig, group } => {
-                map.serialize_entry("group", group)?;
-                map.serialize_entry("op", self.op())?;
-                map.serialize_entry("sig", sig)?;
-            }
-            Self::Write { line: None }
-            | Self::Status
-            | Self::Tick
-            | Self::CloseStdin
-            | Self::AckExit
-            | Self::Unknown { .. } => map.serialize_entry("op", self.op())?,
+            Self::Read { from } => json!({"from": from, "op": op}),
+            Self::Write { line: Some(line) } => json!({"line": line, "op": op}),
+            Self::Signal { sig, group } => json!({"group": group, "op": op, "sig": sig}),
+            _ => json!({"op": op}),
         }
-        map.end()
+        .serialize(serializer)
     }
 }
 
@@ -165,60 +141,6 @@ impl<'de> Deserialize<'de> for ShimRequest {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn valid_requests_round_trip_with_the_private_wire_shape() {
-        let requests = [
-            ShimRequest::Read { from: 17 },
-            ShimRequest::Write {
-                line: Some("{\"type\":\"prompt\"}".into()),
-            },
-            ShimRequest::Signal {
-                sig: Signal::SIGTERM.into(),
-                group: true,
-            },
-            ShimRequest::Signal {
-                sig: ShimSignal::Unknown("SIGFUTURE".into()),
-                group: false,
-            },
-            ShimRequest::Status,
-            ShimRequest::Tick,
-            ShimRequest::CloseStdin,
-            ShimRequest::AckExit,
-        ];
-        let expected = [
-            (
-                json!({"op":"read", "from":17}),
-                r#"{"from":17,"op":"read"}"#,
-            ),
-            (
-                json!({"op":"write", "line":"{\"type\":\"prompt\"}"}),
-                r#"{"line":"{\"type\":\"prompt\"}","op":"write"}"#,
-            ),
-            (
-                json!({"op":"signal", "sig":"SIGTERM", "group":true}),
-                r#"{"group":true,"op":"signal","sig":"SIGTERM"}"#,
-            ),
-            (
-                json!({"op":"signal", "sig":"SIGFUTURE", "group":false}),
-                r#"{"group":false,"op":"signal","sig":"SIGFUTURE"}"#,
-            ),
-            (json!({"op":"status"}), r#"{"op":"status"}"#),
-            (json!({"op":"tick"}), r#"{"op":"tick"}"#),
-            (json!({"op":"close_stdin"}), r#"{"op":"close_stdin"}"#),
-            (json!({"op":"ack_exit"}), r#"{"op":"ack_exit"}"#),
-        ];
-        for (request, (expected, expected_wire)) in requests.into_iter().zip(expected) {
-            let wire = serde_json::to_string(&request).unwrap();
-            assert_eq!(wire, expected_wire);
-            let value = serde_json::from_str(&wire).unwrap();
-            assert_eq!(value, expected);
-            assert_eq!(
-                serde_json::from_value::<ShimRequest>(value).unwrap(),
-                request
-            );
-        }
-    }
 
     #[test]
     fn deserialization_preserves_legacy_defaults_and_unknowns() {

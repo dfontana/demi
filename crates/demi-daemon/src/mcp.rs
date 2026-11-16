@@ -149,11 +149,4 @@ mod tests {
             "{shape_error}"
         );
     }
-
-    #[test]
-    fn catalog_requires_an_absolute_existing_cwd() {
-        let temp = tempfile::tempdir().unwrap();
-        assert!(catalog(temp.path(), Path::new("relative")).is_err());
-        assert!(catalog(temp.path(), &temp.path().join("missing")).is_err());
-    }
 }

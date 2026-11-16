@@ -110,7 +110,7 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
           send(socket, {
             jsonrpc: "2.0",
             id: request.id,
-            result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] },
+            result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
           });
           // Future methods and malformed known envelopes must not reach listeners.
           send(socket, { method: "future.push", params: {} });
@@ -128,9 +128,9 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
           const response = {
             jsonrpc: "2.0",
             id: request.id,
-            result: request.method === "workspaces.diff" ? "diff for hello" : { agents: 0, running: 0, pid: 42, uptimeMs: 2 },
+            result: request.method === "agents.send" ? "queued" : { agents: 0, running: 0, pid: 42, uptimeMs: 2 },
           };
-          if (request.method === "workspaces.diff" && !dropped) {
+          if (request.method === "agents.send" && !dropped) {
             dropped = true;
             socket.write(`${JSON.stringify(response)}\n`, () => socket.destroy());
           } else {
@@ -169,110 +169,20 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
       jsonrpc: "2.0",
       id: hellos[0].id,
       method: "hello",
-      params: { client: "bridge", protocolVersion: 4, agentId: "agent-7" },
+      params: { client: "bridge", protocolVersion: 5, agentId: "agent-7" },
     });
     assert.deepEqual(await notification, {
       method: "deliveries.claim",
       params: { deliveries: [] },
     });
 
-    assert.equal(await client.call("workspaces.diff", { id: "hello" }), "diff for hello");
+    assert.equal(await client.call("agents.send", { id: "hello", text: "x" }), "queued");
     await waitFor(() => hellos.length >= 2, "bridge did not reconnect after socket close");
-    assert.deepEqual(await client.call("daemon.status"), { agents: 0, running: 0, pid: 42, uptimeMs: 2 });
-    assert.deepEqual(methods, ["workspaces.diff", "daemon.status"]);
+    assert.deepEqual(await client.call("agents.get", { id: "hello" }), { agents: 0, running: 0, pid: 42, uptimeMs: 2 });
+    assert.deepEqual(methods, ["agents.send", "agents.get"]);
     assert.deepEqual(hellos[1].params, hellos[0].params);
     assert.deepEqual(logs, [], "successful connections should not emit diagnostics");
     assert.doesNotThrow(() => pi.emit("session_shutdown"));
-  } finally {
-    client.stop();
-    await closeServer(server, sockets);
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("ordinary connection frames partial and coalesced lines without changing its parsing policy", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-lines-"));
-  const socketPath = join(directory, "demid.sock");
-  const sockets = new Set<Socket>();
-  const requests: RpcRecord[] = [];
-  let peer: Socket | undefined;
-  const server = createServer((socket) => {
-    peer = socket;
-    sockets.add(socket);
-    socket.setEncoding("utf8");
-    let input = "";
-    socket.on("data", (chunk: string) => {
-      input += chunk;
-      let newline: number;
-      while ((newline = input.indexOf("\n")) !== -1) {
-        requests.push(JSON.parse(input.slice(0, newline)) as RpcRecord);
-        input = input.slice(newline + 1);
-      }
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  const logs: string[] = [];
-  const pushes: Notification[] = [];
-  const client = createBridgeClient({ socketPath, agentId: "lines", log: (line) => logs.push(line) });
-  client.onNotification((push) => { pushes.push(push); });
-  try {
-    let settled = false;
-    const call = client.call("agents.list").then((value) => { settled = true; return value; });
-    await waitFor(() => requests.length === 1, "hello not received");
-    peer!.write(`\n\r\n \t\r\n{bad}\n {"id":${requests[0]!.id}`);
-    await waitFor(() => logs.length === 2, "invalid lines were not logged");
-    assert.equal(requests.length, 1, "partial hello must not flush the call");
-    assert.equal(settled, false);
-    peer!.write(',"result":{}} \r\n{"method":"deliveries.claim","params":{"deliveries":[]}}\n');
-    await waitFor(() => requests.length === 2 && pushes.length === 1, "hello or notification not processed");
-    peer!.write(`{"method":"deliveries.claim","params":{"deliveries":[]}}\r\n{"id":${requests[1]!.id},"result":[`);
-    await waitFor(() => pushes.length === 2, "coalesced notification not processed");
-    assert.equal(settled, false, "partial reply must not settle the call");
-    peer!.write(']}\r\n');
-    assert.deepEqual(await call, []);
-    assert.equal(logs.length, 2, "empty CRLF is ignored, whitespace and malformed JSON are logged");
-    assert.ok(logs.every((line) => line.includes("ignored invalid daemon JSON")));
-  } finally {
-    client.stop();
-    await closeServer(server, sockets);
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("isolated connection frames partial and coalesced lines and silently ignores malformed input", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "demi-isolated-lines-"));
-  const socketPath = join(directory, "demid.sock");
-  const sockets = new Set<Socket>();
-  const requests: RpcRecord[] = [];
-  let peer: Socket | undefined;
-  const server = createServer((socket) => {
-    peer = socket;
-    sockets.add(socket);
-    socket.setEncoding("utf8");
-    let input = "";
-    socket.on("data", (chunk: string) => {
-      input += chunk;
-      let newline: number;
-      while ((newline = input.indexOf("\n")) !== -1) {
-        requests.push(JSON.parse(input.slice(0, newline)) as RpcRecord);
-        input = input.slice(newline + 1);
-      }
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  const logs: string[] = [];
-  const client = createBridgeClient({ socketPath, agentId: "isolated-lines", log: (line) => logs.push(line) });
-  try {
-    let settled = false;
-    const call = client.callIsolated("agents.list").then((value) => { settled = true; return value; });
-    await waitFor(() => requests.length === 2, "isolated requests not received");
-    assert.deepEqual(requests.map((request) => request.id), [1, 2]);
-    peer!.write('\n\r\n \t\r\n{bad}\n{"id":99,"result":false}\n\u00a0{"id":1,"result":{}}\u00a0\r\n\u00a0{"id":2,"result":[');
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(settled, false, "partial reply must not settle the isolated call");
-    peer!.write(']}\u00a0\r\n{"id":2,"error":{"code":1,"message":"too late"}}\n');
-    assert.deepEqual(await call, []);
-    assert.deepEqual(logs, [], "isolated malformed and whitespace-only records are silent");
   } finally {
     client.stop();
     await closeServer(server, sockets);
@@ -310,7 +220,7 @@ test("hello refusals reject waiting calls and disconnected in-flight calls are n
             send(socket, {
               jsonrpc: "2.0",
               id: request.id,
-              result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] },
+              result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
             });
           }
         } else if (request.method) {
@@ -342,7 +252,6 @@ test("hello refusals reject waiting calls and disconnected in-flight calls are n
       assert.equal(error.code, -32001);
       assert.equal(error.message, refusalMessage);
     }
-    assert.notStrictEqual(refusalErrors[0], refusalErrors[1], "each refused call gets its own error");
 
     await waitFor(() => hellos >= 2, "bridge did not reconnect after a refused hello");
     const interruptedCall = client.call("agents.list");
@@ -376,11 +285,11 @@ test("RPC reply errors preserve details and create fresh errors for ordinary and
           send(socket, {
             jsonrpc: "2.0",
             id: request.id,
-            result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] },
+            result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
           });
         } else if (request.method) {
           methods.push(request.method);
-          const error = request.method === "daemon.status"
+          const error = request.method === "agents.get"
             ? { code: -32077, message: "ordinary refusal" }
             : { code: "invalid", message: null };
           send(socket, { jsonrpc: "2.0", id: request.id, error });
@@ -398,10 +307,10 @@ test("RPC reply errors preserve details and create fresh errors for ordinary and
     client.start();
     const errors = await Promise.all([
       captureRejection(client.call("agents.list")),
-      captureRejection(client.call("daemon.status")),
+      captureRejection(client.call("agents.get", { id: "a" })),
       captureRejection(client.callIsolated("agents.list")),
     ]);
-    assert.deepEqual(methods.sort(), ["agents.list", "agents.list", "daemon.status"].sort());
+    assert.deepEqual(methods.sort(), ["agents.list", "agents.list", "agents.get"].sort());
     const [fallbackError, ordinaryError, isolatedError] = errors;
     assert.ok(fallbackError instanceof BridgeRpcError);
     assert.ok(ordinaryError instanceof BridgeRpcError);

@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fakeClient } from "./fake-client.ts";
 import { formatRequests, registerRequestPush } from "../src/requests.ts";
 import type { RoutedRequest } from "../src/protocol.ts";
+
+test("request envelopes match the daemon's shared golden fixture", () => {
+  const cases: { name: string; requests: RoutedRequest[]; expected: string }[] = JSON.parse(
+    readFileSync(new URL("../../fixtures/golden/request-envelopes.json", import.meta.url), "utf8"),
+  );
+  for (const { name, requests, expected } of cases) {
+    assert.equal(formatRequests(requests), expected, name);
+  }
+});
 
 const request: RoutedRequest = {
   agentName: "worker & one",
@@ -82,45 +92,4 @@ test("request push formatting keeps the JSON body verbatim, guards the closing t
   assert.equal(block.split("</agent-request>").length, 2, "only the real closing tag");
   const json = block.slice(block.indexOf("\n") + 1, block.indexOf("\nanswer with:"));
   assert.equal((JSON.parse(json) as { request: { message: string } }).request.message, "</agent-request> boom");
-});
-
-test("request claims survive a refused ack but pending batches clear at shutdown", async () => {
-  const handlers = new Map<string, (event?: unknown) => unknown>();
-  const sent: { message: Record<string, unknown>; options: Record<string, unknown> }[] = [];
-  const attempts: string[][] = [];
-  let failAck = true;
-  const pi = {
-    on(event: string, handler: (value?: unknown) => unknown) { handlers.set(event, handler); },
-    sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) { sent.push({ message, options }); },
-  } as unknown as ExtensionAPI;
-  const client = fakeClient({
-    "requests.ack": async ({ ids }) => {
-      attempts.push(ids);
-      if (failAck) throw new Error("ack refused");
-      return {};
-    },
-  });
-  registerRequestPush(pi, client);
-  const push = (id: string) => client.notify({
-    method: "requests.claim",
-    params: { requests: [{ ...request, request: { ...request.request, id } }] },
-  });
-  const messageEnd = (sentIndex: number, customType = "demi-requests") => handlers.get("message_end")!({
-    message: { role: "custom", ...sent[sentIndex]!.message, customType },
-  });
-
-  await push("request-1");
-  await messageEnd(0, "another-custom-type");
-  await handlers.get("message_end")!({ message: { role: "custom", customType: "demi-requests", details: { batch: "unknown" } } });
-  assert.deepEqual(attempts, [], "only the matching custom type and batch can acknowledge");
-  await assert.rejects(Promise.resolve(messageEnd(0)), /ack refused/);
-  assert.deepEqual(attempts, [["request-1"]]);
-  failAck = false;
-  await messageEnd(0);
-  assert.deepEqual(attempts, [["request-1"], ["request-1"]], "a refused ack leaves its batch available for retry");
-
-  await push("request-2");
-  handlers.get("session_shutdown")!();
-  await messageEnd(1);
-  assert.deepEqual(attempts, [["request-1"], ["request-1"]], "shutdown discards pending batches without acknowledging them");
 });

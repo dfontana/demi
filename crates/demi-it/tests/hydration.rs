@@ -1,10 +1,6 @@
 //! Display hydration journeys: real daemon/shim/CLI and fake Pi/zmx only.
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::net::UnixStream,
-    process::{Command, Stdio},
-};
+use std::{fs, process::Command};
 mod common;
 use common::{BIN, Client, World, until as wait};
 
@@ -34,16 +30,7 @@ impl World {
         command
     }
     fn start(&mut self) {
-        self.daemon = Some(
-            self.command()
-                .arg("daemon")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(fs::File::create(self.path("daemon.log")).unwrap())
-                .spawn()
-                .unwrap(),
-        );
-        wait(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok());
+        self.start_daemon(&[]);
     }
     fn restart(&mut self) {
         self.kill_daemon();
@@ -93,7 +80,7 @@ impl Client {
     fn call(&mut self, method: &str, params: Value) -> Value {
         self.ok(method, params)
     }
-    fn spawn(&mut self, w: &World) -> String {
+    fn seed(&mut self, w: &World) -> String {
         let dispatched = w
             .command()
             .args(["dispatch", "--cwd"])
@@ -158,7 +145,7 @@ fn texts(entries: &Value) -> Vec<String> {
 fn compaction_attach_twice_restart_and_park_never_duplicate_or_reinject_history() {
     let mut w = World::new();
     let mut c = w.client();
-    let id = c.spawn(&w);
+    let id = c.seed(&w);
     w.attach(&mut c, &id, "compact");
     let first = c.entries(&id);
     assert_eq!(texts(&first), ["seed", "ok: seed", "attached 1", "reply 1"]);
@@ -228,7 +215,7 @@ fn compaction_attach_twice_restart_and_park_never_duplicate_or_reinject_history(
 fn restart_while_attached_keeps_the_lease_tail() {
     let mut w = World::new();
     let mut c = w.client();
-    let id = c.spawn(&w);
+    let id = c.seed(&w);
     w.begin_attach(&id, "normal");
     w.restart();
     c = w.client();
@@ -246,7 +233,7 @@ fn restart_while_attached_keeps_the_lease_tail() {
 fn a_typed_branch_change_appends_after_a_notice() {
     let mut w = World::new();
     let mut c = w.client();
-    let id = c.spawn(&w);
+    let id = c.seed(&w);
     w.attach(&mut c, &id, "normal");
     w.attach(&mut c, &id, "branch");
     let branched = c.entries(&id);
@@ -285,7 +272,7 @@ fn a_typed_branch_change_appends_after_a_notice() {
 fn an_oversized_hydration_fails_with_one_notice_and_the_agent_goes_idle() {
     let w = World::new();
     let mut c = w.client();
-    let id = c.spawn(&w);
+    let id = c.seed(&w);
     w.begin_attach(&id, "huge");
     fs::write(w.path("home/finish"), "").unwrap();
     wait(|| c.call("attach.status", json!({"id":id}))["state"] == "failed");

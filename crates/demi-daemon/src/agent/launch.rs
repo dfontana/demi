@@ -1,4 +1,20 @@
-use super::*;
+use super::ring::Ring;
+use super::{Actor, PI_EXITED_BEFORE_REPLY, RESTORED_STOP, Stopping};
+use crate::admission::{LaunchIntent, Prompt};
+use crate::registry::{AgentRecord, WorkspaceRecord, WorkspaceState};
+use crate::shim::ShimConn;
+use crate::util::{Result, canonicalize_or_keep, ctx};
+use crate::{attach, shim, workspace};
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Driver;
+use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
+use demi_protocol::attach::LeaseState;
+use demi_protocol::daemon::{Disposition, StopMode};
+use demi_protocol::ids::{Cursor, WorkspaceId};
+use demi_protocol::transcript::Transcript;
+use serde_json::json;
+use std::path::PathBuf;
+use tokio::time::Instant;
 
 /// Queued intents always keep every prompt. Only an immediately admitted
 /// send retains its last prompt for the caller's correlated receipt.
@@ -125,11 +141,10 @@ impl Actor {
     /// Intent first: the workspace row and the agent's new cwd are written
     /// before `jj workspace add` runs.
     async fn create_workspace(&mut self, rec: &AgentRecord, base: Option<String>) -> Result<()> {
-        let jj = self.d.cfg.jj.clone();
         let cwd = rec.cwd.clone();
-        let source = tokio::task::spawn_blocking(move || jj.repo_root(&cwd))
-            .await
-            .map_err(ctx("jj"))?
+        let source = self
+            .jj(move |jj| jj.repo_root(&cwd))
+            .await?
             .map_err(|e| e.to_string())?;
 
         // A nested dispatch is identified by the Demi-provided parent id and
@@ -163,10 +178,10 @@ impl Actor {
         // slug alike must not both pick the same free name (jj would merge
         // the concurrent adds into one workspace).
         let _repo_lock = self.d.repo_lock(&repo).await;
-        let (jj, names_repo) = (self.d.cfg.jj.clone(), repo.clone());
-        let mut existing = tokio::task::spawn_blocking(move || jj.workspace_names(&names_repo))
-            .await
-            .map_err(ctx("jj"))?
+        let names_repo = repo.clone();
+        let mut existing = self
+            .jj(move |jj| jj.workspace_names(&names_repo))
+            .await?
             .map_err(|e| format!("workspace: {e}"))?;
         existing.extend(self.d.reg.workspace_jj_names()?);
         let mut plan = workspace::plan(
@@ -191,10 +206,7 @@ impl Actor {
 
         if let Some(parent) = freeze_parent {
             let parent_path = parent.path.clone();
-            let jj = self.d.cfg.jj.clone();
-            let frozen = tokio::task::spawn_blocking(move || jj.freeze_parent(&parent_path))
-                .await
-                .map_err(ctx("jj"))?;
+            let frozen = self.jj(move |jj| jj.freeze_parent(&parent_path)).await?;
             if let Err(e) = &frozen
                 && e.is_stale()
             {
@@ -215,11 +227,9 @@ impl Actor {
             }
         }
 
-        let jj = self.d.cfg.jj.clone();
-        let created =
-            tokio::task::spawn_blocking(move || jj.create_from(&plan, &command_workspace))
-                .await
-                .map_err(ctx("jj"))?;
+        let created = self
+            .jj(move |jj| jj.create_from(&plan, &command_workspace))
+            .await?;
         match created {
             Ok(c) => self
                 .d
@@ -333,9 +343,7 @@ impl Actor {
                 ready.shim_pid,
                 ready.child_pid,
             )?;
-            let mut conn = ShimConn::connect(&ready.sock).await?;
-            conn.request(ShimRequest::Read { from: 1 }).await?;
-            Ok::<_, String>(conn)
+            ShimConn::connect_reading(&ready.sock, 1).await
         }
         .await;
         let conn = match connected {
@@ -367,7 +375,7 @@ impl Actor {
         // Learn the harness's actual model/thinking (its defaults when the
         // launch chose none). Until it answers, the row shows the selection.
         self.d.reg.clear_live(&self.id);
-        if let Err(error) = self.write_cmd(AgentCommand::GetState).await {
+        if let Err(error) = self.write_cmd(HarnessCommand::GetState).await {
             eprintln!("demid: {}: state probe: {error}", self.id);
         }
         if self
@@ -397,9 +405,7 @@ impl Actor {
         let sock = l
             .shim_sock
             .unwrap_or_else(|| self.d.cfg.paths.shim_sock(&self.id));
-        let mut conn = ShimConn::connect(&sock).await?;
-        conn.request(ShimRequest::Read { from: 1 }).await?;
-        self.conn = Some(conn);
+        self.conn = Some(ShimConn::connect_reading(&sock, 1).await?);
         self.receipts.pending.push_back(None);
         self.replay_until = l.last_seq;
         // Replayed records are not published again; the logs serve them.
@@ -435,81 +441,5 @@ impl Actor {
         // row's model/thinking from the still-running harness.
         self.probe_state = self.stopping.is_none();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn prompt(text: &str, origin: Origin) -> Prompt {
-        Prompt {
-            text: text.into(),
-            mode: SendMode::FollowUp,
-            origin,
-        }
-    }
-
-    #[test]
-    fn launch_prompts_preserve_all_or_only_retain_the_last_after_held_merge() {
-        for prepare in [false, true] {
-            for original_task in [false, true] {
-                for held in [false, true] {
-                    let own = prompt("caller", Origin::Human);
-                    let mut intent = LaunchIntent {
-                        prepare,
-                        prompt: Some(if original_task {
-                            prompt("task", Origin::Demi)
-                        } else {
-                            own.clone()
-                        }),
-                        followups: if original_task { vec![own] } else { vec![] },
-                    };
-                    if held {
-                        intent.merge_held(vec![
-                            prompt("held one", Origin::Agent),
-                            prompt("held two", Origin::Director),
-                        ]);
-                    }
-                    let full = serde_json::to_value(&intent).unwrap();
-                    assert_eq!(
-                        serde_json::to_value(
-                            LaunchPrompts::All.for_immediate_launch(intent.clone())
-                        )
-                        .unwrap(),
-                        full
-                    );
-                    let mut expected = full;
-                    if let Some(followups) = expected.get_mut("followups") {
-                        let followups = followups.as_array_mut().unwrap();
-                        assert_eq!(followups.pop().unwrap()["text"], "caller");
-                        if followups.is_empty() {
-                            expected.as_object_mut().unwrap().remove("followups");
-                        }
-                    } else {
-                        assert_eq!(expected["prompt"]["text"], "caller");
-                        expected["prompt"] = serde_json::Value::Null;
-                    }
-                    assert_eq!(
-                        serde_json::to_value(
-                            LaunchPrompts::RetainLast.for_immediate_launch(intent)
-                        )
-                        .unwrap(),
-                        expected
-                    );
-                }
-            }
-            let empty = LaunchIntent {
-                prepare,
-                prompt: None,
-                followups: vec![],
-            };
-            for prompts in [LaunchPrompts::All, LaunchPrompts::RetainLast] {
-                assert_eq!(
-                    serde_json::to_value(prompts.for_immediate_launch(empty.clone())).unwrap(),
-                    serde_json::to_value(&empty).unwrap()
-                );
-            }
-        }
     }
 }

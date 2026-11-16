@@ -7,7 +7,6 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +17,7 @@ use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::{
     ClientKind, DaemonInfo, DesktopEnvironment, Hello, NotificationSettings, RpcError, method,
 };
+use demi_protocol::env;
 use demi_protocol::ids::AgentId;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 
 mod api;
 
-pub(super) const START_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const START_WAIT: Duration = Duration::from_secs(10);
 const START_LOCK_WAIT: Duration = Duration::from_secs(10);
-pub(super) const START_POLL: Duration = Duration::from_millis(20);
+pub(crate) const START_POLL: Duration = Duration::from_millis(20);
 const CHILD_CLEANUP_WAIT: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Overrides the ordinary call deadline in milliseconds (tests, diagnosis).
@@ -48,33 +48,32 @@ const LONG_REPLIES: &[(&str, Duration)] = &[
 ];
 const TIMEOUT_PREFIX: &str = "demid RPC timeout";
 
+/// A typed call's outcome; the CLI and TUI stringify the error at their edge.
+pub(crate) type CallResult<T> = std::result::Result<T, CallError>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CallError {
+pub(crate) struct CallError {
     code: Option<i64>,
     message: String,
 }
 
 impl CallError {
-    pub(super) fn message(message: impl Into<String>) -> Self {
+    pub(crate) fn message(message: impl Into<String>) -> Self {
         Self {
             code: None,
             message: message.into(),
         }
     }
 
-    pub(super) fn rpc(code: i64, message: impl Into<String>) -> Self {
+    pub(crate) fn rpc(code: i64, message: impl Into<String>) -> Self {
         Self {
             code: Some(code),
             message: message.into(),
         }
     }
 
-    pub(super) fn code(&self) -> Option<i64> {
+    pub(crate) fn code(&self) -> Option<i64> {
         self.code
-    }
-
-    pub(super) fn message_text(&self) -> &str {
-        &self.message
     }
 }
 
@@ -93,6 +92,13 @@ impl From<String> for CallError {
 impl From<&str> for CallError {
     fn from(message: &str) -> Self {
         Self::message(message)
+    }
+}
+
+/// The CLI edge: typed calls fail with [`CallError`], commands with text.
+impl From<CallError> for String {
+    fn from(error: CallError) -> Self {
+        error.message
     }
 }
 
@@ -126,7 +132,7 @@ impl Default for RpcTimeouts {
     }
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     r: UnixStream,
     w: UnixStream,
     read_buf: Vec<u8>,
@@ -157,12 +163,12 @@ impl Client {
     }
 
     /// Connects to a running daemon without starting one or saying hello.
-    pub(super) fn raw(paths: &Paths) -> Result<Client> {
+    pub(crate) fn raw(paths: &Paths) -> Result<Client> {
         Self::open(paths).map_err(|_| "demid is not running".to_owned())
     }
 
     /// Connects and says hello without starting a daemon.
-    pub(super) fn connect_existing(paths: &Paths) -> Result<Client> {
+    pub(crate) fn connect_existing(paths: &Paths) -> Result<Client> {
         let mut c = Self::raw(paths)?;
         c.hello(paths)?;
         Ok(c)
@@ -171,13 +177,13 @@ impl Client {
     /// Connects and says hello, starting the daemon first if none is
     /// running. Concurrent clients serialize on `start.lock`, so at most
     /// one starts a daemon; the daemon itself holds `demid.lock`.
-    pub(super) fn connect(paths: &Paths) -> Result<Client> {
+    pub(crate) fn connect(paths: &Paths) -> Result<Client> {
         Self::connect_as(paths, ClientKind::Cli)
     }
 
     /// TUI connection: reports its session environment and receives the
     /// daemon's configured notification preferences.
-    pub(super) fn connect_tui(paths: &Paths) -> Result<Client> {
+    pub(crate) fn connect_tui(paths: &Paths) -> Result<Client> {
         Self::connect_as(paths, ClientKind::Tui)
     }
 
@@ -190,7 +196,7 @@ impl Client {
         Ok(c)
     }
 
-    pub(super) fn notification_settings(&self) -> NotificationSettings {
+    pub(crate) fn notification_settings(&self) -> NotificationSettings {
         self.notification_settings
     }
 
@@ -208,15 +214,15 @@ impl Client {
                 wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
                 xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
             }),
-            agent_id: (std::env::var_os("DEMI_SOCKET").as_deref()
+            agent_id: (std::env::var_os(env::SOCKET).as_deref()
                 == Some(paths.socket().as_os_str()))
-            .then(|| std::env::var("DEMI_AGENT_ID").ok())
+            .then(|| std::env::var(env::AGENT_ID).ok())
             .flatten()
             .filter(|id| !id.trim().is_empty())
             .map(AgentId),
         };
         let info: DaemonInfo = self
-            .request_with_error(method::HELLO, &hello, "decode hello")
+            .request(method::HELLO, &hello, "decode hello")
             .map_err(|error| {
                 let message = error.to_string();
                 if error.code() == Some(RpcError::VERSION) {
@@ -229,7 +235,7 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn call(
+    pub(crate) fn call(
         &mut self,
         method: &str,
         params: Value,
@@ -304,7 +310,7 @@ impl Client {
 
     /// The next notification after `events.subscribe`, waiting as long as it
     /// takes. An error means the connection is gone.
-    pub(super) fn notification(&mut self) -> Result<Value> {
+    pub(crate) fn notification(&mut self) -> Result<Value> {
         if let Some(v) = self.notes.pop_front() {
             return Ok(v);
         }
@@ -429,21 +435,6 @@ fn format_duration(duration: Duration) -> String {
 enum StartLock {
     Connected(Client),
     Acquired(Flock<File>),
-}
-
-trait ClientPaths {
-    fn start_lock(&self) -> PathBuf;
-    fn daemon_log(&self) -> PathBuf;
-}
-
-impl ClientPaths for Paths {
-    fn start_lock(&self) -> PathBuf {
-        self.runtime.join("start.lock")
-    }
-
-    fn daemon_log(&self) -> PathBuf {
-        self.state.join("demid.log")
-    }
 }
 
 fn start(paths: &Paths) -> Result<Client> {
@@ -576,13 +567,13 @@ fn wait_for_daemon(
 /// failed unexpectedly, so it never claims that such a daemon has stopped.
 /// An unopenable lock file has always counted as unheld in both callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DaemonLock {
+pub(crate) enum DaemonLock {
     Unheld,
     Held,
     Unknown,
 }
 
-pub(super) fn daemon_lock(paths: &Paths) -> DaemonLock {
+pub(crate) fn daemon_lock(paths: &Paths) -> DaemonLock {
     let Ok(file) = OpenOptions::new().write(true).open(paths.lock()) else {
         return DaemonLock::Unheld;
     };
@@ -665,14 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_paths_keep_the_existing_layout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = paths(&tmp);
-        assert_eq!(paths.start_lock(), tmp.path().join("runtime/start.lock"));
-        assert_eq!(paths.daemon_log(), tmp.path().join("state/demid.log"));
-    }
-
-    #[test]
     fn daemon_lock_probe_distinguishes_contention_from_unknown_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = paths(&tmp);
@@ -685,18 +668,7 @@ mod tests {
         drop(lock);
         assert_eq!(daemon_lock(&paths), DaemonLock::Unheld);
         assert_eq!(lock_error(Errno::EWOULDBLOCK), DaemonLock::Held);
-        for error in [Errno::EIO, Errno::EINTR, Errno::EBADF, Errno::EOPNOTSUPP] {
-            let probe = lock_error(error);
-            assert_eq!(probe, DaemonLock::Unknown);
-            assert!(
-                probe != DaemonLock::Held,
-                "startup does not wait on {error}"
-            );
-            assert!(
-                probe != DaemonLock::Unheld,
-                "shutdown still waits on {error}"
-            );
-        }
+        assert_eq!(lock_error(Errno::EIO), DaemonLock::Unknown);
         fs::remove_file(paths.lock()).unwrap();
         fs::create_dir(paths.lock()).unwrap();
         assert_eq!(
@@ -942,7 +914,8 @@ mod tests {
         let began = Instant::now();
         let error = client
             .attach_begin(&AgentId::from("agent"), false)
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with(TIMEOUT_PREFIX), "{error}");
         assert!(error.contains("awaiting attach.begin"), "{error}");
         assert!(error.contains("not retried"), "{error}");

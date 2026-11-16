@@ -110,7 +110,7 @@ impl CopyRow {
 /// Inclusive mouse endpoints (row, terminal cell), in either direction.
 /// Rows retain skipped wrap whitespace, but no generated hanging/block indentation.
 pub fn selected_text(rows: &[CopyRow], a: (usize, usize), b: (usize, usize)) -> String {
-    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let (a, b) = ordered(a, b);
     let mut out = String::new();
     let mut y = a.0;
     let end_row = rows.len().min(b.0.saturating_add(1));
@@ -118,20 +118,9 @@ pub fn selected_text(rows: &[CopyRow], a: (usize, usize), b: (usize, usize)) -> 
         let row = &rows[y];
         if let Some(table) = &row.table {
             let start = y;
-            while y < end_row
-                && rows[y]
-                    .table
-                    .as_ref()
-                    .is_some_and(|next| Arc::ptr_eq(table, next))
-            {
-                y += 1;
-            }
-            out.push_str(&table_selection(
-                table,
-                &rows[start..y],
-                (start == a.0).then_some(a.1),
-                (y - 1 == b.0).then_some(b.1),
-            ));
+            let (next, first, last) = table_run(rows, start, end_row, a, b);
+            y = next;
+            out.push_str(&table_selection(table, &rows[start..y], first, last));
             if y < end_row {
                 out.push('\n');
             }
@@ -154,6 +143,37 @@ pub fn selected_text(rows: &[CopyRow], a: (usize, usize), b: (usize, usize)) -> 
         y += 1;
     }
     out
+}
+
+fn ordered(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// The end of the table's row run starting at `start`, and the endpoint
+/// columns that fall on its first and last rows.
+fn table_run(
+    rows: &[CopyRow],
+    start: usize,
+    end: usize,
+    a: (usize, usize),
+    b: (usize, usize),
+) -> (usize, Option<usize>, Option<usize>) {
+    let table = rows[start].table.as_ref();
+    let mut y = start;
+    while y < end
+        && rows[y]
+            .table
+            .as_ref()
+            .zip(table)
+            .is_some_and(|(r, t)| Arc::ptr_eq(r, t))
+    {
+        y += 1;
+    }
+    (
+        y,
+        (start == a.0).then_some(a.1),
+        (y - 1 == b.0).then_some(b.1),
+    )
 }
 
 fn table_bounds(rows: &[CopyRow], a: Option<usize>, b: Option<usize>) -> Option<Range<usize>> {
@@ -189,26 +209,16 @@ pub fn selected_cells(
     a: (usize, usize),
     b: (usize, usize),
 ) -> Vec<(usize, Range<usize>)> {
-    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let (a, b) = ordered(a, b);
     let mut selected = Vec::new();
     let mut y = a.0;
     let end = rows.len().min(b.0.saturating_add(1));
     while y < end {
-        if let Some(table) = &rows[y].table {
+        if rows[y].table.is_some() {
             let start = y;
-            while y < end
-                && rows[y]
-                    .table
-                    .as_ref()
-                    .is_some_and(|next| Arc::ptr_eq(table, next))
-            {
-                y += 1;
-            }
-            if let Some(bounds) = table_bounds(
-                &rows[start..y],
-                (start == a.0).then_some(a.1),
-                (y - 1 == b.0).then_some(b.1),
-            ) {
+            let (next, first, last) = table_run(rows, start, end, a, b);
+            y = next;
+            if let Some(bounds) = table_bounds(&rows[start..y], first, last) {
                 for (index, row) in rows[start..y].iter().enumerate() {
                     selected.extend(
                         row.cells

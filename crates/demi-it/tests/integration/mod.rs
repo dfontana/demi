@@ -27,17 +27,14 @@ sys.exit(code)
         w.start_with_pi(command.clone());
         let mut c = w.client();
         let gate = w.path("exit-gate");
-        let id = c.ok(
+        let id = c.id(
             "agents.spawn",
             json!({
                 "role":"worker", "cwd":w.path("work"),
                 "task":fake(json!({"error":"429 rate limit"})),
                 "env":{"DEMI_TEST_EXIT_GATE":gate}
             }),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        );
         assert!(wait(|| w.path("exit-gate.closing").exists()));
         let terminal = json!({"state":"stopped", "reason":"rate_limited"});
         assert_eq!(c.row(&id)["lifecycle"], terminal);
@@ -152,16 +149,10 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
     let blocker = c.spawn(&w.path("work"), "slot occupied");
     c.idle(&blocker);
     // Directors are exempt from max_running: ensure and replacement never queue.
-    let old = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let old = c.id("director.ensure", json!({}));
     c.idle(&old);
     assert_eq!(c.ok("director.ensure", json!({}))["id"], old);
-    let current = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let current = c.id("director.new", json!({}));
     assert_ne!(current, old);
     assert_eq!(c.row(&old)["role"], "worker");
     assert_eq!(c.row(&old)["lifecycle"]["state"], "stopped");
@@ -179,10 +170,7 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
     )[0][0]
         == 1));
     // The child holds the only worker slot, and the fresh director still runs.
-    let fresh = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let fresh = c.id("director.new", json!({}));
     assert_ne!(c.row(&fresh)["lifecycle"]["state"], "queued");
     assert_eq!(c.row(&child)["parentId"], fresh);
     assert_eq!(
@@ -217,15 +205,10 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
 #[test]
 fn director_dispatched_workers_use_the_configured_default_workspace() {
     let mut w = World::new();
-    fs::create_dir_all(w.path("home/config/demi")).unwrap();
-    fs::write(
-        w.path("home/config/demi/config.toml"),
-        "[defaults]\nworkspace = 'isolated'\n",
-    )
-    .unwrap();
+    w.config("[defaults]\nworkspace = 'isolated'\n");
     let repo = w.repo("repo");
     // The default isolated base is trunk(); give this disposable repo one.
-    w.repo_jj(
+    w.jj(
         &repo,
         &[
             "config",
@@ -237,10 +220,7 @@ fn director_dispatched_workers_use_the_configured_default_workspace() {
     );
     w.start();
     let mut c = w.client();
-    let d = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let d = c.id("director.ensure", json!({}));
     c.idle(&d);
     let mut director = w.agent_client(&d);
     let child = director.spawn(&repo, "director dispatch");

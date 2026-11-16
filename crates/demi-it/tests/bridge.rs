@@ -53,3 +53,34 @@ fn bridge_node_tests() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The strict TypeScript check, when a toolchain already exists:
+/// `bridge/node_modules`, or `DEMI_TS_NODE_MODULES`. Nothing is installed.
+#[test]
+fn bridge_type_check() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let Some(modules) = std::env::var_os("DEMI_TS_NODE_MODULES")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(root.join("bridge/node_modules")).filter(|path| path.is_dir()))
+    else {
+        eprintln!("skipped: no bridge/node_modules and DEMI_TS_NODE_MODULES is unset");
+        return;
+    };
+    let world = World::socket_only();
+    let cache = world.path("typecheck-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let output = world
+        .cmd("node")
+        .arg(root.join("bridge/typecheck/check.mjs"))
+        .env("DEMI_TS_NODE_MODULES", &modules)
+        .env("DEMI_CACHE_DIR", &cache)
+        .current_dir(&root)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "bridge type check failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

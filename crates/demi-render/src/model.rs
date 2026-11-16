@@ -15,13 +15,9 @@ pub type ItemId = u64;
 pub enum ToolKind {
     Read,
     Search,
-    Edit,
     Execute,
-    Fetch,
-    Delegate,
-    Todo,
-    Mcp,
-    Question,
+    /// Prose-producing tools (delegation, fetch): output renders as Markdown.
+    Prose,
     Other,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,10 +35,7 @@ pub enum ToolOut {
         old: Option<String>,
         new: String,
     },
-    Terminal {
-        text: String,
-        exit_code: Option<i32>,
-    },
+    Terminal(String),
     Image(Image),
 }
 pub struct Tool {

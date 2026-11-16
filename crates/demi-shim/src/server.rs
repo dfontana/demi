@@ -21,8 +21,8 @@ use crate::ShimRequest;
 use crate::fsutil::private_dir;
 use crate::log::{Dir, Log, MAX_RECORD, read_capped};
 use crate::paths::{
-    SHIM_LOCK, SHIM_LOG, SHIM_SOCKET, SHORT_SOCKETS_DIR, events_log, exit_json, exit_json_tmp,
-    shim_sock, stderr_log,
+    RUNTIME_DIR_ENV, SHIM_LOCK, SHIM_LOG, SHIM_SOCKET, SHORT_SOCKETS_DIR, default_runtime_dir,
+    events_log, exit_json, exit_json_tmp, shim_sock, stderr_log,
 };
 use crate::{Opts, Res, SUN_PATH_MAX, err};
 
@@ -126,8 +126,8 @@ pub(crate) async fn run(o: Opts, ready: &mut Option<io::PipeWriter>) -> Res<()> 
     let child_cwd = std::env::current_dir().map_err(err("cwd"))?;
     let uid = unistd::getuid().as_raw();
 
-    let runtime: PathBuf = std::env::var_os("DEMI_RUNTIME_DIR")
-        .map_or_else(|| format!("/tmp/demi-{uid}").into(), Into::into);
+    let runtime: PathBuf =
+        std::env::var_os(RUNTIME_DIR_ENV).map_or_else(|| default_runtime_dir(uid), Into::into);
     let short = shim_sock(&runtime, &o.id);
     if short.as_os_str().len() > SUN_PATH_MAX {
         return Err(format!(
@@ -462,7 +462,7 @@ async fn handle(
             let l = sh.log.lock().unwrap();
             (
                 json!({"ok": true, "op": op, "version": env!("CARGO_PKG_VERSION"),
-                    "shimPid": std::process::id(), "childPid": sh.child, "pgid": sh.child,
+                    "shimPid": std::process::id(), "childPid": sh.child,
                     "seq": l.seq, "exit": l.exit}),
                 false,
             )

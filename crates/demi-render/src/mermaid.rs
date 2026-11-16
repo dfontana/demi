@@ -35,7 +35,7 @@ const SCALE: f32 = 2.0;
 /// The diagram as a PNG (merman's SVG layout rasterized by resvg with the
 /// system fonts) on a white background, so the default theme's dark lines
 /// and text stay legible on dark terminals. Cached by source.
-pub fn raster(src: &str) -> Result<std::sync::Arc<crate::graphics::Png>, String> {
+pub(crate) fn raster(src: &str) -> Result<std::sync::Arc<crate::graphics::Png>, String> {
     let key = crate::graphics::key_of(&["mermaid", src]);
     crate::graphics::cached(key, || {
         let mut request = merman::PngRequest {
@@ -62,14 +62,4 @@ pub fn raster(src: &str) -> Result<std::sync::Arc<crate::graphics::Png>, String>
 /// Loads the system fonts the first raster needs (about 0.1 s), off the UI thread.
 pub fn prewarm() {
     let _ = raster("flowchart LR\n  a --> b");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::NO_DIAGRAM_ERROR;
-
-    #[test]
-    fn no_diagram_error_is_byte_exact() {
-        assert_eq!(NO_DIAGRAM_ERROR.as_bytes(), b"no diagram");
-    }
 }

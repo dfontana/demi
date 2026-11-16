@@ -7,9 +7,9 @@ import { formatResults, registerDeliveryPush } from "../src/delivery.ts";
 import type { Delivery } from "../src/protocol.ts";
 
 test("result envelopes match the daemon's shared golden fixture", () => {
-  // Only attributes are escaped; text and errors (even closing tags) are verbatim.
+  // Attributes are escaped; text and errors are verbatim except a closing tag.
   const cases: { name: string; deliveries: Delivery[]; expected: string }[] = JSON.parse(
-    readFileSync(new URL("../../fixtures/result-envelopes.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../../fixtures/golden/result-envelopes.json", import.meta.url), "utf8"),
   );
   for (const { name, deliveries, expected } of cases) {
     assert.equal(formatResults(deliveries), expected, name);
@@ -53,6 +53,7 @@ test("result push wakes idle Pi, queues busy Pi, and acknowledges only the accep
   assert.equal(acks.length, 3, "a later matching message_end can acknowledge the retained claim");
 });
 
+// registerAckedPush is shared by result and request pushes; this covers both.
 test("result claims survive a refused ack but pending batches clear at shutdown", async () => {
   const handlers = new Map<string, (event: unknown) => Promise<void>>();
   const sent: { message: Record<string, unknown>; options: unknown }[] = [];

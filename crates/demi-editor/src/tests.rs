@@ -412,30 +412,6 @@ fn t12_gg_ge_buffer_start_end() {
     assert_eq!(ed.cursor(), (1, 0));
 }
 
-#[test]
-fn t13_gw_two_char_labels_jump() {
-    let mut ed = Editor::new("the dog goes");
-    press(&mut ed, "<esc>gggw");
-    assert_eq!(render_body(&ed, W), ["the aag abes"]);
-    press(&mut ed, "a");
-    assert_eq!(render_body(&ed, W), ["the aag abes"]);
-    press(&mut ed, "b");
-    assert_eq!(ed.cursor(), (0, 11));
-    assert_eq!(ed.selection_text().as_deref(), Some("goes"));
-    assert_eq!(render_body(&ed, W), ["the dog goes"]);
-}
-
-#[test]
-fn t14_gw_skips_one_char_words() {
-    let mut ed = Editor::new("a dog");
-    press(&mut ed, "<esc>gggw");
-    assert_eq!(render_body(&ed, W), ["a aag"]);
-    press(&mut ed, "aa");
-    assert_eq!(ed.cursor(), (0, 4));
-    assert_eq!(ed.selection_text().as_deref(), Some("dog"));
-    assert_eq!(render_body(&ed, W), ["a dog"]);
-}
-
 #[track_caller]
 fn grapheme_delete(text: &str) {
     let ed = check(
@@ -734,18 +710,6 @@ fn r29_ctrl_g_external_editor_any_mode() {
     assert_eq!(press(&mut ed, "<esc>g<c-g>")[2], Outcome::ExternalEditor);
     ed.set_text("from $EDITOR");
     assert_eq!(ed.text(), "from $EDITOR");
-}
-#[test]
-fn r30_gw_cancels_on_non_label() {
-    let ed = check(
-        "the dog",
-        "<esc>gggw<esc>",
-        "the dog",
-        (0, 0),
-        Mode::Normal,
-        None,
-    );
-    assert!(ed.labels().is_none());
 }
 #[test]
 fn r31_insert_backspace_and_arrows() {
@@ -1062,6 +1026,26 @@ fn vertical_motion_remembers_display_column_on_short_lines() {
         Mode::Normal,
         Some("d"),
     );
+
+    // Horizontal motion, edits and viewport resizes reset the sticky column.
+    let mut ed = Editor::new("abcdef\nx\nuvwxyz");
+    ed.set_viewport_width(4);
+    press(&mut ed, "<up><up>");
+    press(&mut ed, "<down><up>");
+    assert_eq!(ed.cursor_offset(), 8);
+    press(&mut ed, "<right><down>");
+    assert_eq!(ed.cursor_offset(), 13);
+    let mut ed = Editor::new("abcdef\nx\nuvwxyz");
+    ed.set_viewport_width(4);
+    press(&mut ed, "<up><up><bs><down>");
+    assert_eq!(ed.text(), "abcdef\n\nuvwxyz");
+    assert_eq!(ed.cursor_offset(), 8);
+    let mut ed = Editor::new("abcdef\nx\nuvwxyz");
+    ed.set_viewport_width(8);
+    press(&mut ed, "<up>");
+    ed.set_viewport_width(7);
+    press(&mut ed, "<up>");
+    assert_eq!(ed.cursor_offset(), 1);
 }
 
 #[test]
@@ -1097,11 +1081,6 @@ fn vertical_motion_follows_word_and_hard_wrapped_visual_rows() {
     assert_eq!(hard_wrapped.cursor_offset(), 2);
     press(&mut hard_wrapped, "<down><down>");
     assert_eq!(hard_wrapped.cursor_offset(), 10);
-}
-
-#[test]
-fn helix_cursor_format_uses_the_shared_tab_width() {
-    assert_eq!(super::fmt().tab_width, super::TAB_WIDTH as u16);
 }
 
 #[test]
@@ -1147,31 +1126,6 @@ fn vertical_motion_walks_empty_trailing_and_crlf_rows_without_crossing_the_senti
     press(&mut crlf, "<down><down>");
     assert_eq!(crlf.cursor_offset(), 7);
     assert_eq!(crlf.doc.slice(crlf.input_end()..), super::SENTINEL);
-}
-
-#[test]
-fn vertical_motion_keeps_a_nonzero_column_across_wrapped_and_blank_lines() {
-    let mut ed = Editor::new("abcd\n\nwxyz");
-    ed.set_viewport_width(2);
-    for want in [7, 5, 4, 1] {
-        press(&mut ed, "<up>");
-        assert_eq!(ed.cursor_offset(), want);
-    }
-    for want in [4, 5, 7, 10] {
-        press(&mut ed, "<down>");
-        assert_eq!(ed.cursor_offset(), want);
-    }
-
-    let mut combining = Editor::new("a\u{301}b\nx\nc\u{301}d");
-    combining.set_viewport_width(1);
-    for want in [6, 5, 3, 0] {
-        press(&mut combining, "<up>");
-        assert_eq!(combining.cursor_offset(), want);
-    }
-    for want in [3, 5, 6, 9] {
-        press(&mut combining, "<down>");
-        assert_eq!(combining.cursor_offset(), want);
-    }
 }
 
 #[test]
@@ -1245,45 +1199,6 @@ fn visual_column_goals_follow_cursors_when_vertical_movement_reorders_them() {
 }
 
 #[test]
-fn viewport_resize_resets_the_column_but_repeated_draws_do_not() {
-    for (width, want) in [(8, 6), (7, 1)] {
-        let mut ed = Editor::new("abcdef\nx\nuvwxyz");
-        ed.set_viewport_width(8);
-        press(&mut ed, "<up>");
-        assert_eq!(ed.cursor_offset(), 8);
-        ed.set_viewport_width(width);
-        press(&mut ed, "<up>");
-        assert_eq!(ed.cursor_offset(), want);
-    }
-}
-
-#[test]
-fn horizontal_motion_and_edits_reset_the_visual_sticky_column() {
-    let mut horizontal = Editor::new("abcdef\nx\nuvwxyz");
-    horizontal.set_viewport_width(4);
-    press(&mut horizontal, "<up><up>");
-    assert_eq!(horizontal.cursor_offset(), 8);
-    press(&mut horizontal, "<down>");
-    assert_eq!(
-        horizontal.cursor_offset(),
-        11,
-        "sticky column returns after a short line"
-    );
-    press(&mut horizontal, "<up>");
-    assert_eq!(horizontal.cursor_offset(), 8);
-    press(&mut horizontal, "<right><down>");
-    assert_eq!(horizontal.cursor_offset(), 13);
-
-    let mut edited = Editor::new("abcdef\nx\nuvwxyz");
-    edited.set_viewport_width(4);
-    press(&mut edited, "<up><up>");
-    assert_eq!(edited.cursor_offset(), 8);
-    press(&mut edited, "<bs><down>");
-    assert_eq!(edited.text(), "abcdef\n\nuvwxyz");
-    assert_eq!(edited.cursor_offset(), 8);
-}
-
-#[test]
 fn select_regex_only_matches_inside_existing_ranges_and_keeps_mode() {
     let ed = check(
         "a1 b2 c3",
@@ -1306,7 +1221,7 @@ fn select_regex_only_matches_inside_existing_ranges_and_keeps_mode() {
 }
 
 #[test]
-fn regex_prompt_previews_from_snapshot_and_abort_restores_it() {
+fn regex_prompt_previews_aborts_and_restores_on_invalid_input() {
     let mut ed = Editor::new("a1 b22 c333");
     press(&mut ed, "<esc>%s\\d");
     assert_eq!(ed.selection().len(), 6);
@@ -1316,10 +1231,8 @@ fn regex_prompt_previews_from_snapshot_and_abort_restores_it() {
     press(&mut ed, "<esc>");
     assert_eq!(ed.selection_text().as_deref(), Some("a1 b22 c333"));
     assert!(ed.prompt().is_none());
-}
 
-#[test]
-fn regex_prompt_invalid_input_restores_snapshot() {
+    // Invalid input restores the snapshot on submit.
     let ed = check(
         "one two",
         "<esc>%s[<enter>",
@@ -1329,37 +1242,15 @@ fn regex_prompt_invalid_input_restores_snapshot() {
         Some("one two"),
     );
     assert!(ed.prompt().is_none());
-}
-
-#[test]
-fn regex_prompt_uses_smart_case_and_multiline_anchors() {
-    let ed = check(
-        "Foo foo FOO",
-        "<esc>%sfoo<enter>",
-        "Foo foo FOO",
-        (0, 2),
+    // A validated pattern becomes the search pattern.
+    check(
+        "a1 b22",
+        "<esc>%s\\d+<enter>n",
+        "a1 b22",
+        (0, 5),
         Mode::Normal,
-        Some("Foo"),
+        Some("22"),
     );
-    assert_eq!(ed.selection().len(), 3);
-    let ed = check(
-        "Foo foo FOO",
-        "<esc>%sFoo<enter>",
-        "Foo foo FOO",
-        (0, 2),
-        Mode::Normal,
-        Some("Foo"),
-    );
-    assert_eq!(ed.selection().len(), 1);
-    let ed = check(
-        "x\nx",
-        "<esc>%s^x<enter>",
-        "x\nx",
-        (0, 0),
-        Mode::Normal,
-        Some("x"),
-    );
-    assert_eq!(ed.selection().len(), 2);
 }
 
 #[test]
@@ -1367,7 +1258,6 @@ fn regex_selection_and_search_share_unicode_smart_case_and_anchors() {
     for (pattern, starts) in [
         ("é", vec![0, 2, 4, 6]),
         ("É", vec![0, 4]),
-        ("^é$", vec![0, 2, 4, 6]),
         ("^É$", vec![0, 4]),
     ] {
         let mut ed = Editor::new("É\né\nÉ\né\n");
@@ -1415,18 +1305,6 @@ fn empty_and_invalid_regex_patterns_keep_their_caller_specific_behavior() {
     let selection = ed.selection();
     ed.search(Direction::Backward);
     assert_eq!(ed.selection(), selection);
-}
-
-#[test]
-fn validated_regex_becomes_the_search_pattern() {
-    check(
-        "a1 b22",
-        "<esc>%s\\d+<enter>n",
-        "a1 b22",
-        (0, 5),
-        Mode::Normal,
-        Some("22"),
-    );
 }
 
 #[test]

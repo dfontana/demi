@@ -139,6 +139,10 @@ fn out(v: Value) {
     let _ = o.flush();
 }
 
+fn out_update(event: Value) {
+    out(json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": event}));
+}
+
 fn reply(id: &Value, command: &str, result: Result<Option<Value>, &str>) {
     let mut v = json!({"type": "response", "command": command, "success": result.is_ok()});
     if !id.is_null() {
@@ -415,12 +419,10 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         assistant["content"] = json!([call]);
         assistant["stopReason"] = json!("toolUse");
         assistant["usage"] = usage(0, 0);
-        out(
-            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 0, "id": id, "toolName": tool.name}}),
+        out_update(
+            json!({"type": "toolcall_start", "contentIndex": 0, "id": id, "toolName": tool.name}),
         );
-        out(
-            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "toolcall_end", "contentIndex": 0, "toolCall": call}}),
-        );
+        out_update(json!({"type": "toolcall_end", "contentIndex": 0, "toolCall": call}));
         out(json!({"type": "message_end", "message": assistant}));
         append_session(&mut st.borrow_mut(), &assistant);
         out(
@@ -458,9 +460,7 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
     let mut assistant = assistant_shell(&st.borrow());
     out(json!({"type": "message_start", "message": assistant}));
     if let Some(t) = &script.thinking {
-        out(
-            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": t}}),
-        );
+        out_update(json!({"type": "thinking_delta", "contentIndex": 0, "delta": t}));
     }
     let reply = script.reply.clone().unwrap_or_default();
     let chunks = script.chunks.unwrap_or(1).max(1);
@@ -476,9 +476,7 @@ async fn turn(st: &Shared, wake: &Notify, prompt: &str) -> bool {
         }
         let delta: String = part.iter().collect();
         sent.push_str(&delta);
-        out(
-            json!({"type": "message_update", "usage": usage(0, 0), "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": delta}}),
-        );
+        out_update(json!({"type": "text_delta", "contentIndex": 0, "delta": delta}));
     }
     let mut s = st.borrow_mut();
     s.output_tokens += reply.len() as u64;

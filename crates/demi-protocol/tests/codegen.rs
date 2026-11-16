@@ -1,7 +1,7 @@
 //! Opt-in generation checks: `cargo test -p demi-protocol --features codegen`.
 
 use demi_protocol::{schema, ts};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
 /// A file in this checkout, refusing a test binary built from another one.
@@ -56,30 +56,4 @@ fn json_and_typescript_share_the_schema_value() {
     assert_eq!(value, parsed);
     assert!(schema::json().ends_with('\n'));
     assert_eq!(ts::typescript(), ts::from_schema(&parsed));
-}
-
-#[test]
-fn reserved_fields_remain_in_the_schema_and_typescript() {
-    let schema = schema::value();
-    let defs = &schema["$defs"];
-    let row = &defs["AgentRow"];
-    // Tolerant input can omit the reserved count, but it stays a numeric
-    // property for senders that report it and old required-field clients.
-    assert_eq!(row["properties"]["subagentsRunning"]["type"], "integer");
-    assert_eq!(row["properties"]["subagentsRunning"]["default"], 0);
-    assert!(
-        !row["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("subagentsRunning"))
-    );
-    assert!(defs["ContextUsage"]["properties"]["autoCompactAt"].is_object());
-    let ts = ts::typescript();
-    assert!(ts.contains("subagentsRunning?: number;"));
-    assert!(ts.contains("autoCompactAt?: number | null;"));
-
-    // Demi metadata travels in ACP's open `_meta` map, not a standalone
-    // generated bridge type; its typed Rust schema still keeps the link.
-    let meta = schemars::schema_for!(demi_protocol::meta::DemiMeta);
-    assert!(meta.as_value()["properties"]["parentToolCallId"].is_object());
 }

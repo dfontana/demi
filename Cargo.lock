@@ -812,6 +812,7 @@ name = "demi-adapters"
 version = "0.1.0"
 dependencies = [
  "demi-protocol",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -875,6 +876,7 @@ name = "demi-protocol"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "demi-protocol",
  "schemars 1.2.2",
  "serde",
  "serde_json",

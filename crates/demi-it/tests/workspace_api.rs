@@ -14,58 +14,57 @@ impl World {
         Self::sandbox()
     }
 
-    fn idle(&self, name: &str) -> Value {
-        self.idle_row(name)
+    fn log_template(&self, dir: &Path, revset: &str, template: &str) -> String {
+        self.jj(
+            dir,
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                revset,
+                "-T",
+                template,
+            ],
+        )
     }
 
     fn commit_id(&self, dir: &Path, revset: &str) -> String {
-        self.jj(
-            dir,
-            &[
-                "--ignore-working-copy",
-                "log",
-                "--no-graph",
-                "-r",
-                revset,
-                "-T",
-                "commit_id ++ \"\\n\"",
-            ],
-        )
-        .trim()
-        .to_owned()
+        self.log_template(dir, revset, "commit_id ++ \"\\n\"")
+            .trim()
+            .to_owned()
     }
 
     fn change_id(&self, dir: &Path, revset: &str) -> String {
-        self.jj(
-            dir,
-            &[
-                "--ignore-working-copy",
-                "log",
-                "--no-graph",
-                "-r",
-                revset,
-                "-T",
-                "change_id",
-            ],
-        )
+        self.log_template(dir, revset, "change_id")
+    }
+
+    /// `demi dispatch --isolated` of a named task off `base` in `repo`.
+    fn dispatch_isolated(&self, repo: &Path, base: &str, name: &str, task: &str) -> String {
+        self.ok(&Self::dispatch_args(repo, base, name, task))
+    }
+
+    fn dispatch_args<'a>(
+        repo: &'a Path,
+        base: &'a str,
+        name: &'a str,
+        task: &'a str,
+    ) -> [&'a str; 9] {
+        [
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            base,
+            "--name",
+            name,
+            task,
+        ]
     }
 
     fn repo(&self, name: &str) -> PathBuf {
-        let repo = self.path(&format!("work/{name}"));
-        let out = self
-            .cmd("jj")
-            .args(["git", "init", "--colocate", repo.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "jj git init: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        fs::write(repo.join("seed.txt"), "base\n").unwrap();
-        self.jj(&repo, &["commit", "-m", "base"]);
-        self.jj(&repo, &["bookmark", "create", "main", "-r", "@-"]);
-        repo
+        self.init_repo(name, "seed.txt", "base\n", true)
     }
 }
 
@@ -77,17 +76,7 @@ fn rpc(world: &World, method: &str, params: Value) -> Value {
 fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
     let world = World::new();
     let repo = world.repo("review");
-    let dispatch = world.ok(&[
-        "dispatch",
-        "--cwd",
-        repo.to_str().unwrap(),
-        "--isolated",
-        "--base",
-        "main",
-        "--name",
-        "reviewer",
-        "initial task",
-    ]);
+    let dispatch = world.dispatch_isolated(&repo, "main", "reviewer", "initial task");
     let id = dispatch.split_whitespace().nth(1).unwrap().to_owned();
     world.idle("reviewer");
     let workspace = PathBuf::from(world.row("reviewer")["cwd"].as_str().unwrap());
@@ -163,29 +152,14 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let world = World::new();
     // Idle writers hold no capacity slot (§11 Limits), so the root-base job
     // is admitted beside them and fails at workspace preparation.
-    fs::create_dir_all(world.path("home/config/demi")).unwrap();
-    fs::write(
-        world.path("home/config/demi/config.toml"),
-        "[limits]\nwriters_per_repo = 3\n",
-    )
-    .unwrap();
+    world.config("[limits]\nwriters_per_repo = 3\n");
     let repo = world.repo("nested");
     fs::write(
         repo.join("owner-unsnapshotted.txt"),
         "owner stays untouched\n",
     )
     .unwrap();
-    let parent_out = world.ok(&[
-        "dispatch",
-        "--cwd",
-        repo.to_str().unwrap(),
-        "--isolated",
-        "--base",
-        "main",
-        "--name",
-        "parent",
-        "parent task",
-    ]);
+    let parent_out = world.dispatch_isolated(&repo, "main", "parent", "parent task");
     let parent_id = parent_out.split_whitespace().nth(1).unwrap().to_owned();
     world.idle("parent");
     let owner_at = world.commit_id(&repo, "@");
@@ -195,20 +169,11 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let parent_path = PathBuf::from(parent_row["cwd"].as_str().unwrap());
     fs::write(parent_path.join("parent.txt"), "before nested dispatch\n").unwrap();
 
-    let nested_out = world
-        .cmd(BIN)
-        .current_dir(&parent_path)
-        .env("DEMI_AGENT_ID", &parent_id)
-        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--isolated", "--name", "nested", "nested task"])
-        .output()
-        .unwrap();
-    assert!(
-        nested_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&nested_out.stderr)
+    let nested_out = world.demi_as(
+        &parent_path,
+        &parent_id,
+        &["dispatch", "--isolated", "--name", "nested", "nested task"],
     );
-    let nested_out = String::from_utf8(nested_out.stdout).unwrap();
     let nested_id = nested_out.split_whitespace().nth(1).unwrap().to_owned();
     let nested_row = world.idle("nested");
     assert_eq!(nested_row["parentId"], parent_id);
@@ -216,18 +181,10 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
     // No default depth limit, and a worker's child with no workspace choice
     // joins its parent's workspace (owner).
-    let deeper = world
-        .cmd(BIN)
-        .current_dir(&child_path)
-        .env("DEMI_AGENT_ID", &nested_id)
-        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--name", "deeper", "third-level task"])
-        .output()
-        .unwrap();
-    assert!(
-        deeper.status.success(),
-        "{}",
-        String::from_utf8_lossy(&deeper.stderr)
+    world.demi_as(
+        &child_path,
+        &nested_id,
+        &["dispatch", "--name", "deeper", "third-level task"],
     );
     let deeper_row = world.idle("deeper");
     assert_eq!(deeper_row["parentId"], nested_id);
@@ -264,12 +221,10 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     let parent_ws = "demi-parent@";
     let parent_change = world.change_id(&repo, parent_ws);
     let parent_frozen = world.commit_id(&repo, &format!("{parent_ws}-"));
-    let explicit_out = world
-        .cmd(BIN)
-        .current_dir(&parent_path)
-        .env("DEMI_AGENT_ID", &parent_id)
-        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args([
+    let explicit_out = world.demi_as(
+        &parent_path,
+        &parent_id,
+        &[
             "dispatch",
             "--isolated",
             "--base",
@@ -277,15 +232,8 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
             "--name",
             "explicit",
             "explicit base task",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        explicit_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&explicit_out.stderr)
+        ],
     );
-    let explicit_out = String::from_utf8(explicit_out.stdout).unwrap();
     assert!(explicit_out.starts_with("explicit "), "{explicit_out}");
     let explicit_row = world.idle("explicit");
     let explicit_path = PathBuf::from(explicit_row["cwd"].as_str().unwrap());
@@ -300,17 +248,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         parent_frozen
     );
 
-    let root_out = world.ok(&[
-        "dispatch",
-        "--cwd",
-        repo.to_str().unwrap(),
-        "--isolated",
-        "--base",
-        "root()",
-        "--name",
-        "root-base",
-        "must fail",
-    ]);
+    let root_out = world.dispatch_isolated(&repo, "root()", "root-base", "must fail");
     assert!(root_out.contains("root-base"));
     let failed = world.until("root-base", "reject the root base", |row| {
         row["lifecycle"]["state"] == "failed"
@@ -397,17 +335,7 @@ fn failed_create_state_survives_restart_and_allows_removal_without_a_directory()
     let repo = world.repo("failed-state");
     let mut failed = Vec::new();
     for name in ["keep-failed", "forget-failed"] {
-        world.ok(&[
-            "dispatch",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--isolated",
-            "--base",
-            "root()",
-            "--name",
-            name,
-            "must fail before workspace add",
-        ]);
+        world.dispatch_isolated(&repo, "root()", name, "must fail before workspace add");
         let row = world.until(name, "fail workspace creation", |row| {
             row["lifecycle"]["state"] == "failed"
         });
@@ -495,17 +423,7 @@ fn restart_fails_creating_workspace_intents_and_preserves_leftover_directories()
     let world = World::new();
     let repo = world.repo("creating-state");
     for (name, directory_exists) in [("missing", false), ("leftover", true)] {
-        world.ok(&[
-            "dispatch",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--isolated",
-            "--base",
-            "root()",
-            "--name",
-            name,
-            "prepare a workspace intent",
-        ]);
+        world.dispatch_isolated(&repo, "root()", name, "prepare a workspace intent");
         let row = world.until(name, "fail before workspace add", |row| {
             row["lifecycle"]["state"] == "failed"
         });
@@ -598,17 +516,7 @@ fn forget_delete_dir_keeps_work_of_an_agent_killed_mid_turn() {
         "fake:{}",
         json!({"reply": "slow", "chunks": 50, "delay_ms": 100})
     );
-    world.ok(&[
-        "dispatch",
-        "--cwd",
-        repo.to_str().unwrap(),
-        "--isolated",
-        "--base",
-        "main",
-        "--name",
-        "slow",
-        &slow,
-    ]);
+    world.dispatch_isolated(&repo, "main", "slow", &slow);
     let row = world.until("slow", "start its turn", |row| {
         row["lifecycle"]["state"] == "running" && row["status"] != "idle"
     });
@@ -645,17 +553,7 @@ fn parked_agents_can_be_killed_and_forgotten_then_deleted() {
     let world = World::new();
     let repo = world.repo("parked");
     for name in ["a", "b"] {
-        world.ok(&[
-            "dispatch",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--isolated",
-            "--base",
-            "main",
-            "--name",
-            name,
-            "task",
-        ]);
+        world.dispatch_isolated(&repo, "main", name, "task");
         world.idle(name);
     }
     assert_eq!(world.ok(&["diff", "a"]), "(no changes)\n");
@@ -690,17 +588,7 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
     let world = World::new();
     let repo = world.repo("several");
     for name in ["x", "y"] {
-        world.ok(&[
-            "dispatch",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--isolated",
-            "--base",
-            "main",
-            "--name",
-            name,
-            "task",
-        ]);
+        world.dispatch_isolated(&repo, "main", name, "task");
         world.idle(name);
     }
 
@@ -752,17 +640,7 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
 }
 
 fn dispatch_isolated(world: &World, repo: &Path, name: &str) -> String {
-    let out = world.ok(&[
-        "dispatch",
-        "--cwd",
-        repo.to_str().unwrap(),
-        "--isolated",
-        "--base",
-        "main",
-        "--name",
-        name,
-        "first task",
-    ]);
+    let out = world.dispatch_isolated(repo, "main", name, "first task");
     world.idle(name);
     out.split_whitespace().nth(1).unwrap().to_owned()
 }
@@ -983,21 +861,7 @@ fn unsnapshotted_edits_survive(rebase: bool) {
 }
 
 fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {
-    world
-        .cmd(BIN)
-        .args([
-            "dispatch",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--isolated",
-            "--base",
-            "main",
-            "--name",
-            name,
-            "first task",
-        ])
-        .output()
-        .unwrap()
+    world.demi(&World::dispatch_args(repo, "main", name, "first task"))
 }
 
 /// Review P1: concurrent dispatches whose names slug alike get distinct jj
@@ -1006,13 +870,7 @@ fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {
 fn concurrent_dispatches_with_colliding_names_get_distinct_workspaces() {
     let world = World::new();
     let repo = world.repo("race");
-    let config = world.path("home/config/demi");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("config.toml"),
-        "[limits]\nwriters_per_repo = 8\n",
-    )
-    .unwrap();
+    world.config("[limits]\nwriters_per_repo = 8\n");
     let long_a = format!("{}-a", "l".repeat(40));
     let long_b = format!("{}-b", "l".repeat(40));
     let names = ["x y", "x-y", "X_Y", long_a.as_str(), long_b.as_str()];
@@ -1124,13 +982,7 @@ fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_
             second.to_str().unwrap(),
         ],
     );
-    let config = world.path("home/config/demi");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("config.toml"),
-        "[limits]\nwriters_per_repo = 8\n",
-    )
-    .unwrap();
+    world.config("[limits]\nwriters_per_repo = 8\n");
     let pairs = [
         (&repo, "rr 1"),
         (&second, "rr-1"),
@@ -1230,16 +1082,10 @@ fn agent_env(world: &World, agent: &str, name: &str) -> String {
 fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     let world = World::new();
     let repo = world.repo("cachey");
-    let config = world.path("home/config/demi");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("config.toml"),
-        format!(
+    world.config(format!(
             "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWS_DIR = '{{workspace}}'\n\n[repos.\"{}\".env]\nREPO_ONLY = 'yes {{repo}}'\n",
             repo.display()
-        ),
-    )
-    .unwrap();
+        ));
     dispatch_isolated(&world, &repo, "w");
     let workspace = PathBuf::from(world.row("w")["cwd"].as_str().unwrap());
     let ws_id = world.row("w")["workspaceId"].as_str().unwrap().to_owned();
@@ -1281,19 +1127,7 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     // A worker's child that names no workspace joins its parent's workspace
     // (owner), and so shares its cache directory.
     let w_id = world.row("w")["id"].as_str().unwrap().to_owned();
-    let joined = world
-        .cmd(BIN)
-        .current_dir(&workspace)
-        .env("DEMI_AGENT_ID", &w_id)
-        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--name", "joined", "task"])
-        .output()
-        .unwrap();
-    assert!(
-        joined.status.success(),
-        "{}",
-        String::from_utf8_lossy(&joined.stderr)
-    );
+    world.demi_as(&workspace, &w_id, &["dispatch", "--name", "joined", "task"]);
     let joined_row = world.idle("joined");
     assert_eq!(joined_row["workspaceId"], ws_id.as_str());
     assert_eq!(
@@ -1408,25 +1242,17 @@ fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
     fs::create_dir_all(workspace.join("sub/dir")).unwrap();
     let lead_id = world.row("lead")["id"].as_str().unwrap().to_owned();
     let child = |name: &str, cwd: &Path| {
-        let out = world
-            .cmd(BIN)
-            .current_dir(&workspace)
-            .env("DEMI_AGENT_ID", &lead_id)
-            .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-            .args([
+        world.demi_as(
+            &workspace,
+            &lead_id,
+            &[
                 "dispatch",
                 "--cwd",
                 cwd.to_str().unwrap(),
                 "--name",
                 name,
                 "task",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            ],
         );
         world.idle(name)
     };
@@ -1465,13 +1291,7 @@ fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
 #[test]
 fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
     let world = World::new();
-    let config = world.path("home/config/demi");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("config.toml"),
-        "[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nWS_DIR = '{workspace}'\n",
-    )
-    .unwrap();
+    world.config("[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nWS_DIR = '{workspace}'\n");
     // The first command starts demid with this environment.
     let out = world
         .cmd(BIN)
@@ -1505,15 +1325,7 @@ fn remove_takes_children_first_and_advises_forget_only_for_the_last_user() {
     dispatch_isolated(&world, &repo, "lead");
     let workspace = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
     let lead_id = world.row("lead")["id"].as_str().unwrap().to_owned();
-    let out = world
-        .cmd(BIN)
-        .current_dir(&workspace)
-        .env("DEMI_AGENT_ID", &lead_id)
-        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["dispatch", "--name", "kid", "task"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    world.demi_as(&workspace, &lead_id, &["dispatch", "--name", "kid", "task"]);
     let kid = world.idle("kid");
     assert_eq!(kid["workspaceId"], world.row("lead")["workspaceId"]);
     world.ok(&["stop", "lead", "kid", "--kill"]);

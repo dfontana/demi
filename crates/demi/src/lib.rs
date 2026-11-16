@@ -223,22 +223,18 @@ fn internal(args: &[String]) -> Option<i32> {
     match args.get(1)?.as_str() {
         "shim" => demi_shim::main(&args[2..]),
         ATTACH_EXEC_COMMAND => Some(exec::main(&args[2..])),
-        "__notify" => {
-            let Some(Cmd::Notify { summary, body }) = Cli::parse_from(args).cmd else {
-                unreachable!()
-            };
-            Some(exit_code(
-                notify_rust::Notification::new()
-                    .appname("demi")
-                    .summary(&summary)
-                    .body(&body)
-                    .show()
-                    .map(|_| ())
-                    .map_err(|e| format!("show desktop notification: {e}")),
-            ))
-        }
         _ => None,
     }
+}
+
+fn notify(summary: &str, body: &str) -> Result<()> {
+    notify_rust::Notification::new()
+        .appname("demi")
+        .summary(summary)
+        .body(body)
+        .show()
+        .map(|_| ())
+        .map_err(|e| format!("show desktop notification: {e}"))
 }
 
 /// Runs `demi` with full process arguments; returns the exit code.
@@ -246,8 +242,11 @@ pub fn main(args: Vec<String>) -> i32 {
     if let Some(code) = internal(&args) {
         return code;
     }
-    let cli = Cli::parse_from(&args);
-    exit_code(Paths::from_env().and_then(|p| run(&p, cli.cmd)))
+    match Cli::parse_from(&args).cmd {
+        // The notification helper needs no paths or client.
+        Some(Cmd::Notify { summary, body }) => exit_code(notify(&summary, &body)),
+        cmd => exit_code(Paths::from_env().and_then(|p| run(&p, cmd))),
+    }
 }
 
 fn exit_code(result: Result<()>) -> i32 {
@@ -269,7 +268,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Daemon {
             action: Some(action),
         }) => daemon(paths, action),
-        Some(Cmd::Notify { .. }) => unreachable!("internal command dispatched before paths"),
+        Some(Cmd::Notify { summary, body }) => notify(&summary, &body),
         Some(Cmd::Attach {
             agent,
             force,
@@ -278,9 +277,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             let mut client = Client::connect(paths)?;
             let agent = resolve(&mut client, &agent)?;
             if release {
-                client
-                    .attach_release(&agent.id)
-                    .map_err(|error| error.to_string())?;
+                client.attach_release(&agent.id)?;
                 let now = resolve(&mut client, &agent.id.0)?;
                 outln!(
                     "{}: lease released; {}",

@@ -4,7 +4,7 @@ use crate::graphics::Gfx;
 use crate::highlight::highlight;
 use crate::selection::Row;
 use crate::theme;
-use crate::wrap::wrap_rows as wrap_line;
+use crate::wrap::wrap_rows;
 use pulldown_cmark::{CodeBlockKind, Event, Options as P, Parser, Tag, TagEnd};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -23,9 +23,9 @@ struct DemiStyle;
 impl StyleSheet for DemiStyle {
     fn heading(&self, level: u8) -> Style {
         if level == 1 {
-            Style::new().bold().underlined()
+            theme::STRONG.underlined()
         } else {
-            Style::new().bold()
+            theme::STRONG
         }
     }
     fn heading_marker(&self, _: u8) -> &str {
@@ -44,7 +44,7 @@ impl StyleSheet for DemiStyle {
         theme::TABLE_BORDER
     }
     fn table_header(&self) -> Style {
-        Style::new().bold()
+        theme::STRONG
     }
 }
 
@@ -129,13 +129,6 @@ fn owned(l: Line<'_>) -> Line<'static> {
     .style(l.style)
 }
 
-pub fn code_block(body: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
-    code_rows(body, lang, width)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
-}
-
 pub(crate) fn code_rows(body: &str, lang: &str, width: usize) -> Vec<Row> {
     // Code is hard-wrapped (no hanging indent) so copied text keeps its own indentation.
     highlight(body, lang)
@@ -151,10 +144,7 @@ fn mermaid(body: &str, width: usize, closed: bool, gfx: Option<&mut Gfx<'_>>) ->
         && closed
         && let Ok(png) = crate::mermaid::raster(body)
     {
-        return crate::graphics::place(png, width, gfx)
-            .into_iter()
-            .map(Row::image)
-            .collect();
+        return crate::graphics::place(png, width, gfx);
     }
     let r = crate::mermaid::render(body, width);
     match r {
@@ -163,7 +153,7 @@ fn mermaid(body: &str, width: usize, closed: bool, gfx: Option<&mut Gfx<'_>>) ->
             .map(|l| Row::from(Line::from(l.to_string())))
             .collect(),
         Err(e) => {
-            let mut v = wrap_line(
+            let mut v = wrap_rows(
                 Line::from(Span::styled(
                     format!("mermaid: {e}; showing source"),
                     theme::MUTED_ITALIC,
@@ -206,10 +196,7 @@ fn reference_definitions(parser: &Parser<'_>) -> String {
 
 /// Markdown as wrapped lines, drawing Mermaid as images when `gfx` is given.
 /// Text consisting of Demi envelopes renders as a heading over each Markdown body.
-pub(crate) fn markdown_gfx(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
-    if width == 0 {
-        return Vec::new();
-    }
+pub(crate) fn markdown_rows(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     let Some(envelopes) = crate::markup::envelopes(src) else {
         return document(src, width, gfx);
     };
@@ -218,7 +205,7 @@ pub(crate) fn markdown_gfx(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>
         if !out.is_empty() {
             out.push(Row::from(Line::default()));
         }
-        out.extend(wrap_line(e.heading(true), width));
+        out.extend(wrap_rows(e.heading(true), width));
         out.extend(document(&e.markdown(), width, gfx.as_deref_mut()));
     }
     out
@@ -261,7 +248,7 @@ fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> 
 
 /// A one-line summary of `src` for collapsed rows: the inline text of its first block
 /// with text (a table's header row, a code block's first line), with emphasis styles.
-/// Envelopes summarise as the first one's id-less heading and body. Unlike [`markdown_gfx`]
+/// Envelopes summarise as the first one's id-less heading and body. Unlike [`markdown_rows`]
 /// it still parses the whole text but never lays it out or highlights it.
 pub(crate) fn gist(src: &str) -> Line<'static> {
     let Some(envelopes) = crate::markup::envelopes(src) else {

@@ -34,6 +34,12 @@ impl Role {
     }
 }
 
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Where the harness keeps the session. Harness session files are the truth;
 /// Demi only records the reference and passes it on every launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,6 +118,12 @@ impl Lifecycle {
     }
 }
 
+impl std::fmt::Display for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Turn-level state, derived from harness events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +140,10 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// The `Status` event detail an adapter sends with `Idle` when the owner
+    /// interrupted the turn (an aborted settle, not a finished one).
+    pub const INTERRUPTED_DETAIL: &str = "interrupted";
+
     /// The stable snake_case status label used on the wire.
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -164,18 +180,13 @@ impl RunStatus {
         matches!(self, Self::Starting) || self.is_mid_turn()
     }
 
-    /// The status-level busy guard for manual compaction: mid-turn or error.
-    /// Unlike admission, error blocks compaction but starting does not.
-    /// Callers also check the codec and pending input.
-    pub const fn blocks_compaction(&self) -> bool {
-        self.is_mid_turn() || matches!(self, Self::Error)
-    }
-
-    /// The status-level park guard: only idle and starting may close stdin
-    /// without an interrupt. This includes error and rate-limited statuses,
-    /// even though rate-limited is settled for other purposes.
-    pub const fn needs_interrupt_before_park(&self) -> bool {
-        !matches!(self, Self::Idle | Self::Starting)
+    /// The agent is producing a turn: thinking, running a tool, compacting
+    /// or retrying. Unlike mid-turn, a question it is waiting on does not count.
+    pub const fn is_working(&self) -> bool {
+        matches!(
+            self,
+            Self::Thinking | Self::Tool | Self::Compacting | Self::Retrying
+        )
     }
 
     /// Idle or rate-limited, for new-turn and post-record settlement guards.
@@ -183,6 +194,12 @@ impl RunStatus {
     /// Codec, request and pending-prompt checks remain with the caller.
     pub const fn is_settled(&self) -> bool {
         matches!(self, Self::Idle | Self::RateLimited)
+    }
+}
+
+impl std::fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -194,10 +211,6 @@ pub struct ContextUsage {
     pub window: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<f32>,
-    /// Optional auto-compaction threshold in tokens. Current adapters do not
-    /// report it; retained so populated protocol payloads round-trip unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_compact_at: Option<u64>,
 }
 
 /// Cumulative token and cost totals for a session. Richer than ACP's
@@ -338,11 +351,6 @@ pub struct AgentRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     pub open_requests: u32,
-    /// Compatibility subagent count; demid currently reports zero.
-    /// Accept omission, but keep emitting zero for protocol-4 clients that
-    /// require the field. Demi-managed children are represented by `parentId`.
-    #[serde(default)]
-    pub subagents_running: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<LastActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

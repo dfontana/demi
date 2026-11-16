@@ -1,255 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DemiProtocol",
-  "description": "Root of the exported schema; one field per top-level wire type.",
+  "description": "Root of the exported schema: the bridge's notification union. Its\nmethods are under `x-daemon-methods`.",
   "type": "object",
   "properties": {
-    "hello": {
-      "$ref": "#/$defs/Hello"
-    },
-    "desktopEnvironment": {
-      "$ref": "#/$defs/DesktopEnvironment"
-    },
-    "notificationSettings": {
-      "$ref": "#/$defs/NotificationSettings"
-    },
-    "tuiPresenceParams": {
-      "$ref": "#/$defs/TuiPresenceParams"
-    },
-    "attachBeginParams": {
-      "$ref": "#/$defs/AttachBeginParams"
-    },
-    "attachEndParams": {
-      "$ref": "#/$defs/AttachEndParams"
-    },
-    "attachResult": {
-      "$ref": "#/$defs/AttachResult"
-    },
-    "attachStatus": {
-      "$ref": "#/$defs/AttachStatus"
-    },
-    "daemonInfo": {
-      "$ref": "#/$defs/DaemonInfo"
-    },
-    "spawnSpec": {
-      "$ref": "#/$defs/SpawnSpec"
-    },
-    "agentRow": {
-      "$ref": "#/$defs/AgentRow"
-    },
-    "eventEnvelope": {
-      "$ref": "#/$defs/EventEnvelope"
-    },
-    "transcriptEntry": {
-      "$ref": "#/$defs/TranscriptEntry"
-    },
-    "interactionRequest": {
-      "$ref": "#/$defs/InteractionRequest"
-    },
-    "interactionResponse": {
-      "$ref": "#/$defs/InteractionResponse"
-    },
-    "routedRequest": {
-      "$ref": "#/$defs/RoutedRequest"
-    },
-    "requestsClaim": {
-      "$ref": "#/$defs/RequestsClaim"
-    },
-    "requestsAckParams": {
-      "$ref": "#/$defs/RequestsAckParams"
-    },
-    "rpcRequest": {
-      "$ref": "#/$defs/RpcRequest"
-    },
-    "rpcResponse": {
-      "$ref": "#/$defs/RpcResponse"
-    },
     "notification": {
       "$ref": "#/$defs/Notification"
-    },
-    "idParams": {
-      "$ref": "#/$defs/IdParams"
-    },
-    "sendParams": {
-      "$ref": "#/$defs/SendParams"
-    },
-    "disposition": {
-      "$ref": "#/$defs/Disposition"
-    },
-    "stopParams": {
-      "$ref": "#/$defs/StopParams"
-    },
-    "respondParams": {
-      "$ref": "#/$defs/RespondParams"
-    },
-    "subscribeParams": {
-      "$ref": "#/$defs/SubscribeParams"
-    },
-    "spawnResult": {
-      "$ref": "#/$defs/SpawnResult"
-    },
-    "interruptResult": {
-      "$ref": "#/$defs/InterruptResult"
-    },
-    "transcriptResult": {
-      "$ref": "#/$defs/TranscriptResult"
-    },
-    "transcriptParams": {
-      "$ref": "#/$defs/TranscriptParams"
-    },
-    "transcriptPage": {
-      "$ref": "#/$defs/TranscriptPage"
-    },
-    "removeParams": {
-      "$ref": "#/$defs/RemoveParams"
-    },
-    "removeResult": {
-      "$ref": "#/$defs/RemoveResult"
-    },
-    "agentDetail": {
-      "$ref": "#/$defs/AgentDetail"
-    },
-    "daemonStatus": {
-      "$ref": "#/$defs/DaemonStatus"
-    },
-    "workspaceParams": {
-      "$ref": "#/$defs/WorkspaceParams"
-    },
-    "forgetWorkspaceParams": {
-      "$ref": "#/$defs/ForgetWorkspaceParams"
-    },
-    "requestsListParams": {
-      "$ref": "#/$defs/RequestsListParams"
-    },
-    "waitParams": {
-      "$ref": "#/$defs/WaitParams"
-    },
-    "waitResult": {
-      "$ref": "#/$defs/WaitResult"
-    },
-    "resultParams": {
-      "$ref": "#/$defs/ResultParams"
-    },
-    "agentResult": {
-      "$ref": "#/$defs/AgentResult"
-    },
-    "delivery": {
-      "$ref": "#/$defs/Delivery"
-    },
-    "deliveriesClaim": {
-      "$ref": "#/$defs/DeliveriesClaim"
-    },
-    "deliveryAckParams": {
-      "$ref": "#/$defs/DeliveryAckParams"
-    },
-    "mcpCatalogParams": {
-      "$ref": "#/$defs/McpCatalogParams"
-    },
-    "mcpCatalogEntry": {
-      "$ref": "#/$defs/McpCatalogEntry"
-    },
-    "agentCommand": {
-      "$ref": "#/$defs/AgentCommand"
-    },
-    "commandAction": {
-      "$ref": "#/$defs/CommandAction"
-    },
-    "agentControl": {
-      "$ref": "#/$defs/AgentControl"
-    },
-    "agentControlParams": {
-      "$ref": "#/$defs/AgentControlParams"
-    },
-    "agentControlResult": {
-      "$ref": "#/$defs/AgentControlResult"
-    },
-    "sessionStats": {
-      "$ref": "#/$defs/SessionStats"
-    },
-    "sessionTokens": {
-      "$ref": "#/$defs/SessionTokens"
-    },
-    "sessionContext": {
-      "$ref": "#/$defs/SessionContext"
-    },
-    "compactParams": {
-      "$ref": "#/$defs/CompactParams"
-    },
-    "compactResult": {
-      "$ref": "#/$defs/CompactResult"
-    },
-    "configureParams": {
-      "$ref": "#/$defs/ConfigureParams"
-    },
-    "configureResult": {
-      "$ref": "#/$defs/ConfigureResult"
-    },
-    "modelsResult": {
-      "$ref": "#/$defs/ModelsResult"
     }
   },
   "required": [
-    "hello",
-    "desktopEnvironment",
-    "notificationSettings",
-    "tuiPresenceParams",
-    "attachBeginParams",
-    "attachEndParams",
-    "attachResult",
-    "attachStatus",
-    "daemonInfo",
-    "spawnSpec",
-    "agentRow",
-    "eventEnvelope",
-    "transcriptEntry",
-    "interactionRequest",
-    "interactionResponse",
-    "routedRequest",
-    "requestsClaim",
-    "requestsAckParams",
-    "rpcRequest",
-    "rpcResponse",
-    "notification",
-    "idParams",
-    "sendParams",
-    "disposition",
-    "stopParams",
-    "respondParams",
-    "subscribeParams",
-    "spawnResult",
-    "interruptResult",
-    "transcriptResult",
-    "transcriptParams",
-    "transcriptPage",
-    "removeParams",
-    "removeResult",
-    "agentDetail",
-    "daemonStatus",
-    "workspaceParams",
-    "forgetWorkspaceParams",
-    "requestsListParams",
-    "waitParams",
-    "waitResult",
-    "resultParams",
-    "agentResult",
-    "delivery",
-    "deliveriesClaim",
-    "deliveryAckParams",
-    "mcpCatalogParams",
-    "mcpCatalogEntry",
-    "agentCommand",
-    "commandAction",
-    "agentControl",
-    "agentControlParams",
-    "agentControlResult",
-    "sessionStats",
-    "sessionTokens",
-    "sessionContext",
-    "compactParams",
-    "compactResult",
-    "configureParams",
-    "configureResult",
-    "modelsResult"
+    "notification"
   ],
   "x-daemon-methods": {
     "hello": {
@@ -259,51 +19,6 @@
       },
       "result": {
         "$ref": "#/$defs/DaemonInfo"
-      }
-    },
-    "tui.presence": {
-      "constant": "TUI_PRESENCE",
-      "params": {
-        "$ref": "#/$defs/TuiPresenceParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "daemon.status": {
-      "constant": "DAEMON_STATUS",
-      "params": {
-        "$ref": "#/$defs/Empty"
-      },
-      "result": {
-        "$ref": "#/$defs/DaemonStatus"
-      }
-    },
-    "daemon.shutdown": {
-      "constant": "DAEMON_SHUTDOWN",
-      "params": {
-        "$ref": "#/$defs/Empty"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "director.ensure": {
-      "constant": "DIRECTOR_ENSURE",
-      "params": {
-        "$ref": "#/$defs/Empty"
-      },
-      "result": {
-        "$ref": "#/$defs/SpawnResult"
-      }
-    },
-    "director.new": {
-      "constant": "DIRECTOR_NEW",
-      "params": {
-        "$ref": "#/$defs/Empty"
-      },
-      "result": {
-        "$ref": "#/$defs/SpawnResult"
       }
     },
     "agents.list": {
@@ -325,6 +40,15 @@
       },
       "result": {
         "$ref": "#/$defs/AgentDetail"
+      }
+    },
+    "agents.resolve": {
+      "constant": "AGENTS_RESOLVE",
+      "params": {
+        "$ref": "#/$defs/ResolveParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AgentRow"
       }
     },
     "agents.spawn": {
@@ -370,72 +94,6 @@
         "$ref": "#/$defs/WaitResult"
       }
     },
-    "agents.commands": {
-      "constant": "AGENTS_COMMANDS",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/AgentCommand"
-        }
-      }
-    },
-    "agents.compact": {
-      "constant": "AGENTS_COMPACT",
-      "params": {
-        "$ref": "#/$defs/CompactParams"
-      },
-      "result": {
-        "$ref": "#/$defs/CompactResult"
-      }
-    },
-    "agents.configure": {
-      "constant": "AGENTS_CONFIGURE",
-      "params": {
-        "$ref": "#/$defs/ConfigureParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ConfigureResult"
-      }
-    },
-    "agents.models": {
-      "constant": "AGENTS_MODELS",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ModelsResult"
-      }
-    },
-    "agents.control": {
-      "constant": "AGENTS_CONTROL",
-      "params": {
-        "$ref": "#/$defs/AgentControlParams"
-      },
-      "result": {
-        "$ref": "#/$defs/AgentControlResult"
-      }
-    },
-    "agents.interrupt": {
-      "constant": "AGENTS_INTERRUPT",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "$ref": "#/$defs/InterruptResult"
-      }
-    },
-    "agents.dequeue": {
-      "constant": "AGENTS_DEQUEUE",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "$ref": "#/$defs/InterruptResult"
-      }
-    },
     "agents.stop": {
       "constant": "AGENTS_STOP",
       "params": {
@@ -452,94 +110,6 @@
       },
       "result": {
         "$ref": "#/$defs/RemoveResult"
-      }
-    },
-    "agents.resume": {
-      "constant": "AGENTS_RESUME",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workspaces.diff": {
-      "constant": "WORKSPACES_DIFF",
-      "params": {
-        "$ref": "#/$defs/WorkspaceParams"
-      },
-      "result": {
-        "type": "string"
-      }
-    },
-    "workspaces.forget": {
-      "constant": "WORKSPACES_FORGET",
-      "params": {
-        "$ref": "#/$defs/ForgetWorkspaceParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ForgetWorkspaceResult"
-      }
-    },
-    "attach.begin": {
-      "constant": "ATTACH_BEGIN",
-      "params": {
-        "$ref": "#/$defs/AttachBeginParams"
-      },
-      "result": {
-        "$ref": "#/$defs/AttachResult"
-      }
-    },
-    "attach.end": {
-      "constant": "ATTACH_END",
-      "params": {
-        "$ref": "#/$defs/AttachEndParams"
-      },
-      "result": {
-        "$ref": "#/$defs/AttachStatus"
-      }
-    },
-    "attach.release": {
-      "constant": "ATTACH_RELEASE",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "$ref": "#/$defs/AttachStatus"
-      }
-    },
-    "attach.status": {
-      "constant": "ATTACH_STATUS",
-      "params": {
-        "$ref": "#/$defs/IdParams"
-      },
-      "result": {
-        "anyOf": [
-          {
-            "$ref": "#/$defs/AttachStatus"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      }
-    },
-    "transcript.get": {
-      "constant": "TRANSCRIPT_GET",
-      "params": {
-        "$ref": "#/$defs/TranscriptParams"
-      },
-      "result": {
-        "$ref": "#/$defs/TranscriptPage"
-      }
-    },
-    "events.subscribe": {
-      "constant": "EVENTS_SUBSCRIBE",
-      "params": {
-        "$ref": "#/$defs/SubscribeParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
       }
     },
     "requests.list": {
@@ -580,79 +150,58 @@
       "result": {
         "$ref": "#/$defs/Empty"
       }
-    },
-    "mcp.catalog": {
-      "constant": "MCP_CATALOG",
-      "params": {
-        "$ref": "#/$defs/McpCatalogParams"
-      },
-      "result": {
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/McpCatalogEntry"
-        }
-      }
     }
   },
   "$defs": {
-    "Hello": {
-      "description": "The first call on every connection.",
-      "type": "object",
-      "properties": {
-        "client": {
-          "$ref": "#/$defs/ClientKind"
-        },
-        "protocolVersion": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "agentId": {
-          "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,\nor an inherited `demi` CLI so demid can attribute calls.\nAbsent for human clients without a Demi agent environment.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "desktopEnvironment": {
-          "description": "Desktop-session variables from a TUI only. Demid captures the first\nTUI hello and uses them only for notification delivery.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DesktopEnvironment"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "client",
-        "protocolVersion"
-      ]
-    },
-    "ClientKind": {
+    "Notification": {
+      "description": "Server push after `events.subscribe`, or claims for a bridge.",
       "oneOf": [
         {
-          "type": "string",
-          "enum": [
-            "tui",
-            "cli"
+          "description": "The subscriber fell too far behind and this subscription ended:\nsubscribe again `since` the last cursor seen.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "lagged"
+            }
+          },
+          "required": [
+            "method"
           ]
         },
         {
-          "description": "`demi-bridge` inside a Pi process Demi launched (M2-03).",
-          "type": "string",
-          "const": "bridge"
+          "description": "Results for the bridge's own agent (M2-05), pushed only on a\nconnection whose `hello` was `bridge` with that `agentId`. The bridge\ninjects them into its Pi session, then calls `deliveries.ack`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "deliveries.claim"
+            },
+            "params": {
+              "$ref": "#/$defs/DeliveriesClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
         },
         {
-          "description": "`demi mcp` serving a Claude director (M4).",
-          "type": "string",
-          "const": "mcp"
+          "description": "Open descendant requests for an attached parent's bridge (M2-07).\nThe bridge acknowledges only after Pi processes the custom message.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "requests.claim"
+            },
+            "params": {
+              "$ref": "#/$defs/RequestsClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
         }
       ]
     },
@@ -660,1581 +209,11 @@
       "description": "A ULID assigned by demid; stable for the agent's whole life.",
       "type": "string"
     },
-    "DesktopEnvironment": {
-      "description": "Environment needed by the cross-Unix desktop notification API.\nValues are transient and are never written to logs or the registry.",
-      "type": "object",
-      "properties": {
-        "dbusSessionBusAddress": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "display": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "waylandDisplay": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "xdgRuntimeDir": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      }
-    },
-    "NotificationSettings": {
-      "description": "Notification channels controlled by `[notify]`.",
-      "type": "object",
-      "properties": {
-        "desktop": {
-          "type": "boolean",
-          "default": true
-        },
-        "bell": {
-          "type": "boolean",
-          "default": true
-        }
-      },
-      "additionalProperties": false
-    },
-    "TuiPresenceParams": {
-      "description": "Focus/visibility telemetry for the connected TUI. This is ephemeral and\nscoped to its RPC connection; disconnect removes the report.",
-      "type": "object",
-      "properties": {
-        "visible": {
-          "type": "boolean"
-        },
-        "focusedAgentId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "visible"
-      ]
-    },
-    "AttachBeginParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "force": {
-          "description": "Interrupt the current turn (including open dialogs). Otherwise wait.",
-          "type": "boolean",
-          "default": false
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "AttachEndParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "leaseId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "leaseId"
-      ]
-    },
-    "AttachResult": {
-      "description": "Execute this command with inherited terminal stdio, after suspending the UI.\nApply `env`, and explicitly remove EVERY key in `unsetEnv`.",
-      "type": "object",
-      "properties": {
-        "leaseId": {
-          "type": "string"
-        },
-        "argv": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "env": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "unsetEnv": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "zmxSession": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "leaseId",
-        "argv",
-        "cwd",
-        "env",
-        "unsetEnv",
-        "zmxSession"
-      ]
-    },
-    "AttachStatus": {
-      "type": "object",
-      "properties": {
-        "leaseId": {
-          "type": "string"
-        },
-        "state": {
-          "$ref": "#/$defs/LeaseState"
-        },
-        "zmxSession": {
-          "type": "string"
-        },
-        "startedAt": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "notice": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "leaseId",
-        "state",
-        "zmxSession",
-        "startedAt"
-      ]
-    },
-    "LeaseState": {
-      "type": "string",
-      "enum": [
-        "releasing",
-        "attached",
-        "resuming",
-        "completed",
-        "failed"
-      ]
-    },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
-    },
-    "DaemonInfo": {
-      "type": "object",
-      "properties": {
-        "daemonVersion": {
-          "type": "string"
-        },
-        "protocolVersion": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "capabilities": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
-        "notificationSettings": {
-          "$ref": "#/$defs/NotificationSettings",
-          "default": {
-            "desktop": true,
-            "bell": true
-          }
-        }
-      },
-      "required": [
-        "daemonVersion",
-        "protocolVersion"
-      ]
-    },
-    "SpawnSpec": {
-      "type": "object",
-      "properties": {
-        "task": {
-          "description": "`None` starts an idle agent (e.g. the director).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "role": {
-          "$ref": "#/$defs/Role"
-        },
-        "parentId": {
-          "description": "Filled by demid from the caller's `hello` identity; request fields cannot override it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "origin": {
-          "description": "Source of the initial task, derived by demid from the caller identity.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Origin"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "harness": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/HarnessId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tools": {
-          "description": "Optional Pi `--tools` selection.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "workspace": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WorkspaceReq"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "mcp": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/McpSel"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "env": {
-          "description": "Non-secret extra environment.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "limits": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Limits"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "noQueue": {
-          "description": "Refuse dispatch instead of queueing when capacity is unavailable.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "role",
-        "cwd"
-      ]
-    },
-    "Role": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "worker"
-          ]
-        },
-        {
-          "description": "The single global director (owner, default D).",
-          "type": "string",
-          "const": "director"
-        }
-      ]
-    },
-    "Origin": {
-      "description": "Who sent a user message.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "human",
-            "director"
-          ]
-        },
-        {
-          "description": "A Demi-managed worker agent.",
-          "type": "string",
-          "const": "agent"
-        },
-        {
-          "description": "Demi itself, e.g. the resume message.",
-          "type": "string",
-          "const": "demi"
-        },
-        {
-          "description": "A turn the harness started on its own (Claude background-task completion).",
-          "type": "string",
-          "const": "harness"
-        }
-      ]
-    },
-    "HarnessId": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "pi",
-            "claude"
-          ]
-        },
-        {
-          "description": "An ACP agent, by its configured name (later milestone).",
-          "type": "object",
-          "properties": {
-            "acp": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "acp"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "WorkspaceReq": {
-      "oneOf": [
-        {
-          "description": "A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested.",
-          "type": "object",
-          "properties": {
-            "base": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "kind": {
-              "type": "string",
-              "const": "isolated"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
-        {
-          "description": "Run in the existing checkout (read-only work, default H).",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "shared"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "workspace_id": {
-              "$ref": "#/$defs/WorkspaceId"
-            },
-            "kind": {
-              "type": "string",
-              "const": "join"
-            }
-          },
-          "required": [
-            "kind",
-            "workspace_id"
-          ]
-        }
-      ]
-    },
-    "WorkspaceId": {
-      "description": "A workspace row id.",
-      "type": "string"
-    },
-    "McpSel": {
-      "description": "MCP server selection (DESIGN §10). Resolution: dispatch, then the\ncaller's selection, then config, then `Inherit` (owner, default J).",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "names"
-            },
-            "names": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "names"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "inherit"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "none"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        }
-      ]
-    },
-    "Limits": {
-      "type": "object",
-      "properties": {
-        "maxTurns": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
-        },
-        "budgetUsd": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        }
-      }
-    },
-    "AgentRow": {
-      "description": "One row of the agent tree.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "name": {
-          "type": "string"
-        },
-        "role": {
-          "$ref": "#/$defs/Role"
-        },
-        "parentId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "depth": {
-          "type": "integer",
-          "format": "uint8",
-          "minimum": 0,
-          "maximum": 255
-        },
-        "harness": {
-          "$ref": "#/$defs/HarnessId"
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "description": "Thinking level the next launch passes (dispatch, or the last accepted configure).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "workspaceId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WorkspaceId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "lifecycle": {
-          "$ref": "#/$defs/Lifecycle"
-        },
-        "status": {
-          "$ref": "#/$defs/RunStatus"
-        },
-        "usage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UsageSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "openRequests": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "subagentsRunning": {
-          "description": "Compatibility subagent count; demid currently reports zero.\nAccept omission, but keep emitting zero for protocol-4 clients that\nrequire the field. Demi-managed children are represented by `parentId`.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "default": 0
-        },
-        "lastActivity": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/LastActivity"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "diffstat": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Diffstat"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "jjWorkspace": {
-          "description": "The jj workspace name of the agent's Demi workspace (`demi-scout`).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "workspaceStale": {
-          "description": "The workspace's working copy is stale: its commit was rewritten from\nanother workspace. Demi updates it before the agent's next turn.",
-          "type": "boolean"
-        },
-        "workspaceNotice": {
-          "description": "What the last stale update did, e.g. the commit that kept unsaved\nedits; cleared at the next check.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "extensionStatus": {
-          "description": "The live harness's extension status entries (Pi `setStatus`), by key.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "widgets": {
-          "description": "The live harness's extension widgets (Pi `setWidget`), by key.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ExtensionWidget"
-          }
-        },
-        "queued": {
-          "description": "Messages waiting in the live harness's queue, in run order; each text\nis a preview (first line, capped), not the full message.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/QueuedMessage"
-          }
-        },
-        "held": {
-          "description": "Messages a stop took out of the capacity queue that senders were told\nare queued: Demi delivers them with the agent's next send or resume.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "role",
-        "depth",
-        "harness",
-        "cwd",
-        "lifecycle",
-        "status",
-        "openRequests"
-      ]
-    },
-    "Lifecycle": {
-      "description": "Process-level state, owned by demid.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "queued"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "starting"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "running"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "description": "The harness process exited to free memory; the next send relaunches it.\n`auto` records why an idle worker was parked; absent for manual parks.",
-          "type": "object",
-          "properties": {
-            "auto": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/AutoPark"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "state": {
-              "type": "string",
-              "const": "parked"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "stopped"
-            }
-          },
-          "$ref": "#/$defs/StopReason",
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "description": "The owner holds the attach lease; demid does not hold the session.",
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "attached"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "exited"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "description": "The harness crashed (non-zero exit or signal) or its shim died;\nresumes only on request, never automatically. `reason` gives the exit\ncode or signal and the tail of the harness's stderr.",
-          "type": "object",
-          "properties": {
-            "reason": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "state": {
-              "type": "string",
-              "const": "interrupted"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "message": {
-              "type": "string"
-            },
-            "state": {
-              "type": "string",
-              "const": "failed"
-            }
-          },
-          "required": [
-            "state",
-            "message"
-          ]
-        }
-      ]
-    },
-    "AutoPark": {
-      "description": "Persisted reason and timestamp for an automatic idle park.",
-      "type": "object",
-      "properties": {
-        "idleMinutes": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "at": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "required": [
-        "idleMinutes",
-        "at"
-      ]
-    },
-    "StopReason": {
-      "description": "Why an agent was stopped (not parked for memory, not crashed).",
-      "oneOf": [
-        {
-          "description": "Owner decision: rate-limited agents stop; they are never queued or switched.",
-          "type": "object",
-          "properties": {
-            "resetsAt": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Timestamp"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "reason": {
-              "type": "string",
-              "const": "rate_limited"
-            }
-          },
-          "required": [
-            "reason"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "reason": {
-              "type": "string",
-              "const": "user"
-            }
-          },
-          "required": [
-            "reason"
-          ]
-        }
-      ]
-    },
-    "RunStatus": {
-      "description": "Turn-level state, derived from harness events.",
-      "type": "string",
-      "enum": [
-        "starting",
-        "idle",
-        "thinking",
-        "tool",
-        "waiting_input",
-        "compacting",
-        "retrying",
-        "rate_limited",
-        "error"
-      ]
-    },
-    "UsageSnapshot": {
-      "description": "Cumulative token and cost totals for a session. Richer than ACP's\n`UsageUpdate`, which has no cache counters.",
-      "type": "object",
-      "properties": {
-        "input": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "output": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "cacheRead": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "cacheWrite": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "costUsd": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        },
-        "context": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ContextUsage"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "at": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "required": [
-        "input",
-        "output",
-        "cacheRead",
-        "cacheWrite",
-        "at"
-      ]
-    },
-    "ContextUsage": {
-      "type": "object",
-      "properties": {
-        "used": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "window": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "percent": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "float"
-        },
-        "autoCompactAt": {
-          "description": "Optional auto-compaction threshold in tokens. Current adapters do not\nreport it; retained so populated protocol payloads round-trip unchanged.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "window"
-      ]
-    },
-    "LastActivity": {
-      "type": "object",
-      "properties": {
-        "at": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "summary": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "at",
-        "summary"
-      ]
-    },
-    "Diffstat": {
-      "type": "object",
-      "properties": {
-        "files": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "added": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "removed": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "files",
-        "added",
-        "removed"
-      ]
-    },
-    "ExtensionWidget": {
-      "type": "object",
-      "properties": {
-        "key": {
-          "type": "string"
-        },
-        "lines": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "placement": {
-          "$ref": "#/$defs/WidgetPlacement"
-        }
-      },
-      "required": [
-        "key",
-        "lines",
-        "placement"
-      ]
-    },
-    "WidgetPlacement": {
-      "description": "Where an extension widget sits relative to the input.",
-      "type": "string",
-      "enum": [
-        "above_editor",
-        "below_editor"
-      ]
-    },
-    "QueuedMessage": {
-      "description": "A message waiting in the harness's queue for the running turn.",
-      "type": "object",
-      "properties": {
-        "text": {
-          "type": "string"
-        },
-        "followUp": {
-          "description": "Runs after the whole task (Pi follow-up) rather than after the\ncurrent response (steering).",
-          "type": "boolean"
-        },
-        "origin": {
-          "description": "Who queued it, when Demi sent it; Demi's own pushes never return to\nthe owner's draft.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Origin"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "text",
-        "followUp"
-      ]
-    },
-    "EventEnvelope": {
-      "description": "An event as delivered to clients.",
-      "type": "object",
-      "properties": {
-        "agentId": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "cursor": {
-          "$ref": "#/$defs/Cursor"
-        },
-        "at": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "event": {
-          "$ref": "#/$defs/AgentEvent"
-        }
-      },
-      "required": [
-        "agentId",
-        "cursor",
-        "at",
-        "event"
-      ]
-    },
-    "Cursor": {
-      "description": "Position of an event in an agent's history: launch number, the shim log\nrecord within that launch, then the event's index among those the record\ndecoded to (one record can yield several events). Replay is\nat-least-once; consumers dedupe by cursor.",
-      "type": "object",
-      "properties": {
-        "launch": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "seq": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "idx": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "launch",
-        "seq",
-        "idx"
-      ]
-    },
-    "AgentEvent": {
-      "description": "One normalized event from an agent. Content is ACP; the rest is state ACP\nhas no stable type for.",
-      "oneOf": [
-        {
-          "description": "Message and thought chunks, tool calls, plans, commands, notices,\ncompaction and ACP usage.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "update"
-            },
-            "data": {
-              "$ref": "#/$defs/SessionUpdate"
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "status"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "status": {
-                  "$ref": "#/$defs/RunStatus"
-                },
-                "detail": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "status"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "usage"
-            },
-            "data": {
-              "$ref": "#/$defs/UsageSnapshot"
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "description": "A Pi `setWidget` block; `None` clears it.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "widget"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "key": {
-                  "type": "string"
-                },
-                "lines": {
-                  "type": [
-                    "array",
-                    "null"
-                  ],
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "placement": {
-                  "$ref": "#/$defs/WidgetPlacement",
-                  "default": "above_editor"
-                }
-              },
-              "required": [
-                "key"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "description": "A Pi `setStatus` entry; `None` clears it.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "status_line"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "key": {
-                  "type": "string"
-                },
-                "text": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "key"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "description": "The harness's whole pending queue after a change (Pi `queue_update`).",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "queue"
-            },
-            "data": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/QueuedMessage"
-              }
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "interaction_open"
-            },
-            "data": {
-              "$ref": "#/$defs/InteractionRequest"
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "interaction_close"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "request_id": {
-                  "$ref": "#/$defs/RequestId"
-                },
-                "outcome": {
-                  "$ref": "#/$defs/CloseOutcome"
-                }
-              },
-              "required": [
-                "request_id",
-                "outcome"
-              ]
-            }
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        },
-        {
-          "description": "The display transcript was extended from a harness snapshot at this\npoint, not by updates: fetch `transcript.get` again.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "hydrated"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "An undecodable or unknown harness record, kept for the debug pane.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "raw"
-            },
-            "data": true
-          },
-          "required": [
-            "type",
-            "data"
-          ]
-        }
-      ]
-    },
-    "SessionUpdate": {
-      "description": "Different types of updates that can be sent during session processing.\n\nThese updates provide real-time feedback about the agent's progress.\n\nSee protocol docs: [Agent Reports Output](https://agentclientprotocol.com/protocol/prompt-turn#3-agent-reports-output)",
-      "oneOf": [
-        {
-          "description": "A chunk of the user's message being streamed.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "user_message_chunk"
-            }
-          },
-          "$ref": "#/$defs/ContentChunk",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "A chunk of the agent's response being streamed.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "agent_message_chunk"
-            }
-          },
-          "$ref": "#/$defs/ContentChunk",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "A chunk of the agent's internal reasoning being streamed.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "agent_thought_chunk"
-            }
-          },
-          "$ref": "#/$defs/ContentChunk",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Notification that a new tool call has been initiated.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "tool_call"
-            }
-          },
-          "$ref": "#/$defs/ToolCall",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Update on the status or results of a tool call.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "tool_call_update"
-            }
-          },
-          "$ref": "#/$defs/ToolCallUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "The agent's execution plan for complex tasks.\nSee protocol docs: [Agent Plan](https://agentclientprotocol.com/protocol/agent-plan)",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "plan"
-            }
-          },
-          "$ref": "#/$defs/Plan",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Available commands are ready or have changed",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "available_commands_update"
-            }
-          },
-          "$ref": "#/$defs/AvailableCommandsUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "The current mode of the session has changed\n\nSee protocol docs: [Session Modes](https://agentclientprotocol.com/protocol/session-modes)",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "current_mode_update"
-            }
-          },
-          "$ref": "#/$defs/CurrentModeUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Session configuration options have been updated.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "config_option_update"
-            }
-          },
-          "$ref": "#/$defs/ConfigOptionUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Session metadata has been updated (title, timestamps, custom metadata)",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "session_info_update"
-            }
-          },
-          "$ref": "#/$defs/SessionInfoUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Context window and cost update for the session.",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "usage_update"
-            }
-          },
-          "$ref": "#/$defs/UsageUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "Information for the user that is not part of session history.\n\nAgents MUST only send this update when the Client advertised\n[`ClientSessionCapabilities::notices`].",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "notice"
-            }
-          },
-          "$ref": "#/$defs/Notice",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "A context compaction has been created or updated.\n\nAgents MUST only send this update when the Client advertised\n[`ClientSessionCapabilities::compaction`].",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "compaction_update"
-            }
-          },
-          "$ref": "#/$defs/CompactionUpdate",
-          "required": [
-            "sessionUpdate"
-          ]
-        },
-        {
-          "description": "A content block appended to a context compaction's retained summary.\n\nAgents MUST only send this update when the Client advertised\n[`ClientSessionCapabilities::compaction`].",
-          "type": "object",
-          "properties": {
-            "sessionUpdate": {
-              "type": "string",
-              "const": "compaction_summary_chunk"
-            }
-          },
-          "$ref": "#/$defs/CompactionSummaryChunk",
-          "required": [
-            "sessionUpdate"
-          ]
-        }
-      ],
-      "discriminator": {
-        "propertyName": "sessionUpdate"
-      }
     },
     "ContentBlock": {
       "description": "Content blocks represent displayable information in the Agent Client Protocol.\n\nThey provide a structured way to handle various types of user-facing content—whether\nit's text from language models, images for analysis, or embedded resources for context.\n\nContent blocks appear in:\n- User prompts sent via `session/prompt`\n- Language model output streamed through `session/update` notifications\n- Progress updates and results from tool calls\n\nThis structure is compatible with the Model Context Protocol (MCP), enabling\nagents to seamlessly forward content from MCP tool outputs without transformation.\n\nSee protocol docs: [Content](https://agentclientprotocol.com/protocol/content)",
@@ -2325,7 +304,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/Role2"
+            "$ref": "#/$defs/Role"
           },
           "x-deserialize-default-on-error": true,
           "x-deserialize-skip-invalid-items": true
@@ -2358,7 +337,7 @@
         }
       }
     },
-    "Role2": {
+    "Role": {
       "description": "The sender or recipient of messages and data in a conversation.",
       "oneOf": [
         {
@@ -2682,44 +661,6 @@
         "resource"
       ]
     },
-    "MessageId": {
-      "description": "Unique identifier for a message within a session.",
-      "type": "string"
-    },
-    "ContentChunk": {
-      "description": "A streamed item of content",
-      "type": "object",
-      "properties": {
-        "content": {
-          "description": "A single item of content",
-          "$ref": "#/$defs/ContentBlock"
-        },
-        "messageId": {
-          "description": "A unique identifier for the message this chunk belongs to.\n\nAll chunks belonging to the same message share the same `messageId`.\nA change in `messageId` indicates a new message has started.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MessageId"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "content"
-      ]
-    },
     "ToolCallId": {
       "description": "Unique identifier for a tool call within a session.",
       "type": "string"
@@ -2969,77 +910,6 @@
         "path"
       ]
     },
-    "ToolCall": {
-      "description": "Represents a tool call that the language model has requested.\n\nTool calls are actions that the agent executes on behalf of the language model,\nsuch as reading files, executing code, or fetching data from external sources.\n\nSee protocol docs: [Tool Calls](https://agentclientprotocol.com/protocol/tool-calls)",
-      "type": "object",
-      "properties": {
-        "toolCallId": {
-          "description": "Unique identifier for this tool call within the session.",
-          "$ref": "#/$defs/ToolCallId"
-        },
-        "title": {
-          "description": "Human-readable title describing what the tool is doing.",
-          "type": "string"
-        },
-        "name": {
-          "description": "Programmatic name of the tool being invoked.\n\nThis field is optional. Omitting it or sending `null` both mean that no\ntool name is available.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "kind": {
-          "description": "The category of tool being invoked.\nHelps clients choose appropriate icons and UI treatment.",
-          "$ref": "#/$defs/ToolKind",
-          "x-deserialize-default-on-error": true
-        },
-        "status": {
-          "description": "Current execution status of the tool call.",
-          "$ref": "#/$defs/ToolCallStatus",
-          "x-deserialize-default-on-error": true
-        },
-        "content": {
-          "description": "Content produced by the tool call.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ToolCallContent"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "locations": {
-          "description": "File locations affected by this tool call.\nEnables \"follow-along\" features in clients.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ToolCallLocation"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "rawInput": {
-          "description": "Raw input parameters sent to the tool.",
-          "x-deserialize-default-on-error": true
-        },
-        "rawOutput": {
-          "description": "Raw output returned by the tool.",
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "toolCallId",
-        "title"
-      ]
-    },
     "ToolCallUpdate": {
       "description": "An update to an existing tool call.\n\nUsed to report progress and results as tools execute. All fields except\nthe tool call ID are optional - only changed fields need to be included.\n\nSee protocol docs: [Updating](https://agentclientprotocol.com/protocol/tool-calls#updating)",
       "type": "object",
@@ -3134,765 +1004,169 @@
         "toolCallId"
       ]
     },
-    "PlanEntry": {
-      "description": "A single entry in the execution plan.\n\nRepresents a task or goal that the assistant intends to accomplish\nas part of fulfilling the user's request.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/agent-plan#plan-entries)",
+    "RunStatus": {
+      "description": "Turn-level state, derived from harness events.",
+      "type": "string",
+      "enum": [
+        "starting",
+        "idle",
+        "thinking",
+        "tool",
+        "waiting_input",
+        "compacting",
+        "retrying",
+        "rate_limited",
+        "error"
+      ]
+    },
+    "UsageSnapshot": {
+      "description": "Cumulative token and cost totals for a session. Richer than ACP's\n`UsageUpdate`, which has no cache counters.",
       "type": "object",
       "properties": {
-        "content": {
-          "description": "Human-readable description of what this task aims to accomplish.",
-          "type": "string"
-        },
-        "priority": {
-          "description": "The relative importance of this task.\nUsed to indicate which tasks are most critical to the overall goal.",
-          "$ref": "#/$defs/PlanEntryPriority"
-        },
-        "status": {
-          "description": "Current execution status of this task.",
-          "$ref": "#/$defs/PlanEntryStatus"
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "content",
-        "priority",
-        "status"
-      ]
-    },
-    "PlanEntryPriority": {
-      "description": "Priority levels for plan entries.\n\nUsed to indicate the relative importance or urgency of different\ntasks in the execution plan.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/agent-plan#plan-entries)",
-      "oneOf": [
-        {
-          "description": "High priority task - critical to the overall goal.",
-          "type": "string",
-          "const": "high"
-        },
-        {
-          "description": "Medium priority task - important but not critical.",
-          "type": "string",
-          "const": "medium"
-        },
-        {
-          "description": "Low priority task - nice to have but not essential.",
-          "type": "string",
-          "const": "low"
-        }
-      ]
-    },
-    "PlanEntryStatus": {
-      "description": "Status of a plan entry in the execution flow.\n\nTracks the lifecycle of each task from planning through completion.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/agent-plan#plan-entries)",
-      "oneOf": [
-        {
-          "description": "The task has not started yet.",
-          "type": "string",
-          "const": "pending"
-        },
-        {
-          "description": "The task is currently being worked on.",
-          "type": "string",
-          "const": "in_progress"
-        },
-        {
-          "description": "The task has been successfully completed.",
-          "type": "string",
-          "const": "completed"
-        }
-      ]
-    },
-    "Plan": {
-      "description": "An execution plan for accomplishing complex tasks.\n\nPlans consist of multiple entries representing individual tasks or goals.\nAgents report plans to clients to provide visibility into their execution strategy.\nPlans can evolve during execution as the agent discovers new requirements or completes tasks.\n\nSee protocol docs: [Agent Plan](https://agentclientprotocol.com/protocol/agent-plan)",
-      "type": "object",
-      "properties": {
-        "entries": {
-          "description": "The list of tasks to be accomplished.\n\nWhen updating a plan, the agent must send a complete list of all entries\nwith their current status. The client replaces the entire plan with each update.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/PlanEntry"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "entries"
-      ]
-    },
-    "AvailableCommand": {
-      "description": "Information about a command.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Command name (e.g., `create_plan`, `research_codebase`).",
-          "type": "string"
-        },
-        "description": {
-          "description": "Human-readable description of what the command does.",
-          "type": "string"
-        },
         "input": {
-          "description": "Input for the command if required",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AvailableCommandInput"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "x-deserialize-default-on-error": true
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
+        "output": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheRead": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "costUsd": {
           "type": [
-            "object",
+            "number",
             "null"
           ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "name",
-        "description"
-      ]
-    },
-    "AvailableCommandInput": {
-      "description": "The input specification for a command.",
-      "anyOf": [
-        {
-          "description": "All text that was typed after the command name is provided as input.",
-          "$ref": "#/$defs/UnstructuredCommandInput"
-        }
-      ]
-    },
-    "UnstructuredCommandInput": {
-      "description": "All text that was typed after the command name is provided as input.",
-      "type": "object",
-      "properties": {
-        "hint": {
-          "description": "A hint to display when the input hasn't been provided yet",
-          "type": "string"
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "hint"
-      ]
-    },
-    "AvailableCommandsUpdate": {
-      "description": "Available commands are ready or have changed",
-      "type": "object",
-      "properties": {
-        "availableCommands": {
-          "description": "Commands the agent can execute",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/AvailableCommand"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "availableCommands"
-      ]
-    },
-    "SessionModeId": {
-      "description": "Unique identifier for a Session Mode.",
-      "type": "string"
-    },
-    "CurrentModeUpdate": {
-      "description": "The current mode of the session has changed\n\nSee protocol docs: [Session Modes](https://agentclientprotocol.com/protocol/session-modes)",
-      "type": "object",
-      "properties": {
-        "currentModeId": {
-          "description": "The ID of the current mode",
-          "$ref": "#/$defs/SessionModeId"
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "currentModeId"
-      ]
-    },
-    "SessionConfigOption": {
-      "description": "A session configuration option selector and its current state.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "description": "Unique identifier for the configuration option.",
-          "$ref": "#/$defs/SessionConfigId"
-        },
-        "name": {
-          "description": "Human-readable label for the option.",
-          "type": "string"
-        },
-        "description": {
-          "description": "Optional description for the Client to display to the user.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "category": {
-          "description": "Optional semantic category for this option (UX only).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionConfigOptionCategory"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "id",
-        "name"
-      ],
-      "oneOf": [
-        {
-          "description": "Single-value selector (dropdown).",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "select"
-            }
-          },
-          "$ref": "#/$defs/SessionConfigSelect",
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "Boolean on/off toggle.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "boolean"
-            }
-          },
-          "$ref": "#/$defs/SessionConfigBoolean",
-          "required": [
-            "type"
-          ]
-        }
-      ],
-      "discriminator": {
-        "propertyName": "type"
-      }
-    },
-    "SessionConfigId": {
-      "description": "Unique identifier for a session configuration option.",
-      "type": "string"
-    },
-    "SessionConfigOptionCategory": {
-      "description": "Semantic category for a session configuration option.\n\nThis is intended to help Clients distinguish broadly common selectors (e.g. model selector vs\nsession mode selector vs thought/reasoning level) for UX purposes (keyboard shortcuts, icons,\nplacement). It MUST NOT be required for correctness. Clients MUST handle missing or unknown\ncategories gracefully.\n\nCategory names beginning with `_` are free for custom use, like other ACP extension methods.\nCategory names that do not begin with `_` are reserved for the ACP spec.",
-      "anyOf": [
-        {
-          "description": "Session mode selector.",
-          "type": "string",
-          "const": "mode"
-        },
-        {
-          "description": "Model selector.",
-          "type": "string",
-          "const": "model"
-        },
-        {
-          "description": "Model-related configuration parameter.",
-          "type": "string",
-          "const": "model_config"
-        },
-        {
-          "description": "Thought/reasoning level selector.",
-          "type": "string",
-          "const": "thought_level"
-        },
-        {
-          "description": "Unknown / uncategorized selector.",
-          "type": "string"
-        }
-      ]
-    },
-    "SessionConfigValueId": {
-      "description": "Unique identifier for a session configuration option value.",
-      "type": "string"
-    },
-    "SessionConfigSelectOptions": {
-      "description": "Possible values for a session configuration option.",
-      "anyOf": [
-        {
-          "description": "A flat list of options with no grouping.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionConfigSelectOption"
-          }
-        },
-        {
-          "description": "A list of options grouped under headers.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionConfigSelectGroup"
-          }
-        }
-      ]
-    },
-    "SessionConfigSelectOption": {
-      "description": "A possible value for a session configuration option.",
-      "type": "object",
-      "properties": {
-        "value": {
-          "description": "Unique identifier for this option value.",
-          "$ref": "#/$defs/SessionConfigValueId"
-        },
-        "name": {
-          "description": "Human-readable label for this option value.",
-          "type": "string"
-        },
-        "description": {
-          "description": "Optional description for this option value.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "value",
-        "name"
-      ]
-    },
-    "SessionConfigSelectGroup": {
-      "description": "A group of possible values for a session configuration option.",
-      "type": "object",
-      "properties": {
-        "group": {
-          "description": "Unique identifier for this group.",
-          "$ref": "#/$defs/SessionConfigGroupId"
-        },
-        "name": {
-          "description": "Human-readable label for this group.",
-          "type": "string"
-        },
-        "options": {
-          "description": "The set of option values in this group.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionConfigSelectOption"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "group",
-        "name",
-        "options"
-      ]
-    },
-    "SessionConfigGroupId": {
-      "description": "Unique identifier for a session configuration option value group.",
-      "type": "string"
-    },
-    "SessionConfigSelect": {
-      "description": "A single-value selector (dropdown) session configuration option payload.",
-      "type": "object",
-      "properties": {
-        "currentValue": {
-          "description": "The currently selected value.",
-          "$ref": "#/$defs/SessionConfigValueId"
-        },
-        "options": {
-          "description": "The set of selectable options.",
-          "$ref": "#/$defs/SessionConfigSelectOptions"
-        }
-      },
-      "required": [
-        "currentValue",
-        "options"
-      ]
-    },
-    "SessionConfigBoolean": {
-      "description": "A boolean on/off toggle session configuration option payload.",
-      "type": "object",
-      "properties": {
-        "currentValue": {
-          "description": "The current value of the boolean option.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "currentValue"
-      ]
-    },
-    "ConfigOptionUpdate": {
-      "description": "Session configuration options have been updated.",
-      "type": "object",
-      "properties": {
-        "configOptions": {
-          "description": "The full set of configuration options and their current values.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionConfigOption"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "configOptions"
-      ]
-    },
-    "SessionInfoUpdate": {
-      "description": "Update to session metadata. All fields are optional to support partial updates.\n\nAgents send this notification to update session information like title or custom metadata.\nThis allows clients to display dynamic session names and track session state changes.",
-      "type": "object",
-      "properties": {
-        "title": {
-          "description": "Human-readable title for the session. Set to null to clear.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "updatedAt": {
-          "description": "ISO 8601 timestamp of last activity. Set to null to clear.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      }
-    },
-    "Cost": {
-      "description": "Cost information for a session.",
-      "type": "object",
-      "properties": {
-        "amount": {
-          "description": "Total cumulative cost for session.",
-          "type": "number",
           "format": "double"
         },
-        "currency": {
-          "description": "ISO 4217 currency code (e.g., \"USD\", \"EUR\").",
-          "type": "string"
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
+        "model": {
           "type": [
-            "object",
+            "string",
             "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
         }
       },
       "required": [
-        "amount",
-        "currency"
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "at"
       ]
     },
-    "UsageUpdate": {
-      "description": "Context window and cost update for a session.",
+    "ContextUsage": {
       "type": "object",
       "properties": {
         "used": {
-          "description": "Tokens currently in context.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "window": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
-        "size": {
-          "description": "Total context window size in tokens.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
+        "percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        }
+      },
+      "required": [
+        "window"
+      ]
+    },
+    "WidgetPlacement": {
+      "description": "Where an extension widget sits relative to the input.",
+      "type": "string",
+      "enum": [
+        "above_editor",
+        "below_editor"
+      ]
+    },
+    "QueuedMessage": {
+      "description": "A message waiting in the harness's queue for the running turn.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
         },
-        "cost": {
-          "description": "Cumulative session cost (optional).",
+        "followUp": {
+          "description": "Runs after the whole task (Pi follow-up) rather than after the\ncurrent response (steering).",
+          "type": "boolean"
+        },
+        "origin": {
+          "description": "Who queued it, when Demi sent it; Demi's own pushes never return to\nthe owner's draft.",
           "anyOf": [
             {
-              "$ref": "#/$defs/Cost"
+              "$ref": "#/$defs/Origin"
             },
             {
               "type": "null"
             }
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "The _meta property is reserved by ACP to allow clients and agents to attach additional\nmetadata to their interactions. Implementations MUST NOT make assumptions about values at\nthese keys.\n\nSee protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
+          ]
         }
       },
       "required": [
-        "used",
-        "size"
+        "text",
+        "followUp"
       ]
     },
-    "NoticeSeverity": {
-      "description": "Severity hint for a session notice.",
-      "anyOf": [
+    "Origin": {
+      "description": "Who sent a user message.",
+      "oneOf": [
         {
-          "description": "Informational notice.",
           "type": "string",
-          "const": "info"
+          "enum": [
+            "human",
+            "director"
+          ]
         },
         {
-          "description": "Warning notice.",
+          "description": "A Demi-managed worker agent.",
           "type": "string",
-          "const": "warning"
+          "const": "agent"
         },
         {
-          "description": "Error notice.",
+          "description": "Demi itself, e.g. the resume message.",
           "type": "string",
-          "const": "error"
+          "const": "demi"
         },
         {
-          "description": "Custom or future notice severity.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Other unknown values are reserved for future ACP severities.",
-          "type": "string"
+          "description": "A turn the harness started on its own (Claude background-task completion).",
+          "type": "string",
+          "const": "harness"
         }
-      ]
-    },
-    "Notice": {
-      "description": "Fire-and-forget information for the user.\n\nNotices are live events rather than session history. Agents must not rely on\na notice being received, displayed, or seen by the user.\nAgents MUST only send notices when the Client advertised\n[`ClientSessionCapabilities::notices`]. Otherwise, Agents may use an agent\nmessage when the information should still be surfaced to the user.\n\nSee RFD: [Session Notices](https://agentclientprotocol.com/rfds/session-notices)",
-      "type": "object",
-      "properties": {
-        "severity": {
-          "description": "Presentation severity hint.",
-          "$ref": "#/$defs/NoticeSeverity"
-        },
-        "title": {
-          "description": "Required non-empty plain-text title that can stand alone.",
-          "type": "string",
-          "minLength": 1
-        },
-        "description": {
-          "description": "Optional plain-text detail or guidance.\n\nOmitted and `null` are equivalent and mean no description was supplied.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "Metadata scoped to this notice.\n\nOmitted and `null` are equivalent and mean no metadata was supplied.",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "severity",
-        "title"
-      ]
-    },
-    "CompactionId": {
-      "description": "Unique identifier for a context compaction within a session.",
-      "type": "string"
-    },
-    "CompactionStatus": {
-      "description": "Lifecycle state of a context compaction.",
-      "anyOf": [
-        {
-          "description": "Compaction has started and has not finished.",
-          "type": "string",
-          "const": "in_progress"
-        },
-        {
-          "description": "Compaction finished successfully.",
-          "type": "string",
-          "const": "completed"
-        },
-        {
-          "description": "Compaction finished unsuccessfully.",
-          "type": "string",
-          "const": "failed"
-        },
-        {
-          "description": "Compaction was cancelled before it finished.",
-          "type": "string",
-          "const": "cancelled"
-        },
-        {
-          "description": "Custom or future compaction status.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Other unknown values are reserved for future ACP statuses.",
-          "type": "string"
-        }
-      ]
-    },
-    "CompactionUpdate": {
-      "description": "A context compaction upsert. The first notification fixes the compaction's\ntimeline position. Later updates with the same ID patch that entity in place.\nAgents MUST only send this update when the Client advertised\n[`ClientSessionCapabilities::compaction`].\n\n`summary`, `error`, and `_meta` have patch semantics: omission leaves the\nstored value unchanged, `null` clears it, and a concrete value replaces it.\n`summary: []` also clears the summary.",
-      "type": "object",
-      "properties": {
-        "compactionId": {
-          "description": "The Agent-owned ID of this compaction, unique within the session.",
-          "$ref": "#/$defs/CompactionId"
-        },
-        "status": {
-          "description": "Current lifecycle status.",
-          "$ref": "#/$defs/CompactionStatus"
-        },
-        "summary": {
-          "description": "Complete replacement user-displayable summary content for the compaction.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/ContentBlock"
-          },
-          "x-deserialize-default-on-error": true,
-          "x-deserialize-skip-invalid-items": true
-        },
-        "error": {
-          "description": "Human-readable error details for the compaction.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-deserialize-default-on-error": true
-        },
-        "_meta": {
-          "description": "Extensible metadata patch for this compaction.",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "compactionId",
-        "status"
-      ]
-    },
-    "CompactionSummaryChunk": {
-      "description": "A content block appended to a compaction's summary. A first-seen ID creates\nan in-progress compaction. Chunks append in receive order.\nAgents MUST only send this update when the Client advertised\n[`ClientSessionCapabilities::compaction`].",
-      "type": "object",
-      "properties": {
-        "compactionId": {
-          "description": "ID of the compaction whose summary receives this content.",
-          "$ref": "#/$defs/CompactionId"
-        },
-        "content": {
-          "description": "One content block to append.",
-          "$ref": "#/$defs/ContentBlock"
-        },
-        "_meta": {
-          "description": "Metadata scoped to this chunk. Omission and `null` both mean absent.",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true,
-          "x-deserialize-default-on-error": true
-        }
-      },
-      "required": [
-        "compactionId",
-        "content"
       ]
     },
     "InteractionRequest": {
@@ -4979,36 +2253,1471 @@
         "url"
       ]
     },
-    "CloseOutcome": {
+    "AgentRow": {
+      "description": "One row of the agent tree.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/Role2"
+        },
+        "parentId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "depth": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "harness": {
+          "$ref": "#/$defs/HarnessId"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "description": "Thinking level the next launch passes (dispatch, or the last accepted configure).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openRequests": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lastActivity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastActivity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diffstat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Diffstat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jjWorkspace": {
+          "description": "The jj workspace name of the agent's Demi workspace (`demi-scout`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaceStale": {
+          "description": "The workspace's working copy is stale: its commit was rewritten from\nanother workspace. Demi updates it before the agent's next turn.",
+          "type": "boolean"
+        },
+        "workspaceNotice": {
+          "description": "What the last stale update did, e.g. the commit that kept unsaved\nedits; cleared at the next check.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extensionStatus": {
+          "description": "The live harness's extension status entries (Pi `setStatus`), by key.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "widgets": {
+          "description": "The live harness's extension widgets (Pi `setWidget`), by key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExtensionWidget"
+          }
+        },
+        "queued": {
+          "description": "Messages waiting in the live harness's queue, in run order; each text\nis a preview (first line, capped), not the full message.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QueuedMessage"
+          }
+        },
+        "held": {
+          "description": "Messages a stop took out of the capacity queue that senders were told\nare queued: Demi delivers them with the agent's next send or resume.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "role",
+        "depth",
+        "harness",
+        "cwd",
+        "lifecycle",
+        "status",
+        "openRequests"
+      ]
+    },
+    "Role2": {
       "oneOf": [
         {
           "type": "string",
           "enum": [
-            "answered",
-            "cancelled"
+            "worker"
           ]
         },
         {
-          "description": "The harness process died with the dialog open (resume after a crash),\nor the harness-imposed dialog timeout elapsed.",
+          "description": "The single global director (owner, default D).",
           "type": "string",
-          "const": "expired"
+          "const": "director"
         }
       ]
     },
-    "TranscriptEntry": {
-      "description": "One coalesced transcript entry: a whole message, the final state of a tool\ncall, a plan, a notice or a compaction. The renderer draws only these.",
+    "HarnessId": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pi",
+            "claude"
+          ]
+        },
+        {
+          "description": "An ACP agent, by its configured name (later milestone).",
+          "type": "object",
+          "properties": {
+            "acp": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "acp"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WorkspaceId": {
+      "description": "A workspace row id.",
+      "type": "string"
+    },
+    "Lifecycle": {
+      "description": "Process-level state, owned by demid.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "queued"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "starting"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "description": "The harness process exited to free memory; the next send relaunches it.\n`auto` records why an idle worker was parked; absent for manual parks.",
+          "type": "object",
+          "properties": {
+            "auto": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutoPark"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "type": "string",
+              "const": "parked"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "stopped"
+            }
+          },
+          "$ref": "#/$defs/StopReason",
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "description": "The owner holds the attach lease; demid does not hold the session.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "attached"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "description": "The harness crashed (non-zero exit or signal) or its shim died;\nresumes only on request, never automatically. `reason` gives the exit\ncode or signal and the tail of the harness's stderr.",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "required": [
+            "state",
+            "message"
+          ]
+        }
+      ]
+    },
+    "AutoPark": {
+      "description": "Persisted reason and timestamp for an automatic idle park.",
+      "type": "object",
+      "properties": {
+        "idleMinutes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "idleMinutes",
+        "at"
+      ]
+    },
+    "StopReason": {
+      "description": "Why an agent was stopped (not parked for memory, not crashed).",
+      "oneOf": [
+        {
+          "description": "Owner decision: rate-limited agents stop; they are never queued or switched.",
+          "type": "object",
+          "properties": {
+            "resetsAt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "const": "rate_limited"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string",
+              "const": "user"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      ]
+    },
+    "LastActivity": {
       "type": "object",
       "properties": {
         "at": {
           "$ref": "#/$defs/Timestamp"
         },
-        "update": {
-          "$ref": "#/$defs/SessionUpdate"
+        "summary": {
+          "type": "string"
         }
       },
       "required": [
         "at",
-        "update"
+        "summary"
+      ]
+    },
+    "Diffstat": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "added",
+        "removed"
+      ]
+    },
+    "ExtensionWidget": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "placement": {
+          "$ref": "#/$defs/WidgetPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "lines",
+        "placement"
+      ]
+    },
+    "IdParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "DeliveriesClaim": {
+      "description": "Params of the `deliveries.claim` push, in turn order.",
+      "type": "object",
+      "properties": {
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Delivery"
+          }
+        }
+      },
+      "required": [
+        "deliveries"
+      ]
+    },
+    "Delivery": {
+      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerName>\" status turn=\"t<turn>\">text</agent-result>`.\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/DeliveryId"
+        },
+        "workerId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workerName": {
+          "type": "string"
+        },
+        "parentId": {
+          "description": "The worker's parent; null for a human-dispatched worker.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has\nthe rest.",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "workerId",
+        "workerName",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "DeliveryId": {
+      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
+      "type": "string"
+    },
+    "TurnStatus": {
+      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
+      "oneOf": [
+        {
+          "description": "The turn ended normally.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "The turn ended with a harness or provider error.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
+          "type": "string",
+          "const": "aborted"
+        },
+        {
+          "description": "The agent stopped rate-limited (M2-13).",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
+          "type": "string",
+          "const": "interrupted"
+        }
+      ]
+    },
+    "RequestsClaim": {
+      "description": "`requests.claim`: routed questions for an attached parent's bridge.",
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoutedRequest"
+          }
+        }
+      },
+      "required": [
+        "requests"
+      ]
+    },
+    "RoutedRequest": {
+      "description": "An open request offered to the agent's parent. The owner's inbox continues\nto read the underlying `InteractionRequest` rows independently.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/InteractionRequest"
+        },
+        "agentName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request",
+        "agentName"
+      ]
+    },
+    "Hello": {
+      "description": "The first call on every connection.",
+      "type": "object",
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/ClientKind"
+        },
+        "protocolVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "agentId": {
+          "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,\nor an inherited `demi` CLI so demid can attribute calls.\nAbsent for human clients without a Demi agent environment.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "desktopEnvironment": {
+          "description": "Desktop-session variables from a TUI only. Demid captures the first\nTUI hello and uses them only for notification delivery.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesktopEnvironment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "client",
+        "protocolVersion"
+      ]
+    },
+    "ClientKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "tui",
+            "cli"
+          ]
+        },
+        {
+          "description": "`demi-bridge` inside a Pi process Demi launched (M2-03).",
+          "type": "string",
+          "const": "bridge"
+        },
+        {
+          "description": "`demi mcp` serving a Claude director (M4).",
+          "type": "string",
+          "const": "mcp"
+        }
+      ]
+    },
+    "DesktopEnvironment": {
+      "description": "Environment needed by the cross-Unix desktop notification API.\nValues are transient and are never written to logs or the registry.",
+      "type": "object",
+      "properties": {
+        "dbusSessionBusAddress": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waylandDisplay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xdgRuntimeDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "DaemonInfo": {
+      "type": "object",
+      "properties": {
+        "daemonVersion": {
+          "type": "string"
+        },
+        "protocolVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "notificationSettings": {
+          "$ref": "#/$defs/NotificationSettings",
+          "default": {
+            "desktop": true,
+            "bell": true
+          }
+        }
+      },
+      "required": [
+        "daemonVersion",
+        "protocolVersion"
+      ]
+    },
+    "NotificationSettings": {
+      "description": "Notification channels controlled by `[notify]`.",
+      "type": "object",
+      "properties": {
+        "desktop": {
+          "type": "boolean",
+          "default": true
+        },
+        "bell": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "Empty": {
+      "description": "An empty parameter or success object (`{}`), never JSON null.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "SpawnResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "AgentDetail": {
+      "type": "object",
+      "properties": {
+        "row": {
+          "$ref": "#/$defs/AgentRow"
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InteractionRequest"
+          }
+        }
+      },
+      "required": [
+        "row",
+        "requests"
+      ]
+    },
+    "ResolveParams": {
+      "description": "`agents.resolve`: an agent by exact name, else by a unique id prefix\n(case-insensitive). Names are unique; a prefix matching several agents is\nrefused (DESIGN §5).",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent"
+      ]
+    },
+    "SpawnSpec": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "description": "`None` starts an idle agent (e.g. the director).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/Role2"
+        },
+        "parentId": {
+          "description": "Filled by demid from the caller's `hello` identity; request fields cannot override it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "description": "Source of the initial task, derived by demid from the caller identity.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "Optional Pi `--tools` selection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceReq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpSel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "description": "Non-secret extra environment.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noQueue": {
+          "description": "Refuse dispatch instead of queueing when capacity is unavailable.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "role",
+        "cwd"
+      ]
+    },
+    "WorkspaceReq": {
+      "oneOf": [
+        {
+          "description": "A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested.",
+          "type": "object",
+          "properties": {
+            "base": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "isolated"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Run in the existing checkout (read-only work, default H).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "shared"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "join"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ]
+        }
+      ]
+    },
+    "McpSel": {
+      "description": "MCP server selection (DESIGN §10). Resolution: dispatch, then the\ncaller's selection, then config, then `Inherit` (owner, default J).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "names"
+            },
+            "names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "names"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inherit"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "Limits": {
+      "type": "object",
+      "properties": {
+        "maxTurns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "budgetUsd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "SendParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/SendMode",
+          "default": "auto"
+        },
+        "origin": {
+          "description": "Filled by demid from the connection's hello identity; a caller-supplied\nvalue is ignored. Human clients without an agent identity are `human`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ]
+    },
+    "SendMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "steer",
+            "follow_up"
+          ]
+        },
+        {
+          "description": "Steer when busy, start a turn when idle.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "Disposition": {
+      "description": "What a `send` did.",
+      "oneOf": [
+        {
+          "description": "Handed to the running harness.",
+          "type": "string",
+          "const": "sent"
+        },
+        {
+          "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
+          "type": "string",
+          "const": "relaunched"
+        },
+        {
+          "description": "A relaunch and its prompt are durably waiting for capacity.",
+          "type": "string",
+          "const": "queued"
+        }
+      ]
+    },
+    "ResultParams": {
+      "description": "`agents.result`: the agent's last settled turn. Returns `AgentResult`, or\nnull when no turn has settled yet.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "full": {
+          "description": "The whole final text instead of the first [`RESULT_TEXT_CAP`] bytes.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "AgentResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "turn": {
+          "description": "The agent's settled turns, counted from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "The turn's final assistant text.",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
+          "type": "boolean"
+        },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "description": "The harness session holding the full transcript.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "SessionRef": {
+      "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "session_file": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "pi"
+            }
+          },
+          "required": [
+            "harness",
+            "session_file"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "claude"
+            }
+          },
+          "required": [
+            "harness",
+            "session_id",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "acp"
+            }
+          },
+          "required": [
+            "harness",
+            "agent",
+            "session_id",
+            "cwd"
+          ]
+        }
+      ]
+    },
+    "WaitParams": {
+      "description": "`agents.wait`: block until a covered worker has a pending result, or the\ntimeout passes. A result returned here is claimed and not pushed again.",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "description": "Workers to wait for; absent means the caller's descendants (or the\nwhole tree for a human caller).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          }
+        },
+        "timeoutMs": {
+          "description": "At most [`MAX_WAIT_MS`] (120000), which is also the default.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "WaitResult": {
+      "description": "`agents.wait` result; empty when the timeout passed with nothing settled.",
+      "type": "object",
+      "properties": {
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Delivery"
+          }
+        },
+        "ownerMessage": {
+          "description": "The wait returned early because the owner's message is queued for the\ncaller; it arrives when this call returns. Respond, then wait again.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deliveries"
+      ]
+    },
+    "StopParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "mode": {
+          "$ref": "#/$defs/StopMode"
+        }
+      },
+      "required": [
+        "id",
+        "mode"
+      ]
+    },
+    "StopMode": {
+      "oneOf": [
+        {
+          "description": "End the harness process to free memory; the next send relaunches it.",
+          "type": "string",
+          "const": "park"
+        },
+        {
+          "description": "Signal the process group; the agent stays stopped until resumed.",
+          "type": "string",
+          "const": "kill"
+        }
+      ]
+    },
+    "RemoveParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workspace": {
+          "$ref": "#/$defs/RemoveWorkspace",
+          "default": "keep"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "RemoveWorkspace": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "keep"
+          ]
+        },
+        {
+          "description": "Explicitly forget and delete the Demi-owned workspace. Refused while\nany other agent uses it, parked or ended ones included (they could\nbe resumed there). The owner checks/merges changes first.",
+          "type": "string",
+          "const": "forget"
+        }
+      ]
+    },
+    "RemoveResult": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspacePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jjWorkspace": {
+          "description": "The jj workspace name, for `jj workspace forget` when kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaceForgotten": {
+          "description": "The workspace is forgotten, by this removal or an earlier forget.",
+          "type": "boolean"
+        },
+        "keptEdits": {
+          "description": "The forgotten workspace was stale and its unsaved edits were kept.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEdits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "workspaceForgotten"
+      ]
+    },
+    "KeptEdits": {
+      "description": "Edits a stale workspace held that jj had never recorded, kept by\n`jj workspace update-stale` in a separate commit (M3-02).",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "Short commit id (a change id may be divergent).",
+          "type": "string"
+        },
+        "files": {
+          "description": "The unsaved files: the commit's diff from the old working copy.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "commit",
+        "files"
+      ]
+    },
+    "RequestsListParams": {
+      "description": "`requests.list`: open requests, all of them by default.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "description": "Only this agent's requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subtree": {
+          "description": "With `agentId`, also its descendants' requests (a director's or\nparent's `inbox`, M2-07).",
+          "type": "boolean"
+        }
+      }
+    },
+    "RespondParams": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "response": {
+          "$ref": "#/$defs/InteractionResponse"
+        }
+      },
+      "required": [
+        "requestId",
+        "response"
       ]
     },
     "InteractionResponse": {
@@ -5287,37 +3996,6 @@
         }
       }
     },
-    "RoutedRequest": {
-      "description": "An open request offered to the agent's parent. The owner's inbox continues\nto read the underlying `InteractionRequest` rows independently.",
-      "type": "object",
-      "properties": {
-        "request": {
-          "$ref": "#/$defs/InteractionRequest"
-        },
-        "agentName": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "request",
-        "agentName"
-      ]
-    },
-    "RequestsClaim": {
-      "description": "`requests.claim`: routed questions for an attached parent's bridge.",
-      "type": "object",
-      "properties": {
-        "requests": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RoutedRequest"
-          }
-        }
-      },
-      "required": [
-        "requests"
-      ]
-    },
     "RequestsAckParams": {
       "description": "`requests.ack`: requests handed to Pi in one accepted custom message.",
       "type": "object",
@@ -5333,995 +4011,6 @@
         "ids"
       ]
     },
-    "RpcRequest": {
-      "description": "A JSON-RPC request; without `id` it is a notification.",
-      "type": "object",
-      "properties": {
-        "jsonrpc": {
-          "type": "string"
-        },
-        "id": true,
-        "method": {
-          "type": "string"
-        },
-        "params": {
-          "default": null
-        }
-      },
-      "required": [
-        "jsonrpc",
-        "method"
-      ]
-    },
-    "RpcResponse": {
-      "type": "object",
-      "properties": {
-        "jsonrpc": {
-          "type": "string"
-        },
-        "id": true,
-        "result": true,
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RpcError"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "jsonrpc",
-        "id"
-      ]
-    },
-    "RpcError": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "message": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "code",
-        "message"
-      ]
-    },
-    "Notification": {
-      "description": "Server push after `events.subscribe`, or claims for a bridge.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "event"
-            },
-            "params": {
-              "$ref": "#/$defs/EventEnvelope"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "An agent row changed (or appeared).",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "row"
-            },
-            "params": {
-              "$ref": "#/$defs/AgentRow"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "The agent was removed.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "row_removed"
-            },
-            "params": {
-              "$ref": "#/$defs/IdParams"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "This agent's events after the `since` cursor no longer exist (logs\npruned): fetch `transcript.get` again. Later events still follow.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "resync"
-            },
-            "params": {
-              "$ref": "#/$defs/IdParams"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "The subscriber fell too far behind and this subscription ended:\nsubscribe again `since` the last cursor seen.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "lagged"
-            }
-          },
-          "required": [
-            "method"
-          ]
-        },
-        {
-          "description": "Results for the bridge's own agent (M2-05), pushed only on a\nconnection whose `hello` was `bridge` with that `agentId`. The bridge\ninjects them into its Pi session, then calls `deliveries.ack`.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "deliveries.claim"
-            },
-            "params": {
-              "$ref": "#/$defs/DeliveriesClaim"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "Open descendant requests for an attached parent's bridge (M2-07).\nThe bridge acknowledges only after Pi processes the custom message.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "requests.claim"
-            },
-            "params": {
-              "$ref": "#/$defs/RequestsClaim"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        }
-      ]
-    },
-    "IdParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "DeliveriesClaim": {
-      "description": "Params of the `deliveries.claim` push, in turn order.",
-      "type": "object",
-      "properties": {
-        "deliveries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Delivery"
-          }
-        }
-      },
-      "required": [
-        "deliveries"
-      ]
-    },
-    "Delivery": {
-      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerName>\" status turn=\"t<turn>\">text</agent-result>`.\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/DeliveryId"
-        },
-        "workerId": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "workerName": {
-          "type": "string"
-        },
-        "parentId": {
-          "description": "The worker's parent; null for a human-dispatched worker.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "turn": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "status": {
-          "$ref": "#/$defs/TurnStatus"
-        },
-        "text": {
-          "description": "Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has\nthe rest.",
-          "type": "string"
-        },
-        "truncated": {
-          "type": "boolean"
-        },
-        "error": {
-          "description": "The harness's error message for an `error` or `rate_limited` turn.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "usage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UsageSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "settledAt": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "required": [
-        "id",
-        "workerId",
-        "workerName",
-        "turn",
-        "status",
-        "text",
-        "truncated",
-        "settledAt"
-      ]
-    },
-    "DeliveryId": {
-      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
-      "type": "string"
-    },
-    "TurnStatus": {
-      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
-      "oneOf": [
-        {
-          "description": "The turn ended normally.",
-          "type": "string",
-          "const": "done"
-        },
-        {
-          "description": "The turn ended with a harness or provider error.",
-          "type": "string",
-          "const": "error"
-        },
-        {
-          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
-          "type": "string",
-          "const": "aborted"
-        },
-        {
-          "description": "The agent stopped rate-limited (M2-13).",
-          "type": "string",
-          "const": "rate_limited"
-        },
-        {
-          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
-          "type": "string",
-          "const": "interrupted"
-        }
-      ]
-    },
-    "SendParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "text": {
-          "type": "string"
-        },
-        "mode": {
-          "$ref": "#/$defs/SendMode",
-          "default": "auto"
-        },
-        "origin": {
-          "description": "Filled by demid from the connection's hello identity; a caller-supplied\nvalue is ignored. Human clients without an agent identity are `human`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Origin"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "text"
-      ]
-    },
-    "SendMode": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "steer",
-            "follow_up"
-          ]
-        },
-        {
-          "description": "Steer when busy, start a turn when idle.",
-          "type": "string",
-          "const": "auto"
-        }
-      ]
-    },
-    "Disposition": {
-      "description": "What a `send` did.",
-      "oneOf": [
-        {
-          "description": "Handed to the running harness.",
-          "type": "string",
-          "const": "sent"
-        },
-        {
-          "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
-          "type": "string",
-          "const": "relaunched"
-        },
-        {
-          "description": "A relaunch and its prompt are durably waiting for capacity.",
-          "type": "string",
-          "const": "queued"
-        }
-      ]
-    },
-    "StopParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "mode": {
-          "$ref": "#/$defs/StopMode"
-        }
-      },
-      "required": [
-        "id",
-        "mode"
-      ]
-    },
-    "StopMode": {
-      "oneOf": [
-        {
-          "description": "End the harness process to free memory; the next send relaunches it.",
-          "type": "string",
-          "const": "park"
-        },
-        {
-          "description": "Signal the process group; the agent stays stopped until resumed.",
-          "type": "string",
-          "const": "kill"
-        }
-      ]
-    },
-    "RespondParams": {
-      "type": "object",
-      "properties": {
-        "requestId": {
-          "$ref": "#/$defs/RequestId"
-        },
-        "response": {
-          "$ref": "#/$defs/InteractionResponse"
-        }
-      },
-      "required": [
-        "requestId",
-        "response"
-      ]
-    },
-    "SubscribeParams": {
-      "type": "object",
-      "properties": {
-        "ids": {
-          "description": "`None` subscribes to every agent, including ones spawned later.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/AgentId"
-          }
-        },
-        "since": {
-          "description": "Replay each agent's events after this cursor first (typically the\ncursor `transcript.get` returned).",
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/Cursor"
-          }
-        }
-      }
-    },
-    "SpawnResult": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "name"
-      ]
-    },
-    "InterruptResult": {
-      "description": "`agents.interrupt`: the queued messages the interrupt cancelled, in the\norder they would have run. Clients give them back to the owner.",
-      "type": "object",
-      "properties": {
-        "cleared": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "cleared"
-      ]
-    },
-    "TranscriptResult": {
-      "type": "object",
-      "properties": {
-        "entries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/TranscriptEntry"
-          }
-        },
-        "cursor": {
-          "description": "The last event folded into `entries`; subscribe `since` it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Cursor"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "entries"
-      ]
-    },
-    "TranscriptParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "before": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TranscriptPosition"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "limit": {
-          "description": "Latest 200 entries by default; 1..=1000. Results are chronological.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint",
-          "minimum": 0,
-          "default": null
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "TranscriptPosition": {
-      "description": "Exclusive boundary in a launch's reduced display transcript. Positions\nremain stable while entries are appended; they are not event cursors.",
-      "type": "object",
-      "properties": {
-        "launch": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "index": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "launch",
-        "index"
-      ]
-    },
-    "TranscriptPage": {
-      "type": "object",
-      "properties": {
-        "entries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/TranscriptEntry"
-          }
-        },
-        "cursor": {
-          "description": "The last event folded into `entries`; subscribe `since` it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Cursor"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "before": {
-          "description": "Pass this as `before` for the preceding page. None means exhausted.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TranscriptPosition"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "unavailableLaunches": {
-          "description": "Missing/pruned launch logs encountered while looking for this page.",
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
-          }
-        }
-      },
-      "required": [
-        "entries",
-        "unavailableLaunches"
-      ]
-    },
-    "RemoveParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "workspace": {
-          "$ref": "#/$defs/RemoveWorkspace",
-          "default": "keep"
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "RemoveWorkspace": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "keep"
-          ]
-        },
-        {
-          "description": "Explicitly forget and delete the Demi-owned workspace. Refused while\nany other agent uses it, parked or ended ones included (they could\nbe resumed there). The owner checks/merges changes first.",
-          "type": "string",
-          "const": "forget"
-        }
-      ]
-    },
-    "RemoveResult": {
-      "type": "object",
-      "properties": {
-        "workspaceId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WorkspaceId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "workspacePath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "jjWorkspace": {
-          "description": "The jj workspace name, for `jj workspace forget` when kept.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "workspaceForgotten": {
-          "description": "The workspace is forgotten, by this removal or an earlier forget.",
-          "type": "boolean"
-        },
-        "keptEdits": {
-          "description": "The forgotten workspace was stale and its unsaved edits were kept.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/KeptEdits"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "cacheWarning": {
-          "description": "Unused since a cache delete failure fails the removal instead (the\nagent is kept, so a retry finishes the cleanup). Kept for older\nclients until the next protocol bump.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "workspaceForgotten"
-      ]
-    },
-    "KeptEdits": {
-      "description": "Edits a stale workspace held that jj had never recorded, kept by\n`jj workspace update-stale` in a separate commit (M3-02).",
-      "type": "object",
-      "properties": {
-        "commit": {
-          "description": "Short commit id (a change id may be divergent).",
-          "type": "string"
-        },
-        "files": {
-          "description": "The unsaved files: the commit's diff from the old working copy.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "commit",
-        "files"
-      ]
-    },
-    "AgentDetail": {
-      "type": "object",
-      "properties": {
-        "row": {
-          "$ref": "#/$defs/AgentRow"
-        },
-        "requests": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/InteractionRequest"
-          }
-        }
-      },
-      "required": [
-        "row",
-        "requests"
-      ]
-    },
-    "DaemonStatus": {
-      "type": "object",
-      "properties": {
-        "agents": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "running": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "pid": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "uptimeMs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "agents",
-        "running",
-        "pid",
-        "uptimeMs"
-      ]
-    },
-    "WorkspaceParams": {
-      "description": "Identifies the agent whose isolated workspace is being inspected.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "ForgetWorkspaceParams": {
-      "description": "Forgets a workspace, optionally deleting its Demi-created directory.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "deleteDir": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "RequestsListParams": {
-      "description": "`requests.list`: open requests, all of them by default.",
-      "type": "object",
-      "properties": {
-        "agentId": {
-          "description": "Only this agent's requests.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "subtree": {
-          "description": "With `agentId`, also its descendants' requests (a director's or\nparent's `inbox`, M2-07).",
-          "type": "boolean"
-        }
-      }
-    },
-    "WaitParams": {
-      "description": "`agents.wait`: block until a covered worker has a pending result, or the\ntimeout passes. A result returned here is claimed and not pushed again.",
-      "type": "object",
-      "properties": {
-        "ids": {
-          "description": "Workers to wait for; absent means the caller's descendants (or the\nwhole tree for a human caller).",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/AgentId"
-          }
-        },
-        "timeoutMs": {
-          "description": "At most [`MAX_WAIT_MS`] (120000), which is also the default.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        }
-      }
-    },
-    "WaitResult": {
-      "description": "`agents.wait` result; empty when the timeout passed with nothing settled.",
-      "type": "object",
-      "properties": {
-        "deliveries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Delivery"
-          }
-        },
-        "ownerMessage": {
-          "description": "The wait returned early because the owner's message is queued for the\ncaller; it arrives when this call returns. Respond, then wait again.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "deliveries"
-      ]
-    },
-    "ResultParams": {
-      "description": "`agents.result`: the agent's last settled turn. Returns `AgentResult`, or\nnull when no turn has settled yet.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "full": {
-          "description": "The whole final text instead of the first [`RESULT_TEXT_CAP`] bytes.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "AgentResult": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "name": {
-          "type": "string"
-        },
-        "turn": {
-          "description": "The agent's settled turns, counted from 1.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "status": {
-          "$ref": "#/$defs/TurnStatus"
-        },
-        "text": {
-          "description": "The turn's final assistant text.",
-          "type": "string"
-        },
-        "truncated": {
-          "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
-          "type": "boolean"
-        },
-        "error": {
-          "description": "The harness's error message for an `error` or `rate_limited` turn.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "usage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UsageSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "session": {
-          "description": "The harness session holding the full transcript.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "settledAt": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "turn",
-        "status",
-        "text",
-        "truncated",
-        "settledAt"
-      ]
-    },
-    "SessionRef": {
-      "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "session_file": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "pi"
-            }
-          },
-          "required": [
-            "harness",
-            "session_file"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "session_id": {
-              "type": "string"
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "claude"
-            }
-          },
-          "required": [
-            "harness",
-            "session_id",
-            "cwd"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "session_id": {
-              "type": "string"
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "acp"
-            }
-          },
-          "required": [
-            "harness",
-            "agent",
-            "session_id",
-            "cwd"
-          ]
-        }
-      ]
-    },
     "DeliveryAckParams": {
       "description": "`deliveries.ack`: the bridge handed these deliveries to Pi; demid marks\nthem delivered (M2-05).",
       "type": "object",
@@ -6335,678 +4024,6 @@
       },
       "required": [
         "ids"
-      ]
-    },
-    "McpCatalogParams": {
-      "description": "`mcp.catalog`: the servers a launch in `cwd` could select. Returns\n`[McpCatalogEntry]`.",
-      "type": "object",
-      "properties": {
-        "cwd": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "cwd"
-      ]
-    },
-    "McpCatalogEntry": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "transport": {
-          "$ref": "#/$defs/McpTransport"
-        },
-        "source": {
-          "description": "The config file that defines it (`~/.pi/agent/mcp.json` or\n`<cwd>/.mcp.json`; the project file wins).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "transport",
-        "source"
-      ]
-    },
-    "McpTransport": {
-      "description": "How a server is reached, as the owner's `mcp` extension classifies it.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "stdio",
-            "http"
-          ]
-        },
-        {
-          "description": "The definition has neither a command nor a URL.",
-          "type": "string",
-          "const": "invalid"
-        }
-      ]
-    },
-    "AgentCommand": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Pi's invocation name, without the leading `/`; duplicate names retain\nthe exact `name:1`, `name:2` spelling returned by `get_commands`.",
-          "type": "string"
-        },
-        "description": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "source": {
-          "$ref": "#/$defs/CommandSource"
-        },
-        "action": {
-          "$ref": "#/$defs/CommandAction"
-        }
-      },
-      "required": [
-        "name",
-        "source",
-        "action"
-      ]
-    },
-    "CommandSource": {
-      "description": "Where a `/` command comes from.",
-      "oneOf": [
-        {
-          "description": "Registered by a harness extension (Pi `registerCommand`).",
-          "type": "string",
-          "const": "extension"
-        },
-        {
-          "description": "A prompt template.",
-          "type": "string",
-          "const": "prompt"
-        },
-        {
-          "description": "A skill (`skill:<name>`).",
-          "type": "string",
-          "const": "skill"
-        },
-        {
-          "description": "A harness built-in that Demi runs itself (`/compact`, `/model`, ...).",
-          "type": "string",
-          "const": "builtin"
-        }
-      ]
-    },
-    "CommandAction": {
-      "description": "What the Demi input should do when a command is submitted.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "compact",
-            "model",
-            "thinking",
-            "name",
-            "session",
-            "export",
-            "copy"
-          ]
-        },
-        {
-          "description": "Send the original slash prompt to the harness (extension, skill, template).",
-          "type": "string",
-          "const": "prompt"
-        },
-        {
-          "description": "Requires the harness's own interactive screen.",
-          "type": "string",
-          "const": "attach_only"
-        }
-      ]
-    },
-    "AgentControl": {
-      "description": "`agents.control` actions which are safe to drive through Pi RPC.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "session_stats"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "get_session_name"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "set_session_name"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "name"
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "export_html"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "output_path": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "copy_assistant_text"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        }
-      ]
-    },
-    "AgentControlParams": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "action": {
-          "$ref": "#/$defs/AgentControl"
-        }
-      },
-      "required": [
-        "id",
-        "action"
-      ]
-    },
-    "AgentControlResult": {
-      "description": "A typed result from one of the RPC-backed Pi input commands.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "session_stats"
-            },
-            "data": {
-              "$ref": "#/$defs/SessionStats"
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "session_name"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "exported"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "path": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path"
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "assistant_text"
-            },
-            "data": {
-              "type": "object",
-              "properties": {
-                "text": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ]
-        }
-      ]
-    },
-    "SessionStats": {
-      "type": "object",
-      "properties": {
-        "sessionFile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "sessionId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "userMessages": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "assistantMessages": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "totalMessages": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "toolCalls": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "toolResults": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "tokens": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionTokens"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "cost": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        },
-        "contextUsage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionContext"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      }
-    },
-    "SessionTokens": {
-      "description": "Normalized session token totals from Pi's `get_session_stats` response.",
-      "type": "object",
-      "properties": {
-        "input": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "output": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "cacheRead": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "cacheWrite": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "total": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        }
-      }
-    },
-    "SessionContext": {
-      "type": "object",
-      "properties": {
-        "tokens": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "contextWindow": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "percent": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        }
-      }
-    },
-    "CompactParams": {
-      "description": "`agents.compact`: ask the harness to compact the session now.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "instructions": {
-          "description": "Extra instructions for the summary.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "CompactResult": {
-      "type": "object",
-      "properties": {
-        "tokensBefore": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "estimatedTokensAfter": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        }
-      }
-    },
-    "ConfigureParams": {
-      "description": "`agents.configure`: switch the running session's model and/or thinking\nlevel. Absent fields are left alone.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "model": {
-          "description": "`provider/id`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id"
-      ]
-    },
-    "ConfigureResult": {
-      "description": "The session's model and thinking level after `agents.configure` (the\nharness may clamp the level to the model).",
-      "type": "object",
-      "properties": {
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      }
-    },
-    "ModelsResult": {
-      "description": "`agents.models` result: what `agents.configure` can pick from.",
-      "type": "object",
-      "properties": {
-        "models": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ModelInfo"
-          }
-        },
-        "thinkingLevels": {
-          "description": "Thinking levels the current model accepts.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "currentModel": {
-          "description": "Current model, if Pi has one selected.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "thinking": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "models",
-        "thinkingLevels"
-      ]
-    },
-    "ModelInfo": {
-      "type": "object",
-      "properties": {
-        "provider": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasoning": {
-          "description": "Supports thinking levels.",
-          "type": "boolean"
-        },
-        "contextWindow": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "provider",
-        "id",
-        "reasoning"
-      ]
-    },
-    "Empty": {
-      "description": "An empty parameter or success object (`{}`), never JSON null.",
-      "type": "object",
-      "additionalProperties": false
-    },
-    "ForgetWorkspaceResult": {
-      "description": "`workspaces.forget` success. Nullable fields are always emitted, including\nwhen no edits or cache warning were found (protocol 4).",
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "directoryDeleted": {
-          "type": "boolean"
-        },
-        "keptEdits": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/KeptEdits"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "cacheWarning": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "path",
-        "directoryDeleted"
       ]
     }
   }

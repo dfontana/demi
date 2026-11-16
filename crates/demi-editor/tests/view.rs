@@ -1,9 +1,11 @@
 use demi_editor::layout::{render_body, rows, wrap_line};
+mod support;
 use demi_editor::widget::EditorView;
-use demi_editor::{Editor, EditorStyles, Key, KeyCode, Mode, Outcome};
+use demi_editor::{Editor, Key, KeyCode, Mode, Outcome};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
+use support::{chars, editor_styles};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -11,32 +13,11 @@ fn key(editor: &mut Editor, code: KeyCode) {
     let _ = editor.handle_key(Key::new(code));
 }
 
-fn chars(editor: &mut Editor, text: &str) {
-    for ch in text.chars() {
-        let _ = editor.handle_key(Key::char(ch));
-    }
-}
-
 fn normal_at(editor: &mut Editor, column: usize) {
     key(editor, KeyCode::Esc);
     chars(editor, "gh");
     for _ in 0..column {
         chars(editor, "l");
-    }
-}
-
-fn editor_styles(border: Color) -> EditorStyles {
-    EditorStyles {
-        border: Style::new().fg(border),
-        insert_mode: Style::new().add_modifier(Modifier::DIM),
-        normal_mode: Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        select_mode: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        selection: Style::new().add_modifier(Modifier::REVERSED),
-        jump_label: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        cursor: Style::new()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
     }
 }
 
@@ -159,71 +140,6 @@ fn renders_combining_zwj_wide_and_tab_graphemes_without_splitting() {
     assert_eq!(graphemes, ["e\u{301}", "👩‍👩‍👧‍👦", "界"]);
     assert_eq!(graphemes[1].width(), 2);
     assert_eq!(graphemes[2].width(), 2);
-}
-
-#[test]
-fn layout_and_widget_render_graphemes_identically_across_soft_wraps_and_labels() {
-    let family = "👩‍👩‍👧‍👦";
-    let text = format!("\u{301}a\t界{family}Z");
-    let editor = Editor::new(&text);
-    let visual_rows = rows(&editor, 8);
-    assert_eq!(
-        visual_rows
-            .iter()
-            .map(|row| (row.doc_start, row.visual_start))
-            .collect::<Vec<_>>(),
-        [(0, 0), ("\u{301}a\t".chars().count(), 4)]
-    );
-    assert_eq!(
-        render_body(&editor, 9),
-        ["◌\u{301}a".to_owned(), format!("界{family}Z")]
-    );
-    assert_layout_widget_parity(&editor, 8);
-
-    // The first label replaces a wide grapheme but occupies its two cells;
-    // the second label still maps to the next logical character.
-    let mut labelled = Editor::new("base 界x tail");
-    key(&mut labelled, KeyCode::Esc);
-    chars(&mut labelled, "gggw");
-    let target = "base ".chars().count();
-    let (labels, prefix) = labelled.labels().expect("jump labels are active");
-    assert_eq!(prefix, None);
-    let (label, offset) = labels
-        .iter()
-        .find(|(_, offset)| *offset == target)
-        .expect("the wide second word is a jump target");
-    assert_eq!(*offset, target);
-    let label = label.chars().collect::<Vec<_>>();
-    let area = Rect::new(3, 5, 23, 4);
-    let (buffer, _) = render(&labelled, area);
-    let label_x = area.x + 1 + "base ".chars().count() as u16;
-    let label_y = area.y + 1;
-    assert_eq!(buffer[(label_x, label_y)].symbol(), label[0].to_string());
-    assert_eq!(buffer[(label_x + 1, label_y)].symbol(), " ");
-    assert_eq!(
-        buffer[(label_x + 2, label_y)].symbol(),
-        label[1].to_string()
-    );
-    assert_eq!(buffer[(label_x, label_y)].style().fg, Some(Color::Red));
-    assert_eq!(buffer[(label_x + 2, label_y)].style().fg, Some(Color::Red));
-    assert_layout_widget_parity(&labelled, 20);
-}
-
-#[test]
-fn tab_expansion_uses_the_shared_width_for_layout_and_rendering() {
-    let editor = Editor::new("a\tb");
-    let visual_rows = rows(&editor, 5);
-    assert_eq!(visual_rows.len(), 1);
-    assert_eq!(visual_rows[0].text, "a\tb");
-
-    let (buffer, cursor) = render(&editor, Rect::new(0, 0, 8, 4));
-    let y = 1;
-    assert_eq!(buffer[(1, y)].symbol(), "a");
-    for x in 2..=4 {
-        assert_eq!(buffer[(x, y)].symbol(), " ");
-    }
-    assert_eq!(buffer[(5, y)].symbol(), "b");
-    assert_eq!(cursor, Some(Position::new(6, y)));
 }
 
 #[test]

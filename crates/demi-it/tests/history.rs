@@ -1,9 +1,7 @@
 //! Ticket 15: real daemon/shim/fake, isolated HOME, no harness credentials.
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Stdio;
 mod common;
 use common::{BIN, Client, World, until};
 
@@ -17,52 +15,17 @@ impl World {
         world
     }
     fn start(&mut self) {
-        self.starts += 1;
-        let log = fs::File::create(self.path(&format!("daemon.{}.log", self.starts))).unwrap();
-        self.daemon = Some(
-            self.cmd(BIN)
-                .arg("daemon")
-                .stdin(Stdio::null())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
-        until(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok());
+        self.start_daemon(&[]);
     }
     fn kill_and_unlink_socket(&mut self) {
         self.kill_daemon();
         let _ = fs::remove_file(self.path("rt/demid.sock"));
     }
-    fn dir(&self, id: &str) -> PathBuf {
-        self.agent_dir(id)
-    }
     fn work_jj(&self, args: &[&str]) -> String {
         self.jj(&self.path("work"), args)
     }
-    fn cli(&self, args: &[&str]) -> String {
-        let out = self.cmd(BIN).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
 }
 impl Client {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        self.request(method, params)
-    }
-
-    fn spawn(&mut self, w: &World, name: &str, task: &str) -> String {
-        self.ok(
-            "agents.spawn",
-            json!({"name":name,"role":"worker","cwd":w.path("work"),"task":task}),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .into()
-    }
     fn park(&mut self, world: &World, id: &str) {
         self.ok("agents.stop", json!({"id":id,"mode":"park"}));
         until(|| self.ok("agents.get", json!({"id":id}))["row"]["lifecycle"]["state"] == "parked");
@@ -75,10 +38,10 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(
-        &w,
-        "pages",
+    let id = c.spawn_named(
+        &w.path("work"),
         "fake:{\"reply\":\"one-two-three\",\"chunks\":3,\"delay_ms\":1}",
+        "pages",
     );
     c.idle(&id);
     c.park(&w, &id);
@@ -116,7 +79,7 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
     assert_eq!(Value::Array(entries), full["entries"]);
     for limit in [0, 1001] {
         let error = c
-            .call("transcript.get", json!({"id":id,"limit":limit}))
+            .request("transcript.get", json!({"id":id,"limit":limit}))
             .unwrap_err();
         assert_eq!(error["code"], -32602, "limit {limit}: {error}");
         assert_eq!(
@@ -125,7 +88,7 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
         );
     }
     // Missing history is explicit, not silently represented as an empty session.
-    fs::remove_file(w.dir(&id).join("events.1.log")).unwrap();
+    fs::remove_file(w.agent_dir(&id).join("events.1.log")).unwrap();
     let page = c.ok("transcript.get", json!({"id":id}));
     assert_eq!(page["unavailableLaunches"], json!([1]));
     assert_eq!(page["entries"].as_array().unwrap().len(), 4);
@@ -136,13 +99,13 @@ fn live_restart_reads_only_the_current_launch_not_older_logs() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "live-only", "old launch");
+    let id = c.spawn_named(&w.path("work"), "old launch", "live-only");
     c.idle(&id);
     c.park(&w, &id);
     c.ok("agents.send", json!({"id":id,"text":"live launch"}));
     c.idle(&id);
-    let old = w.dir(&id).join("events.1.log");
-    let saved = w.dir(&id).join("saved-history");
+    let old = w.agent_dir(&id).join("events.1.log");
+    let saved = w.agent_dir(&id).join("saved-history");
     fs::rename(&old, &saved).unwrap();
     fs::create_dir(&old).unwrap(); // deterministic read failure if restore touches history
     w.kill_and_unlink_socket();
@@ -172,7 +135,7 @@ fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "live-mem", "finished launch");
+    let id = c.spawn_named(&w.path("work"), "finished launch", "live-mem");
     c.idle(&id);
     c.park(&w, &id);
     c.ok("agents.send", json!({"id":id,"text":"live one"}));
@@ -187,7 +150,7 @@ fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
     });
     c.idle(&id);
     // Reading the live log now fails; transcript.get must not need it.
-    let live = w.dir(&id).join("events.2.log");
+    let live = w.agent_dir(&id).join("events.2.log");
     fs::set_permissions(&live, fs::Permissions::from_mode(0o000)).unwrap();
     c.ok("agents.send", json!({"id":id,"text":"live two"}));
     until(|| {
@@ -237,7 +200,7 @@ fn cli_show_pages_to_the_start() {
             json!({"reply":format!("done {n}"),"tools":tools})
         )
     };
-    let id = c.spawn(&w, "long", &task(1));
+    let id = c.spawn_named(&w.path("work"), &task(1), "long");
     c.idle(&id);
     c.park(&w, &id);
     for n in [2, 3] {
@@ -267,9 +230,9 @@ fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "reuse", "hello");
+    let id = c.spawn_named(&w.path("work"), "hello", "reuse");
     c.idle(&id);
-    assert!(c.call("agents.remove", json!({"id":id})).is_err());
+    assert!(c.request("agents.remove", json!({"id":id})).is_err());
     c.park(&w, &id);
     let session_dir = w.path("home/data/demi/pi-sessions").join(&id);
     let sessions: Vec<_> = fs::read_dir(&session_dir)
@@ -277,20 +240,20 @@ fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
         .map(|e| e.unwrap().path())
         .collect();
     assert!(!sessions.is_empty());
-    fs::write(w.dir(&id).join("unowned-marker"), "keep").unwrap();
+    fs::write(w.agent_dir(&id).join("unowned-marker"), "keep").unwrap();
     // The shim may still be exiting after ack; refusal is safe and retriable.
-    until(|| c.call("agents.remove", json!({"id":id})).is_ok());
+    until(|| c.request("agents.remove", json!({"id":id})).is_ok());
     assert!(sessions.iter().all(|p| p.is_file()));
-    assert!(w.dir(&id).join("unowned-marker").is_file());
-    assert!(!w.dir(&id).join("events.1.log").exists());
-    assert!(c.call("transcript.get", json!({"id":id})).is_err());
-    let id2 = c.spawn(&w, "reuse", "again");
+    assert!(w.agent_dir(&id).join("unowned-marker").is_file());
+    assert!(!w.agent_dir(&id).join("events.1.log").exists());
+    assert!(c.request("transcript.get", json!({"id":id})).is_err());
+    let id2 = c.spawn_named(&w.path("work"), "again", "reuse");
     assert_ne!(id, id2);
     c.idle(&id2);
     c.park(&w, &id2);
-    until(|| !lock_held(&w.dir(&id2)));
-    assert!(w.cli(&["remove", "reuse"]).contains("reuse: removed"));
-    assert!(w.cli(&["ls", "--json"]).contains("[]"));
+    until(|| !lock_held(&w.agent_dir(&id2)));
+    assert!(w.ok(&["remove", "reuse"]).contains("reuse: removed"));
+    assert!(w.ok(&["ls", "--json"]).contains("[]"));
 }
 
 fn lock_held(dir: &std::path::Path) -> bool {
@@ -313,16 +276,16 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
     w.work_jj(&["bookmark", "create", "main", "-r", "@"]);
     w.start();
     let mut c = w.client();
-    let owner = c.ok("agents.spawn",json!({"name":"owner","role":"worker","cwd":w.path("work"),"task":"own","workspace":{"kind":"isolated","base":"main"}}))["id"].as_str().unwrap().to_owned();
+    let owner = c.id("agents.spawn",json!({"name":"owner","role":"worker","cwd":w.path("work"),"task":"own","workspace":{"kind":"isolated","base":"main"}}));
     c.idle(&owner);
     let row = c.ok("agents.get", json!({"id":owner}))["row"].clone();
     let ws_path = PathBuf::from(row["cwd"].as_str().unwrap());
     let ws_id = row["workspaceId"].as_str().unwrap();
-    let reviewer = c.ok("agents.spawn",json!({"name":"reviewer","role":"worker","cwd":w.path("work"),"task":"review","workspace":{"kind":"join","workspace_id":ws_id}}))["id"].as_str().unwrap().to_owned();
+    let reviewer = c.id("agents.spawn",json!({"name":"reviewer","role":"worker","cwd":w.path("work"),"task":"review","workspace":{"kind":"join","workspace_id":ws_id}}));
     c.idle(&reviewer);
     c.park(&w, &owner);
     let refused = c
-        .call("agents.remove", json!({"id":owner,"workspace":"forget"}))
+        .request("agents.remove", json!({"id":owner,"workspace":"forget"}))
         .unwrap_err();
     assert!(
         refused["message"]
@@ -336,12 +299,12 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
     // A parked agent can still be resumed there: removing another agent
     // must not delete the workspace under it.
     let refused = c
-        .call("agents.remove", json!({"id":owner,"workspace":"forget"}))
+        .request("agents.remove", json!({"id":owner,"workspace":"forget"}))
         .unwrap_err();
     assert!(refused["message"].as_str().unwrap().contains("reviewer"));
     fs::write(ws_path.join("unsaved.txt"), "agent edit\n").unwrap();
     // Removed together, the shared workspace is forgotten by its last user.
-    let out = w.cli(&["remove", "reviewer", "owner", "--forget-workspace"]);
+    let out = w.ok(&["remove", "reviewer", "owner", "--forget-workspace"]);
     assert!(
         out.contains("reviewer: removed") && out.contains("owner: removed"),
         "{out}"
@@ -376,7 +339,7 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     w.start();
     let mut c = w.client();
     let mut isolated = |name: &str| {
-        let id = c.ok("agents.spawn",json!({"name":name,"role":"worker","cwd":w.path("work"),"task":"go","workspace":{"kind":"isolated","base":"main"}}))["id"].as_str().unwrap().to_owned();
+        let id = c.id("agents.spawn",json!({"name":name,"role":"worker","cwd":w.path("work"),"task":"go","workspace":{"kind":"isolated","base":"main"}}));
         c.idle(&id);
         let cwd = c.ok("agents.get", json!({"id":id}))["row"]["cwd"]
             .as_str()
@@ -388,11 +351,11 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     let kept = isolated("kept");
     let gone = isolated("gone");
     let pre = isolated("pre");
-    assert!(w.cli(&["forget", "pre"]).contains("pre: forgotten"));
-    let out = w.cli(&["remove", "pre"]);
+    assert!(w.ok(&["forget", "pre"]).contains("pre: forgotten"));
+    let out = w.ok(&["remove", "pre"]);
     assert!(!out.contains("Workspace kept"), "already forgotten: {out}");
     assert!(PathBuf::from(&pre).is_dir());
-    let out = w.cli(&["remove", "kept"]);
+    let out = w.ok(&["remove", "kept"]);
     assert!(
         out.contains(&format!(
             "Workspace kept at {kept}; forget it from its repo with `jj workspace forget demi-"
@@ -414,7 +377,7 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     // A workspace directory deleted by hand is still forgotten in jj.
     fs::remove_dir_all(&gone).unwrap();
     assert!(
-        w.cli(&["remove", "gone", "--forget-workspace"])
+        w.ok(&["remove", "gone", "--forget-workspace"])
             .contains("gone: removed")
     );
     let names = w.work_jj(&["workspace", "list", "-T", "name ++ \"\\n\""]);
@@ -434,23 +397,19 @@ fn configured_zero_retention_prunes_only_finished_launch_artifacts() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let old = c.spawn(&w, "old", "finished");
+    let old = c.spawn_named(&w.path("work"), "finished", "old");
     c.idle(&old);
     c.park(&w, &old);
-    let live = c.spawn(&w, "live", "still here");
+    let live = c.spawn_named(&w.path("work"), "still here", "live");
     c.idle(&live);
-    fs::write(w.dir(&old).join("unknown.log"), "keep").unwrap();
+    fs::write(w.agent_dir(&old).join("unknown.log"), "keep").unwrap();
     w.kill_and_unlink_socket();
-    fs::write(
-        w.path("home/config/demi/config.toml"),
-        "[logs]\nretention_days = 0\n",
-    )
-    .unwrap();
+    w.config("[logs]\nretention_days = 0\n");
     w.start();
     c = w.client();
-    until(|| !w.dir(&old).join("events.1.log").exists());
-    assert!(w.dir(&live).join("events.1.log").is_file());
-    assert!(w.dir(&old).join("unknown.log").is_file());
+    until(|| !w.agent_dir(&old).join("events.1.log").exists());
+    assert!(w.agent_dir(&live).join("events.1.log").is_file());
+    assert!(w.agent_dir(&old).join("unknown.log").is_file());
     assert!(w.path("home/data/demi/pi-sessions").join(&old).is_dir());
     let t = c.ok("transcript.get", json!({"id":old}));
     assert_eq!(t["unavailableLaunches"], json!([1]));

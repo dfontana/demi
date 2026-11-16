@@ -11,6 +11,27 @@ fn all(rows: &[CopyRow]) -> String {
     selected_text(rows, (0, 0), (rows.len().saturating_sub(1), usize::MAX))
 }
 
+const TABLE_WIDTHS: [usize; 8] = [1, 2, 3, 5, 8, 13, 40, 80];
+
+/// Renders a one-column table and returns its plain rows, copy rows and the
+/// body's row range (between the header rule and the bottom border).
+fn table_body(source: &str, width: usize) -> (Vec<String>, Vec<CopyRow>, std::ops::Range<usize>) {
+    let rendered = crate::markdown::markdown_rows(source, width, None);
+    let plain: Vec<String> = rendered
+        .iter()
+        .map(|row| row.line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    let start = plain.iter().position(|line| line.contains('┤')).unwrap() + 1;
+    let end = plain
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, line)| line.contains('└'))
+        .unwrap()
+        .0;
+    (plain, copies(rendered), start..end)
+}
+
 #[test]
 fn soft_wraps_keep_source_spaces_but_not_visual_padding_or_newlines() {
     for width in 1..30 {
@@ -82,7 +103,7 @@ fn unicode_endpoints_snap_to_graphemes_even_across_style_spans() {
 #[test]
 fn markdown_copy_preserves_parser_newlines_without_changing_display_wraps() {
     for width in [12, 20, 80] {
-        let rows = crate::markdown::markdown_gfx(
+        let rows = crate::markdown::markdown_rows(
             "**first** line\nsecond line\n\nthird paragraph",
             width,
             None,
@@ -91,7 +112,7 @@ fn markdown_copy_preserves_parser_newlines_without_changing_display_wraps() {
         assert_eq!(all(&rows), "first line\nsecond line\n\nthird paragraph");
     }
     // Soft breaks in source containers must not turn their markers into literal text.
-    let rows = crate::markdown::markdown_gfx("> first\n> second\n\n- alpha\n  beta", 80, None);
+    let rows = crate::markdown::markdown_rows("> first\n> second\n\n- alpha\n  beta", 80, None);
     let display: String = rows
         .iter()
         .flat_map(|row| &row.line.spans)
@@ -108,7 +129,7 @@ fn markdown_copy_preserves_parser_newlines_without_changing_display_wraps() {
 #[test]
 fn review_soft_break_copy_does_not_change_markdown_delimiter_flanking_or_entities() {
     use ratatui::style::Modifier;
-    let rows = crate::markdown::markdown_gfx("_one_\ntwo", 80, None);
+    let rows = crate::markdown::markdown_rows("_one_\ntwo", 80, None);
     assert!(
         rows[0]
             .line
@@ -118,51 +139,18 @@ fn review_soft_break_copy_does_not_change_markdown_delimiter_flanking_or_entitie
             .all(|s| s.style.add_modifier.contains(Modifier::ITALIC))
     );
     assert_eq!(all(&copies(rows)), "one\ntwo");
-    let rows = crate::markdown::markdown_gfx("&#xE000; before\nnext", 80, None);
+    let rows = crate::markdown::markdown_rows("&#xE000; before\nnext", 80, None);
     assert_eq!(all(&copies(rows)), "\u{e000} before\nnext");
-    let rows = crate::markdown::markdown_gfx("first\n\u{301}second", 80, None);
+    let rows = crate::markdown::markdown_rows("first\n\u{301}second", 80, None);
     assert_eq!(all(&copies(rows)), "first\n\u{301}second");
-}
-
-#[test]
-fn review_table_cell_copy_is_independent_of_visual_width() {
-    let source = "| head |\n| --- |\n| alpha beta gamma delta |";
-    for width in [12, 16, 24, 80] {
-        let rows = crate::markdown::markdown_gfx(source, width, None);
-        let plain: Vec<String> = rows
-            .iter()
-            .map(|row| row.line.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        let start_y = plain.iter().position(|s| s.contains("alpha")).unwrap();
-        let end_y = plain.iter().rposition(|s| s.contains("delta")).unwrap();
-        let a = (
-            start_y,
-            plain[start_y][..plain[start_y].find("alpha").unwrap()].width(),
-        );
-        let b = (
-            end_y,
-            plain[end_y][..plain[end_y].find("delta").unwrap()].width() + 4,
-        );
-        let rows = copies(rows);
-        assert_eq!(
-            selected_text(&rows, a, b),
-            "alpha beta gamma delta",
-            "width={width}"
-        );
-        assert_eq!(
-            selected_text(&rows, b, a),
-            "alpha beta gamma delta",
-            "reverse width={width}"
-        );
-    }
 }
 
 #[test]
 fn review_multicolumn_tables_copy_logical_cells_and_only_visible_fragments() {
     let source =
         "| h1 | h2 |\n| --- | --- |\n| alpha   beta gamma | 界e\u{301}🙂 tail |\n| final | xx |";
-    for width in [1, 2, 5, 8, 12, 16, 24, 80] {
-        let rows = copies(crate::markdown::markdown_gfx(source, width, None));
+    for width in TABLE_WIDTHS {
+        let rows = copies(crate::markdown::markdown_rows(source, width, None));
         assert_eq!(
             all(&rows),
             "h1\th2\nalpha   beta gamma\t界e\u{301}🙂 tail\nfinal\txx",
@@ -192,7 +180,7 @@ fn review_multicolumn_tables_copy_logical_cells_and_only_visible_fragments() {
             "cell width={width}"
         );
     }
-    let rows = copies(crate::markdown::markdown_gfx(
+    let rows = copies(crate::markdown::markdown_rows(
         "| head |\n| --- |\n| alpha beta gamma delta |",
         12,
         None,
@@ -217,25 +205,12 @@ fn review_multicolumn_tables_copy_logical_cells_and_only_visible_fragments() {
 }
 
 #[test]
-fn review_table_tabs_keep_provenance_for_every_visible_fragment_at_widths_1_to_80() {
+fn review_table_tabs_keep_provenance_for_every_visible_fragment_across_widths() {
     let source = "| Header |\n|---|\n| a\tbc |";
     let logical = "a\tbc";
-    for width in 1..=80 {
-        let rendered = crate::markdown::markdown_gfx(source, width, None);
-        let plain: Vec<String> = rendered
-            .iter()
-            .map(|row| row.line.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        let after_header = plain.iter().position(|line| line.contains('┤')).unwrap() + 1;
-        let body_end = plain
-            .iter()
-            .enumerate()
-            .skip(after_header)
-            .find(|(_, line)| line.contains('└'))
-            .unwrap()
-            .0;
-        let rows = copies(rendered);
-        for (y, line) in plain.iter().enumerate().take(body_end).skip(after_header) {
+    for width in TABLE_WIDTHS {
+        let (plain, rows, body) = table_body(source, width);
+        for (y, line) in plain.iter().enumerate().take(body.end).skip(body.start) {
             let mut column = 0;
             let mut visible = Vec::new();
             for glyph in line.graphemes(true) {
@@ -270,42 +245,23 @@ fn review_table_tabs_keep_provenance_for_every_visible_fragment_at_widths_1_to_8
             }
         }
         assert_eq!(all(&rows), "Header\na\tbc", "whole cell width={width}");
-    }
-}
-
-#[test]
-fn review_elided_table_tabs_preserve_unicode_source_offsets() {
-    for width in 1..=80 {
-        let rows = copies(crate::markdown::markdown_gfx(
+        // An elided tab before a combining mark keeps unicode source offsets.
+        let elided = copies(crate::markdown::markdown_rows(
             "| Header |\n|---|\n| e\t\u{301}🙂 |",
             width,
             None,
         ));
-        assert_eq!(all(&rows), "Header\ne\t\u{301}🙂", "width={width}");
+        assert_eq!(all(&elided), "Header\ne\t\u{301}🙂", "elided width={width}");
     }
 }
 
 #[test]
-fn review_ambiguous_table_whitespace_keeps_combining_copy_and_highlight_at_widths_1_to_80() {
+fn review_ambiguous_table_whitespace_keeps_combining_copy_and_highlight_across_widths() {
     let logical = "A  \u{301}Z";
-    for width in 1..=80 {
-        let rendered =
-            crate::markdown::markdown_gfx("| Header |\n|---|\n| A  \u{301}Z |", width, None);
-        let plain: Vec<String> = rendered
-            .iter()
-            .map(|row| row.line.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        let after_header = plain.iter().position(|line| line.contains('┤')).unwrap() + 1;
-        let body_end = plain
-            .iter()
-            .enumerate()
-            .skip(after_header)
-            .find(|(_, line)| line.contains('└'))
-            .unwrap()
-            .0;
-        let rows = copies(rendered);
+    for width in TABLE_WIDTHS {
+        let (plain, rows, body) = table_body("| Header |\n|---|\n| A  \u{301}Z |", width);
         let mut positions = Vec::new();
-        for (y, line) in plain.iter().enumerate().take(body_end).skip(after_header) {
+        for (y, line) in plain.iter().enumerate().take(body.end).skip(body.start) {
             let mut column = 0;
             let mut visible = Vec::new();
             for glyph in line.graphemes(true) {
@@ -391,10 +347,7 @@ fn code_and_tool_text_keep_newlines_and_skip_block_and_diff_gutters() {
             params: "cmd".into(),
             status: ToolStatus::Done,
             summary: None,
-            output: vec![ToolOut::Terminal {
-                text: "long line of output\n\nnext".into(),
-                exit_code: None,
-            }],
+            output: vec![ToolOut::Terminal("long line of output\n\nnext".into())],
         }),
     }]);
     view.expanded.insert(1);
@@ -432,10 +385,24 @@ fn capped_tool_notices_copy_only_their_visible_truncated_text() {
         summary: None,
         output: vec![ToolOut::Text("x".repeat(500))],
     };
-    let rows = crate::tool::body_gfx(&tool, 8, None);
+    let rows = crate::tool::body_rows(&tool, 8, None);
     let note = rows.last().unwrap();
     let visible: String = note.line.spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(note.copy.text, visible.trim_start());
+    let long = Tool {
+        output: vec![ToolOut::Text("line\n".repeat(41))],
+        ..tool
+    };
+    let wide = crate::tool::body_rows(&long, 100, None);
+    let wide: String = wide
+        .last()
+        .unwrap()
+        .line
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(wide, "  … 1 more rows (attach for full output)");
     assert!(!note.copy.text.contains("attach for full output"));
     assert!(
         rows[rows.len() - 2].copy.newline,

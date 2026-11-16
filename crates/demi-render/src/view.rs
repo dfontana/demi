@@ -4,7 +4,7 @@ use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
-use crate::wrap::{wrap_rows as wrap_line, wrap_rows_indent as wrap_line_indent};
+use crate::wrap::{wrap_rows, wrap_rows_indent};
 use demi_protocol::event::TranscriptEntry;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -25,12 +25,14 @@ struct Placed {
     tool: bool,
 }
 
+/// How far tool, thinking and mail blocks sit right of prose.
+pub(crate) const BLOCK_INDENT: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     rev: u64,
     width: usize,
     expanded: bool,
-    focused: bool,
     graphics: Option<Kitty>,
 }
 
@@ -104,42 +106,33 @@ fn indented(lines: Vec<Row>, indent: usize) -> Vec<Row> {
         .collect()
 }
 
-fn render_item(
-    item: &Item,
-    width: usize,
-    expanded: bool,
-    focused: bool,
-    gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Row> {
+fn render_item(item: &Item, width: usize, expanded: bool, gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     // Blocks render narrower, then shift right (only once there's room to).
     let block = class(&item.body) == Class::Block;
-    let indent = if block && width > crate::tool::BLOCK_INDENT + 1 {
-        crate::tool::BLOCK_INDENT
+    let indent = if block && width > BLOCK_INDENT + 1 {
+        BLOCK_INDENT
     } else {
         0
     };
     let inner = width - indent;
-    let mut lines = match &item.body {
+    match &item.body {
         // Pushed results, agent messages and requests arrive as user prompts:
         // one collapsed row each; the owner's own text stays verbatim.
         ItemBody::Mail(text) => {
             indented(crate::tool::mail_lines(text, inner, expanded, gfx), indent)
         }
-        // Bold in the agent name's cyan, flush left, so the owner's turns stand out.
-        ItemBody::User(text) => wrap_line_indent(
+        // `theme::OWNER`, flush left, so the owner's turns stand out.
+        ItemBody::User(text) => wrap_rows_indent(
             Line::from(Span::raw(text.clone())).style(theme::OWNER),
             width,
             Some(0),
         ),
-        ItemBody::Assistant(md) => crate::markdown::markdown_gfx(md, width, gfx),
-        ItemBody::Image(img) => crate::graphics::lines(img, width, gfx)
-            .into_iter()
-            .map(Row::image)
-            .collect(),
+        ItemBody::Assistant(md) => crate::markdown::markdown_rows(md, width, gfx),
+        ItemBody::Image(img) => crate::graphics::lines(img, width, gfx),
         ItemBody::Thinking { text } => {
             indented(crate::tool::thinking_rows(text, inner, expanded), indent)
         }
-        ItemBody::Tool(t) => indented(crate::tool::tool_lines_gfx(t, inner, expanded, gfx), indent),
+        ItemBody::Tool(t) => indented(crate::tool::tool_rows(t, inner, expanded, gfx), indent),
         ItemBody::Notice { level, text } => {
             let style = match level {
                 Level::Info => theme::MUTED,
@@ -148,7 +141,7 @@ fn render_item(
             };
             text.lines()
                 .flat_map(|l| {
-                    wrap_line(
+                    wrap_rows(
                         Line::from(Span::styled(
                             format!("{}{l}", theme::MIDDLE_DOT_PREFIX),
                             style,
@@ -158,14 +151,7 @@ fn render_item(
                 })
                 .collect()
         }
-    };
-    if focused
-        && block
-        && let Some(first) = lines.first_mut()
-    {
-        first.line.style = first.line.style.patch(theme::HIGHLIGHT);
     }
-    lines
 }
 
 impl TranscriptView {
@@ -264,7 +250,6 @@ impl TranscriptView {
                 rev: item.rev,
                 width,
                 expanded: self.expanded.contains(&item.id),
-                focused: self.focused == Some(item.id),
                 graphics: self.graphics,
             };
             let render = || {
@@ -273,7 +258,7 @@ impl TranscriptView {
                     kitty,
                     placed: &mut images,
                 });
-                let lines = render_item(item, key.width, key.expanded, key.focused, gfx.as_mut());
+                let lines = render_item(item, key.width, key.expanded, gfx.as_mut());
                 Rendered { key, lines, images }
             };
             // Vacant entries render once, even if the result has no lines.
@@ -292,8 +277,16 @@ impl TranscriptView {
                 len: entry.lines.len(),
                 tool: here == Class::Block,
             });
+            let start = self.rows.len();
             self.rows
                 .extend(entry.lines.iter().map(|row| row.line.clone()));
+            // A focused block highlights its first row, outside the cache.
+            if self.focused == Some(item.id)
+                && here == Class::Block
+                && let Some(first) = self.rows.get_mut(start)
+            {
+                first.style = first.style.patch(theme::HIGHLIGHT);
+            }
             self.copy_rows
                 .extend(entry.lines.iter().map(|row| row.copy.clone()));
         }
@@ -413,232 +406,5 @@ impl TranscriptView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use demi_protocol::acp::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
-    use demi_protocol::ids::Timestamp;
-    use ratatui::style::Modifier;
-
-    fn view(bodies: Vec<ItemBody>) -> TranscriptView {
-        TranscriptView::new(
-            bodies
-                .into_iter()
-                .enumerate()
-                .map(|(id, body)| Item {
-                    id: id as ItemId,
-                    rev: 0,
-                    body,
-                })
-                .collect(),
-        )
-    }
-
-    fn plain(lines: &[Line<'_>]) -> Vec<String> {
-        lines.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn vacant_items_render_and_empty_results_stay_cached_until_invalidated() {
-        let mut v = view(vec![
-            ItemBody::Notice {
-                level: Level::Info,
-                text: String::new(),
-            },
-            ItemBody::Assistant("reply".into()),
-        ]);
-        assert_eq!(plain(v.layout(40)), ["reply"]);
-        assert!(v.cache[&0].lines.is_empty());
-        assert_eq!(v.placed[0].len, 0);
-        assert_eq!(v.hit(0), Some(Hit::Item(1)));
-
-        // Bodies without a revision bump must stay cached, including empty
-        // bodies. Bump another item to bypass the whole-layout stamp.
-        v.items[0].body = ItemBody::Notice {
-            level: Level::Info,
-            text: "new notice".into(),
-        };
-        v.items[1].rev += 1;
-        assert_eq!(plain(v.layout(40)), ["reply"]);
-        assert!(v.cache[&0].lines.is_empty());
-
-        v.items[0].rev += 1;
-        assert_eq!(plain(v.layout(40)), ["· new notice", "reply"]);
-        assert_eq!(v.hit(0), Some(Hit::Item(0)));
-    }
-
-    #[test]
-    fn named_key_invalidates_revision_width_focus_expansion_and_graphics() {
-        let mut v = view(vec![ItemBody::Thinking {
-            text: "first\n\nsecond".into(),
-        }]);
-        let collapsed = v.layout(40).to_vec();
-        assert_eq!(collapsed.len(), 1);
-        assert_eq!(
-            v.cache[&0].key,
-            Key {
-                rev: 0,
-                width: 40,
-                expanded: false,
-                focused: false,
-                graphics: None,
-            }
-        );
-        v.focus_step(true, 10);
-        let focused = v.layout(40).to_vec();
-        assert!(focused[0].style.add_modifier.contains(Modifier::REVERSED));
-        assert!(v.cache[&0].key.focused);
-        assert!(
-            !focused[0].spans[0]
-                .style
-                .add_modifier
-                .contains(Modifier::REVERSED)
-        );
-
-        v.toggle_focused();
-        assert!(v.layout(40).len() > collapsed.len());
-        assert!(v.cache[&0].key.expanded);
-        v.items[0].body = ItemBody::Thinking {
-            text: "changed".into(),
-        };
-        v.items[0].rev += 1;
-        assert!(plain(v.layout(40)).join("\n").contains("changed"));
-        assert_eq!(v.cache[&0].key.rev, 1);
-
-        for width in 0..=4 {
-            assert!(v.layout(width).iter().all(|line| line.width() <= width));
-            if width == 0 {
-                assert!(v.placed.is_empty());
-                assert_eq!(v.hit(0), None);
-            } else {
-                assert_eq!(v.cache[&0].key.width, width);
-                assert_eq!(v.hit(0), Some(Hit::Tool(0)));
-            }
-        }
-        v.graphics = Some(Kitty::default());
-        v.layout(40);
-        assert_eq!(v.cache[&0].key.graphics, v.graphics);
-        v.focused = None;
-        v.expanded.clear();
-        v.graphics = None;
-        assert_eq!(plain(v.layout(40)), ["  changed"]);
-        assert!(!v.cache[&0].key.focused);
-        assert!(!v.cache[&0].key.expanded);
-        assert_eq!(v.cache[&0].key.graphics, None);
-    }
-
-    #[test]
-    fn cached_classes_preserve_owner_notice_spacing_and_block_hits() {
-        let mut v = view(vec![
-            ItemBody::User("owner".into()),
-            ItemBody::Assistant("reply".into()),
-            ItemBody::Notice {
-                level: Level::Info,
-                text: "notice".into(),
-            },
-            ItemBody::Thinking {
-                text: "thought".into(),
-            },
-            ItemBody::Notice {
-                level: Level::Warn,
-                text: "warning".into(),
-            },
-            ItemBody::Mail("mail".into()),
-            ItemBody::Assistant("answer".into()),
-            ItemBody::User("next".into()),
-            ItemBody::User("last".into()),
-        ]);
-        let expected = [
-            "owner",
-            "",
-            "reply",
-            "· notice",
-            "",
-            "  thought",
-            "· warning",
-            "  mail",
-            "",
-            "answer",
-            "",
-            "next",
-            "",
-            "last",
-        ];
-        assert_eq!(plain(v.layout(40)), expected);
-        for row in [1, 4, 8, 10, 12] {
-            assert_eq!(v.hit(row), None);
-            assert!(!v.click(row));
-        }
-        assert_eq!(v.hit(3), Some(Hit::Item(2)));
-        assert_eq!(v.hit(5), Some(Hit::Tool(3)));
-        assert_eq!(v.hit(7), Some(Hit::Tool(5)));
-        assert_eq!(v.hit(13), Some(Hit::Item(8)));
-        v.scroll = 5;
-        assert_eq!(v.hit(0), Some(Hit::Tool(3)));
-        v.focus_step(true, 3);
-        assert_eq!(v.focused, Some(3));
-        v.focus_step(true, 3);
-        assert_eq!(v.focused, Some(5));
-        assert!(v.click(0));
-        assert!(v.expanded.contains(&3));
-        assert_eq!(v.hit(usize::MAX), None);
-    }
-
-    #[test]
-    fn cached_image_placements_survive_reflatten_and_clear_at_zero_width() {
-        // The adapter fixture's 1×1 PNG: no file or terminal access.
-        let mut v = view(vec![
-            ItemBody::Image(crate::model::Image {
-                mime: "image/png".into(),
-                data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into(),
-            }),
-            ItemBody::Assistant("reply".into()),
-        ]);
-        v.graphics = Some(Kitty::default());
-        v.layout(40);
-        let image = v.visible_images(1).pop().unwrap();
-        assert_eq!(v.image_ids(), [image.id].into());
-        assert_eq!(v.hit(0), Some(Hit::Item(0)));
-        v.items[1].rev += 1;
-        v.layout(40);
-        assert!(Arc::ptr_eq(&image, &v.visible_images(1)[0]));
-        v.scroll = 1;
-        assert!(v.visible_images(1).is_empty());
-        assert_eq!(v.image_ids(), [image.id].into());
-        assert!(v.layout(0).is_empty());
-        assert!(v.visible_images(10).is_empty());
-        assert!(v.image_ids().is_empty());
-        v.scroll = 0;
-        v.layout(40);
-        assert!(Arc::ptr_eq(&image, &v.visible_images(1)[0]));
-        v.graphics = None;
-        assert_eq!(plain(v.layout(40)), ["[image: image/png 1×1]", "reply"]);
-        assert!(v.image_ids().is_empty());
-    }
-
-    #[test]
-    fn sync_replacement_and_shrink_cannot_reuse_old_lines_or_hits() {
-        let entry = |text: &str| TranscriptEntry {
-            at: Timestamp(1),
-            update: SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new(text),
-            ))),
-        };
-        let mut v = TranscriptView::from_entries(&[entry("old"), entry("tail")]);
-        assert_eq!(plain(v.layout(40)), ["old", "tail"]);
-        v.sync(&[entry("replacement"), entry("tail")]);
-        assert_eq!(plain(v.layout(40)), ["replacement", "tail"]);
-        assert_eq!(v.cache[&0].key.rev, 1);
-        assert_eq!(v.cache[&1].key.rev, 0);
-        v.sync(&[entry("short")]);
-        assert_eq!(plain(v.layout(40)), ["short"]);
-        assert_eq!(v.cache[&0].key.rev, 0);
-        assert_eq!(v.cache.len(), 1);
-        assert_eq!(v.hit(0), Some(Hit::Item(0)));
-        assert_eq!(v.hit(1), None);
-        v.sync(&[]);
-        assert!(v.layout(40).is_empty());
-        assert!(v.cache.is_empty());
-        assert!(v.placed.is_empty());
-        assert_eq!(v.hit(0), None);
-    }
-}
+#[path = "../tests/unit/view.rs"]
+mod tests;

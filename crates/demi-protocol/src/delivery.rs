@@ -43,6 +43,12 @@ impl TurnStatus {
     }
 }
 
+impl std::fmt::Display for TurnStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `agents.wait`: block until a covered worker has a pending result, or the
 /// timeout passes. A result returned here is claimed and not pushed again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

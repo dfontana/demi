@@ -5,9 +5,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, Write},
-    os::unix::net::UnixStream,
     path::Path,
-    process::Stdio,
     time::{Duration, Instant},
 };
 mod common;
@@ -37,29 +35,15 @@ impl World {
         self.start_with_mcp_snapshot(None);
     }
     fn start_with_mcp_snapshot(&mut self, snapshot: Option<&str>) {
-        self.starts += 1;
-        let mut cmd = self.cmd(BIN);
-        cmd.arg("daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(self.path(&format!("daemon-{}.log", self.starts))).unwrap());
-        if let Some(snapshot) = snapshot {
-            cmd.env("PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT", snapshot);
-        }
-        self.daemon = Some(cmd.spawn().unwrap());
-        assert!(
-            wait(|| UnixStream::connect(self.path("rt/demid.sock")).is_ok()),
-            "{}",
-            self.logs()
-        );
+        let env: Vec<_> = snapshot
+            .map(|snapshot| ("PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT", snapshot))
+            .into_iter()
+            .collect();
+        self.start_daemon(&env);
     }
-    fn logs(&self) -> String {
-        (1..=self.starts)
-            .map(|n| fs::read_to_string(self.path(&format!("daemon-{n}.log"))).unwrap_or_default())
-            .collect()
-    }
-    fn kill(&mut self) {
+    fn restart(&mut self) {
         self.kill_daemon();
+        self.start();
     }
     fn finish(&self, id: &str) {
         fs::write(self.path(&format!("home/finish-{id}")), "").unwrap();
@@ -89,19 +73,6 @@ fn assistant_messages(snapshot: &Value) -> Vec<String> {
 }
 
 impl Client {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        self.request(method, params)
-    }
-
-    fn spawn(&mut self, w: &World, task: &str, env: Value) -> String {
-        self.ok(
-            "agents.spawn",
-            json!({"task":task,"role":"worker","cwd":w.path("work"),"env":env}),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .into()
-    }
     fn state(&mut self, id: &str) -> Value {
         self.ok("attach.status", json!({"id":id}))
     }
@@ -120,20 +91,15 @@ impl Client {
 #[test]
 fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
     let mut w = World::new();
-    fs::create_dir_all(w.path("home/config/demi")).unwrap();
-    fs::write(
-        w.path("home/config/demi/config.toml"),
-        "[limits]\nmax_running = 1\n",
-    )
-    .unwrap();
+    w.config("[limits]\nmax_running = 1\n");
     w.start();
     let mut c = w.client();
-    let parked = c.spawn(&w, "parked", json!({}));
+    let parked = c.spawn_worker_env(&w.path("work"), "parked", json!({}));
     c.idle(&parked);
     c.ok("agents.stop", json!({"id":parked,"mode":"park"}));
     // Mid-turn, it holds the only slot (idle workers hold none).
-    let active = c.spawn(
-        &w,
+    let active = c.spawn_worker_env(
+        &w.path("work"),
         &format!(
             "fake:{}",
             json!({"reply":"busy","chunks":1,"delay_ms":600_000})
@@ -145,7 +111,7 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
         row["lifecycle"]["state"] == "running"
             && !matches!(row["status"].as_str(), Some("idle" | "starting"))
     }));
-    let error = c.call("attach.begin", json!({"id":parked})).unwrap_err();
+    let error = c.request("attach.begin", json!({"id":parked})).unwrap_err();
     assert!(
         error["message"]
             .as_str()
@@ -157,7 +123,7 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
         "fake:{}",
         json!({"reply":"busy","chunks":1,"delay_ms":600_000})
     );
-    let queued = c.spawn(&w, &busy, json!({}));
+    let queued = c.spawn_worker_env(&w.path("work"), &busy, json!({}));
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     c.begin(&active, true); // transfers the existing slot, never a new one
     assert_eq!(c.row(&active)["lifecycle"]["state"], "attached");
@@ -171,10 +137,12 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
             && !matches!(row["status"].as_str(), Some("idle" | "starting"))
     }));
     c.ok("agents.stop", json!({"id":active,"mode":"park"}));
-    let cancelled = c.spawn(&w, "not yet launched", json!({}));
+    let cancelled = c.spawn_worker_env(&w.path("work"), "not yet launched", json!({}));
     c.ok("agents.stop", json!({"id":cancelled,"mode":"park"}));
     c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
-    let error = c.call("attach.begin", json!({"id":cancelled})).unwrap_err();
+    let error = c
+        .request("attach.begin", json!({"id":cancelled}))
+        .unwrap_err();
     assert!(
         error["message"].as_str().unwrap().contains("resume"),
         "a never-launched dispatch must prepare its workspace/task before attach: {error}"
@@ -187,7 +155,7 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
 }
 
 #[test]
-fn mcp_modes_survive_launch_relaunch_and_attach() {
+fn mcp_modes_and_tool_modifiers_survive_launch_relaunch_and_attach() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -218,17 +186,14 @@ fn mcp_modes_survive_launch_relaunch_and_attach() {
     for (index, (name, selection, expected_flag, expected_snapshot, supplied_snapshot)) in
         cases.into_iter().enumerate()
     {
-        let id = c.ok(
+        let id = c.id(
             "agents.spawn",
             json!({
                 "task":"seed", "role":"worker", "cwd":w.path("work"), "name":name,
-                "mcp":selection,
+                "mcp":selection, "tools":"+codemode,-write",
                 "env":{"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":supplied_snapshot}
             }),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        );
         c.idle(&id);
         let first = index * 4;
         assert!(wait(|| w.launches().len() > first), "initial {name} launch");
@@ -252,8 +217,17 @@ fn mcp_modes_survive_launch_relaunch_and_attach() {
             "post-attach {name} launch"
         );
 
-        for launch in &w.launches()[first..first + 4] {
+        for (n, launch) in w.launches()[first..first + 4].iter().enumerate() {
             let argv = launch["argv"].as_array().unwrap();
+            // Tool modifiers pass through as given, attached or not; only the
+            // attached launch (the third) is interactive, without Demi's prompt.
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--tools", "+codemode,-write"])
+            );
+            let attached = n == 2;
+            assert_eq!(argv.iter().any(|arg| arg == "rpc"), !attached, "{argv:?}");
+            assert!(!attached || !argv.iter().any(|arg| arg == "--append-system-prompt"));
             match expected_flag {
                 Some(value) => assert!(
                     argv.windows(2).any(|pair| pair == ["--mcp", value]),
@@ -275,16 +249,13 @@ fn configured_model_and_thinking_survive_park_resume_and_attach() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.ok(
+    let id = c.id(
         "agents.spawn",
         json!({
             "task":"seed", "role":"worker", "cwd":w.path("work"),
             "model":"fake/fake-1", "thinking":"low"
         }),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     c.idle(&id);
     assert!(wait(|| !w.launches().is_empty()), "initial launch");
     let option = |launch: &Value, flag: &str| -> String {
@@ -342,13 +313,7 @@ fn default_inherit_masks_a_stale_daemon_startup_snapshot_on_every_launch() {
     let mut w = World::new();
     w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));
     let mut c = w.client();
-    let id = c.ok(
-        "agents.spawn",
-        json!({"task":"seed", "role":"worker", "cwd":w.path("work"), "name":"inherit"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = c.spawn_named(&w.path("work"), "seed", "inherit");
     c.idle(&id);
     assert!(wait(|| !w.launches().is_empty()), "initial launch");
     c.ok("agents.stop", json!({"id":id,"mode":"park"}));
@@ -378,7 +343,7 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
     c.idle(&id);
     let result = c.begin(&id, false);
     assert_eq!(result["unsetEnv"], json!(["ZMX_SESSION"]));
@@ -390,7 +355,7 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
         "agents.interrupt",
         "agents.stop",
     ] {
-        assert!(c.call(method,json!({"id":id,"text":"competing","mode":if method=="agents.stop" {"park"} else {"auto"}})).is_err(),"{method}");
+        assert!(c.request(method,json!({"id":id,"text":"competing","mode":if method=="agents.stop" {"park"} else {"auto"}})).is_err(),"{method}");
     }
     // Run the exact host argv with its env/unsetEnv and inherited terminal.
     let args = result["argv"].as_array().unwrap();
@@ -409,7 +374,7 @@ fn handoff_detach_exit_hydrate_and_no_task_replay() {
         "attached"
     );
     assert!(
-        c.call("attach.end", json!({"id":id,"leaseId":"stale"}))
+        c.request("attach.end", json!({"id":id,"leaseId":"stale"}))
             .is_err()
     );
     w.finish(&id);
@@ -442,16 +407,15 @@ fn restart_while_attached_and_exit_while_daemon_down() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
     c.idle(&id);
     let a = c.begin(&id, false);
-    w.kill();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert_eq!(c.begin(&id, false)["leaseId"], a["leaseId"]);
-    assert!(c.call("agents.resume", json!({"id":id})).is_err());
+    assert!(c.request("agents.resume", json!({"id":id})).is_err());
     assert_eq!(c.row(&id)["lifecycle"]["state"], "attached");
-    w.kill();
+    w.kill_daemon();
     w.finish(&id);
     assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|e| e
         .unwrap()
@@ -464,7 +428,7 @@ fn restart_while_attached_and_exit_while_daemon_down() {
     assert!(
         wait(|| c.messages(&id).contains("attached reply")),
         "{}",
-        w.logs()
+        w.daemon_logs()
     );
     assert_eq!(w.launches().len(), 3, "one RPC, one TUI, one idle RPC");
 }
@@ -478,7 +442,7 @@ fn waits_without_blocking_daemon_and_force_cancels_a_dialog() {
         "fake:{}",
         json!({"reply":"slow response","chunks":3,"delay_ms":250})
     );
-    let id = c.spawn(&w, &task, json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
     assert!(wait(|| c.row(&id)["status"] == "thinking"));
     let mut other = w.client();
     let copy = id.clone();
@@ -487,7 +451,7 @@ fn waits_without_blocking_daemon_and_force_cancels_a_dialog() {
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
     assert_eq!(c.ok("daemon.status", json!({}))["agents"], 1);
     assert!(
-        c.call("agents.send", json!({"id":id,"text":"no race"}))
+        c.request("agents.send", json!({"id":id,"text":"no race"}))
             .is_err()
     );
     join.join().unwrap();
@@ -498,7 +462,7 @@ fn waits_without_blocking_daemon_and_force_cancels_a_dialog() {
         "fake:{}",
         json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
     );
-    let id2 = c.spawn(&w, &task, json!({}));
+    let id2 = c.spawn_worker_env(&w.path("work"), &task, json!({}));
     assert!(wait(|| c.row(&id2)["status"] == "waiting_input"));
     let start = Instant::now();
     c.begin(&id2, true);
@@ -513,10 +477,10 @@ fn creation_failure_is_recoverable_and_probe_failure_is_fail_closed() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
     c.idle(&id);
     fs::write(w.path("home/zmx-fail"), "").unwrap();
-    assert!(c.call("attach.begin", json!({"id":id})).is_err());
+    assert!(c.request("attach.begin", json!({"id":id})).is_err());
     let failed = c.state(&id);
     assert_eq!(failed["state"], "failed");
     assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
@@ -525,7 +489,7 @@ fn creation_failure_is_recoverable_and_probe_failure_is_fail_closed() {
     assert_ne!(a["leaseId"], failed["leaseId"]);
     fs::write(w.path("home/zmx-list-fail"), "").unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert!(c.call("agents.resume", json!({"id":id})).is_err());
+    assert!(c.request("agents.resume", json!({"id":id})).is_err());
     assert_eq!(c.state(&id)["state"], "attached");
     fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
     w.finish(&id);
@@ -540,7 +504,7 @@ fn a_session_switch_while_attached_is_not_followed() {
     w.start();
     let mut c = w.client();
     let other = w.path("elsewhere/other.jsonl");
-    let id = c.spawn(&w, "seed", json!({"DEMI_TEST_SWITCH":other}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({"DEMI_TEST_SWITCH":other}));
     c.idle(&id);
     c.begin(&id, false);
     w.finish(&id);
@@ -574,8 +538,8 @@ fn immediate_attach_waits_for_a_prompt_not_yet_consumed_by_pi() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(
-        &w,
+    let id = c.spawn_worker_env(
+        &w.path("work"),
         "must finish before EOF",
         json!({"DEMI_TEST_INPUT_DELAY":"0.3"}),
     );
@@ -591,8 +555,8 @@ fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(
-        &w,
+    let id = c.spawn_worker_env(
+        &w.path("work"),
         "async preflight work",
         json!({"DEMI_TEST_PREFLIGHT":"2"}),
     );
@@ -636,7 +600,7 @@ fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
     c.idle(&id);
     c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
@@ -650,8 +614,7 @@ fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
             .iter()
             .any(|t| t.starts_with("BEGIN-PREFIX"))
     }));
-    w.kill();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert!(wait(|| {
         assistant_messages(&c.ok("transcript.get", json!({"id":id})))
@@ -679,8 +642,7 @@ fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
     );
     assert!(!log.contains("Demi: your previous turn"));
     // A second restart reconstructs exactly the same snapshot and merged chunks.
-    w.kill();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert_eq!(
         c.ok("transcript.get", json!({"id":id}))["entries"],
@@ -693,13 +655,12 @@ fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
     c.idle(&id);
     fs::write(w.path("home/zmx-late"), "").unwrap();
-    assert!(c.call("attach.begin", json!({"id":id})).is_err());
+    assert!(c.request("attach.begin", json!({"id":id})).is_err());
     assert_eq!(c.state(&id)["state"], "failed");
-    w.kill();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.ok("agents.send", json!({"id":id,"text":"RPC owns the fence"}));
     assert!(wait(|| c.messages(&id).contains("ok: RPC owns the fence")));
@@ -720,7 +681,7 @@ fn restart_during_release_keeps_waiting_under_the_persisted_lease() {
         "fake:{}",
         json!({"reply":reply.trim_end(),"chunks":20,"delay_ms":150})
     );
-    let id = c.spawn(&w, &task, json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
     assert!(wait(|| c.row(&id)["status"] == "thinking"));
     let mut pending = w.client();
     writeln!(
@@ -731,13 +692,19 @@ fn restart_during_release_keeps_waiting_under_the_persisted_lease() {
     .unwrap();
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
     let lease = c.state(&id)["leaseId"].clone();
-    w.kill();
-    w.start();
+    w.restart();
     let mut c = w.client();
     // Still waiting: the busy turn is never cut off by closing stdin.
     assert_eq!(c.state(&id)["state"], "releasing");
-    assert!(c.call("agents.send", json!({"id":id,"text":"no"})).is_err());
-    assert!(wait(|| c.state(&id)["state"] == "attached"), "{}", w.logs());
+    assert!(
+        c.request("agents.send", json!({"id":id,"text":"no"}))
+            .is_err()
+    );
+    assert!(
+        wait(|| c.state(&id)["state"] == "attached"),
+        "{}",
+        w.daemon_logs()
+    );
     assert_eq!(c.begin(&id, false)["leaseId"], lease);
     let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
     assert_eq!(said, reply.trim_end(), "the whole turn finished first");
@@ -756,13 +723,13 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w, "seed", json!({"DEMI_TEST_TUI_EXIT":"3"}));
+    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({"DEMI_TEST_TUI_EXIT":"3"}));
     c.idle(&id);
     let a = c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
     let lease = json!({"id":id,"leaseId":a["leaseId"]});
     // The interactive harness holds the lock, so the lease is not stuck.
-    let refused = c.call("attach.release", json!({"id":id})).unwrap_err();
+    let refused = c.request("attach.release", json!({"id":id})).unwrap_err();
     assert!(refused.to_string().contains("lock"), "{refused}");
     w.finish(&id);
     assert!(wait(|| !w
@@ -782,7 +749,7 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     let receipt: Value = serde_json::from_str(&fs::read_to_string(receipt).unwrap()).unwrap();
     assert_eq!(receipt["code"], 3);
     assert!(
-        c.call("attach.release", json!({"id":id})).is_err(),
+        c.request("attach.release", json!({"id":id})).is_err(),
         "nothing to release"
     );
 
@@ -802,7 +769,10 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
         .exists()));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(c.state(&id)["state"], "attached");
-    assert!(c.call("agents.send", json!({"id":id,"text":"no"})).is_err());
+    assert!(
+        c.request("agents.send", json!({"id":id,"text":"no"}))
+            .is_err()
+    );
     // A listed zmx session also blocks release, independently of the flock.
     let listed = w.path(&format!(
         "rt/zmx/{}.json",
@@ -814,7 +784,7 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     )
     .unwrap();
     fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
-    let refused = c.call("attach.release", json!({"id":id})).unwrap_err();
+    let refused = c.request("attach.release", json!({"id":id})).unwrap_err();
     assert!(refused.to_string().contains("zmx session"), "{refused}");
     fs::write(w.path("home/zmx-list-fail"), "").unwrap();
     fs::remove_file(listed).unwrap();
@@ -835,7 +805,7 @@ fn default_wait_keeps_an_open_dialog_answerable() {
         "fake:{}",
         json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
     );
-    let id = c.spawn(&w, &task, json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
     assert!(wait(|| c.row(&id)["status"] == "waiting_input"));
     let mut pending = w.client();
     let copy = id.clone();
@@ -859,7 +829,7 @@ fn interrupt_ends_a_default_attach_wait() {
         "fake:{}",
         json!({"reply":reply,"chunks":300,"delay_ms":200})
     );
-    let id = c.spawn(&w, &task, json!({}));
+    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
     assert!(wait(|| c.row(&id)["status"] == "thinking"));
     let mut pending = w.client();
     let copy = id.clone();
@@ -869,7 +839,7 @@ fn interrupt_ends_a_default_attach_wait() {
     c.ok("agents.interrupt", json!({"id":id}));
     let result = join.join().unwrap();
     assert_eq!(result["leaseId"], c.state(&id)["leaseId"]);
-    assert!(c.call("agents.interrupt", json!({"id":id})).is_err());
+    assert!(c.request("agents.interrupt", json!({"id":id})).is_err());
     w.finish(&id);
     c.completed(&id);
     let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
@@ -901,7 +871,9 @@ fn request_claim(c: &mut Client) -> Value {
     }
 }
 fn assert_ack_refused(c: &mut Client, method: &str, params: Value, message: &str) {
-    let error = c.call(method, params).expect_err("ack should be refused");
+    let error = c
+        .request(method, params)
+        .expect_err("ack should be refused");
     assert_eq!(error["code"], 1);
     assert_eq!(error["message"], message);
 }
@@ -911,11 +883,11 @@ fn attached_result_without_bridge_waits_until_lease_returns() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.spawn(&w, "parent", json!({}));
+    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
     c.idle(&parent);
     let mut bridge = delivery_bridge(&w, &parent);
-    let child = bridge.spawn(
-        &w,
+    let child = bridge.spawn_worker_env(
+        &w.path("work"),
         "fake:{\"reply\":\"pending result\",\"chunks\":20,\"delay_ms\":50}",
         json!({}),
     );
@@ -935,11 +907,11 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.spawn(&w, "parent", json!({}));
+    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
     c.idle(&parent);
     let mut bridge = delivery_bridge(&w, &parent);
-    let child = bridge.spawn(
-        &w,
+    let child = bridge.spawn_worker_env(
+        &w.path("work"),
         "fake:{\"reply\":\"attached result\",\"chunks\":20,\"delay_ms\":50}",
         json!({}),
     );
@@ -963,8 +935,7 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         batch,
         "disconnect before ack must reoffer"
     );
-    w.kill();
-    w.start();
+    w.restart();
     c = w.client();
     let mut bridge = delivery_bridge(&w, &parent);
     assert_eq!(
@@ -1018,10 +989,7 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent = c.id("director.ensure", json!({}));
     c.idle(&parent);
     let mut bridge = delivery_bridge(&w, &parent);
     c.begin(&parent, false);
@@ -1030,13 +998,7 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
         "fake:{}",
         json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["red","blue"]}}],"reply":"thanks"})
     );
-    let worker = bridge.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":task}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let worker = bridge.spawn(&w.path("work"), &task);
     assert!(wait(|| c.row(&worker)["status"] == "waiting_input"));
 
     let batch = request_claim(&mut bridge);
@@ -1067,8 +1029,7 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
 
     // Pending bridge claims are memory-reserved only. A daemon restart must
     // reoffer the same still-open request until the bridge acknowledges it.
-    w.kill();
-    w.start();
+    w.restart();
     let mut bridge = delivery_bridge(&w, &parent);
     assert_eq!(
         request_claim(&mut bridge),
@@ -1104,8 +1065,7 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
     std::thread::sleep(Duration::from_millis(200));
     drop(bridge);
 
-    w.kill();
-    w.start();
+    w.restart();
     c = w.client();
     let mut bridge = delivery_bridge(&w, &parent);
     bridge

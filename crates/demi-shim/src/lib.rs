@@ -33,7 +33,7 @@ use std::time::Duration;
 use nix::unistd::{self, ForkResult};
 
 /// macOS `sun_path` is 104 bytes including the NUL (Linux 108); use the smaller.
-pub const SUN_PATH_MAX: usize = 103;
+pub(crate) const SUN_PATH_MAX: usize = 103;
 const DEFAULT_LINGER: Duration = Duration::from_secs(86_400);
 
 type Res<T> = Result<T, String>;
@@ -44,7 +44,7 @@ fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 
 /// Parsed `demi shim` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Opts {
+pub(crate) struct Opts {
     pub dir: PathBuf,
     pub id: String,
     pub launch: u32,

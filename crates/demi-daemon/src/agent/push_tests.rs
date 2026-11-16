@@ -1,60 +1,28 @@
 //! Notification-only intent must bridge the observed receipt/start status gap
 //! without changing public run status or admission (Q46).
-use super::log::EmitMode;
+use super::super::*;
 use super::*;
-use crate::daemon::history_tests::{daemon, record};
-use demi_adapters::driver::PromptDisposition;
+use crate::daemon::test_support::{daemon, director_record};
+use demi_adapters::driver::ControlResponse;
 
 fn actor(dir: &std::path::Path) -> Actor {
     let d = daemon(dir);
-    let mut rec = record("receipt-gap".into());
-    rec.role = Role::Director;
-    rec.spec.role = Role::Director;
+    let mut rec = director_record("receipt-gap".into());
     rec.lifecycle = Lifecycle::Running;
     d.reg.insert_agent(&rec).unwrap();
-    Actor {
-        d,
-        id: rec.id,
-        launch: 0,
-        codec: None,
-        conn: None,
-        notification_busy: Arc::new(AtomicBool::new(true)),
-        notification_restored: Arc::new(AtomicBool::new(true)),
-        notification_prompts: HashSet::new(),
-        transcript: Transcript::default(),
-        cursor: None,
-        last_seq: 0,
-        last_at: None,
-        replay_until: 0,
-        ring: Arc::new(Mutex::new(Ring::default())),
-        status: RunStatus::Idle,
-        stopping: None,
-        receipts: Receipts::default(),
-        want_stats: false,
-        stats_at: None,
-        tick_for: None,
-        attach: AttachState::default(),
-        awaiting_input: false,
-        checking_idle: false,
-        probe_state: false,
-        idle_since: None,
-        removed: false,
-        want_diffstat: false,
-        stale_note: None,
-        commands: None,
-    }
+    let mut actor = Actor::new(d, rec.id, Arc::default());
+    actor.status = RunStatus::Idle;
+    actor.notification_restored.store(true, Ordering::Relaxed);
+    actor
 }
 
 #[tokio::test]
 async fn ntfy_started_receipts_stay_pending_until_real_run_events_not_public_idle() {
     let temp = tempfile::tempdir().unwrap();
     let mut a = actor(temp.path());
-    for (id, disposition) in [
-        ("started", PromptDisposition::Started),
-        ("queued", PromptDisposition::Queued),
-    ] {
+    for (id, handled) in [("started", false), ("queued", false)] {
         a.notification_prompts.insert(id.into());
-        a.control_response(id.into(), Ok(ControlResponse::Prompt(disposition)))
+        a.control_response(id.into(), Ok(ControlResponse::Prompt { handled }))
             .await;
         assert!(a.notification_prompts.contains(id));
         assert_eq!(a.status, RunStatus::Idle);
@@ -83,7 +51,7 @@ async fn ntfy_started_receipts_stay_pending_until_real_run_events_not_public_idl
     // A delayed started receipt must not re-create intent after that run.
     a.control_response(
         "started".into(),
-        Ok(ControlResponse::Prompt(PromptDisposition::Started)),
+        Ok(ControlResponse::Prompt { handled: false }),
     )
     .await;
     assert!(a.notification_prompts.is_empty());
@@ -97,7 +65,7 @@ async fn ntfy_handled_and_refused_prompts_do_not_strand_idle_notifications() {
         .extend(["handled".into(), "refused".into(), "other".into()]);
     a.control_response(
         "handled".into(),
-        Ok(ControlResponse::Prompt(PromptDisposition::Handled)),
+        Ok(ControlResponse::Prompt { handled: true }),
     )
     .await;
     assert!(!a.notification_prompts.contains("handled"));
@@ -113,8 +81,8 @@ async fn ntfy_handled_and_refused_prompts_do_not_strand_idle_notifications() {
     );
 }
 
-#[path = "agent_push_regressions.rs"]
+#[path = "push_regressions.rs"]
 mod regressions;
 
-#[path = "agent_state_tests.rs"]
+#[path = "state_tests.rs"]
 mod state_tests;

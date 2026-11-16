@@ -24,7 +24,7 @@ Needs Pi 1.4.0, `zmx` and `jj` on `PATH`.
 
 **Landing work is yours.** Review with `demi diff <agent>` or `jj diff -r demi-<name>@`, then land it with jj however you like, or ask the director to integrate it (it never does on its own). Squashing out of a settled agent is fine: Demi updates its stale workspace before its next turn. Don't rewrite an agent's commit mid-turn, and don't point a bookmark at a live agent's `@`. A parent that dispatched nested children has the range `<base>..demi-<name>@` to land.
 
-**Cleaning up.** `demi forget <agent>` snapshots and forgets its workspace (edits survive as a visible commit); add `--delete-dir` once it's landed or unwanted. `demi remove <agent>` frees the name and Demi's logs (`--forget-workspace` does both). Harness session files are never deleted.
+**Cleaning up.** `demi forget <agent>` snapshots and forgets its workspace (edits survive as a visible commit); add `--delete-dir` once it's landed or unwanted. `demi remove <agent>` frees the name and Demi's logs (`--forget-workspace` does both). Harness session files are never deleted. What each refuses: DESIGN §9 and §5 Removal.
 
 **Config** is `~/.config/demi/config.toml` (DESIGN §5 Config). Useful keys:
 

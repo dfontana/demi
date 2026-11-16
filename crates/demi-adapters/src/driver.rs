@@ -7,20 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use demi_protocol::agent::{HarnessId, McpSel, SessionRef, UsageSnapshot};
-use demi_protocol::control::{AgentCommand as CommandInfo, CompactResult, ModelInfo, SessionStats};
+use demi_protocol::control::{AgentCommand, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::delivery::TurnStatus;
-use demi_protocol::event::{AgentEvent, TranscriptEntry};
+use demi_protocol::event::{AgentEvent, QueuedMessage, TranscriptEntry};
 use demi_protocol::ids::{AgentId, Timestamp};
-use demi_protocol::meta::Origin;
 
-use crate::command::AgentCommand;
-
-/// Display-only history read from the harness after an attach, appended to
-/// the display.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Hydration {
-    pub entries: Vec<TranscriptEntry>,
-}
+use crate::command::HarnessCommand;
 
 /// A set of stdin lines and their Pi-style response ids, returned to the
 /// daemon without exposing the harness wire format.
@@ -30,18 +22,14 @@ pub struct EncodedCommand {
     pub response_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PromptDisposition {
-    Started,
-    Queued,
-    Handled,
-    Unknown(String),
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlResponse {
-    Prompt(PromptDisposition),
-    Commands(Vec<CommandInfo>),
+    /// A prompt's acceptance. `handled`: it did not start or queue a run
+    /// (an extension command handled it), so no run events will follow.
+    Prompt {
+        handled: bool,
+    },
+    Commands(Vec<AgentCommand>),
     Models(Vec<ModelInfo>),
     ThinkingLevels(Vec<String>),
     Compact(CompactResult),
@@ -71,7 +59,7 @@ pub trait Harness: Debug + Send + Sync {
     fn entry_tail(&self, session: &SessionRef) -> Option<String>;
     /// Pi's own TUI commands which can be listed even when the process is
     /// parked. Dynamic commands are discovered only from a live session.
-    fn builtin_commands(&self) -> Vec<CommandInfo> {
+    fn builtin_commands(&self) -> Vec<AgentCommand> {
         Vec::new()
     }
     /// Reject input that is not a prompt in this harness (for example Pi's
@@ -80,22 +68,14 @@ pub trait Harness: Debug + Send + Sync {
         Ok(())
     }
     /// Validate a launch thinking selection without launching the harness.
-    /// The default retains Pi validation for existing Pi implementers;
-    /// other harnesses define their own policy by overriding this hook.
-    fn validate_thinking(&self, level: &str) -> Result<(), String> {
-        match self.id() {
-            HarnessId::Pi => crate::pi::validate_thinking(level),
-            _ => Ok(()),
-        }
+    /// No restriction unless a harness defines one.
+    fn validate_thinking(&self, _level: &str) -> Result<(), String> {
+        Ok(())
     }
     /// Validate a launch tool selection, without changing the forwarded value.
-    /// As with thinking, existing Pi implementers retain Pi's policy while
-    /// other harnesses have no default restrictions.
-    fn validate_tools(&self, tools: &str) -> Result<(), String> {
-        match self.id() {
-            HarnessId::Pi => crate::pi::validate_tools(tools),
-            _ => Ok(()),
-        }
+    /// No restriction unless a harness defines one.
+    fn validate_tools(&self, _tools: &str) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -118,7 +98,7 @@ pub struct Launch<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Idle {
     Confirmed,
-    /// Ask with `AgentCommand::GetState`; its answer comes back as `Probed`.
+    /// Ask with `HarnessCommand::GetState`; its answer comes back as `Probed`.
     Unconfirmed,
     /// Sent input is not acknowledged yet; a probe now would prove nothing.
     AwaitingReceipts,
@@ -140,29 +120,21 @@ pub enum Output {
     Probed,
     /// One model turn ended mid-run: a cheap point to refresh usage/context.
     TurnEnded,
-    /// The answer to `AgentCommand::Hydrate`. Never submit these entries to the harness.
-    Hydrated(Result<Hydration, String>),
+    /// The answer to `HarnessCommand::Hydrate`. Never submit these entries to the harness.
+    Hydrated(Result<Vec<TranscriptEntry>, String>),
     /// What a queue clear (interrupt or dequeue) took out of the harness's
     /// queue, in order: the owner's texts, and messages other agents sent
     /// (Demi's own pushes are left to their pending deliveries).
     QueueCleared {
         owner: Vec<String>,
-        others: Vec<ClearedMessage>,
+        /// Each with its sender's origin, never the owner's or Demi's.
+        others: Vec<QueuedMessage>,
     },
     /// A correlated, normalized reply to a control operation or `prompt`.
     Control {
         request_id: String,
         result: Result<ControlResponse, String>,
     },
-}
-
-/// A queued message another agent (or the director) sent, taken out by a
-/// queue clear; it is not the owner's to edit.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClearedMessage {
-    pub text: String,
-    pub follow_up: bool,
-    pub origin: Origin,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,13 +147,9 @@ pub struct Settlement {
 }
 
 pub trait Driver: Send {
-    /// Correlation ids in encoded sends. Opaque to the daemon.
-    fn send_id(&self, _line: &str) -> Option<String> {
-        None
-    }
     /// Stdin lines (no LF). Changes no state but id allocation: lines take
     /// effect when they come back from the log through `decode_input`.
-    fn encode(&mut self, cmd: &AgentCommand) -> Result<EncodedCommand, String>;
+    fn encode(&mut self, cmd: &HarnessCommand) -> Result<EncodedCommand, String>;
     /// One stdout record.
     fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output>;
     /// A stdout record over the shim's 8 MiB cap: only its first `head`
@@ -213,52 +181,5 @@ pub fn from_env(id: &HarnessId, data: &Path) -> Result<Arc<dyn Harness>, String>
     match id {
         HarnessId::Pi => Ok(Arc::new(crate::pi::PiHarness::from_env(data)?)),
         other => Err(format!("harness {other:?} is not supported yet")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An existing implementer with only the required, pre-hook methods.
-    #[derive(Debug)]
-    struct ExistingHarness(HarnessId);
-
-    impl Harness for ExistingHarness {
-        fn id(&self) -> HarnessId {
-            self.0.clone()
-        }
-        fn new_session(&self, _: &AgentId) -> SessionRef {
-            panic!("validation must not create a session")
-        }
-        fn argv(&self, _: &Launch) -> Result<Vec<String>, String> {
-            panic!("validation must not prepare a launch")
-        }
-        fn driver(&self, _: AgentId, _: u32, _: PathBuf) -> Box<dyn Driver> {
-            panic!("validation must not create a driver")
-        }
-        fn entry_tail(&self, _: &SessionRef) -> Option<String> {
-            panic!("validation must not read a session")
-        }
-    }
-
-    #[test]
-    fn validation_defaults_preserve_existing_pi_implementers_without_restricting_other_harnesses() {
-        let pi: &dyn Harness = &ExistingHarness(HarnessId::Pi);
-        assert_eq!(pi.validate_thinking("high"), Ok(()));
-        assert_eq!(
-            pi.validate_thinking("High"),
-            Err("unsupported Pi thinking level `High`".into())
-        );
-        assert_eq!(pi.validate_tools("+unknown,-write"), Ok(()));
-        assert_eq!(
-            pi.validate_tools("read,+edit"),
-            Err("Pi --tools cannot mix a plain allowlist with +name/-name modifiers".into())
-        );
-        for id in [HarnessId::Claude, HarnessId::Acp("test".into())] {
-            let h: &dyn Harness = &ExistingHarness(id);
-            assert_eq!(h.validate_thinking("not-a-Pi-level"), Ok(()));
-            assert_eq!(h.validate_tools("read,+edit"), Ok(()));
-        }
     }
 }

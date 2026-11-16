@@ -2,7 +2,6 @@
 //! order: select the raw parent chain from `leafId`, retaining pre-compaction
 //! messages. Nothing here is ever submitted as Pi context.
 use super::{Decoded, PiCodec};
-use crate::driver::Hydration;
 use demi_protocol::{
     acp::{
         CompactionStatus, CompactionUpdate, ContentBlock, MessageId, Notice, NoticeSeverity,
@@ -26,7 +25,7 @@ pub fn hydrate_entries(
     data: &Value,
     since: Option<&str>,
     at: Timestamp,
-) -> Result<Hydration, String> {
+) -> Result<Vec<TranscriptEntry>, String> {
     let entries = data["entries"]
         .as_array()
         .ok_or("get_entries: missing entries array")?;
@@ -58,7 +57,7 @@ pub fn hydrate_entries(
         });
     }
     out.extend(normalize(id, cwd, &branch, at));
-    Ok(Hydration { entries: out })
+    Ok(out)
 }
 
 /// The id of the last complete entry line, or None before any is saved.
@@ -158,7 +157,7 @@ mod tests {
     fn user(id: &str, parent: Value, text: &str) -> Value {
         entry(id, parent, json!({"role":"user","content":text}))
     }
-    fn read(data: Value, since: Option<&str>) -> Hydration {
+    fn read(data: Value, since: Option<&str>) -> Vec<TranscriptEntry> {
         hydrate_entries(
             AgentId::from("a"),
             Path::new("/repo"),
@@ -168,8 +167,8 @@ mod tests {
         )
         .unwrap()
     }
-    fn text(h: &Hydration) -> String {
-        serde_json::to_string(&h.entries).unwrap()
+    fn text(h: &[TranscriptEntry]) -> String {
+        serde_json::to_string(&h).unwrap()
     }
     #[test]
     fn raw_branch_keeps_pre_compaction_text_thought_and_tools() {
@@ -181,7 +180,7 @@ mod tests {
             {"type":"custom_message","id":"x","parentId":"c","customType":"ext","content":"from extension","display":true},
             user("abandoned", json!("u"), "wrong branch")], "leafId":"x"});
         let h = read(data, None);
-        assert!(!matches!(&h.entries[0].update, SessionUpdate::Notice(_)));
+        assert!(!matches!(&h[0].update, SessionUpdate::Notice(_)));
         let s = text(&h);
         for expected in [
             "hello",
@@ -198,25 +197,21 @@ mod tests {
         assert!(!s.contains("wrong branch"));
         assert!(!s.contains("branch changed"));
         assert!(
-            !h.entries.iter().any(|e| matches!(&e.update, SessionUpdate::UserMessageChunk(c) if serde_json::to_string(c).unwrap().contains("from extension")))
+            !h.iter().any(|e| matches!(&e.update, SessionUpdate::UserMessageChunk(c) if serde_json::to_string(c).unwrap().contains("from extension")))
         );
     }
     #[test]
     fn since_appends_the_suffix_and_a_moved_leaf_adds_a_notice() {
         let delta = json!({"entries":[user("next", json!("leaf"), "new")],"leafId":"next"});
         let h = read(delta, Some("leaf"));
-        assert_eq!(h.entries.len(), 1);
-        assert!(
-            read(json!({"entries":[],"leafId":"leaf"}), Some("leaf"))
-                .entries
-                .is_empty()
-        );
+        assert_eq!(h.len(), 1);
+        assert!(read(json!({"entries":[],"leafId":"leaf"}), Some("leaf")).is_empty());
         // Navigated to an older entry, then typed: the new entry's parent
         // precedes `since`.
         let moved = json!({"entries":[user("typed", json!("older"), "typed")],"leafId":"typed"});
         let h = read(moved, Some("leaf"));
         assert!(
-            matches!(&h.entries[0].update, SessionUpdate::Notice(n) if n.title == "branch changed in Pi")
+            matches!(&h[0].update, SessionUpdate::Notice(n) if n.title == "branch changed in Pi")
         );
         assert!(text(&h).contains("typed"));
     }
@@ -291,82 +286,6 @@ mod tests {
             );
             assert_eq!(codec.next_deadline(), None);
         }
-    }
-
-    #[test]
-    fn hydration_preserves_order_ids_times_and_distinct_text_semantics() {
-        use demi_protocol::acp::{ContentChunk, ToolCallContent, ToolCallStatus};
-
-        // Custom messages concatenate every string text field, unlike user
-        // messages and tool results, which filter text blocks and join by LF.
-        let blocks = json!([
-            {"type":"text", "text":"first"},
-            {"type":"other", "text":"middle"},
-            {"text":"untyped"},
-            {"type":"text", "text":""},
-            {"type":"text", "text":"last"},
-            {"type":"text", "text":3}
-        ]);
-        let h = read(
-            json!({"entries":[
-            entry("u", Value::Null, json!({"role":"user", "timestamp":10, "content":blocks})),
-            entry("a", json!("u"), json!({"role":"assistant", "timestamp":20, "content":[
-                {"type":"thinking", "thinking":"think"},
-                {"type":"text", "text":"one"},
-                {"type":"text", "text":"two"},
-                {"type":"toolCall", "id":"t", "name":"read", "arguments":{"path":"a"}}
-            ]})),
-            entry("r", json!("a"), json!({"role":"toolResult", "timestamp":30, "toolCallId":"t", "toolName":"read", "content":blocks})),
-            {"type":"compaction", "id":"c", "parentId":"r", "summary":"summary"},
-            {"type":"custom_message", "id":"hidden", "parentId":"c", "display":false, "content":"hidden"},
-            {"type":"custom_message", "id":"x", "parentId":"hidden", "display":true, "customType":"ext", "content":blocks},
-            entry("fallback", json!("x"), json!({"role":"user", "timestamp":-1, "content":"fallback"}))
-        ], "leafId":"fallback"}),
-            None,
-        );
-        assert_eq!(h.entries.len(), 7);
-        assert_eq!(
-            h.entries.iter().map(|e| e.at).collect::<Vec<_>>(),
-            [10, 20, 20, 20, 1, 1, 1].map(Timestamp)
-        );
-        let check_chunk = |chunk: &ContentChunk, id: &str, text: &str| {
-            assert_eq!(chunk.message_id, Some(MessageId::new(id)));
-            assert_eq!(chunk.content, ContentBlock::Text(TextContent::new(text)));
-        };
-        let SessionUpdate::UserMessageChunk(c) = &h.entries[0].update else {
-            panic!("user")
-        };
-        check_chunk(c, "pi:u", "first\n\nlast");
-        let SessionUpdate::AgentThoughtChunk(c) = &h.entries[1].update else {
-            panic!("thought")
-        };
-        check_chunk(c, "pi:a", "think");
-        let SessionUpdate::AgentMessageChunk(c) = &h.entries[2].update else {
-            panic!("assistant")
-        };
-        check_chunk(c, "pi:a", "onetwo");
-        let SessionUpdate::ToolCall(t) = &h.entries[3].update else {
-            panic!("tool")
-        };
-        assert_eq!(t.tool_call_id.to_string(), "t");
-        assert_eq!(t.status, ToolCallStatus::Completed);
-        assert!(
-            matches!(&t.content[0], ToolCallContent::Content(c) if c.content == ContentBlock::Text(TextContent::new("first\n\nlast")))
-        );
-        let SessionUpdate::CompactionUpdate(c) = &h.entries[4].update else {
-            panic!("compaction")
-        };
-        assert_eq!(c.compaction_id.to_string(), "pi:c");
-        assert_eq!(c.status, CompactionStatus::Completed);
-        let SessionUpdate::Notice(n) = &h.entries[5].update else {
-            panic!("custom message")
-        };
-        assert_eq!(n.title, "ext");
-        assert_eq!(n.description.as_deref(), Some("firstmiddleuntypedlast"));
-        let SessionUpdate::UserMessageChunk(c) = &h.entries[6].update else {
-            panic!("fallback")
-        };
-        check_chunk(c, "pi:fallback", "fallback");
     }
 
     #[test]

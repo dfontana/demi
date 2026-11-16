@@ -1,32 +1,41 @@
-use super::*;
+use super::{Actor, DIRECTOR_ATTACH_REFUSAL, KILL_GRACE, PARK_GRACE, Stopping, answer};
+use crate::shim;
+use crate::util::Result;
+use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::daemon::StopMode;
+use demi_shim::ShimRequest;
+use nix::sys::signal::Signal;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 impl Actor {
     pub(super) async fn retire_director(&mut self, reply: oneshot::Sender<Result<()>>) {
-        let rec = match self.record() {
-            Ok(rec) => rec,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
+        match self.director_retirement() {
+            Ok(true) => self.stop(StopMode::Kill, None, Some(reply)).await,
+            result => {
+                let _ = reply.send(result.map(|_| ()));
             }
-        };
-        if rec.role != Role::Director {
-            let _ = reply.send(Err("agent is not the global director".into()));
-            return;
         }
-        let lease_active = match self.d.reg.lease(&self.id) {
-            Ok(lease) => lease.is_some_and(|lease| lease.active()),
-            Err(error) => {
-                let _ = reply.send(Err(format!("cannot verify director attach state: {error}")));
-                return;
-            }
-        };
+    }
+
+    /// `Ok(true)` when the director must be killed before replacement,
+    /// `Ok(false)` when it is already gone.
+    fn director_retirement(&self) -> Result<bool> {
+        let rec = self.record()?;
+        if rec.role != Role::Director {
+            return Err("agent is not the global director".into());
+        }
+        let lease_active = self
+            .d
+            .reg
+            .lease(&self.id)
+            .map_err(|error| format!("cannot verify director attach state: {error}"))?
+            .is_some_and(|lease| lease.active());
         if lease_active || rec.lifecycle == Lifecycle::Attached {
-            let _ = reply.send(Err(DIRECTOR_ATTACH_REFUSAL.into()));
-            return;
+            return Err(DIRECTOR_ATTACH_REFUSAL.into());
         }
         if self.stopping.is_some() {
-            let _ = reply.send(Err("director is already stopping".into()));
-            return;
+            return Err("director is already stopping".into());
         }
         if self.conn.is_some() {
             let busy = self.status.is_starting_or_mid_turn()
@@ -36,26 +45,22 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|codec| codec.is_busy() || codec.has_open_requests());
             if busy {
-                let _ = reply.send(Err(
+                return Err(
                     "director is busy or has an open question; interrupt or let it settle before `demi director new`".into(),
-                ));
-                return;
+                );
             }
-            self.stop(StopMode::Kill, None, Some(reply)).await;
-            return;
+            return Ok(true);
         }
         if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
-            let _ = reply.send(Err(
+            return Err(
                 "director has a live shim whose state is unavailable; refusing replacement".into(),
-            ));
-            return;
+            );
         }
         // Cancel a not-yet-admitted director before replacing it, too.
-        if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
-            self.stop(StopMode::Kill, None, Some(reply)).await;
-            return;
-        }
-        let _ = reply.send(Ok(()));
+        Ok(matches!(
+            rec.lifecycle,
+            Lifecycle::Queued | Lifecycle::Starting
+        ))
     }
 
     pub(super) async fn stop(
@@ -67,18 +72,15 @@ impl Actor {
         if mode == StopMode::Park {
             match self.record() {
                 Ok(record) if record.role == Role::Director => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(
-                            "directors never park; use `demi stop --kill` only when you intend to stop one".into(),
-                        ));
-                    }
+                    answer(
+                        reply,
+                        Err("directors never park; use `demi stop --kill` only when you intend to stop one".into()),
+                    );
                     return;
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(error));
-                    }
+                    answer(reply, Err(error));
                     return;
                 }
             }
@@ -87,15 +89,11 @@ impl Actor {
             match self.d.cancel_queued(&self.id, mode) {
                 Ok(true) => {
                     self.d.drain_queue();
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Ok(()));
-                    }
+                    answer(reply, Ok(()));
                     return;
                 }
                 Err(e) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(e));
-                    }
+                    answer(reply, Err(e));
                     return;
                 }
                 Ok(false) => {}
@@ -109,9 +107,7 @@ impl Actor {
             {
                 self.set_lifecycle(Lifecycle::Stopped(StopReason::User));
             }
-            if let Some(reply) = reply {
-                let _ = reply.send(Ok(()));
-            }
+            answer(reply, Ok(()));
             return;
         }
         if let Some(s) = self.stopping.as_mut() {
@@ -135,9 +131,7 @@ impl Actor {
                     "demid: {}: cannot persist auto-park intent: {error}",
                     self.id
                 );
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(error));
-                }
+                answer(reply, Err(error));
                 return;
             }
         } else {
@@ -152,7 +146,9 @@ impl Actor {
         };
         match mode {
             StopMode::Park => {
-                let busy = self.status.needs_interrupt_before_park();
+                // Only idle and starting may close stdin without an
+                // interrupt; rate-limited and error statuses still need one.
+                let busy = !matches!(self.status, RunStatus::Idle | RunStatus::Starting);
                 let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
                     let _ = self.interrupt(None).await;

@@ -65,14 +65,14 @@ export function registerDemiTools(
         role: "worker" as const,
         task: params.task,
         cwd: params.cwd ?? ctx.cwd,
-        ...(Object.keys(environment).length === 0 ? {} : { env: environment }),
-        ...(params.name === undefined ? {} : { name: params.name }),
-        ...(workspace === undefined ? {} : { workspace }),
-        ...(params.model === undefined ? {} : { model: params.model }),
-        ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
-        ...(params.tools === undefined ? {} : { tools: params.tools }),
-        ...(params.no_queue === undefined ? {} : { noQueue: params.no_queue }),
-        ...(mcp === undefined ? {} : { mcp }),
+        env: Object.keys(environment).length === 0 ? undefined : environment,
+        name: params.name,
+        workspace,
+        model: params.model,
+        thinking: params.thinking,
+        tools: params.tools,
+        noQueue: params.no_queue,
+        mcp,
       };
       const spawned = await client.call(method.AGENTS_SPAWN, spec);
       const detail = await client.call(method.AGENTS_GET, { id: spawned.id });
@@ -150,21 +150,11 @@ export function registerDemiTools(
     }),
     async execute(_toolCallId, params, signal) {
       signal?.throwIfAborted();
-      // Capture the session before lookup's first await: stop/start while its
-      // reply is being delivered must not move this tool into the new session.
-      const cancellation = signal
-        ? AbortSignal.any([client.shutdownSignal, signal])
-        : client.shutdownSignal;
-      cancellation.throwIfAborted();
-      const ids = params.agent_ids === undefined ? undefined : await abortable(
-        Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id)),
-        cancellation,
-      );
-      cancellation.throwIfAborted();
+      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id));
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
-      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, cancellation);
+      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, signal);
       return { content: [{ type: "text", text: formatWait(result) }], details: result };
     },
   });
@@ -329,7 +319,6 @@ function formatRemoval(name: string, removed: RemoveResult): string {
   if (removed.keptEdits) {
     lines.push(`unsaved edits kept in commit ${removed.keptEdits.commit} (${removed.keptEdits.files.join(", ")})`);
   }
-  if (removed.cacheWarning) lines.push(`warning: ${removed.cacheWarning}`);
   return lines.join("\n");
 }
 
@@ -338,16 +327,13 @@ function formatRemoval(name: string, removed: RemoveResult): string {
  * before the reply (a daemon restart): demid released the wait's coverage and
  * any unwritten claim with the connection, so asking again within the
  * original deadline claims nothing twice. Refusals and aborts are not retried.
- * The caller captures cancellation before resolving agent names; use that
- * same signal through every retry, never a later session's lifecycle signal.
  */
 async function waitAcrossRestarts(
   client: BridgeClient,
   ids: string[] | undefined,
   timeoutMs: number | undefined,
-  cancellation: AbortSignal,
+  signal: AbortSignal | undefined,
 ): Promise<WaitResult> {
-  cancellation.throwIfAborted();
   const deadline = Date.now() + (timeoutMs ?? MAX_WAIT_MS);
   let backoff = WAIT_RETRY_INITIAL_MS;
   let first = true;
@@ -359,34 +345,17 @@ async function waitAcrossRestarts(
       return await client.callIsolated(method.AGENTS_WAIT, {
         ...(ids === undefined ? {} : { ids }),
         ...(wanted === undefined ? {} : { timeoutMs: wanted }),
-      }, cancellation);
+      }, signal);
     } catch (error) {
-      cancellation.throwIfAborted();
       if (!(error instanceof BridgeDisconnectedError)) throw error;
       const left = deadline - Date.now();
       if (left <= 0) {
         throw new Error(`${error.message}; the Demi daemon did not come back within the wait`);
       }
-      await sleep(Math.min(backoff, left), cancellation);
+      await sleep(Math.min(backoff, left), signal);
       backoff = Math.min(WAIT_RETRY_MAX_MS, backoff * 2);
     }
   }
-}
-
-/** Cancel a read-only lookup without closing the shared bridge connection.
- * Its eventual reply/rejection is still consumed, and the abort listener is
- * removed on success, failure and cancellation. Preserve the caller's reason. */
-function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    const onAbort = () => { cleanup(); reject(signal.reason); };
-    signal.addEventListener("abort", onAbort, { once: true });
-    pending.then(
-      (value) => { cleanup(); resolve(value); },
-      (error: unknown) => { cleanup(); reject(error); },
-    );
-    if (signal.aborted) onAbort();
-  });
 }
 
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -428,16 +397,9 @@ function formatRequestsForTool(requests: InteractionRequest[]): string {
   ).join("\n\n");
 }
 
-async function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
-  const rows = await client.call(method.AGENTS_LIST);
-  const named = rows.filter((row) => row.name === value);
-  if (named.length === 1) return named[0]!;
-  if (named.length > 1) throw new Error(`agent name ${value} is ambiguous`);
-  const prefix = value.toUpperCase();
-  const matches = rows.filter((row) => row.id.toUpperCase().startsWith(prefix));
-  if (matches.length === 1) return matches[0]!;
-  if (matches.length > 1) throw new Error(`${value} matches ${matches.length} agents`);
-  throw new Error(`no agent named ${value}`);
+/** The daemon's name-or-id-prefix resolution (DESIGN §5). */
+function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
+  return client.call(method.AGENTS_RESOLVE, { agent: value });
 }
 
 function parseMcpSelection(value?: string): McpSel | undefined {

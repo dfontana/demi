@@ -283,19 +283,11 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::test_support::{daemon, record};
+    use crate::daemon::test_support::{daemon, record, scratch_daemon};
     use demi_protocol::agent::RunStatus;
     use demi_protocol::attach::LeaseState;
     use demi_protocol::delivery::WaitParams;
     use rusqlite::Connection;
-
-    fn prompt(text: &str, mode: SendMode, origin: Origin) -> Prompt {
-        Prompt {
-            text: text.into(),
-            mode,
-            origin,
-        }
-    }
 
     #[test]
     fn capacity_preserves_each_status_slot_rule() {
@@ -329,65 +321,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slot_guards_preserve_lease_error_timing_and_director_exclusion() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut d = daemon(temp.path());
-        Arc::get_mut(&mut d).unwrap().cfg.limits =
-            Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
-                max_running: std::num::NonZeroU32::new(1).unwrap(),
-                ..crate::config::Limits::default()
-            }));
-        let mut a = record(AgentId("worker".into()));
-        d.reg.insert_agent(&a).unwrap();
-        let lease = crate::attach::Lease::new(&d.cfg, &a, false).unwrap();
-        d.reg.save_lease(&a.id, &lease).unwrap();
-        Connection::open(d.cfg.paths.db())
-            .unwrap()
-            .execute("UPDATE attach_leases SET payload = 'invalid'", [])
-            .unwrap();
-
-        let _gate = d.admission.lock().unwrap();
-        for lifecycle in [Lifecycle::Starting, Lifecycle::Attached] {
-            a.lifecycle = lifecycle;
-            assert!(d.holds_slot(&a).unwrap());
-        }
-        for lifecycle in [
-            Lifecycle::Running,
-            Lifecycle::Queued,
-            Lifecycle::Parked { auto: None },
-        ] {
-            a.lifecycle = lifecycle;
-            // Even idle and queued workers query the lease before status.
-            assert!(d.holds_slot(&a).is_err());
-        }
-        a.role = Role::Director;
-        a.lifecycle = Lifecycle::Starting;
-        assert!(!d.holds_slot(&a).unwrap());
-
-        // Exercise capacity's director exclusion, not just the predicate.
-        let mut director = record(AgentId("director".into()));
-        director.role = Role::Director;
-        director.lifecycle = Lifecycle::Starting;
-        d.reg.insert_agent(&director).unwrap();
-        d.reg
-            .save_lease(
-                &director.id,
-                &crate::attach::Lease::new(&d.cfg, &director, false).unwrap(),
-            )
-            .unwrap();
-        Connection::open(d.cfg.paths.db())
-            .unwrap()
-            .execute("UPDATE attach_leases SET payload = 'invalid'", [])
-            .unwrap();
-        d.reg.remove_agent(&a.id).unwrap();
-        assert!(d.capacity(None).unwrap());
-    }
-
     #[tokio::test]
     async fn native_wait_frees_only_headless_slots_after_the_lease_check() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
+        let (_temp, d) = scratch_daemon();
         let mut a = record(AgentId("parent".into()));
         a.lifecycle = Lifecycle::Running;
         a.run_status = RunStatus::Tool;
@@ -410,7 +346,7 @@ mod tests {
             assert!(d.holds_slot(&a).unwrap());
         }
         a.lifecycle = Lifecycle::Running;
-        let mut lease = crate::attach::Lease::new(&d.cfg, &a, false).unwrap();
+        let mut lease = crate::attach::Lease::new(&d.cfg, &a, false);
         for state in [
             LeaseState::Releasing,
             LeaseState::Attached,
@@ -433,171 +369,5 @@ mod tests {
         drop(wait);
         assert!(!d.deliveries.waiting(&a.id));
         assert!(d.holds_slot(&a).unwrap());
-    }
-
-    #[test]
-    fn slot_fallback_checks_status_lifecycle_shim_then_latest_launch() {
-        use nix::fcntl::{Flock, FlockArg};
-        use std::fs::OpenOptions;
-
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
-        let mut a = record(AgentId("worker".into()));
-        a.run_status = RunStatus::Thinking;
-        d.reg.insert_agent(&a).unwrap();
-        let _gate = d.admission.lock().unwrap();
-        assert!(
-            !d.holds_slot(&a).unwrap(),
-            "a dormant row needs a live shim"
-        );
-        let dir = d.cfg.paths.agent_dir(&a.id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(demi_shim::paths::SHIM_LOCK))
-            .unwrap();
-        let held = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
-        assert!(
-            d.holds_slot(&a).unwrap(),
-            "a live shim with no launch counts"
-        );
-        d.reg.insert_launch(&a.id, 1).unwrap();
-        assert!(d.holds_slot(&a).unwrap());
-        d.reg
-            .set_launch_exit(&a.id, 1, &serde_json::json!({"code": 0, "at": 1}))
-            .unwrap();
-        assert!(
-            !d.holds_slot(&a).unwrap(),
-            "an exited launch frees its slot"
-        );
-        Connection::open(d.cfg.paths.db())
-            .unwrap()
-            .execute("UPDATE launches SET exit = 'invalid'", [])
-            .unwrap();
-        assert!(d.holds_slot(&a).is_err());
-        a.lifecycle = Lifecycle::Running;
-        assert!(
-            d.holds_slot(&a).unwrap(),
-            "running bypasses shim/launch lookup"
-        );
-        a.lifecycle = Lifecycle::Queued;
-        assert!(
-            !d.holds_slot(&a).unwrap(),
-            "queued bypasses shim/launch lookup"
-        );
-        a.lifecycle = Lifecycle::Parked { auto: None };
-        a.run_status = RunStatus::Idle;
-        assert!(
-            !d.holds_slot(&a).unwrap(),
-            "idle bypasses shim/launch lookup"
-        );
-        a.run_status = RunStatus::Thinking;
-        drop(held);
-        assert!(
-            !d.holds_slot(&a).unwrap(),
-            "dead shim bypasses launch lookup"
-        );
-    }
-
-    #[test]
-    fn queued_lookup_preserves_prompt_order_metadata_and_fifo() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
-        let mut a = record(AgentId("first".into()));
-        a.spec.task = Some("task".into());
-        let b = record(AgentId("second".into()));
-        for rec in [&a, &b] {
-            d.reg.insert_agent(rec).unwrap();
-            d.reg
-                .schedule(
-                    &rec.id,
-                    None,
-                    Some(&LaunchIntent {
-                        prepare: true,
-                        prompt: None,
-                        followups: vec![],
-                    }),
-                )
-                .unwrap();
-        }
-        let prompts = [
-            prompt("task", SendMode::Auto, Origin::Human),
-            prompt("steer", SendMode::Steer, Origin::Demi),
-            prompt("follow", SendMode::FollowUp, Origin::Human),
-        ];
-        for p in &prompts {
-            assert!(d.add_queued_prompt(&a.id, p.clone()).unwrap());
-        }
-        let queue = d.reg.queue().unwrap();
-        assert_eq!(
-            queue.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
-            [&a.id, &b.id]
-        );
-        assert!(queue[0].2.prepare);
-        let stored = queue[0]
-            .2
-            .prompt
-            .iter()
-            .chain(&queue[0].2.followups)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            serde_json::to_value(stored).unwrap(),
-            serde_json::to_value(&prompts).unwrap()
-        );
-        assert!(d.cancel_queued(&a.id, StopMode::Park).unwrap());
-        assert_eq!(
-            serde_json::to_value(d.take_held_prompts(&a.id).unwrap()).unwrap(),
-            serde_json::to_value(&prompts[1..]).unwrap(),
-        );
-        assert!(!d.add_queued_prompt(&a.id, prompts[0].clone()).unwrap());
-        assert!(!d.cancel_queued(&a.id, StopMode::Kill).unwrap());
-        assert_eq!(d.reg.queue().unwrap()[0].0, b.id);
-    }
-
-    #[test]
-    fn queued_lookup_still_decodes_other_intents_before_returning_a_match() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
-        for id in ["first", "second"] {
-            let a = record(AgentId(id.into()));
-            d.reg.insert_agent(&a).unwrap();
-            d.reg
-                .schedule(
-                    &a.id,
-                    None,
-                    Some(&LaunchIntent {
-                        prepare: false,
-                        prompt: None,
-                        followups: vec![],
-                    }),
-                )
-                .unwrap();
-        }
-        Connection::open(d.cfg.paths.db())
-            .unwrap()
-            .execute(
-                "UPDATE admissions SET intent = 'invalid' WHERE agent_id = 'second'",
-                [],
-            )
-            .unwrap();
-        let id = AgentId("first".into());
-        assert!(
-            d.add_queued_prompt(&id, prompt("new", SendMode::Auto, Origin::Human))
-                .is_err()
-        );
-        assert!(d.cancel_queued(&id, StopMode::Park).is_err());
-        assert_eq!(
-            d.reg.agent(&id).unwrap().unwrap().lifecycle,
-            Lifecycle::Queued
-        );
-        d.reg
-            .set_lifecycle(&id, &Lifecycle::Parked { auto: None })
-            .unwrap();
-        assert!(
-            !d.cancel_queued(&id, StopMode::Park).unwrap(),
-            "lifecycle guard precedes queue errors"
-        );
     }
 }

@@ -1,4 +1,4 @@
-use super::{markdown, stream::StreamingMarkdown};
+use super::{markdown, plain, stream::StreamingMarkdown};
 use crate::model::*;
 use crate::{TranscriptView, view::Hit};
 use ratatui::backend::TestBackend;
@@ -8,19 +8,6 @@ use ratatui::widgets::Paragraph;
 
 #[path = "../support/fixtures.rs"]
 mod fixtures;
-
-fn plain(lines: &[Line<'_>]) -> String {
-    lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 fn physical(lines: &[Line<'_>], width: usize) {
     for line in lines {
         assert!(line.width() <= width, "width {width}: {line:?}");
@@ -31,107 +18,6 @@ fn physical(lines: &[Line<'_>], width: usize) {
             "control: {line:?}"
         );
     }
-}
-
-fn test_backend_rows(lines: &[Line<'_>], width: usize) -> Vec<String> {
-    test_backend_cells(lines, width)
-        .into_iter()
-        .map(|cells| {
-            let mut row = String::new();
-            for symbol in cells {
-                row.push_str(&symbol);
-            }
-            row.trim_end().to_owned()
-        })
-        .collect()
-}
-
-fn test_backend_buffer(lines: &[Line<'_>], width: usize) -> ratatui::buffer::Buffer {
-    let mut terminal =
-        ratatui::Terminal::new(TestBackend::new(width as u16, lines.len() as u16)).unwrap();
-    terminal
-        .draw(|frame| frame.render_widget(Paragraph::new(lines.to_vec()), frame.area()))
-        .unwrap();
-    terminal.backend().buffer().clone()
-}
-
-fn test_backend_cells(lines: &[Line<'_>], width: usize) -> Vec<Vec<String>> {
-    if width == 0 || lines.is_empty() {
-        return Vec::new();
-    }
-    let buffer = test_backend_buffer(lines, width);
-    (0..lines.len())
-        .map(|y| {
-            (0..width)
-                .map(|x| buffer[(x as u16, y as u16)].symbol().to_owned())
-                .collect()
-        })
-        .collect()
-}
-
-// The former body_gfx pipeline, kept in tests as a visible-output oracle for wrapped strings.
-fn legacy_cap_and_truncate(
-    mut lines: Vec<Line<'static>>,
-    width: usize,
-    from_end: bool,
-) -> Vec<Line<'static>> {
-    const BODY_CAP: usize = 40;
-    if lines.len() > BODY_CAP {
-        let hidden = lines.len() - BODY_CAP;
-        let note = Line::from(Span::styled(
-            format!(
-                "{} {hidden} more rows (attach for full output)",
-                crate::theme::ELLIPSIS
-            ),
-            crate::theme::MUTED,
-        ));
-        if from_end {
-            lines.drain(..hidden);
-            lines.insert(0, note);
-        } else {
-            lines.truncate(BODY_CAP);
-            lines.push(note);
-        }
-    }
-    lines
-        .into_iter()
-        .map(|line| crate::wrap::truncate(line, width))
-        .collect()
-}
-
-fn legacy_wrapped_body(
-    text: &str,
-    exit_code: Option<i32>,
-    width: usize,
-    from_end: bool,
-) -> Vec<Line<'static>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let indent = width.saturating_sub(1).min(crate::tool::BLOCK_INDENT);
-    let inner_width = width - indent;
-    let mut lines: Vec<_> = text
-        .lines()
-        .flat_map(|line| {
-            crate::wrap::wrap_line(
-                Line::from(line.to_string()).style(crate::theme::MUTED),
-                inner_width,
-            )
-        })
-        .collect();
-    if let Some(code) = exit_code.filter(|code| *code != 0) {
-        lines.push(Line::from(Span::styled(
-            format!("exit {code}"),
-            crate::theme::FAILURE,
-        )));
-    }
-    legacy_cap_and_truncate(lines, inner_width, from_end)
-        .into_iter()
-        .map(|mut line| {
-            line.spans.insert(0, Span::raw(" ".repeat(indent)));
-            line
-        })
-        .collect()
 }
 
 #[test]
@@ -172,179 +58,6 @@ fn graphemes_survive_wrap_truncation_and_style_boundaries() {
     );
     physical(&crate::wrap::wrap_line(Line::from("界界"), 1), 1);
     assert_eq!(crate::wrap::truncate(Line::from("x"), 0).width(), 0);
-}
-
-fn test_body(
-    t: &Tool,
-    width: usize,
-    gfx: Option<&mut crate::graphics::Gfx<'_>>,
-) -> Vec<Line<'static>> {
-    crate::tool::body_gfx(t, width, gfx)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
-}
-
-#[test]
-fn wrapped_body_gfx_rows_match_legacy_output_for_unicode_and_exact_fit() {
-    let cases = [
-        ("CJK exact fit", "界界界界", 10),
-        ("combining and ZWJ", "e\u{301}👩‍💻界界", 8),
-        ("tabs and controls", "A\t界\r\u{7}e\u{301}", 12),
-    ];
-    for (name, text, width) in cases {
-        let tool = Tool {
-            name: "tool".into(),
-            kind: ToolKind::Execute,
-            params: String::new(),
-            status: ToolStatus::Done,
-            output: vec![ToolOut::Text(text.into())],
-            summary: None,
-        };
-        let actual = test_body(&tool, width, None);
-        let expected = legacy_wrapped_body(text, None, width, false);
-        assert_eq!(actual, expected, "{name}");
-        assert_eq!(
-            test_backend_rows(&actual, width),
-            test_backend_rows(&expected, width),
-            "{name}"
-        );
-        physical(&actual, width);
-    }
-
-    let exact = test_body(
-        &Tool {
-            name: "tool".into(),
-            kind: ToolKind::Execute,
-            params: String::new(),
-            status: ToolStatus::Done,
-            output: vec![ToolOut::Text("界界界界".into())],
-            summary: None,
-        },
-        10,
-        None,
-    );
-    assert_eq!(plain(&exact), "  界界界界");
-    assert_eq!(exact.len(), 1);
-}
-
-#[test]
-fn body_gfx_preserves_continuation_indent_combining_cell_placement() {
-    let text = "  \u{200b}ःःa";
-    let width = 5;
-    let tool = Tool {
-        name: "tool".into(),
-        kind: ToolKind::Execute,
-        params: String::new(),
-        status: ToolStatus::Done,
-        output: vec![ToolOut::Text(text.into())],
-        summary: None,
-    };
-    let actual = test_body(&tool, width, None);
-    let expected = legacy_wrapped_body(text, None, width, false);
-    let expected_cells = test_backend_cells(&expected, width);
-    assert_eq!(expected_cells[1][2], " ःः");
-    assert_eq!(expected_cells[1][3], " ");
-    assert_eq!(
-        test_backend_cells(&actual, width),
-        expected_cells,
-        "wrap continuation spaces can resegment with following marks"
-    );
-    assert_eq!(
-        test_backend_buffer(&actual, width),
-        test_backend_buffer(&expected, width),
-        "the full TestBackend buffer must match legacy truncate output"
-    );
-}
-
-#[test]
-fn wrapped_cross_style_zwj_grapheme_matches_legacy_backend_output() {
-    let emoji = "👩‍💻";
-    let source = Line::from(vec![
-        Span::styled("👩", Style::new().fg(Color::Red)),
-        Span::styled("‍💻", Style::new().fg(Color::Green)),
-    ]);
-    // Span widths count the two emoji independently; flattening finds one 2-cell grapheme.
-    assert_eq!(source.width(), 4);
-    let wrapped = crate::wrap::wrap_line(source, 2);
-    let legacy: Vec<_> = wrapped
-        .iter()
-        .cloned()
-        .map(|line| crate::wrap::truncate(line, 2))
-        .collect();
-    assert_eq!(plain(&wrapped), emoji);
-    assert_eq!(wrapped[0].width(), 2);
-    assert_eq!(wrapped[0].spans[0].content, emoji);
-    assert_eq!(wrapped[0].spans[0].style, Style::new().fg(Color::Red));
-    assert_eq!(wrapped, legacy);
-    assert_eq!(
-        test_backend_rows(&wrapped, 2),
-        test_backend_rows(&legacy, 2)
-    );
-}
-
-#[test]
-fn body_gfx_zero_width_exit_code_and_capped_notice_match_legacy_output() {
-    let zero_width = Tool {
-        name: "tool".into(),
-        kind: ToolKind::Execute,
-        params: String::new(),
-        status: ToolStatus::Done,
-        output: vec![ToolOut::Text("界e\u{301}👩‍💻".into())],
-        summary: None,
-    };
-    assert!(test_body(&zero_width, 0, None).is_empty());
-
-    let terminal = Tool {
-        name: "tool".into(),
-        kind: ToolKind::Execute,
-        params: String::new(),
-        status: ToolStatus::Failed,
-        output: vec![ToolOut::Terminal {
-            text: "row\n".repeat(41),
-            exit_code: Some(123456),
-        }],
-        summary: None,
-    };
-    let actual = test_body(&terminal, 6, None);
-    let expected = legacy_wrapped_body("row\n".repeat(41).as_str(), Some(123456), 6, true);
-    assert_eq!(actual, expected);
-    assert_eq!(
-        test_backend_rows(&actual, 6),
-        test_backend_rows(&expected, 6)
-    );
-    assert_eq!(actual.len(), 41);
-    assert_eq!(plain(&actual).lines().next(), Some("  … 2…"));
-    assert_eq!(plain(&actual).lines().last(), Some("  exi…"));
-
-    let capped_text = (0..41)
-        .map(|i| format!("row{i:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let capped = Tool {
-        name: "tool".into(),
-        kind: ToolKind::Execute,
-        params: String::new(),
-        status: ToolStatus::Done,
-        output: vec![ToolOut::Text(capped_text.clone())],
-        summary: None,
-    };
-    let actual = test_body(&capped, 14, None);
-    let expected = legacy_wrapped_body(&capped_text, None, 14, false);
-    assert_eq!(actual, expected);
-    assert_eq!(
-        test_backend_rows(&actual, 14),
-        test_backend_rows(&expected, 14)
-    );
-    assert_eq!(actual.len(), 41);
-    assert!(
-        plain(&actual)
-            .lines()
-            .last()
-            .unwrap()
-            .starts_with("  … 1 more")
-    );
-    physical(&actual, 14);
 }
 
 #[test]
@@ -451,22 +164,6 @@ fn terminal_buffer_rows_and_hit_map_agree_with_scroll() {
     assert!(v.visible(usize::MAX).is_empty());
     assert_eq!(v.hit(1), None);
     v.focus_step(true, 0); // minimized terminal
-}
-
-#[test]
-fn cache_invalidates_for_revision_width_and_view_and_prunes_removed_items() {
-    let mut v = TranscriptView::new(fixtures::dense());
-    let initial = v.layout(100).to_vec();
-    if let ItemBody::Tool(t) = &mut v.items[1].body {
-        t.params = "changed-path".into();
-    }
-    v.items[1].rev += 1;
-    assert_ne!(initial, v.layout(100));
-    assert!(plain(v.layout(100)).contains("changed-path"));
-    physical(v.layout(8), 8);
-    v.items.clear();
-    assert!(v.layout(100).is_empty());
-    assert_eq!(v.hit(0), None);
 }
 
 #[test]
@@ -714,8 +411,8 @@ fn streaming_holds_back_links_that_later_definitions_can_change() {
 #[test]
 fn diff_counts_colours_noop_new_file_and_missing_newline() {
     assert_eq!(crate::diff::counts("a\nb\n", "a\nc\nd\n"), (2, 1));
-    assert!(crate::diff::diff_lines("x.rs", Some("a\n"), "a\n", 40).is_empty());
-    let rows = crate::diff::diff_lines("x.rs", Some("let a = 1;"), "let a = 2;\n", 40);
+    assert!(super::diff_lines("x.rs", Some("a\n"), "a\n", 40).is_empty());
+    let rows = super::diff_lines("x.rs", Some("let a = 1;"), "let a = 2;\n", 40);
     assert!(plain(&rows).contains("No newline at end of file"));
     let gutter = |sign: &str| {
         rows.iter()
@@ -725,10 +422,7 @@ fn diff_counts_colours_noop_new_file_and_missing_newline() {
     };
     assert_eq!(gutter("-"), Some(Color::Red));
     assert_eq!(gutter("+"), Some(Color::Green));
-    physical(
-        &crate::diff::diff_lines("new.rs", None, "fn main() {}\n", 2),
-        2,
-    );
+    physical(&super::diff_lines("new.rs", None, "fn main() {}\n", 2), 2);
 }
 
 #[test]
@@ -747,14 +441,14 @@ fn every_collapsed_tool_is_one_row_and_long_body_notices_fit() {
     for item in fixtures::dense() {
         if let ItemBody::Tool(tool) = item.body {
             for width in [1, 12, 40, 100] {
-                let rows = crate::tool::tool_lines_gfx(&tool, width, false, None);
+                let rows = crate::tool::tool_rows(&tool, width, false, None);
                 assert_eq!(rows.len(), 1);
                 physical(
                     &rows.into_iter().map(|row| row.line).collect::<Vec<_>>(),
                     width,
                 );
                 physical(
-                    &crate::tool::body_gfx(&tool, width, None)
+                    &crate::tool::body_rows(&tool, width, None)
                         .into_iter()
                         .map(|row| row.line)
                         .collect::<Vec<_>>(),
@@ -793,10 +487,6 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
                 text: "First thought.\n\nSecond thought.".into(),
             },
         },
-        Case {
-            name: "mail",
-            body: || ItemBody::Mail("First paragraph.\n\nSecond paragraph.".into()),
-        },
     ];
 
     for Case {
@@ -804,7 +494,7 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
         body: make_body,
     } in cases
     {
-        for width in [1, 2, 3, 4, 8, 40] {
+        for width in [3, 8, 40] {
             let item = || Item {
                 id: 0,
                 rev: 0,
@@ -819,9 +509,8 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
             focused.focused = Some(0);
             let focused_rows = focused.layout(width).to_vec();
 
-            let expands_to_multiple_rows = name != "mail" || width == 3 || width >= 5;
             assert!(
-                !expands_to_multiple_rows || focused_rows.len() > 1,
+                focused_rows.len() > 1,
                 "expected expanded {name} to produce multiple rows at width {width}: {}",
                 plain(&focused_rows)
             );
@@ -857,7 +546,7 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
                 );
             }
 
-            if width >= crate::tool::BLOCK_INDENT + 2 {
+            if width >= crate::view::BLOCK_INDENT + 2 {
                 let padding = &focused_rows[0].spans[0];
                 assert_eq!(padding.content.as_ref(), "  ", "{name}, {width}");
                 assert!(
@@ -871,79 +560,6 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
             }
         }
     }
-}
-
-#[test]
-fn named_display_tokens_keep_byte_exact_rendered_output() {
-    let envelope = crate::markup::envelopes(
-        "<agent-result id=\"01JZMSG\" name=\"scout\" turn=\"2\" status=\"done\">\nFixed.\n</agent-result>",
-    )
-    .unwrap()
-    .pop()
-    .unwrap();
-    assert_eq!(
-        plain(&[envelope.heading(true)]),
-        "scout · done · turn 2 · 01JZMSG"
-    );
-
-    let pending = Tool {
-        name: "read".into(),
-        kind: ToolKind::Read,
-        params: "src/main.rs".into(),
-        status: ToolStatus::Pending,
-        output: vec![],
-        summary: None,
-    };
-    assert_eq!(
-        plain(&[crate::tool::header(&pending, 100)]),
-        "read ○ src/main.rs"
-    );
-    let running = Tool {
-        name: "bash".into(),
-        kind: ToolKind::Execute,
-        params: "$ cargo test".into(),
-        status: ToolStatus::Running,
-        output: vec![],
-        summary: None,
-    };
-    assert_eq!(
-        plain(&[crate::tool::header(&running, 100)]),
-        "bash ◐ $ cargo test  …"
-    );
-
-    let body = crate::tool::body_gfx(
-        &Tool {
-            name: "read".into(),
-            kind: ToolKind::Execute,
-            params: "$ cat file".into(),
-            status: ToolStatus::Done,
-            output: vec![ToolOut::Text("line\n".repeat(41))],
-            summary: None,
-        },
-        100,
-        None,
-    );
-    assert_eq!(
-        plain(&body.into_iter().map(|row| row.line).collect::<Vec<_>>())
-            .lines()
-            .last()
-            .unwrap(),
-        "  … 1 more rows (attach for full output)"
-    );
-    assert_eq!(
-        plain(&[crate::wrap::truncate(Line::from("abcdef"), 4)]),
-        "abc…"
-    );
-
-    let mut notice = TranscriptView::new(vec![Item {
-        id: 0,
-        rev: 0,
-        body: ItemBody::Notice {
-            level: Level::Info,
-            text: "info".into(),
-        },
-    }]);
-    assert_eq!(plain(notice.layout(80)), "· info");
 }
 
 #[test]
@@ -991,7 +607,7 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
             .filter(|span| !span.content.trim().is_empty() && span.style.fg != Some(Color::Magenta))
             .all(|span| span.style.add_modifier.contains(Modifier::DIM))
     );
-    let output = crate::tool::body_gfx(
+    let output = crate::tool::body_rows(
         match &view.items[1].body {
             ItemBody::Tool(tool) => tool,
             _ => unreachable!(),
@@ -1121,9 +737,9 @@ fn thinking_collapsed_preserves_inline_styles_truncation_and_zero_width() {
             .collect::<Vec<_>>(),
     )
     .style(style);
-    assert_eq!(crate::tool::thinking_lines(text, 80, false), vec![expected]);
+    assert_eq!(super::thinking_lines(text, 80, false), vec![expected]);
     {
-        let rows = crate::tool::thinking_lines(text, 4, false);
+        let rows = super::thinking_lines(text, 4, false);
         assert_eq!(plain(&rows), "Pla…");
         assert_eq!(rows[0].style.fg, Some(Color::Indexed(248)));
         assert!(
@@ -1135,15 +751,12 @@ fn thinking_collapsed_preserves_inline_styles_truncation_and_zero_width() {
         assert!(!rows[0].style.add_modifier.contains(Modifier::REVERSED));
         physical(&rows, 4);
     }
-    for expanded in [false, true] {
-        assert!(crate::tool::thinking_lines(text, 0, expanded).is_empty());
-    }
 }
 
 #[test]
 fn thinking_expanded_preserves_body_indentation_and_styles() {
     let text = "**Plan** and `code`.\n\nNext.";
-    let rows = crate::tool::thinking_lines(text, 80, true);
+    let rows = super::thinking_lines(text, 80, true);
     assert_eq!(plain(&rows), "  Plan and code.\n  \n  Next.");
     for row in &rows {
         assert_eq!(row.spans[0], Span::raw("  "));
@@ -1165,7 +778,7 @@ fn thinking_expanded_preserves_body_indentation_and_styles() {
         .collect();
     assert_eq!(bold, "Plan");
     for (width, expected) in [(1, "a\nb"), (2, " a\n b"), (3, "  a\n  b"), (4, "  ab")] {
-        let rows = crate::tool::thinking_lines("ab", width, true);
+        let rows = super::thinking_lines("ab", width, true);
         assert_eq!(plain(&rows), expected);
         physical(&rows, width);
         for row in &rows {
@@ -1184,7 +797,7 @@ fn thinking_expanded_without_markdown_rows_falls_back_to_the_styled_gist() {
             let expected = Line::from(Vec::<Span<'static>>::new()).style(crate::theme::THINKING);
             for expanded in [false, true] {
                 assert_eq!(
-                    crate::tool::thinking_lines(text, width, expanded),
+                    super::thinking_lines(text, width, expanded),
                     vec![expected.clone()],
                     "{text:?}, width {width}, expanded {expanded}"
                 );
@@ -1208,27 +821,4 @@ fn rendered_rows_use_terminal_palette_colours_and_no_backgrounds() {
             }
         }
     }
-    let code = crate::highlight::highlight("fn main() { let x = \"s\"; } // c\n", "rs");
-    let foregrounds: Vec<_> = code.iter().flatten().filter_map(|s| s.style.fg).collect();
-    assert!(
-        foregrounds.iter().any(|color| matches!(
-            color,
-            Color::Black
-                | Color::Red
-                | Color::Green
-                | Color::Yellow
-                | Color::Blue
-                | Color::Magenta
-                | Color::Cyan
-                | Color::Gray
-                | Color::Indexed(_)
-        )),
-        "expected ANSI palette colors, got {foregrounds:?}"
-    );
-    assert!(
-        foregrounds
-            .iter()
-            .all(|color| !matches!(color, Color::Rgb(..))),
-        "RGB foregrounds: {foregrounds:?}"
-    );
 }

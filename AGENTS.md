@@ -23,7 +23,10 @@ From M1 on:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+node bridge/typecheck/check.mjs   # strict TypeScript; needs an existing toolchain (bridge/README.md)
 ```
+
+`cargo test` also runs the schema/TypeScript staleness checks and the bridge's Node tests; `demi-it` runs the type check too when `bridge/node_modules` exists or `DEMI_TS_NODE_MODULES` is set, and otherwise says it skipped it.
 
 Never share a `CARGO_TARGET_DIR` between jj workspaces: Cargo can then run another checkout's test binaries without rebuilding (STATUS › Validation). Run them with `RUSTUP_TOOLCHAIN=1.96.1` (the owner's shell exports a newer `RUSTUP_TOOLCHAIN`, which overrides `rust-toolchain.toml`). Pin the toolchain in `rust-toolchain.toml` when the workspace is created, and commit `Cargo.lock`.
 

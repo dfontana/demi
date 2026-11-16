@@ -71,10 +71,7 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
         "queued"
     );
     // An agent's send is held already attributed; the owner's stay plain.
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
     assert_eq!(
         w.agent_client(&director).ok(
@@ -127,10 +124,9 @@ fn capacity_limits_reload_from_config_without_a_restart() {
     assert_eq!(c.row(&holder)["lifecycle"]["state"], "running");
 
     // max_depth reloads too; an invalid edit keeps the last good limits.
-    let config = w.path("home/config/demi/config.toml");
-    fs::write(&config, "[limits]\nmax_depth = 0\nmax_running = 2\n").unwrap();
+    w.config("[limits]\nmax_depth = 0\nmax_running = 2\n");
     let err = c
-        .call(
+        .request(
             "agents.spawn",
             json!({"role":"worker","cwd":w.path("work"),"task":"too deep"}),
         )
@@ -142,9 +138,9 @@ fn capacity_limits_reload_from_config_without_a_restart() {
             .contains("maximum dispatch depth 0"),
         "{err}"
     );
-    fs::write(&config, "[limits]\nmax_running = 0\n").unwrap();
+    w.config("[limits]\nmax_running = 0\n");
     let err = c
-        .call(
+        .request(
             "agents.spawn",
             json!({"role":"worker","cwd":w.path("work"),"task":"still too deep"}),
         )
@@ -157,7 +153,7 @@ fn capacity_limits_reload_from_config_without_a_restart() {
         "{err}"
     );
     assert!(
-        w.daemon_log()
+        w.daemon_logs()
             .contains("config reload kept the previous [limits]")
     );
 }

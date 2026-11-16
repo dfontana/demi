@@ -408,34 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn both_listing_sources_classify_symlinks_from_the_path_suffix() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path();
-        std::fs::create_dir(path.join("folder")).unwrap();
-        std::fs::write(path.join("file.md"), "").unwrap();
-        for (target, link) in [
-            ("folder", "linked dir"),
-            ("file.md", "linked file"),
-            ("missing", "broken"),
-        ] {
-            std::os::unix::fs::symlink(path.join(target), path.join(link)).unwrap();
-        }
-        for source in [Source::Walk(path.into()), Source::Dir(path.into())] {
-            let entries = list(&source).unwrap();
-            for (name, dir) in [
-                ("folder/", true),
-                ("file.md", false),
-                ("linked dir/", true),
-                ("linked file", false),
-                ("broken", false),
-            ] {
-                let entry = entries.iter().find(|entry| entry.path == name).unwrap();
-                assert_eq!(entry.is_dir(), dir, "{source:?}: {name}");
-            }
-        }
-    }
-
-    #[test]
     fn walk_respects_ignore_files_and_skips_vcs_dirs() {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();

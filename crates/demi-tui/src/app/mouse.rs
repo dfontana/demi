@@ -1,4 +1,19 @@
-use super::*;
+use super::{
+    App, AtState, COPY_TOAST_DURATION, Focus, TranscriptDrag, WHEEL_ROWS, clipboard_unavailable,
+};
+use crossterm::event::{MouseButton::Left, MouseEventKind};
+use demi_render::selection::selected_text;
+use ratatui::layout::Position;
+use std::time::Instant;
+
+/// A list scroll offset moved one wheel notch (`kind` is a wheel event).
+fn wheel(scroll: usize, kind: MouseEventKind) -> usize {
+    if kind == MouseEventKind::ScrollDown {
+        scroll.saturating_add(WHEEL_ROWS)
+    } else {
+        scroll.saturating_sub(WHEEL_ROWS)
+    }
+}
 
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
@@ -8,7 +23,7 @@ impl App {
             return;
         }
         self.sync_editor_agent();
-        if self.popup.help {
+        if self.help {
             return;
         }
         if self.focus == Focus::Input {
@@ -16,10 +31,10 @@ impl App {
             self.editor_revision += 1;
         } else if self.focus == Focus::Inbox
             && self.inbox_editor_active()
-            && (!self.hit_rects.narrow || self.inbox.inbox_detail_open)
+            && (!self.hit_rects.narrow || self.inbox.detail_open)
         {
-            self.inbox.inbox_editor.paste(text);
-            self.inbox.inbox_revision += 1;
+            self.inbox.editor.paste(text);
+            self.inbox.revision += 1;
         }
     }
 
@@ -30,7 +45,7 @@ impl App {
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
-        if self.popup.help || self.popup.picker.is_some() {
+        if self.help || self.popup.picker.is_some() {
             self.transcript_drag = None;
             return;
         }
@@ -38,41 +53,33 @@ impl App {
             return;
         }
         if self.focus == Focus::Inbox
-            && let MouseEventKind::Down(crossterm::event::MouseButton::Left) = kind
+            && let MouseEventKind::Down(Left) = kind
             && self.hit_rects.inbox_list_rect.contains(Position::new(x, y))
         {
-            let index = self.inbox.inbox_scroll
-                + y.saturating_sub(self.hit_rects.inbox_list_rect.y) as usize;
+            let index =
+                self.inbox.scroll + y.saturating_sub(self.hit_rects.inbox_list_rect.y) as usize;
             if index < self.inbox.requests.len() {
-                if index != self.inbox.inbox_index {
-                    self.inbox.inbox_index = index;
+                if index != self.inbox.index {
+                    self.inbox.index = index;
+                    self.refresh_form();
                     self.reset_inbox_editor();
                 } else {
-                    self.inbox.inbox_free_scroll = false;
+                    self.inbox.free_scroll = false;
                 }
                 self.dirty = true;
             }
             return;
         }
         if self.focus == Focus::Inbox
-            && kind == MouseEventKind::ScrollDown
+            && matches!(kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp)
             && self.hit_rects.inbox_list_rect.contains(Position::new(x, y))
         {
-            self.inbox.inbox_scroll = self.inbox.inbox_scroll.saturating_add(WHEEL_ROWS);
-            self.inbox.inbox_free_scroll = true;
+            self.inbox.scroll = wheel(self.inbox.scroll, kind);
+            self.inbox.free_scroll = true;
             self.dirty = true;
             return;
         }
-        if self.focus == Focus::Inbox
-            && kind == MouseEventKind::ScrollUp
-            && self.hit_rects.inbox_list_rect.contains(Position::new(x, y))
-        {
-            self.inbox.inbox_scroll = self.inbox.inbox_scroll.saturating_sub(WHEEL_ROWS);
-            self.inbox.inbox_free_scroll = true;
-            self.dirty = true;
-            return;
-        }
-        if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = kind
+        if let MouseEventKind::Down(Left) = kind
             && let Some((popup, start)) = self.hit_rects.slash_popup
             && popup.contains(Position::new(x, y))
         {
@@ -91,12 +98,12 @@ impl App {
             self.tree_free_scroll = false;
         }
         match kind {
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            MouseEventKind::Down(Left) => {
                 if self.hit_rects.tree_rect.contains(Position::new(x, y)) {
                     let row = self.tree_scroll
                         + y.saturating_sub(self.hit_rects.tree_rect.y + 1) as usize;
-                    if let Some((agent, _, _)) = self.visible_agents().get(row) {
-                        self.selected = Some(agent.id.clone());
+                    if let Some(tree) = self.visible_agents().get(row) {
+                        self.selected = Some(tree.row.id.clone());
                         // On a narrow terminal a tap opens the agent: only one
                         // pane shows, so selecting alone would change nothing.
                         self.focus = if self.hit_rects.narrow {
@@ -118,8 +125,8 @@ impl App {
                     }
                     let row = y.saturating_sub(self.hit_rects.transcript_inner.y) as usize;
                     let rows = self
-                        .transcript_state
                         .transcript
+                        .view
                         .visible_copy_rows(self.hit_rects.transcript_inner.height as usize)
                         .to_vec();
                     let column = usize::from(x - self.hit_rects.transcript_inner.x);
@@ -127,7 +134,7 @@ impl App {
                     self.transcript_drag = Some(TranscriptDrag {
                         rows,
                         rect: self.hit_rects.transcript_inner,
-                        scroll: self.transcript_state.transcript.scroll,
+                        scroll: self.transcript.view.scroll,
                         agent: self.selected.clone(),
                         anchor: (row, column),
                         end: (row, column),
@@ -139,18 +146,14 @@ impl App {
                     self.focus = Focus::Input;
                 }
             }
-            MouseEventKind::ScrollDown
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
                 if self.hit_rects.tree_rect.contains(Position::new(x, y)) =>
             {
-                self.tree_scroll = self.tree_scroll.saturating_add(WHEEL_ROWS);
-                self.tree_free_scroll = true;
-            }
-            MouseEventKind::ScrollUp if self.hit_rects.tree_rect.contains(Position::new(x, y)) => {
-                self.tree_scroll = self.tree_scroll.saturating_sub(WHEEL_ROWS);
+                self.tree_scroll = wheel(self.tree_scroll, kind);
                 self.tree_free_scroll = true;
             }
             MouseEventKind::ScrollDown if self.transcript_visible(x, y) => {
-                self.transcript_state.transcript.scroll += WHEEL_ROWS;
+                self.transcript.view.scroll += WHEEL_ROWS;
             }
             MouseEventKind::ScrollUp if self.transcript_visible(x, y) => {
                 self.scroll_up(WHEEL_ROWS);
@@ -167,7 +170,6 @@ impl App {
         y: u16,
         now: Instant,
     ) -> bool {
-        use crossterm::event::MouseButton::Left;
         if !matches!(kind, MouseEventKind::Drag(Left) | MouseEventKind::Up(Left)) {
             if !matches!(kind, MouseEventKind::Moved) {
                 self.transcript_drag = None;
@@ -189,12 +191,12 @@ impl App {
                     self.copied_until = None;
                     match self.clipboard.set_text(text) {
                         Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
-                        Err(error) => self.status = format!("Clipboard unavailable: {error}"),
+                        Err(error) => self.status = clipboard_unavailable(error),
                     }
                 }
             } else if !drag.moved && self.transcript_visible(x, y) {
                 // Defer a click until release: expanding on press would reflow a selection.
-                self.transcript_state.transcript.click(drag.anchor.0);
+                self.transcript.view.click(drag.anchor.0);
             }
         } else {
             self.transcript_drag = Some(drag);
@@ -206,12 +208,12 @@ impl App {
     pub(super) fn drag_matches(&self, drag: &TranscriptDrag) -> bool {
         !self.hit_rects.transcript_hidden
             && drag.rect == self.hit_rects.transcript_inner
-            && drag.scroll == self.transcript_state.transcript.scroll
+            && drag.scroll == self.transcript.view.scroll
             && drag.agent == self.selected
             && drag.rows
                 == self
-                    .transcript_state
                     .transcript
+                    .view
                     .visible_copy_rows(self.hit_rects.transcript_inner.height as usize)
     }
 
@@ -225,11 +227,10 @@ impl App {
 
     /// Scrolling up past the top fetches the preceding page.
     pub(super) fn scroll_up(&mut self, rows: usize) {
-        if self.transcript_state.transcript.scroll == 0 && self.transcript_state.older.is_some() {
-            self.transcript_state.older_due = true;
+        if self.transcript.view.scroll == 0 && self.transcript.older.is_some() {
+            self.transcript.older_due = true;
             self.set_status("Loading older history…".into());
         }
-        self.transcript_state.transcript.scroll =
-            self.transcript_state.transcript.scroll.saturating_sub(rows);
+        self.transcript.view.scroll = self.transcript.view.scroll.saturating_sub(rows);
     }
 }

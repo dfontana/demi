@@ -1,19 +1,41 @@
-use super::*;
+use super::idle_park::resets_idle_baseline;
+use super::ring::Ring;
+use crate::shim;
+use crate::shim::{Dir, Record, ShimConn, ShimMsg};
+use crate::util::now;
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Output;
+use demi_protocol::agent::{Lifecycle, RunStatus};
+use demi_protocol::attach::{ExitReceipt, LeaseState};
+use demi_protocol::daemon::{Notification, SendMode, StopMode};
+use demi_protocol::event::{AgentEvent, EventEnvelope};
+use demi_protocol::ids::{Cursor, Timestamp};
+use demi_protocol::meta::Origin;
+use demi_protocol::transcript::Transcript;
+use demi_shim::ShimRequest;
+use std::sync::atomic::Ordering;
+use tokio::time::Instant;
+
+use super::{
+    Actor, PARK_GRACE, PI_EXITED_BEFORE_REPLY, RECONNECT, RECONNECT_RETRY_INTERVAL,
+    SHIM_EXIT_GRACE, SHIM_EXIT_POLL_INTERVAL, Stopping, TURN_STATS_EVERY,
+};
 
 /// Live records may trigger side actions; replay only rebuilds state.
 /// Synthetic launch closes are published without live-record side actions.
 #[derive(Clone, Copy)]
-pub(super) enum EmitMode {
+enum EmitMode {
     Live,
     Replay,
     SyntheticClose,
 }
 
 #[cfg(test)]
-#[path = "../agent_emission_tests.rs"]
+#[path = "emission_tests.rs"]
 mod emission_tests;
-
-use super::idle_park::resets_idle_baseline;
+#[cfg(test)]
+#[path = "push_tests.rs"]
+mod push_tests;
 
 impl Actor {
     pub(super) async fn shim_msg(&mut self, m: ShimMsg) {
@@ -24,27 +46,18 @@ impl Actor {
                 if let Some(native) = tag {
                     if v["ok"] == false {
                         eprintln!("demid: {}: shim refused: {v}", self.id);
-                        if let Some(receipt) = self.receipts.answer_receipts.remove(&native) {
-                            if let Err(e) =
-                                self.d.reg.finish_request_answer(&receipt.request_id, false)
-                            {
-                                eprintln!("demid: {}: answer rollback: {e}", self.id);
-                            }
+                        if let Some(receipt) = self.receipts.answers.remove(&native) {
+                            self.rollback_answer(&receipt.request_id);
                             let _ = receipt.reply.send(Err("shim refused answer write".into()));
                         }
                         self.notification_prompts.remove(&native);
-                        if let Some(reply) = self.receipts.delivery_receipts.remove(&native) {
+                        if let Some(reply) = self.receipts.delivery.remove(&native) {
                             let _ = reply.send(Err("shim refused delivery write".into()));
                         }
-                    } else if let Some(receipt) = self.receipts.answer_receipts.remove(&native) {
-                        match self.d.reg.finish_request_answer(&receipt.request_id, true) {
-                            Ok(()) => {
-                                let _ = receipt.reply.send(Ok(()));
-                            }
-                            Err(e) => {
-                                let _ = receipt.reply.send(Err(e));
-                            }
-                        }
+                    } else if let Some(receipt) = self.receipts.answers.remove(&native) {
+                        let _ = receipt
+                            .reply
+                            .send(self.d.reg.finish_request_answer(&receipt.request_id, true));
                     }
                 }
             }
@@ -53,7 +66,7 @@ impl Actor {
         }
     }
 
-    pub(super) async fn on_record(&mut self, r: Record) {
+    async fn on_record(&mut self, r: Record) {
         let live = r.seq > self.replay_until;
         if live {
             // This actor has crossed its own replay boundary. Capture the
@@ -97,7 +110,7 @@ impl Actor {
                             if result.is_err() {
                                 self.notification_prompts.remove(&id);
                             }
-                            if let Some(reply) = self.receipts.delivery_receipts.remove(&id) {
+                            if let Some(reply) = self.receipts.delivery.remove(&id) {
                                 let _ = reply.send(result);
                             }
                         }
@@ -121,7 +134,7 @@ impl Actor {
                         Output::Hydrated(Ok(h)) => {
                             self.attach.awaiting_hydrate = false;
                             markers.push(AgentEvent::Hydrated);
-                            for e in h.entries {
+                            for e in h {
                                 self.transcript.apply(e.at, &e.update);
                             }
                             self.idle_after_hydrate();
@@ -158,12 +171,12 @@ impl Actor {
                                 // for the owner's own.
                                 texts.extend(others.into_iter().map(|m| {
                                     if let Some((name, body)) =
-                                        crate::delivery::parse_agent_message(&m.text)
+                                        demi_protocol::envelope::parse_agent_message(&m.text)
                                     {
                                         return format!("[queued by {name}] {body}");
                                     }
                                     let from = match m.origin {
-                                        Origin::Director => "the director",
+                                        Some(Origin::Director) => "the director",
                                         _ => "an agent",
                                     };
                                     format!("[queued by {from}] {}", m.text)
@@ -238,10 +251,11 @@ impl Actor {
             } else {
                 SendMode::Steer
             };
-            let send = AgentCommand::Send {
+            let send = HarnessCommand::Send {
                 text: m.text,
                 mode,
-                origin: m.origin,
+                // The adapter keeps the sender's origin on every one.
+                origin: m.origin.unwrap_or(Origin::Agent),
             };
             if let Err(e) = self.write_cmd(send).await {
                 eprintln!("demid: {}: requeue after dequeue: {e}", self.id);
@@ -252,18 +266,11 @@ impl Actor {
         }
     }
 
-    /// A settled status with a driver and no open dialogs allows diffstat
-    /// capture and park completion. Unlike new-turn readiness, pending
-    /// prompts/input and driver busy state do not block these actions.
-    fn ready_for_post_record_actions(&self) -> bool {
-        self.status.is_settled() && self.codec.as_ref().is_some_and(|c| !c.has_open_requests())
-    }
-
     /// Follow-up actions once a live record is in.
     async fn after_record(&mut self) {
         if std::mem::take(&mut self.want_stats) {
             self.stats_at = Some(Instant::now());
-            let _ = self.write_cmd(AgentCommand::GetStats).await;
+            let _ = self.write_cmd(HarnessCommand::GetStats).await;
         }
         let ready = self.ready_for_post_record_actions();
         if ready && std::mem::take(&mut self.want_diffstat) {
@@ -295,13 +302,7 @@ impl Actor {
         }
     }
 
-    pub(super) fn emit(
-        &mut self,
-        cursor: Cursor,
-        at: Timestamp,
-        event: AgentEvent,
-        mode: EmitMode,
-    ) {
+    fn emit(&mut self, cursor: Cursor, at: Timestamp, event: AgentEvent, mode: EmitMode) {
         let live = matches!(mode, EmitMode::Live);
         let publish = !matches!(mode, EmitMode::Replay);
         let reg = &self.d.reg;
@@ -317,13 +318,7 @@ impl Actor {
                     self.want_stats = true;
                     self.want_diffstat = true;
                 }
-                if matches!(
-                    status,
-                    RunStatus::Thinking
-                        | RunStatus::Tool
-                        | RunStatus::Compacting
-                        | RunStatus::Retrying
-                ) {
+                if status.is_working() {
                     self.notification_prompts.clear();
                 }
                 row = true;
@@ -354,12 +349,10 @@ impl Actor {
         if let Err(e) = r {
             eprintln!("demid: {}: {e}", self.id);
         }
-        if live && publish {
+        if live {
             self.d
                 .notifications
                 .observe(&self.d, &self.id, previous_status, &event);
-        }
-        if live && publish {
             self.d.push.observe(&self.d, &self.id, &event);
             // Error notices need no row update; statuses and requests are
             // checked by publish_row below. No per-token tree scans.
@@ -390,14 +383,14 @@ impl Actor {
     }
 
     /// The harness is gone: close what it left open.
-    pub(super) fn finish_launch(&mut self) {
+    fn finish_launch(&mut self) {
         self.notification_prompts.clear();
         // Clean exit or lost shim alike: the process's extension UI and
         // queue went with it.
         if self.d.reg.end_live_process(&self.id) {
             self.d.publish_row(&self.id);
         }
-        self.receipts.reset();
+        self.receipts.release_on_exit();
         if let Some(mut codec) = self.codec.take() {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
@@ -434,37 +427,36 @@ impl Actor {
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         self.persist_stop(None);
         let _ = self.set_run_status(RunStatus::Idle);
-        let lifecycle = match self.stopping.take() {
-            Some(s) => {
-                let terminal_lifecycle = s.terminal_lifecycle();
-                for r in s.replies {
-                    let _ = r.send(Ok(()));
-                }
-                terminal_lifecycle
-            }
-            None => {
-                let receipt = serde_json::from_value::<ExitReceipt>(info.clone()).ok();
-                self.ended(receipt.as_ref(), before)
-            }
-        };
+        let stopping = self.stopping.take();
+        let receipt = serde_json::from_value::<ExitReceipt>(info).ok();
+        let lifecycle = self.conclude(true, stopping.as_ref(), receipt.as_ref(), before);
+        for r in stopping.into_iter().flat_map(|s| s.replies) {
+            let _ = r.send(Ok(()));
+        }
         self.set_lifecycle(lifecycle);
         self.release_history();
         self.snapshot_diffstat().await;
     }
 
-    /// An unrequested end: `exited` when clean, else `interrupted` with why.
-    fn ended(&mut self, exit: Option<&ExitReceipt>, before: RunStatus) -> Lifecycle {
+    /// [`conclude_launch`](crate::daemon::conclude_launch) for this launch,
+    /// recording the run status (`before`) an interruption cut short.
+    fn conclude(
+        &mut self,
+        exited: bool,
+        stopping: Option<&Stopping>,
+        exit: Option<&ExitReceipt>,
+        before: RunStatus,
+    ) -> Lifecycle {
         let dir = self.d.cfg.paths.agent_dir(&self.id);
-        match crate::daemon::crash_reason(&dir, self.launch, exit) {
-            None => Lifecycle::Exited,
-            reason => {
-                let _ = self
-                    .d
-                    .reg
-                    .set_last_status_before_interrupt(&self.id, Some(before));
-                Lifecycle::Interrupted { reason }
-            }
+        let stop = stopping.map(Stopping::terminal_lifecycle);
+        let lifecycle = crate::daemon::conclude_launch(&dir, self.launch, exited, stop, exit);
+        if matches!(lifecycle, Lifecycle::Interrupted { .. }) {
+            let _ = self
+                .d
+                .reg
+                .set_last_status_before_interrupt(&self.id, Some(before));
         }
+        lifecycle
     }
 
     /// The connection dropped without an exit event. A shim that still
@@ -474,22 +466,13 @@ impl Actor {
         self.idle_since = None;
         self.conn = None;
         self.receipts.pending.clear();
-        for (_, receipt) in self.receipts.answer_receipts.drain() {
-            let _ = receipt
-                .reply
-                .send(Err("shim disconnected before answer receipt".into()));
-        }
+        self.receipts
+            .fail_answers("shim disconnected before answer receipt");
         let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
         let sock = self.d.cfg.paths.shim_sock(&self.id);
         let end = Instant::now() + RECONNECT;
         while shim::alive(&agent_dir) {
-            if let Ok(mut c) = ShimConn::connect(&sock).await
-                && c.request(ShimRequest::Read {
-                    from: self.last_seq + 1,
-                })
-                .await
-                .is_ok()
-            {
+            if let Ok(c) = ShimConn::connect_reading(&sock, self.last_seq + 1).await {
                 self.conn = Some(c);
                 self.receipts.pending.push_back(None);
                 return;
@@ -509,23 +492,22 @@ impl Actor {
         for r in rest {
             self.on_record(r).await;
         }
+        // Like reconcile, a receipt that exists means the harness exited,
+        // even when it can't be decoded.
         let exit_file = agent_dir.join(demi_shim::paths::exit_json(self.launch));
+        let had_exit = exit_file.exists();
         let exit = shim::read_exit(&exit_file);
-        let had_exit = exit.is_some();
         if let Some(info) = &exit {
             let _ = self
                 .d
                 .reg
-                .set_launch_exit(&self.id, self.launch, &info.to_value());
+                .set_launch_exit(&self.id, self.launch, &serde_json::json!(info));
         }
         let before = self.status;
         self.persist_stop(None);
         self.finish_launch();
         let stopping = self.stopping.take();
-        let lifecycle = match (had_exit, stopping.as_ref()) {
-            (true, Some(s)) => s.terminal_lifecycle(),
-            _ => self.ended(exit.as_ref(), before),
-        };
+        let lifecycle = self.conclude(had_exit, stopping.as_ref(), exit.as_ref(), before);
         self.set_lifecycle(lifecycle);
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         for r in stopping.into_iter().flat_map(|s| s.replies) {

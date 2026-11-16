@@ -191,7 +191,7 @@ impl SelectionRange {
 }
 
 /// Owned `gw` labels (text, scalar offset) and an optional typed prefix.
-pub type JumpLabels = (Vec<(String, usize)>, Option<char>);
+pub(crate) type JumpLabels = (Vec<(String, usize)>, Option<char>);
 
 pub struct Editor {
     /// Always ends in a protected private CRLF sentinel.
@@ -218,11 +218,8 @@ impl Default for Editor {
     }
 }
 
-fn label_alphabet() -> &'static [char] {
-    &[
-        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
-        's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
-    ]
+fn label_alphabet() -> Vec<char> {
+    ('a'..='z').collect()
 }
 
 /// Helix smart case and line anchors, shared by selection and search.
@@ -303,26 +300,22 @@ impl Editor {
 
     /// Replaces all text (external editor result, history recall); undoable.
     pub fn set_text(&mut self, text: &str) {
+        self.replace(0, usize::MAX, text, usize::MAX);
+    }
+
+    /// Closes the open undo group and drops pending state before an edit
+    /// that is its own undo group.
+    fn begin_edit(&mut self) {
         self.reset_vertical_goal();
         self.cancel_pending();
         self.restore_cursor = false;
-        self.commit();
-        let tx = Transaction::change(
-            &self.doc,
-            [(0, self.body().len_chars(), Some(Tendril::from(text)))].into_iter(),
-        );
-        let end = text.chars().count();
-        self.apply(tx.with_selection(Selection::point(end)));
         self.commit();
     }
 
     /// Replaces the chars `from..to` of the input with `text` and puts the
     /// cursor `cursor` chars into it (a completion); undoable.
     pub fn replace(&mut self, from: usize, to: usize, text: &str, cursor: usize) {
-        self.reset_vertical_goal();
-        self.cancel_pending();
-        self.restore_cursor = false;
-        self.commit();
+        self.begin_edit();
         let end = self.body().len_chars();
         let from = from.min(end);
         let to = to.clamp(from, end);
@@ -342,10 +335,7 @@ impl Editor {
     /// No characters are dispatched as keys, and one paste is one undo group,
     /// isolated from typing before and after it.
     pub fn paste(&mut self, text: &str) {
-        self.reset_vertical_goal();
-        self.cancel_pending();
-        self.restore_cursor = false;
-        self.commit();
+        self.begin_edit();
         if text.is_empty() {
             return;
         }
@@ -380,11 +370,10 @@ impl Editor {
     pub fn clear(&mut self) {
         self.set_text("");
         self.mode = Mode::Insert;
-        self.pending = Pending::None;
     }
 
     /// Mode indicator for the border: `INSERT`, `NORMAL`, `SELECT (n)`.
-    pub fn mode_label(&self) -> String {
+    pub(crate) fn mode_label(&self) -> String {
         match self.mode {
             Mode::Insert => "INSERT".into(),
             Mode::Normal => "NORMAL".into(),
@@ -463,7 +452,7 @@ impl Editor {
     /// Text of the primary selection outside Insert mode, for test assertions.
     #[cfg(test)]
     fn selection_text(&self) -> Option<String> {
-        (self.mode != Mode::Insert).then(|| {
+        (!self.is_inserting()).then(|| {
             self.clip(self.sel.primary())
                 .fragment(self.doc.slice(..))
                 .into()
@@ -471,7 +460,7 @@ impl Editor {
     }
 
     /// Whether `off` is inside a selection that is wider than the cursor.
-    pub fn is_selected(&self, off: usize) -> bool {
+    pub(crate) fn is_selected(&self, off: usize) -> bool {
         let text = self.doc.slice(..);
         self.mode != Mode::Insert
             && self

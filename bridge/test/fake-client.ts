@@ -1,7 +1,6 @@
 import type { BridgeClient, NotificationHandler } from "../src/client.ts";
 import type {
-  CallArgs, CallParams, IsolatedCallArgs, IsolatedCallParams,
-  Method, MethodParams, MethodResult, Notification,
+  CallParams, IsolatedCallParams, Method, MethodParams, MethodResult, Notification,
 } from "../src/protocol.ts";
 
 /** Each stub is checked against its actual method, never a caller-selected
@@ -11,23 +10,20 @@ type Handlers = { [M in Method]?: (params: MethodParams<M>) => MethodResult<M> |
 
 export function fakeClient(handlers: Handlers): BridgeClient & { notify: NotificationHandler } {
   const listeners = new Set<NotificationHandler>();
-  let shutdown = new AbortController();
   async function invoke<M extends Method>(name: M, params: MethodParams<M>): Promise<MethodResult<M>> {
     const handler = handlers[name] as ((params: MethodParams<M>) => MethodResult<M> | Promise<MethodResult<M>>) | undefined;
     if (!handler) throw new Error(`unexpected daemon method ${name}`);
     return handler(params);
   }
   return {
-    start() { if (shutdown.signal.aborted) shutdown = new AbortController(); },
-    stop() { shutdown.abort(new Error("Demi bridge connection stopped")); },
-    get shutdownSignal() { return shutdown.signal; },
-    call<M extends Method>(...args: CallArgs & [method: M, ...params: CallParams<NoInfer<M>>]) {
-      return invoke(args[0], (args[1] ?? {}) as MethodParams<M>);
+    start() {},
+    stop() {},
+    call<M extends Method>(name: M, ...[params]: CallParams<M>) {
+      return invoke(name, (params ?? {}) as MethodParams<M>);
     },
-    callIsolated<M extends Method>(...args: IsolatedCallArgs & [method: M, ...params: IsolatedCallParams<NoInfer<M>>]) {
-      shutdown.signal.throwIfAborted();
-      args[2]?.throwIfAborted();
-      return invoke(args[0], (args[1] ?? {}) as MethodParams<M>);
+    callIsolated<M extends Method>(name: M, ...[params, signal]: IsolatedCallParams<M>) {
+      signal?.throwIfAborted();
+      return invoke(name, (params ?? {}) as MethodParams<M>);
     },
     onNotification(handler) {
       listeners.add(handler);

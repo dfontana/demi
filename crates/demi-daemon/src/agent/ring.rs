@@ -10,7 +10,7 @@ const RING: usize = 10_000;
 #[derive(Default)]
 pub struct Ring {
     from: Option<Cursor>,
-    pub(super) events: VecDeque<EventEnvelope>,
+    events: VecDeque<EventEnvelope>,
 }
 
 impl Ring {

@@ -4,11 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use demi_protocol::acp::{NoticeSeverity, SessionUpdate};
-use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::AgentId;
@@ -19,7 +18,15 @@ use crate::daemon::Daemon;
 use crate::util::Result;
 
 const IDLE_SETTLE: Duration = Duration::from_secs(2);
-const CURL_TIMEOUT: Duration = Duration::from_secs(12);
+/// curl's own deadlines (whole seconds, as its arguments); the outer
+/// kill-and-reap [`CURL_TIMEOUT`] exceeds both.
+const CURL_CONNECT_TIMEOUT_SECS: u64 = 5;
+const CURL_MAX_TIME_SECS: u64 = 10;
+const CURL_TIMEOUT: Duration = Duration::from_secs(CURL_MAX_TIME_SECS + 2);
+/// ntfy's normal priority; the only one Demi sends.
+const PRIORITY_HEADER: &str = "Priority: 3";
+/// The director name in a push body is cut to this many characters.
+const NAME_MAX_CHARS: usize = 120;
 
 /// Presence of a complete `[notify.ntfy]` section opts in. The validated URL
 /// is never exposed in the daemon protocol, error logs or notification text.
@@ -89,19 +96,6 @@ impl Ntfy {
         })
     }
 
-    #[cfg(test)]
-    async fn publish(
-        &self,
-        program: &str,
-        alert: Alert,
-        name: &str,
-        timeout: Duration,
-    ) -> Result<()> {
-        let (_keep_alive, cancel) = tokio::sync::watch::channel(false);
-        self.publish_cancellable(program, alert, name, timeout, cancel)
-            .await
-    }
-
     async fn publish_cancellable(
         &self,
         program: &str,
@@ -113,23 +107,25 @@ impl Ntfy {
         if *cancel.borrow() {
             return Err("ntfy push cancelled for daemon shutdown".into());
         }
-        let (title, tag, text) = alert.message();
         // Only the name is dynamic, and it goes through stdin, not a header or
         // shell. Do not send transcripts, questions, error details or repo paths.
-        let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
-        let body = format!("{name}: {text}");
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(NAME_MAX_CHARS)
+            .collect();
+        let body = format!("{name}: {}", alert.text());
         let mut child = tokio::process::Command::new(program)
             // Must be first: never load ~/.curlrc (which could add actions,
             // authentication, redirects, retries or disable TLS validation).
             .arg("--disable")
             .args(["--silent", "--show-error", "--fail", "--globoff"])
+            .args(["--proto", "=http,https"])
             .args([
-                "--proto",
-                "=http,https",
                 "--connect-timeout",
-                "5",
+                &CURL_CONNECT_TIMEOUT_SECS.to_string(),
                 "--max-time",
-                "10",
+                &CURL_MAX_TIME_SECS.to_string(),
             ])
             .args([
                 "--request",
@@ -139,13 +135,13 @@ impl Ntfy {
             ])
             .args([
                 "--header",
-                &format!("Title: {title}"),
+                &format!("Title: {}", alert.title()),
                 "--header",
-                &format!("Tags: {tag}"),
+                &format!("Tags: {}", alert.tag()),
             ])
             .args([
                 "--header",
-                "Priority: 3",
+                PRIORITY_HEADER,
                 // Discard response bodies separately; stdout carries only the
                 // fixed write-out code. --fail alone accepts redirects (3xx).
                 "--output",
@@ -218,28 +214,32 @@ enum Alert {
 }
 
 impl Alert {
-    fn message(self) -> (&'static str, &'static str, &'static str) {
+    /// The push's static `Title` header.
+    fn title(self) -> &'static str {
         match self {
-            Self::Question => (
-                "Director needs input",
-                "question",
-                "waiting for your answer in Demi.",
-            ),
-            Self::Error => (
-                "Director error",
-                "warning",
-                "encountered an error. Check Demi.",
-            ),
-            Self::RateLimited => (
-                "Director rate limited",
-                "warning",
-                "stopped after a rate limit. Check Demi.",
-            ),
-            Self::Idle => (
-                "Director settled",
-                "white_check_mark",
-                "finished; no agents have work in progress.",
-            ),
+            Self::Question => "Director needs input",
+            Self::Error => "Director error",
+            Self::RateLimited => "Director rate limited",
+            Self::Idle => "Director settled",
+        }
+    }
+
+    /// The push's static ntfy emoji-shortcode `Tags` header.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Error | Self::RateLimited => "warning",
+            Self::Idle => "white_check_mark",
+        }
+    }
+
+    /// The body after the director's name.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Question => "waiting for your answer in Demi.",
+            Self::Error => "encountered an error. Check Demi.",
+            Self::RateLimited => "stopped after a rate limit. Check Demi.",
+            Self::Idle => "finished; no agents have work in progress.",
         }
     }
 }
@@ -282,8 +282,46 @@ struct Snapshot {
     idle: bool,
 }
 
+/// How far the service has come. Only the order matters: a root record can
+/// go live (and take the root baseline) before `start`, and nothing sends
+/// before `start`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Not started, nothing baselined.
+    #[default]
+    NotStarted,
+    /// Not started, but a live root record already took the root baseline.
+    RootBaselinedEarly,
+    /// Started; the root baseline waits until the root's actor is restored.
+    Started,
+    /// The root's attention (questions, errors) is baselined; aggregate idle
+    /// waits until every actor is restored.
+    RootBaselined,
+    /// Both baselines are taken; every transition may alert.
+    IdleBaselined,
+    /// Shutdown: never send again.
+    Stopping,
+}
+
+impl Phase {
+    fn started(self) -> bool {
+        matches!(
+            self,
+            Self::Started | Self::RootBaselined | Self::IdleBaselined
+        )
+    }
+
+    fn root_baselined(self) -> bool {
+        matches!(
+            self,
+            Self::RootBaselinedEarly | Self::RootBaselined | Self::IdleBaselined
+        )
+    }
+}
+
 #[derive(Default)]
 struct State {
+    phase: Phase,
     runs: HashMap<AgentId, RunAttention>,
     work: u64,
     questions_sent: HashSet<String>,
@@ -429,10 +467,6 @@ impl State {
 pub(crate) struct PushService {
     state: Mutex<State>,
     curl: String,
-    started: AtomicBool,
-    ready: AtomicBool, // root attention baseline; independent of other actors
-    idle_ready: AtomicBool,
-    stopping: AtomicBool,
     cancel: tokio::sync::watch::Sender<bool>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -442,10 +476,6 @@ impl Default for PushService {
         Self {
             state: Mutex::default(),
             curl: "curl".into(),
-            started: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            idle_ready: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
             cancel: tokio::sync::watch::channel(false).0,
             tasks: Mutex::default(),
         }
@@ -461,15 +491,26 @@ impl PushService {
         }
     }
 
-    pub fn start(&self, daemon: &Daemon, _now: Instant) {
+    fn phase(&self) -> Phase {
+        self.state.lock().unwrap().phase
+    }
+
+    pub fn start(&self, daemon: &Daemon) {
         if daemon.cfg.ntfy.is_some() {
-            self.started.store(true, Ordering::Relaxed);
+            {
+                let mut state = self.state.lock().unwrap();
+                state.phase = match state.phase {
+                    Phase::NotStarted => Phase::Started,
+                    Phase::RootBaselinedEarly => Phase::RootBaselined,
+                    phase => phase,
+                };
+            }
             self.baseline_when_restored(daemon);
         }
     }
 
     fn baseline_when_restored(&self, daemon: &Daemon) -> bool {
-        if !self.started.load(Ordering::Relaxed) {
+        if !self.phase().started() {
             return false;
         }
         let Ok(snapshot) = self.condition(daemon) else {
@@ -482,45 +523,47 @@ impl PushService {
             return false;
         }
         let mut state = self.state.lock().unwrap();
-        if !self.ready.load(Ordering::Relaxed) {
+        if state.phase == Phase::Started {
             state.baseline(snapshot.as_ref());
-            self.ready.store(true, Ordering::Relaxed);
+            state.phase = Phase::RootBaselined;
         }
-        if !self.idle_ready.load(Ordering::Relaxed) && daemon.notifications_restored() {
+        if state.phase == Phase::RootBaselined && daemon.notifications_restored() {
             state.finish_idle_baseline(snapshot.as_ref());
-            self.idle_ready.store(true, Ordering::Relaxed);
+            state.phase = Phase::IdleBaselined;
         }
-        true
+        // A shutdown meanwhile ends the service.
+        state.phase != Phase::Stopping
     }
 
     /// Before applying a root record past its own replay cursor, consume only
     /// the preceding historical snapshot. Unrelated replay cannot delay/drop
     /// this root's new questions or transient (nonpersisted) error notices.
     pub fn live_boundary(&self, daemon: &Daemon, agent: &AgentId) {
-        if daemon.cfg.ntfy.is_none()
-            || self.ready.load(Ordering::Relaxed)
-            || self.stopping.load(Ordering::Relaxed)
-        {
+        let phase = self.phase();
+        if daemon.cfg.ntfy.is_none() || phase.root_baselined() || phase == Phase::Stopping {
             return;
         }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
-        if record.role != Role::Director || record.parent_id.is_some() {
+        if !record.is_root_director() {
             return;
         }
         let Ok(snapshot) = self.condition(daemon) else {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        if !self.ready.load(Ordering::Relaxed) {
-            state.baseline(snapshot.as_ref());
-            self.ready.store(true, Ordering::Relaxed);
-        }
+        let next = match state.phase {
+            Phase::NotStarted => Phase::RootBaselinedEarly,
+            Phase::Started => Phase::RootBaselined,
+            _ => return,
+        };
+        state.baseline(snapshot.as_ref());
+        state.phase = next;
     }
 
     pub fn run_started(&self, daemon: &Daemon, agent: &AgentId, generation: u64) {
-        if daemon.cfg.ntfy.is_none() || self.stopping.load(Ordering::Relaxed) {
+        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
             return;
         }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
@@ -529,7 +572,7 @@ impl PushService {
         let mut state = self.state.lock().unwrap();
         state.work = state.work.wrapping_add(1);
         state.idle_since = None;
-        if record.role == Role::Director && record.parent_id.is_none() {
+        if record.is_root_director() {
             let run = state.runs.entry(agent.clone()).or_default();
             run.run = generation;
             run.error = None;
@@ -543,7 +586,7 @@ impl PushService {
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
-        if record.role != Role::Director || record.parent_id.is_some() {
+        if !record.is_root_director() {
             return;
         }
         let Ok(Some(result)) = daemon.reg.result(agent, false) else {
@@ -564,19 +607,10 @@ impl PushService {
 
     /// Called only for live normalized events, never historical replay.
     pub fn observe(&self, daemon: &Daemon, agent: &AgentId, event: &AgentEvent) {
-        if daemon.cfg.ntfy.is_none() || self.stopping.load(Ordering::Relaxed) {
+        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
             return;
         }
-        let working = matches!(
-            event,
-            AgentEvent::Status {
-                status: RunStatus::Thinking
-                    | RunStatus::Tool
-                    | RunStatus::Compacting
-                    | RunStatus::Retrying,
-                ..
-            }
-        );
+        let working = matches!(event, AgentEvent::Status { status, .. } if status.is_working());
         let error = match event {
             AgentEvent::Status {
                 status: RunStatus::Error,
@@ -586,16 +620,12 @@ impl PushService {
                 status: RunStatus::RateLimited,
                 ..
             } => Some(Alert::RateLimited),
+            // A rate-limited status precedes its error notice and latches
+            // below, so the notice cannot downgrade it to an error.
             AgentEvent::Update(SessionUpdate::Notice(notice))
                 if notice.severity == NoticeSeverity::Error =>
             {
-                Some(
-                    if notice.title.to_ascii_lowercase().contains("rate limit") {
-                        Alert::RateLimited
-                    } else {
-                        Alert::Error
-                    },
-                )
+                Some(Alert::Error)
             }
             _ => None,
         };
@@ -620,7 +650,7 @@ impl PushService {
             state.work = state.work.wrapping_add(1);
             state.idle_since = None;
         }
-        if record.role != Role::Director || record.parent_id.is_some() {
+        if !record.is_root_director() {
             return;
         }
         let run = state.runs.entry(agent.clone()).or_default();
@@ -646,15 +676,10 @@ impl PushService {
 
     fn condition(&self, daemon: &Daemon) -> Result<Option<Snapshot>> {
         let agents = daemon.reg.agents()?;
-        let mut directors = agents
-            .iter()
-            .filter(|a| a.role == Role::Director && a.parent_id.is_none());
-        let Some(director) = directors.next() else {
+        // The registry keeps at most one director.
+        let Some(director) = agents.iter().find(|a| a.is_root_director()) else {
             return Ok(None);
         };
-        if directors.next().is_some() {
-            return Ok(None);
-        }
         let result = daemon.reg.result(&director.id, false)?;
         let turn = result.as_ref().map_or(0, |r| r.turn);
         let requests = daemon.reg.open_requests(Some(&director.id))?;
@@ -735,14 +760,13 @@ impl PushService {
                 state.idle_since = None;
                 return;
             };
-            snapshot.idle &=
-                self.idle_ready.load(Ordering::Relaxed) && daemon.notifications_restored();
+            snapshot.idle &= state.phase == Phase::IdleBaselined && daemon.notifications_restored();
             let alerts = state.evaluate(&snapshot, now);
             (snapshot, alerts)
         };
         for alert in alerts {
             let mut tasks = self.tasks.lock().unwrap();
-            if self.stopping.load(Ordering::Relaxed) {
+            if self.phase() == Phase::Stopping {
                 return;
             }
             tasks.retain(|task| !task.is_finished());
@@ -754,10 +778,9 @@ impl PushService {
                 if let Err(error) = config
                     .publish_cancellable(&service.curl, alert, &name, CURL_TIMEOUT, cancel)
                     .await
-                    && !service.stopping.load(Ordering::Relaxed)
                 {
                     let mut state = service.state.lock().unwrap();
-                    if !state.failure_logged {
+                    if state.phase != Phase::Stopping && !state.failure_logged {
                         state.failure_logged = true;
                         eprintln!(
                             "demid: ntfy push failed (later transitions still attempted): {error}"
@@ -773,10 +796,7 @@ impl PushService {
     pub async fn shutdown(&self) {
         let tasks = {
             let mut tasks = self.tasks.lock().unwrap();
-            self.stopping.store(true, Ordering::Relaxed);
-            self.started.store(false, Ordering::Relaxed);
-            self.ready.store(false, Ordering::Relaxed);
-            self.idle_ready.store(false, Ordering::Relaxed);
+            self.state.lock().unwrap().phase = Phase::Stopping;
             self.cancel.send_replace(true);
             std::mem::take(&mut *tasks)
         };

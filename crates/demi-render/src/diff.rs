@@ -4,7 +4,7 @@
 use crate::highlight::{highlight, lang_for_path};
 use crate::selection::Row;
 use crate::theme;
-use crate::wrap::wrap_rows_indent as wrap_line_indent;
+use crate::wrap::wrap_rows_indent;
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 
@@ -18,17 +18,7 @@ pub fn counts(old: &str, new: &str) -> (usize, usize) {
         })
 }
 
-pub fn diff_lines(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec<Line<'static>> {
-    diff_rows(path, old, new, width)
-        .into_iter()
-        .map(|row| row.line)
-        .collect()
-}
-
 pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec<Row> {
-    if width == 0 {
-        return Vec::new();
-    }
     let old = old.unwrap_or("");
     let lang = lang_for_path(path);
     let (hl_old, hl_new) = (highlight(old, lang), highlight(new, lang));
@@ -43,7 +33,7 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
     let mut out = Vec::new();
     for (gi, group) in d.grouped_ops(3).iter().enumerate() {
         if gi > 0 {
-            out.extend(wrap_line_indent(
+            out.extend(wrap_rows_indent(
                 Line::from(Span::styled(format!("{:>num_w$} ⋮", ""), theme::MUTED)),
                 width,
                 Some(0),
@@ -67,7 +57,7 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
                     row.extend(code);
                 }
                 let gutter_bytes = row[0].content.len();
-                let mut rows = wrap_line_indent(Line::from(row), width, Some(num_w + 3));
+                let mut rows = wrap_rows_indent(Line::from(row), width, Some(num_w + 3));
                 let mut remaining = gutter_bytes;
                 for row in &mut rows {
                     let omitted = remaining.min(row.copy.text.len());
@@ -76,7 +66,7 @@ pub(crate) fn diff_rows(path: &str, old: Option<&str>, new: &str, width: usize) 
                 }
                 out.extend(rows);
                 if c.missing_newline() {
-                    out.extend(wrap_line_indent(
+                    out.extend(wrap_rows_indent(
                         Line::from(Span::styled("\\ No newline at end of file", theme::MUTED)),
                         width,
                         Some(0),

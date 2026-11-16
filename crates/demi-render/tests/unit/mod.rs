@@ -6,8 +6,26 @@ mod prose;
 mod regression;
 mod stream;
 
+#[path = "../support/plain.rs"]
+mod plain_support;
+pub(crate) use plain_support::{plain, plain_lines};
+
 fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
-    crate::markdown::markdown_gfx(src, width, None)
+    crate::markdown::markdown_rows(src, width, None)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+fn diff_lines(path: &str, old: Option<&str>, new: &str, width: usize) -> Vec<Line<'static>> {
+    crate::diff::diff_rows(path, old, new, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+fn thinking_lines(text: &str, width: usize, expanded: bool) -> Vec<Line<'static>> {
+    crate::tool::thinking_rows(text, width, expanded)
         .into_iter()
         .map(|row| row.line)
         .collect()

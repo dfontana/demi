@@ -11,65 +11,38 @@ pub const ATTACH_EXEC_LOCK_FLAG: &str = "--lock";
 pub const ATTACH_EXEC_EXIT_FLAG: &str = "--exit";
 pub const ATTACH_EXEC_SEPARATOR: &str = "--";
 
-/// Child exit details written by `attach-exec` and by the RPC shim.
-///
-/// `code` and `signal` expose the fields the daemon interprets. The original
-/// JSON is retained for serialization so omitted vs null fields, extra shim
-/// metadata, error-only receipts, and older/malformed receipts stay compatible.
-#[derive(Debug, Clone, PartialEq)]
+/// Child exit details written by `attach-exec` and by the RPC shim. A new
+/// receipt always has both keys, even when null. Reading is lenient: a
+/// missing or mistyped `code`/`signal` reads as absent, and other fields
+/// (the shim's `lastSeq`/`at`, an older `error`) are kept as they were.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExitReceipt {
-    code: Option<i64>,
-    signal: Option<String>,
-    value: serde_json::Value,
+    #[serde(default, deserialize_with = "lenient")]
+    pub code: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub signal: Option<String>,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ExitReceipt {
-    /// A newly written helper receipt always has both keys, even when null.
     pub fn new(code: Option<i32>, signal: Option<String>) -> Self {
-        Self::from_value(serde_json::json!({"code": code, "signal": signal}))
-    }
-
-    pub fn code(&self) -> Option<i64> {
-        self.code
-    }
-
-    pub fn signal(&self) -> Option<&str> {
-        self.signal.as_deref()
-    }
-
-    /// Return the original JSON, preserving legacy and extension fields.
-    pub fn to_value(&self) -> serde_json::Value {
-        self.value.clone()
-    }
-
-    fn from_value(value: serde_json::Value) -> Self {
         Self {
-            code: value.get("code").and_then(serde_json::Value::as_i64),
-            signal: value
-                .get("signal")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            value,
+            code: code.map(i64::from),
+            signal,
+            other: serde_json::Map::new(),
         }
     }
 }
 
-impl Serialize for ExitReceipt {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.value.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ExitReceipt {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        serde_json::Value::deserialize(deserializer).map(Self::from_value)
-    }
+/// `None` for a value of the wrong type rather than a decode error.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -128,39 +101,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn attach_exec_contract_literals_are_stable() {
-        assert_eq!(ATTACH_EXEC_COMMAND, "attach-exec");
-        assert_eq!(ATTACH_EXEC_LOCK_FLAG, "--lock");
-        assert_eq!(ATTACH_EXEC_EXIT_FLAG, "--exit");
-        assert_eq!(ATTACH_EXEC_SEPARATOR, "--");
-    }
-
-    #[test]
-    fn exit_receipt_keeps_null_omitted_and_error_only_shapes() {
+    fn exit_receipts_read_leniently_and_keep_other_fields() {
         let written = ExitReceipt::new(None, None);
         assert_eq!(
             serde_json::to_string(&written).unwrap(),
             r#"{"code":null,"signal":null}"#
         );
 
-        for wire in [
-            json!({"code": 0}),
-            json!({"code": null, "signal": null}),
-            json!({"error": "old failure"}),
+        let shim: ExitReceipt = serde_json::from_value(
             json!({"code": null, "signal": "SIGTERM", "lastSeq": 4, "at": 10}),
-            json!(null),
-            json!([1, "legacy"]),
-            json!("legacy"),
-        ] {
-            let receipt: ExitReceipt = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(receipt.to_value(), wire);
-        }
+        )
+        .unwrap();
+        assert_eq!((shim.code, shim.signal.as_deref()), (None, Some("SIGTERM")));
+        assert_eq!(
+            serde_json::to_value(&shim).unwrap(),
+            json!({"code": null, "signal": "SIGTERM", "lastSeq": 4, "at": 10})
+        );
 
         let legacy: ExitReceipt = serde_json::from_value(json!({"code": 0})).unwrap();
-        assert_eq!(legacy.code(), Some(0));
-        assert_eq!(legacy.signal(), None);
+        assert_eq!((legacy.code, legacy.signal), (Some(0), None));
+        let mistyped: ExitReceipt =
+            serde_json::from_value(json!({"code": "legacy", "signal": 7})).unwrap();
+        assert_eq!((mistyped.code, mistyped.signal), (None, None));
         let error_only: ExitReceipt =
             serde_json::from_value(json!({"error": "old failure"})).unwrap();
-        assert_eq!(error_only.to_value(), json!({"error": "old failure"}));
+        assert_eq!(error_only.other["error"], "old failure");
     }
 }

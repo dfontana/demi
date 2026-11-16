@@ -3,8 +3,8 @@
 //! inert text with the Markdown inside it recovered. Only parser-proven HTML ranges are
 //! changed: code spans/fences and autolinks stay literal/links.
 use crate::theme;
+use demi_protocol::envelope::{self, unescape};
 use pulldown_cmark::{Event, Parser, Tag};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -65,9 +65,9 @@ pub(crate) enum Kind {
 impl Kind {
     fn tag(self) -> &'static str {
         match self {
-            Kind::Result => "agent-result",
-            Kind::Message => "agent-message",
-            Kind::Request => "agent-request",
+            Kind::Result => envelope::RESULT,
+            Kind::Message => envelope::MESSAGE,
+            Kind::Request => envelope::REQUEST,
         }
     }
     fn required(self) -> &'static [&'static str] {
@@ -104,11 +104,11 @@ impl Envelope<'_> {
     /// failed result's status is red, as a failed tool's summary is.
     pub fn heading(&self, with_id: bool) -> Line<'static> {
         let id = self.attr("id").unwrap_or_default();
-        let mut spans = Vec::new();
+        let sep = || Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED);
+        let mut spans = vec![sep()];
         let who = match self.kind {
             Kind::Result => {
                 let status = self.attr("status").unwrap_or_default().to_owned();
-                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
                 spans.push(Span::styled(
                     status,
                     if self.failed() {
@@ -117,22 +117,21 @@ impl Envelope<'_> {
                         theme::MUTED
                     },
                 ));
-                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
+                spans.push(sep());
                 spans.push(Span::styled(
                     format!("turn {}", self.attr("turn").unwrap_or_default()),
                     theme::MUTED,
                 ));
                 self.attr("name").unwrap_or(id)
             }
-            Kind::Message => {
-                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
-                spans.push(Span::styled("message", theme::MUTED));
-                self.attr("from").unwrap_or_default()
-            }
-            Kind::Request => {
-                spans.push(Span::styled(theme::MIDDLE_DOT_SEPARATOR, theme::MUTED));
-                spans.push(Span::styled("question", theme::MUTED));
-                self.attr("agent").unwrap_or_default()
+            Kind::Message | Kind::Request => {
+                let (word, key) = if self.kind == Kind::Message {
+                    ("message", "from")
+                } else {
+                    ("question", "agent")
+                };
+                spans.push(Span::styled(word, theme::MUTED));
+                self.attr(key).unwrap_or_default()
             }
         };
         let mut rest = String::new();
@@ -144,10 +143,7 @@ impl Envelope<'_> {
         if with_id && who != id {
             write!(rest, "{}{id}", theme::MIDDLE_DOT_SEPARATOR).unwrap();
         }
-        spans.insert(
-            0,
-            Span::styled(who.to_owned(), Style::new().add_modifier(Modifier::BOLD)),
-        );
+        spans.insert(0, Span::styled(who.to_owned(), theme::STRONG));
         if !rest.is_empty() {
             spans.push(Span::styled(rest, theme::MUTED));
         }
@@ -199,41 +195,6 @@ fn find_str<'v>(value: &'v serde_json::Value, key: &str) -> Option<&'v str> {
         serde_json::Value::Array(items) => items.iter().find_map(|v| find_str(v, key)),
         _ => None,
     }
-}
-
-/// The bridge's attribute escaping (`&amp; &quot; &lt; &gt;`), plus numeric entities.
-fn unescape(mut src: &str) -> String {
-    let mut out = String::new();
-    while let Some(i) = src.find('&') {
-        out.push_str(&src[..i]);
-        src = &src[i..];
-        let decoded = src.split_once(';').and_then(|(entity, rest)| {
-            let c = match &entity[1..] {
-                "amp" => '&',
-                "quot" => '"',
-                "lt" => '<',
-                "gt" => '>',
-                "apos" => '\'',
-                n => char::from_u32(match n.strip_prefix("#x").or(n.strip_prefix("#X")) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                    None => n.strip_prefix('#')?.parse().ok()?,
-                })?,
-            };
-            Some((c, rest))
-        });
-        match decoded {
-            Some((c, rest)) => {
-                out.push(c);
-                src = rest;
-            }
-            None => {
-                out.push('&');
-                src = &src[1..];
-            }
-        }
-    }
-    out.push_str(src);
-    out
 }
 
 /// An envelope's opening tag: Demi's own format, not an HTML implementation. Quoted
@@ -360,3 +321,7 @@ pub(crate) fn readable(src: &str) -> String {
     }
     src
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/markup.rs"]
+mod tests;

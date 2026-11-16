@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use demi_adapters::driver::{Driver, Hydration, Output};
+use demi_adapters::driver::{Driver, Output};
 use demi_protocol::daemon::TranscriptResult;
 use demi_protocol::event::{AgentEvent, EventEnvelope, TranscriptEntry};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
@@ -17,7 +17,6 @@ use crate::shim::{self, Dir};
 use crate::util::{Result, ctx};
 
 pub(crate) const DEFAULT_LIMIT: usize = 200;
-pub(crate) const MAX_LIMIT: usize = 1000;
 
 pub(crate) type Selected = Vec<(TranscriptPosition, TranscriptEntry)>;
 
@@ -56,7 +55,7 @@ struct Reduced {
 #[allow(clippy::large_enum_variant)]
 enum Step {
     /// A harness snapshot; its event is `AgentEvent::Hydrated`.
-    Hydrated(Hydration),
+    Hydrated(Vec<TranscriptEntry>),
     Event(AgentEvent),
 }
 
@@ -151,7 +150,7 @@ fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced
     let found = walk(path, driver, n, true, |cursor, at, step| {
         match step {
             Step::Hydrated(h) => {
-                for e in h.entries {
+                for e in h {
                     reduced.transcript.apply(e.at, &e.update);
                 }
             }
@@ -369,7 +368,7 @@ mod tests {
         walk(&log, driver(), 1, true, |cursor, _, step| {
             match step {
                 Step::Hydrated(h) => {
-                    assert!(h.entries.is_empty(), "an empty session");
+                    assert!(h.is_empty(), "an empty session");
                     marker = Some(cursor);
                 }
                 Step::Event(e) if cursor.seq == 5 => closes.push((cursor, e)),

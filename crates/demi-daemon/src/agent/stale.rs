@@ -1,4 +1,6 @@
-use super::*;
+use super::Actor;
+use crate::util::Result;
+use demi_protocol::agent::RunStatus;
 
 impl Actor {
     /// Prepends Demi's stale-update note to a prompt that starts a turn.
@@ -43,10 +45,10 @@ impl Actor {
         // One stale update per repository at a time, so the heads it compares
         // before and after are its own.
         let _repo_lock = self.d.repo_lock(&ws.path).await;
-        let (jj, path) = (self.d.cfg.jj.clone(), ws.path.clone());
-        let stale = tokio::task::spawn_blocking(move || jj.stale_since(&path))
-            .await
-            .map_err(ctx("jj"))?
+        let path = ws.path.clone();
+        let stale = self
+            .jj(move |jj| jj.stale_since(&path))
+            .await?
             .map_err(|e| format!("workspace {}: {e}", ws.jj_name))?;
         let Some(stale_op) = stale else {
             if self.d.reg.set_workspace_stale(&workspace_id, false) | notice_cleared {
@@ -55,10 +57,10 @@ impl Actor {
             return Ok(());
         };
         self.d.mark_workspace_stale(&workspace_id);
-        let (jj, path, name) = (self.d.cfg.jj.clone(), ws.path.clone(), ws.jj_name.clone());
-        let kept = tokio::task::spawn_blocking(move || jj.update_stale(&path, &name, &stale_op))
-            .await
-            .map_err(ctx("jj"))?
+        let (path, name) = (ws.path.clone(), ws.jj_name.clone());
+        let kept = self
+            .jj(move |jj| jj.update_stale(&path, &name, &stale_op))
+            .await?
             .map_err(|e| {
                 format!(
                     "workspace {} is stale (its commit was rewritten outside it) and `jj workspace update-stale` failed, so the turn was not started: {e}",
@@ -68,8 +70,8 @@ impl Actor {
         drop(_repo_lock);
         self.d.reg.set_workspace_stale(&workspace_id, false);
         if let Some(kept) = kept {
-            let files = kept.paths.join(", ");
-            let restore = kept.restore_command();
+            let files = kept.files.join(", ");
+            let restore = crate::workspace::restore_command(&kept);
             eprintln!(
                 "demid: {}: updated stale workspace {}; unsaved edits kept in {} ({files})",
                 self.id, ws.jj_name, kept.commit

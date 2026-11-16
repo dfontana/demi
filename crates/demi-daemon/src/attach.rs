@@ -11,6 +11,7 @@ use demi_protocol::attach::{
     ATTACH_EXEC_EXIT_FLAG, ATTACH_EXEC_LOCK_FLAG, ATTACH_EXEC_SEPARATOR, AttachResult,
     AttachStatus, LeaseState,
 };
+use demi_protocol::env;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -29,10 +30,10 @@ pub(crate) struct Lease {
     pub since: Option<String>,
 }
 impl Lease {
-    pub fn new(cfg: &Config, rec: &AgentRecord, force: bool) -> Result<Self> {
-        let token = ulid()?;
+    pub fn new(cfg: &Config, rec: &AgentRecord, force: bool) -> Self {
+        let token = ulid();
         let dir = cfg.paths.agent_dir(&rec.id);
-        Ok(Self {
+        Self {
             status: AttachStatus {
                 lease_id: token.clone(),
                 state: LeaseState::Releasing,
@@ -43,7 +44,7 @@ impl Lease {
             exit: dir.join(format!("attach.{token}.exit")),
             force,
             since: None,
-        })
+        }
     }
     pub fn active(&self) -> bool {
         matches!(
@@ -101,9 +102,9 @@ pub(crate) fn env(
     let mut env = rec.spec.env.clone();
     env.extend(cfg.launch_env.resolve(places));
     // Unset when there is none: the shim and zmx remove an inherited value.
-    env.remove(CACHE_ENV);
+    env.remove(env::CACHE_DIR);
     if let Some(cache) = &places.cache {
-        env.insert(CACHE_ENV.into(), cache.to_string_lossy().into_owned());
+        env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
     }
     // A provider snapshot is captured by the bridge at dispatch and persisted
     // in this agent's spec. Never inherit a stale value from demid's startup
@@ -121,29 +122,26 @@ pub(crate) fn env(
         cfg.pi_agent_dir.to_string_lossy().into_owned(),
     );
     // Identity wins over user extras. Clear inherited headless values in launchers.
-    env.insert("DEMI_AGENT_ID".into(), rec.id.0.clone());
-    env.insert("DEMI_ROLE".into(), rec.role.as_str().into());
-    env.insert("DEMI_DEPTH".into(), rec.depth.to_string());
+    env.insert(env::AGENT_ID.into(), rec.id.0.clone());
+    env.insert(env::ROLE.into(), rec.role.as_str().into());
+    env.insert(env::DEPTH.into(), rec.depth.to_string());
     env.insert(
-        "DEMI_SOCKET".into(),
+        env::SOCKET.into(),
         cfg.paths.socket().to_string_lossy().into_owned(),
     );
     env.insert(
-        "DEMI_RUNTIME_DIR".into(),
+        env::RUNTIME_DIR.into(),
         cfg.paths.runtime.to_string_lossy().into_owned(),
     );
     // The shim inherits the daemon env. Empty values prevent parent markers leaking.
     env.insert(
-        "DEMI_PARENT_ID".into(),
+        env::PARENT_ID.into(),
         rec.parent_id
             .as_ref()
             .map(|p| p.0.clone())
             .unwrap_or_default(),
     );
-    env.insert(
-        "DEMI_HEADLESS".into(),
-        if headless { "1" } else { "" }.into(),
-    );
+    env.insert(env::HEADLESS.into(), if headless { "1" } else { "" }.into());
     env
 }
 
@@ -155,7 +153,7 @@ pub(crate) fn unset(
     places: &crate::config::Places,
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    std::iter::once(CACHE_ENV.to_owned())
+    std::iter::once(env::CACHE_DIR.to_owned())
         .chain(cfg.launch_env.skipped(places))
         .filter(|name| !env.contains_key(name))
         .collect()
@@ -172,26 +170,34 @@ fn zmx(cfg: &Config) -> Result<Command> {
     Ok(c)
 }
 
-pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
-    let out = tokio::time::timeout(ZMX_LIST_TIMEOUT, zmx(cfg)?.arg("list").output())
+async fn run_zmx(
+    mut c: Command,
+    timeout: std::time::Duration,
+    verb: &str,
+    timed_out: &str,
+) -> Result<std::process::Output> {
+    let out = tokio::time::timeout(timeout, c.output())
         .await
-        .map_err(|_| "zmx list timed out".to_string())?
-        .map_err(ctx("zmx list"))?;
+        .map_err(|_| format!("zmx {verb} {timed_out}"))?
+        .map_err(ctx(&format!("zmx {verb}")))?;
     if !out.status.success() {
         return Err(format!(
-            "zmx list: {}",
+            "zmx {verb}: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    Ok(out)
+}
+
+pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
+    let mut c = zmx(cfg)?;
+    c.arg("list");
+    let out = run_zmx(c, ZMX_LIST_TIMEOUT, "list", "timed out").await?;
     // Match the whole name= token, never an id prefix or command substring.
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|l| l.split_whitespace().any(|t| t == format!("name={name}"))))
 }
-
-/// The agent's cache directory (DESIGN §4). A launch without one removes
-/// any value inherited from demid's own environment.
-pub(crate) const CACHE_ENV: &str = "DEMI_CACHE_DIR";
 
 fn exec_argv(
     mut helper: Vec<String>,
@@ -234,29 +240,26 @@ pub(crate) async fn create(
     }
     c.current_dir(&rec.cwd)
         .envs(env)
-        .env_remove("DEMI_HEADLESS")
+        .env_remove(env::HEADLESS)
         .arg("attach")
         .arg("--labels")
         .arg(format!("demi_agent={}", rec.id))
         .arg(&lease.status.zmx_session)
         .args(helper);
-    let out = tokio::time::timeout(ZMX_CREATE_TIMEOUT, c.output())
-        .await
-        .map_err(|_| "zmx create timed out (lease retained until reconciled)".to_string())?
-        .map_err(ctx("zmx create"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "zmx create: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(())
+    run_zmx(
+        c,
+        ZMX_CREATE_TIMEOUT,
+        "create",
+        "timed out (lease retained until reconciled)",
+    )
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::test_support::{daemon, record};
+    use crate::daemon::test_support::{record, scratch_daemon};
     use demi_protocol::agent::Role;
     use demi_protocol::attach::ATTACH_EXEC_COMMAND;
 
@@ -295,8 +298,7 @@ mod tests {
 
     #[test]
     fn launch_env_preserves_role_labels_in_headless_and_attached_launches() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
+        let (_temp, d) = scratch_daemon();
         for (role, expected_role) in [(Role::Worker, "worker"), (Role::Director, "director")] {
             let mut rec = record("A1".into());
             rec.role = role;

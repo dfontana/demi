@@ -17,6 +17,9 @@ pub struct TranscriptPosition {
     pub index: usize,
 }
 
+/// The largest `TranscriptParams::limit` demid accepts.
+pub const MAX_LIMIT: usize = 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptParams {
@@ -70,9 +73,4 @@ pub struct RemoveResult {
     /// The forgotten workspace was stale and its unsaved edits were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_edits: Option<crate::workspace::KeptEdits>,
-    /// Unused since a cache delete failure fails the removal instead (the
-    /// agent is kept, so a retry finishes the cleanup). Kept for older
-    /// clients until the next protocol bump.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_warning: Option<String>,
 }

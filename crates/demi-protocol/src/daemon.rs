@@ -166,6 +166,8 @@ macro_rules! notifications {
         /// Wire names from the same declarations as the notification union.
         pub mod notification {
             $(pub const $constant: &str = $wire;)*
+            /// For catalogue checks (the `codegen` feature, which tests enable).
+            #[cfg(feature = "codegen")]
             pub const ALL: &[&str] = &[$($constant,)*];
         }
     };
@@ -215,6 +217,15 @@ pub enum StopMode {
 #[serde(rename_all = "camelCase")]
 pub struct IdParams {
     pub id: AgentId,
+}
+
+/// `agents.resolve`: an agent by exact name, else by a unique id prefix
+/// (case-insensitive). Names are unique; a prefix matching several agents is
+/// refused (DESIGN §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveParams {
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

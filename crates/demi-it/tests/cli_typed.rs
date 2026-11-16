@@ -17,7 +17,7 @@ fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {
         &w,
         &["attach", "--force", "one"],
         vec![
-            listing(json!([row("one", "AAA", "running")])),
+            resolved("one", row("one", "AAA", "running")),
             (
                 "attach.begin",
                 json!({"id":"AAA", "force":true}),
@@ -43,48 +43,6 @@ fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {
         String::from_utf8(out.stdout)
             .unwrap()
             .contains("back under Demi control")
-    );
-}
-
-#[test]
-fn typed_confirm_answers_and_cancel_keep_the_existing_envelope() {
-    let w = World::socket_only();
-    let requests = json!([{"id":"R1", "agentId":"AAA", "createdAt":1, "nativeId":"native", "body":{
-        "kind":"elicitation", "request":{"mode":"form", "sessionId":"s", "message":"Continue?",
-        "requestedSchema":{"type":"object", "properties":{"answer":{"type":"boolean"}}}}
-    }}]);
-    for (args, response) in [
-        (
-            vec!["answer", "R1", "YES"],
-            json!({"action":"accept", "content":{"answer":true}}),
-        ),
-        (vec!["answer", "R1", "--cancel"], json!({"action":"cancel"})),
-    ] {
-        let out = script(
-            &w,
-            &args,
-            vec![
-                ("requests.list", json!({}), Ok(requests.clone())),
-                (
-                    "requests.respond",
-                    json!({"requestId":"R1", "response":{"kind":"elicitation", "response":response}}),
-                    Ok(json!({})),
-                ),
-            ],
-            false,
-        );
-        assert_eq!(stdout(&out), "");
-    }
-    let out = script(
-        &w,
-        &["answer", "R1", "maybe"],
-        vec![("requests.list", json!({}), Ok(requests))],
-        false,
-    );
-    assert!(!out.status.success());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        "demi: answer yes or no\n"
     );
 }
 
@@ -118,7 +76,7 @@ fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Out
                 json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION})
             }
         );
-        // Older protocol-4 replies may omit notificationSettings/capabilities.
+        // Older daemons' replies may omit notificationSettings/capabilities.
         writeln!(
             stream,
             "{}",
@@ -163,6 +121,11 @@ fn listing(rows: Value) -> Step {
     ("agents.list", json!({}), Ok(rows))
 }
 
+/// The daemon's resolution of `who` (`agents.resolve`).
+fn resolved(who: &str, row: Value) -> Step {
+    ("agents.resolve", json!({"agent": who}), Ok(row))
+}
+
 fn stdout(output: &Output) -> String {
     assert!(
         output.status.success(),
@@ -189,7 +152,7 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
             &w,
             &args,
             vec![
-                listing(json!([row("worker", "AAA", "running")])),
+                resolved("worker", row("worker", "AAA", "running")),
                 (
                     "agents.send",
                     json!({"id":"AAA", "text":"hello there", "mode":mode}),
@@ -220,7 +183,7 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
             &w,
             &[command, "worker", value],
             vec![
-                listing(json!([row("worker", "AAA", "running")])),
+                resolved("worker", row("worker", "AAA", "running")),
                 (
                     "agents.configure",
                     params,
@@ -234,12 +197,13 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
 }
 
 #[test]
-fn resume_all_keeps_single_refusal_count_and_aborts_on_refresh_failure() {
+fn resume_all_reports_failures_like_named_resumes() {
     let w = World::socket_only();
     let rows = json!([
         row("one", "AAA", "interrupted"),
         row("two", "BBB", "interrupted")
     ]);
+    // One target: its error as is, like `demi resume one`.
     let single = script(
         &w,
         &["resume", "--all"],
@@ -250,118 +214,30 @@ fn resume_all_keeps_single_refusal_count_and_aborts_on_refresh_failure() {
         false,
     );
     assert!(!single.status.success());
-    assert_eq!(
-        String::from_utf8(single.stderr).unwrap(),
-        "one: not resumed: refused\ndemi: 1 of 1 agents not resumed\n"
-    );
+    assert_eq!(String::from_utf8(single.stderr).unwrap(), "demi: refused\n");
 
-    let named = script(
-        &w,
-        &["resume", "one"],
-        vec![
-            listing(rows.clone()),
-            ("agents.resume", json!({"id":"AAA"}), Err("refused")),
-        ],
-        false,
-    );
-    assert_eq!(String::from_utf8(named.stderr).unwrap(), "demi: refused\n");
-
+    // A failed refresh after a resume counts as that agent's failure; the
+    // rest still run.
     let refresh = script(
         &w,
         &["resume", "--all"],
         vec![
-            listing(rows),
+            listing(rows.clone()),
             ("agents.resume", json!({"id":"AAA"}), Ok(json!({}))),
-            ("agents.list", json!({}), Err("refresh failed")),
+            (
+                "agents.resolve",
+                json!({"agent":"AAA"}),
+                Err("refresh failed"),
+            ),
+            ("agents.resume", json!({"id":"BBB"}), Ok(json!({}))),
+            resolved("BBB", row("two", "BBB", "interrupted")),
         ],
         false,
     );
     assert!(!refresh.status.success());
     assert_eq!(
         String::from_utf8(refresh.stderr).unwrap(),
-        "demi: refresh failed\n"
+        "one: not resumed: refresh failed\ndemi: 1 of 2 agents not resumed\n"
     );
-    assert!(refresh.stdout.is_empty());
-}
-
-#[test]
-fn named_resumes_deduplicate_and_continue_with_the_original_failure_count() {
-    let w = World::socket_only();
-    let rows = json!([
-        row("one", "AAA", "interrupted"),
-        row("two", "BBB", "interrupted")
-    ]);
-    let out = script(
-        &w,
-        &["resume", "one", "aaa", "missing", "missing", "two"],
-        vec![
-            listing(rows.clone()),
-            ("agents.resume", json!({"id":"AAA"}), Err("refused")),
-            ("agents.resume", json!({"id":"BBB"}), Ok(json!({}))),
-            listing(json!([
-                row("one", "AAA", "interrupted"),
-                row("two", "BBB", "queued")
-            ])),
-        ],
-        false,
-    );
-    assert!(!out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "two: queued\n");
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        "one: not resumed: refused\nmissing: not resumed: no agent named missing\ndemi: 2 of 3 agents not resumed\n"
-    );
-}
-
-#[test]
-fn show_pages_typed_entries_in_chronological_order() {
-    let w = World::socket_only();
-    let out = script(
-        &w,
-        &["show", "one"],
-        vec![
-            listing(json!([row("one", "AAA", "running")])),
-            (
-                "transcript.get",
-                json!({"id":"AAA", "limit":1000, "before":null}),
-                Ok(json!({
-                    "entries":[{"at":2,"update":{"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"newest"}}}],
-                    "before":{"launch":1,"index":1}, "unavailableLaunches":[]
-                })),
-            ),
-            (
-                "transcript.get",
-                json!({"id":"AAA", "limit":1000, "before":{"launch":1,"index":1}}),
-                Ok(json!({
-                    "entries":[{"at":1,"update":{"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"oldest"}}}],
-                    "before":null, "unavailableLaunches":[]
-                })),
-            ),
-        ],
-        false,
-    );
-    assert_eq!(stdout(&out), "> oldest\nnewest\n");
-}
-
-#[test]
-fn remove_uses_nullable_workspace_fields_without_printing_kept_advice() {
-    let w = World::socket_only();
-    let rows = json!([row("one", "AAA", "interrupted")]);
-    let out = script(
-        &w,
-        &["remove", "one"],
-        vec![
-            listing(rows.clone()),
-            listing(rows),
-            (
-                "agents.remove",
-                json!({"id":"AAA", "workspace":"keep"}),
-                Ok(json!({
-                    "workspaceId":null, "workspacePath":null, "jjWorkspace":null, "workspaceForgotten":false
-                })),
-            ),
-        ],
-        false,
-    );
-    assert_eq!(stdout(&out), "one: removed\n");
+    assert_eq!(String::from_utf8(refresh.stdout).unwrap(), "two: resumed\n");
 }

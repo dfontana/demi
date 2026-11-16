@@ -1,7 +1,13 @@
 //! Shared disposable daemon fixtures. No harness launches or history replay.
 use super::*;
-use demi_adapters::driver::{Driver, Launch};
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Settlement;
+use demi_adapters::driver::{Driver, EncodedCommand, Idle, Launch, Output};
 use demi_protocol::agent::SessionRef;
+use demi_protocol::delivery::TurnStatus;
+use demi_protocol::event::AgentEvent;
+use demi_protocol::ids::Timestamp;
+use demi_protocol::interaction::InteractionRequest;
 use serde_json::json;
 
 /// Any attempted historical replay is a deterministic failure, independent
@@ -25,6 +31,13 @@ impl Harness for NoReplay {
     }
     fn entry_tail(&self, _: &SessionRef) -> Option<String> {
         panic!("unexpected entry tail")
+    }
+    // It stands in for Pi, so it keeps Pi's launch validation.
+    fn validate_thinking(&self, level: &str) -> Result<()> {
+        demi_adapters::pi::validate_thinking(level)
+    }
+    fn validate_tools(&self, tools: &str) -> Result<()> {
+        demi_adapters::pi::validate_tools(tools)
     }
 }
 
@@ -75,6 +88,18 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
     })
 }
 
+pub(crate) fn scratch_daemon() -> (tempfile::TempDir, Arc<Daemon>) {
+    let temp = tempfile::tempdir().unwrap();
+    let d = daemon(temp.path());
+    (temp, d)
+}
+
+pub(crate) fn temp_registry() -> (tempfile::TempDir, Registry) {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    (dir, reg)
+}
+
 pub(crate) fn install_handle(d: &Daemon, id: AgentId, handle: Handle) {
     d.agents.lock().unwrap().insert(id, handle);
 }
@@ -104,10 +129,118 @@ pub(crate) fn record(id: AgentId) -> AgentRecord {
     }
 }
 
-pub(super) fn director_record(id: AgentId) -> AgentRecord {
+pub(crate) fn question(id: &str, agent: &AgentId, at: u64) -> InteractionRequest {
+    serde_json::from_value(json!({
+        "id":id, "agentId":agent, "createdAt":at, "nativeId":format!("ui-{id}"),
+        "body":{"kind":"elicitation", "request":{
+            "mode":"form", "sessionId":"test", "message":"Which?",
+            "requestedSchema":{"type":"object", "properties":{}}
+        }}
+    }))
+    .unwrap()
+}
+
+pub(crate) fn settle(
+    reg: &Registry,
+    worker: &AgentRecord,
+    seq: u64,
+    status: TurnStatus,
+    text: &str,
+) {
+    reg.settle(
+        worker,
+        1,
+        seq,
+        Timestamp(seq),
+        Settlement {
+            status,
+            text: text.into(),
+            error: None,
+            usage: None,
+        },
+    )
+    .unwrap();
+}
+
+pub(crate) fn director_record(id: AgentId) -> AgentRecord {
     let mut director = record(id);
     director.role = Role::Director;
     director.spec.role = Role::Director;
     director.depth = 0;
     director
+}
+
+/// A normalized driver for actor tests: it records what it encodes (each
+/// command one line, `line-N`, correlated as `request-N`), hands back the
+/// events a test queued, and reports the busy/open/idle state a test sets.
+/// It never speaks a harness wire format.
+pub(crate) struct FakeDriver {
+    pub encoded: Arc<Mutex<Vec<HarnessCommand>>>,
+    pub events: Vec<AgentEvent>,
+    pub busy: bool,
+    pub open_requests: bool,
+    pub idle: Idle,
+}
+
+impl Default for FakeDriver {
+    fn default() -> Self {
+        Self {
+            encoded: Default::default(),
+            events: Vec::new(),
+            busy: false,
+            open_requests: false,
+            idle: Idle::Confirmed,
+        }
+    }
+}
+
+impl Driver for FakeDriver {
+    fn encode(&mut self, command: &HarnessCommand) -> Result<EncodedCommand> {
+        let mut encoded = self.encoded.lock().unwrap();
+        let id = encoded.len();
+        encoded.push(command.clone());
+        Ok(EncodedCommand {
+            lines: vec![format!("line-{id}")],
+            response_ids: vec![format!("request-{id}")],
+        })
+    }
+
+    fn decode(&mut self, _: &[u8], _: Timestamp) -> Vec<Output> {
+        std::mem::take(&mut self.events)
+            .into_iter()
+            .map(Output::Event)
+            .collect()
+    }
+
+    fn decode_oversized(&mut self, _: &[u8], _: u64, _: Timestamp) -> Vec<Output> {
+        Vec::new()
+    }
+
+    fn decode_input(&mut self, _: &[u8], _: Timestamp) -> Vec<AgentEvent> {
+        Vec::new()
+    }
+
+    fn expire(&mut self, _: Timestamp) -> Vec<AgentEvent> {
+        Vec::new()
+    }
+
+    fn next_deadline(&self) -> Option<Timestamp> {
+        None
+    }
+
+    fn finish(&mut self) -> Vec<AgentEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    fn has_open_requests(&self) -> bool {
+        self.open_requests
+    }
+
+    fn idle(&self) -> Idle {
+        self.idle
+    }
 }

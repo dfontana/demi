@@ -100,10 +100,6 @@ pub struct ModelInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Supports thinking levels.
-    pub reasoning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
 }
 
 /// `agents.models` result: what `agents.configure` can pick from.
@@ -143,24 +139,12 @@ pub struct AgentControlParams {
 #[serde(rename_all = "camelCase")]
 pub struct SessionTokens {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
 }
@@ -169,19 +153,7 @@ pub struct SessionContext {
 #[serde(rename_all = "camelCase")]
 pub struct SessionStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_messages: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assistant_messages: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_messages: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_results: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<SessionTokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

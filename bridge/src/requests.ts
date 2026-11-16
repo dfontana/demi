@@ -19,9 +19,10 @@ export function registerRequestPush(pi: ExtensionAPI, client: BridgeClient): voi
   );
 }
 
-/** Same text as demid's headless `format_requests`. Only attributes are
- * escaped; the JSON body is verbatim (like result text), except that a
- * literal closing tag is written `<\/agent-request`, which is the same JSON. */
+/** Same text as `demi_protocol::envelope::format_requests` (golden fixture).
+ * Only attributes are escaped; the JSON body is verbatim (like result text),
+ * except that a literal closing tag is written `<\/agent-request`, which is
+ * the same JSON. */
 export function formatRequests(requests: RoutedRequest[]): string {
   return requests.map((r) => {
     const body = JSON.stringify(r.request.body, null, 2).replaceAll("</agent-request", "<\\/agent-request");

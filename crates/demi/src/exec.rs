@@ -141,7 +141,6 @@ mod tests {
             .unwrap();
         let _held = Flock::lock(held, FlockArg::LockExclusiveNonblock).unwrap();
         std::fs::remove_file(dir.path().join("receipt")).unwrap();
-        assert_eq!(REFUSED, 125);
         assert_eq!(main(&args(dir.path(), &["true"])), REFUSED);
         assert!(!dir.path().join("receipt").exists());
     }

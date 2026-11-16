@@ -46,11 +46,6 @@ pub struct DemiMeta {
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,
-    /// The tool call this item is nested under (harness-internal subagents).
-    /// Current adapters do not populate this; retain supplied values when
-    /// reading and writing metadata rather than losing nesting information.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<ExtraToolKind>,
     /// The title may carry result metadata, so a renderer can avoid repeating it as a summary.

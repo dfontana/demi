@@ -6,7 +6,7 @@ use demi_protocol::meta::Origin;
 pub use demi_protocol::daemon::SendMode;
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum AgentCommand {
+pub enum HarnessCommand {
     Send {
         text: String,
         mode: SendMode,

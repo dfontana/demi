@@ -63,10 +63,11 @@ impl EditorView<'_> {
     pub fn render_with_cursor(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let ed = self.editor;
         let styles = self.styles;
-        let (label, label_style) = match ed.mode() {
-            Mode::Insert => (ed.mode_label(), styles.insert_mode),
-            Mode::Normal => (ed.mode_label(), styles.normal_mode),
-            Mode::Select => (ed.mode_label(), styles.select_mode),
+        let label = ed.mode_label();
+        let label_style = match ed.mode() {
+            Mode::Insert => styles.insert_mode,
+            Mode::Normal => styles.normal_mode,
+            Mode::Select => styles.select_mode,
         };
         let bottom = match ed.prompt() {
             Some(prompt) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),

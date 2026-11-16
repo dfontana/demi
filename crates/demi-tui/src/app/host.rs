@@ -1,7 +1,18 @@
-use super::*;
+use demi_protocol::agent::{AgentRow, Lifecycle};
+use demi_protocol::control::{
+    AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
+};
+use demi_protocol::daemon::{
+    Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
+};
+use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::ids::{AgentId, Cursor, RequestId};
+use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
+use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
 /// rows and request events keep them current afterwards.
+
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub agents: Vec<AgentRow>,

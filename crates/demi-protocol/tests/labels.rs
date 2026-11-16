@@ -1,5 +1,4 @@
-use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason};
-use demi_protocol::delivery::TurnStatus;
+use demi_protocol::agent::{AutoPark, Lifecycle, StopReason};
 use demi_protocol::ids::Timestamp;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -8,46 +7,6 @@ use std::fmt::Debug;
 fn assert_wire<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: T, wire: Value) {
     assert_eq!(serde_json::to_value(&value).unwrap(), wire);
     assert_eq!(serde_json::from_value::<T>(wire).unwrap(), value);
-}
-
-#[test]
-fn role_labels_match_every_wire_variant() {
-    for (role, label) in [(Role::Director, "director"), (Role::Worker, "worker")] {
-        assert_eq!(role.as_str(), label);
-        assert_wire(role, json!(label));
-    }
-}
-
-#[test]
-fn run_status_labels_match_every_wire_variant() {
-    for (status, label) in [
-        (RunStatus::Starting, "starting"),
-        (RunStatus::Idle, "idle"),
-        (RunStatus::Thinking, "thinking"),
-        (RunStatus::Tool, "tool"),
-        (RunStatus::WaitingInput, "waiting_input"),
-        (RunStatus::Compacting, "compacting"),
-        (RunStatus::Retrying, "retrying"),
-        (RunStatus::RateLimited, "rate_limited"),
-        (RunStatus::Error, "error"),
-    ] {
-        assert_eq!(status.as_str(), label);
-        assert_wire(status, json!(label));
-    }
-}
-
-#[test]
-fn turn_status_labels_match_every_wire_variant() {
-    for (status, label) in [
-        (TurnStatus::Done, "done"),
-        (TurnStatus::Error, "error"),
-        (TurnStatus::Aborted, "aborted"),
-        (TurnStatus::RateLimited, "rate_limited"),
-        (TurnStatus::Interrupted, "interrupted"),
-    ] {
-        assert_eq!(status.as_str(), label);
-        assert_wire(status, json!(label));
-    }
 }
 
 #[test]

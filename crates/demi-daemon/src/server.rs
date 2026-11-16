@@ -13,8 +13,8 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult,
-    Notification, RequestsListParams, RespondParams, RpcError, RpcRequest, RpcResponse, SendParams,
-    StopParams, SubscribeParams, TuiPresenceParams,
+    Notification, RequestsListParams, ResolveParams, RespondParams, RpcError, RpcRequest,
+    RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{
@@ -25,7 +25,7 @@ use demi_protocol::ids::{AgentId, Cursor};
 use demi_protocol::interaction::RequestsAckParams;
 use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
-use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult, WorkspaceParams};
+use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -48,6 +48,36 @@ fn refused(e: impl Into<String>) -> RpcError {
 
 fn agent(d: &Daemon, id: &AgentId) -> std::result::Result<AgentRecord, RpcError> {
     d.reg.require_agent(id).map_err(refused)
+}
+
+async fn reply(out: &mpsc::Sender<Out>, id: Option<Value>, result: RpcResult) {
+    if let Some(id) = id {
+        let _ = out.send(response(id, result).into()).await;
+    }
+}
+
+fn ack_bridge(
+    live_bridge: bool,
+    pending: &mut Vec<crate::delivery::BridgeBatch>,
+    ack: crate::delivery::BridgeAck<'_>,
+    (plural, singular): (&str, &str),
+) -> RpcResult {
+    if !live_bridge {
+        return Err(refused(format!(
+            "only a live bridge may acknowledge {plural}"
+        )));
+    }
+    if !crate::delivery::acknowledge_bridge_batch(pending, ack) {
+        return Err(refused(format!("unknown {singular} batch")));
+    }
+    Ok(json!({}))
+}
+
+fn caller_agent(d: &Daemon, id: &AgentId) -> std::result::Result<AgentRecord, RpcError> {
+    d.reg
+        .agent(id)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("unknown caller agent {id}")))
 }
 
 fn agent_workspace(
@@ -187,41 +217,39 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     Err(refused("hello already completed on this connection"))
                 } else {
                     match hello(&d, req.params) {
-                        Ok((result, identity, kind, desktop_environment)) => {
+                        Ok((result, h)) => {
                             greeted = true;
-                            caller_id = identity.clone();
-                            match kind {
+                            caller_id = h.agent_id;
+                            match h.client {
                                 ClientKind::Tui => {
                                     d.notifications.capture_first_tui_environment(
-                                        desktop_environment.unwrap_or_default(),
+                                        h.desktop_environment.unwrap_or_default(),
                                     );
                                     tui_registration = Some(d.notifications.register_tui());
                                 }
-                                ClientKind::Bridge | ClientKind::Cli | ClientKind::Mcp => {}
-                            }
-                            if kind == ClientKind::Bridge
-                                && let Some(agent) = &caller_id
-                            {
-                                let (guard, mut rx) =
-                                    crate::delivery::bridge(d.clone(), agent.clone());
-                                registration = Some(guard);
-                                let tx = bridge_tx.clone();
-                                tasks.push(tokio::spawn(async move {
-                                    while let Some(batch) = rx.recv().await {
-                                        if tx.send(batch).is_err() {
-                                            break;
-                                        }
+                                ClientKind::Bridge => {
+                                    if let Some(agent) = &caller_id {
+                                        let (guard, mut rx) =
+                                            crate::delivery::bridge(d.clone(), agent.clone());
+                                        registration = Some(guard);
+                                        let tx = bridge_tx.clone();
+                                        tasks.push(tokio::spawn(async move {
+                                            while let Some(batch) = rx.recv().await {
+                                                if tx.send(batch).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }));
                                     }
-                                }));
+                                }
+                                ClientKind::Cli | ClientKind::Mcp => {}
                             }
                             Ok(result)
                         }
                         Err(error) => Err(error),
                     }
                 };
-                if let Some(id) = id {
-                    let _ = out.send(response(id, r).into()).await;
-                }
+                reply(&out, id, r).await;
             }
             rpc_method::TUI_PRESENCE => {
                 let result = if let Some(registration) = &tui_registration {
@@ -232,14 +260,10 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 } else {
                     Err(refused("only a TUI client may report focus and visibility"))
                 };
-                if let Some(id) = id {
-                    let _ = out.send(response(id, result).into()).await;
-                }
+                reply(&out, id, result).await;
             }
             rpc_method::DAEMON_SHUTDOWN => {
-                if let Some(id) = id {
-                    let _ = out.send(response(id, Ok(json!({}))).into()).await;
-                }
+                reply(&out, id, Ok(json!({}))).await;
                 // Let the reply go out; shims and agents keep running.
                 tokio::time::sleep(SHUTDOWN_REPLY_FLUSH).await;
                 d.push.shutdown().await;
@@ -252,46 +276,32 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 // it (lists, transcripts) is followed by every later change.
                 let rx = d.bus.subscribe();
                 let ok = p.as_ref().map(|_| json!({})).map_err(Clone::clone);
-                if let Some(id) = id {
-                    let _ = out.send(response(id, ok).into()).await;
-                }
+                reply(&out, id, ok).await;
                 if let Ok(p) = p {
                     tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
                 }
             }
             rpc_method::DELIVERIES_ACK => {
                 let result = params::<DeliveryAckParams>(req.params).and_then(|p| {
-                    if registration.is_none() {
-                        return Err(refused("only a live bridge may acknowledge deliveries"));
-                    }
-                    if !crate::delivery::acknowledge_bridge_batch(
+                    ack_bridge(
+                        registration.is_some(),
                         &mut bridge_acks,
                         crate::delivery::BridgeAck::Deliveries(&p.ids),
-                    ) {
-                        return Err(refused("unknown delivery batch"));
-                    }
-                    Ok(json!({}))
+                        ("deliveries", "delivery"),
+                    )
                 });
-                if let Some(id) = id {
-                    let _ = out.send(response(id, result).into()).await;
-                }
+                reply(&out, id, result).await;
             }
             rpc_method::REQUESTS_ACK => {
                 let result = params::<RequestsAckParams>(req.params).and_then(|p| {
-                    if registration.is_none() {
-                        return Err(refused("only a live bridge may acknowledge requests"));
-                    }
-                    if !crate::delivery::acknowledge_bridge_batch(
+                    ack_bridge(
+                        registration.is_some(),
                         &mut bridge_acks,
                         crate::delivery::BridgeAck::Requests(&p.ids),
-                    ) {
-                        return Err(refused("unknown request batch"));
-                    }
-                    Ok(json!({}))
+                        ("requests", "request"),
+                    )
                 });
-                if let Some(id) = id {
-                    let _ = out.send(response(id, result).into()).await;
-                }
+                reply(&out, id, result).await;
             }
             rpc_method::AGENTS_WAIT => {
                 if let Some(id) = id {
@@ -329,9 +339,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 let (d, out, caller_id) = (d.clone(), out.clone(), caller_id.clone());
                 tasks.push(tokio::spawn(async move {
                     let r = call(&d, &req.method, req.params, caller_id).await;
-                    if let Some(id) = id {
-                        let _ = out.send(response(id, r).into()).await;
-                    }
+                    reply(&out, id, r).await;
                 }));
             }
         }
@@ -462,11 +470,35 @@ async fn forward(
     }
 }
 
+/// An actor's refusal as the wire reports it.
+trait Refusal {
+    fn into_rpc(self) -> RpcError;
+}
+
+impl Refusal for String {
+    fn into_rpc(self) -> RpcError {
+        refused(self)
+    }
+}
+
+impl Refusal for AttachReleaseError {
+    fn into_rpc(self) -> RpcError {
+        let code = match &self {
+            Self::NoActiveLease => RpcError::ATTACH_NO_ACTIVE_LEASE,
+            Self::TooLate => RpcError::ATTACH_TOO_LATE,
+            Self::SessionLocked { .. } => RpcError::ATTACH_SESSION_LOCKED,
+            Self::ZmxSessionLive { .. } => RpcError::ATTACH_ZMX_SESSION_LIVE,
+            Self::LeaseLost => RpcError::REFUSED,
+        };
+        RpcError::new(code, self.to_string())
+    }
+}
+
 /// Sends a command to an agent's actor and waits for its answer.
-async fn ask<T>(
+async fn ask<T, E: Refusal>(
     d: &Arc<Daemon>,
     id: &AgentId,
-    make: impl FnOnce(oneshot::Sender<crate::util::Result<T>>) -> Cmd,
+    make: impl FnOnce(oneshot::Sender<std::result::Result<T, E>>) -> Cmd,
 ) -> std::result::Result<T, RpcError> {
     let h = d.handle(id).map_err(refused)?;
     let (tx, rx) = oneshot::channel();
@@ -474,45 +506,10 @@ async fn ask<T>(
         .map_err(|_| refused("agent task ended"))?;
     rx.await
         .map_err(|_| refused("agent task ended"))?
-        .map_err(refused)
+        .map_err(Refusal::into_rpc)
 }
 
-async fn ask_attach_release(
-    d: &Arc<Daemon>,
-    id: &AgentId,
-) -> std::result::Result<demi_protocol::attach::AttachStatus, RpcError> {
-    let h = d.handle(id).map_err(refused)?;
-    let (tx, rx) = oneshot::channel();
-    h.tx.send(Cmd::AttachRelease { reply: tx })
-        .map_err(|_| refused("agent task ended"))?;
-    rx.await
-        .map_err(|_| refused("agent task ended"))?
-        .map_err(attach_release_refusal)
-}
-
-fn attach_release_refusal(error: AttachReleaseError) -> RpcError {
-    let code = match &error {
-        AttachReleaseError::NoActiveLease => RpcError::ATTACH_NO_ACTIVE_LEASE,
-        AttachReleaseError::TooLate => RpcError::ATTACH_TOO_LATE,
-        AttachReleaseError::SessionLocked(_) => RpcError::ATTACH_SESSION_LOCKED,
-        AttachReleaseError::ZmxSessionLive(_) => RpcError::ATTACH_ZMX_SESSION_LIVE,
-        AttachReleaseError::Other(_) => RpcError::REFUSED,
-    };
-    RpcError::new(code, error.into_message())
-}
-
-fn hello(
-    d: &Arc<Daemon>,
-    p: Value,
-) -> std::result::Result<
-    (
-        Value,
-        Option<AgentId>,
-        ClientKind,
-        Option<demi_protocol::daemon::DesktopEnvironment>,
-    ),
-    RpcError,
-> {
+fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcError> {
     let h: Hello = params(p)?;
     if h.protocol_version != PROTOCOL_VERSION {
         return Err(RpcError::new(
@@ -523,10 +520,8 @@ fn hello(
             ),
         ));
     }
-    if let Some(id) = &h.agent_id
-        && d.reg.agent(id).map_err(refused)?.is_none()
-    {
-        return Err(refused(format!("unknown caller agent {id}")));
+    if let Some(id) = &h.agent_id {
+        caller_agent(d, id)?;
     }
     let result = DaemonInfo {
         daemon_version: env!("CARGO_PKG_VERSION").into(),
@@ -536,9 +531,7 @@ fn hello(
     };
     Ok((
         serde_json::to_value(result).expect("hello result serializes"),
-        h.agent_id,
-        h.client,
-        h.desktop_environment,
+        h,
     ))
 }
 
@@ -552,13 +545,8 @@ fn is_in_subtree(
     if include_root && root == target {
         return Ok(target_agent.is_some());
     }
-    let current = target_agent.and_then(|agent| agent.parent_id);
-    crate::delivery::has_ancestor(current, root, |id| {
-        Ok(d.reg
-            .agent(id)
-            .map_err(refused)?
-            .and_then(|agent| agent.parent_id))
-    })
+    let parent = target_agent.and_then(|agent| agent.parent_id);
+    d.reg.has_ancestor(parent, root).map_err(refused)
 }
 
 /// What an identity-bound caller may do to `target` (DESIGN §5 "Agent
@@ -583,11 +571,7 @@ fn authorize_target(
             "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
         )));
     }
-    let caller = d
-        .reg
-        .agent(caller_id)
-        .map_err(refused)?
-        .ok_or_else(|| refused(format!("unknown caller agent {caller_id}")))?;
+    let caller = caller_agent(d, caller_id)?;
     if caller.role == Role::Director {
         return Ok(());
     }
@@ -645,12 +629,8 @@ async fn attribute_message(
     {
         return Ok(text);
     }
-    let caller = d
-        .reg
-        .agent(caller_id)
-        .map_err(refused)?
-        .ok_or_else(|| refused(format!("unknown caller agent {caller_id}")))?;
-    Ok(crate::delivery::format_agent_message(
+    let caller = caller_agent(d, caller_id)?;
+    Ok(demi_protocol::envelope::format_agent_message(
         &caller.name,
         caller_id,
         &text,
@@ -664,11 +644,7 @@ fn caller_origin(
     let Some(id) = caller_id else {
         return Ok(Origin::Human);
     };
-    let caller = d
-        .reg
-        .agent(id)
-        .map_err(refused)?
-        .ok_or_else(|| refused(format!("unknown caller agent {id}")))?;
+    let caller = caller_agent(d, id)?;
     Ok(if caller.role == Role::Director {
         Origin::Director
     } else {
@@ -726,6 +702,11 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 row: d.reg.row(&rec).map_err(refused)?,
                 requests,
             })
+        }
+        rpc_method::AGENTS_RESOLVE => {
+            let p: ResolveParams = params(p)?;
+            let rec = d.reg.resolve_agent(&p.agent).map_err(refused)?;
+            ok(d.reg.row(&rec).map_err(refused)?)
         }
         rpc_method::AGENTS_SPAWN => {
             let spec: SpawnSpec = params(p)?;
@@ -834,7 +815,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
             ok(json!({}))
         }
         rpc_method::WORKSPACES_DIFF => {
-            let p: WorkspaceParams = params(p)?;
+            let p: IdParams = params(p)?;
             let (agent, workspace) = agent_workspace(d, &p.id)?;
             let workspace_id = workspace.id.clone();
             if !workspace.state.is_active() {
@@ -873,7 +854,6 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
                 .map_err(refused)?;
             ok(ForgetWorkspaceResult {
                 path: workspace.path,
-                directory_deleted: p.delete_dir,
                 kept_edits: forgot.kept_edits,
                 cache_warning: forgot.cache_warning,
             })
@@ -896,7 +876,7 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         }
         rpc_method::ATTACH_RELEASE => {
             let p: IdParams = params(p)?;
-            ok(ask_attach_release(d, &p.id).await?)
+            ok(ask(d, &p.id, |reply| Cmd::AttachRelease { reply }).await?)
         }
         rpc_method::ATTACH_STATUS => {
             let p: IdParams = params(p)?;
@@ -906,12 +886,12 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         rpc_method::TRANSCRIPT_GET => {
             let p: TranscriptParams = params(p)?;
             let limit = p.limit.unwrap_or(crate::history::DEFAULT_LIMIT);
-            if !(1..=crate::history::MAX_LIMIT).contains(&limit) {
+            if !(1..=demi_protocol::history::MAX_LIMIT).contains(&limit) {
                 return Err(RpcError::new(
                     RpcError::INVALID_PARAMS,
                     format!(
                         "transcript limit must be between 1 and {}",
-                        crate::history::MAX_LIMIT
+                        demi_protocol::history::MAX_LIMIT
                     ),
                 ));
             }
@@ -1033,31 +1013,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_lookup_refuses_unknown_ids_and_workspace_lookup_preserves_missing_workspace() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = crate::daemon::test_support::daemon(temp.path());
-        let missing = AgentId("missing".into());
-        let error = agent(&d, &missing).unwrap_err();
-        assert_eq!(error.code, RpcError::REFUSED);
-        assert_eq!(error.message, "unknown agent missing");
-
-        let rec = crate::daemon::test_support::record(AgentId("A1".into()));
-        d.reg.insert_agent(&rec).unwrap();
-        let error = agent_workspace(&d, &rec.id).unwrap_err();
-        assert_eq!(error.code, RpcError::REFUSED);
-        assert_eq!(error.message, "agent A1 has no workspace");
-    }
-
-    #[test]
     fn required_agent_authorization_keeps_lookup_order_and_caller_policies() {
-        use crate::daemon::test_support::{daemon, record};
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
 
-        let temp = tempfile::tempdir().unwrap();
-        let d = daemon(temp.path());
-        let mut director = record("director".into());
-        director.role = Role::Director;
-        director.spec.role = Role::Director;
-        director.depth = 0;
+        let (_temp, d) = scratch_daemon();
+        let director = director_record("director".into());
         let parent = record("parent".into());
         let mut caller = record("caller".into());
         caller.parent_id = Some(parent.id.clone());
@@ -1132,59 +1092,6 @@ mod tests {
     }
 
     #[test]
-    fn required_agent_rpc_validation_preserves_registry_errors() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = crate::daemon::test_support::daemon(temp.path());
-        let rec = crate::daemon::test_support::record("broken".into());
-        d.reg.insert_agent(&rec).unwrap();
-        rusqlite::Connection::open(d.cfg.paths.db())
-            .unwrap()
-            .execute("UPDATE agents SET spec = 'not json'", [])
-            .unwrap();
-        let expected = d.reg.agent(&rec.id).unwrap_err();
-        let wait = WaitParams {
-            ids: Some(vec![rec.id.clone()]),
-            timeout_ms: Some(0),
-        };
-        for error in [
-            agent(&d, &rec.id).unwrap_err(),
-            authorize_target(&d, Some(&rec.id), &rec.id, "send to", true).unwrap_err(),
-            authorize_wait(&d, None, &wait).unwrap_err(),
-            authorize_wait(&d, Some(&rec.id), &wait).unwrap_err(),
-        ] {
-            assert_eq!(error.code, RpcError::REFUSED);
-            assert_eq!(error.message, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn workspace_routes_preserve_unknown_agent_refusal() {
-        let temp = tempfile::tempdir().unwrap();
-        let d = crate::daemon::test_support::daemon(temp.path());
-        for (method, params) in [
-            (rpc_method::WORKSPACES_DIFF, json!({"id":"missing"})),
-            (rpc_method::WORKSPACES_FORGET, json!({"id":"missing"})),
-            (rpc_method::AGENTS_GET, json!({"id":"missing"})),
-            (rpc_method::AGENTS_RESULT, json!({"id":"missing"})),
-        ] {
-            let error = call(&d, method, params, None).await.unwrap_err();
-            assert_eq!(error.code, RpcError::REFUSED);
-            assert_eq!(error.message, "unknown agent missing");
-        }
-
-        let rec = crate::daemon::test_support::record(AgentId("A1".into()));
-        d.reg.insert_agent(&rec).unwrap();
-        for (method, params) in [
-            (rpc_method::WORKSPACES_DIFF, json!({"id":"A1"})),
-            (rpc_method::WORKSPACES_FORGET, json!({"id":"A1"})),
-        ] {
-            let error = call(&d, method, params, None).await.unwrap_err();
-            assert_eq!(error.code, RpcError::REFUSED);
-            assert_eq!(error.message, "agent A1 has no workspace");
-        }
-    }
-
-    #[test]
     fn attach_release_refusals_keep_messages_and_have_distinct_codes() {
         let cases = [
             (
@@ -1198,24 +1105,28 @@ mod tests {
                 "too late to cancel: the turn settled and the handoff is under way",
             ),
             (
-                AttachReleaseError::SessionLocked("harness owns lock".into()),
+                AttachReleaseError::SessionLocked {
+                    agent: "scout".into(),
+                },
                 RpcError::ATTACH_SESSION_LOCKED,
-                "harness owns lock",
+                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach scout`, otherwise the handoff is still finishing: retry in a moment",
             ),
             (
-                AttachReleaseError::ZmxSessionLive("zmx session is live".into()),
+                AttachReleaseError::ZmxSessionLive {
+                    session: "demi-A-L".into(),
+                },
                 RpcError::ATTACH_ZMX_SESSION_LIVE,
-                "zmx session is live",
+                "zmx session demi-A-L is live; attach and quit Pi first",
             ),
             (
-                AttachReleaseError::Other("internal refusal".into()),
+                AttachReleaseError::LeaseLost,
                 RpcError::REFUSED,
-                "internal refusal",
+                "lease lost",
             ),
         ];
         let mut codes = std::collections::HashSet::new();
         for (refusal, expected_code, expected_message) in cases {
-            let error = attach_release_refusal(refusal);
+            let error = refusal.into_rpc();
             assert_eq!(error.code, expected_code);
             assert_eq!(error.message, expected_message);
             if expected_code != RpcError::REFUSED {

@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{DemiStyle, owned};
 use crate::selection::{CopyCell, CopyRow, CopyTable, Row, TableCell};
-use crate::wrap::{wrap_markdown_row, wrap_rows};
+use crate::wrap::{wrap_rows, wrap_rows_soft};
 
 fn clean(text: &str) -> String {
     text.chars()
@@ -295,7 +295,7 @@ pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -
             }
         } else {
             let breaks = soft_breaks(&line);
-            out.extend(wrap_markdown_row(owned(line), width, &breaks));
+            out.extend(wrap_rows_soft(owned(line), width, None, &breaks));
         }
     }
     out

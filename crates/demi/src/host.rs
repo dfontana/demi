@@ -17,6 +17,7 @@ use demi_protocol::history::{TranscriptPage, TranscriptParams, TranscriptPositio
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
+use crate::client::CallResult;
 use crate::{Client, attach};
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ impl TuiHost {
         }
     }
 
-    fn rpc<T>(&mut self, call: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+    fn rpc<T>(&mut self, call: impl FnOnce(&mut Client) -> CallResult<T>) -> Result<T> {
         if self.client.is_none() {
             let mut client = Client::connect_tui(&self.paths)?;
             if let Some(presence) = &self.presence {
@@ -45,7 +46,7 @@ impl TuiHost {
             }
             self.client = Some(client);
         }
-        let result = call(self.client.as_mut().expect("connected"));
+        let result = call(self.client.as_mut().expect("connected")).map_err(String::from);
         if result.is_err() {
             // The next call reconnects and says hello again; never replay the
             // failed operation, even when it might already have taken effect.

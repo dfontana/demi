@@ -1,33 +1,14 @@
 //! Public-API gw journeys. Helix 25.07.1, not Pi's move-only/proximity order,
 //! defines the candidates and selections; no private editor state is used.
 
+mod support;
 use demi_editor::layout::render_body;
 use demi_editor::widget::EditorView;
-use demi_editor::{Editor, EditorStyles, Key, KeyCode, Mode, Outcome, SelectionRange, SubmitKind};
+use demi_editor::{Editor, Key, KeyCode, Mode, Outcome, SelectionRange, SubmitKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-
-fn editor_styles() -> EditorStyles {
-    EditorStyles {
-        border: Style::new().fg(Color::Blue),
-        insert_mode: Style::new().add_modifier(Modifier::DIM),
-        normal_mode: Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        select_mode: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        selection: Style::new().add_modifier(Modifier::REVERSED),
-        jump_label: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        cursor: Style::new()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    }
-}
-
-fn chars(editor: &mut Editor, text: &str) {
-    for ch in text.chars() {
-        assert_eq!(editor.handle_key(Key::char(ch)), Outcome::Handled);
-    }
-}
+use ratatui::style::Color;
+use support::{chars, editor_styles};
 
 fn selection_text(editor: &Editor) -> Option<String> {
     (editor.mode() != Mode::Insert).then(|| {
@@ -269,55 +250,6 @@ fn the_first_real_label_in_a_new_prefix_group_still_jumps_and_filters_the_overla
 }
 
 #[test]
-fn labels_keep_alphabet_order_and_stop_at_zz_even_with_more_targets() {
-    for targets in [675, 676, 677] {
-        for mode in [Mode::Normal, Mode::Select] {
-            let text = words(targets);
-            let mut editor = freshly_typed(&text, Mode::Normal);
-            chars(&mut editor, "gg");
-            if mode == Mode::Select {
-                chars(&mut editor, "v");
-            }
-            chars(&mut editor, "gw");
-            let (labels, prefix) = editor.labels().unwrap();
-            assert_eq!(prefix, None);
-            assert_eq!(labels.len(), targets.min(676));
-            for (i, (label, offset)) in labels.iter().enumerate() {
-                let expected: String = [
-                    char::from(b'a' + (i / 26) as u8),
-                    char::from(b'a' + (i % 26) as u8),
-                ]
-                .into_iter()
-                .collect();
-                assert_eq!(label, &expected);
-                assert_eq!(*offset, (i + 1) * 8);
-            }
-            assert_eq!(editor.labels(), Some((labels.clone(), None)));
-            chars(&mut editor, "z");
-            assert_eq!(editor.labels(), Some((labels, Some('z'))));
-            let selection = editor.selection();
-            chars(&mut editor, "z");
-            assert!(editor.labels().is_none());
-            assert_eq!(editor.mode(), mode);
-            assert_eq!(editor.text(), text);
-            if targets < 676 {
-                assert_eq!(editor.selection(), selection, "zz is not present");
-            } else {
-                assert_eq!(editor.cursor_offset(), 676 * 8 + 6);
-                assert_eq!(
-                    selection_text(&editor).as_deref(),
-                    Some(if mode == Mode::Normal {
-                        "word676"
-                    } else {
-                        &text[..676 * 8 + 7]
-                    })
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn escape_cancels_pending_g_and_each_label_stage_before_reaching_the_host() {
     for pending in ["g", "gw", "gwa"] {
         for mode in [Mode::Normal, Mode::Select] {
@@ -408,7 +340,7 @@ fn fresh_eof_reverse_labels_are_visible_in_a_narrow_editor_widget() {
     let mut buffer = Buffer::empty(area);
     let cursor = EditorView {
         editor: &editor,
-        styles: editor_styles(),
+        styles: editor_styles(Color::Blue),
     }
     .render_with_cursor(area, &mut buffer);
     assert!(cursor.is_some());

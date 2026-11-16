@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use demi_protocol::env;
 use demi_protocol::ids::AgentId;
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 
@@ -24,8 +25,8 @@ impl Paths {
     pub fn from_env() -> Result<Paths> {
         let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
         let uid = nix::unistd::getuid().as_raw();
-        let runtime = std::env::var_os("DEMI_RUNTIME_DIR")
-            .map_or_else(|| PathBuf::from(format!("/tmp/demi-{uid}")), PathBuf::from);
+        let runtime = std::env::var_os(env::RUNTIME_DIR)
+            .map_or_else(|| env::default_runtime_dir(uid), PathBuf::from);
         let state = xdg
             .state_dir()
             .unwrap_or_else(|| xdg.home_dir().join(".local/state"));
@@ -50,6 +51,16 @@ impl Paths {
         self.runtime.join("demid.lock")
     }
 
+    /// Serializes clients that start demid.
+    pub fn start_lock(&self) -> PathBuf {
+        self.runtime.join("start.lock")
+    }
+
+    /// demid's stdout and stderr when a client starts it.
+    pub fn daemon_log(&self) -> PathBuf {
+        self.state.join("demid.log")
+    }
+
     pub(crate) fn zmx_dir(&self) -> PathBuf {
         self.runtime.join("zmx")
     }
@@ -67,13 +78,13 @@ impl Paths {
     }
 
     /// Root of the per-workspace cache directories: `cache/ws`.
-    pub fn workspace_caches(&self) -> PathBuf {
+    pub(crate) fn workspace_caches(&self) -> PathBuf {
         self.cache.join("ws")
     }
 
     /// Root of the per-repository cache directories for agents outside a
     /// Demi workspace (shared mode): `cache/repo`.
-    pub fn repo_caches(&self) -> PathBuf {
+    pub(crate) fn repo_caches(&self) -> PathBuf {
         self.cache.join("repo")
     }
 }
@@ -83,27 +94,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shim_sock_uses_the_canonical_runtime_layout() {
-        let paths = Paths {
-            runtime: PathBuf::from("/tmp/demi-1000"),
-            state: PathBuf::new(),
-            data: PathBuf::new(),
-            cache: PathBuf::new(),
-        };
-        assert_eq!(
-            paths.shim_sock(&AgentId::from("01HABC")),
-            PathBuf::from("/tmp/demi-1000/s/01HABC.sock")
-        );
-    }
-
-    #[test]
-    fn zmx_dir_uses_the_canonical_runtime_layout() {
-        let paths = Paths {
-            runtime: PathBuf::from("/tmp/demi-1000"),
-            state: PathBuf::new(),
-            data: PathBuf::new(),
-            cache: PathBuf::new(),
-        };
-        assert_eq!(paths.zmx_dir(), PathBuf::from("/tmp/demi-1000/zmx"));
+    fn the_shim_resolves_its_runtime_directory_as_demid_does() {
+        // The shim keeps its own copies (it depends on no Demi crate, DESIGN §3).
+        assert_eq!(demi_shim::paths::RUNTIME_DIR_ENV, env::RUNTIME_DIR);
+        for uid in [0, 1000] {
+            assert_eq!(
+                demi_shim::paths::default_runtime_dir(uid),
+                env::default_runtime_dir(uid)
+            );
+        }
     }
 }

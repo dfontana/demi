@@ -51,7 +51,7 @@ impl World {
         world
     }
 
-    fn idle(&self, name: &str) {
+    fn idle_polled(&self, name: &str) {
         // This suite also tolerates a row not yet visible, polling every 40 ms.
         let mut last = Value::Null;
         assert!(
@@ -199,7 +199,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         "+codemode,-write",
         "fake:{\"reply\":\"ready\"}",
     ]);
-    world.idle("w1");
+    world.idle_polled("w1");
     let launches = world.wait_for_pi_launches(1);
     fn option<'a>(args: &'a [String], flag: &str) -> &'a str {
         args.windows(2)
@@ -276,7 +276,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         quit.contains("lease returned to Demi") || quit.contains("back under Demi"),
         "{quit}"
     );
-    world.idle("w1");
+    world.idle_polled("w1");
     let none = world.demi(&["attach", "--release", "w1"]);
     assert!(
         String::from_utf8_lossy(&none.stderr).contains("no active attach lease"),
@@ -288,13 +288,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
 #[test]
 fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     let world = World::new();
-    let config = world.path("home/config/demi");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(
-        config.join("config.toml"),
-        "[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n",
-    )
-    .unwrap();
+    world.config("[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n");
     let cwd = world.path("work/agent-cwd");
     world.ok(&[
         "dispatch",
@@ -302,9 +296,9 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
         cwd.to_str().unwrap(),
         "fake:{\"reply\":\"ready\"}",
     ]);
-    world.idle("w1");
+    world.idle_polled("w1");
     world.ok(&["director", "new"]);
-    world.idle("Demi");
+    world.idle_polled("Demi");
     let launches = world.wait_for_pi_launches(2);
     let exclude = |args: &[String]| {
         args.windows(2)
@@ -333,7 +327,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
 fn replacing_an_attached_director_is_refused_without_creating_a_second() {
     let world = World::new();
     world.ok(&["director", "new"]);
-    world.idle("director");
+    world.idle_polled("director");
     let attached = world.ok(&["attach", "director"]);
     assert!(attached.contains("lease retained"), "{attached}");
     assert_eq!(world.rows()[0]["lifecycle"]["state"], "attached");
@@ -444,7 +438,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
                 "hello" => {
                     json!({"daemonVersion": "fixture", "protocolVersion": demi_protocol::PROTOCOL_VERSION})
                 }
-                "agents.list" => json!([{
+                "agents.resolve" => json!({
                     "id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
                     "name":"w1",
                     "role":"worker",
@@ -453,9 +447,8 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
                     "cwd":expected_cwd,
                     "lifecycle":{"state":"running"},
                     "status":"idle",
-                    "openRequests":0,
-                    "subagentsRunning":0
-                }]),
+                    "openRequests":0
+                }),
                 "attach.begin" => json!({
                     "leaseId":"lease-after-command-failure",
                     "argv":["python3","-c",concat!(
@@ -528,7 +521,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
             .iter()
             .map(|c| c["method"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["hello", "agents.list", "attach.begin", "attach.end"]
+        ["hello", "agents.resolve", "attach.begin", "attach.end"]
     );
     assert_eq!(calls[2]["params"]["force"], true);
     assert_eq!(calls[3]["params"]["leaseId"], "lease-after-command-failure");
@@ -588,7 +581,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
     );
 
     // The turn finishes under Demi; no zmx session or client ever starts.
-    world.idle("w1");
+    world.idle_polled("w1");
     assert!(world.host_calls().is_empty());
     assert_eq!(
         fs::read_dir(world.path("rt/zmx"))
@@ -597,7 +590,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
         0
     );
     world.ok(&["send", "w1", "fake:{\"reply\":\"still mine\"}"]);
-    world.idle("w1");
+    world.idle_polled("w1");
     assert!(world.ok(&["show", "w1"]).contains("still mine"));
 }
 
@@ -630,7 +623,7 @@ fn hangup_during_the_wait_cancels_the_pending_handoff() {
         stderr.contains("attach cancelled; w1 is running under Demi"),
         "{stderr}"
     );
-    world.idle("w1");
+    world.idle_polled("w1");
     assert!(world.host_calls().is_empty());
 }
 
@@ -657,7 +650,7 @@ fn wait_for_file(path: &std::path::Path) {
 fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
     let world = World::new();
     world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
-    world.idle("w1");
+    world.idle_polled("w1");
     let id = world.rows()[0]["id"].as_str().unwrap().to_owned();
     // The RPC harness lingers after stdin closes, widening the window
     // between the turn settling and the zmx session existing.
@@ -690,7 +683,7 @@ fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
 fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
     let world = World::new();
     world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
-    world.idle("w1");
+    world.idle_polled("w1");
     fs::write(world.path("home/zmx-slow-client"), "").unwrap();
     let attach = {
         use std::os::unix::process::CommandExt;

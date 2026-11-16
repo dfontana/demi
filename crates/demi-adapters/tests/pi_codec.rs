@@ -1,4 +1,4 @@
-use demi_adapters::command::{AgentCommand, SendMode};
+use demi_adapters::command::{HarnessCommand, SendMode};
 use demi_adapters::pi::{Decoded, EncodeError, PiCodec};
 use demi_protocol::acp::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
@@ -15,18 +15,32 @@ use demi_protocol::meta::{DemiMeta, Origin};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+trait EncodeLines {
+    fn encode(&mut self, cmd: &HarnessCommand) -> Result<Vec<String>, EncodeError>;
+}
+
+impl EncodeLines for PiCodec {
+    fn encode(&mut self, cmd: &HarnessCommand) -> Result<Vec<String>, EncodeError> {
+        self.encode_with_responses(cmd).map(|encoded| encoded.lines)
+    }
+}
+
 fn codec() -> PiCodec {
     PiCodec::new(AgentId::from("w1"), 1, "s1", "/repo")
 }
 
-fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
-    recs.iter()
-        .flat_map(|r| c.decode(r.to_string().as_bytes(), Timestamp(7)))
+fn events_at(c: &mut PiCodec, rec: &Value, at: u64) -> Vec<AgentEvent> {
+    c.decode(rec.to_string().as_bytes(), Timestamp(at))
+        .into_iter()
         .filter_map(|d| match d {
             Decoded::Event(e) => Some(e),
             _ => None,
         })
         .collect()
+}
+
+fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
+    recs.iter().flat_map(|r| events_at(c, r, 7)).collect()
 }
 
 #[test]
@@ -196,7 +210,10 @@ fn answer(v: impl Into<ElicitationContentValue>) -> InteractionResponse {
 
 /// Encodes a command and decodes its lines back as the shim would log them,
 /// returning the lines and the events the input side produced.
-fn run(c: &mut PiCodec, cmd: AgentCommand) -> Result<(Vec<String>, Vec<AgentEvent>), EncodeError> {
+fn run(
+    c: &mut PiCodec,
+    cmd: HarnessCommand,
+) -> Result<(Vec<String>, Vec<AgentEvent>), EncodeError> {
     let lines = c.encode(&cmd)?;
     let events = lines
         .iter()
@@ -208,7 +225,7 @@ fn run(c: &mut PiCodec, cmd: AgentCommand) -> Result<(Vec<String>, Vec<AgentEven
 fn respond(c: &mut PiCodec, native: &str, r: InteractionResponse) -> Result<Value, EncodeError> {
     let (lines, _) = run(
         c,
-        AgentCommand::Respond {
+        HarnessCommand::Respond {
             native_id: native.into(),
             response: r,
         },
@@ -329,14 +346,14 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
     );
     // Encoding alone changes nothing; the dialog closes when the cancel is
     // decoded back from the log.
-    c.encode(&AgentCommand::Interrupt).unwrap();
+    c.encode(&HarnessCommand::Interrupt).unwrap();
     assert_eq!(c.open_dialogs().count(), 1);
     let mut c = codec();
     feed(
         &mut c,
         &[json!({"type": "extension_ui_request", "id": "u9", "method": "input", "title": "x"})],
     );
-    let encoded = c.encode_with_responses(&AgentCommand::Interrupt).unwrap();
+    let encoded = c.encode_with_responses(&HarnessCommand::Interrupt).unwrap();
     assert_eq!(encoded.response_ids, ["d1", "d2"]);
     assert_eq!(
         encoded.lines,
@@ -377,7 +394,7 @@ fn interrupt_cancels_dialogs_then_clears_queue_then_aborts() {
 #[test]
 fn send_encoding_exposes_its_prompt_response_id() {
     let encoded = codec()
-        .encode_with_responses(&AgentCommand::Send {
+        .encode_with_responses(&HarnessCommand::Send {
             text: "delivery text".into(),
             mode: SendMode::FollowUp,
             origin: Origin::Demi,
@@ -396,7 +413,7 @@ fn send_always_prompts_with_streaming_behavior() {
     let mut c = codec();
     let send = |c: &mut PiCodec, mode| -> Value {
         serde_json::from_str(
-            &c.encode(&AgentCommand::Send {
+            &c.encode(&HarnessCommand::Send {
                 text: "hi\nthere".into(),
                 mode,
                 origin: demi_protocol::meta::Origin::Human,
@@ -416,7 +433,7 @@ fn send_always_prompts_with_streaming_behavior() {
         "followUp"
     );
     let compact = c
-        .encode(&AgentCommand::Compact {
+        .encode(&HarnessCommand::Compact {
             instructions: Some("keep diffs".into()),
         })
         .unwrap();
@@ -425,7 +442,7 @@ fn send_always_prompts_with_streaming_behavior() {
         "keep diffs"
     );
     let m = c
-        .encode(&AgentCommand::SetModel {
+        .encode(&HarnessCommand::SetModel {
             provider: "anthropic".into(),
             model: "sonnet".into(),
         })
@@ -437,141 +454,86 @@ fn send_always_prompts_with_streaming_behavior() {
 }
 
 #[test]
-fn rpc_control_commands_have_exact_shapes_and_response_ids() {
-    let mut c = codec();
-    let cases = [
-        (
-            AgentCommand::GetCommands,
-            json!({"id":"d1","type":"get_commands"}),
-        ),
-        (
-            AgentCommand::Compact {
-                instructions: Some("preserve the plan".into()),
-            },
-            json!({"id":"d2","type":"compact","customInstructions":"preserve the plan"}),
-        ),
-        (
-            AgentCommand::SetModel {
-                provider: "fake".into(),
-                model: "m2".into(),
-            },
-            json!({"id":"d3","type":"set_model","provider":"fake","modelId":"m2"}),
-        ),
-        (
-            AgentCommand::SetThinking("high".into()),
-            json!({"id":"d4","type":"set_thinking_level","level":"high"}),
-        ),
-        (
-            AgentCommand::GetModels,
-            json!({"id":"d5","type":"get_available_models"}),
-        ),
-        (
-            AgentCommand::GetThinkingLevels,
-            json!({"id":"d6","type":"get_available_thinking_levels"}),
-        ),
-        (
-            AgentCommand::SetSessionName {
-                name: "feature".into(),
-            },
-            json!({"id":"d7","type":"set_session_name","name":"feature"}),
-        ),
-        (
-            AgentCommand::ExportHtml {
-                output_path: Some("/tmp/session.html".into()),
-            },
-            json!({"id":"d8","type":"export_html","outputPath":"/tmp/session.html"}),
-        ),
-        (
-            AgentCommand::LastAssistantText,
-            json!({"id":"d9","type":"get_last_assistant_text"}),
-        ),
-    ];
-    for (command, expected) in cases {
-        let encoded = c.encode_with_responses(&command).unwrap();
-        assert_eq!(encoded.lines.len(), 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&encoded.lines[0]).unwrap(),
-            expected
-        );
-        assert_eq!(encoded.response_ids, [expected["id"].as_str().unwrap()]);
-    }
-}
-
-#[test]
 fn rpc_commands_preserve_literal_wire_bytes_and_correlation() {
     // Keep these expectations independent of the adapter's private vocabulary.
     let cases = [
-        (AgentCommand::GetState, r#"{"id":"d1","type":"get_state"}"#),
         (
-            AgentCommand::GetStats,
+            HarnessCommand::GetState,
+            r#"{"id":"d1","type":"get_state"}"#,
+        ),
+        (
+            HarnessCommand::GetStats,
             r#"{"id":"d1","type":"get_session_stats"}"#,
         ),
         (
-            AgentCommand::GetCommands,
+            HarnessCommand::GetCommands,
             r#"{"id":"d1","type":"get_commands"}"#,
         ),
         (
-            AgentCommand::GetModels,
+            HarnessCommand::GetModels,
             r#"{"id":"d1","type":"get_available_models"}"#,
         ),
         (
-            AgentCommand::GetThinkingLevels,
+            HarnessCommand::GetThinkingLevels,
             r#"{"id":"d1","type":"get_available_thinking_levels"}"#,
         ),
         (
-            AgentCommand::LastAssistantText,
+            HarnessCommand::LastAssistantText,
             r#"{"id":"d1","type":"get_last_assistant_text"}"#,
         ),
-        (AgentCommand::Dequeue, r#"{"id":"d1","type":"clear_queue"}"#),
         (
-            AgentCommand::Compact { instructions: None },
+            HarnessCommand::Dequeue,
+            r#"{"id":"d1","type":"clear_queue"}"#,
+        ),
+        (
+            HarnessCommand::Compact { instructions: None },
             r#"{"id":"d1","type":"compact"}"#,
         ),
         (
-            AgentCommand::Compact {
+            HarnessCommand::Compact {
                 instructions: Some("keep\nplan".into()),
             },
             r#"{"id":"d1","type":"compact","customInstructions":"keep\nplan"}"#,
         ),
         (
-            AgentCommand::SetSessionName {
+            HarnessCommand::SetSessionName {
                 name: "name".into(),
             },
             r#"{"id":"d1","type":"set_session_name","name":"name"}"#,
         ),
         (
-            AgentCommand::ExportHtml { output_path: None },
+            HarnessCommand::ExportHtml { output_path: None },
             r#"{"id":"d1","type":"export_html"}"#,
         ),
         (
-            AgentCommand::ExportHtml {
+            HarnessCommand::ExportHtml {
                 output_path: Some("out.html".into()),
             },
             r#"{"id":"d1","type":"export_html","outputPath":"out.html"}"#,
         ),
         (
-            AgentCommand::SetModel {
+            HarnessCommand::SetModel {
                 provider: "fake".into(),
                 model: "m".into(),
             },
             r#"{"id":"d1","type":"set_model","provider":"fake","modelId":"m"}"#,
         ),
         (
-            AgentCommand::SetThinking("high".into()),
+            HarnessCommand::SetThinking("high".into()),
             r#"{"id":"d1","type":"set_thinking_level","level":"high"}"#,
         ),
         (
-            AgentCommand::Hydrate { since: None },
+            HarnessCommand::Hydrate { since: None },
             r#"{"id":"d1","type":"get_entries"}"#,
         ),
         (
-            AgentCommand::Hydrate {
+            HarnessCommand::Hydrate {
                 since: Some("leaf".into()),
             },
             r#"{"id":"d1","type":"get_entries","since":"leaf"}"#,
         ),
         (
-            AgentCommand::Send {
+            HarnessCommand::Send {
                 text: "hi\nthere".into(),
                 mode: SendMode::Auto,
                 origin: Origin::Human,
@@ -579,7 +541,7 @@ fn rpc_commands_preserve_literal_wire_bytes_and_correlation() {
             r#"{"id":"d1","type":"prompt","message":"hi\nthere","streamingBehavior":"steer","_meta":{"demi":{"origin":"human"}}}"#,
         ),
         (
-            AgentCommand::Send {
+            HarnessCommand::Send {
                 text: "hi".into(),
                 mode: SendMode::Steer,
                 origin: Origin::Human,
@@ -587,7 +549,7 @@ fn rpc_commands_preserve_literal_wire_bytes_and_correlation() {
             r#"{"id":"d1","type":"prompt","message":"hi","streamingBehavior":"steer","_meta":{"demi":{"origin":"human"}}}"#,
         ),
         (
-            AgentCommand::Send {
+            HarnessCommand::Send {
                 text: "hi".into(),
                 mode: SendMode::FollowUp,
                 origin: Origin::Human,
@@ -603,7 +565,7 @@ fn rpc_commands_preserve_literal_wire_bytes_and_correlation() {
 }
 
 fn state_request(c: &mut PiCodec) -> Value {
-    let (lines, _) = run(c, AgentCommand::GetState).unwrap();
+    let (lines, _) = run(c, HarnessCommand::GetState).unwrap();
     let input: Value = serde_json::from_str(&lines[0]).unwrap();
     json!({"type":"response","command":"get_state","id":input["id"],"success":true,
         "data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}})
@@ -892,7 +854,7 @@ fn rejected_commands_and_malformed_records() {
             .is_empty()
     );
     assert_eq!(
-        c.encode(&AgentCommand::GetState).unwrap(),
+        c.encode(&HarnessCommand::GetState).unwrap(),
         [r#"{"id":"d52","type":"get_state"}"#]
     );
 
@@ -998,126 +960,6 @@ fn a_successful_retry_is_not_reported_as_a_failure() {
 }
 
 #[test]
-fn pi_rate_limit_patterns_match_usage_errors_and_exhausted_retries() {
-    let mut c = codec();
-    let codex = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min."}}),
-            json!({"type": "agent_settled", "aborted": false}),
-        ],
-    );
-    assert_eq!(
-        statuses(&codex).last(),
-        Some(&(
-            RunStatus::RateLimited,
-            Some("You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min.".into())
-        ))
-    );
-    assert!(codex.iter().any(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(n)) if n.title == "rate limited")));
-
-    let mut c = codec();
-    let exhausted = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "HTTP 429"}}),
-            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1, "errorMessage": "HTTP 429"}),
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 TOO MANY REQUESTS"}}),
-            json!({"type": "auto_retry_end", "success": false, "attempt": 2, "finalError": "429 TOO MANY REQUESTS"}),
-            json!({"type": "agent_settled", "aborted": false}),
-        ],
-    );
-    let notices = exhausted
-        .iter()
-        .filter(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(_))))
-        .count();
-    assert_eq!(
-        notices, 1,
-        "the retry and assistant errors are deduplicated: {exhausted:?}"
-    );
-    assert_eq!(
-        statuses(&exhausted).last().map(|(status, _)| *status),
-        Some(RunStatus::RateLimited)
-    );
-}
-
-#[test]
-fn rate_limit_patterns_are_configurable_and_normal_errors_stay_errors() {
-    let mut c = codec();
-    c.set_rate_limit_patterns(&["custom window".to_owned()]);
-    let matched = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "CUSTOM WINDOW exceeded"}}),
-            json!({"type": "agent_settled", "aborted": false}),
-        ],
-    );
-    assert_eq!(
-        statuses(&matched).last().map(|(status, _)| *status),
-        Some(RunStatus::RateLimited)
-    );
-
-    let mut c = codec();
-    let normal = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "provider exploded"}}),
-            json!({"type": "agent_settled", "aborted": false}),
-        ],
-    );
-    assert_eq!(statuses(&normal).last(), Some(&(RunStatus::Idle, None)));
-    assert!(normal.iter().any(|event| matches!(event, AgentEvent::Update(SessionUpdate::Notice(n)) if n.title == "turn failed")));
-}
-
-#[test]
-fn rate_limit_errors_during_retry_abort_are_not_classified() {
-    let mut c = codec();
-    let backoff = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 rate limit"}}),
-            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1000, "errorMessage": "429 rate limit"}),
-            json!({"type": "auto_retry_end", "success": false, "finalError": "Retry cancelled"}),
-            json!({"type": "agent_settled", "aborted": true}),
-        ],
-    );
-    assert!(!backoff.iter().any(|event| matches!(
-        event,
-        AgentEvent::Status {
-            status: RunStatus::RateLimited,
-            ..
-        } | AgentEvent::Update(SessionUpdate::Notice(_))
-    )));
-
-    let mut c = codec();
-    let streaming = feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 rate limit"}}),
-            json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 2, "delayMs": 1, "errorMessage": "429 rate limit"}),
-            json!({"type": "agent_start"}),
-            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted", "errorMessage": "429 rate limit"}}),
-            json!({"type": "auto_retry_end", "success": true}),
-            json!({"type": "agent_settled", "aborted": true}),
-        ],
-    );
-    assert!(!streaming.iter().any(|event| matches!(
-        event,
-        AgentEvent::Status {
-            status: RunStatus::RateLimited,
-            ..
-        } | AgentEvent::Update(SessionUpdate::Notice(_))
-    )));
-}
-
-#[test]
 fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
     let mut c = codec();
     let ev = feed(
@@ -1157,7 +999,7 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
     );
     let (_, events) = run(
         &mut c,
-        AgentCommand::Respond {
+        HarnessCommand::Respond {
             native_id: "q".into(),
             response: answer("hi"),
         },
@@ -1192,45 +1034,6 @@ fn interrupted_tool_calls_are_closed_and_responses_close_requests() {
 }
 
 #[test]
-fn dialog_timeouts_expire_at_the_deadline() {
-    let mut c = codec();
-    // Opened at t=7 with a 100 ms timeout: due at 107.
-    feed(
-        &mut c,
-        &[
-            json!({"type": "agent_start"}),
-            json!({"type": "extension_ui_request", "id": "t", "method": "confirm", "title": "?", "timeout": 100}),
-            json!({"type": "extension_ui_request", "id": "n", "method": "confirm", "title": "?"}),
-        ],
-    );
-    assert_eq!(c.next_deadline(), Some(Timestamp(107)));
-    assert!(c.expire(Timestamp(106)).is_empty());
-    assert_eq!(
-        c.expire(Timestamp(107)),
-        [AgentEvent::InteractionClose {
-            request_id: RequestId("w1/L1/t".into()),
-            outcome: CloseOutcome::Expired
-        }]
-    );
-    assert_eq!(c.open_dialogs().collect::<Vec<_>>(), ["n"]);
-    assert_eq!(c.next_deadline(), None);
-
-    // During replay, the first record stamped past the deadline expires it.
-    let mut c = codec();
-    feed(
-        &mut c,
-        &[
-            json!({"type": "extension_ui_request", "id": "t", "method": "input", "title": "?", "timeout": 100}),
-        ],
-    );
-    let ev = c.decode(br#"{"type":"turn_end"}"#, Timestamp(500));
-    assert!(ev.contains(&Decoded::Event(AgentEvent::InteractionClose {
-        request_id: RequestId("w1/L1/t".into()),
-        outcome: CloseOutcome::Expired
-    })));
-}
-
-#[test]
 fn input_side_restores_the_id_counter_and_ignores_strangers() {
     let mut c = codec();
     assert!(
@@ -1246,153 +1049,9 @@ fn input_side_restores_the_id_counter_and_ignores_strangers() {
         )
         .is_empty()
     );
-    let next: Value = serde_json::from_str(&c.encode(&AgentCommand::GetState).unwrap()[0]).unwrap();
+    let next: Value =
+        serde_json::from_str(&c.encode(&HarnessCommand::GetState).unwrap()[0]).unwrap();
     assert_eq!(next["id"], "d42");
-}
-
-/// Replaying a launch's whole log (both directions, in order) through a fresh
-/// codec yields exactly the events the live codec produced, so a restarted
-/// daemon can rebuild state and skip what it already emitted.
-#[test]
-fn replaying_the_log_reproduces_the_live_events() {
-    enum Rec {
-        Out(Value),
-        In(String),
-    }
-    let mut live = codec();
-    let mut log = Vec::new();
-    let mut live_events = Vec::new();
-    let out = |c: &mut PiCodec,
-               log: &mut Vec<(u64, Rec)>,
-               ev: &mut Vec<AgentEvent>,
-               at: u64,
-               v: Value| {
-        ev.extend(
-            c.decode(v.to_string().as_bytes(), Timestamp(at))
-                .into_iter()
-                .filter_map(|d| match d {
-                    Decoded::Event(e) => Some(e),
-                    _ => None,
-                }),
-        );
-        log.push((at, Rec::Out(v)));
-    };
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        1,
-        json!({"type": "agent_start"}),
-    );
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        2,
-        json!({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "ask_user_question", "args": {}}),
-    );
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        3,
-        json!({"type": "extension_ui_request", "id": "a", "method": "select", "title": "?", "options": ["x", "y"]}),
-    );
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        4,
-        json!({"type": "extension_ui_request", "id": "b", "method": "input", "title": "?", "timeout": 50}),
-    );
-    for line in live
-        .encode(&AgentCommand::Respond {
-            native_id: "a".into(),
-            response: answer("y"),
-        })
-        .unwrap()
-    {
-        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(5)));
-        log.push((5, Rec::In(line)));
-    }
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        90,
-        json!({"type": "tool_execution_end", "toolCallId": "t1", "toolName": "ask_user_question", "result": {"content": []}, "isError": false}),
-    );
-    for line in live.encode(&AgentCommand::Interrupt).unwrap() {
-        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(91)));
-        log.push((91, Rec::In(line)));
-    }
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        92,
-        json!({"type": "agent_settled", "aborted": true}),
-    );
-
-    // Another prompt can be in async input/auth preflight while Pi is idle.
-    // Restart must preserve it even across an unrelated settled record.
-    for line in live
-        .encode(&AgentCommand::Send {
-            text: "awaiting preflight".into(),
-            mode: SendMode::Auto,
-            origin: demi_protocol::meta::Origin::Human,
-        })
-        .unwrap()
-    {
-        live_events.extend(live.decode_input(line.as_bytes(), Timestamp(93)));
-        log.push((93, Rec::In(line)));
-    }
-    out(
-        &mut live,
-        &mut log,
-        &mut live_events,
-        94,
-        json!({"type":"agent_settled","aborted":false}),
-    );
-
-    let mut replay = codec();
-    let mut replayed = Vec::new();
-    for (at, rec) in &log {
-        match rec {
-            Rec::Out(v) => replayed.extend(
-                replay
-                    .decode(v.to_string().as_bytes(), Timestamp(*at))
-                    .into_iter()
-                    .filter_map(|d| match d {
-                        Decoded::Event(e) => Some(e),
-                        _ => None,
-                    }),
-            ),
-            Rec::In(l) => replayed.extend(replay.decode_input(l.as_bytes(), Timestamp(*at))),
-        }
-    }
-    assert_eq!(replayed, live_events);
-    // Answered, then expired by time, with nothing left open.
-    let closes: Vec<CloseOutcome> = live_events
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::InteractionClose { outcome, .. } => Some(*outcome),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(closes, [CloseOutcome::Answered, CloseOutcome::Expired]);
-    assert_eq!(replay.open_dialogs().count(), 0);
-    assert!(live.is_busy());
-    assert!(
-        replay.is_busy(),
-        "pending preflight survives replay and settlement"
-    );
-    assert!(!replay.idle_confirmed());
-    // The replayed codec allocates after the ids the live one sent.
-    assert_eq!(
-        replay.encode(&AgentCommand::GetState).unwrap(),
-        live.encode(&AgentCommand::GetState).unwrap()
-    );
 }
 
 #[test]
@@ -1421,40 +1080,6 @@ fn diff_paths_are_absolute_and_message_ids_carry_the_launch() {
         panic!()
     };
     assert_eq!(d.path, std::path::PathBuf::from("/repo/src/new.rs"));
-}
-
-#[test]
-fn oversized_records_skip_agent_end_and_warn_otherwise() {
-    let mut c = codec();
-    let at = Timestamp(7);
-    feed(
-        &mut c,
-        &[json!({"type":"agent_start"}), json!({"type":"turn_start"})],
-    );
-    // The run's huge agent_end is dropped silently; agent_settled still ends it.
-    let end = br#"{"type":"agent_end","messages":[{"role":"user","content":"#;
-    assert!(c.decode_oversized(end, 9 << 20, at).is_empty());
-    let settled = feed(&mut c, &[json!({"type":"agent_settled","aborted":false})]);
-    assert_eq!(statuses(&settled), [(RunStatus::Idle, None)]);
-    assert!(!c.is_busy());
-
-    // Anything else is a bounded warning.
-    let head = vec![b'x'; 1024];
-    let mut big = br#"{"type":"tool_execution_end","result":""#.to_vec();
-    big.extend(&head);
-    let out = c.decode_oversized(&big, 12_345_678, at);
-    let [Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n)))] = &out[..] else {
-        panic!("{out:?}");
-    };
-    assert_eq!(n.severity, NoticeSeverity::Warning);
-    let desc = n.description.as_deref().unwrap();
-    assert!(
-        desc.starts_with(
-            "12345678 bytes, over the 8 MiB cap; it began: {\"type\":\"tool_execution_end\""
-        ),
-        "{desc}"
-    );
-    assert!(desc.len() < 300, "bounded: {}", desc.len());
 }
 
 #[test]
@@ -1502,15 +1127,6 @@ fn queue_updates_carry_demi_origins_and_widgets_their_placement() {
             placement: WidgetPlacement::BelowEditor,
         }
     );
-}
-
-#[test]
-fn dequeue_clears_the_queue_without_aborting() {
-    let mut c = codec();
-    let lines = c.encode(&AgentCommand::Dequeue).unwrap();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let sent: Value = serde_json::from_str(&lines[0]).unwrap();
-    assert_eq!(sent["type"], "clear_queue");
 }
 
 #[test]

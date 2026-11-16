@@ -6,6 +6,9 @@ use base64::engine::general_purpose::STANDARD;
 use demi_render::TranscriptView;
 use demi_render::graphics::{Kitty, is_image_row};
 use demi_render::model::{Image, Item, ItemBody, Tool, ToolKind, ToolOut, ToolStatus};
+#[path = "support/plain.rs"]
+mod plain_support;
+use plain_support::plain;
 use ratatui::text::Line;
 
 const KITTY: Kitty = Kitty {
@@ -28,14 +31,6 @@ fn view(bodies: Vec<ItemBody>) -> TranscriptView {
     )
 }
 
-fn plain(lines: &[Line<'_>]) -> String {
-    lines
-        .iter()
-        .map(|l| l.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn png(w: u32, h: u32) -> Image {
     let img = image::RgbImage::from_pixel(w, h, image::Rgb([0, 120, 200]));
     let mut out = Vec::new();
@@ -56,12 +51,6 @@ fn cell_row(line: &Line<'_>) -> usize {
     ];
     let mark = line.spans[0].content.chars().nth(1).unwrap();
     FIRST.iter().position(|&c| c == mark).unwrap()
-}
-
-#[test]
-fn graphics_image_path_remains_an_alias_of_model_image() {
-    let image: demi_render::graphics::Image = png(1, 1);
-    let _: Image = image;
 }
 
 #[test]

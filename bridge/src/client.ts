@@ -1,14 +1,12 @@
 import { createConnection, type Socket } from "node:net";
 import {
   PROTOCOL_VERSION, method, notification,
-  type CallArgs, type CallParams, type Hello, type IsolatedCallArgs, type IsolatedCallParams, type Method,
-  type MethodResult, type Notification,
+  type CallParams, type Hello, type IsolatedCallParams, type Method, type MethodResult, type Notification,
 } from "./protocol.ts";
 import { describe, isRecord } from "./util.ts";
 
 const DEFAULT_RECONNECT_INITIAL_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 10_000;
-const RECONNECT_MIN_BASE_MS = 1;
 
 export type NotificationHandler = (notification: Notification) => void | Promise<void>;
 
@@ -17,11 +15,8 @@ export interface BridgeClient {
   start(): void;
   /** Stop reconnecting and close the current session connection. */
   stop(): void;
-  /** Aborted on stop, including gaps between calls. Start creates a fresh
-   * signal for a new session; previously captured signals stay aborted. */
-  readonly shutdownSignal: AbortSignal;
   /** Call a daemon method after the hello handshake. */
-  call<M extends Method>(...args: CallArgs & [method: M, ...params: CallParams<NoInfer<M>>]): Promise<MethodResult<M>>;
+  call<M extends Method>(method: M, ...params: CallParams<M>): Promise<MethodResult<M>>;
   /**
    * Run one call on its own identity-bound connection, closed when the reply
    * arrives. Aborting `signal` rejects at once and closes that connection, so
@@ -29,7 +24,7 @@ export interface BridgeClient {
    * unwritten claim). Never retried here; a transport failure rejects with
    * `BridgeDisconnectedError` so a caller (the `wait` tool) may retry.
    */
-  callIsolated<M extends Method>(...args: IsolatedCallArgs & [method: M, ...params: IsolatedCallParams<NoInfer<M>>]): Promise<MethodResult<M>>;
+  callIsolated<M extends Method>(method: M, ...params: IsolatedCallParams<M>): Promise<MethodResult<M>>;
   /** Listen for daemon notifications; the returned function unsubscribes. */
   onNotification(handler: NotificationHandler): () => void;
 }
@@ -71,11 +66,11 @@ interface PendingCall {
 
 type RpcRecord = Record<string, unknown>;
 
-/** Extract one raw LF-terminated line and the remaining input, if complete. */
-function takeLine(input: string): [line: string, rest: string] | undefined {
+/** One raw LF-terminated line and the input after it, if a line is complete. */
+function takeLine(input: string): { line: string; rest: string } | undefined {
   const newline = input.indexOf("\n");
   if (newline === -1) return undefined;
-  return [input.slice(0, newline), input.slice(newline + 1)];
+  return { line: input.slice(0, newline), rest: input.slice(newline + 1) };
 }
 
 function createBridgeRpcError(error: RpcRecord): BridgeRpcError {
@@ -101,28 +96,25 @@ class JsonRpcBridgeClient implements BridgeClient {
   private readonly listeners = new Set<NotificationHandler>();
   private readonly isolated = new Set<() => void>();
   private readonly options: BridgeClientOptions;
-  private shutdown = new AbortController();
+
+  private get initialRetryMs(): number {
+    return this.options.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
+  }
 
   constructor(options: BridgeClientOptions) {
     this.options = options;
-    this.retryMs = options.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
-  }
-
-  get shutdownSignal(): AbortSignal {
-    return this.shutdown.signal;
+    this.retryMs = this.initialRetryMs;
   }
 
   start(): void {
     if (this.active) return;
-    if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
     this.active = true;
-    this.retryMs = this.options.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
+    this.retryMs = this.initialRetryMs;
     this.open();
   }
 
   stop(): void {
     this.active = false;
-    this.shutdown.abort(new Error("Demi bridge connection stopped"));
     this.ready = false;
     this.connecting = false;
     this.helloId = undefined;
@@ -141,8 +133,7 @@ class JsonRpcBridgeClient implements BridgeClient {
     for (const close of [...this.isolated]) close();
   }
 
-  call<M extends Method>(...args: CallArgs & [method: M, ...params: CallParams<NoInfer<M>>]): Promise<MethodResult<M>> {
-    const [method, params = {}] = args;
+  call<M extends Method>(method: M, ...[params = {}]: CallParams<M>): Promise<MethodResult<M>> {
     if (!this.active) this.start();
     return new Promise<MethodResult<M>>((resolve, reject) => {
       const call: PendingCall = {
@@ -157,11 +148,7 @@ class JsonRpcBridgeClient implements BridgeClient {
     });
   }
 
-  callIsolated<M extends Method>(...args: IsolatedCallArgs & [method: M, ...params: IsolatedCallParams<NoInfer<M>>]): Promise<MethodResult<M>> {
-    const [rpcMethod, params = {}, callerSignal] = args;
-    const signal = callerSignal
-      ? AbortSignal.any([this.shutdownSignal, callerSignal])
-      : this.shutdownSignal;
+  callIsolated<M extends Method>(rpcMethod: M, ...[params = {}, signal]: IsolatedCallParams<M>): Promise<MethodResult<M>> {
     return new Promise<MethodResult<M>>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError(signal));
@@ -205,10 +192,10 @@ class JsonRpcBridgeClient implements BridgeClient {
       });
       socket.on("data", (chunk: string) => {
         input += chunk;
-        let frame: [string, string] | undefined;
+        let frame: { line: string; rest: string } | undefined;
         while ((frame = takeLine(input)) !== undefined) {
-          const line = frame[0].trim();
-          input = frame[1];
+          const line = frame.line.trim();
+          input = frame.rest;
           if (!line) continue;
           let record: unknown;
           try {
@@ -275,10 +262,10 @@ class JsonRpcBridgeClient implements BridgeClient {
   private receive(socket: Socket, chunk: string): void {
     if (this.socket !== socket) return;
     this.input += chunk;
-    let frame: [string, string] | undefined;
+    let frame: { line: string; rest: string } | undefined;
     while ((frame = takeLine(this.input)) !== undefined) {
-      let line = frame[0];
-      this.input = frame[1];
+      let line = frame.line;
+      this.input = frame.rest;
       if (line.endsWith("\r")) line = line.slice(0, -1);
       if (!line) continue;
       try {
@@ -313,7 +300,7 @@ class JsonRpcBridgeClient implements BridgeClient {
       if (isRecord(record.error)) {
         const error = createBridgeRpcError(record.error);
         this.log(`hello refused: ${error.message}`);
-        for (const call of this.waiting.splice(0)) call.reject(createBridgeRpcError(record.error));
+        for (const call of this.waiting.splice(0)) call.reject(error);
         socket.destroy();
         return;
       }
@@ -323,7 +310,7 @@ class JsonRpcBridgeClient implements BridgeClient {
         return;
       }
       this.ready = true;
-      this.retryMs = this.options.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS;
+      this.retryMs = this.initialRetryMs;
       this.flush();
       return;
     }
@@ -390,7 +377,8 @@ class JsonRpcBridgeClient implements BridgeClient {
     if (!this.active || this.retryTimer) return;
     const delay = this.retryMs;
     const max = this.options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
-    this.retryMs = Math.min(max, Math.max(delay, RECONNECT_MIN_BASE_MS) * 2);
+    // A zero initial delay still doubles from 1 ms.
+    this.retryMs = Math.min(max, Math.max(delay, 1) * 2);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.open();

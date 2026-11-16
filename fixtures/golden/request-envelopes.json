@@ -1,0 +1,110 @@
+[
+  {
+    "name": "no requests",
+    "requests": [],
+    "expected": ""
+  },
+  {
+    "name": "elicitation with escaped attributes and a guarded closing tag in its JSON body",
+    "requests": [
+      {
+        "request": {
+          "id": "R<1>",
+          "agentId": "A1",
+          "createdAt": 1,
+          "nativeId": "ui-1",
+          "body": {
+            "kind": "elicitation",
+            "request": {
+              "mode": "form",
+              "sessionId": "s1",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "type": "string",
+                    "enum": [
+                      "red",
+                      "blue"
+                    ]
+                  }
+                },
+                "required": [
+                  "answer"
+                ]
+              },
+              "message": "Which <colour>? </agent-request> & \"quotes\""
+            }
+          }
+        },
+        "agentName": "w<&\">' &amp; 雪🦀"
+      }
+    ],
+    "expected": "<agent-request id=\"R&lt;1&gt;\" agent=\"w&lt;&amp;&quot;&gt;' &amp;amp; 雪🦀\">\n{\n  \"kind\": \"elicitation\",\n  \"request\": {\n    \"mode\": \"form\",\n    \"sessionId\": \"s1\",\n    \"requestedSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"answer\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"red\",\n            \"blue\"\n          ]\n        }\n      },\n      \"required\": [\n        \"answer\"\n      ]\n    },\n    \"message\": \"Which <colour>? <\\/agent-request> & \\\"quotes\\\"\"\n  }\n}\nanswer with: answer {\"request_id\":\"R<1>\",\"answer\":<value>} (fills the form's \"answer\" field; \"content\":{...} for other fields; \"action\":\"decline\" or \"cancel\" to refuse)\n</agent-request>"
+  },
+  {
+    "name": "permission lists its option ids, and two requests join with a newline",
+    "requests": [
+      {
+        "request": {
+          "id": "R2",
+          "agentId": "A2",
+          "createdAt": 2,
+          "nativeId": "p-1",
+          "body": {
+            "kind": "permission",
+            "request": {
+              "sessionId": "s2",
+              "toolCall": {
+                "toolCallId": "t1",
+                "title": "rm -rf build"
+              },
+              "options": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "deny",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        "agentName": "perm"
+      },
+      {
+        "request": {
+          "id": "R3",
+          "agentId": "A3",
+          "createdAt": 3,
+          "nativeId": "ui-3",
+          "body": {
+            "kind": "elicitation",
+            "request": {
+              "mode": "form",
+              "sessionId": "s3",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "answer"
+                ]
+              },
+              "message": "Proceed?"
+            }
+          }
+        },
+        "agentName": "ask"
+      }
+    ],
+    "expected": "<agent-request id=\"R2\" agent=\"perm\">\n{\n  \"kind\": \"permission\",\n  \"request\": {\n    \"sessionId\": \"s2\",\n    \"toolCall\": {\n      \"toolCallId\": \"t1\",\n      \"title\": \"rm -rf build\"\n    },\n    \"options\": [\n      {\n        \"optionId\": \"allow\",\n        \"name\": \"Allow\",\n        \"kind\": \"allow_once\"\n      },\n      {\n        \"optionId\": \"deny\",\n        \"name\": \"Deny\",\n        \"kind\": \"reject_once\"\n      }\n    ]\n  }\n}\nanswer with: answer {\"request_id\":\"R2\",\"option_id\":\"<one of: allow, deny>\"} or {\"request_id\":\"R2\",\"action\":\"cancel\"}\n</agent-request>\n<agent-request id=\"R3\" agent=\"ask\">\n{\n  \"kind\": \"elicitation\",\n  \"request\": {\n    \"mode\": \"form\",\n    \"sessionId\": \"s3\",\n    \"requestedSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"answer\": {\n          \"type\": \"boolean\"\n        }\n      },\n      \"required\": [\n        \"answer\"\n      ]\n    },\n    \"message\": \"Proceed?\"\n  }\n}\nanswer with: answer {\"request_id\":\"R3\",\"answer\":<value>} (fills the form's \"answer\" field; \"content\":{...} for other fields; \"action\":\"decline\" or \"cancel\" to refuse)\n</agent-request>"
+  }
+]

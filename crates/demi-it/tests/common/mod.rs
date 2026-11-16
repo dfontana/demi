@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use demi_protocol::PROTOCOL_VERSION;
@@ -64,6 +64,13 @@ impl World {
         self.tmp.path().join(path)
     }
 
+    /// Write the whole `config.toml`.
+    pub fn config(&self, toml: impl AsRef<[u8]>) {
+        let dir = self.path("home/config/demi");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), toml).unwrap();
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.path("rt")
     }
@@ -113,6 +120,25 @@ impl World {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    /// `demi` run in `dir` as agent `agent_id`, asserting success.
+    pub fn demi_as(&self, dir: &Path, agent_id: &str, args: &[&str]) -> String {
+        let output = self
+            .cmd(BIN)
+            .current_dir(dir)
+            .env("DEMI_AGENT_ID", agent_id)
+            .env("DEMI_SOCKET", self.runtime().join("demid.sock"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "demi {args:?} as {agent_id}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     pub fn rows(&self) -> Vec<Value> {
         serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
     }
@@ -137,7 +163,7 @@ impl World {
         panic!("{name} never {what}: {last}");
     }
 
-    pub fn idle_row(&self, name: &str) -> Value {
+    pub fn idle(&self, name: &str) -> Value {
         self.until(name, "idle", |row| {
             row["lifecycle"]["state"] == "running" && row["status"] == "idle"
         })
@@ -157,6 +183,50 @@ impl World {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// A colocated jj repo `work/<name>` with one committed `file`; `bookmark`
+    /// also creates `main` at that commit.
+    pub fn init_repo(&self, name: &str, file: &str, contents: &str, bookmark: bool) -> PathBuf {
+        let repo = self.path(&format!("work/{name}"));
+        self.jj(
+            &self.path("work"),
+            &["git", "init", "--colocate", repo.to_str().unwrap()],
+        );
+        fs::write(repo.join(file), contents).unwrap();
+        self.jj(&repo, &["commit", "-m", "base"]);
+        if bookmark {
+            self.jj(&repo, &["bookmark", "create", "main", "-r", "@-"]);
+        }
+        repo
+    }
+
+    /// Spawn `demi daemon` with `extra_env` on top of the World's environment,
+    /// stderr to a numbered log, and wait for its socket.
+    pub fn start_daemon(&mut self, extra_env: &[(&str, &str)]) {
+        self.starts += 1;
+        let log = fs::File::create(self.path(&format!("daemon.{}.log", self.starts))).unwrap();
+        let mut command = self.cmd(BIN);
+        command
+            .arg("daemon")
+            .envs(extra_env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log);
+        self.daemon = Some(command.spawn().unwrap());
+        let socket = self.runtime().join("demid.sock");
+        assert!(
+            wait(|| UnixStream::connect(&socket).is_ok()),
+            "daemon did not start: {}",
+            self.daemon_logs()
+        );
+    }
+
+    /// Every `start_daemon` stderr log, in start order.
+    pub fn daemon_logs(&self) -> String {
+        (1..=self.starts)
+            .map(|n| fs::read_to_string(self.path(&format!("daemon.{n}.log"))).unwrap_or_default())
+            .collect()
     }
 
     pub fn client(&self) -> Client {
@@ -331,6 +401,35 @@ impl Client {
             .unwrap_or_else(|error| panic!("{method}: {error}"))
     }
 
+    /// `ok`, returning the reply's `id` string.
+    pub fn id(&mut self, method: &str, params: Value) -> String {
+        self.ok(method, params)["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Spawn a worker in `cwd` with a task.
+    pub fn spawn(&mut self, cwd: &Path, task: &str) -> String {
+        self.id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":cwd, "task":task}),
+        )
+    }
+
+    /// Spawn a named worker in `cwd` with a task.
+    pub fn spawn_named(&mut self, cwd: &Path, task: &str, name: &str) -> String {
+        self.id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":cwd, "task":task, "name":name}),
+        )
+    }
+
+    /// Spawn a worker in `cwd` with a task and an `env` object.
+    pub fn spawn_worker_env(&mut self, cwd: &Path, task: &str, env: Value) -> String {
+        self.id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":cwd, "task":task, "env":env}),
+        )
+    }
+
     pub fn note(&mut self) -> Option<Value> {
         self.notes.pop_front().or_else(|| self.line())
     }
@@ -393,10 +492,7 @@ pub fn sql(world: &World, query: &str) -> Value {
 
 /// Ensure the single global director, without seeding a model turn.
 pub fn ensure_director(client: &mut Client) -> String {
-    let id = client.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = client.id("director.ensure", json!({}));
     client.idle(&id);
     id
 }

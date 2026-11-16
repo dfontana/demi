@@ -1,5 +1,6 @@
 //! TypeScript types for `demi-bridge` (`bridge/src/protocol.ts`), generated
-//! from the exported JSON Schema ([`crate::schema::json`]).
+//! from the exported JSON Schema ([`crate::schema::json`]), which holds only
+//! the methods and notifications the bridge uses and the types they reach.
 //!
 //! The generator covers exactly the JSON Schema subset schemars emits for
 //! this crate: `$ref`/`$defs`, objects with required and optional
@@ -78,7 +79,7 @@ pub fn from_schema(schema: &Value) -> String {
         }
     }
     if let Some(methods) = schema.get("x-daemon-methods").and_then(Value::as_object) {
-        out.push_str("\n/** Served daemon methods (connection-scoped and ordinary). */\nexport const method = {\n");
+        out.push_str("\n/** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */\nexport const method = {\n");
         for (wire, entry) in methods {
             out.push_str(&format!(
                 "  {}: {},\n",
@@ -102,24 +103,17 @@ export type Method = keyof Methods;
 export type MethodParams<M extends Method> = Methods[M]["params"];
 export type MethodResult<M extends Method> = Methods[M]["result"];
 
-// A union of complete call tuples keeps method and params correlated,
-// even for explicit generics or union-valued method variables.
+// Params are optional only for methods whose params are all optional.
 export type CallParams<M extends Method> = {} extends MethodParams<M>
   ? [params?: MethodParams<M>] : [params: MethodParams<M>];
 export type IsolatedCallParams<M extends Method> = {} extends MethodParams<M>
   ? [params?: MethodParams<M>, signal?: AbortSignal]
   : [params: MethodParams<M>, signal?: AbortSignal];
-export type CallArgs = {
-  [M in Method]: [method: M, ...params: CallParams<M>]
-}[Method];
-export type IsolatedCallArgs = {
-  [M in Method]: [method: M, ...params: IsolatedCallParams<M>]
-}[Method];
 "#,
         );
     }
     if let Some(branches) = schema["$defs"]["Notification"]["oneOf"].as_array() {
-        out.push_str("\n/** Notification discriminants from the Rust Notification union. */\nexport const notification = {\n");
+        out.push_str("\n/** Notifications the bridge handles (`schema::BRIDGE_NOTIFICATIONS`). */\nexport const notification = {\n");
         for branch in branches {
             let wire = branch["properties"]["method"]["const"]
                 .as_str()

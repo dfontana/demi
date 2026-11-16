@@ -14,7 +14,7 @@ fn row(name: &str, model: Option<&str>, thinking: Option<&str>) -> Value {
     json!({
         "id":"worker-id", "name":name, "role":"worker", "depth":1,
         "harness":"pi", "cwd":"/repo", "lifecycle":{"state":"starting"},
-        "status":"starting", "openRequests":0, "subagentsRunning":0,
+        "status":"starting", "openRequests":0,
         "model":model, "thinking":thinking,
     })
 }
@@ -126,7 +126,6 @@ fn hydrated_dispatch_results_use_the_same_normalized_title() {
     )
     .unwrap();
     let call = hydration
-        .entries
         .iter()
         .find_map(|entry| match &entry.update {
             SessionUpdate::ToolCall(call) => Some(call),

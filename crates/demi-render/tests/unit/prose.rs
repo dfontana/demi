@@ -1,5 +1,5 @@
 //! Scoped prose formatting through normalized ACP -> items -> physical rows.
-use super::markdown;
+use super::{markdown, plain};
 use crate::{
     TranscriptView,
     model::{ItemBody, ToolOut},
@@ -15,22 +15,10 @@ use demi_protocol::{
     meta::{DemiMeta, ExtraToolKind},
 };
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier},
     text::Line,
 };
 use serde_json::json;
-
-fn plain(rows: &[Line<'_>]) -> String {
-    rows.iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 fn bold(rows: &[Line<'_>], needle: &str) -> bool {
     let mut text = String::new();
@@ -47,35 +35,6 @@ fn bold(rows: &[Line<'_>], needle: &str) -> bool {
         }
     }
     text.contains(needle)
-}
-
-#[test]
-fn inline_code_keeps_default_style_and_inherited_gist_emphasis() {
-    let rendered = markdown("`literal`", 80);
-    assert_eq!(plain(&rendered), "literal");
-    let code_spans: Vec<_> = rendered.iter().flat_map(|line| &line.spans).collect();
-    assert!(!code_spans.is_empty());
-    for code in code_spans {
-        assert_eq!(code.style.fg, Some(Color::Cyan));
-        assert_eq!(code.style.add_modifier, Modifier::empty());
-    }
-
-    let summary = crate::markdown::gist("***bold italic `code` remains***");
-    assert_eq!(
-        plain(std::slice::from_ref(&summary)),
-        "bold italic code remains"
-    );
-    let code = summary
-        .spans
-        .iter()
-        .find(|span| span.content == "code")
-        .expect("gist includes inline code");
-    assert_eq!(
-        code.style,
-        Style::new().bold().italic().patch(crate::theme::CODE)
-    );
-    assert!(code.style.add_modifier.contains(Modifier::BOLD));
-    assert!(code.style.add_modifier.contains(Modifier::ITALIC));
 }
 
 fn entry(update: SessionUpdate) -> TranscriptEntry {
@@ -160,7 +119,7 @@ fn thinking_neutral_gray_overrides_markdown_accents_and_styles_clipping() {
                 | Heading |\n| --- |\n| cell |";
     for width in [1, 8, 80] {
         for expanded in [false, true] {
-            let rows = crate::tool::thinking_lines(text, width, expanded);
+            let rows = super::thinking_lines(text, width, expanded);
             assert!(rows.iter().all(|row| row.width() <= width));
             for row in &rows {
                 for span in &row.spans {

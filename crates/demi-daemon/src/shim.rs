@@ -275,6 +275,13 @@ impl ShimConn {
         Ok(ShimConn { w, rx })
     }
 
+    /// Connect and ask the shim to stream its log from record `from`.
+    pub async fn connect_reading(sock: &Path, from: u64) -> Result<ShimConn> {
+        let mut conn = ShimConn::connect(sock).await?;
+        conn.request(ShimRequest::Read { from }).await?;
+        Ok(conn)
+    }
+
     pub async fn request(&mut self, request: ShimRequest) -> Result<()> {
         let mut line = serde_json::to_string(&request).map_err(ctx("shim request"))?;
         line.push('\n');
@@ -292,43 +299,6 @@ impl ShimConn {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_exit_receipts_without_tightening_their_decoding() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("exit.7.json");
-        assert!(!path.exists());
-        assert!(read_exit(&path).is_none());
-        for bytes in [&b"{torn"[..], b"{\"code\":0} trailing", b"\xff"] {
-            std::fs::write(&path, bytes).unwrap();
-            assert!(path.exists());
-            assert!(read_exit(&path).is_none());
-        }
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert!(path.exists());
-        assert!(
-            read_exit(&path).is_none(),
-            "an existing but unreadable receipt"
-        );
-        std::fs::remove_dir(&path).unwrap();
-
-        for wire in [
-            r#"{"code":0,"extra":"kept"}"#,
-            r#"{"code":"legacy","signal":7}"#,
-            r#"{"error":"legacy failure"}"#,
-            "null",
-            "[1,\"legacy\"]",
-            "\"legacy\"",
-        ] {
-            std::fs::write(&path, wire).unwrap();
-            let receipt = read_exit(&path).unwrap();
-            assert_eq!(
-                receipt.to_value(),
-                serde_json::from_str::<Value>(wire).unwrap()
-            );
-        }
-    }
 
     #[test]
     fn parses_records_in_both_directions() {

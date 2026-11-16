@@ -9,56 +9,23 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, DaemonStatus, Disposition, Empty, IdParams, InterruptResult, RequestsListParams,
-    RespondParams, SendParams, SpawnResult, StopParams, SubscribeParams, TuiPresenceParams, method,
+    ResolveParams, RespondParams, SendParams, SpawnResult, StopParams, SubscribeParams,
+    TuiPresenceParams, method,
 };
 use demi_protocol::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use demi_protocol::interaction::InteractionRequest;
-use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult, WorkspaceParams};
+use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{AgentId, CallError, Client, Result, Value};
-
-macro_rules! empty_methods {
-    ($($name:ident: $method:ident => $reply:ty, $label:literal;)*) => {
-        $(pub(crate) fn $name(&mut self) -> Result<$reply> {
-            self.request(method::$method, &Empty::default(), $label)
-        })*
-    };
-}
-
-macro_rules! id_methods {
-    ($($name:ident: $method:ident => $reply:ty, $label:literal;)*) => {
-        $(pub(crate) fn $name(&mut self, id: &AgentId) -> Result<$reply> {
-            self.request(method::$method, &IdParams { id: id.clone() }, $label)
-        })*
-    };
-}
-
-macro_rules! param_methods {
-    ($($name:ident: $method:ident, $params:ty => $reply:ty, $label:literal;)*) => {
-        $(pub(crate) fn $name(&mut self, params: $params) -> Result<$reply> {
-            self.request(method::$method, &params, $label)
-        })*
-    };
-}
+use super::{AgentId, CallError, CallResult, Client, Value};
 
 impl Client {
-    pub(super) fn request<P: Serialize, R: DeserializeOwned>(
+    pub(crate) fn request<P: Serialize, R: DeserializeOwned>(
         &mut self,
         method: &str,
         params: &P,
         label: &str,
-    ) -> Result<R> {
-        self.request_with_error(method, params, label)
-            .map_err(|error| error.to_string())
-    }
-
-    pub(super) fn request_with_error<P: Serialize, R: DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &P,
-        label: &str,
-    ) -> std::result::Result<R, CallError> {
+    ) -> CallResult<R> {
         let params = serde_json::to_value(params)
             .map_err(|error| CallError::message(format!("encode {method}: {error}")))?;
         let reply = self.call(method, params)?;
@@ -66,46 +33,152 @@ impl Client {
             .map_err(|error| CallError::message(format!("{label}: {error}")))
     }
 
-    empty_methods! {
-        daemon_status: DAEMON_STATUS => DaemonStatus, "decode daemon status";
-        shutdown: DAEMON_SHUTDOWN => Empty, "decode shutdown";
-        director_ensure: DIRECTOR_ENSURE => SpawnResult, "decode director";
-        director_new: DIRECTOR_NEW => SpawnResult, "decode director";
-        agents: AGENTS_LIST => Vec<AgentRow>, "decode agent rows";
-    }
-
-    id_methods! {
-        agent: AGENTS_GET => AgentDetail, "decode agent";
-        interrupt: AGENTS_INTERRUPT => InterruptResult, "decode interrupt";
-        dequeue: AGENTS_DEQUEUE => InterruptResult, "decode dequeue";
-        resume: AGENTS_RESUME => Empty, "decode resume";
-        commands: AGENTS_COMMANDS => Vec<AgentCommand>, "decode slash commands";
-        models: AGENTS_MODELS => ModelsResult, "decode models";
-        attach_status: ATTACH_STATUS => Option<AttachStatus>, "invalid attach.status response";
-    }
-
-    param_methods! {
-        spawn: AGENTS_SPAWN, SpawnSpec => SpawnResult, "decode spawn result";
-        send: AGENTS_SEND, SendParams => Disposition, "decode send result";
-        stop: AGENTS_STOP, StopParams => Empty, "decode stop result";
-        remove: AGENTS_REMOVE, RemoveParams => RemoveResult, "decode remove result";
-        compact: AGENTS_COMPACT, CompactParams => CompactResult, "decode compact result";
-        configure: AGENTS_CONFIGURE, ConfigureParams => ConfigureResult, "decode configure result";
-        control: AGENTS_CONTROL, AgentControlParams => AgentControlResult, "decode session control";
-        transcript: TRANSCRIPT_GET, TranscriptParams => TranscriptPage, "decode transcript";
-        requests: REQUESTS_LIST, RequestsListParams => Vec<InteractionRequest>, "decode inbox";
-        respond: REQUESTS_RESPOND, RespondParams => Empty, "decode response";
-        subscribe: EVENTS_SUBSCRIBE, SubscribeParams => Empty, "decode subscription";
-        presence: TUI_PRESENCE, TuiPresenceParams => Empty, "decode presence";
-        workspace_diff: WORKSPACES_DIFF, WorkspaceParams => String, "decode workspace diff";
-        workspace_forget: WORKSPACES_FORGET, ForgetWorkspaceParams => ForgetWorkspaceResult, "decode workspace forget";
-    }
-
-    pub(crate) fn attach_release(
+    fn by_id<R: DeserializeOwned>(
         &mut self,
+        method: &str,
         id: &AgentId,
-    ) -> std::result::Result<AttachStatus, CallError> {
-        self.request_with_error(
+        label: &str,
+    ) -> CallResult<R> {
+        self.request(method, &IdParams { id: id.clone() }, label)
+    }
+
+    pub(crate) fn daemon_status(&mut self) -> CallResult<DaemonStatus> {
+        self.request(
+            method::DAEMON_STATUS,
+            &Empty::default(),
+            "decode daemon status",
+        )
+    }
+
+    /// The reply body is ignored: a newer daemon may add fields to it.
+    pub(crate) fn shutdown(&mut self) -> CallResult<()> {
+        self.call(method::DAEMON_SHUTDOWN, Value::Object(Default::default()))
+            .map(drop)
+    }
+
+    pub(crate) fn director_ensure(&mut self) -> CallResult<SpawnResult> {
+        self.request(
+            method::DIRECTOR_ENSURE,
+            &Empty::default(),
+            "decode director",
+        )
+    }
+
+    pub(crate) fn director_new(&mut self) -> CallResult<SpawnResult> {
+        self.request(method::DIRECTOR_NEW, &Empty::default(), "decode director")
+    }
+
+    pub(crate) fn agents(&mut self) -> CallResult<Vec<AgentRow>> {
+        self.request(method::AGENTS_LIST, &Empty::default(), "decode agent rows")
+    }
+
+    /// The daemon's name-or-id-prefix resolution (`agents.resolve`).
+    pub(crate) fn resolve(&mut self, agent: &str) -> CallResult<AgentRow> {
+        self.request(
+            method::AGENTS_RESOLVE,
+            &ResolveParams {
+                agent: agent.to_owned(),
+            },
+            "decode agent row",
+        )
+    }
+
+    pub(crate) fn agent(&mut self, id: &AgentId) -> CallResult<AgentDetail> {
+        self.by_id(method::AGENTS_GET, id, "decode agent")
+    }
+
+    pub(crate) fn interrupt(&mut self, id: &AgentId) -> CallResult<InterruptResult> {
+        self.by_id(method::AGENTS_INTERRUPT, id, "decode interrupt")
+    }
+
+    pub(crate) fn dequeue(&mut self, id: &AgentId) -> CallResult<InterruptResult> {
+        self.by_id(method::AGENTS_DEQUEUE, id, "decode dequeue")
+    }
+
+    pub(crate) fn resume(&mut self, id: &AgentId) -> CallResult<Empty> {
+        self.by_id(method::AGENTS_RESUME, id, "decode resume")
+    }
+
+    pub(crate) fn commands(&mut self, id: &AgentId) -> CallResult<Vec<AgentCommand>> {
+        self.by_id(method::AGENTS_COMMANDS, id, "decode slash commands")
+    }
+
+    pub(crate) fn models(&mut self, id: &AgentId) -> CallResult<ModelsResult> {
+        self.by_id(method::AGENTS_MODELS, id, "decode models")
+    }
+
+    pub(crate) fn attach_status(&mut self, id: &AgentId) -> CallResult<Option<AttachStatus>> {
+        self.by_id(method::ATTACH_STATUS, id, "invalid attach.status response")
+    }
+
+    pub(crate) fn spawn(&mut self, params: SpawnSpec) -> CallResult<SpawnResult> {
+        self.request(method::AGENTS_SPAWN, &params, "decode spawn result")
+    }
+
+    pub(crate) fn send(&mut self, params: SendParams) -> CallResult<Disposition> {
+        self.request(method::AGENTS_SEND, &params, "decode send result")
+    }
+
+    pub(crate) fn stop(&mut self, params: StopParams) -> CallResult<Empty> {
+        self.request(method::AGENTS_STOP, &params, "decode stop result")
+    }
+
+    pub(crate) fn remove(&mut self, params: RemoveParams) -> CallResult<RemoveResult> {
+        self.request(method::AGENTS_REMOVE, &params, "decode remove result")
+    }
+
+    pub(crate) fn compact(&mut self, params: CompactParams) -> CallResult<CompactResult> {
+        self.request(method::AGENTS_COMPACT, &params, "decode compact result")
+    }
+
+    pub(crate) fn configure(&mut self, params: ConfigureParams) -> CallResult<ConfigureResult> {
+        self.request(method::AGENTS_CONFIGURE, &params, "decode configure result")
+    }
+
+    pub(crate) fn control(&mut self, params: AgentControlParams) -> CallResult<AgentControlResult> {
+        self.request(method::AGENTS_CONTROL, &params, "decode session control")
+    }
+
+    pub(crate) fn transcript(&mut self, params: TranscriptParams) -> CallResult<TranscriptPage> {
+        self.request(method::TRANSCRIPT_GET, &params, "decode transcript")
+    }
+
+    pub(crate) fn requests(
+        &mut self,
+        params: RequestsListParams,
+    ) -> CallResult<Vec<InteractionRequest>> {
+        self.request(method::REQUESTS_LIST, &params, "decode inbox")
+    }
+
+    pub(crate) fn respond(&mut self, params: RespondParams) -> CallResult<Empty> {
+        self.request(method::REQUESTS_RESPOND, &params, "decode response")
+    }
+
+    pub(crate) fn subscribe(&mut self, params: SubscribeParams) -> CallResult<Empty> {
+        self.request(method::EVENTS_SUBSCRIBE, &params, "decode subscription")
+    }
+
+    pub(crate) fn presence(&mut self, params: TuiPresenceParams) -> CallResult<Empty> {
+        self.request(method::TUI_PRESENCE, &params, "decode presence")
+    }
+
+    pub(crate) fn workspace_diff(&mut self, id: &AgentId) -> CallResult<String> {
+        self.by_id(method::WORKSPACES_DIFF, id, "decode workspace diff")
+    }
+
+    pub(crate) fn workspace_forget(
+        &mut self,
+        params: ForgetWorkspaceParams,
+    ) -> CallResult<ForgetWorkspaceResult> {
+        self.request(
+            method::WORKSPACES_FORGET,
+            &params,
+            "decode workspace forget",
+        )
+    }
+
+    pub(crate) fn attach_release(&mut self, id: &AgentId) -> CallResult<AttachStatus> {
+        self.request(
             method::ATTACH_RELEASE,
             &IdParams { id: id.clone() },
             "invalid attach.release response",
@@ -115,7 +188,7 @@ impl Client {
     /// Keep the raw begin reply until its lease id has been saved: even an
     /// invalid command payload must be followed by attach.end. The reply may
     /// take a day; the transport never retries it (see LONG_REPLIES).
-    pub(crate) fn attach_begin(&mut self, id: &AgentId, force: bool) -> Result<Value> {
+    pub(crate) fn attach_begin(&mut self, id: &AgentId, force: bool) -> CallResult<Value> {
         self.request(
             method::ATTACH_BEGIN,
             &AttachBeginParams {
@@ -126,7 +199,7 @@ impl Client {
         )
     }
 
-    pub(crate) fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> Result<AttachStatus> {
+    pub(crate) fn attach_end(&mut self, id: &AgentId, lease_id: &str) -> CallResult<AttachStatus> {
         self.request(
             method::ATTACH_END,
             &AttachEndParams {

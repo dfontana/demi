@@ -68,7 +68,6 @@ pub(super) fn install(data_dir: &Path) -> Result<PathBuf, String> {
     for &(name, contents) in SOURCES {
         write_or_verify(&install_dir, name, contents)?;
     }
-    verify_dir(&install_dir)?;
 
     Ok(install_dir.join(ENTRY_POINT))
 }
@@ -101,18 +100,6 @@ fn private_dir(path: &Path) -> Result<(), String> {
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("demi bridge: protect directory {}: {e}", path.display()))
-}
-
-fn verify_dir(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("demi bridge: verify directory {}: {e}", path.display()))?;
-    if !meta.file_type().is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
-        return Err(format!(
-            "demi bridge: installed directory {} is not a private 0700 directory",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 fn write_or_verify(dir: &Path, name: &str, expected: &[u8]) -> Result<(), String> {

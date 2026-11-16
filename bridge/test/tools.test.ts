@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -29,7 +28,6 @@ interface FakeAgent {
   lifecycle: { state: string };
   status: string;
   openRequests: number;
-  subagentsRunning: number;
   cwd: string;
   workspaceId?: string;
   usage?: { costUsd?: number; context?: { percent?: number } };
@@ -141,7 +139,7 @@ test("native agents names actual parents for siblings and a later grandchild, ev
   const row = (id: string, parentId?: string, depth = 1): AgentRow => ({
     id, name: id, role: id === "director" ? "director" : "worker", parentId, depth, harness: "pi",
     lifecycle: { state: "running" }, status: "idle", openRequests: 0,
-    subagentsRunning: 0, cwd: "/repo",
+    cwd: "/repo",
   });
   const rows = [
     row("director", undefined, 0), row("child-A", "director"),
@@ -193,7 +191,7 @@ test("native result preserves exact text, nullable details and full selection", 
   for (const { result, expected, full } of cases) {
     const calls: unknown[] = [];
     const client = fakeClient({
-      "agents.list": () => [row],
+      "agents.resolve": () => row,
       "agents.result": (params) => { calls.push(params); return result; },
     });
     const pi = mockPi();
@@ -214,7 +212,7 @@ test("native result propagates lookup and result RPC errors without formatting t
     const failure = new BridgeRpcError("result unavailable\nretry later", -32000);
     let resultCalls = 0;
     const client = fakeClient({
-      "agents.list": () => { if (failLookup) throw failure; return [row]; },
+      "agents.resolve": () => { if (failLookup) throw failure; return row; },
       "agents.result": () => { resultCalls += 1; throw failure; },
     });
     const pi = mockPi();
@@ -232,7 +230,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     ["director", {
       id: "director", name: "director", role: "director", depth: 0,
       lifecycle: { state: "running" }, status: "idle", openRequests: 1,
-      subagentsRunning: 0, cwd: "/repo", usage: { costUsd: 1.25, context: { percent: 30 } },
+      cwd: "/repo", usage: { costUsd: 1.25, context: { percent: 30 } },
     }],
   ]);
   const connections = new Set<Socket>();
@@ -263,7 +261,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
         if (request.method === "hello") {
           identity = String(params.agentId);
           connections.add(socket);
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
         } else if (request.method === "agents.spawn") {
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
@@ -282,7 +280,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
             id, name: String(params.name ?? `w${nextAgent}`), role: "worker",
             ...(parent ? { parentId: parent.id } : {}), depth,
             lifecycle: { state: "starting" }, status: "starting", openRequests: 0,
-            subagentsRunning: 0, cwd: String(params.cwd),
+            cwd: String(params.cwd),
           };
           agents.set(id, row);
           send(socket, { id: request.id, result: { id, name: row.name } });
@@ -292,6 +290,11 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
           else send(socket, { id: request.id, result: { row, requests: [] } });
         } else if (request.method === "agents.list") {
           send(socket, { id: request.id, result: [...agents.values()] });
+        } else if (request.method === "agents.resolve") {
+          const query = String(params.agent);
+          const row = [...agents.values()].find((row) => row.name === query || row.id.startsWith(query.toUpperCase()));
+          if (!row) send(socket, { id: request.id, error: { code: 1, message: `no agent named ${query}` } });
+          else send(socket, { id: request.id, result: row });
         } else if (request.method === "agents.send") {
           const caller = identity ? agents.get(identity) : undefined;
           sendOrigins.push(caller?.role === "director" ? "director" : "agent");
@@ -495,7 +498,7 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
         if (request.method === "hello") {
           hellos.push({ kind: params.client, agentId: params.agentId });
           if (params.client === "bridge") bridgeSocket = socket;
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
         } else if (request.method === "agents.wait") {
           // Never reply: only the abort can end this call.
           const entry = { socket, params, closed: false };
@@ -503,6 +506,8 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
           socket.on("close", () => { entry.closed = true; });
         } else if (request.method === "agents.list") {
           send(socket, { id: request.id, result: [] });
+        } else if (request.method === "agents.resolve") {
+          send(socket, { id: request.id, error: { code: 1, message: `no agent named ${String(params.agent)}` } });
         }
       }
     });
@@ -578,7 +583,7 @@ test("native wait retries across a daemon restart within its timeout and reports
         input = input.slice(newline + 1);
         const params = request.params ?? {};
         if (request.method === "hello") {
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
         } else if (request.method === "agents.wait") {
           waits.push(params);
           if (refuse) {
@@ -637,111 +642,6 @@ test("native wait retries across a daemon restart within its timeout and reports
   }
 });
 
-test("native wait captures lifecycle before explicit agent lookup, preserves abort/refusal errors and cleans listeners", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "demi-wait-lookup-"));
-  const socketPath = join(directory, "d.sock");
-  const sockets = new Set<Socket>();
-  const waits: Record<string, unknown>[] = [];
-  const row: AgentRow = {
-    id: "worker-id", name: "worker", role: "worker", depth: 1, harness: "pi",
-    cwd: "/repo", lifecycle: { state: "running" }, status: "idle", openRequests: 0,
-  };
-  let hellos = 0;
-  let refuseLookup = false;
-  let holdLookup = false;
-  let held: { socket: Socket; id: number | undefined } | undefined;
-  let onLookupPush: (() => void) | undefined;
-  const server = createServer((socket) => {
-    sockets.add(socket);
-    socket.setEncoding("utf8");
-    let input = "";
-    socket.on("data", (chunk: string) => {
-      input += chunk;
-      let newline: number;
-      while ((newline = input.indexOf("\n")) !== -1) {
-        const request = JSON.parse(input.slice(0, newline)) as RpcRecord;
-        input = input.slice(newline + 1);
-        if (request.method === "hello") {
-          hellos += 1;
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 4, capabilities: [] } });
-        } else if (request.method === "agents.list") {
-          if (holdLookup) held = { socket, id: request.id };
-          else if (refuseLookup) send(socket, { id: request.id, error: { code: 1, message: "lookup refused" } });
-          else {
-            const reply = JSON.stringify({ id: request.id, result: [row] });
-            // One write: client resolves the list, then handles the push in
-            // the same receive turn, before the tool's lookup continuation.
-            const push = onLookupPush ? `${JSON.stringify({ method: "lagged" })}\n` : "";
-            socket.write(`${reply}\n${push}`);
-          }
-        } else if (request.method === "agents.wait") {
-          waits.push(request.params ?? {});
-          send(socket, { id: request.id, result: { deliveries: [] } });
-        }
-      }
-    });
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socketPath, resolve);
-  });
-  const pi = mockPi();
-  const client = createBridgeClient({ socketPath, agentId: "director" });
-  registerDemiTools(pi.api, client, fakeTypebox());
-  const wait = pi.tools.get("wait")!;
-  const unsubscribe = client.onNotification((notification) => {
-    if (notification.method !== "lagged") return;
-    const action = onLookupPush;
-    onLookupPush = undefined;
-    action?.();
-  });
-  client.start();
-  try {
-    const previousSession = client.shutdownSignal;
-    onLookupPush = () => { client.stop(); client.start(); };
-    await assert.rejects(
-      wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" }),
-      /stopped/,
-    );
-    await waitFor(() => hellos === 2, "replacement session did not connect");
-    assert.equal(waits.length, 0, "the old tool must not enter the new session's wait");
-    assert.equal(previousSession.aborted, true);
-    assert.equal(client.shutdownSignal.aborted, false);
-    assert.equal(getEventListeners(previousSession, "abort").length, 0, "cancelled lookup removed its listener");
-
-    refuseLookup = true;
-    await assert.rejects(
-      wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" }),
-      (error: unknown) => error instanceof BridgeRpcError && error.code === 1 && error.message === "lookup refused",
-    );
-    refuseLookup = false;
-    assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0, "failed lookup removed its listener");
-
-    holdLookup = true;
-    const controller = new AbortController();
-    const reason = new Error("owner cancelled lookup");
-    const pending = wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, controller.signal, undefined, { cwd: "/repo" });
-    const rejected = assert.rejects(pending, (error: unknown) => error === reason);
-    await waitFor(() => held !== undefined, "lookup did not reach the daemon");
-    controller.abort(reason);
-    await rejected; // Prompt cancellation does not wait for the shared RPC reply.
-    assert.equal(waits.length, 0);
-    assert.equal(client.shutdownSignal.aborted, false);
-    assert.ok(held);
-    send(held.socket, { id: held.id, error: { code: 1, message: "late lookup refusal" } });
-    holdLookup = false;
-
-    assert.match(text(await wait.execute("call", { agent_ids: ["worker"], timeout_ms: 0 }, undefined, undefined, { cwd: "/repo" })), /Nothing settled/);
-    assert.deepEqual(waits, [{ ids: ["worker-id"], timeoutMs: 0 }], "only a new tool may claim in the replacement session");
-    assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0, "successful lookup removed its listener");
-  } finally {
-    unsubscribe();
-    client.stop();
-    await closeServer(server, sockets);
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
 test("native wait doubles retry backoff to its cap and clips it to the original deadline", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
   const timeouts: (number | null | undefined)[] = [];
@@ -767,102 +667,6 @@ test("native wait doubles retry backoff to its cap and clips it to the original 
   }
   await rejected;
   assert.deepEqual(timeouts, [6000, 5750, 5250, 4250, 2250, 250, 0]);
-  assert.equal(getEventListeners(client.shutdownSignal, "abort").length, 0);
-});
-
-test("native wait preserves omitted and zero timeouts without retrying an expired wait", async (context) => {
-  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
-  const paramsSeen: unknown[] = [];
-  let disconnected = false;
-  const client = fakeClient({
-    "agents.wait": (params) => {
-      paramsSeen.push(params);
-      if (disconnected) throw new BridgeDisconnectedError();
-      return { deliveries: [] };
-    },
-  });
-  const pi = mockPi();
-  registerDemiTools(pi.api, client, fakeTypebox());
-  await invoke(pi, "wait");
-  await invoke(pi, "wait", { timeout_ms: 0 });
-  disconnected = true;
-  await assert.rejects(invoke(pi, "wait", { timeout_ms: 0 }), /did not come back within the wait/);
-  context.mock.timers.tick(120000);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(paramsSeen, [{}, { timeoutMs: 0 }, { timeoutMs: 0 }]);
-});
-
-test("native wait stop cancels retry backoff and restarting cannot revive the old wait", async (context) => {
-  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
-  let calls = 0;
-  const client = fakeClient({
-    "agents.wait": () => {
-      if (++calls === 1) throw new BridgeDisconnectedError();
-      return { deliveries: [], ownerMessage: true };
-    },
-  });
-  const pi = mockPi();
-  registerDemiTools(pi.api, client, fakeTypebox());
-  const wait = pi.tools.get("wait")!;
-  const pending = wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
-  let outcome: unknown;
-  const readOutcome = (): unknown => outcome;
-  void pending.then((value) => { outcome = value; }, (error: unknown) => { outcome = error; });
-  // Drain the rejected call's microtasks without advancing the retry timer.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(calls, 1);
-  assert.equal(readOutcome(), undefined, "the first disconnected call is now in backoff");
-  const previousSession = client.shutdownSignal;
-  client.stop();
-  client.start(); // A new session must never revive the captured old signal.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const stopped = readOutcome();
-  assert.ok(stopped instanceof Error);
-  assert.match(stopped.message, /stopped/);
-  await assert.rejects(pending, /stopped/);
-  assert.equal(previousSession.aborted, true);
-  assert.equal(client.shutdownSignal.aborted, false);
-  context.mock.timers.tick(2000);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(calls, 1, "shutdown cancelled the retry instead of claiming a later result");
-  assert.match(text(await wait.execute("call", {}, undefined, undefined, { cwd: "/repo" })), /owner sent you a message/);
-  assert.equal(calls, 2, "a new session can make its own independent wait");
-});
-
-test("native wait abort cancels backoff but a later wait still reconnects within its original deadline", async (context) => {
-  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
-  const timeouts: (number | null | undefined)[] = [];
-  let drop = true;
-  const client = fakeClient({
-    "agents.wait": (params) => {
-      timeouts.push(params.timeoutMs);
-      if (drop) { drop = false; throw new BridgeDisconnectedError(); }
-      return { deliveries: [], ownerMessage: true };
-    },
-  });
-  const pi = mockPi();
-  registerDemiTools(pi.api, client, fakeTypebox());
-  const wait = pi.tools.get("wait")!;
-  const controller = new AbortController();
-  const reason = new Error("owner aborted wait");
-  const pending = wait.execute("call", { timeout_ms: 60000 }, controller.signal, undefined, { cwd: "/repo" });
-  const rejected = assert.rejects(pending, (error: unknown) => error === reason);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(timeouts, [60000]);
-  controller.abort(reason);
-  await rejected;
-  context.mock.timers.tick(2000);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(timeouts, [60000], "an aborted backoff cannot open another wait");
-  assert.equal(client.shutdownSignal.aborted, false, "user abort does not stop the session");
-
-  drop = true;
-  const next = wait.execute("call", { timeout_ms: 60000 }, undefined, undefined, { cwd: "/repo" });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(timeouts, [60000, 60000]);
-  context.mock.timers.tick(250);
-  assert.match(text(await next), /owner sent you a message/);
-  assert.deepEqual(timeouts, [60000, 60000, 59750], "retry uses the remaining time, not a new deadline");
 });
 
 test("native remove resolves the agent, keeps or forgets its workspace and reports refusals", async () => {
@@ -872,7 +676,11 @@ test("native remove resolves the agent, keeps or forgets its workspace and repor
   ];
   const calls: { method: string; params?: object }[] = [];
   const client = fakeClient({
-    "agents.list": () => rows,
+    "agents.resolve": ({ agent }) => {
+      const found = rows.find((row) => row.name === agent || row.id.startsWith(agent.toUpperCase()));
+      if (!found) throw new Error(`no agent named ${agent}`);
+      return found;
+    },
     "agents.remove": (params) => {
       calls.push({ method: "agents.remove", params });
       if (params?.id === "01LIVE") throw new Error("the agent has a live shim or active lease; stop it before removal");

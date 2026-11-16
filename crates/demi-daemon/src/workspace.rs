@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use demi_protocol::agent::Diffstat;
+use demi_protocol::workspace::KeptEdits;
 
 #[derive(Debug)]
 pub enum Error {
@@ -82,35 +83,15 @@ impl Error {
     }
 }
 
-/// Unsaved edits a stale update kept in a separate commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Kept {
-    /// Short commit id (not a change id, which may be divergent).
-    pub commit: String,
-    /// Files the agent changed after its last snapshot.
-    pub paths: Vec<String>,
-}
-
-impl From<Kept> for demi_protocol::workspace::KeptEdits {
-    fn from(k: Kept) -> Self {
-        demi_protocol::workspace::KeptEdits {
-            commit: k.commit,
-            files: k.paths,
-        }
-    }
-}
-
-impl Kept {
-    /// The command, run in the workspace, that brings back exactly the
-    /// unsaved files: `jj restore --from <commit> --into @ <paths>`.
-    pub fn restore_command(&self) -> String {
-        let paths: Vec<String> = self.paths.iter().map(|p| fileset_arg(p)).collect();
-        format!(
-            "jj restore --from {} --into @ {}",
-            self.commit,
-            paths.join(" ")
-        )
-    }
+/// The command, run in the workspace, that brings back exactly the unsaved
+/// files of `kept`: `jj restore --from <commit> --into @ <paths>`.
+pub fn restore_command(kept: &KeptEdits) -> String {
+    let paths: Vec<String> = kept.files.iter().map(|p| fileset_arg(p)).collect();
+    format!(
+        "jj restore --from {} --into @ {}",
+        kept.commit,
+        paths.join(" ")
+    )
 }
 
 /// A repo-relative path as a shell-safe jj fileset argument.
@@ -146,7 +127,7 @@ const FIXED_ARGS: [&str; 4] = [
 ];
 
 /// The default base: the target repo's trunk.
-pub const DEFAULT_BASE: &str = "trunk()";
+pub(crate) const DEFAULT_BASE: &str = "trunk()";
 
 /// The parent of the current workspace's working-copy commit.
 pub(crate) const PARENT_REVSET: &str = "@-";
@@ -233,7 +214,7 @@ impl Jj {
     /// Canonical owning root, shared by all workspaces of a repository.
     /// jj root names the current workspace; .jj/repo is either the owning
     /// repository directory or a pointer relative to .jj (jj 0.46).
-    pub fn canonical_repo_root(&self, dir: &Path) -> Result<PathBuf> {
+    pub(crate) fn canonical_repo_root(&self, dir: &Path) -> Result<PathBuf> {
         let root = self.repo_root(dir)?;
         let store = root.join(".jj/repo");
         let store = if store.is_file() {
@@ -274,8 +255,6 @@ impl Jj {
         }
     }
 
-    /// Creates the workspace at `plan.path`. Colocated repos (a `.git` at the
-    /// root) also get a git worktree, for tools that expect one.
     /// Creates in the same repository but from a chosen existing workspace.
     /// Nested dispatch uses the parent's workspace so jj never advances the
     /// owner's checkout while creating the child.
@@ -320,7 +299,11 @@ impl Jj {
     }
 
     /// Snapshot the working copy and return its diff with line counts.
-    pub fn diff_with_stat(&self, path: &Path, base_commit: &str) -> Result<(String, Diffstat)> {
+    pub(crate) fn diff_with_stat(
+        &self,
+        path: &Path,
+        base_commit: &str,
+    ) -> Result<(String, Diffstat)> {
         let diff = self.diff(path, base_commit)?;
         let stat = count(&diff);
         Ok((diff, stat))
@@ -366,7 +349,12 @@ impl Jj {
     /// working copy) whose change id is the old working-copy commit's, read
     /// at the stale operation; its unsaved files are its diff from that old
     /// commit. Returns `None` when nothing unsaved was kept.
-    pub fn update_stale(&self, path: &Path, name: &str, stale_op: &str) -> Result<Option<Kept>> {
+    pub fn update_stale(
+        &self,
+        path: &Path,
+        name: &str,
+        stale_op: &str,
+    ) -> Result<Option<KeptEdits>> {
         let wc = format!("{name}@");
         let old = if stale_op.is_empty() {
             None
@@ -432,9 +420,9 @@ impl Jj {
         if paths.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Kept {
+        Ok(Some(KeptEdits {
             commit: commit.chars().take(12).collect(),
-            paths,
+            files: paths,
         }))
     }
 
@@ -469,7 +457,7 @@ impl Jj {
         plan: &Plan,
         owned: bool,
         delete_dir: bool,
-    ) -> Result<Option<Kept>> {
+    ) -> Result<Option<KeptEdits>> {
         if delete_dir {
             check_owned(workspaces_root, plan, owned)?;
         }
@@ -581,7 +569,7 @@ pub fn remove_dir(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()
 
 /// A workspace's cache directory, `<cache root>/<workspace id>`, or `None`
 /// when the id is not one plain path component.
-pub fn cache_dir(cache_root: &Path, workspace_id: &str) -> Option<PathBuf> {
+pub(crate) fn cache_dir(cache_root: &Path, workspace_id: &str) -> Option<PathBuf> {
     let mut components = Path::new(workspace_id).components();
     match (components.next(), components.next()) {
         (Some(std::path::Component::Normal(name)), None) if name == workspace_id => {
@@ -596,7 +584,7 @@ pub fn cache_dir(cache_root: &Path, workspace_id: &str) -> Option<PathBuf> {
 /// Tools leave read-only directories in caches (Go's module cache is
 /// `0555`), so a refused delete makes the cache's own directories
 /// owner-writable and tries once more. An I/O error names the path.
-pub fn remove_cache_dir(cache_root: &Path, workspace_id: &str, owned: bool) -> Result<()> {
+pub(crate) fn remove_cache_dir(cache_root: &Path, workspace_id: &str, owned: bool) -> Result<()> {
     let Some(dir) = cache_dir(cache_root, workspace_id).filter(|_| owned) else {
         return Err(Error::NotOwned(cache_root.join(workspace_id)));
     };
@@ -652,7 +640,7 @@ fn fnv1a(bytes: &[u8]) -> u32 {
 }
 
 /// `<repo name>-<hash of its path>`, so repos with the same name don't collide.
-pub fn repo_slug(repo: &Path) -> String {
+pub(crate) fn repo_slug(repo: &Path) -> String {
     let name: String = repo
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -685,7 +673,7 @@ const NAME_SLUG_MAX: usize = 32;
 
 /// An agent name as a jj workspace name part: lowercase `[a-z0-9-]`, other
 /// runs collapsed to one `-`, trimmed, at most 32 characters.
-pub fn name_slug(name: &str) -> String {
+pub(crate) fn name_slug(name: &str) -> String {
     let mut slug = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
         if c.is_ascii_lowercase() || c.is_ascii_digit() {
@@ -878,12 +866,12 @@ mod tests {
         };
         assert!(e.is_stale());
         assert_eq!(e.stale_op().as_deref(), Some("8735ce837c8c"));
-        let kept = Kept {
+        let kept = KeptEdits {
             commit: "3174e3ba91c4".into(),
-            paths: vec!["src/a.rs".into(), "my file's \"x\".txt".into(), "-n".into()],
+            files: vec!["src/a.rs".into(), "my file's \"x\".txt".into(), "-n".into()],
         };
         assert_eq!(
-            kept.restore_command(),
+            restore_command(&kept),
             r#"jj restore --from 3174e3ba91c4 --into @ src/a.rs 'root-file:"my file'\''s \"x\".txt"' 'root-file:"-n"'"#
         );
     }

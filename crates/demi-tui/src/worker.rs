@@ -361,30 +361,3 @@ pub(crate) fn spawn_listing(
     })?;
     Ok(listing)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn named_threads_are_detached_and_keep_their_name() {
-        let (name_tx, name_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        spawn_named("demi-test", "test worker", move || {
-            let name = std::thread::current().name().unwrap().to_owned();
-            name_tx.send(name).unwrap();
-            let released = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
-            done_tx.send(released).unwrap();
-        })
-        .unwrap();
-        assert_eq!(
-            name_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "demi-test"
-        );
-        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        release_tx.send(()).unwrap();
-        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-    }
-}

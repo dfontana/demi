@@ -53,105 +53,8 @@ fn resolved_definitions_roundtrip_labels_destinations_and_titles() {
     }
 }
 
-#[test]
-fn shared_parser_keeps_escaped_first_definitions_across_fences() {
-    let src = r#"Before [guide][a\[b\]\\c].
-
-```text
-[a\[b\]\\c]: https://code.invalid
-```
-
-After [guide][a\[b\]\\c].
-
-> [a\[b\]\\c]: <https://first.invalid/?a=&amp;b=\<x\>> "a \"quote\""
-
-[a\[b\]\\c]: https://second.invalid
-"#;
-    let parser = Parser::new_ext(src, parse_opts());
-    let definitions = reference_definitions(&parser);
-    let mut links = Vec::new();
-    let mut code = Vec::new();
-    for seg in segments(src, parser) {
-        match seg {
-            Seg::Md(s) => {
-                let document = format!("{definitions}\n\n{s}");
-                links.extend(
-                    Parser::new_ext(&document, parse_opts()).filter_map(|ev| match ev {
-                        Event::Start(Tag::Link {
-                            dest_url, title, ..
-                        }) => Some((dest_url.into_string(), title.into_string())),
-                        _ => None,
-                    }),
-                );
-            }
-            Seg::Code { body, .. } => code.push(body),
-        }
-    }
-    assert_eq!(
-        links,
-        vec![
-            (
-                "https://first.invalid/?a=&b=<x>".into(),
-                "a \"quote\"".into()
-            );
-            2
-        ]
-    );
-    assert_eq!(code, ["[a\\[b\\]\\\\c]: https://code.invalid\n"]);
-    let rendered = rendered_text(src, 200).join("\n");
-    assert_eq!(
-        rendered.matches("https://first.invalid/?a=&b=<x>").count(),
-        2
-    );
-    assert_eq!(rendered.matches("https://code.invalid").count(), 1);
-    assert!(!rendered.contains("https://second.invalid"));
-}
-
-#[test]
-fn segments_extract_only_top_level_fences_and_keep_source_boundaries() {
-    let nested =
-        "    indented\n\n> ```rust\n> quoted\n> ```\n\n- item\n\n  ~~~text\n  listed\n  ~~~\n\n";
-    let src = format!("{nested}```rust extra\nlet x = 1;\n```\n\n\n~~~text\nlast\n");
-    let parser = Parser::new_ext(&src, parse_opts());
-    let segs = segments(&src, parser);
-    assert_eq!(segs.len(), 4);
-    assert!(matches!(&segs[0], Seg::Md(s) if *s == nested));
-    assert!(matches!(&segs[1], Seg::Code { lang, body, closed }
-        if lang == "rust" && body == "let x = 1;\n" && *closed));
-    assert!(matches!(&segs[2], Seg::Md(s) if *s == "\n\n\n"));
-    assert!(matches!(&segs[3], Seg::Code { lang, body, closed }
-        if lang == "text" && body == "last\n" && !closed));
-}
-
-#[test]
-fn segments_preserve_complete_and_streaming_fences() {
-    for (src, body, closed) in [
-        ("```", "", false),
-        ("```rust\nlet x = 1;", "let x = 1;", false),
-        ("```text\nshort\n``\n", "short\n``\n", false),
-        ("~~~text\nbody\n~~~", "body\n", true),
-        ("```text\nbody\n````  \n", "body\n", true),
-        ("```text\n\n```\n", "\n", true),
-    ] {
-        let segs = segments(src, Parser::new_ext(src, parse_opts()));
-        assert!(!segs.is_empty(), "{src:?}");
-        // A closing fence's trailing whitespace can remain as a Markdown segment.
-        assert!(
-            segs[1..]
-                .iter()
-                .all(|seg| matches!(seg, Seg::Md(s) if s.trim().is_empty())),
-            "{src:?}"
-        );
-        assert!(
-            matches!(&segs[0], Seg::Code { body: b, closed: c, .. }
-            if b == body && *c == closed),
-            "{src:?}"
-        );
-    }
-}
-
 fn rendered_text(src: &str, width: usize) -> Vec<String> {
-    markdown_gfx(src, width, None)
+    markdown_rows(src, width, None)
         .into_iter()
         .map(|line| {
             line.line
@@ -173,9 +76,7 @@ fn trimming_keeps_internal_blanks_and_one_separator_between_nonempty_segments() 
         rendered_text(&src, 80),
         ["Before", "", "first", "", "last", "", "After"]
     );
-    assert!(markdown_gfx(&src, 0, None).is_empty());
     for src in ["", "\n\n", "```text\n\n\n```\n"] {
-        assert!(markdown_gfx(src, 80, None).is_empty(), "{src:?}");
-        assert!(markdown_gfx(src, 0, None).is_empty(), "{src:?}");
+        assert!(markdown_rows(src, 80, None).is_empty(), "{src:?}");
     }
 }

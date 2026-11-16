@@ -7,59 +7,54 @@
 //! are idempotent and side actions (stats requests, closing stdin) only
 //! happen for records past the persisted `last_seq`.
 
+#[cfg(test)]
+mod connected_actor;
 mod control;
 mod idle_park;
 mod launch;
 mod lease;
 mod log;
+#[cfg(test)]
+mod refusal_tests;
 mod ring;
 mod send;
 #[cfg(test)]
-#[path = "agent_send_tests.rs"]
 mod send_tests;
 mod stale;
 mod stop;
 
 use control::PendingControl;
-#[cfg(test)]
-use control::fail_control;
 pub use ring::Ring;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::admission::{LaunchIntent, Prompt};
-use crate::attach::{self, Lease};
+use crate::admission::LaunchIntent;
+use crate::attach::Lease;
 use crate::history::Live;
-use demi_adapters::command::AgentCommand;
-use demi_adapters::driver::{ControlResponse, Driver, Idle, Output};
-use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason, WorkspaceReq};
-use demi_protocol::attach::{AttachResult, AttachStatus, ExitReceipt, LeaseState};
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Driver;
+use demi_protocol::agent::{AutoPark, Lifecycle, RunStatus};
+use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::control::{
-    AgentCommand as CommandInfo, AgentControl, AgentControlResult, CommandAction, CommandSource,
-    CompactResult, ConfigureResult, ModelInfo, ModelsResult,
+    AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
-use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
-use demi_protocol::ids::{AgentId, Cursor, Timestamp, WorkspaceId};
+use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
 use demi_shim::ShimRequest;
-use nix::sys::signal::Signal;
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::daemon::{Daemon, RESUME_MESSAGE};
-use crate::registry::{AgentRecord, Reported, WorkspaceRecord, WorkspaceState};
-use crate::shim::{self, Dir, Record, ShimConn, ShimMsg};
-use crate::util::{Result, canonicalize_or_keep, ctx, now};
-use crate::workspace;
+use crate::daemon::Daemon;
+use crate::registry::{AgentRecord, StopIntent};
+use crate::shim::{ShimConn, ShimMsg};
+use crate::util::{Result, now};
 
 /// How long a park waits for the turn to settle before closing stdin anyway.
 const PARK_GRACE: Duration = Duration::from_secs(10);
@@ -89,39 +84,39 @@ const AGENT_NOT_RUNNING: &str = "the agent is not running";
 const AGENT_STOPPING: &str = "the agent is stopping";
 const SHIM_CONNECTION_FAILED: &str = "the shim connection failed";
 const DELIVERY_ACK_REFUSAL: &str = "harness cannot acknowledge deliveries";
+const ATTACH_LEASE_REFUSAL: &str = "attach lease owns the session";
 const DIRECTOR_ATTACH_REFUSAL: &str =
     "director has an active attach lease; return it to Demi before replacing its session";
-
-fn delivery_response_id(
-    response_ids: &[String],
-    send_id: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    if let [response_id] = response_ids {
-        Some(response_id.clone())
-    } else {
-        send_id()
-    }
-}
 
 #[derive(Debug)]
 pub(crate) enum AttachReleaseError {
     NoActiveLease,
     TooLate,
-    SessionLocked(String),
-    ZmxSessionLive(String),
-    Other(String),
+    /// A harness holds the session lock; `agent` names the agent to attach.
+    SessionLocked {
+        agent: String,
+    },
+    ZmxSessionLive {
+        session: String,
+    },
+    LeaseLost,
 }
 
-impl AttachReleaseError {
-    pub(crate) fn into_message(self) -> String {
+impl std::fmt::Display for AttachReleaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoActiveLease => "no active attach lease".into(),
+            Self::NoActiveLease => f.write_str("no active attach lease"),
             Self::TooLate => {
-                "too late to cancel: the turn settled and the handoff is under way".into()
+                f.write_str("too late to cancel: the turn settled and the handoff is under way")
             }
-            Self::SessionLocked(message) | Self::ZmxSessionLive(message) | Self::Other(message) => {
-                message
+            Self::SessionLocked { agent } => write!(
+                f,
+                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
+            ),
+            Self::ZmxSessionLive { session } => {
+                write!(f, "zmx session {session} is live; attach and quit Pi first")
             }
+            Self::LeaseLost => f.write_str("lease lost"),
         }
     }
 }
@@ -186,7 +181,7 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<RemoveResult>>,
     },
     Commands {
-        reply: oneshot::Sender<Result<Vec<CommandInfo>>>,
+        reply: oneshot::Sender<Result<Vec<AgentCommand>>>,
     },
     Compact {
         instructions: Option<String>,
@@ -206,10 +201,6 @@ pub enum Cmd {
     },
 }
 
-#[cfg(test)]
-#[path = "agent_push_tests.rs"]
-mod push_tests;
-
 impl Cmd {
     /// Consume only commands answered by the active lease gate. Bypasses
     /// retain their sender and payload for ordinary command handling.
@@ -217,13 +208,13 @@ impl Cmd {
         self,
         lease: Option<&Lease>,
         attach_closed: bool,
-        builtin_commands: impl FnOnce() -> Vec<CommandInfo>,
+        builtin_commands: impl FnOnce() -> Vec<AgentCommand>,
     ) -> Option<Self> {
         let Some(lease) = lease.filter(|lease| lease.active()) else {
             return Some(self);
         };
         let during_wait = !attach_closed && lease.status.state == LeaseState::Releasing;
-        let error = "attach lease owns the session";
+        let error = ATTACH_LEASE_REFUSAL;
         match self {
             c @ (Self::Admitted(_)
             | Self::AttachBegin { .. }
@@ -259,36 +250,6 @@ pub enum Boot {
     Restore { live: bool },
 }
 
-#[cfg(test)]
-mod delivery_response_id_tests {
-    use super::*;
-
-    #[test]
-    fn singleton_encoded_id_is_preferred_over_legacy_driver_id() {
-        let encoded = ["prompt-response".to_owned()];
-        let selected = delivery_response_id(&encoded, || Some("legacy-response".into()));
-        assert_eq!(selected.as_deref(), Some("prompt-response"));
-    }
-
-    #[test]
-    fn absent_or_ambiguous_encoded_ids_fall_back_to_legacy_driver() {
-        let cases = [vec![], vec!["first".to_owned(), "second".to_owned()]];
-        for encoded in &cases {
-            let selected = delivery_response_id(encoded, || Some("legacy-response".into()));
-            assert_eq!(selected.as_deref(), Some("legacy-response"));
-        }
-    }
-
-    #[test]
-    fn absent_or_ambiguous_ids_keep_the_legacy_refusal_when_unacknowledgeable() {
-        let cases = [vec![], vec!["first".to_owned(), "second".to_owned()]];
-        for encoded in &cases {
-            let result = delivery_response_id(encoded, || None).ok_or(DELIVERY_ACK_REFUSAL);
-            assert_eq!(result, Err("harness cannot acknowledge deliveries"));
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Handle {
     pub tx: mpsc::UnboundedSender<Cmd>,
@@ -310,46 +271,18 @@ impl Handle {
 pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let ring = Arc::new(Mutex::new(Ring::default()));
-    let notification_busy = Arc::new(AtomicBool::new(true));
-    let notification_restored = Arc::new(AtomicBool::new(matches!(&boot, Boot::Launch(_))));
-    let actor = Actor {
-        notification_busy: notification_busy.clone(),
-        notification_restored: notification_restored.clone(),
-        notification_prompts: HashSet::new(),
-        d,
-        id,
-        launch: 0,
-        codec: None,
-        conn: None,
-        transcript: Transcript::default(),
-        cursor: None,
-        last_seq: 0,
-        last_at: None,
-        replay_until: 0,
-        ring: ring.clone(),
-        status: RunStatus::Starting,
-        stopping: None,
-        receipts: Receipts::default(),
-        want_stats: false,
-        stats_at: None,
-        tick_for: None,
-        attach: AttachState::default(),
-        awaiting_input: false,
-        checking_idle: false,
-        probe_state: false,
-        idle_since: None,
-        removed: false,
-        want_diffstat: false,
-        stale_note: None,
-        commands: None,
-    };
-    tokio::spawn(actor.run(rx, boot));
-    Handle {
+    let actor = Actor::new(d, id, ring.clone());
+    actor
+        .notification_restored
+        .store(matches!(&boot, Boot::Launch(_)), Ordering::Relaxed);
+    let handle = Handle {
         tx,
         ring,
-        notification_busy,
-        notification_restored,
-    }
+        notification_busy: actor.notification_busy.clone(),
+        notification_restored: actor.notification_restored.clone(),
+    };
+    tokio::spawn(actor.run(rx, boot));
+    handle
 }
 
 /// A queue clear in flight: its caller, and whether other agents' messages
@@ -377,9 +310,12 @@ struct Stopping {
 
 impl Stopping {
     fn terminal_lifecycle(&self) -> Lifecycle {
-        self.terminal_lifecycle.clone().unwrap_or(match self.mode {
-            StopMode::Park => Lifecycle::Parked { auto: None },
-            StopMode::Kill => Lifecycle::Stopped(StopReason::User),
+        self.terminal_lifecycle.clone().unwrap_or_else(|| {
+            StopIntent {
+                mode: self.mode,
+                auto_park: None,
+            }
+            .terminal_lifecycle()
         })
     }
 }
@@ -389,10 +325,10 @@ impl Stopping {
 /// failure must not be collapsed into one blanket reset.
 #[derive(Default)]
 struct Receipts {
-    delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
+    delivery: HashMap<String, oneshot::Sender<Result<()>>>,
     /// A successful shim write is the answer receipt; persist the state only
     /// when that correlated write is accepted.
-    answer_receipts: HashMap<String, AnswerReceipt>,
+    answers: HashMap<String, AnswerReceipt>,
     /// One entry per shim request awaiting its reply, in order: the native
     /// id for an answer's write, so a refused write un-answers it.
     pending: VecDeque<Option<String>>,
@@ -401,20 +337,30 @@ struct Receipts {
     clearing: VecDeque<Clearing>,
     /// RPC ids awaiting one of the control/prompt replies. Kept out of the
     /// persisted event stream; after a daemon restart no caller is waiting.
-    pending_controls: HashMap<String, PendingControl>,
+    controls: HashMap<String, PendingControl>,
 }
 
 impl Receipts {
-    /// Reset process-owned waiters once the harness is gone. Shim reply tags
-    /// and controls stay live until their separate caller-owned cleanup phase
-    /// (a normal exit still writes AckExit after this reset).
-    fn reset(&mut self) {
-        self.delivery_receipts.clear();
-        for (_, receipt) in self.answer_receipts.drain() {
-            let _ = receipt
-                .reply
-                .send(Err("agent exited before answer receipt".into()));
+    /// Any shim reply, delivery, answer or control still awaits its receipt.
+    fn outstanding(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.delivery.is_empty()
+            || !self.answers.is_empty()
+            || !self.controls.is_empty()
+    }
+
+    fn fail_answers(&mut self, reason: &str) {
+        for (_, receipt) in self.answers.drain() {
+            let _ = receipt.reply.send(Err(reason.into()));
         }
+    }
+
+    /// Release the waiters the harness process owned once it has exited.
+    /// Shim reply tags and controls stay live until their separate
+    /// caller-owned cleanup (a normal exit still writes AckExit after this).
+    fn release_on_exit(&mut self) {
+        self.delivery.clear();
+        self.fail_answers("agent exited before answer receipt");
         for r in self.clearing.drain(..).filter_map(|c| c.reply) {
             let _ = r.send(Ok(Vec::new()));
         }
@@ -426,8 +372,8 @@ impl Receipts {
 #[derive(Default)]
 struct AttachState {
     lease: Option<Lease>,
-    attach_replies: Vec<oneshot::Sender<Result<AttachResult>>>,
-    attach_closed: bool,
+    replies: Vec<oneshot::Sender<Result<AttachResult>>>,
+    closed: bool,
     awaiting_hydrate: bool,
 }
 
@@ -474,412 +420,57 @@ struct Actor {
     stale_note: Option<String>,
     /// Refreshed from Pi while a launch is live; used to refuse extension
     /// commands which require Pi's own interactive screen.
-    commands: Option<Vec<CommandInfo>>,
+    commands: Option<Vec<AgentCommand>>,
+}
+
+/// Answer a caller who may not be waiting (a park the daemon started
+/// itself has no reply); one who went away is ignored.
+fn answer<T>(reply: Option<oneshot::Sender<Result<T>>>, result: Result<T>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(result);
+    }
+}
+
+impl Actor {
+    /// An actor before its first launch or restore.
+    fn new(d: Arc<Daemon>, id: AgentId, ring: Arc<Mutex<Ring>>) -> Self {
+        Self {
+            notification_busy: Arc::new(AtomicBool::new(true)),
+            notification_restored: Arc::new(AtomicBool::new(false)),
+            notification_prompts: HashSet::new(),
+            receipts: Receipts::default(),
+            attach: AttachState::default(),
+            d,
+            id,
+            launch: 0,
+            codec: None,
+            conn: None,
+            transcript: Transcript::default(),
+            cursor: None,
+            last_seq: 0,
+            last_at: None,
+            replay_until: 0,
+            ring,
+            status: RunStatus::Starting,
+            stopping: None,
+            want_stats: false,
+            stats_at: None,
+            tick_for: None,
+            awaiting_input: false,
+            checking_idle: false,
+            probe_state: false,
+            idle_since: None,
+            removed: false,
+            want_diffstat: false,
+            stale_note: None,
+            commands: None,
+        }
+    }
 }
 
 fn reply_error<T>(reply: oneshot::Sender<Result<T>>, error: impl Into<String>) {
     // The caller may have gone away; refusal must still consume the sender.
     let _ = reply.send(Err(error.into()));
-}
-
-#[cfg(test)]
-mod refusal_tests {
-    use super::*;
-    use demi_protocol::acp::{CreateElicitationResponse, ElicitationAction};
-    use demi_protocol::ids::RequestId;
-    use tokio::sync::oneshot::error::TryRecvError;
-
-    const LEASE_ERROR: &str = "attach lease owns the session";
-    const DIRECTOR_ERROR: &str =
-        "director has an active attach lease; return it to Demi before replacing its session";
-
-    fn lease(state: LeaseState) -> Lease {
-        Lease {
-            status: AttachStatus {
-                lease_id: "lease".into(),
-                state,
-                zmx_session: "test-zmx".into(),
-                started_at: Timestamp(0),
-                notice: None,
-            },
-            exit: "unused".into(),
-            force: false,
-            since: None,
-        }
-    }
-
-    fn leases() -> Vec<Option<Lease>> {
-        vec![
-            None,
-            Some(lease(LeaseState::Releasing)),
-            Some(lease(LeaseState::Attached)),
-            Some(lease(LeaseState::Resuming)),
-            Some(lease(LeaseState::Completed)),
-            Some(lease(LeaseState::Failed)),
-        ]
-    }
-
-    fn no_commands() -> Vec<CommandInfo> {
-        panic!("builtin commands must only be requested for Commands under an active lease")
-    }
-
-    fn assert_error<T>(rx: &mut oneshot::Receiver<Result<T>>, expected: &str) {
-        match rx.try_recv() {
-            Ok(Err(error)) => assert_eq!(error, expected),
-            _ => panic!("expected a refusal reply, not success or a dropped sender"),
-        }
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
-    }
-
-    fn assert_preserved<T>(command: Option<Cmd>, rx: &mut oneshot::Receiver<T>) {
-        let command = command.expect("command must bypass refusal");
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        drop(command);
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
-    }
-
-    fn check_pending<T>(build: impl Fn(oneshot::Sender<Result<T>>) -> PendingControl) {
-        let (tx, mut rx) = oneshot::channel();
-        fail_control(build(tx), "owned control failure".to_owned());
-        assert_error(&mut rx, "owned control failure");
-        let (tx, rx) = oneshot::channel();
-        drop(rx);
-        fail_control(build(tx), "caller gone".into());
-    }
-
-    macro_rules! pending_test {
-        ($name:ident, $reply:ident, $pending:expr) => {
-            #[test]
-            fn $name() {
-                check_pending(|$reply| $pending);
-            }
-        };
-    }
-
-    pending_test!(
-        pending_prompt,
-        reply,
-        PendingControl::Prompt {
-            reply: Some(reply),
-            disposition: Disposition::Sent,
-        }
-    );
-    pending_test!(pending_commands, reply, PendingControl::Commands(reply));
-    pending_test!(
-        pending_send_preflight,
-        reply,
-        PendingControl::SendPreflight {
-            text: "prompt".into(),
-            mode: SendMode::FollowUp,
-            origin: Origin::Demi,
-            disposition: Disposition::Queued,
-            reply: Some(reply),
-        }
-    );
-    pending_test!(pending_compact, reply, PendingControl::Compact(reply));
-    pending_test!(
-        pending_models,
-        reply,
-        PendingControl::Models {
-            reply,
-            models: Some(Vec::new()),
-            thinking_levels: Some(vec!["high".into()]),
-        }
-    );
-    pending_test!(
-        pending_configure,
-        reply,
-        PendingControl::Configure {
-            reply,
-            thinking: Some("high".into()),
-        }
-    );
-    pending_test!(
-        pending_control,
-        reply,
-        PendingControl::Control {
-            reply,
-            action: AgentControl::GetSessionName,
-        }
-    );
-
-    #[test]
-    fn pending_prompt_without_reply_is_valid() {
-        fail_control(
-            PendingControl::Prompt {
-                reply: None,
-                disposition: Disposition::Sent,
-            },
-            "no caller".into(),
-        );
-    }
-
-    #[test]
-    fn pending_send_preflight_without_reply_is_valid() {
-        fail_control(
-            PendingControl::SendPreflight {
-                text: "/attach-only".into(),
-                mode: SendMode::FollowUp,
-                origin: Origin::Demi,
-                disposition: Disposition::Sent,
-                reply: None,
-            },
-            "no caller".into(),
-        );
-    }
-
-    fn check_cmd<T>(
-        build: impl Fn(oneshot::Sender<Result<T>>) -> Cmd,
-        allowed_during_wait: bool,
-        expected: &str,
-    ) {
-        for lease in leases() {
-            for closed in [false, true] {
-                let active = lease.as_ref().is_some_and(Lease::active);
-                let waiting = !closed
-                    && lease
-                        .as_ref()
-                        .is_some_and(|l| l.status.state == LeaseState::Releasing);
-                let (tx, mut rx) = oneshot::channel();
-                let result = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
-                if active && !(waiting && allowed_during_wait) {
-                    assert!(result.is_none());
-                    assert_error(&mut rx, expected);
-                    let (tx, rx) = oneshot::channel();
-                    drop(rx);
-                    assert!(
-                        build(tx)
-                            .refuse_during_attach(lease.as_ref(), closed, no_commands)
-                            .is_none()
-                    );
-                } else {
-                    assert_preserved(result, &mut rx);
-                }
-            }
-        }
-    }
-
-    macro_rules! cmd_test {
-        ($name:ident, $reply:ident, $command:expr) => {
-            #[test]
-            fn $name() {
-                check_cmd(|$reply| $command, false, LEASE_ERROR);
-            }
-        };
-    }
-
-    cmd_test!(
-        cmd_deliver,
-        reply,
-        Cmd::Deliver {
-            text: "result".into(),
-            reply
-        }
-    );
-    cmd_test!(
-        cmd_send,
-        reply,
-        Cmd::Send {
-            text: "message".into(),
-            mode: SendMode::Steer,
-            origin: Origin::Demi,
-            reply,
-        }
-    );
-    cmd_test!(cmd_dequeue, reply, Cmd::Dequeue { reply });
-    cmd_test!(
-        cmd_stop_park,
-        reply,
-        Cmd::Stop {
-            mode: StopMode::Park,
-            reply
-        }
-    );
-    cmd_test!(
-        cmd_stop_kill,
-        reply,
-        Cmd::Stop {
-            mode: StopMode::Kill,
-            reply
-        }
-    );
-    cmd_test!(cmd_resume, reply, Cmd::Resume { reply });
-    cmd_test!(
-        cmd_remove,
-        reply,
-        Cmd::Remove {
-            workspace: RemoveWorkspace::Forget,
-            reply
-        }
-    );
-    cmd_test!(
-        cmd_compact,
-        reply,
-        Cmd::Compact {
-            instructions: Some("summary".into()),
-            reply
-        }
-    );
-    cmd_test!(
-        cmd_configure,
-        reply,
-        Cmd::Configure {
-            model: Some("provider/model".into()),
-            thinking: Some("high".into()),
-            reply,
-        }
-    );
-    cmd_test!(cmd_models, reply, Cmd::Models { reply });
-    cmd_test!(
-        cmd_control,
-        reply,
-        Cmd::Control {
-            action: AgentControl::SessionStats,
-            reply
-        }
-    );
-
-    #[test]
-    fn cmd_retire_director_has_distinct_refusal() {
-        check_cmd(|reply| Cmd::RetireDirector { reply }, false, DIRECTOR_ERROR);
-    }
-
-    #[test]
-    fn cmd_interrupt_can_end_release_wait_only_before_close() {
-        check_cmd(|reply| Cmd::Interrupt { reply }, true, LEASE_ERROR);
-    }
-
-    fn respond(reply: oneshot::Sender<Result<()>>) -> Cmd {
-        Cmd::Respond {
-            request_id: RequestId("request".into()),
-            native_id: "native".into(),
-            response: InteractionResponse::Elicitation(CreateElicitationResponse::new(
-                ElicitationAction::Cancel,
-            )),
-            reply,
-        }
-    }
-
-    #[test]
-    fn cmd_respond_can_answer_release_wait_only_before_close() {
-        check_cmd(respond, true, LEASE_ERROR);
-        let (tx, mut rx) = oneshot::channel();
-        let command = respond(tx).refuse_during_attach(
-            Some(&lease(LeaseState::Releasing)),
-            false,
-            no_commands,
-        );
-        let Some(Cmd::Respond {
-            request_id,
-            native_id,
-            response,
-            reply,
-        }) = command
-        else {
-            panic!("response must be passed through intact");
-        };
-        assert_eq!(request_id.0, "request");
-        assert_eq!(native_id, "native");
-        assert_eq!(
-            response,
-            InteractionResponse::Elicitation(CreateElicitationResponse::new(
-                ElicitationAction::Cancel,
-            ))
-        );
-        reply.send(Ok(())).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Ok(()))));
-    }
-
-    #[test]
-    fn cmd_commands_returns_builtins_only_while_lease_active() {
-        let builtins = vec![CommandInfo {
-            name: "model".into(),
-            description: None,
-            source: CommandSource::Builtin,
-            action: CommandAction::Model,
-        }];
-        for lease in leases() {
-            for closed in [false, true] {
-                let active = lease.as_ref().is_some_and(Lease::active);
-                let (tx, mut rx) = oneshot::channel();
-                let command = Cmd::Commands { reply: tx }.refuse_during_attach(
-                    lease.as_ref(),
-                    closed,
-                    || {
-                        assert!(active);
-                        builtins.clone()
-                    },
-                );
-                if active {
-                    assert!(command.is_none());
-                    assert_eq!(rx.try_recv().unwrap().unwrap(), builtins);
-                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
-                    let (tx, rx) = oneshot::channel();
-                    drop(rx);
-                    assert!(
-                        Cmd::Commands { reply: tx }
-                            .refuse_during_attach(lease.as_ref(), closed, || builtins.clone(),)
-                            .is_none()
-                    );
-                } else {
-                    assert_preserved(command, &mut rx);
-                }
-            }
-        }
-    }
-
-    fn check_bypass<T>(build: impl Fn(oneshot::Sender<T>) -> Cmd) {
-        for lease in leases() {
-            for closed in [false, true] {
-                let (tx, mut rx) = oneshot::channel();
-                let command = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
-                assert_preserved(command, &mut rx);
-            }
-        }
-    }
-
-    #[test]
-    fn cmd_attach_begin_bypasses_refusal() {
-        check_bypass(|reply| Cmd::AttachBegin { force: true, reply });
-    }
-
-    #[test]
-    fn cmd_attach_end_bypasses_refusal() {
-        check_bypass(|reply| Cmd::AttachEnd {
-            lease_id: "lease".into(),
-            reply,
-        });
-    }
-
-    #[test]
-    fn cmd_attach_release_bypasses_refusal() {
-        check_bypass(|reply| Cmd::AttachRelease { reply });
-    }
-
-    #[test]
-    fn cmd_transcript_bypasses_refusal() {
-        check_bypass(|reply| Cmd::Transcript {
-            before: None,
-            limit: 10,
-            reply,
-        });
-    }
-
-    #[test]
-    fn cmd_admitted_remains_outside_refusal() {
-        for lease in leases() {
-            let command = Cmd::Admitted(LaunchIntent {
-                prepare: true,
-                prompt: None,
-                followups: Vec::new(),
-            })
-            .refuse_during_attach(lease.as_ref(), true, no_commands);
-            assert!(matches!(
-                command,
-                Some(Cmd::Admitted(LaunchIntent { prepare: true, .. }))
-            ));
-        }
-    }
 }
 
 async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
@@ -934,7 +525,7 @@ impl Actor {
             if caught_up
                 && std::mem::take(&mut self.probe_state)
                 && self.conn.is_some()
-                && let Err(error) = self.write_cmd(AgentCommand::GetState).await
+                && let Err(error) = self.write_cmd(HarnessCommand::GetState).await
             {
                 eprintln!("demid: {}: state probe: {error}", self.id);
             }
@@ -945,21 +536,9 @@ impl Actor {
                 .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             // Push must not confuse the prompt receipt -> agent_start gap
-            // (or a queued command) with an idle director/tree. This is only
-            // telemetry; it never changes lifecycle, admission or the codec.
+            // (or a queued command) with an idle director/tree.
             self.notification_busy.store(
-                !caught_up
-                    || !rx.is_empty()
-                    || self.stopping.is_some()
-                    || !self.receipts.pending.is_empty()
-                    || self.awaiting_input
-                    || self.attach.awaiting_hydrate
-                    || !self.receipts.delivery_receipts.is_empty()
-                    || !self.receipts.answer_receipts.is_empty()
-                    || !self.receipts.pending_controls.is_empty()
-                    || !self.notification_prompts.is_empty()
-                    || (self.codec.is_some() && self.conn.is_none())
-                    || self.codec.as_ref().is_some_and(|codec| codec.is_busy()),
+                self.busy_for_notifications(!rx.is_empty()),
                 Ordering::Relaxed,
             );
             tokio::select! {
@@ -1023,6 +602,23 @@ impl Actor {
         self.d.reg.set_auto_park_intent(&self.id, info)
     }
 
+    fn rollback_answer(&self, request_id: &demi_protocol::ids::RequestId) {
+        if let Err(e) = self.d.reg.finish_request_answer(request_id, false) {
+            eprintln!("demid: {}: answer rollback: {e}", self.id);
+        }
+    }
+
+    /// Run a blocking jj call off the actor's task.
+    fn jj<T, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&crate::workspace::Jj) -> T + Send + 'static,
+    {
+        let jj = self.d.cfg.jj.clone();
+        let task = tokio::task::spawn_blocking(move || f(&jj));
+        async { task.await.map_err(crate::util::ctx("jj")) }
+    }
+
     fn record(&self) -> Result<AgentRecord> {
         self.d
             .reg
@@ -1075,11 +671,11 @@ impl Actor {
         }
         // While a default attach waits, dialogs stay answerable and an
         // interrupt ends the wait early, like `force`.
-        let Some(c) = c.refuse_during_attach(
-            self.attach.lease.as_ref(),
-            self.attach.attach_closed,
-            || self.d.cfg.harness.builtin_commands(),
-        ) else {
+        let Some(c) =
+            c.refuse_during_attach(self.attach.lease.as_ref(), self.attach.closed, || {
+                self.d.cfg.harness.builtin_commands()
+            })
+        else {
             return;
         };
         match c {
@@ -1089,25 +685,17 @@ impl Actor {
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now
                 // rather than answering from the last watch tick.
-                let ours = self
-                    .attach
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.status.lease_id == lease_id);
-                if ours
-                    && self
-                        .attach
-                        .lease
+                let ours = |a: &AttachState| {
+                    a.lease
                         .as_ref()
-                        .is_some_and(|l| l.status.state == LeaseState::Attached)
-                {
+                        .filter(|l| l.status.lease_id == lease_id)
+                        .map(|l| l.status.clone())
+                };
+                if ours(&self.attach).is_some_and(|s| s.state == LeaseState::Attached) {
                     self.attach_poll().await;
                 }
-                let r = match &self.attach.lease {
-                    Some(l) if ours => Ok(l.status.clone()),
-                    _ => Err("stale or unknown attach lease".into()),
-                };
-                let _ = reply.send(r);
+                let _ =
+                    reply.send(ours(&self.attach).ok_or("stale or unknown attach lease".into()));
             }
             Cmd::Send {
                 text,
@@ -1120,15 +708,11 @@ impl Actor {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
                 }
             }
-            Cmd::Dequeue { reply } => match self.write_cmd(AgentCommand::Dequeue).await {
-                Ok(()) => self.receipts.clearing.push_back(Clearing {
-                    reply: Some(reply),
-                    requeue: true,
-                }),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            },
+            Cmd::Dequeue { reply } => {
+                let _ = self
+                    .clear_queue(HarnessCommand::Dequeue, true, Some(reply))
+                    .await;
+            }
             Cmd::AttachRelease { reply } => {
                 let _ = reply.send(self.attach_release().await);
             }
@@ -1150,7 +734,7 @@ impl Actor {
                 } else {
                     let r = self
                         .write_tagged(
-                            AgentCommand::Respond {
+                            HarnessCommand::Respond {
                                 native_id: native_id.clone(),
                                 response,
                             },
@@ -1160,15 +744,11 @@ impl Actor {
                     match r {
                         Ok(()) => {
                             self.receipts
-                                .answer_receipts
+                                .answers
                                 .insert(native_id, AnswerReceipt { request_id, reply });
                         }
                         Err(e) => {
-                            if let Err(rollback) =
-                                self.d.reg.finish_request_answer(&request_id, false)
-                            {
-                                eprintln!("demid: {}: answer rollback: {rollback}", self.id);
-                            }
+                            self.rollback_answer(&request_id);
                             let _ = reply.send(Err(e));
                         }
                     }
@@ -1205,7 +785,7 @@ impl Actor {
                         .unwrap_or_else(|| self.d.cfg.harness.builtin_commands());
                     let _ = reply.send(Ok(commands));
                 } else if let Err(e) = self
-                    .write_control(AgentCommand::GetCommands, PendingControl::Commands(reply))
+                    .write_control(HarnessCommand::GetCommands, PendingControl::Commands(reply))
                     .await
                 {
                     eprintln!("demid: {}: command discovery: {e}", self.id);

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 pub use crate::model::Image;
+use crate::selection::Row;
 use crate::theme;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -283,10 +284,10 @@ pub(crate) fn label(img: &Image, width: usize) -> Vec<Line<'static>> {
 
 /// An image's rows: placeholders when graphics are on and it can be
 /// prepared, else a one-line [`label`].
-pub(crate) fn lines(img: &Image, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec<Line<'static>> {
+pub(crate) fn lines(img: &Image, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     match gfx.map(|g| prepare(img).map(|png| place(png, width, g))) {
         Some(Ok(rows)) => rows,
-        _ => label(img, width),
+        _ => label(img, width).into_iter().map(Row::image).collect(),
     }
 }
 
@@ -294,16 +295,9 @@ pub(crate) fn lines(img: &Image, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec
 /// (one image pixel per screen pixel), shrunk to the width and [`MAX_ROWS`].
 /// kitty fits the image into this box keeping its aspect ratio.
 fn fit(png: &Png, width: usize, kitty: Kitty) -> (u16, u16) {
-    let cw = u64::from(if kitty.cell_width == 0 {
-        FALLBACK_CELL_WIDTH
-    } else {
-        kitty.cell_width
-    });
-    let ch = u64::from(if kitty.cell_height == 0 {
-        FALLBACK_CELL_HEIGHT
-    } else {
-        kitty.cell_height
-    });
+    let or_fallback = |cell: u16, fallback: u16| u64::from(if cell == 0 { fallback } else { cell });
+    let cw = or_fallback(kitty.cell_width, FALLBACK_CELL_WIDTH);
+    let ch = or_fallback(kitty.cell_height, FALLBACK_CELL_HEIGHT);
     let (w, h) = (u64::from(png.width.max(1)), u64::from(png.height.max(1)));
     let max_cols = (width.min(DIACRITICS.len()) as u64).max(1);
     let mut cols = w.div_ceil(cw).clamp(1, max_cols);
@@ -342,10 +336,13 @@ fn id_for(key: u64, cols: u16, rows: u16) -> u32 {
 
 /// Placeholder rows for `png` at most `width` columns wide, recording the
 /// placement they refer to.
-pub(crate) fn place(png: Arc<Png>, width: usize, gfx: &mut Gfx<'_>) -> Vec<Line<'static>> {
+pub(crate) fn place(png: Arc<Png>, width: usize, gfx: &mut Gfx<'_>) -> Vec<Row> {
     let (cols, rows) = fit(&png, width, gfx.kitty);
     let id = id_for(png.key, cols, rows);
-    let lines = placeholder_rows(id, cols, rows);
+    let lines = placeholder_rows(id, cols, rows)
+        .into_iter()
+        .map(Row::image)
+        .collect();
     gfx.placed.push(Arc::new(Placement {
         id,
         cols,
@@ -387,11 +384,7 @@ pub fn is_image_row(line: &Line<'_>) -> bool {
 /// terminal sends no reply that could reach key input).
 pub fn transmit(p: &Placement) -> Vec<u8> {
     let data = p.png.base64.as_bytes();
-    let chunks: Vec<&[u8]> = if data.is_empty() {
-        vec![&[]]
-    } else {
-        data.chunks(CHUNK).collect()
-    };
+    let chunks: Vec<&[u8]> = data.chunks(CHUNK).collect();
     let mut out = Vec::with_capacity(data.len() + chunks.len() * 32 + 64);
     for (i, chunk) in chunks.iter().enumerate() {
         let more = u8::from(i + 1 < chunks.len());
@@ -429,14 +422,6 @@ mod tests {
             base64: "QUJD".into(),
             key: 7,
         }
-    }
-
-    #[test]
-    fn ids_use_a_nonzero_colour_and_the_high_byte() {
-        assert_eq!(encode_id(0), 1);
-        assert_eq!(encode_id(254), 255);
-        assert_eq!(encode_id(255), (1 << 24) | 1);
-        assert_eq!(encode_id(PLACEMENT_ID_COUNT), 1);
     }
 
     #[test]

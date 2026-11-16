@@ -1,4 +1,11 @@
-use super::*;
+use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
+use demi_render::theme;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Stylize;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use super::{LEADER_POPUP_HEIGHT, LEADER_POPUP_WIDTH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderAction {
@@ -12,77 +19,110 @@ pub(super) enum LeaderAction {
 }
 
 pub(super) struct LeaderBinding {
-    /// Key code and whether Control is present (other modifiers don't matter).
-    pub(super) trigger: (CrosstermKeyCode, bool),
+    key: char,
+    /// Whether Control is held; other modifiers don't matter.
+    ctrl: bool,
     pub(super) action: LeaderAction,
-    popup_key: &'static str,
-    popup_label: &'static str,
-    pub(super) help_key: &'static str,
-    pub(super) help_label: &'static str,
+    label: &'static str,
 }
 
-/// The built-in leader bindings, in popup and help order. Popup key padding
-/// preserves the compact two-column layout; help has room for fuller wording.
+impl LeaderBinding {
+    const fn new(key: char, ctrl: bool, action: LeaderAction, label: &'static str) -> Self {
+        Self {
+            key,
+            ctrl,
+            action,
+            label,
+        }
+    }
+
+    pub(super) fn matches(&self, key: KeyEvent) -> bool {
+        key.code == CrosstermKeyCode::Char(self.key)
+            && key.modifiers.contains(KeyModifiers::CONTROL) == self.ctrl
+    }
+
+    /// The key as the popup shows it: ` a ` for a single key, `ctrl+r `.
+    fn key_label(&self) -> String {
+        if self.ctrl {
+            format!("ctrl+{} ", self.key)
+        } else {
+            format!(" {} ", self.key)
+        }
+    }
+}
+
+/// The built-in leader bindings, in popup order. Leader actions live only in
+/// the which-key popup, not in help (DESIGN §12).
 pub(super) const LEADER: &[LeaderBinding] = &[
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('a'), false),
-        action: LeaderAction::Attach,
-        popup_key: " a ",
-        popup_label: "attach",
-        help_key: "space a",
-        help_label: "attach",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('r'), false),
-        action: LeaderAction::Inbox,
-        popup_key: " r ",
-        popup_label: "inbox",
-        help_key: "space r",
-        help_label: "inbox",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('s'), false),
-        action: LeaderAction::Park,
-        popup_key: " s ",
-        popup_label: "park",
-        help_key: "space s",
-        help_label: "park",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('x'), false),
-        action: LeaderAction::Kill,
-        popup_key: " x ",
-        popup_label: "kill",
-        help_key: "space x, then y",
-        help_label: "kill (confirm; parked: stop)",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('R'), false),
-        action: LeaderAction::Resume,
-        popup_key: " R ",
-        popup_label: "resume",
-        help_key: "space R",
-        help_label: "resume",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('r'), true),
-        action: LeaderAction::ResumeAll,
-        popup_key: "ctrl+r",
-        popup_label: " resume all",
-        help_key: "space ctrl+r",
-        help_label: "resume all",
-    },
-    LeaderBinding {
-        trigger: (CrosstermKeyCode::Char('?'), false),
-        action: LeaderAction::Help,
-        popup_key: " ? ",
-        popup_label: "help",
-        help_key: "space ?",
-        help_label: "this help",
-    },
+    LeaderBinding::new('a', false, LeaderAction::Attach, "attach"),
+    LeaderBinding::new('r', false, LeaderAction::Inbox, "inbox"),
+    LeaderBinding::new('s', false, LeaderAction::Park, "park"),
+    LeaderBinding::new('x', false, LeaderAction::Kill, "kill"),
+    LeaderBinding::new('R', false, LeaderAction::Resume, "resume"),
+    LeaderBinding::new('r', true, LeaderAction::ResumeAll, "resume all"),
+    LeaderBinding::new('?', false, LeaderAction::Help, "help"),
 ];
 
-pub(super) type HelpSection = (&'static str, Vec<(&'static str, String)>);
+/// The help overlay's sections. The page step is `PAGE_ROWS` (a test keeps
+/// them in step).
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Anywhere (outside typing)",
+        &[
+            ("tab, click", "next pane / focus pane"),
+            ("shift+tab", "cycle thinking level"),
+            ("i", "type a message"),
+            ("r", "focus inbox pane"),
+            ("?", "this help"),
+            ("ctrl+c", "interrupt agent"),
+            ("q", "quit (agents pane)"),
+        ],
+    ),
+    (
+        "Agents",
+        &[
+            ("j/k", "next/prev agent"),
+            ("J/K", "next/prev needing input"),
+            ("pgup/pgdn", "move 10 agents"),
+            ("enter", "fold (narrow: open transcript)"),
+            ("h/l, ←/→", "fold/unfold subagents"),
+            ("g", "the director"),
+        ],
+    ),
+    (
+        "Transcript",
+        &[
+            ("j/k, pgup/pgdn", "scroll"),
+            (",/.", "prev/next expandable row"),
+            ("enter/click", "expand/collapse"),
+            ("esc", "back to agents (narrow)"),
+        ],
+    ),
+    (
+        "Message",
+        &[
+            ("enter", "send"),
+            ("alt+enter", "send follow-up"),
+            ("shift+enter, ctrl+j", "new line"),
+            ("esc", "normal mode / leave input"),
+            ("ctrl+g", "edit in $EDITOR"),
+            ("/", "slash commands: ↑/↓ choose, tab complete"),
+            ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
+            ("/model, /thinking + space", "open the picker"),
+        ],
+    ),
+    (
+        "Inbox",
+        &[
+            ("j/k, enter", "choose/answer"),
+            ("y/n", "yes/no"),
+            ("x, ctrl+x", "decline"),
+            ("alt+←/→", "prev/next request"),
+            ("wheel/click", "scroll/select request"),
+            ("esc", "return to previous pane"),
+        ],
+    ),
+];
 
 /// Draws the pending space leader's available actions in a floating pane.
 pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -103,11 +143,11 @@ pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
         .map(|row| {
             let mut spans = Vec::new();
             for (column, binding) in row.iter().enumerate() {
-                spans.push(Span::styled(binding.popup_key, theme::ACCENT));
+                spans.push(Span::styled(binding.key_label(), theme::ACCENT));
                 spans.push(if column == 0 && row.len() == 2 {
-                    Span::raw(format!("{:<9}", binding.popup_label))
+                    Span::raw(format!("{:<9}", binding.label))
                 } else {
-                    Span::raw(binding.popup_label)
+                    Span::raw(binding.label)
                 });
             }
             Line::from(spans)
@@ -127,13 +167,13 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     // otherwise one scrolling column, so no entry is ever clipped.
     let mut lines = [Vec::new(), Vec::new()];
     for (i, (section, keys)) in HELP.iter().enumerate() {
-        // Anywhere, Agents and Transcript left; Message, Inbox and Leader right.
+        // Anywhere, Agents and Transcript left; Message and Inbox right.
         let column = usize::from(i >= 3);
         lines[column].push(Line::from(*section).bold());
-        for (key, what) in keys {
+        for (key, what) in *keys {
             lines[column].push(Line::from(vec![
                 Span::styled(format!("  {key}  "), theme::ACCENT),
-                Span::raw(what.as_str()),
+                Span::raw(*what),
             ]));
         }
     }
@@ -162,26 +202,31 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
         let block = Block::bordered().title(" Keys · j/k scroll · esc closes ");
         let inner = block.inner(modal);
         let mut lines = Vec::new();
-        for (section, keys) in HELP.iter() {
+        for (section, keys) in HELP {
             lines.push(Line::from(*section).bold());
-            for (key, what) in keys {
+            for (key, what) in *keys {
                 let key = Span::styled(format!(" {key} "), theme::ACCENT);
                 // Too long for one row: the description goes on its own.
-                if key.width() + Span::raw(what.as_str()).width() > inner.width as usize {
+                if key.width() + Span::raw(*what).width() > inner.width as usize {
                     lines.push(Line::from(key));
                     lines.push(Line::from(format!("     {what}")));
                 } else {
-                    lines.push(Line::from(vec![key, Span::raw(what.as_str())]));
+                    lines.push(Line::from(vec![key, Span::raw(*what)]));
                 }
             }
         }
+        // Wrap here rather than in the paragraph, so the scroll limit counts
+        // the rows actually drawn and the last entries stay reachable.
+        let lines: Vec<_> = lines
+            .into_iter()
+            .flat_map(|line| {
+                demi_render::wrap::wrap_line_indent(line, (inner.width as usize).max(1), None)
+            })
+            .collect();
         let scroll = scroll.min((lines.len() as u16).saturating_sub(inner.height));
         frame.render_widget(Clear, modal);
         frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
+            Paragraph::new(lines).block(block).scroll((scroll, 0)),
             modal,
         );
         return scroll;

@@ -1,4 +1,18 @@
-use super::*;
+use super::{Actor, AttachReleaseError};
+use crate::attach::Lease;
+use crate::registry::AgentRecord;
+use crate::util::Result;
+use crate::{attach, shim};
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Idle;
+use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
+use tokio::sync::oneshot;
+
+enum Admit {
+    Reply(AttachResult),
+    Proceed(Box<AgentRecord>, bool),
+}
 
 impl Actor {
     pub(super) fn save_attach(&self) -> Result<()> {
@@ -27,131 +41,34 @@ impl Actor {
             let _ = self.save_attach();
             self.set_lifecycle(Lifecycle::Attached);
         }
-        if let Some(l) = &self.attach.lease {
-            if l.status.state == LeaseState::Attached {
-                let _ = reply.send(self.record().map(|r| l.result(&self.d.cfg, &r)));
+        let (rec, reserved) = match self.attach_admit().await {
+            Ok(Admit::Reply(result)) => {
+                let _ = reply.send(Ok(result));
                 return;
             }
-            if l.active() {
-                let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-                let _ = reply.send(Err(if l.status.state == LeaseState::Releasing {
-                    format!(
-                        "an attach to {name} is already waiting for its turn to settle; \
-                         run `demi attach --release {name}` to cancel it"
-                    )
-                } else {
-                    format!("{name} is returning from an attach; run `demi attach {name}` again in a moment")
-                }));
-                return;
-            }
-        }
-        if self.stopping.is_some() {
-            let _ = reply.send(Err("agent is stopping".into()));
-            return;
-        }
-        let rec = match self.record() {
-            Ok(r) => r,
+            Ok(Admit::Proceed(rec, reserved)) => (*rec, reserved),
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
             }
         };
-        // Refuse every failed agent (send/resume refuse only a failed
-        // workspace and otherwise relaunch): a failed attach would turn it
-        // into a parked one and erase why it failed.
-        if let Lifecycle::Failed { message } = &rec.lifecycle {
-            let (name, reason) = (&rec.name, message.lines().next().unwrap_or(""));
-            let workspace = match rec
-                .workspace_id
-                .as_ref()
-                .map(|w| self.d.reg.workspace(w))
-                .transpose()
-            {
-                Ok(workspace) => workspace
-                    .flatten()
-                    .map(|w| w.state)
-                    .filter(|state| !state.is_active()),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-            };
-            let _ = reply.send(Err(match workspace {
-                // send/resume refuse this too: there is nothing to relaunch.
-                Some(state) => format!(
-                    "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
-                ),
-                None => format!(
-                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach"
-                ),
-            }));
-            return;
-        }
-        let reserved = self.conn.is_none();
-        if reserved
-            && matches!(
-                rec.lifecycle,
-                Lifecycle::Parked { .. } | Lifecycle::Stopped(_)
-            )
-        {
-            match self.d.reg.latest_launch(&self.id) {
-                Ok(None) => {
-                    // A cancelled queued dispatch has never prepared its
-                    // workspace. Attaching now would run in the source cwd.
-                    let _ = reply.send(Err(format!(
-                        "{} has never launched; run `demi resume {}` before attaching",
-                        rec.name, rec.name
-                    )));
-                    return;
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                Ok(Some(_)) => {}
-            }
-        }
-        if reserved {
-            let admission = match self.d.writer_repo(&rec).await {
-                Ok(repo) => self.d.reserve_attach(&self.id, repo.as_deref()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = admission {
-                let _ = reply.send(Err(e));
-                return;
-            }
-        }
-        let dir = self.d.cfg.paths.agent_dir(&self.id);
-        if let Err(e) = crate::util::private_dirs(&dir)
-            .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
-        {
-            if reserved {
-                self.set_lifecycle(rec.lifecycle.clone());
-            }
-            let _ = reply.send(Err(e));
-            return;
-        }
         // Intent is committed before interrupt, stdin close, or zmx spawn.
-        self.attach.lease = match Lease::new(&self.d.cfg, &rec, force) {
-            Ok(lease) => Some(lease),
-            Err(e) => {
-                if reserved {
-                    self.set_lifecycle(rec.lifecycle);
-                }
-                let _ = reply.send(Err(e));
-                return;
-            }
-        };
-        if let Err(e) = self.save_attach() {
-            self.attach.lease = None;
+        let dir = self.d.cfg.paths.agent_dir(&self.id);
+        let committed = crate::util::private_dirs(&dir)
+            .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
+            .and_then(|()| {
+                self.attach.lease = Some(Lease::new(&self.d.cfg, &rec, force));
+                self.save_attach().inspect_err(|_| self.attach.lease = None)
+            });
+        if let Err(e) = committed {
             if reserved {
                 self.set_lifecycle(rec.lifecycle);
             }
             let _ = reply.send(Err(e));
             return;
         }
-        self.attach.attach_replies.push(reply);
-        self.attach.attach_closed = false;
+        self.attach.replies.push(reply);
+        self.attach.closed = false;
         self.checking_idle = false;
         if force
             && self.conn.is_some()
@@ -160,6 +77,77 @@ impl Actor {
             self.attach_failed(e);
         }
         self.attach_poll().await;
+    }
+
+    /// Every refusal and the admission reservation that precede an attach's
+    /// committed lease.
+    async fn attach_admit(&mut self) -> Result<Admit> {
+        if let Some(l) = &self.attach.lease {
+            if l.status.state == LeaseState::Attached {
+                let rec = self.record()?;
+                return Ok(Admit::Reply(l.result(&self.d.cfg, &rec)));
+            }
+            if l.active() {
+                let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
+                return Err(if l.status.state == LeaseState::Releasing {
+                    format!(
+                        "an attach to {name} is already waiting for its turn to settle; \
+                         run `demi attach --release {name}` to cancel it"
+                    )
+                } else {
+                    format!(
+                        "{name} is returning from an attach; run `demi attach {name}` again in a moment"
+                    )
+                });
+            }
+        }
+        if self.stopping.is_some() {
+            return Err("agent is stopping".into());
+        }
+        let rec = self.record()?;
+        // Refuse every failed agent (send/resume refuse only a failed
+        // workspace and otherwise relaunch): a failed attach would turn it
+        // into a parked one and erase why it failed.
+        if let Lifecycle::Failed { message } = &rec.lifecycle {
+            let (name, reason) = (&rec.name, message.lines().next().unwrap_or(""));
+            let workspace = rec
+                .workspace_id
+                .as_ref()
+                .map(|w| self.d.reg.workspace(w))
+                .transpose()?
+                .flatten()
+                .map(|w| w.state)
+                .filter(|state| !state.is_active());
+            return Err(match workspace {
+                // send/resume refuse this too: there is nothing to relaunch.
+                Some(state) => format!(
+                    "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
+                ),
+                None => format!(
+                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach"
+                ),
+            });
+        }
+        let reserved = self.conn.is_none();
+        if reserved
+            && matches!(
+                rec.lifecycle,
+                Lifecycle::Parked { .. } | Lifecycle::Stopped(_)
+            )
+            && self.d.reg.latest_launch(&self.id)?.is_none()
+        {
+            // A cancelled queued dispatch has never prepared its
+            // workspace. Attaching now would run in the source cwd.
+            return Err(format!(
+                "{} has never launched; run `demi resume {}` before attaching",
+                rec.name, rec.name
+            ));
+        }
+        if reserved {
+            let repo = self.d.writer_repo(&rec).await?;
+            self.d.reserve_attach(&self.id, repo.as_deref())?;
+        }
+        Ok(Admit::Proceed(Box::new(rec), reserved))
     }
 
     /// A fresh RPC return with no prompt is idle, whether or not hydration
@@ -190,7 +178,7 @@ impl Actor {
         } else {
             no_writer_lifecycle
         });
-        for r in self.attach.attach_replies.drain(..) {
+        for r in self.attach.replies.drain(..) {
             let _ = r.send(Err(message.clone()));
         }
     }
@@ -204,14 +192,14 @@ impl Actor {
                 if self.conn.is_some() {
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
                         && !self.awaiting_input;
-                    if candidate && !self.attach.attach_closed {
+                    if candidate && !self.attach.closed {
                         let idle = self.codec.as_ref().map(|c| c.idle());
                         if idle == Some(Idle::Confirmed) {
-                            self.attach.attach_closed = true;
+                            self.attach.closed = true;
                             self.close_stdin().await;
                         } else if !self.checking_idle && idle != Some(Idle::AwaitingReceipts) {
                             self.checking_idle = true;
-                            if let Err(e) = self.write_cmd(AgentCommand::GetState).await {
+                            if let Err(e) = self.write_cmd(HarnessCommand::GetState).await {
                                 self.attach_failed(e);
                             }
                         }
@@ -259,7 +247,7 @@ impl Actor {
                             l.status.notice = Some(format!("{e}; {probe}; lease retained"));
                             self.attach.lease = Some(l);
                             let _ = self.save_attach();
-                            for r in self.attach.attach_replies.drain(..) {
+                            for r in self.attach.replies.drain(..) {
                                 let _ =
                                     r.send(Err("zmx state unknown; attach lease retained".into()));
                             }
@@ -267,7 +255,7 @@ impl Actor {
                         }
                     }
                 }
-                for r in self.attach.attach_replies.drain(..) {
+                for r in self.attach.replies.drain(..) {
                     let _ = r.send(Ok(l.result(&self.d.cfg, &rec)));
                 }
             }
@@ -338,7 +326,7 @@ impl Actor {
         // A wait that has not closed stdin is only intent: cancelling it
         // leaves the RPC harness running under Demi, its turn untouched.
         if l.status.state == LeaseState::Releasing && self.conn.is_some() {
-            if self.attach.attach_closed {
+            if self.attach.closed {
                 return Err(AttachReleaseError::TooLate);
             }
             self.attach_failed("attach cancelled by the owner before the turn settled".into());
@@ -347,21 +335,18 @@ impl Actor {
                 .lease
                 .as_ref()
                 .map(|l| l.status.clone())
-                .ok_or_else(|| AttachReleaseError::Other("lease lost".into()));
+                .ok_or(AttachReleaseError::LeaseLost);
         }
         if self.conn.is_some() || shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
-            let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-            return Err(AttachReleaseError::SessionLocked(format!(
-                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {name}`, otherwise the handoff is still finishing: retry in a moment"
-            )));
+            let agent = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
+            return Err(AttachReleaseError::SessionLocked { agent });
         }
         // The lock is what guards the session; a zmx probe error alone
         // doesn't keep the lease.
         if attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true) {
-            return Err(AttachReleaseError::ZmxSessionLive(format!(
-                "zmx session {} is live; attach and quit Pi first",
-                l.status.zmx_session
-            )));
+            return Err(AttachReleaseError::ZmxSessionLive {
+                session: l.status.zmx_session,
+            });
         }
         self.attach.awaiting_hydrate = false;
         let notice = match self.record() {
@@ -373,7 +358,7 @@ impl Actor {
             .lease
             .as_ref()
             .map(|l| l.status.clone())
-            .ok_or_else(|| AttachReleaseError::Other("lease lost".into()))
+            .ok_or(AttachReleaseError::LeaseLost)
     }
 
     /// Append what followed the lease's tail; a session with nothing saved
@@ -381,6 +366,6 @@ impl Actor {
     pub(super) async fn hydrate(&mut self) -> Result<()> {
         let since = self.d.reg.lease(&self.id)?.and_then(|l| l.since);
         self.attach.awaiting_hydrate = true;
-        self.write_cmd(AgentCommand::Hydrate { since }).await
+        self.write_cmd(HarnessCommand::Hydrate { since }).await
     }
 }

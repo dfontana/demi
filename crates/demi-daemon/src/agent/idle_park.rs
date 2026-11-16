@@ -1,4 +1,14 @@
-use super::*;
+use super::{Actor, Cmd};
+use crate::attach::Lease;
+use crate::util::now;
+use demi_adapters::command::HarnessCommand;
+use demi_adapters::driver::Idle;
+use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus};
+use demi_protocol::daemon::StopMode;
+use demi_protocol::event::AgentEvent;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// Records continuous eligibility with an injected monotonic timestamp. A
 /// blocker resets the baseline; no elapsed interval is restored after restart.
@@ -138,38 +148,27 @@ mod idle_park_tests {
         };
         assert!(auto_park_eligible(ready()));
 
-        let mut blocked = ready();
-        blocked.role = Role::Director;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.lifecycle = Lifecycle::Parked { auto: None };
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.status = RunStatus::Thinking;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.connected = false;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.stopping = true;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.harness_busy = true;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.open_request = true;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.pending_receipt = true;
-        assert!(!auto_park_eligible(blocked));
-        let mut blocked = ready();
-        blocked.attach_lease = true;
-        assert!(!auto_park_eligible(blocked));
+        let blockers: [fn(&mut AutoParkState); 9] = [
+            |s| s.role = Role::Director,
+            |s| s.lifecycle = Lifecycle::Parked { auto: None },
+            |s| s.status = RunStatus::Thinking,
+            |s| s.connected = false,
+            |s| s.stopping = true,
+            |s| s.harness_busy = true,
+            |s| s.open_request = true,
+            |s| s.pending_receipt = true,
+            |s| s.attach_lease = true,
+        ];
+        for block in blockers {
+            let mut blocked = ready();
+            block(&mut blocked);
+            assert!(!auto_park_eligible(blocked));
+        }
     }
 }
 
 #[cfg(test)]
-#[path = "../agent_auto_park_tests.rs"]
+#[path = "auto_park_tests.rs"]
 mod auto_park_tests;
 
 impl Actor {
@@ -178,76 +177,15 @@ impl Actor {
     /// that this worker is idle. Pi's get_state probe also rules out queued
     /// follow-ups (`pendingMessageCount`); a row labelled idle is insufficient.
     pub(super) async fn auto_park_check(&mut self, commands: &mpsc::UnboundedReceiver<Cmd>) {
-        let rec = match self.record() {
-            Ok(rec) => rec,
-            Err(_) => {
-                self.idle_since = None;
-                return;
-            }
-        };
-        let Some(codec) = self.codec.as_ref() else {
+        let Some(idle) = self.auto_park_idle() else {
             self.idle_since = None;
             return;
         };
-        let lease_active = match self.d.reg.lease(&self.id) {
-            Ok(lease) => {
-                self.attach.lease.as_ref().is_some_and(Lease::active)
-                    || lease.is_some_and(|lease| lease.active())
-            }
-            Err(error) => {
-                eprintln!("demid: {}: idle park lease check: {error}", self.id);
-                self.idle_since = None;
-                return;
-            }
-        };
-        let open_request = codec.has_open_requests()
-            || match self.d.reg.open_requests(Some(&self.id)) {
-                Ok(requests) => !requests.is_empty(),
-                Err(error) => {
-                    eprintln!("demid: {}: idle park request check: {error}", self.id);
-                    self.idle_since = None;
-                    return;
-                }
-            };
-        let pending_receipt = !self.receipts.pending.is_empty()
-            || self.awaiting_input
-            || !self.receipts.delivery_receipts.is_empty()
-            || !self.receipts.answer_receipts.is_empty()
-            || !self.receipts.pending_controls.is_empty();
-        if !auto_park_eligible(AutoParkState {
-            role: rec.role,
-            lifecycle: rec.lifecycle,
-            status: self.status,
-            connected: self.conn.is_some(),
-            stopping: self.stopping.is_some(),
-            harness_busy: codec.is_busy(),
-            open_request,
-            pending_receipt,
-            attach_lease: lease_active,
-        }) {
-            self.idle_since = None;
-            return;
-        }
-        // Keep these deferred guards in order: blocked actors must not scan
-        // delivery stores, and pending deliveries must not trigger idle probes.
-        let pending_delivery = match self.d.reg.has_pending_delivery(&self.id) {
-            Ok(pending) => pending,
-            Err(error) => {
-                eprintln!("demid: {}: idle park delivery check: {error}", self.id);
-                self.idle_since = None;
-                return;
-            }
-        };
-        if pending_delivery {
-            self.idle_since = None;
-            return;
-        }
-        let idle = codec.idle();
         if idle != Idle::Confirmed {
             self.idle_since = None;
             if idle == Idle::Unconfirmed && !self.checking_idle {
                 self.checking_idle = true;
-                if let Err(error) = self.write_cmd(AgentCommand::GetState).await {
+                if let Err(error) = self.write_cmd(HarnessCommand::GetState).await {
                     self.checking_idle = false;
                     eprintln!("demid: {}: idle park probe: {error}", self.id);
                 }
@@ -266,6 +204,54 @@ impl Actor {
                 at: now(),
             };
             self.stop(StopMode::Park, Some(info), None).await;
+        }
+    }
+
+    /// The codec's idle state, or `None` when any guard blocks parking. Keep
+    /// the guards in order: blocked actors must not scan delivery stores, and
+    /// pending deliveries must not trigger idle probes.
+    fn auto_park_idle(&self) -> Option<Idle> {
+        let rec = self.record().ok()?;
+        let codec = self.codec.as_ref()?;
+        let lease_active = match self.d.reg.lease(&self.id) {
+            Ok(lease) => {
+                self.attach.lease.as_ref().is_some_and(Lease::active)
+                    || lease.is_some_and(|lease| lease.active())
+            }
+            Err(error) => {
+                eprintln!("demid: {}: idle park lease check: {error}", self.id);
+                return None;
+            }
+        };
+        let open_request = codec.has_open_requests()
+            || match self.d.reg.open_requests(Some(&self.id)) {
+                Ok(requests) => !requests.is_empty(),
+                Err(error) => {
+                    eprintln!("demid: {}: idle park request check: {error}", self.id);
+                    return None;
+                }
+            };
+        let pending_receipt = self.receipts.outstanding() || self.awaiting_input;
+        if !auto_park_eligible(AutoParkState {
+            role: rec.role,
+            lifecycle: rec.lifecycle,
+            status: self.status,
+            connected: self.conn.is_some(),
+            stopping: self.stopping.is_some(),
+            harness_busy: codec.is_busy(),
+            open_request,
+            pending_receipt,
+            attach_lease: lease_active,
+        }) {
+            return None;
+        }
+        match self.d.reg.has_pending_delivery(&self.id) {
+            Ok(false) => Some(codec.idle()),
+            Ok(true) => None,
+            Err(error) => {
+                eprintln!("demid: {}: idle park delivery check: {error}", self.id);
+                None
+            }
         }
     }
 }

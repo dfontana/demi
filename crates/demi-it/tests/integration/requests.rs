@@ -5,10 +5,7 @@ fn director_replacement_reparents_pending_request_and_new_parent_can_answer() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let old = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let old = c.id("director.ensure", json!({}));
     c.idle(&old);
     c.ok("agents.stop", json!({"id":old, "mode":"kill"}));
     let mut parent = w.agent_client(&old);
@@ -20,10 +17,7 @@ fn director_replacement_reparents_pending_request_and_new_parent_can_answer() {
     assert_eq!(sql(&w, "SELECT state FROM request_routes")[0][0], "pending");
     assert!(request_pushes(&mut c, &old).is_empty());
 
-    let next = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = c.id("director.new", json!({}));
     c.idle(&next);
     assert!(wait(|| request_pushes(&mut c, &next)
         .iter()
@@ -53,10 +47,7 @@ fn delivered_open_request_is_pushed_again_to_a_replacement_director_in_plain_jso
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let old = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let old = c.id("director.ensure", json!({}));
     c.idle(&old);
     let mut parent = w.agent_client(&old);
     let worker = parent.spawn(
@@ -84,10 +75,7 @@ fn delivered_open_request_is_pushed_again_to_a_replacement_director_in_plain_jso
         pushed[0]
     );
 
-    let next = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = c.id("director.new", json!({}));
     c.idle(&next);
     assert!(
         wait(|| request_pushes(&mut c, &next)
@@ -98,7 +86,7 @@ fn delivered_open_request_is_pushed_again_to_a_replacement_director_in_plain_jso
     // A shape error names the expected envelope.
     let mut director = w.agent_client(&next);
     let refused = director
-        .call(
+        .request(
             "requests.respond",
             json!({"requestId":request_id,"response":{"answer":"red"}}),
         )

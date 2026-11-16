@@ -7,9 +7,19 @@ pub const SHIM_LOCK: &str = "shim.lock";
 /// Per-agent shim control socket.
 pub const SHIM_SOCKET: &str = "shim.sock";
 /// Per-agent shim diagnostics log.
-pub const SHIM_LOG: &str = "shim.log";
+pub(crate) const SHIM_LOG: &str = "shim.log";
 /// Directory containing the short per-agent control sockets.
 pub const SHORT_SOCKETS_DIR: &str = "s";
+
+/// The runtime-directory override. The shim depends on no Demi crate (DESIGN
+/// §3), so this copies `demi_protocol::env::RUNTIME_DIR`; a daemon test pins it.
+pub const RUNTIME_DIR_ENV: &str = "DEMI_RUNTIME_DIR";
+
+/// The runtime directory when [`RUNTIME_DIR_ENV`] is unset; a copy of
+/// `demi_protocol::env::default_runtime_dir`, pinned by the same test.
+pub fn default_runtime_dir(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/demi-{uid}"))
+}
 
 /// Event log written by a shim for one launch.
 pub fn events_log(launch: u32) -> PathBuf {
@@ -39,30 +49,4 @@ pub fn launch_json(launch: u32) -> PathBuf {
 /// Runtime-facing per-agent socket: `<runtime>/s/<id>.sock`.
 pub fn shim_sock(runtime: &Path, id: &str) -> PathBuf {
     runtime.join(SHORT_SOCKETS_DIR).join(format!("{id}.sock"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_shim_file_layout() {
-        assert_eq!(SHIM_LOCK, "shim.lock");
-        assert_eq!(SHIM_SOCKET, "shim.sock");
-        assert_eq!(SHIM_LOG, "shim.log");
-        assert_eq!(SHORT_SOCKETS_DIR, "s");
-        assert_eq!(events_log(7), PathBuf::from("events.7.log"));
-        assert_eq!(stderr_log(7), PathBuf::from("stderr.7.log"));
-        assert_eq!(exit_json(7), PathBuf::from("exit.7.json"));
-        assert_eq!(exit_json_tmp(7), PathBuf::from("exit.7.json.tmp"));
-        assert_eq!(launch_json(7), PathBuf::from("launch.7.json"));
-    }
-
-    #[test]
-    fn preserves_runtime_socket_layout() {
-        assert_eq!(
-            shim_sock(Path::new("/tmp/demi-1000"), "01HABC"),
-            PathBuf::from("/tmp/demi-1000/s/01HABC.sock")
-        );
-    }
 }

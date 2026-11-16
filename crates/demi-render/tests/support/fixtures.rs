@@ -69,7 +69,7 @@ pub fn pi() -> Vec<Item> {
         )),
         tool(
             "edit",
-            Edit,
+            Other,
             "src/range.ts",
             Done,
             vec![ToolOut::Diff {
@@ -83,10 +83,7 @@ pub fn pi() -> Vec<Item> {
             Execute,
             "npm test -- range",
             Done,
-            vec![ToolOut::Terminal {
-                text: s(NPM_OUT),
-                exit_code: Some(0),
-            }],
+            vec![ToolOut::Terminal(s(NPM_OUT))],
         ),
         ItemBody::Thinking {
             text: s("All seven tests pass. Summarise with a table."),
@@ -106,7 +103,7 @@ pub fn claude() -> Vec<Item> {
         ItemBody::Assistant(s("I'll update `greet.py`.")),
         tool(
             "Edit",
-            Edit,
+            Other,
             "greet.py",
             Done,
             vec![ToolOut::Diff {
@@ -129,16 +126,13 @@ pub fn claude() -> Vec<Item> {
             Execute,
             "pytest -q",
             Done,
-            vec![ToolOut::Terminal {
-                text: s(
-                    ".                                                                        [100%]\n1 passed in 0.01s",
-                ),
-                exit_code: Some(0),
-            }],
+            vec![ToolOut::Terminal(s(
+                ".                                                                        [100%]\n1 passed in 0.01s",
+            ))],
         ),
         tool(
             "linear.get_issue",
-            Mcp,
+            Other,
             "id=DEM-12",
             Failed,
             vec![ToolOut::Text(s("MCP server 'linear' not connected"))],
@@ -196,7 +190,7 @@ pub fn dense() -> Vec<Item> {
         ),
         tool(
             "edit",
-            Edit,
+            Other,
             "crates/demi-render/src/lib.rs",
             Done,
             vec![ToolOut::Diff {
@@ -207,7 +201,7 @@ pub fn dense() -> Vec<Item> {
         ),
         tool(
             "write",
-            Edit,
+            Other,
             "docs/f7.md",
             Done,
             vec![ToolOut::Diff {
@@ -221,15 +215,12 @@ pub fn dense() -> Vec<Item> {
             Execute,
             "cargo build --workspace --locked --all-targets 2>&1 | tail -200",
             Failed,
-            vec![ToolOut::Terminal {
-                text: cargo_out,
-                exit_code: Some(101),
-            }],
+            vec![ToolOut::Terminal(cargo_out)],
         ),
         with_summary(
             tool(
                 "fetch",
-                Fetch,
+                Prose,
                 "https://docs.rs/similar/3.2.0/similar/struct.TextDiff.html",
                 Done,
                 vec![ToolOut::Markdown(s(
@@ -240,14 +231,14 @@ pub fn dense() -> Vec<Item> {
         ),
         tool(
             "task",
-            Delegate,
+            Prose,
             "w3 \"fix the u32 mismatch in src/lib.rs\"",
             Running,
             vec![ToolOut::Markdown(s("w3 · 4 tools · editing src/lib.rs"))],
         ),
         tool(
             "linear.get_issue",
-            Mcp,
+            Other,
             "id=DEM-12",
             Failed,
             vec![ToolOut::Text(s("MCP server 'linear' not connected"))],
@@ -255,7 +246,7 @@ pub fn dense() -> Vec<Item> {
         with_summary(
             tool(
                 "todo",
-                Todo,
+                Other,
                 "3 items",
                 Done,
                 vec![ToolOut::Markdown(s(

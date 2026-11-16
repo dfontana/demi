@@ -21,5 +21,11 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+# Tests always build the generators, so `cargo test --workspace` catches a
+# stale `schema/` or `bridge/src/protocol.ts`. Dev-dependencies never reach a
+# release build, which still excludes them.
+[dev-dependencies]
+demi-protocol = { path = ".", features = ["codegen"] }
+
 [lints]
 workspace = true

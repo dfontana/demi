@@ -1,4 +1,23 @@
-use super::*;
+use super::host::{Snapshot, Subscription};
+use super::text::session_summary;
+use super::tree::lifecycle_name;
+use super::{
+    AgentDraft, App, Focus, Foreground, Hydration, Link, NO_THINKING_LEVELS, NOTES_PER_TURN,
+    PendingSubmit, Picker, PickerKind, RECONNECT, StatusKind, clipboard_unavailable,
+    disconnected_status,
+};
+use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
+use demi_protocol::agent::{Lifecycle, Role};
+use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
+use demi_protocol::daemon::{Notification, StopMode};
+use demi_protocol::event::{AgentEvent, EventEnvelope};
+use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::ids::{AgentId, Cursor, RequestId};
+use demi_protocol::transcript::Transcript;
+use demi_render::TranscriptView;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::mpsc::{TryRecvError, TrySendError};
+use std::time::Instant;
 
 impl App {
     pub(super) fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
@@ -7,7 +26,6 @@ impl App {
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
-                self.inbox.selected_form_cache.clear();
                 snapshot.requests.sort_by_key(|r| r.created_at);
                 self.dirty |=
                     self.agents != snapshot.agents || self.inbox.requests != snapshot.requests;
@@ -16,16 +34,16 @@ impl App {
                 self.inbox.bell_enabled = snapshot.notification_settings.bell;
                 self.agents_changed();
                 self.clamp_inbox();
-                self.link_state.snapshot_inflight = false;
-                for notification in std::mem::take(&mut self.link_state.snapshot_notifications) {
+                self.link.snapshot_inflight = false;
+                for notification in std::mem::take(&mut self.link.snapshot_notifications) {
                     self.notify(notification);
                 }
                 self.inbox.known_requests = known_requests;
                 self.note_requests(true);
             }
             Err(error) => {
-                self.link_state.snapshot_inflight = false;
-                self.link_state.snapshot_notifications.clear();
+                self.link.snapshot_inflight = false;
+                self.link.snapshot_notifications.clear();
                 self.lost(disconnected_status(error));
             }
         }
@@ -33,13 +51,13 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
-        self.link_state.feed = None;
-        if self.link_state.link != Link::Subscribing {
-            self.link_state.link = Link::Down(Instant::now() + RECONNECT);
+        self.link.feed = None;
+        if self.link.state != Link::Subscribing {
+            self.link.state = Link::Down(Instant::now() + RECONNECT);
         }
-        self.link_state.lists_due = false;
-        self.dirty |= self.link_state.connected || self.status != status;
-        self.link_state.connected = false;
+        self.link.lists_due = false;
+        self.dirty |= self.link.connected || self.status != status;
+        self.link.connected = false;
         self.set_status_kind(StatusKind::Disconnected, status);
     }
 
@@ -57,8 +75,7 @@ impl App {
                 .map(|row| row.id.clone());
         }
         self.sync_editor_agent();
-        self.popup
-            .commands
+        self.commands
             .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
         self.clamp_tree_scroll();
     }
@@ -88,24 +105,24 @@ impl App {
     fn reset_transcript(&mut self) {
         self.transcript_drag = None;
         self.copied_until = None;
-        self.transcript_state.transcript = TranscriptView::default();
-        self.transcript_state.transcript.graphics = self.transcript_state.kitty;
-        self.transcript_state.transcript_agent = None;
-        self.transcript_state.model = Transcript::default();
-        self.transcript_state.model_changed = false;
-        self.transcript_state.hydration = Hydration::Loading(Vec::new());
-        self.transcript_state.hydrate_due = false;
-        self.transcript_state.older = None;
-        self.transcript_state.older_due = false;
-        self.transcript_state.previous_transcript_max = 0;
+        self.transcript.view = TranscriptView::default();
+        self.transcript.view.graphics = self.transcript.kitty;
+        self.transcript.agent = None;
+        self.transcript.model = Transcript::default();
+        self.transcript.model_changed = false;
+        self.transcript.hydration = Hydration::Loading(Vec::new());
+        self.transcript.hydrate_due = false;
+        self.transcript.older = None;
+        self.transcript.older_due = false;
+        self.transcript.previous_max = 0;
         self.dirty = true;
     }
 
     /// Fetch the newest page again; events meanwhile wait for it.
     pub(super) fn rehydrate(&mut self) {
-        self.transcript_state.hydration = Hydration::Loading(Vec::new());
-        self.transcript_state.hydrate_due = true;
-        self.transcript_state.older_due = false;
+        self.transcript.hydration = Hydration::Loading(Vec::new());
+        self.transcript.hydrate_due = true;
+        self.transcript.older_due = false;
     }
 
     /// Where to resume the focused agent's events after a reconnect.
@@ -115,10 +132,7 @@ impl App {
             seq: 0,
             idx: 0,
         };
-        match (
-            &self.transcript_state.transcript_agent,
-            &self.transcript_state.hydration,
-        ) {
+        match (&self.transcript.agent, &self.transcript.hydration) {
             (Some(id), Hydration::Ready(cursor)) => {
                 BTreeMap::from([(id.clone(), cursor.unwrap_or(zero))])
             }
@@ -129,7 +143,7 @@ impl App {
     pub(super) fn drain_feed(&mut self) {
         let mut ended = None;
         let mut any = false;
-        if let Some(feed) = &self.link_state.feed {
+        if let Some(feed) = &self.link.feed {
             let mut notes = Vec::new();
             while notes.len() < NOTES_PER_TURN {
                 match feed.try_recv() {
@@ -149,8 +163,8 @@ impl App {
             for n in notes {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
-                    self.link_state.feed = None;
-                    self.link_state.link = Link::Down(Instant::now());
+                    self.link.feed = None;
+                    self.link.state = Link::Down(Instant::now());
                     break;
                 }
                 self.notify(n);
@@ -165,8 +179,8 @@ impl App {
     }
 
     pub(super) fn notify(&mut self, n: Notification) {
-        if self.link_state.snapshot_inflight {
-            self.link_state.snapshot_notifications.push(n);
+        if self.link.snapshot_inflight {
+            self.link.snapshot_notifications.push(n);
             return;
         }
         match n {
@@ -182,14 +196,13 @@ impl App {
             }
             Notification::RowRemoved(p) => {
                 self.agents.retain(|r| r.id != p.id);
-                self.inbox.selected_form_cache.evict_agent(&p.id);
                 self.inbox.requests.retain(|r| r.agent_id != p.id);
                 self.agents_changed();
                 self.clamp_inbox();
                 self.dirty = true;
             }
             Notification::Resync(p) => {
-                if self.transcript_state.transcript_agent.as_ref() == Some(&p.id) {
+                if self.transcript.agent.as_ref() == Some(&p.id) {
                     self.set_status("Event history unavailable; refreshing transcript…".into());
                     self.dirty = true;
                     self.rehydrate();
@@ -204,32 +217,30 @@ impl App {
 
     pub(super) fn event(&mut self, e: EventEnvelope) {
         match &e.event {
-            AgentEvent::InteractionOpen(req) => {
-                self.inbox.selected_form_cache.evict_request(&req.id);
-                if !self.inbox.requests.iter().any(|r| r.id == req.id) {
-                    let at = self
-                        .inbox
-                        .requests
-                        .partition_point(|r| r.created_at <= req.created_at);
-                    self.inbox.requests.insert(at, req.clone());
-                    self.clamp_inbox();
-                    self.dirty = true;
-                }
+            AgentEvent::InteractionOpen(req)
+                if !self.inbox.requests.iter().any(|r| r.id == req.id) =>
+            {
+                let at = self
+                    .inbox
+                    .requests
+                    .partition_point(|r| r.created_at <= req.created_at);
+                self.inbox.requests.insert(at, req.clone());
+                self.clamp_inbox();
+                self.dirty = true;
             }
-            AgentEvent::InteractionClose { request_id, .. } => {
-                self.inbox.selected_form_cache.evict_request(request_id);
-                if self.inbox.requests.iter().any(|r| &r.id == request_id) {
-                    self.inbox.requests.retain(|r| &r.id != request_id);
-                    self.clamp_inbox();
-                    self.dirty = true;
-                }
+            AgentEvent::InteractionClose { request_id, .. }
+                if self.inbox.requests.iter().any(|r| &r.id == request_id) =>
+            {
+                self.inbox.requests.retain(|r| &r.id != request_id);
+                self.clamp_inbox();
+                self.dirty = true;
             }
             _ => {}
         }
-        if self.transcript_state.transcript_agent.as_ref() != Some(&e.agent_id) {
+        if self.transcript.agent.as_ref() != Some(&e.agent_id) {
             return;
         }
-        match &mut self.transcript_state.hydration {
+        match &mut self.transcript.hydration {
             Hydration::Loading(buffer) => buffer.push(e),
             Hydration::Ready(cursor) => {
                 if cursor.is_some_and(|c| e.cursor <= c) {
@@ -245,8 +256,8 @@ impl App {
     fn apply_event(&mut self, e: EventEnvelope) {
         match e.event {
             AgentEvent::Update(u) => {
-                self.transcript_state.model.apply(e.at, &u);
-                self.transcript_state.model_changed = true;
+                self.transcript.model.apply(e.at, &u);
+                self.transcript.model_changed = true;
             }
             AgentEvent::Hydrated => self.rehydrate(),
             _ => {}
@@ -262,43 +273,35 @@ impl App {
         });
         if before.is_some() {
             // An older page: only onto the history it was asked for.
-            if !matches!(self.transcript_state.hydration, Hydration::Ready(_))
-                || self.transcript_state.older != before
+            if !matches!(self.transcript.hydration, Hydration::Ready(_))
+                || self.transcript.older != before
             {
                 return;
             }
             let added = page.transcript.entries.len();
             let width = self.hit_rects.transcript_inner.width as usize;
-            let rows = self.transcript_state.transcript.layout(width).len();
-            self.transcript_state
-                .model
-                .prepend(&page.transcript.entries);
-            self.transcript_state.older = page.before;
-            self.transcript_state.transcript.expanded = self
-                .transcript_state
+            let rows = self.transcript.view.layout(width).len();
+            self.transcript.model.prepend(&page.transcript.entries);
+            self.transcript.older = page.before;
+            self.transcript.view.expanded = self
                 .transcript
+                .view
                 .expanded
                 .iter()
                 .map(|i| i + added as u64)
                 .collect();
-            self.transcript_state.transcript.focused = self
-                .transcript_state
-                .transcript
-                .focused
-                .map(|i| i + added as u64);
-            self.transcript_state
-                .transcript
-                .sync(self.transcript_state.model.entries());
+            self.transcript.view.focused = self.transcript.view.focused.map(|i| i + added as u64);
+            self.transcript.view.sync(self.transcript.model.entries());
             let grown = self
-                .transcript_state
                 .transcript
+                .view
                 .layout(width)
                 .len()
                 .saturating_sub(rows);
-            self.transcript_state.transcript.scroll += grown;
-            self.transcript_state.previous_transcript_max += grown;
+            self.transcript.view.scroll += grown;
+            self.transcript.previous_max += grown;
             self.set_status(unavailable.unwrap_or_else(|| {
-                if self.transcript_state.older.is_some() {
+                if self.transcript.older.is_some() {
                     format!("Loaded {added} older entries")
                 } else {
                     "Start of history".into()
@@ -309,21 +312,21 @@ impl App {
         }
         // A resync/reconnect arrived after this fetch started. The next
         // queued fetch must cover it; do not install the now-stale page.
-        if self.transcript_state.hydrate_due {
+        if self.transcript.hydrate_due {
             return;
         }
-        let Hydration::Loading(buffer) = &mut self.transcript_state.hydration else {
+        let Hydration::Loading(buffer) = &mut self.transcript.hydration else {
             return;
         };
         let buffer = std::mem::take(buffer);
-        self.transcript_state.transcript.expanded.clear();
-        self.transcript_state.transcript.focused = None;
-        self.transcript_state.transcript.scroll = 0;
-        self.transcript_state.previous_transcript_max = 0;
-        self.transcript_state.model = Transcript::from_entries(page.transcript.entries);
-        self.transcript_state.older = page.before;
-        self.transcript_state.hydration = Hydration::Ready(page.transcript.cursor);
-        self.transcript_state.model_changed = true;
+        self.transcript.view.expanded.clear();
+        self.transcript.view.focused = None;
+        self.transcript.view.scroll = 0;
+        self.transcript.previous_max = 0;
+        self.transcript.model = Transcript::from_entries(page.transcript.entries);
+        self.transcript.older = page.before;
+        self.transcript.hydration = Hydration::Ready(page.transcript.cursor);
+        self.transcript.model_changed = true;
         for e in buffer {
             self.event(e);
         }
@@ -363,11 +366,10 @@ impl App {
             self.dirty = true;
             self.complete(reply);
         }
-        if self.transcript_state.transcript_agent != self.selected {
+        if self.transcript.agent != self.selected {
             self.reset_transcript();
-            self.transcript_state.transcript_agent = self.selected.clone();
-            self.transcript_state.hydrate_due =
-                self.selected.is_some() && self.link_state.link == Link::Up;
+            self.transcript.agent = self.selected.clone();
+            self.transcript.hydrate_due = self.selected.is_some() && self.link.state == Link::Up;
         }
         if self.busy {
             return None;
@@ -378,31 +380,30 @@ impl App {
             Some(Work::Action(action))
         } else if self.mutation_pending {
             None
-        } else if matches!(self.link_state.link, Link::Down(at) if Instant::now() >= at) {
-            self.link_state.link = Link::Subscribing;
+        } else if matches!(self.link.state, Link::Down(at) if Instant::now() >= at) {
+            self.link.state = Link::Subscribing;
             Some(Work::Subscribe(self.since()))
-        } else if self.link_state.link != Link::Up {
+        } else if self.link.state != Link::Up {
             None
-        } else if self.link_state.reported_presence.as_ref() != Some(&self.presence()) {
+        } else if self.link.reported_presence.as_ref() != Some(&self.presence()) {
             Some(Work::Presence(self.presence()))
-        } else if std::mem::take(&mut self.link_state.lists_due) {
+        } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
-        } else if self.popup.commands_due
+        } else if self.commands_due
             && let Some(id) = self.selected.clone()
         {
-            self.popup.commands_due = false;
+            self.commands_due = false;
             Some(Work::Commands(id))
-        } else if self.transcript_state.hydrate_due && self.selected.is_some() {
-            self.transcript_state.hydrate_due = false;
+        } else if self.transcript.hydrate_due && self.selected.is_some() {
+            self.transcript.hydrate_due = false;
             self.selected
                 .clone()
                 .map(|id| Work::Hydrate { id, before: None })
-        } else if std::mem::take(&mut self.transcript_state.older_due)
-            && self.transcript_state.older.is_some()
+        } else if std::mem::take(&mut self.transcript.older_due) && self.transcript.older.is_some()
         {
             self.selected.clone().map(|id| Work::Hydrate {
                 id,
-                before: self.transcript_state.older,
+                before: self.transcript.older,
             })
         } else {
             None
@@ -413,7 +414,7 @@ impl App {
                 Ok(()) => {
                     self.busy = true;
                     if snapshot {
-                        self.link_state.snapshot_inflight = true;
+                        self.link.snapshot_inflight = true;
                     }
                 }
                 Err(error) => {
@@ -423,7 +424,7 @@ impl App {
                         self.action = None;
                     }
                     if matches!(work, Work::Commands(_)) {
-                        self.popup.commands_due = true;
+                        self.commands_due = true;
                     }
                     self.report(Err("Host worker unavailable".into()));
                 }
@@ -435,10 +436,10 @@ impl App {
     pub(super) fn subscribed(&mut self, result: Result<Box<dyn Subscription>, String>) {
         match result.and_then(spawn_feed) {
             Ok(feed) => {
-                self.link_state.feed = Some(feed);
-                self.link_state.link = Link::Up;
-                self.link_state.lists_due = true;
-                self.link_state.connected = true;
+                self.link.feed = Some(feed);
+                self.link.state = Link::Up;
+                self.link.lists_due = true;
+                self.link.connected = true;
                 if matches!(
                     self.status_kind,
                     StatusKind::Disconnected | StatusKind::Connecting
@@ -451,7 +452,7 @@ impl App {
                 self.rehydrate();
             }
             Err(error) => {
-                self.link_state.link = Link::Down(Instant::now() + RECONNECT);
+                self.link.state = Link::Down(Instant::now() + RECONNECT);
                 self.lost(disconnected_status(error));
             }
         }
@@ -486,7 +487,7 @@ impl App {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
             Completion::Hydrated { id, before, result }
-                if self.transcript_state.transcript_agent.as_ref() == Some(&id) =>
+                if self.transcript.agent.as_ref() == Some(&id) =>
             {
                 match result {
                     Ok(page) => self.hydrated(before, page),
@@ -514,11 +515,11 @@ impl App {
             } => {
                 self.mutation_pending = false;
                 if result.is_ok()
-                    && self.inbox.inbox_request.as_ref() == Some(&id)
-                    && revision == self.inbox.inbox_revision
+                    && self.inbox.request.as_ref() == Some(&id)
+                    && revision == self.inbox.revision
                 {
-                    self.inbox.inbox_editor.clear();
-                    self.inbox.inbox_revision += 1;
+                    self.inbox.editor.clear();
+                    self.inbox.revision += 1;
                 }
                 // Answering the last open request returns to where the owner
                 // came from rather than leaving them on an empty inbox.
@@ -527,7 +528,7 @@ impl App {
                     && self.inbox.requests.iter().all(|r| r.id == id)
                 {
                     self.focus = self.prior_focus;
-                    self.inbox.inbox_detail_open = false;
+                    self.inbox.detail_open = false;
                 }
                 self.report(result.map(|()| "Inbox response accepted".into()));
             }
@@ -553,22 +554,23 @@ impl App {
                     StopMode::Park => "Park",
                     StopMode::Kill => "Kill",
                 };
-                self.set_status(match (mode, result) {
-                    (_, Err(error)) => format!("{verb} {name} refused: {error}"),
-                    (StopMode::Park, Ok(now @ Lifecycle::Parked { .. }))
-                        if before.as_ref() != Some(&now) =>
-                    {
-                        format!("Parked {name}")
+                self.set_status(match result {
+                    Err(error) => format!("{verb} {name} refused: {error}"),
+                    Ok(now) => {
+                        let changed = before.as_ref() != Some(&now);
+                        match (mode, &now) {
+                            (StopMode::Park, Lifecycle::Parked { .. }) if changed => {
+                                format!("Parked {name}")
+                            }
+                            (StopMode::Kill, Lifecycle::Stopped(_)) if changed => {
+                                format!("Killed {name}")
+                            }
+                            _ => format!(
+                                "{verb} {name} changed nothing: it is {}",
+                                lifecycle_name(&now)
+                            ),
+                        }
                     }
-                    (StopMode::Kill, Ok(now @ Lifecycle::Stopped(_)))
-                        if before.as_ref() != Some(&now) =>
-                    {
-                        format!("Killed {name}")
-                    }
-                    (_, Ok(now)) => format!(
-                        "{verb} {name} changed nothing: it is {}",
-                        lifecycle_name(&now)
-                    ),
                 });
                 self.dirty = true;
             }
@@ -606,7 +608,7 @@ impl App {
                     .take_if(|deferred| deferred.agent == id);
                 match result {
                     Ok(commands) => {
-                        self.popup.commands.insert(id.clone(), commands);
+                        self.commands.insert(id.clone(), commands);
                         if let Some(PendingSubmit {
                             text,
                             mode,
@@ -694,7 +696,7 @@ impl App {
                 result,
             } => self.on_controlled(id, action, revision, result),
             Completion::Presence { presence, result } => {
-                self.link_state.reported_presence = Some(presence);
+                self.link.reported_presence = Some(presence);
                 if let Err(error) = result {
                     eprintln!("demi: TUI presence telemetry: {error}");
                 }
@@ -768,7 +770,7 @@ impl App {
                 .clipboard
                 .set_text(text)
                 .map(|()| format!("Copied {}'s last assistant response", name))
-                .map_err(|error| format!("clipboard unavailable: {error}")),
+                .map_err(clipboard_unavailable),
             AgentControlResult::AssistantText { text: None } => {
                 Ok(format!("{name}: no assistant response to copy"))
             }
@@ -833,7 +835,7 @@ impl App {
         if self.editor_agent == self.selected {
             return;
         }
-        self.popup.commands_due = self.selected.is_some();
+        self.commands_due = self.selected.is_some();
         self.popup.picker = None;
 
         let was_unbound = self.editor_agent.is_none();

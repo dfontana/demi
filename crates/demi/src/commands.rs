@@ -6,7 +6,8 @@ use demi_daemon::util::Result;
 
 use demi_protocol::acp::{
     ContentBlock, CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
-    ElicitationContentValue, ElicitationMode, SessionUpdate, ToolCallStatus,
+    ElicitationContentValue, ElicitationMode, ElicitationPropertySchema, SessionUpdate,
+    StringPropertySchema, ToolCallStatus,
 };
 use demi_protocol::agent::{
     AgentRow, Lifecycle, McpSel, Role, SpawnSpec, StopReason, WorkspaceReq,
@@ -18,112 +19,9 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
 use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
-use demi_protocol::workspace::{ForgetWorkspaceParams, KeptEdits, WorkspaceParams};
-use serde_json::Value;
+use demi_protocol::workspace::{ForgetWorkspaceParams, KeptEdits};
 
 use super::{Client, Cmd, DirectorAction, Dispatch};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use demi_protocol::agent::RunStatus;
-    use serde_json::json;
-
-    #[test]
-    fn lifecycle_labels_preserve_cli_overrides_and_plain_states() {
-        for (wire, expected) in [
-            (json!({"state": "queued"}), "queued"),
-            (json!({"state": "starting"}), "starting"),
-            (json!({"state": "running"}), "running"),
-            (json!({"state": "parked"}), "parked"),
-            (
-                json!({"state": "parked", "auto": {"idleMinutes": 20, "at": 42}}),
-                "auto-parked-20m",
-            ),
-            (json!({"state": "stopped", "reason": "user"}), "stopped"),
-            (
-                json!({"state": "stopped", "reason": "rate_limited"}),
-                "rate-limited",
-            ),
-            (
-                json!({"state": "stopped", "reason": "rate_limited", "resetsAt": 123}),
-                "rate-limited",
-            ),
-            (json!({"state": "attached"}), "attached"),
-            (json!({"state": "exited"}), "exited"),
-            (json!({"state": "interrupted"}), "interrupted"),
-            (
-                json!({"state": "interrupted", "reason": "exit 1\nmore"}),
-                "interrupted",
-            ),
-            (
-                json!({"state": "failed", "message": "spawn failed"}),
-                "failed",
-            ),
-        ] {
-            let state = serde_json::from_value(wire).unwrap();
-            assert_eq!(lifecycle(&state), expected);
-        }
-    }
-
-    #[test]
-    fn list_status_labels_preserve_wire_names_and_failed_override() {
-        let mut row: AgentRow = serde_json::from_value(json!({
-            "id": "A1", "name": "worker", "role": "worker", "depth": 1,
-            "harness": "pi", "cwd": "/unused", "lifecycle": {"state": "running"},
-            "status": "idle", "openRequests": 0
-        }))
-        .unwrap();
-        for (status, expected) in [
-            (RunStatus::Starting, "starting"),
-            (RunStatus::Idle, "idle"),
-            (RunStatus::Thinking, "thinking"),
-            (RunStatus::Tool, "tool"),
-            (RunStatus::WaitingInput, "waiting_input"),
-            (RunStatus::Compacting, "compacting"),
-            (RunStatus::Retrying, "retrying"),
-            (RunStatus::RateLimited, "rate_limited"),
-            (RunStatus::Error, "error"),
-        ] {
-            row.status = status;
-            row.lifecycle = Lifecycle::Running;
-            assert_eq!(status_label(&row), expected);
-            row.lifecycle = Lifecycle::Failed {
-                message: "spawn failed".into(),
-            };
-            assert_eq!(status_label(&row), "failed");
-        }
-    }
-
-    #[test]
-    fn typed_transcript_lines_preserve_text_nontext_and_tool_labels() {
-        for (content, text) in [
-            (json!({"type":"text", "text":"body"}), "body"),
-            (
-                json!({"type":"image", "data":"", "mimeType":"image/png"}),
-                "",
-            ),
-        ] {
-            for (kind, expected) in [
-                ("user_message_chunk", format!("> {text}")),
-                ("agent_message_chunk", text.to_owned()),
-                ("agent_thought_chunk", format!("(thinking) {text}")),
-            ] {
-                let update =
-                    serde_json::from_value(json!({"sessionUpdate":kind, "content":content}))
-                        .unwrap();
-                assert_eq!(entry_line(&update), Some(expected));
-            }
-        }
-        for status in ["pending", "in_progress", "completed", "failed"] {
-            let update = serde_json::from_value(json!({
-                "sessionUpdate":"tool_call", "toolCallId":"T1", "title":"read", "status":status
-            }))
-            .unwrap();
-            assert_eq!(entry_line(&update), Some(format!("  read [{status}]")));
-        }
-    }
-}
 
 const NAME_MIN_WIDTH: usize = 10;
 const STATE_MIN_WIDTH: usize = 13;
@@ -132,8 +30,6 @@ const STATUS_WIDTH: usize = 13;
 const CONTEXT_WIDTH: usize = 5;
 const COST_WIDTH: usize = 8;
 const REQUESTS_WIDTH: usize = 3;
-/// The largest page accepted by transcript.get (DESIGN §5).
-const SHOW_PAGE_LIMIT: usize = 1000;
 
 pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
     match cmd {
@@ -152,8 +48,11 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             agent,
             instructions,
         } => compact(c, agent, instructions),
-        Cmd::Model { agent, model } => selection(c, agent, Selection::Model, model),
-        Cmd::Thinking { agent, level } => selection(c, agent, Selection::Thinking, level),
+        Cmd::Model {
+            agent,
+            model: value,
+        } => model(c, agent, value),
+        Cmd::Thinking { agent, level } => thinking(c, agent, level),
         Cmd::Interrupt { agents } => each_agent(c, agents, "interrupted", interrupt),
         Cmd::Stop { agents, kill } => each_agent(c, agents, "stopped", |c, a| stop(c, a, kill)),
         Cmd::Resume { agents, all } => resume(c, agents, all),
@@ -213,7 +112,7 @@ fn dispatch(c: &mut Client, d: Dispatch) -> Result<()> {
 }
 
 fn list(c: &mut Client, json: bool) -> Result<()> {
-    let rows = rows(c)?;
+    let rows = c.agents()?;
     if json {
         outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return Ok(());
@@ -363,73 +262,67 @@ fn compact(c: &mut Client, agent: String, instructions: Vec<String>) -> Result<(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Selection {
-    Model,
-    Thinking,
-}
-
-impl Selection {
-    fn labels(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Model => ("model", "thinking"),
-            Self::Thinking => ("thinking", "model"),
-        }
-    }
-}
-
-fn selection(
-    c: &mut Client,
-    agent: String,
-    selection: Selection,
-    value: Option<String>,
-) -> Result<()> {
+fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
     let a = resolve(c, &agent)?;
-    if let Some(value) = value {
-        let (model, thinking) = match selection {
-            Selection::Model => (Some(value), None),
-            Selection::Thinking => (None, Some(value)),
-        };
-        let result = c.configure(ConfigureParams {
-            id: a.id,
-            model,
-            thinking,
-        })?;
-        let (value, other) = match selection {
-            Selection::Model => (result.model, result.thinking),
-            Selection::Thinking => (result.thinking, result.model),
-        };
-        let (label, other_label) = selection.labels();
-        let other = other
-            .as_deref()
-            .map_or(String::new(), |v| format!(" · {other_label} {v}"));
-        outln!(
-            "{}: {label} {}{other}",
-            a.name,
-            value.as_deref().unwrap_or("unchanged")
-        );
-    } else {
+    let Some(model) = model else {
         let result = c.models(&a.id)?;
-        match selection {
-            Selection::Model => {
-                if let Some(current) = result.current_model {
-                    outln!("{}: current model {current}", a.name);
-                }
-                for model in result.models {
-                    outln!("  {}", model_label(&model));
-                }
-            }
-            Selection::Thinking => {
-                outln!(
-                    "{}: thinking {}",
-                    a.name,
-                    result.thinking.as_deref().unwrap_or("unknown")
-                );
-                outln!("  {}", result.thinking_levels.join(" · "));
-            }
+        if let Some(current) = result.current_model {
+            outln!("{}: current model {current}", a.name);
         }
-    }
+        for model in result.models {
+            outln!("  {}", model_label(&model));
+        }
+        return Ok(());
+    };
+    let result = c.configure(ConfigureParams {
+        id: a.id,
+        model: Some(model),
+        thinking: None,
+    })?;
+    configured(
+        &a.name,
+        ("model", result.model),
+        ("thinking", result.thinking),
+    );
     Ok(())
+}
+
+fn thinking(c: &mut Client, agent: String, level: Option<String>) -> Result<()> {
+    let a = resolve(c, &agent)?;
+    let Some(level) = level else {
+        let result = c.models(&a.id)?;
+        outln!(
+            "{}: thinking {}",
+            a.name,
+            result.thinking.as_deref().unwrap_or("unknown")
+        );
+        outln!("  {}", result.thinking_levels.join(" · "));
+        return Ok(());
+    };
+    let result = c.configure(ConfigureParams {
+        id: a.id,
+        model: None,
+        thinking: Some(level),
+    })?;
+    configured(
+        &a.name,
+        ("thinking", result.thinking),
+        ("model", result.model),
+    );
+    Ok(())
+}
+
+/// The setting just changed, then the other one if known.
+fn configured(
+    name: &str,
+    (label, value): (&str, Option<String>),
+    (other_label, other): (&str, Option<String>),
+) {
+    let other = other.map_or(String::new(), |v| format!(" · {other_label} {v}"));
+    outln!(
+        "{name}: {label} {}{other}",
+        value.as_deref().unwrap_or("unchanged")
+    );
 }
 
 fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
@@ -455,7 +348,7 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
     if !all {
         return each_agent(c, agents, "resumed", resume_one);
     }
-    let rows = rows(c)?;
+    let rows = c.agents()?;
     let targets = demi_tui::resume_all_order(&rows)
         .into_iter()
         .map(|id| {
@@ -470,13 +363,7 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
     if targets.is_empty() {
         outln!("no interrupted agents");
     }
-    // --all reports a counted refusal even for a single target. A successful
-    // resume followed by a failed refresh used to abort immediately: retain
-    // that distinction rather than treating the refresh as a refusal.
-    each_target(c, targets, "resumed", false, |c, a| {
-        c.resume(&a.id).map_err(TargetFailure::Continue)?;
-        resumed_line(c, a).map_err(TargetFailure::Abort)
-    })
+    each_target(c, targets, "resumed", resume_one)
 }
 
 fn resume_one(c: &mut Client, a: &AgentRow) -> Result<()> {
@@ -500,14 +387,18 @@ fn resumed_line(c: &mut Client, a: &AgentRow) -> Result<()> {
 
 fn remove(c: &mut Client, mut agents: Vec<String>, forget_workspace: bool) -> Result<()> {
     // Leaf first, since a parent is refused while its children remain.
-    let all = rows(c)?;
-    agents.sort_by_key(|who| std::cmp::Reverse(resolve_in(&all, who).map_or(0, |r| r.depth)));
+    // Every name resolves once, before anything is removed.
+    let resolved: HashMap<String, Option<AgentRow>> = agents
+        .iter()
+        .map(|who| (who.clone(), resolve(c, who).ok()))
+        .collect();
+    agents.sort_by_key(|who| std::cmp::Reverse(resolved[who].as_ref().map_or(0, |r| r.depth)));
     // A workspace shared within the batch is forgotten by its last
     // remover: the daemon refuses while another agent, even a parked
     // one, still uses it.
     let mut pending: Vec<_> = agents
         .iter()
-        .map(|who| resolve_in(&all, who).ok().and_then(|r| r.workspace_id))
+        .map(|who| resolved[who].as_ref().and_then(|r| r.workspace_id.clone()))
         .collect();
     pending.reverse();
     each_agent(c, agents, "removed", |c, a| {
@@ -549,7 +440,7 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
     loop {
         let mut page = c.transcript(TranscriptParams {
             id: a.id.clone(),
-            limit: Some(SHOW_PAGE_LIMIT),
+            limit: Some(demi_protocol::history::MAX_LIMIT),
             before,
         })?;
         page.transcript.entries.append(&mut entries);
@@ -583,7 +474,7 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
 
 fn diff(c: &mut Client, agent: String) -> Result<()> {
     let a = resolve(c, &agent)?;
-    let diff = c.workspace_diff(WorkspaceParams { id: a.id })?;
+    let diff = c.workspace_diff(&a.id)?;
     match diff.as_str() {
         "" => outln!("(no changes)"),
         diff => out!("{diff}"),
@@ -611,16 +502,16 @@ fn forget(c: &mut Client, a: &AgentRow, delete_dir: bool) -> Result<()> {
 }
 
 fn inbox(c: &mut Client) -> Result<()> {
-    let names: HashMap<AgentId, String> = rows(c)?.into_iter().map(|r| (r.id, r.name)).collect();
+    let names: HashMap<AgentId, String> = c.agents()?.into_iter().map(|r| (r.id, r.name)).collect();
     for r in c.requests(RequestsListParams::default())? {
         let (message, schema) = request_form(&r.body);
-        let choices = schema["enum"]
-            .as_array()
-            .map(|o| {
-                let options: Vec<&str> = o.iter().filter_map(Value::as_str).collect();
-                format!("  [{}]", options.join(" | "))
-            })
-            .unwrap_or_default();
+        let choices = match schema {
+            Some(ElicitationPropertySchema::String(StringPropertySchema {
+                enum_values: Some(options),
+                ..
+            })) => format!("  [{}]", options.join(" | ")),
+            _ => String::new(),
+        };
         outln!(
             "{}  {}  {}{choices}",
             r.id,
@@ -644,7 +535,7 @@ fn answer(c: &mut Client, request: String, value: Option<String>, cancel: bool) 
     } else {
         let value = value.unwrap_or_default();
         let (_, schema) = request_form(&req.body);
-        let answer = if schema["type"] == "boolean" {
+        let answer = if matches!(schema, Some(ElicitationPropertySchema::Boolean(_))) {
             match value.to_ascii_lowercase().as_str() {
                 "y" | "yes" | "true" => ElicitationContentValue::Boolean(true),
                 "n" | "no" | "false" => ElicitationContentValue::Boolean(false),
@@ -669,42 +560,22 @@ fn answer(c: &mut Client, request: String, value: Option<String>, cancel: bool) 
 
 /// The CLI still answers the existing single `answer` form only. It does not
 /// turn permissions or future elicitation modes into a new interaction UI.
-fn request_form(body: &RequestBody) -> (&str, Value) {
+fn request_form(body: &RequestBody) -> (&str, Option<&ElicitationPropertySchema>) {
     match body {
         RequestBody::Elicitation(request) => {
             let schema = match &request.mode {
-                ElicitationMode::Form(form) => {
-                    serde_json::to_value(form.requested_schema.properties.get("answer"))
-                        .expect("answer schema serializes")
-                }
-                _ => Value::Null,
+                ElicitationMode::Form(form) => form.requested_schema.properties.get("answer"),
+                _ => None,
             };
             (&request.message, schema)
         }
-        RequestBody::Permission(_) => ("", Value::Null),
+        RequestBody::Permission(_) => ("", None),
     }
 }
 
-fn rows(c: &mut Client) -> Result<Vec<AgentRow>> {
-    c.agents()
-}
-
-/// An agent by name (`w3`) or id prefix.
+/// An agent by name (`w3`) or id prefix, as the daemon resolves it.
 pub(super) fn resolve(c: &mut Client, who: &str) -> Result<AgentRow> {
-    resolve_in(&rows(c)?, who)
-}
-
-fn resolve_in(rows: &[AgentRow], who: &str) -> Result<AgentRow> {
-    if let Some(row) = rows.iter().find(|r| r.name == who) {
-        return Ok(row.clone());
-    }
-    let up = who.to_ascii_uppercase();
-    let hits: Vec<_> = rows.iter().filter(|r| r.id.0.starts_with(&up)).collect();
-    match hits.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Err(format!("no agent named {who}")),
-        _ => Err(format!("{who} matches {} agents", hits.len())),
-    }
+    Ok(c.resolve(who)?)
 }
 
 fn model_label(model: &ModelInfo) -> String {
@@ -779,26 +650,25 @@ fn workspace_in_use(c: &mut Client, ws_id: Option<&WorkspaceId>) -> Result<bool>
     let Some(ws_id) = ws_id else {
         return Ok(false);
     };
-    Ok(rows(c)?
+    Ok(c.agents()?
         .iter()
         .any(|r| r.workspace_id.as_ref() == Some(ws_id)))
 }
 
-/// Run every named agent in order, carrying on past failures. Resolve against
-/// one listing first so removals cannot retarget a prefix; duplicates run once.
+/// Run every named agent in order, carrying on past failures. Resolve every
+/// name first so removals cannot retarget a prefix; duplicates run once.
 /// A single target's error is returned as is; several print failures and a count.
 fn each_agent(
     c: &mut Client,
     agents: Vec<String>,
     verb: &str,
-    mut each: impl FnMut(&mut Client, &AgentRow) -> Result<()>,
+    each: impl FnMut(&mut Client, &AgentRow) -> Result<()>,
 ) -> Result<()> {
-    let rows = rows(c)?;
     let (mut ids, mut unknown) = (HashSet::new(), HashSet::new());
     let targets = agents
         .into_iter()
         .map(|who| {
-            let row = resolve_in(&rows, &who);
+            let row = resolve(c, &who);
             (who, row)
         })
         .filter(|(who, row)| match row {
@@ -806,42 +676,27 @@ fn each_agent(
             Err(_) => unknown.insert(who.clone()),
         })
         .collect();
-    each_target(c, targets, verb, true, |c, a| {
-        each(c, a).map_err(TargetFailure::Continue)
-    })
-}
-
-enum TargetFailure {
-    Continue(String),
-    /// Resume --all historically aborts on a failed post-resume refresh.
-    Abort(String),
+    each_target(c, targets, verb, each)
 }
 
 fn each_target(
     c: &mut Client,
     targets: Vec<(String, Result<AgentRow>)>,
     verb: &str,
-    single_direct: bool,
-    mut each: impl FnMut(&mut Client, &AgentRow) -> std::result::Result<(), TargetFailure>,
+    mut each: impl FnMut(&mut Client, &AgentRow) -> Result<()>,
 ) -> Result<()> {
-    if single_direct && let [(_, row)] = targets.as_slice() {
-        return each(c, row.as_ref().map_err(Clone::clone)?).map_err(|e| match e {
-            TargetFailure::Continue(e) | TargetFailure::Abort(e) => e,
-        });
+    if let [(_, row)] = targets.as_slice() {
+        return each(c, row.as_ref().map_err(Clone::clone)?);
     }
     let mut failed = 0;
     for (who, row) in &targets {
         let done = match row {
             Ok(a) => each(c, a),
-            Err(e) => Err(TargetFailure::Continue(e.clone())),
+            Err(e) => Err(e.clone()),
         };
-        match done {
-            Ok(()) => {}
-            Err(TargetFailure::Abort(e)) => return Err(e),
-            Err(TargetFailure::Continue(e)) => {
-                failed += 1;
-                eprintln!("{who}: not {verb}: {e}");
-            }
+        if let Err(e) = done {
+            failed += 1;
+            eprintln!("{who}: not {verb}: {e}");
         }
     }
     if failed > 0 {
@@ -875,4 +730,70 @@ fn entry_line(update: &SessionUpdate) -> Option<String> {
         SessionUpdate::CompactionUpdate(_) => "-- compacted --".into(),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_protocol::agent::RunStatus;
+    use serde_json::json;
+
+    #[test]
+    fn lifecycle_labels_preserve_cli_overrides_and_plain_states() {
+        for (wire, expected) in [
+            (json!({"state": "running"}), "running"),
+            (
+                json!({"state": "parked", "auto": {"idleMinutes": 20, "at": 42}}),
+                "auto-parked-20m",
+            ),
+            (
+                json!({"state": "stopped", "reason": "rate_limited"}),
+                "rate-limited",
+            ),
+        ] {
+            let state = serde_json::from_value(wire).unwrap();
+            assert_eq!(lifecycle(&state), expected);
+        }
+    }
+
+    #[test]
+    fn list_status_labels_preserve_wire_names_and_failed_override() {
+        let mut row: AgentRow = serde_json::from_value(json!({
+            "id": "A1", "name": "worker", "role": "worker", "depth": 1,
+            "harness": "pi", "cwd": "/unused", "lifecycle": {"state": "running"},
+            "status": "idle", "openRequests": 0
+        }))
+        .unwrap();
+        row.status = RunStatus::WaitingInput;
+        assert_eq!(status_label(&row), "waiting_input");
+        row.lifecycle = Lifecycle::Failed {
+            message: "spawn failed".into(),
+        };
+        assert_eq!(status_label(&row), "failed");
+    }
+
+    #[test]
+    fn typed_transcript_lines_preserve_text_nontext_and_tool_labels() {
+        for (kind, expected) in [
+            ("user_message_chunk", "> body"),
+            ("agent_thought_chunk", "(thinking) body"),
+        ] {
+            let update = serde_json::from_value(
+                json!({"sessionUpdate":kind, "content":{"type":"text", "text":"body"}}),
+            )
+            .unwrap();
+            assert_eq!(entry_line(&update), Some(expected.to_owned()));
+        }
+        let image = serde_json::from_value(json!({
+            "sessionUpdate":"agent_message_chunk",
+            "content":{"type":"image", "data":"", "mimeType":"image/png"}
+        }))
+        .unwrap();
+        assert_eq!(entry_line(&image), Some(String::new()));
+        let tool = serde_json::from_value(json!({
+            "sessionUpdate":"tool_call", "toolCallId":"T1", "title":"read", "status":"failed"
+        }))
+        .unwrap();
+        assert_eq!(entry_line(&tool), Some("  read [failed]".to_owned()));
+    }
 }

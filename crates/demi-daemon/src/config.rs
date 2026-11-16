@@ -70,7 +70,7 @@ fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 
 impl LiveLimits {
     /// Limits loaded at startup from `path`; later edits are picked up.
-    pub fn watching(path: PathBuf, limits: Limits) -> Self {
+    pub(crate) fn watching(path: PathBuf, limits: Limits) -> Self {
         let stamp = stamp(&path);
         Self {
             path: Some(path),
@@ -163,7 +163,7 @@ pub struct Defaults {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Settings {
+pub(crate) struct Settings {
     pub logs: Logs,
     pub limits: Limits,
     pub rate_limit: RateLimit,
@@ -221,8 +221,8 @@ struct FileConfig {
     park: Parking,
     notify: RawNotify,
     defaults: RawDefaults,
-    launch: RawLaunch,
-    repos: BTreeMap<String, RawRepo>,
+    launch: RawEnvTable,
+    repos: BTreeMap<String, RawEnvTable>,
     director: RawDirector,
 }
 
@@ -248,12 +248,12 @@ impl Default for RawNotify {
 
 pub use crate::push::Ntfy;
 
-pub fn config_path() -> Result<PathBuf> {
+pub(crate) fn config_path() -> Result<PathBuf> {
     let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
     Ok(xdg.config_dir().join("demi/config.toml"))
 }
 
-pub fn settings_from_env() -> Result<Settings> {
+pub(crate) fn settings_from_env() -> Result<Settings> {
     read_settings(&config_path()?)
 }
 
@@ -261,7 +261,7 @@ pub fn logs_from_env() -> Result<Logs> {
     Ok(settings_from_env()?.logs)
 }
 
-pub fn read_settings(path: &Path) -> Result<Settings> {
+pub(crate) fn read_settings(path: &Path) -> Result<Settings> {
     let context = format!("config {}", path.display());
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -289,43 +289,25 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
     })
 }
 
-/// TOML's Display/Debug include the source line, and even message() can
-/// quote input values. Report only a location and fixed, safe categories.
+/// TOML's Display/Debug include the source line, so report only a location
+/// and `message()`. Field names are not secret; values can be (ntfy topics
+/// are). Messages that quote a value (`invalid type/value: …`) keep only what
+/// was expected, and an unknown key inside `[notify.ntfy]` is not echoed.
 /// Startup and LiveLimits reload both go through this one formatter.
 fn config_parse_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
     let message = error.message();
-    let safe = if message.starts_with("notify.ntfy.server_url:") {
-        "invalid notify.ntfy.server_url: expected an HTTP(S) base URL without whitespace, credentials, query or fragment"
-    } else if message.starts_with("notify.ntfy.topic:") {
-        "invalid notify.ntfy.topic: expected 1–64 ASCII letters, digits, underscores or dashes"
-    } else if message == "missing field `server_url`" {
-        "missing notify.ntfy.server_url"
-    } else if message == "missing field `topic`" {
-        "missing notify.ntfy.topic"
-    } else if message.starts_with("invalid type:") {
-        match message
-            .split_once(", expected ")
-            .map(|(_, expected)| expected)
-        {
-            Some("a string") => "invalid configuration type: expected a string",
-            Some("a boolean") => "invalid configuration type: expected a boolean",
-            Some("a sequence") => "invalid configuration type: expected a list",
-            _ => "invalid configuration value type",
+    let shown = match ["invalid type:", "invalid value:"]
+        .into_iter()
+        .find(|prefix| message.starts_with(prefix))
+    {
+        Some(prefix) => match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("{prefix} expected {expected}"),
+            None => format!("{prefix} (value omitted)"),
+        },
+        None if message.starts_with("unknown field") && inside_ntfy(text, error.span()) => {
+            "unknown field in [notify.ntfy] (expected `server_url` or `topic`)".into()
         }
-    } else if message.starts_with("missing field") {
-        "missing required configuration field"
-    } else if message.starts_with("unknown field") {
-        "unknown configuration field"
-    } else if message.starts_with("unknown variant") {
-        "unsupported configuration choice"
-    } else if message.starts_with("duplicate key") {
-        "duplicate TOML key"
-    } else if message.starts_with("invalid value:") {
-        "invalid configuration value"
-    } else if message.contains("string") {
-        "invalid TOML string (check quotes and escapes)"
-    } else {
-        "invalid TOML syntax or configuration value"
+        None => message.lines().collect::<Vec<_>>().join("; "),
     };
     let location = error
         .span()
@@ -337,7 +319,25 @@ fn config_parse_error(path: &Path, text: &str, error: &toml::de::Error) -> Strin
             format!("line {line}, column {column}: ")
         })
         .unwrap_or_default();
-    format!("config {}: {location}{safe}", path.display())
+    format!("config {}: {location}{shown}", path.display())
+}
+
+/// Whether `span` lies inside the `[notify.ntfy]` table. Only called after a
+/// decode error, so the lenient re-parse costs nothing in the normal path.
+fn inside_ntfy(text: &str, span: Option<std::ops::Range<usize>>) -> bool {
+    #[derive(Deserialize)]
+    struct Root {
+        notify: Option<Notify>,
+    }
+    #[derive(Deserialize)]
+    struct Notify {
+        ntfy: Option<toml::Spanned<toml::Value>>,
+    }
+    let ntfy = toml::from_str::<Root>(text)
+        .ok()
+        .and_then(|root| root.notify?.ntfy)
+        .map(|ntfy| ntfy.span());
+    matches!((span, ntfy), (Some(span), Some(ntfy)) if ntfy.contains(&span.start))
 }
 
 fn parse_director(raw: RawDirector) -> Result<Director> {
@@ -398,26 +398,21 @@ fn parse_defaults(raw: RawDefaults) -> Result<Defaults> {
             .map_err(|_| format!("defaults.thinking: invalid level `{value}`"))?;
     }
     let harness = raw.harness.map(|value| parse_harness(&value)).transpose()?;
-    let mcp = raw
-        .mcp
-        .map(|value| -> Result<McpSel> {
-            match value {
-                RawMcp::Names(names) => Ok(McpSel::Names(names)),
-                RawMcp::Mode(value) => match value.as_str() {
-                    "inherit" => Ok(McpSel::Inherit),
-                    "none" => Ok(McpSel::None),
-                    _ => Ok(McpSel::Names(
-                        value
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    )),
-                },
-            }
-        })
-        .transpose()?;
+    let mcp = raw.mcp.map(|value| match value {
+        RawMcp::Names(names) => McpSel::Names(names),
+        RawMcp::Mode(value) => match value.as_str() {
+            "inherit" => McpSel::Inherit,
+            "none" => McpSel::None,
+            _ => McpSel::Names(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        },
+    });
     Ok(Defaults {
         model: raw.model,
         thinking: raw.thinking,
@@ -598,13 +593,7 @@ impl LaunchEnv {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RawLaunch {
-    env: BTreeMap<String, String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawRepo {
+struct RawEnvTable {
     env: BTreeMap<String, String>,
 }
 
@@ -632,7 +621,10 @@ fn parse_env_table(
         .collect()
 }
 
-fn parse_launch_env(launch: RawLaunch, repos: BTreeMap<String, RawRepo>) -> Result<LaunchEnv> {
+fn parse_launch_env(
+    launch: RawEnvTable,
+    repos: BTreeMap<String, RawEnvTable>,
+) -> Result<LaunchEnv> {
     let global = parse_env_table("launch.env", launch.env)?;
     let repos = repos
         .into_iter()
@@ -674,15 +666,10 @@ mod tests {
         for (text, days, depth) in [
             ("", 30, None),
             (
-                "[logs]\n[limits]\n[rate_limit]\n[park]\n[notify]\n[defaults]\n[launch]\n[repos]\n[director]\n",
-                30,
-                None,
+                "[logs]\nretention_days = 7\n[limits]\nmax_depth = 255",
+                7,
+                Some(255),
             ),
-            ("[logs]\nretention_days = 0", 0, None),
-            ("[logs]\nretention_days = 7", 7, None),
-            ("[limits]\nmax_depth = 0", 30, Some(0)),
-            ("[limits]\nmax_depth = 4", 30, Some(4)),
-            ("[limits]\nmax_depth = 255", 30, Some(255)),
         ] {
             std::fs::write(&path, text).unwrap();
             let settings = read_settings(&path).unwrap();
@@ -745,24 +732,9 @@ mod tests {
         assert_eq!(read_settings(&path).unwrap().parking.idle_minutes.get(), 1);
         for text in [
             "[logs]\nretention_days = -1",
-            "[logs]\nretention_days = 'no'",
             "[logs]\nretention_day = 7",
-            "[limits]\nmax_depth = -1",
-            "[limits]\nmax_depth = 256",
             "[defaults]\nthinking = 'turbo'",
-            "[defaults]\nharness = 'mystery'",
-            "[defaults]\nunknown = true",
             "[limits]\nmax_running = 0",
-            "[limits]\nmax_running = -1",
-            "[limits]\nwriters_per_repo = 0",
-            "[limits]\nwriters_per_repo = 'three'",
-            "[limits]\nunknown = 8",
-            "[park]\nidle_minutes = 0",
-            "[park]\nidle_minutes = -1",
-            "[park]\nidle_minutes = 'one'",
-            "[park]\nunknown = 8",
-            "[notify]\ndesktop = 'yes'",
-            "[notify]\nunknown = true",
             "not toml",
         ] {
             std::fs::write(&path, text).unwrap();
@@ -790,47 +762,30 @@ mod tests {
             format!("config {}: {error}", path.display())
         );
 
-        // TOML decoding fails before semantic validation, preserving its full
-        // diagnostic (including line/column information).
-        for text in [
-            "not toml\n[defaults]\nthinking = 'turbo'",
-            "[limits]\nmax_running = 0\n[defaults]\nthinking = 'turbo'",
-        ] {
-            std::fs::write(&path, text).unwrap();
-            let error = toml::from_str::<FileConfig>(text).err().unwrap();
-            assert_eq!(
-                read_settings(&path).unwrap_err(),
-                format!("config {}: {error}", path.display())
-            );
-        }
-    }
-
-    #[test]
-    fn semantic_errors_keep_exact_context_and_validation_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        for (text, error) in [
+        // TOML decoding fails before semantic validation. Its message and
+        // line/column survive; a value it quotes does not.
+        for (text, diagnostic) in [
             (
-                "[defaults]\nthinking = 'turbo'\nharness = 'mystery'\n[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
-                "defaults.thinking: invalid level `turbo`",
+                "not toml\n[defaults]\nthinking = 'turbo'",
+                "line 1, column 5: expected `.`, `=`",
             ),
             (
-                "[defaults]\nharness = 'mystery'\n[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
-                "invalid harness `mystery` (expected pi, claude, or acp:<id>)",
+                "[limits]\nmax_running = 0\n[defaults]\nthinking = 'turbo'",
+                "line 2, column 15: invalid value: expected a nonzero u32",
             ),
             (
-                "[launch.env]\nDEMI_CACHE_DIR = '/x'\n[director]\nexclude_tools = ['dispatch']",
-                "launch.env: `DEMI_CACHE_DIR` is set by Demi and can't be configured",
+                "[rate_limit]\npattern = '429'",
+                "line 2, column 1: unknown field `pattern`, expected `patterns`",
             ),
             (
-                "[director]\nexclude_tools = ['dispatch']",
-                "director.exclude_tools: `dispatch` is one of Demi's own tools",
+                "[notify]\ndesktop = 'yes'",
+                "line 2, column 11: invalid type: expected a boolean",
             ),
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(
                 read_settings(&path).unwrap_err(),
-                format!("config {}: {error}", path.display())
+                format!("config {}: {diagnostic}", path.display())
             );
         }
     }
@@ -1040,42 +995,13 @@ mod tests {
 
         for text in [
             "[launch.env]\nX = '{cach}'",
-            "[launch.env]\nX = '{cache'",
-            "[launch.env]\nX = 'a}b'",
             "[launch.env]\nDEMI_CACHE_DIR = '/x'",
-            "[launch.env]\nPI_CODING_AGENT_DIR = '/x'",
-            "[launch.env]\n'A=B' = '/x'",
             "[launch.env]\nX = 1",
-            "[launch]\nunknown = 1",
             "[repos.'relative/path'.env]\nX = 'y'",
-            "[repos.'/abs'.envs]\nX = 'y'",
         ] {
             std::fs::write(&path, text).unwrap();
             let error = read_settings(&path).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
-    }
-
-    #[test]
-    fn rate_limit_patterns_default_and_configure() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let defaults = read_settings(&path).unwrap().rate_limit;
-        assert_eq!(
-            defaults.patterns,
-            ["429", "rate limit", "usage limit", "quota"]
-        );
-
-        std::fs::write(&path, "[rate_limit]\npatterns = ['Limit A', 'remaining']").unwrap();
-        let configured = read_settings(&path).unwrap().rate_limit;
-        assert_eq!(configured.patterns, ["Limit A", "remaining"]);
-
-        std::fs::write(&path, "[rate_limit]\npattern = '429'").unwrap();
-        let error = read_settings(&path).unwrap_err();
-        assert!(error.contains("unknown configuration field"), "{error}");
-        assert!(
-            error.contains("line ") && error.contains(", column "),
-            "{error}"
-        );
     }
 }

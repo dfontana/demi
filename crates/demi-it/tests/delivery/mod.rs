@@ -49,9 +49,12 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
             .unwrap()
             .is_empty()
     );
-    assert!(c.call("agents.wait", json!({"timeoutMs":120001})).is_err());
     assert!(
-        c.call("agents.wait", json!({"ids":["missing"],"timeoutMs":0}))
+        c.request("agents.wait", json!({"timeoutMs":120001}))
+            .is_err()
+    );
+    assert!(
+        c.request("agents.wait", json!({"ids":["missing"],"timeoutMs":0}))
             .is_err()
     );
     c.ok("agents.stop", json!({"id":id,"mode":"park"}));
@@ -336,13 +339,10 @@ child.wait()
     w.start_with_pi(json!(["python3", wrapper, BIN]));
     let mut c = w.client();
     let gate = w.path("receipt");
-    let parent = c.ok(
+    let parent = c.id(
         "agents.spawn",
         json!({"role":"worker","cwd":w.path("work"),"env":{"DEMI_TEST_RECEIPT_GATE":gate}}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     c.until(&parent, "parent launched", |r| {
         r["lifecycle"]["state"] == "running"
     });
@@ -383,7 +383,7 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     let worker = owner.spawn(&w.path("work"), "one result");
     c.idle(&worker);
     assert!(
-        wait(|| w.daemon_log().contains("accept-to-mark regression")),
+        wait(|| w.daemon_logs().contains("accept-to-mark regression")),
         "must observe acceptance then failed mark"
     );
     assert!(pushes(&mut c, &parent).iter().any(|t| t.contains(&worker)));
@@ -480,10 +480,7 @@ fn queued_follow_up_push_is_delivered_only_when_consumed_and_survives_interrupt_
     c.until(&parent, "killed", |r| r["lifecycle"]["state"] == "stopped");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(state(&w, &second), "pending");
-    let next = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = c.id("director.new", json!({}));
     assert!(
         wait(|| pushes(&mut c, &next).iter().any(|t| t.contains(&second))),
         "the killed director's queued result reaches its replacement"

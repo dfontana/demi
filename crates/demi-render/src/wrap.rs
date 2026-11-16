@@ -83,19 +83,11 @@ pub(crate) fn wrap_rows_indent(
     width: usize,
     indent: Option<usize>,
 ) -> Vec<Row> {
-    wrap_rows_inner(line, width, indent, &[])
+    wrap_rows_soft(line, width, indent, &[])
 }
 
 /// Markdown's parser soft breaks display as spaces but retain source newlines.
-pub(crate) fn wrap_markdown_row(
-    line: Line<'static>,
-    width: usize,
-    soft_breaks: &[usize],
-) -> Vec<Row> {
-    wrap_rows_inner(line, width, None, soft_breaks)
-}
-
-fn wrap_rows_inner(
+pub(crate) fn wrap_rows_soft(
     line: Line<'static>,
     width: usize,
     indent: Option<usize>,

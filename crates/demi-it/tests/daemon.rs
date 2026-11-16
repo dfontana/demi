@@ -5,7 +5,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
@@ -28,10 +27,7 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     let mut c = w.client();
     let worker = c.spawn(&w.path("work"), "worker finishes and idles");
     c.idle(&worker);
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     c.idle(&director);
     let beside = c.spawn(&w.path("work"), "admitted beside idle worker");
     c.idle(&beside);
@@ -39,8 +35,7 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     // The elapsed baseline is intentionally not persisted. After a restart,
     // this worker must get a fresh full minute before it is parked.
     std::thread::sleep(Duration::from_secs(15));
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
     std::thread::sleep(Duration::from_secs(50));
@@ -124,16 +119,15 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
         c.ok("agents.send", json!({"id":fourth,"text":"jump queue"})),
         "queued"
     );
-    assert!(c.call("agents.resume", json!({"id":third})).is_err());
-    assert!(c.call("attach.begin", json!({"id":third})).is_err());
+    assert!(c.request("agents.resume", json!({"id":third})).is_err());
+    assert!(c.request("attach.begin", json!({"id":third})).is_err());
     let mut cli = Command::new(BIN);
     w.env(&mut cli);
     let out = cli.arg("ls").output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("queued"));
 
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert_eq!(c.row(&third)["lifecycle"]["state"], "queued");
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
@@ -157,7 +151,7 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
     let a = c.spawn(&w.path("work"), &busy());
     c.working(&a);
     let err = c
-        .call(
+        .request(
             "agents.spawn",
             json!({"role":"worker","cwd":w.path("work"),"noQueue":true}),
         )
@@ -180,8 +174,7 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
     let next = c.spawn(&w.path("work"), "next");
     c.ok("agents.stop", json!({"id":stopped,"mode":"park"}));
     assert_eq!(c.row(&stopped)["lifecycle"]["state"], "parked");
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.ok("agents.stop", json!({"id":a,"mode":"kill"}));
     c.idle(&next);
@@ -207,8 +200,7 @@ fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
     );
     assert_eq!(c.row(&a)["lifecycle"]["state"], "queued");
     assert!(!w.agent_dir(&a).join("launch.2.json").exists());
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     kill(Pid::from_raw(harness_pid(&b)), Signal::SIGKILL).unwrap();
     c.until(&b, "interrupted", |r| {
@@ -254,13 +246,10 @@ fn limits_a_failed_admission_releases_its_slot_for_the_next_intent() {
     let mut c = w.client();
     let a = c.spawn(&w.path("work"), &busy());
     c.working(&a);
-    let bad = c.ok(
+    let bad = c.id(
         "agents.spawn",
         json!({"role":"worker","cwd":w.path("work"), "workspace":{"kind":"isolated"}}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     let next = c.spawn(&w.path("work"), "after failed workspace");
     assert!(!w.agent_dir(&bad).exists());
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
@@ -283,14 +272,11 @@ fn limits_resume_all_queues_excess_and_never_auto_resumes_interrupted() {
     fs::write(&script, format!("{turn}\n{turn}\n")).unwrap();
     let ids: Vec<_> = (0..4)
         .map(|n| {
-            c.ok(
+            c.id(
                 "agents.spawn",
                 json!({"role":"worker","name":format!("w{n}"),"cwd":w.path("work"),
                     "task":"hello","env":{"DEMI_FAKE_SCRIPT":script}}),
-            )["id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            )
         })
         .collect();
     for id in &ids {
@@ -343,7 +329,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     let repo = w.repo("repo");
     let other_repo = w.repo("other-repo");
     let external = w.path("work/external");
-    w.repo_jj(
+    w.jj(
         &repo,
         &[
             "workspace",
@@ -358,7 +344,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     w.start();
     let mut c = w.client();
     let spawn_writer = |c: &mut Client, cwd: &Path| {
-        c.ok("agents.spawn", json!({"role":"worker","cwd":cwd,"task":busy(), "workspace":{"kind":"isolated","base":"@-"}}))["id"].as_str().unwrap().to_owned()
+        c.id("agents.spawn", json!({"role":"worker","cwd":cwd,"task":busy(), "workspace":{"kind":"isolated","base":"@-"}}))
     };
     let a = spawn_writer(&mut c, &repo);
     let first = c.working(&a);
@@ -367,7 +353,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     let other_writer = spawn_writer(&mut c, &other_repo);
     c.working(&other_writer); // a different repo has its own writer allowance
     let b = spawn_writer(&mut c, &alias);
-    let join = c.ok("agents.spawn", json!({"role":"worker","cwd":repo,"task":"joined", "workspace":{"kind":"join","workspace_id":first["workspaceId"]}}))["id"].as_str().unwrap().to_owned();
+    let join = c.id("agents.spawn", json!({"role":"worker","cwd":repo,"task":"joined", "workspace":{"kind":"join","workspace_id":first["workspaceId"]}}));
     for id in [&b, &join] {
         let row = c.row(id);
         assert_eq!(row["lifecycle"]["state"], "queued");
@@ -378,7 +364,7 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     c.working(&b);
     assert_eq!(c.row(&join)["lifecycle"]["state"], "queued");
     let refused = c
-        .call("workspaces.forget", json!({"id":a,"deleteDir":true}))
+        .request("workspaces.forget", json!({"id":a,"deleteDir":true}))
         .unwrap_err();
     assert!(
         refused["message"]
@@ -466,15 +452,12 @@ fn limits_directors_are_exempt_from_capacity_and_never_park() {
     let worker = c.spawn(&w.path("work"), &busy());
     c.working(&worker);
     // Capacity is full, yet the director is admitted and takes no slot.
-    let d = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let d = c.id("director.ensure", json!({}));
     c.idle(&d);
     let queued = c.spawn(&w.path("work"), "queued behind the worker");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     let err = c
-        .call("agents.stop", json!({"id":d,"mode":"park"}))
+        .request("agents.stop", json!({"id":d,"mode":"park"}))
         .unwrap_err();
     assert!(
         err["message"]
@@ -497,20 +480,14 @@ fn director_new_at_full_capacity_runs_and_leaves_the_queue_alone() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let old = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let old = c.id("director.ensure", json!({}));
     c.idle(&old);
     let mut director = w.agent_client(&old);
     let running = director.spawn(&w.path("work"), &busy());
     c.working(&running);
     let queued = director.spawn(&w.path("work"), "queued child");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
-    let fresh = c.ok("director.new", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let fresh = c.id("director.new", json!({}));
     assert_ne!(fresh, old);
     assert_eq!(c.row(&old)["lifecycle"]["state"], "stopped");
     c.idle(&fresh);
@@ -527,10 +504,7 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let d = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let d = c.id("director.ensure", json!({}));
     c.idle(&d);
     let worker = c.spawn(&w.path("work"), &busy());
     c.working(&worker);
@@ -562,10 +536,14 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
 mod capacity_cases;
 #[path = "delivery/mod.rs"]
 mod delivery_cases;
+#[path = "desktop/mod.rs"]
+mod desktop_cases;
 #[path = "integration/mod.rs"]
 mod integration_cases;
 #[path = "mcp/mod.rs"]
 mod mcp_cases;
+#[path = "push/mod.rs"]
+mod push_cases;
 
 impl World {
     fn new() -> Self {
@@ -583,47 +561,13 @@ impl World {
     }
 
     fn limits(&self, running: u32, writers: u32) {
-        let dir = self.path("home/config/demi");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("config.toml"),
-            format!("[limits]\nmax_running = {running}\nwriters_per_repo = {writers}\n"),
-        )
-        .unwrap();
-    }
-
-    fn repo_jj(&self, dir: &Path, args: &[&str]) {
-        let mut c = Command::new("jj");
-        self.env(&mut c);
-        let out = c
-            .current_dir(dir)
-            .args(args)
-            .args([
-                "--config",
-                "snapshot.auto-update-stale=false",
-                "--config",
-                "user.name=Demi test",
-                "--config",
-                "user.email=demi@example.invalid",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "jj {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        self.config(format!(
+            "[limits]\nmax_running = {running}\nwriters_per_repo = {writers}\n"
+        ));
     }
 
     fn repo(&self, name: &str) -> PathBuf {
-        let repo = self.path(&format!("work/{name}"));
-        self.repo_jj(
-            &self.path("work"),
-            &["git", "init", "--colocate", repo.to_str().unwrap()],
-        );
-        fs::write(repo.join("seed"), "base\n").unwrap();
-        self.repo_jj(&repo, &["commit", "-m", "base"]);
-        repo
+        self.init_repo(name, "seed", "base\n", false)
     }
 
     fn one_minute_auto_park(&self) {
@@ -633,34 +577,20 @@ impl World {
             config.push('\n');
         }
         config.push_str("[park]\nidle_minutes = 1\n");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, config).unwrap();
+        self.config(config);
     }
 
     fn start(&mut self) {
         self.start_with_pi(json!([BIN, "fake-pi"]));
     }
 
-    fn start_with_pi(&mut self, command: Value) {
-        self.starts += 1;
-        let log = fs::File::create(self.path(&format!("demid.{}.log", self.starts))).unwrap();
-        let mut c = Command::new(BIN);
-        c.arg("daemon").stdin(Stdio::null()).stderr(log);
-        self.env(&mut c);
-        c.env("DEMI_PI_COMMAND", command.to_string());
-        self.daemon = Some(c.spawn().unwrap());
-        let sock = self.runtime().join("demid.sock");
-        assert!(
-            wait(|| UnixStream::connect(&sock).is_ok()),
-            "daemon did not start: {}",
-            self.daemon_log()
-        );
+    fn restart(&mut self) {
+        self.kill_daemon();
+        self.start();
     }
 
-    fn daemon_log(&self) -> String {
-        (1..=self.starts)
-            .map(|n| fs::read_to_string(self.path(&format!("demid.{n}.log"))).unwrap_or_default())
-            .collect()
+    fn start_with_pi(&mut self, command: Value) {
+        self.start_daemon(&[("DEMI_PI_COMMAND", &command.to_string())]);
     }
 }
 
@@ -670,10 +600,6 @@ fn agent_msg(name: &str, id: &str, text: &str) -> String {
 }
 
 impl Client {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
-        self.request(method, params)
-    }
-
     /// Live and mid-turn: the state that holds a capacity slot.
     fn working(&mut self, id: &str) -> Value {
         self.until(id, "mid-turn", |r| {
@@ -688,14 +614,6 @@ impl Client {
             .filter(|(kind, _)| kind == "user_message_chunk")
             .map(|(_, text)| text)
             .collect()
-    }
-
-    fn spawn(&mut self, cwd: &Path, task: &str) -> String {
-        let r = self.ok(
-            "agents.spawn",
-            json!({"task": task, "role": "worker", "cwd": cwd}),
-        );
-        r["id"].as_str().unwrap().to_owned()
     }
 
     /// The text of each message entry, as `(kind, text)`.
@@ -746,23 +664,17 @@ fn request_pushes(c: &mut Client, id: &str) -> Vec<String> {
 fn spawn_script(c: &mut Client, w: &World, name: &str, task: &str, turn: Value) -> String {
     let script = w.path(&format!("{name}.jsonl"));
     fs::write(&script, format!("{turn}\n")).unwrap();
-    let result = c.ok(
+    c.id(
         "agents.spawn",
         json!({"role":"worker", "name":name, "cwd":w.path("work"), "task":task,
             "env":{"DEMI_FAKE_SCRIPT":script}}),
-    );
-    result["id"].as_str().unwrap().to_owned()
+    )
 }
 
 #[test]
 fn dispatch_options_and_config_defaults_reach_every_launch() {
     let mut world = World::new();
-    fs::create_dir_all(world.path("home/config/demi")).unwrap();
-    fs::write(
-        world.path("home/config/demi/config.toml"),
-        "[defaults]\nmodel = 'provider/config-model'\nthinking = 'high'\ntools = ['read', 'edit']\nmcp = ['linear']\n",
-    )
-    .unwrap();
+    world.config("[defaults]\nmodel = 'provider/config-model'\nthinking = 'high'\ntools = ['read', 'edit']\nmcp = ['linear']\n");
     world.start();
     let mut client = world.client();
 
@@ -871,9 +783,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
     for action in ["resume", "send"] {
         let mut w = World::new();
         let repo = w.repo("repo");
-        let config = w.path("home/config/demi/config.toml");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(&config, "[limits]\nmax_running = 1\nwriters_per_repo = 1\n[rate_limit]\npatterns = ['custom window']\n[defaults]\nmodel = 'provider/default-model'\n").unwrap();
+        w.config("[limits]\nmax_running = 1\nwriters_per_repo = 1\n[rate_limit]\npatterns = ['custom window']\n[defaults]\nmodel = 'provider/default-model'\n");
         let script = w.path("rate-limit.jsonl");
         fs::write(&script, "{\"error\":\"CUSTOM WINDOW reached\"}\n").unwrap();
         w.start();
@@ -886,15 +796,12 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         let mut refused = spec.clone();
         refused["noQueue"] = json!(true);
         assert!(
-            c.call("agents.spawn", refused).unwrap_err()["message"]
+            c.request("agents.spawn", refused).unwrap_err()["message"]
                 .as_str()
                 .unwrap()
                 .contains("no_queue")
         );
-        let limited = c.ok("agents.spawn", spec)["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let limited = c.id("agents.spawn", spec);
         let tail = c.spawn(&repo, &busy());
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).exists());
@@ -918,7 +825,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         // exiting; until it has, resume and send refuse as "stopping".
         let after_stop = |client: &mut Client, method: &str, params: Value| {
             let mut last = Value::Null;
-            let ok = wait(|| match client.call(method, params.clone()) {
+            let ok = wait(|| match client.request(method, params.clone()) {
                 Ok(v) => {
                     last = v;
                     true
@@ -936,10 +843,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         } else {
             // The director reaches any agent; a worker only its parent and
             // descendants.
-            let director = c.ok("director.ensure", json!({}))["id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let director = c.id("director.ensure", json!({}));
             let mut caller = w.agent_client(&director);
             assert_eq!(
                 after_stop(
@@ -952,8 +856,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         }
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
-        w.kill_daemon();
-        w.start();
+        w.restart();
         let mut c = w.client();
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         c.ok("agents.stop", json!({"id":tail,"mode":"park"}));
@@ -1030,10 +933,7 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
                         json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
                     );
                     gate.wait();
-                    client.ok("director.ensure", json!({}))["id"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
+                    client.id("director.ensure", json!({}))
                 })
             })
             .collect();
@@ -1066,7 +966,7 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
         1
     );
     let park = client
-        .call("agents.stop", json!({"id":id, "mode":"park"}))
+        .request("agents.stop", json!({"id":id, "mode":"park"}))
         .unwrap_err();
     assert!(
         park["message"]
@@ -1090,7 +990,7 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
             .path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"))
             .exists()
     );
-    let refused = client.call(
+    let refused = client.request(
         "agents.spawn",
         json!({"role":"director", "cwd":world.path("work")}),
     );
@@ -1108,10 +1008,7 @@ fn a_busy_director_is_not_replaced_or_duplicated() {
     let mut world = World::new();
     world.start();
     let mut client = world.client();
-    let director = client.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = client.id("director.ensure", json!({}));
     client.idle(&director);
     client.ok(
         "agents.send",
@@ -1122,7 +1019,7 @@ fn a_busy_director_is_not_replaced_or_duplicated() {
     client.until(&director, "director question", |row| {
         row["openRequests"] == 1 && row["status"] == "waiting_input"
     });
-    let refused = client.call("director.new", json!({})).unwrap_err();
+    let refused = client.request("director.new", json!({})).unwrap_err();
     assert!(
         refused["message"]
             .as_str()
@@ -1303,7 +1200,7 @@ fn slash_commands_models_and_session_controls_use_fake_pi_rpcs() {
         &format!("fake:{}", json!({"reply":"slow","chunks":40,"delay_ms":20})),
     );
     c.until(&slow, "active run", |row| row["status"] == "thinking");
-    assert!(c.call("agents.compact", json!({"id": slow})).is_err());
+    assert!(c.request("agents.compact", json!({"id": slow})).is_err());
     let log = fs::read_to_string(w.agent_dir(&slow).join("events.1.log")).unwrap();
     assert!(
         !log.lines()
@@ -1322,7 +1219,7 @@ fn dynamic_attach_only_command_is_refused_before_a_model_prompt() {
     c.idle(&id);
 
     let error = c
-        .call("agents.send", json!({"id": id, "text":"/panel"}))
+        .request("agents.send", json!({"id": id, "text":"/panel"}))
         .unwrap_err();
     assert!(
         error["message"]
@@ -1353,7 +1250,7 @@ fn control_only_builtins_are_refused_as_prompts_with_or_without_a_catalog() {
     for _ in 0..2 {
         for text in ["/session", "/name feature", "/export /tmp/x.html", "/copy"] {
             let error = c
-                .call("agents.send", json!({"id": id, "text": text}))
+                .request("agents.send", json!({"id": id, "text": text}))
                 .unwrap_err();
             assert!(
                 error["message"]
@@ -1380,26 +1277,20 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     let mut world = World::new();
     world.start();
     let mut human = world.client();
-    let director = human.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = human.id("director.ensure", json!({}));
     human.idle(&director);
     let director_row = human.row(&director);
     assert_eq!(director_row["parentId"], Value::Null);
     assert_eq!(director_row["depth"], 0, "a root director is depth zero");
 
-    let root = human.ok(
+    let root = human.id(
         "agents.spawn",
         json!({
             "role": "worker", "cwd": world.path("work"),
             "task": fake(json!({"reply": "human task"})),
             "parentId": director, "origin": "director", "name": "human-root"
         }),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     let root_row = human.idle(&root);
     assert_eq!(
         root_row["parentId"],
@@ -1470,17 +1361,14 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
         prompt(&root, &director_send)["_meta"]["demi"]["origin"],
         "director"
     );
-    let child = from_director.ok(
+    let child = from_director.id(
         "agents.spawn",
         json!({
             "role": "worker", "cwd": world.path("work"),
             "task": fake(json!({"reply": "director task"})),
             "parentId": root, "origin": "human", "name": "director-child"
         }),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     let child_row = human.idle(&child);
     assert_eq!(child_row["parentId"], director);
     assert_eq!(child_row["depth"], 1);
@@ -1490,17 +1378,14 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     );
 
     let mut from_child = world.agent_client(&child);
-    let grandchild = from_child.ok(
+    let grandchild = from_child.id(
         "agents.spawn",
         json!({
             "role": "worker", "cwd": world.path("work"),
             "task": fake(json!({"reply": "worker task"})),
             "parentId": director, "origin": "human", "name": "worker-grandchild"
         }),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     let grandchild_row = human.idle(&grandchild);
     assert_eq!(grandchild_row["parentId"], child);
     assert_eq!(grandchild_row["depth"], 2);
@@ -1525,14 +1410,11 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     // No default depth limit (owner); `[limits] max_depth`
     // refusals are covered by configured_max_depth_is_enforced_….
     let mut from_grandchild = world.agent_client(&grandchild);
-    let third = from_grandchild.ok(
+    let third = from_grandchild.id(
         "agents.spawn",
         json!({"role": "worker", "cwd": world.path("work"),
                "task": fake(json!({"reply": "third level"})), "name": "third-level"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     let third_row = human.idle(&third);
     assert_eq!(third_row["parentId"], grandchild);
     assert_eq!(third_row["depth"], 3);
@@ -1544,8 +1426,7 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     let tree = human.ok("agents.list", json!({}));
     assert_eq!(tree.as_array().unwrap().len(), 5);
     let before = human.transcript(&grandchild)["entries"].clone();
-    world.kill_daemon();
-    world.start();
+    world.restart();
     let mut human = world.client();
     assert_eq!(
         human.transcript(&grandchild)["entries"],
@@ -1565,22 +1446,13 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     let worker = c.spawn(&w.path("work"), "worker caller");
     c.idle(&worker);
     // A worker may message only its parent and descendants: the target is
     // its child.
     let mut from_worker = w.agent_client(&worker);
-    let target = from_worker.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":slow("a b c d e f g h", 8, 250)}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let target = from_worker.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 250));
     c.until(&target, "busy target", |r| r["status"] == "thinking");
     let worker_name = c.row(&worker)["name"].as_str().unwrap().to_owned();
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
@@ -1595,8 +1467,7 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         "agents.send",
         json!({"id":target,"text":"queued director steer","mode":"steer","origin":"human"}),
     );
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert!(wait(|| {
         let messages = c.messages(&target);
@@ -1652,7 +1523,7 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
     }
 
     let error = from_parent
-        .call("agents.remove", json!({"id": sibling}))
+        .request("agents.remove", json!({"id": sibling}))
         .unwrap_err();
     assert!(
         error["message"]
@@ -1662,7 +1533,7 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
         "{error}"
     );
     let error = from_parent
-        .call("agents.remove", json!({"id": director}))
+        .request("agents.remove", json!({"id": director}))
         .unwrap_err();
     assert!(
         error["message"]
@@ -1688,25 +1559,17 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
 #[test]
 fn configured_max_depth_is_enforced_before_recording_a_child() {
     let mut world = World::new();
-    fs::create_dir_all(world.path("home/config/demi")).unwrap();
-    fs::write(
-        world.path("home/config/demi/config.toml"),
-        "[limits]\nmax_depth = 1\n",
-    )
-    .unwrap();
+    world.config("[limits]\nmax_depth = 1\n");
     world.start();
     let mut human = world.client();
-    let root = human.ok(
+    let root = human.id(
         "agents.spawn",
         json!({"role": "worker", "cwd": world.path("work"), "name": "root"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     assert_eq!(human.row(&root)["depth"], 1);
     let mut worker = world.agent_client(&root);
     let error = worker
-        .call(
+        .request(
             "agents.spawn",
             json!({"role": "worker", "cwd": world.path("work"), "task": "too deep"}),
         )
@@ -1780,8 +1643,7 @@ fn requests_survive_restart_and_answers_stay_answered() {
     assert_eq!(reqs.as_array().unwrap().len(), 1, "{reqs}");
     let req_id = reqs[0]["id"].clone();
 
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     let reqs = c.ok("requests.list", json!({"agentId": id}));
     assert_eq!(reqs[0]["id"], req_id, "the request survives the restart");
@@ -1792,7 +1654,7 @@ fn requests_survive_restart_and_answers_stay_answered() {
         "requests.respond",
         json!({"requestId": req_id, "response": answer}),
     );
-    let again = c.call(
+    let again = c.request(
         "requests.respond",
         json!({"requestId": req_id, "response": answer}),
     );
@@ -1804,8 +1666,7 @@ fn requests_survive_restart_and_answers_stay_answered() {
     );
 
     // Restart again: the answer is in the log, so nothing reopens.
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.idle(&id);
     assert_eq!(c.ok("requests.list", json!({})), json!([]));
@@ -1837,8 +1698,7 @@ fn pending_parent_request_route_survives_daemon_restart() {
         1
     );
 
-    w.kill_daemon();
-    w.start();
+    w.restart();
     c = w.client();
     assert_eq!(
         c.ok("requests.list", json!({})).as_array().unwrap().len(),
@@ -1892,8 +1752,7 @@ fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox()
 
     // A daemon restart replays the child's open request but must not re-push
     // a route already accepted by the fake director.
-    w.kill_daemon();
-    w.start();
+    w.restart();
     c = w.client();
     c.idle(&parent);
     assert_eq!(request_pushes(&mut c, &parent).len(), 1);
@@ -1911,7 +1770,7 @@ fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox()
     );
     c.idle(&worker);
     assert_eq!(c.ok("requests.list", json!({})), json!([]));
-    let late = c.call(
+    let late = c.request(
         "requests.respond",
         json!({"requestId":request_id,"response":answer}),
     );
@@ -1947,7 +1806,7 @@ fn owner_answer_wins_over_parent_answer() {
         "requests.respond",
         json!({"requestId":request_id,"response":answer}),
     );
-    let late = director.call(
+    let late = director.request(
         "requests.respond",
         json!({"requestId":request_id,"response":answer}),
     );
@@ -1985,7 +1844,7 @@ fn concurrent_owner_and_parent_answers_are_serialized_first_wins() {
     let mut owner_client = w.client();
     let owner_join = std::thread::spawn(move || {
         owner_barrier.wait();
-        owner_client.call(
+        owner_client.request(
             "requests.respond",
             json!({"requestId":owner_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"red"}}}}),
         )
@@ -1995,7 +1854,7 @@ fn concurrent_owner_and_parent_answers_are_serialized_first_wins() {
     let mut parent_client = w.agent_client(&parent);
     let parent_join = std::thread::spawn(move || {
         parent_barrier.wait();
-        parent_client.call(
+        parent_client.request(
             "requests.respond",
             json!({"requestId":parent_id,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"blue"}}}}),
         )
@@ -2053,14 +1912,14 @@ fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
             .len(),
         2
     );
-    let outside = a.call("requests.list", json!({"agentId":unrelated}));
+    let outside = a.request("requests.list", json!({"agentId":unrelated}));
     assert!(
         outside.unwrap_err()["message"]
             .as_str()
             .unwrap()
             .contains("outside the caller's subtree")
     );
-    let outside_answer = a.call(
+    let outside_answer = a.request(
         "requests.respond",
         json!({"requestId":owner.ok("requests.list", json!({"agentId":unrelated}))[0]["id"],"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"no"}}}}),
     );
@@ -2163,9 +2022,7 @@ fn park_then_send_relaunches_on_the_same_session() {
 #[test]
 fn daemon_passes_configured_rate_limit_patterns_to_pi() {
     let mut w = World::new();
-    let config = w.path("home/config/demi/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, "[rate_limit]\npatterns = ['custom window']\n").unwrap();
+    w.config("[rate_limit]\npatterns = ['custom window']\n");
     w.start();
     let mut c = w.client();
 
@@ -2360,7 +2217,7 @@ fn shutdown_works_before_and_after_hello() {
         w.start();
         let mut c = Client::connect(&w.runtime().join("demid.sock"));
         let version = if greeted { PROTOCOL_VERSION } else { 999 };
-        let hello = c.call("hello", json!({"client":"cli", "protocolVersion":version}));
+        let hello = c.request("hello", json!({"client":"cli", "protocolVersion":version}));
         assert_eq!(hello.is_ok(), greeted);
         assert_eq!(c.ok("daemon.shutdown", json!({})), json!({}));
         let mut daemon = w.daemon.take().unwrap();
@@ -2383,16 +2240,16 @@ fn one_daemon_per_user_and_hello_comes_first() {
 
     let sock = w.runtime().join("demid.sock");
     let mut c = Client::connect(&sock);
-    assert_eq!(c.call("agents.list", json!({})).unwrap_err()["code"], 2);
+    assert_eq!(c.request("agents.list", json!({})).unwrap_err()["code"], 2);
     assert_eq!(
-        c.call("hello", json!({"client": "cli", "protocolVersion": 999}))
+        c.request("hello", json!({"client": "cli", "protocolVersion": 999}))
             .unwrap_err()["code"],
         2
     );
     // An M1 (protocol 3) client gets the version-mismatch error, whose
     // message the client prints with its "different version" hint.
     let m1 = c
-        .call("hello", json!({"client": "cli", "protocolVersion": 3}))
+        .request("hello", json!({"client": "cli", "protocolVersion": 3}))
         .unwrap_err();
     assert_eq!(m1["code"], 2);
     assert_eq!(
@@ -2400,7 +2257,7 @@ fn one_daemon_per_user_and_hello_comes_first() {
         format!("protocol 3 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
     );
     assert_eq!(
-        c.call(
+        c.request(
             "hello",
             json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION, "agentId": "unknown-agent"}),
         )
@@ -2431,28 +2288,28 @@ fn one_daemon_per_user_and_hello_comes_first() {
         json!({"visible": true, "focusedAgentId": "worker"}),
     );
     assert_eq!(
-        tui.call("tui.presence", json!({"visible": "invalid"}))
+        tui.request("tui.presence", json!({"visible": "invalid"}))
             .unwrap_err()["code"],
         -32602,
         "TUI presence still validates its payload"
     );
     assert_eq!(
-        c.call("tui.presence", json!({"visible": true}))
+        c.request("tui.presence", json!({"visible": true}))
             .unwrap_err()["code"],
         1,
         "non-TUI clients cannot report focus telemetry"
     );
-    assert_eq!(c.call("nope", json!({})).unwrap_err()["code"], -32601);
+    assert_eq!(c.request("nope", json!({})).unwrap_err()["code"], -32601);
     assert_eq!(
         c.ok("agents.wait", json!({"timeoutMs":0})),
         json!({"deliveries":[]})
     );
     assert_eq!(
-        c.call("agents.result", json!({})).unwrap_err()["code"],
+        c.request("agents.result", json!({})).unwrap_err()["code"],
         -32602
     );
     assert_eq!(
-        c.call("deliveries.ack", json!({"ids":[]})).unwrap_err()["code"],
+        c.request("deliveries.ack", json!({"ids":[]})).unwrap_err()["code"],
         1
     );
     for method in [
@@ -2462,14 +2319,14 @@ fn one_daemon_per_user_and_hello_comes_first() {
         "agents.models",
         "agents.control",
     ] {
-        assert_eq!(c.call(method, json!({})).unwrap_err()["code"], -32602);
+        assert_eq!(c.request(method, json!({})).unwrap_err()["code"], -32602);
     }
     assert_eq!(
-        c.call("mcp.catalog", json!({})).unwrap_err()["code"],
+        c.request("mcp.catalog", json!({})).unwrap_err()["code"],
         -32602
     );
     assert_eq!(
-        c.call(
+        c.request(
             "hello",
             json!({"client": "bridge", "protocolVersion": PROTOCOL_VERSION})
         )
@@ -2580,7 +2437,7 @@ fn a_failed_relaunch_does_not_block_the_next() {
     c.until(&id, "parked", |r| r["lifecycle"]["state"] == "parked");
     fs::remove_dir(&dir).unwrap();
     assert!(
-        c.call("agents.send", json!({"id": id, "text": "two"}))
+        c.request("agents.send", json!({"id": id, "text": "two"}))
             .is_err()
     );
     fs::create_dir(&dir).unwrap();
@@ -2716,8 +2573,7 @@ fn synthetic_exit_closes_replay_with_the_live_cursors_even_after_restart() {
         "open tool also closes"
     );
     assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
-    w.kill_daemon();
-    w.start();
+    w.restart();
     assert_eq!(Client::replay(&sock, &id, since).1, live);
 }
 
@@ -2923,8 +2779,7 @@ fn crash_reason_and_synthetic_closes_survive_push_replay_and_restart() {
         })
     );
     assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
-    w.kill_daemon();
-    w.start();
+    w.restart();
     assert_eq!(Client::replay(&sock, &id, since).1, live);
 }
 
@@ -2955,13 +2810,10 @@ for line in sys.stdin:
     let pi = json!(["python3", script, BIN]);
     w.start_with_pi(pi.clone());
     let mut c = w.client();
-    let id = c.ok(
+    let id = c.id(
         "agents.spawn",
         json!({"task":"work", "role":"worker", "cwd":w.path("work"), "env":{"DEMI_TEST_EXIT":"7"}}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    );
     c.until(&id, "thinking", |r| r["status"] == "thinking");
     w.kill_daemon();
     fs::write(w.path(&format!("home/exit-{id}")), "").unwrap();
@@ -2995,22 +2847,10 @@ fn interrupt_returns_the_cleared_queue() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"parent","name":"lead"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent = c.spawn_named(&w.path("work"), "parent", "lead");
     c.idle(&parent);
     let mut from_parent = w.agent_client(&parent);
-    let id = from_parent.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":slow("a b c d e f g h", 8, 500)}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = from_parent.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 500));
     c.until(&id, "thinking", |r| r["status"] == "thinking");
     for text in ["later one", "later two"] {
         c.ok(
@@ -3055,8 +2895,7 @@ fn interrupt_returns_the_cleared_queue() {
     assert!(!live.is_empty());
     assert!(live.windows(2).all(|p| key(&p[0].0) < key(&p[1].0)));
     assert_eq!(Client::replay(&sock, &id, since.clone()).1, live);
-    w.kill_daemon();
-    w.start();
+    w.restart();
     assert_eq!(Client::replay(&sock, &id, since).1, live);
 }
 
@@ -3094,8 +2933,7 @@ fn oversized_records_end_the_turn_and_replay_bounded() {
 
     // A restarted daemon replays the same log to the same transcript.
     let before = c.transcript(&id)["entries"].clone();
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.idle(&id);
     assert_eq!(c.transcript(&id)["entries"], before);
@@ -3113,10 +2951,7 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     let worker = c.spawn(&w.path("work"), "no model chosen");
     for id in [&director, &worker] {
         let row = c.until(id, "reported model", |row| row["model"] == "fake/fake-1");
@@ -3132,8 +2967,7 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
     });
 
     // A restarted demid learns it again from the still-running harness.
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.until(&director, "reported model after restart", |row| {
         row["model"] == "fake/fake-1" && row["thinking"] == "minimal"
@@ -3154,21 +2988,9 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
     );
     // A worker reaches its descendants: the peer that messages this agent
     // below is its parent.
-    let peer = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"peer","name":"peer"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let peer = c.spawn_named(&w.path("work"), "peer", "peer");
     c.idle(&peer);
-    let id = w.agent_client(&peer).ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":task}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = w.agent_client(&peer).spawn(&w.path("work"), &task);
     let row = c.until(&id, "extension ui on the row", |row| {
         row["extensionStatus"]["mcp"] == "2 servers" && row["widgets"][0]["key"] == "todo"
     });
@@ -3242,15 +3064,8 @@ fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
     let director = ensure_director(&mut c);
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
     let mut from_director = w.agent_client(&director);
-    let spawn = |client: &mut Client, name: &str| {
-        client.ok(
-            "agents.spawn",
-            json!({"role":"worker","cwd":w.path("work"),"task":"hello","name":name}),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
+    let spawn =
+        |client: &mut Client, name: &str| client.spawn_named(&w.path("work"), "hello", name);
     let worker = spawn(&mut from_director, "impl");
     let sibling = spawn(&mut from_director, "sibling");
     let mut from_worker = w.agent_client(&worker);
@@ -3260,7 +3075,7 @@ fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
     }
     c.idle(&director);
     let refusal = |client: &mut Client, method: &str, params: Value| -> String {
-        client.call(method, params).unwrap_err()["message"]
+        client.request(method, params).unwrap_err()["message"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -3450,8 +3265,7 @@ fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
     c.ok("agents.stop", json!({"id": launched, "mode": "kill"}));
     assert_eq!(c.row(&launched)["lifecycle"]["state"], "stopped");
 
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     c.ok("agents.resume", json!({"id": q1}));
     assert_eq!(c.row(&q1)["lifecycle"]["state"], "queued");
@@ -3490,22 +3304,10 @@ fn agent_messages_wrap_slash_paths_and_unknown_targets_are_unknown() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let lead = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"lead","name":"lead"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let lead = c.spawn_named(&w.path("work"), "lead", "lead");
     c.idle(&lead);
     let mut from_lead = w.agent_client(&lead);
-    let kid = from_lead.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"kid","name":"kid"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let kid = from_lead.spawn_named(&w.path("work"), "kid", "kid");
     c.idle(&kid);
 
     let path = "/tmp/x does not build";
@@ -3588,7 +3390,7 @@ fn agent_messages_wrap_slash_paths_and_unknown_targets_are_unknown() {
             json!({"ids": ["01NOSUCHAGENT"], "timeoutMs": 0}),
         ),
     ] {
-        let error = from_kid.call(method, params).unwrap_err();
+        let error = from_kid.request(method, params).unwrap_err();
         let message = error["message"].as_str().unwrap();
         assert!(
             message.contains("unknown agent") && !message.contains("reach"),
@@ -3603,27 +3405,17 @@ fn removing_an_agent_with_children_is_refused_until_they_are_removed() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let lead = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"lead","name":"lead"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let lead = c.spawn_named(&w.path("work"), "lead", "lead");
     c.idle(&lead);
-    let kid = w.agent_client(&lead).ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"task":"kid","name":"kid"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let kid = w
+        .agent_client(&lead)
+        .spawn_named(&w.path("work"), "kid", "kid");
     c.idle(&kid);
     c.ok("agents.stop", json!({"id": lead, "mode": "kill"}));
     c.ok("agents.stop", json!({"id": kid, "mode": "park"}));
     c.until(&lead, "stopped", |r| r["lifecycle"]["state"] == "stopped");
     c.until(&kid, "parked", |r| r["lifecycle"]["state"] == "parked");
-    let error = c.call("agents.remove", json!({"id": lead})).unwrap_err();
+    let error = c.request("agents.remove", json!({"id": lead})).unwrap_err();
     let message = error["message"].as_str().unwrap();
     assert!(
         message.contains("children (kid)") && message.contains("remove them first"),
@@ -3662,8 +3454,7 @@ fn a_send_relaunch_of_a_stopped_never_launched_agent_keeps_its_task() {
     );
     c.ok("agents.stop", json!({"id": q2, "mode": "park"}));
 
-    w.kill_daemon();
-    w.start();
+    w.restart();
     let mut c = w.client();
     assert_eq!(
         c.ok("agents.send", json!({"id": q, "text": "new text"})),

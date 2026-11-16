@@ -1,4 +1,20 @@
-use super::*;
+use super::text::dollars;
+use super::{App, Focus, scroll_into_view};
+use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::ids::AgentId;
+use demi_render::theme;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem};
+use std::collections::{HashMap, HashSet};
+
+/// One row of the agent tree as drawn.
+pub(super) struct TreeRow<'a> {
+    pub(super) row: &'a AgentRow,
+    pub(super) level: usize,
+    pub(super) has_children: bool,
+}
 
 impl App {
     pub(super) fn move_tree(&mut self, step: isize) {
@@ -9,14 +25,14 @@ impl App {
         let current = self
             .selected
             .as_ref()
-            .and_then(|id| visible.iter().position(|(row, _, _)| &row.id == id))
+            .and_then(|id| visible.iter().position(|tree| &tree.row.id == id))
             .unwrap_or(0);
         let next = if step < 0 {
             current.saturating_sub(step.unsigned_abs())
         } else {
             current.saturating_add(step as usize).min(visible.len() - 1)
         };
-        self.selected = Some(visible[next].0.id.clone());
+        self.selected = Some(visible[next].row.id.clone());
         self.clamp_tree_scroll();
     }
 
@@ -24,7 +40,7 @@ impl App {
         let visible = self.visible_agents();
         let candidates: Vec<_> = visible
             .iter()
-            .filter(|(row, _, _)| row.open_requests > 0 || row.status == RunStatus::WaitingInput)
+            .filter(|tree| tree.row.open_requests > 0 || tree.row.status == RunStatus::WaitingInput)
             .collect();
         if candidates.is_empty() {
             return;
@@ -32,13 +48,13 @@ impl App {
         let current = self
             .selected
             .as_ref()
-            .and_then(|id| candidates.iter().position(|(row, _, _)| &row.id == id));
+            .and_then(|id| candidates.iter().position(|tree| &tree.row.id == id));
         let next = match (current, forward) {
             (None, _) => 0,
             (Some(i), true) => (i + 1) % candidates.len(),
             (Some(i), false) => (i + candidates.len() - 1) % candidates.len(),
         };
-        self.selected = Some(candidates[next].0.id.clone());
+        self.selected = Some(candidates[next].row.id.clone());
     }
 
     pub(super) fn focus_director(&mut self) {
@@ -76,126 +92,81 @@ impl App {
         }
     }
 
-    pub(super) fn visible_agents(&self) -> Vec<(&AgentRow, usize, bool)> {
-        let mut children: HashMap<Option<AgentId>, Vec<usize>> = HashMap::new();
-        let mut first_by_id = HashMap::with_capacity(self.agents.len());
-        let mut has_children = HashSet::new();
-        for (index, agent) in self.agents.iter().enumerate() {
-            first_by_id.entry(agent.id.clone()).or_insert(index);
-            if let Some(parent) = &agent.parent_id {
-                has_children.insert(parent.clone());
-            }
+    /// The tree as drawn: each root, then its children in natural name
+    /// order, skipping what a collapsed row hides. A row whose parent is
+    /// unknown (or in a cycle) still shows, after the rooted rows.
+    pub(super) fn visible_agents(&self) -> Vec<TreeRow<'_>> {
+        let by_id: HashMap<&AgentId, &AgentRow> =
+            self.agents.iter().map(|agent| (&agent.id, agent)).collect();
+        let mut children: HashMap<Option<&AgentId>, Vec<&AgentRow>> = HashMap::new();
+        for agent in &self.agents {
             children
-                .entry(agent.parent_id.clone())
+                .entry(agent.parent_id.as_ref())
                 .or_default()
-                .push(index);
+                .push(agent);
         }
         for siblings in children.values_mut() {
-            siblings.sort_by(|a, b| natural_cmp(&self.agents[*a].name, &self.agents[*b].name));
+            siblings.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         }
-
-        // Match tree_level's first-row parent lookup while resolving all levels
-        // once, including its bounded behavior for cycles.
-        let parents: Vec<_> = self
-            .agents
-            .iter()
-            .map(|agent| {
-                agent
-                    .parent_id
-                    .as_ref()
-                    .and_then(|id| first_by_id.get(id).copied())
-            })
-            .collect();
-        let levels = tree_levels(&parents);
-
-        let mut hidden = HashSet::new();
-        if first_by_id.len() == self.agents.len() {
-            // Unique IDs let us mark the collapsed descendant closure once.
-            let mut expanded = HashSet::new();
-            let mut pending: Vec<_> = self.collapsed.iter().cloned().collect();
-            while let Some(parent) = pending.pop() {
-                if !expanded.insert(parent.clone()) {
-                    continue;
-                }
-                if let Some(descendants) = children.get(&Some(parent)) {
-                    for &index in descendants {
-                        if hidden.insert(index) {
-                            pending.push(self.agents[index].id.clone());
-                        }
-                    }
-                }
+        // Parent walks stop after one step per agent, which only a cycle reaches.
+        let limit = self.agents.len();
+        let parent_of = |id: &AgentId| by_id.get(id).and_then(|row| row.parent_id.as_ref());
+        let level = |row: &AgentRow| {
+            let mut parent = row.parent_id.as_ref().filter(|id| by_id.contains_key(id));
+            let mut level = 0;
+            while let Some(id) = parent
+                && level < limit
+            {
+                level += 1;
+                parent = parent_of(id).filter(|id| by_id.contains_key(id));
             }
-        } else {
-            // With duplicate IDs, match the legacy row-by-row parent walk:
-            // resolve each ID to its first input row and stop on repeats.
-            for (index, row) in self.agents.iter().enumerate() {
-                let mut parent = row.parent_id.as_ref();
-                let mut seen = HashSet::new();
-                let hidden_by_collapsed_ancestor = loop {
-                    let Some(id) = parent else {
-                        break false;
-                    };
-                    if self.collapsed.contains(id) {
-                        break true;
-                    }
-                    if !seen.insert(id.clone()) {
-                        break false;
-                    }
-                    parent = first_by_id
-                        .get(id)
-                        .and_then(|parent| self.agents[*parent].parent_id.as_ref());
+            level
+        };
+        let hidden = |row: &AgentRow| {
+            let mut parent = row.parent_id.as_ref();
+            for _ in 0..limit {
+                let Some(id) = parent else {
+                    return false;
                 };
-                if hidden_by_collapsed_ancestor {
-                    hidden.insert(index);
+                if self.collapsed.contains(id) {
+                    return true;
                 }
+                parent = parent_of(id);
             }
-        }
+            false
+        };
 
         let mut out = Vec::with_capacity(self.agents.len());
         let mut visited = HashSet::new();
-        struct TreeIndex<'agents, 'index> {
-            agents: &'agents [AgentRow],
-            children: &'index HashMap<Option<AgentId>, Vec<usize>>,
-            levels: &'index [usize],
-            has_children: &'index HashSet<AgentId>,
-            collapsed: &'index HashSet<AgentId>,
-        }
-        fn append<'agents, 'index>(
-            parent: Option<&AgentId>,
-            tree: &TreeIndex<'agents, 'index>,
-            visited: &mut HashSet<AgentId>,
-            out: &mut Vec<(&'agents AgentRow, usize, bool)>,
+        fn append<'a>(
+            row: &'a AgentRow,
+            children: &HashMap<Option<&AgentId>, Vec<&'a AgentRow>>,
+            app: &App,
+            level: &dyn Fn(&AgentRow) -> usize,
+            visited: &mut HashSet<&'a AgentId>,
+            out: &mut Vec<TreeRow<'a>>,
         ) {
-            if let Some(rows) = tree.children.get(&parent.cloned()) {
-                for &index in rows {
-                    let row = &tree.agents[index];
-                    if !visited.insert(row.id.clone()) {
-                        continue;
-                    }
-                    out.push((row, tree.levels[index], tree.has_children.contains(&row.id)));
-                    if !tree.collapsed.contains(&row.id) {
-                        append(Some(&row.id), tree, visited, out);
-                    }
+            if !visited.insert(&row.id) {
+                return;
+            }
+            let below = children.get(&Some(&row.id));
+            out.push(TreeRow {
+                row,
+                level: level(row),
+                has_children: below.is_some(),
+            });
+            if !app.collapsed.contains(&row.id) {
+                for child in below.into_iter().flatten() {
+                    append(child, children, app, level, visited, out);
                 }
             }
         }
-        let tree = TreeIndex {
-            agents: &self.agents,
-            children: &children,
-            levels: &levels,
-            has_children: &has_children,
-            collapsed: &self.collapsed,
-        };
-        append(None, &tree, &mut visited, &mut out);
-        // Invalid/orphan parents and cycles remain visible at the root, but a
-        // row hidden under a collapsed ancestor stays hidden in this pass.
-        for (index, row) in self.agents.iter().enumerate() {
-            if !visited.contains(&row.id) && !hidden.contains(&index) {
-                visited.insert(row.id.clone());
-                out.push((row, levels[index], has_children.contains(&row.id)));
-                if !self.collapsed.contains(&row.id) {
-                    append(Some(&row.id), &tree, &mut visited, &mut out);
-                }
+        for root in children.get(&None).into_iter().flatten() {
+            append(root, &children, self, &level, &mut visited, &mut out);
+        }
+        for row in &self.agents {
+            if !visited.contains(&row.id) && !hidden(row) {
+                append(row, &children, self, &level, &mut visited, &mut out);
             }
         }
         out
@@ -221,7 +192,7 @@ impl App {
         let mut tree_scroll = self.tree_scroll.min(max_scroll);
         if !self.tree_free_scroll
             && let Some(selected) = self.selected.as_ref()
-            && let Some(index) = rows.iter().position(|(agent, _, _)| &agent.id == selected)
+            && let Some(index) = rows.iter().position(|tree| &tree.row.id == selected)
         {
             scroll_into_view(&mut tree_scroll, index, inner.height as usize);
         }
@@ -229,31 +200,37 @@ impl App {
             .iter()
             .skip(tree_scroll)
             .take(inner.height as usize)
-            .map(|(agent, level, has_children)| {
-                let disclosure = if *has_children {
-                    if self.collapsed.contains(&agent.id) {
-                        "▸"
+            .map(
+                |&TreeRow {
+                     row: agent,
+                     level,
+                     has_children,
+                 }| {
+                    let disclosure = if has_children {
+                        if self.collapsed.contains(&agent.id) {
+                            "▸"
+                        } else {
+                            "▾"
+                        }
                     } else {
-                        "▾"
-                    }
-                } else {
-                    "·"
-                };
-                let selected = self.selected.as_ref() == Some(&agent.id);
-                let tool = if selected {
-                    self.transcript_state.transcript.running_tool()
-                } else {
-                    None
-                };
-                ListItem::new(tree_row(
-                    agent,
-                    *level,
-                    disclosure,
-                    tool,
-                    selected,
-                    inner.width as usize,
-                ))
-            })
+                        "·"
+                    };
+                    let selected = self.selected.as_ref() == Some(&agent.id);
+                    let tool = if selected {
+                        self.transcript.view.running_tool()
+                    } else {
+                        None
+                    };
+                    ListItem::new(tree_row(
+                        agent,
+                        level,
+                        disclosure,
+                        tool,
+                        selected,
+                        inner.width as usize,
+                    ))
+                },
+            )
             .collect();
         self.tree_scroll = tree_scroll;
         frame.render_widget(List::new(items).block(block), area);
@@ -264,29 +241,22 @@ impl App {
 pub(super) fn working(row: &AgentRow) -> bool {
     match row.lifecycle {
         Lifecycle::Starting => true,
-        Lifecycle::Running => matches!(
-            row.status,
-            RunStatus::Starting
-                | RunStatus::Thinking
-                | RunStatus::Tool
-                | RunStatus::Compacting
-                | RunStatus::Retrying
-        ),
+        Lifecycle::Running => row.status == RunStatus::Starting || row.status.is_working(),
         _ => false,
     }
 }
 
 pub(super) fn status_glyph(row: &AgentRow) -> &'static str {
     match row.status {
-        RunStatus::Starting => "◌",
+        RunStatus::Starting => theme::AGENT_STARTING_GLYPH,
         RunStatus::Idle => theme::AGENT_IDLE_GLYPH,
         RunStatus::Thinking => theme::AGENT_THINKING_GLYPH,
-        RunStatus::Tool => "⚙",
-        RunStatus::WaitingInput => "?",
-        RunStatus::Compacting => "↻",
-        RunStatus::Retrying => theme::ELLIPSIS,
-        RunStatus::RateLimited => "⏸",
-        RunStatus::Error => "!",
+        RunStatus::Tool => theme::AGENT_TOOL_GLYPH,
+        RunStatus::WaitingInput => theme::AGENT_WAITING_INPUT_GLYPH,
+        RunStatus::Compacting => theme::AGENT_COMPACTING_GLYPH,
+        RunStatus::Retrying => theme::AGENT_RETRYING_GLYPH,
+        RunStatus::RateLimited => theme::AGENT_RATE_LIMITED_GLYPH,
+        RunStatus::Error => theme::AGENT_ERROR_GLYPH,
     }
 }
 
@@ -301,15 +271,9 @@ pub(super) fn status_label(agent: &AgentRow) -> &'static str {
 
 fn status_name(status: RunStatus) -> &'static str {
     match status {
-        RunStatus::Starting => "starting",
-        RunStatus::Idle => "idle",
-        RunStatus::Thinking => "thinking",
-        RunStatus::Tool => "tool",
         RunStatus::WaitingInput => "waiting input",
-        RunStatus::Compacting => "compacting",
-        RunStatus::Retrying => "retrying",
         RunStatus::RateLimited => "rate limited",
-        RunStatus::Error => "error",
+        other => other.as_str(),
     }
 }
 
@@ -381,24 +345,13 @@ fn tree_row(
     // prose. The glyph still conveys state when its word does not fit.
     let glyph = Span::raw(status_glyph(agent).to_owned());
     let mut used = glyph.width();
-    let include_requests = requests
-        .as_ref()
-        .is_some_and(|span| used + span.width() <= meta_budget);
-    if include_requests {
-        used += requests.as_ref().unwrap().width();
-    }
-    let include_cost = cost
-        .as_ref()
-        .is_some_and(|span| used + span.width() <= meta_budget);
-    if include_cost {
-        used += cost.as_ref().unwrap().width();
-    }
-    let include_percent = percent
-        .as_ref()
-        .is_some_and(|span| used + span.width() <= meta_budget);
-    if include_percent {
-        used += percent.as_ref().unwrap().width();
-    }
+    let mut fit = |span: Option<Span<'static>>| {
+        span.filter(|span| used + span.width() <= meta_budget)
+            .inspect(|span| used += span.width())
+    };
+    let requests = fit(requests);
+    let cost = fit(cost);
+    let percent = fit(percent);
     let word_budget = meta_budget.saturating_sub(used.saturating_add(1));
     let word = (word_budget >= 3).then(|| {
         demi_render::wrap::truncate(Line::from(Span::styled(word, word_style)), word_budget)
@@ -409,15 +362,9 @@ fn tree_row(
         meta_spans.push(Span::raw(" "));
         meta_spans.extend(word.spans);
     }
-    if include_percent {
-        meta_spans.push(percent.unwrap());
-    }
-    if include_cost {
-        meta_spans.push(cost.unwrap());
-    }
-    if include_requests {
-        meta_spans.push(requests.unwrap());
-    }
+    meta_spans.extend(percent);
+    meta_spans.extend(cost);
+    meta_spans.extend(requests);
     let meta = Line::from(meta_spans);
     let name_room = width.saturating_sub(meta.width().saturating_add(1));
     let name = demi_render::wrap::truncate(Line::from(full_name), name_room);
@@ -468,46 +415,6 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn tree_levels(parents: &[Option<usize>]) -> Vec<usize> {
-    let count = parents.len();
-    let mut levels: Vec<Option<usize>> = vec![None; count];
-    for start in 0..count {
-        if levels[start].is_some() {
-            continue;
-        }
-        let mut path = Vec::new();
-        let mut seen = HashSet::new();
-        let mut current = start;
-        let base = loop {
-            seen.insert(current);
-            path.push(current);
-            match parents[current] {
-                None => break Some(0),
-                Some(parent) => {
-                    if let Some(level) = levels[parent] {
-                        break Some(level.saturating_add(1).min(count));
-                    }
-                    if seen.contains(&parent) {
-                        break None;
-                    }
-                    current = parent;
-                }
-            }
-        };
-        if let Some(mut level) = base {
-            for index in path.into_iter().rev() {
-                levels[index] = Some(level);
-                level = level.saturating_add(1).min(count);
-            }
-        } else {
-            for index in path {
-                levels[index] = Some(count);
-            }
-        }
-    }
-    levels.into_iter().map(Option::unwrap_or_default).collect()
-}
-
 /// The `interrupted` agents in Resume-all order (DESIGN §4): directors
 /// first, then workers by most recent activity.
 pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
@@ -535,17 +442,10 @@ fn status_style(status: RunStatus) -> Style {
 
 pub(super) fn lifecycle_name(lifecycle: &Lifecycle) -> String {
     match lifecycle {
-        Lifecycle::Queued => "queued".into(),
-        Lifecycle::Starting => "starting".into(),
-        Lifecycle::Running => "running".into(),
         Lifecycle::Parked { auto: Some(info) } => {
             format!("auto-parked: idle {}m", info.idle_minutes)
         }
-        Lifecycle::Parked { auto: None } => "parked".into(),
         Lifecycle::Stopped(StopReason::RateLimited { .. }) => "rate-limited".into(),
-        Lifecycle::Stopped(StopReason::User) => "stopped".into(),
-        Lifecycle::Attached => "attached".into(),
-        Lifecycle::Exited => "exited".into(),
         Lifecycle::Interrupted { reason } => reason
             .as_deref()
             .and_then(|r| r.lines().next())
@@ -555,6 +455,7 @@ pub(super) fn lifecycle_name(lifecycle: &Lifecycle) -> String {
             .next()
             .filter(|m| !m.is_empty())
             .map_or("failed".into(), |m| format!("failed: {m}")),
+        other => other.as_str().into(),
     }
 }
 

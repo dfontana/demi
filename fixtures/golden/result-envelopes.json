@@ -22,7 +22,7 @@
     "expected": "<agent-result id=\"A&lt;&amp;&quot;&gt;'\" name=\"w&lt;&amp;&quot;&gt;' &amp;amp; &amp;quot; &amp;lt; &amp;gt; &amp;#39; 雪🦀\" turn=\"2\" status=\"done\">\n\n</agent-result>"
   },
   {
-    "name": "null error leaves body and whitespace verbatim",
+    "name": "null error leaves body and whitespace verbatim except a closing tag",
     "deliveries": [
       {
         "id": "D2",
@@ -37,10 +37,10 @@
         "settledAt": 43
       }
     ],
-    "expected": "<agent-result id=\"W2\" name=\"aborted\" turn=\"3\" status=\"aborted\">\n \t<tag a=\"v\"> &amp; &quot; &#39; ' \\ 雪🦀\r\n</agent-result>\n\n</agent-result>"
+    "expected": "<agent-result id=\"W2\" name=\"aborted\" turn=\"3\" status=\"aborted\">\n \t<tag a=\"v\"> &amp; &quot; &#39; ' \\ 雪🦀\r\n<\\/agent-result>\n\n</agent-result>"
   },
   {
-    "name": "error alone has no leading blank line and is not escaped",
+    "name": "error alone has no leading blank line and only its closing tag is escaped",
     "deliveries": [
       {
         "id": "D3",
@@ -51,14 +51,14 @@
         "status": "error",
         "text": "",
         "truncated": false,
-        "error": "provider <failed> & \"quoted\" &amp; &quot; 雪🦀\nretry\n",
+        "error": "provider <failed> & \"quoted\" &amp; &quot; 雪🦀\n</agent-result>\nretry\n",
         "settledAt": 44
       }
     ],
-    "expected": "<agent-result id=\"W3\" name=\"failed\" turn=\"4\" status=\"error\">\nerror: provider <failed> & \"quoted\" &amp; &quot; 雪🦀\nretry\n\n</agent-result>"
+    "expected": "<agent-result id=\"W3\" name=\"failed\" turn=\"4\" status=\"error\">\nerror: provider <failed> & \"quoted\" &amp; &quot; 雪🦀\n<\\/agent-result>\nretry\n\n</agent-result>"
   },
   {
-    "name": "ordered batch joins with one newline and preserves text error separation and empty errors",
+    "name": "ordered batch joins with one newline; an empty error adds no error line",
     "deliveries": [
       {
         "id": "D4",
@@ -108,6 +108,6 @@
         "settledAt": 48
       }
     ],
-    "expected": "<agent-result id=\"W4\" name=\"limited\" turn=\"5\" status=\"rate_limited\">\npartial\nmore\n\n\nerror: quota\r\ntry <later> &gt; λ\n</agent-result>\n<agent-result id=\"W5\" name=\"interrupted\" turn=\"6\" status=\"interrupted\">\nlast text\n\nerror: \n</agent-result>\n<agent-result id=\"W6\" name=\"empty error\" turn=\"7\" status=\"error\">\nerror: \n</agent-result>\n<agent-result id=\"W7\" name=\"reply\" turn=\"8\" status=\"done\">\nreply\nmore\n</agent-result>"
+    "expected": "<agent-result id=\"W4\" name=\"limited\" turn=\"5\" status=\"rate_limited\">\npartial\nmore\n\n\nerror: quota\r\ntry <later> &gt; λ\n</agent-result>\n<agent-result id=\"W5\" name=\"interrupted\" turn=\"6\" status=\"interrupted\">\nlast text\n</agent-result>\n<agent-result id=\"W6\" name=\"empty error\" turn=\"7\" status=\"error\">\n\n</agent-result>\n<agent-result id=\"W7\" name=\"reply\" turn=\"8\" status=\"done\">\nreply\nmore\n</agent-result>"
   }
 ]

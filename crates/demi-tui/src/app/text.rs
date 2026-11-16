@@ -1,4 +1,4 @@
-use super::*;
+use demi_protocol::control::SessionStats;
 
 pub(super) fn dollars(cost: f64) -> String {
     if cost < 10.0 {

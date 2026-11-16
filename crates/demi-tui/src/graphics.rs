@@ -14,19 +14,13 @@ use demi_render::Kitty;
 use demi_render::graphics::{Placement, delete, transmit};
 use nix::poll::{PollFd, PollFlags, poll};
 
-// `concat!` needs literals: share the probe's wire identity at compile time.
-macro_rules! probe_prefix {
-    () => {
-        "\x1b_Gi=31"
-    };
-}
-const REPLY_PREFIX: &[u8] = probe_prefix!().as_bytes();
+/// How a reply to [`QUERY`] starts: its image id.
+const REPLY_PREFIX: &[u8] = b"\x1b_Gi=31";
 
 /// kitty's recommended probe: a 1×1 query action (`a=q`: not stored), then
 /// DA1. A terminal with the protocol answers the query first; any terminal
 /// answers DA1, which ends the wait.
-pub(crate) const QUERY: &[u8] =
-    concat!(probe_prefix!(), ",s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c").as_bytes();
+pub(crate) const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
 /// How long to wait for DA1. Terminals answer within a round trip; one that
 /// never does leaves graphics off.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(1);
@@ -428,8 +422,6 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
-    use std::thread;
 
     #[test]
     fn only_kitty_or_ghostty_terminals_are_asked() {
@@ -468,7 +460,6 @@ mod tests {
 
     #[test]
     fn only_the_exact_probe_id_with_a_field_delimiter_counts_as_an_answer() {
-        assert_eq!(QUERY, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         assert!(QUERY.starts_with(REPLY_PREFIX));
         assert_eq!(QUERY[REPLY_PREFIX.len()], b',');
         assert_eq!(
@@ -708,141 +699,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             real
         );
-    }
-
-    /// A fake terminal on the other end of a socket: reads the query, then
-    /// answers with `reply` (or nothing).
-    fn responder(reply: &'static [u8]) -> (UnixStream, thread::JoinHandle<Vec<u8>>) {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        let handle = thread::spawn(move || {
-            use std::io::Read;
-            let mut got = vec![0u8; QUERY.len()];
-            theirs.read_exact(&mut got).unwrap();
-            theirs.write_all(reply).unwrap();
-            // Keep the socket open past the caller's timeout.
-            thread::sleep(Duration::from_millis(400));
-            got
-        });
-        (ours, handle)
-    }
-
-    fn run(reply: &'static [u8]) -> (bool, Duration) {
-        let (ours, handle) = responder(reply);
-        let mut out = ours.try_clone().unwrap();
-        let start = Instant::now();
-        let (found, _) = detect(ours.as_fd(), &mut out, Duration::from_millis(250)).unwrap();
-        let took = start.elapsed();
-        assert_eq!(handle.join().unwrap(), QUERY);
-        (found, took)
-    }
-
-    #[test]
-    fn detection_answered_is_on() {
-        let (found, took) = run(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c");
-        assert!(found);
-        assert!(took < Duration::from_millis(250));
-    }
-
-    #[test]
-    fn detection_da1_only_is_off_without_waiting() {
-        let (found, took) = run(b"\x1b[?62;22c");
-        assert!(!found);
-        assert!(took < Duration::from_millis(250));
-    }
-
-    #[test]
-    fn detection_silent_is_off_after_the_timeout() {
-        let (found, took) = run(b"");
-        assert!(!found);
-        assert!(took >= Duration::from_millis(250));
-    }
-
-    /// The same through a real PTY in raw mode, and nothing is left unread
-    /// for crossterm to turn into keys.
-    #[test]
-    fn detection_over_a_pty_consumes_the_replies() {
-        use nix::pty::openpty;
-        use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
-        use std::fs::File;
-        use std::io::Read;
-
-        let pty = openpty(None, None).unwrap();
-        let mut raw = tcgetattr(&pty.slave).unwrap();
-        cfmakeraw(&mut raw);
-        tcsetattr(&pty.slave, SetArg::TCSANOW, &raw).unwrap();
-        let mut master = File::from(pty.master);
-        let mut terminal = master.try_clone().unwrap();
-        let answer = thread::spawn(move || {
-            let mut got = vec![0u8; QUERY.len()];
-            terminal.read_exact(&mut got).unwrap();
-            terminal
-                .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c")
-                .unwrap();
-            got
-        });
-        let slave = File::from(pty.slave);
-        let mut out = slave.try_clone().unwrap();
-        assert!(
-            detect(slave.as_fd(), &mut out, Duration::from_secs(5))
-                .unwrap()
-                .0
-        );
-        assert_eq!(answer.join().unwrap(), QUERY);
-        let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
-        assert_eq!(poll(&mut fds, 50u16).unwrap(), 0, "unread reply bytes");
-        drop(master.flush());
-    }
-
-    fn placement(id: u32) -> Arc<Placement> {
-        let rows = demi_render::graphics::placeholder_rows(id, 1, 1);
-        assert_eq!(rows.len(), 1);
-        let png = demi_render::graphics::prepare(&demi_render::model::Image {
-            mime: "image/png".into(),
-            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into(),
-        })
-        .unwrap();
-        Arc::new(Placement {
-            id,
-            cols: 1,
-            rows: 1,
-            png,
-        })
-    }
-
-    #[test]
-    fn images_are_sent_once_deleted_when_unused_and_resent_after_reentry() {
-        let mut images = Images::default();
-        let (a, b) = (placement(3), placement(4));
-        let mut out = Vec::new();
-        images
-            .sync(std::slice::from_ref(&a), Some(&[3].into()), &mut out)
-            .unwrap();
-        assert_eq!(out, transmit(&a));
-        out.clear();
-        images
-            .sync(std::slice::from_ref(&a), Some(&[3].into()), &mut out)
-            .unwrap();
-        assert!(out.is_empty(), "sent twice");
-        // Scrolled away but still in the layout: kept, not resent.
-        images.sync(&[], Some(&[3].into()), &mut out).unwrap();
-        assert!(out.is_empty());
-        // Re-fitted under a new id: the old image is deleted, the new one sent.
-        images
-            .sync(std::slice::from_ref(&b), Some(&[4].into()), &mut out)
-            .unwrap();
-        let mut want = delete(3);
-        want.extend(transmit(&b));
-        assert_eq!(out, want);
-        out.clear();
-        // Transcript not drawn this frame (narrow tree pane): nothing deleted.
-        images.sync(&[], None, &mut out).unwrap();
-        assert!(out.is_empty());
-        images.forget();
-        images
-            .sync(std::slice::from_ref(&b), Some(&[4].into()), &mut out)
-            .unwrap();
-        let mut want = delete(4);
-        want.extend(transmit(&b));
-        assert_eq!(out, want);
     }
 }

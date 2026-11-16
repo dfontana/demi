@@ -1,4 +1,26 @@
-use super::*;
+use super::help::{LEADER, LeaderAction};
+use super::host::HostAction;
+use super::text::{slash_parts, unquote_path};
+use super::tree::resume_all_order;
+use super::{
+    App, AtState, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
+    NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING, PendingSubmit, PickerKind,
+    SLASH_LOADING, SLASH_WAITING, StatusKind, TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS,
+    UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
+};
+use crate::files;
+use crate::files::{AtToken, Entry, Query};
+use crate::terminal::input_key;
+use crate::worker::{Work, Worker, spawn_listing};
+use crossterm::event::KeyCode as CrosstermKeyCode;
+use crossterm::event::{KeyEvent, KeyModifiers};
+use demi_editor::{Key, KeyCode, Outcome, SubmitKind};
+use demi_protocol::agent::Role;
+use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
+use demi_protocol::daemon::{SendMode, StopMode};
+use demi_protocol::ids::AgentId;
+use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
 
 impl App {
     #[cfg(test)]
@@ -20,19 +42,12 @@ impl App {
         if key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some() {
             self.clear_leader();
         }
-        if self.route_kill_confirmation(key) {
-            return None;
-        }
-        if self.route_picker_key(key) {
-            return None;
-        }
-        if self.route_alt_up(key) {
-            return None;
-        }
-        if self.route_interrupt_key(key) {
-            return None;
-        }
-        if self.route_help_key(key) {
+        if self.route_kill_confirmation(key)
+            || self.picker_key(key)
+            || self.route_alt_up(key)
+            || self.route_interrupt_key(key)
+            || self.route_help_key(key)
+        {
             return None;
         }
 
@@ -43,21 +58,15 @@ impl App {
             return self.leader_key(key);
         }
 
-        if self.focus == Focus::Inbox {
-            self.inbox_key(key, worker);
-            return None;
-        }
-
-        if self.focus != Focus::Input && self.shared_key(key) {
-            return None;
-        }
-
-        match self.focus {
+        let focus = self.focus;
+        match focus {
+            Focus::Inbox => self.inbox_key(key, worker),
+            Focus::Input => self.input_key(key, worker),
+            _ if self.shared_key(key) => {}
             Focus::Tree => self.tree_key(key),
             Focus::Transcript => self.transcript_key(key),
-            Focus::Input => self.input_key(key, worker),
-            Focus::Inbox => unreachable!(),
         }
+        None
     }
 
     fn route_kill_confirmation(&mut self, key: KeyEvent) -> bool {
@@ -75,14 +84,6 @@ impl App {
         false
     }
 
-    fn route_picker_key(&mut self, key: KeyEvent) -> bool {
-        if self.popup.picker.is_some() {
-            self.picker_key(key);
-            return true;
-        }
-        false
-    }
-
     fn route_alt_up(&mut self, key: KeyEvent) -> bool {
         // Pi's alt+up: take the queued messages back into the draft; the
         // running turn continues.
@@ -90,15 +91,14 @@ impl App {
             && key.code == CrosstermKeyCode::Up
             && self.focus != Focus::Inbox
         {
-            let owners = |a: &&AgentRow| a.queued.iter().any(owner_queued);
             match self.selected.clone() {
                 // Nothing of the owner's queued: clearing would only requeue the rest.
                 Some(id)
                     if !self
                         .agents
                         .iter()
-                        .filter(|a| a.id == id)
-                        .any(|a| owners(&a)) =>
+                        .find(|a| a.id == id)
+                        .is_some_and(|a| a.queued.iter().any(owner_queued)) =>
                 {
                     self.set_status(format!(
                         "Nothing of yours is queued for {}",
@@ -109,7 +109,7 @@ impl App {
                     let status = format!("Taking back {}'s queued messages…", self.agent_name(&id));
                     self.queue_lifecycle(Work::Dequeue(id), status);
                 }
-                None => self.set_status(NO_FOCUSED_AGENT.into()),
+                None => self.set_status(NO_AGENT_SELECTED.into()),
             }
             return true;
         }
@@ -122,7 +122,7 @@ impl App {
             let target = if self.focus == Focus::Inbox {
                 self.inbox
                     .requests
-                    .get(self.inbox.inbox_index)
+                    .get(self.inbox.index)
                     .map(|r| r.agent_id.clone())
             } else {
                 self.selected.clone()
@@ -133,7 +133,7 @@ impl App {
                 }
                 self.queue(Work::Interrupt(id));
             } else {
-                self.set_status("No focused agent to interrupt".into());
+                self.set_status(NO_AGENT_SELECTED.into());
             }
             return true;
         }
@@ -141,20 +141,20 @@ impl App {
     }
 
     fn route_help_key(&mut self, key: KeyEvent) -> bool {
-        if self.popup.help {
+        if self.help {
             match key.code {
                 CrosstermKeyCode::Esc
                 | CrosstermKeyCode::Enter
                 | CrosstermKeyCode::Char('?' | 'q') => {
-                    self.popup.help = false;
-                    self.popup.help_scroll = 0;
+                    self.help = false;
+                    self.help_scroll = 0;
                 }
                 // The narrow overlay is one scrolling column.
                 CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
-                    self.popup.help_scroll = self.popup.help_scroll.saturating_add(1);
+                    self.help_scroll = self.help_scroll.saturating_add(1);
                 }
                 CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
-                    self.popup.help_scroll = self.popup.help_scroll.saturating_sub(1);
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
                 }
                 _ => {}
             }
@@ -163,9 +163,9 @@ impl App {
         false
     }
 
-    fn picker_key(&mut self, key: KeyEvent) {
+    fn picker_key(&mut self, key: KeyEvent) -> bool {
         let Some(picker) = self.popup.picker.as_mut() else {
-            return;
+            return false;
         };
         let count = picker.options.len();
         match key.code {
@@ -182,28 +182,17 @@ impl App {
             CrosstermKeyCode::Enter => {
                 let picker = self.popup.picker.take().expect("picker open");
                 let selected = &picker.options[picker.index];
+                let agent = self.agent_name(&picker.agent);
                 let (model, thinking, status) = match picker.kind {
-                    PickerKind::Model => {
-                        let label = selected.detail.as_deref().unwrap_or_else(|| {
-                            selected.value.split_once('/').expect("provider/id").1
-                        });
-                        (
-                            Some(selected.value.clone()),
-                            None,
-                            format!(
-                                "Switching model for {} to {label}…",
-                                self.agent_name(&picker.agent)
-                            ),
-                        )
-                    }
+                    PickerKind::Model => (
+                        Some(selected.value.clone()),
+                        None,
+                        format!("Switching model for {agent} to {}…", selected.name),
+                    ),
                     PickerKind::Thinking => (
                         None,
                         Some(selected.value.clone()),
-                        format!(
-                            "Setting {} thinking to {}…",
-                            self.agent_name(&picker.agent),
-                            selected.label
-                        ),
+                        format!("Setting {agent} thinking to {}…", selected.name),
                     ),
                 };
                 self.queue_lifecycle(
@@ -219,6 +208,7 @@ impl App {
             _ => {}
         }
         self.dirty = true;
+        true
     }
 
     pub(super) fn shared_key(&mut self, key: KeyEvent) -> bool {
@@ -228,7 +218,7 @@ impl App {
             CrosstermKeyCode::Char(' ') => {
                 self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
             }
-            CrosstermKeyCode::Char('?') => self.popup.help = true,
+            CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
             CrosstermKeyCode::Char('r') if self.focus != Focus::Inbox => self.open_inbox(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
@@ -254,9 +244,7 @@ impl App {
     }
 
     pub(super) fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
-        // Any Control modifier is special; all other modifiers are ignored.
-        let trigger = (key.code, key.modifiers.contains(KeyModifiers::CONTROL));
-        let Some(binding) = LEADER.iter().find(|binding| binding.trigger == trigger) else {
+        let Some(binding) = LEADER.iter().find(|binding| binding.matches(key)) else {
             self.set_status(UNKNOWN_LEADER_KEY.into());
             return None;
         };
@@ -302,7 +290,7 @@ impl App {
                 None
             }
             (LeaderAction::Help, _) => {
-                self.popup.help = true;
+                self.help = true;
                 None
             }
         }
@@ -340,7 +328,7 @@ impl App {
         self.queue_lifecycle(Work::Resume(ids), status);
     }
 
-    fn tree_key(&mut self, key: KeyEvent) -> Option<HostAction> {
+    fn tree_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.move_tree(1),
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.move_tree(-1),
@@ -364,65 +352,46 @@ impl App {
             CrosstermKeyCode::Char('g') => self.focus_director(),
             _ => {}
         }
-        None
     }
 
-    fn transcript_key(&mut self, key: KeyEvent) -> Option<HostAction> {
+    fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
-                self.transcript_state.transcript.scroll =
-                    self.transcript_state.transcript.scroll.saturating_add(1)
+                self.transcript.view.scroll = self.transcript.view.scroll.saturating_add(1)
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
-            CrosstermKeyCode::PageDown => self.transcript_state.transcript.scroll += PAGE_ROWS,
+            CrosstermKeyCode::PageDown => self.transcript.view.scroll += PAGE_ROWS,
             CrosstermKeyCode::PageUp => self.scroll_up(PAGE_ROWS),
-            CrosstermKeyCode::Char('.') => {
-                let h = self
+            CrosstermKeyCode::Char(step @ ('.' | ',')) => {
+                let height = self
                     .hit_rects
                     .transcript_inner
                     .height
                     .saturating_sub(TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS)
                     as usize;
-                self.transcript_state.transcript.focus_step(true, h);
+                self.transcript.view.focus_step(step == '.', height);
             }
-            CrosstermKeyCode::Char(',') => {
-                let h = self
-                    .hit_rects
-                    .transcript_inner
-                    .height
-                    .saturating_sub(TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS)
-                    as usize;
-                self.transcript_state.transcript.focus_step(false, h);
-            }
-            CrosstermKeyCode::Enter => self.transcript_state.transcript.toggle_focused(),
+            CrosstermKeyCode::Enter => self.transcript.view.toggle_focused(),
             CrosstermKeyCode::Char('i') => self.focus_input(),
             // Narrow terminals hide the tree behind the transcript.
             CrosstermKeyCode::Esc if self.hit_rects.narrow => self.focus = Focus::Tree,
             _ => {}
         }
-        None
     }
 
-    pub(super) fn input_key(
-        &mut self,
-        event: KeyEvent,
-        worker: Option<&Worker>,
-    ) -> Option<HostAction> {
+    pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
         if self.route_input_history(event) {
-            return None;
+            return;
         }
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
         self.clear_path_status();
-        if self.route_at_completion(event, plain) {
-            return None;
+        if self.route_at_completion(event, plain)
+            || self.route_slash_completion(event, plain)
+            || self.route_slash_tab_completion(event)
+        {
+            return;
         }
-        if self.route_slash_completion(event, plain) {
-            return None;
-        }
-        if self.route_slash_tab_completion(event) {
-            return None;
-        }
-        self.input_editor_key(event, worker)
+        self.input_editor_key(event, worker);
     }
 
     fn route_input_history(&mut self, event: KeyEvent) -> bool {
@@ -470,14 +439,8 @@ impl App {
                 self.popup.at_dismissed = Some((self.selected.clone(), self.editor_revision));
                 true
             }
-            CrosstermKeyCode::Up if count > 0 => {
-                self.popup.slash_index = step_popup(self.popup.slash_index, count, true);
-                self.popup.slash_chosen = true;
-                true
-            }
-            CrosstermKeyCode::Down if count > 0 => {
-                self.popup.slash_index = step_popup(self.popup.slash_index, count, false);
-                self.popup.slash_chosen = true;
+            CrosstermKeyCode::Up | CrosstermKeyCode::Down if count > 0 => {
+                self.step_popup(event.code == CrosstermKeyCode::Up, count);
                 true
             }
             CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
@@ -498,14 +461,8 @@ impl App {
             return false;
         };
         match event.code {
-            CrosstermKeyCode::Up => {
-                self.popup.slash_index = step_popup(self.popup.slash_index, count, true);
-                self.popup.slash_chosen = true;
-                true
-            }
-            CrosstermKeyCode::Down => {
-                self.popup.slash_index = step_popup(self.popup.slash_index, count, false);
-                self.popup.slash_chosen = true;
+            CrosstermKeyCode::Up | CrosstermKeyCode::Down => {
+                self.step_popup(event.code == CrosstermKeyCode::Up, count);
                 true
             }
             // Enter runs the exact, only or chosen command; an ambiguous
@@ -520,23 +477,38 @@ impl App {
         }
     }
 
+    /// Move the choice in a nonempty popup (a stale index clamps first).
+    fn step_popup(&mut self, up: bool, count: usize) {
+        let index = self.popup.slash_index.min(count - 1);
+        self.popup.slash_index = if up {
+            index.saturating_sub(1)
+        } else {
+            (index + 1).min(count - 1)
+        };
+        self.popup.slash_chosen = true;
+    }
+
+    fn reset_popup_choice(&mut self) {
+        self.popup.slash_index = 0;
+        self.popup.slash_chosen = false;
+    }
+
     fn route_slash_tab_completion(&mut self, event: KeyEvent) -> bool {
         event.code == CrosstermKeyCode::Tab
             && event.modifiers.is_empty()
             && self.complete_slash_command()
     }
 
-    fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) -> Option<HostAction> {
+    fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
         let before = self.editor.text();
         let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
         let text = self.editor.text();
         if text != before {
             self.editor_revision += 1;
-            self.popup.slash_index = 0;
-            self.popup.slash_chosen = false;
+            self.reset_popup_choice();
             if let Some(id) = self.selected.clone() {
-                if text.starts_with('/') && !self.popup.commands.contains_key(&id) {
-                    self.popup.commands_due = true;
+                if text.starts_with('/') && !self.commands.contains_key(&id) {
+                    self.commands_due = true;
                 }
                 // `/model ` or `/thinking `: open the picker as soon as the
                 // space is typed; esc keeps the draft for typed arguments.
@@ -545,7 +517,6 @@ impl App {
                     && let Some(name) = text.strip_prefix('/').and_then(|t| t.strip_suffix(' '))
                     && !name.contains(char::is_whitespace)
                     && let Some(command) = self
-                        .popup
                         .commands
                         .get(&id)
                         .and_then(|commands| commands.iter().find(|c| c.name == name))
@@ -559,15 +530,15 @@ impl App {
                     if self.mutation_pending {
                         self.popup.picker_load = Some(revision);
                     }
-                    return None;
+                    return;
                 }
             }
         }
         match outcome {
             Outcome::Submit(kind) => {
                 let Some(id) = self.selected.clone() else {
-                    self.set_status(NO_FOCUSED_AGENT.into());
-                    return None;
+                    self.set_status(NO_AGENT_SELECTED.into());
+                    return;
                 };
                 let mode = match kind {
                     SubmitKind::Default => SendMode::Auto,
@@ -599,7 +570,6 @@ impl App {
                 self.shared_key(event);
             }
         }
-        None
     }
 
     fn complete_slash_command(&mut self) -> bool {
@@ -611,11 +581,11 @@ impl App {
             return false;
         }
         let Some(id) = self.selected.clone() else {
-            self.set_status(NO_FOCUSED_AGENT.into());
+            self.set_status(NO_AGENT_SELECTED.into());
             return true;
         };
-        let Some(commands) = self.popup.commands.get(&id) else {
-            self.popup.commands_due = true;
+        let Some(commands) = self.commands.get(&id) else {
+            self.commands_due = true;
             self.set_status(SLASH_LOADING.into());
             self.dirty = true;
             return true;
@@ -652,21 +622,20 @@ impl App {
             }
         }
         self.history_pos = None;
-        if slash_parts(&text).is_some() && !self.popup.commands.contains_key(&id) {
+        if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
             self.popup.deferred_slash = Some(PendingSubmit {
                 agent: id,
                 text,
                 mode,
                 revision,
             });
-            self.popup.commands_due = true;
+            self.commands_due = true;
             self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
             self.dirty = true;
             return;
         }
         if let Some((name, arguments)) = slash_parts(&text)
             && let Some(command) = self
-                .popup
                 .commands
                 .get(&id)
                 .and_then(|commands| commands.iter().find(|command| command.name == name))
@@ -721,46 +690,42 @@ impl App {
                     format!("Compacting {name}…"),
                 );
             }
-            CommandAction::Model if arguments.is_empty() => {
-                self.queue_lifecycle(
-                    Work::Models {
-                        id,
-                        kind: PickerKind::Model,
-                        revision: Some(revision),
-                        cycle: false,
-                    },
-                    format!("Loading models for {name}…"),
-                );
+            CommandAction::Model | CommandAction::Thinking => {
+                let model = matches!(command.action, CommandAction::Model);
+                let (work, status) = if arguments.is_empty() {
+                    let (kind, noun) = if model {
+                        (PickerKind::Model, "models")
+                    } else {
+                        (PickerKind::Thinking, "thinking levels")
+                    };
+                    (
+                        Work::Models {
+                            id,
+                            kind,
+                            revision: Some(revision),
+                            cycle: false,
+                        },
+                        format!("Loading {noun} for {name}…"),
+                    )
+                } else {
+                    let value = Some(arguments.to_owned());
+                    let (model_arg, thinking, status) = if model {
+                        (value, None, format!("Switching {name}'s model…"))
+                    } else {
+                        (None, value, format!("Changing {name}'s thinking level…"))
+                    };
+                    (
+                        Work::Configure {
+                            id,
+                            model: model_arg,
+                            thinking,
+                            revision: Some(revision),
+                        },
+                        status,
+                    )
+                };
+                self.queue_lifecycle(work, status);
             }
-            CommandAction::Model => self.queue_lifecycle(
-                Work::Configure {
-                    id,
-                    model: Some(arguments.to_owned()),
-                    thinking: None,
-                    revision: Some(revision),
-                },
-                format!("Switching {name}'s model…"),
-            ),
-            CommandAction::Thinking if arguments.is_empty() => {
-                self.queue_lifecycle(
-                    Work::Models {
-                        id,
-                        kind: PickerKind::Thinking,
-                        revision: Some(revision),
-                        cycle: false,
-                    },
-                    format!("Loading thinking levels for {name}…"),
-                );
-            }
-            CommandAction::Thinking => self.queue_lifecycle(
-                Work::Configure {
-                    id,
-                    model: None,
-                    thinking: Some(arguments.to_owned()),
-                    revision: Some(revision),
-                },
-                format!("Changing {name}'s thinking level…"),
-            ),
             CommandAction::Name => {
                 let action = if arguments.is_empty() {
                     AgentControl::GetSessionName
@@ -812,7 +777,7 @@ impl App {
             Focus::Transcript if self.inbox.requests.is_empty() => Focus::Input,
             Focus::Transcript => {
                 self.prior_focus = Focus::Transcript;
-                self.inbox.inbox_detail_open = false;
+                self.inbox.detail_open = false;
                 self.clamp_inbox();
                 Focus::Inbox
             }
@@ -931,7 +896,7 @@ impl App {
         if body.chars().any(char::is_whitespace) {
             return None;
         }
-        let commands = self.popup.commands.get(self.selected.as_ref()?)?;
+        let commands = self.commands.get(self.selected.as_ref()?)?;
         let mut matches: Vec<_> = commands
             .iter()
             .filter(|command| command.name.starts_with(body))
@@ -981,8 +946,7 @@ impl App {
             self.editor.set_text(&completed);
             self.editor_revision += 1;
         }
-        self.popup.slash_index = 0;
-        self.popup.slash_chosen = false;
+        self.reset_popup_choice();
         true
     }
 
@@ -1098,8 +1062,7 @@ impl App {
             );
         self.editor.replace(token.start, end, &text, cursor);
         self.editor_revision += 1;
-        self.popup.slash_index = 0;
-        self.popup.slash_chosen = false;
+        self.reset_popup_choice();
     }
 }
 

@@ -1,26 +1,59 @@
-use super::*;
+use super::keys::editor_key;
+use super::{
+    App, ExternalEditorTarget, Focus, INBOX_DETAIL_WIDTH_PERCENT, INBOX_LIST_WIDTH_PERCENT,
+    INBOX_PROMPT_HEIGHT_PERCENT, editor_styles, scroll_into_view,
+};
+use crate::worker::{Work, Worker};
+use crossterm::event::KeyCode as CrosstermKeyCode;
+use crossterm::event::{KeyEvent, KeyModifiers};
+use demi_editor::widget::EditorView;
+use demi_editor::{Editor, Outcome};
+use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_render::theme;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Rows PageUp/PageDown scroll a request's prompt.
+const PROMPT_PAGE_ROWS: u16 = 3;
+
+/// alt+←/→ step to the previous or next request.
+fn alt_arrow_request(key: KeyEvent) -> Option<isize> {
+    if !key.modifiers.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        CrosstermKeyCode::Left => Some(-1),
+        CrosstermKeyCode::Right => Some(1),
+        _ => None,
+    }
+}
 
 impl App {
     pub(super) fn open_inbox(&mut self) {
         self.prior_focus = self.focus;
         self.focus = Focus::Inbox;
-        self.inbox.inbox_detail_open = false;
+        self.inbox.detail_open = false;
         self.clamp_inbox();
     }
 
     pub(super) fn clamp_inbox(&mut self) {
-        self.inbox.inbox_index = self
+        self.inbox.index = self
             .inbox
-            .inbox_request
+            .request
             .as_ref()
             .and_then(|id| self.inbox.requests.iter().position(|r| &r.id == id))
             .unwrap_or(0);
+        self.refresh_form();
         let identity = self
             .inbox
             .requests
-            .get(self.inbox.inbox_index)
+            .get(self.inbox.index)
             .map(|r| r.id.clone());
-        if identity != self.inbox.inbox_request {
+        if identity != self.inbox.request {
             self.reset_inbox_editor();
         }
         self.inbox.choice_index = self.selected_form().map_or(0, |form| {
@@ -35,27 +68,28 @@ impl App {
             return;
         }
         let n = self.inbox.requests.len();
-        self.inbox.inbox_index = if step < 0 {
-            (self.inbox.inbox_index + n - 1) % n
+        self.inbox.index = if step < 0 {
+            (self.inbox.index + n - 1) % n
         } else {
-            (self.inbox.inbox_index + 1) % n
+            (self.inbox.index + 1) % n
         };
         self.inbox.choice_index = 0;
+        self.refresh_form();
         self.reset_inbox_editor();
     }
 
     pub(super) fn reset_inbox_editor(&mut self) {
-        self.inbox.inbox_request = self
+        self.inbox.request = self
             .inbox
             .requests
-            .get(self.inbox.inbox_index)
+            .get(self.inbox.index)
             .map(|r| r.id.clone());
-        self.inbox.inbox_free_scroll = false;
-        self.inbox.inbox_revision += 1;
+        self.inbox.free_scroll = false;
+        self.inbox.revision += 1;
         self.inbox.choice_index = 0;
         self.inbox.choice_scroll = 0;
         self.inbox.prompt_scroll = 0;
-        self.inbox.inbox_editor = self
+        self.inbox.editor = self
             .selected_form()
             .and_then(|form| form.initial_text.clone())
             .as_deref()
@@ -69,7 +103,7 @@ impl App {
         {
             return;
         }
-        if self.hit_rects.narrow && !self.inbox.inbox_detail_open {
+        if self.hit_rects.narrow && !self.inbox.detail_open {
             self.inbox_list_key(key);
         } else {
             self.inbox_detail_key(key, worker);
@@ -79,24 +113,25 @@ impl App {
     /// Request navigation and host keys, only after the caller's precedence
     /// checks preserve the text editor's handling of Esc and ?.
     fn inbox_common_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(step) = alt_arrow_request(key) {
+            self.change_request(step);
+            return true;
+        }
         match key.code {
-            CrosstermKeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.change_request(-1);
-            }
-            CrosstermKeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.change_request(1);
-            }
-            CrosstermKeyCode::Esc => {
-                if self.hit_rects.narrow && self.inbox.inbox_detail_open {
-                    self.inbox.inbox_detail_open = false;
-                } else {
-                    self.focus = self.prior_focus;
-                }
-            }
-            CrosstermKeyCode::Char('?') => self.popup.help = true,
+            CrosstermKeyCode::Esc => self.inbox_escape(),
+            CrosstermKeyCode::Char('?') => self.help = true,
             _ => return false,
         }
         true
+    }
+
+    /// Esc closes a narrow request's detail, otherwise leaves the inbox.
+    fn inbox_escape(&mut self) {
+        if self.hit_rects.narrow && self.inbox.detail_open {
+            self.inbox.detail_open = false;
+        } else {
+            self.focus = self.prior_focus;
+        }
     }
 
     fn inbox_list_key(&mut self, key: KeyEvent) {
@@ -107,17 +142,18 @@ impl App {
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.change_request(-1),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.change_request(1),
             CrosstermKeyCode::Enter if !self.inbox.requests.is_empty() => {
-                self.inbox.inbox_detail_open = true;
+                self.inbox.detail_open = true;
             }
             _ => {}
         }
     }
 
     fn inbox_detail_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+        let text_form = self.inbox_editor_active();
         if self.hit_rects.narrow
-            && self.inbox.inbox_detail_open
+            && self.inbox.detail_open
             && key.code == CrosstermKeyCode::Esc
-            && (!self.inbox_editor_active() || !self.inbox.inbox_editor.is_inserting())
+            && (!text_form || !self.inbox.editor.is_inserting())
         {
             self.inbox_common_key(key);
             return;
@@ -128,25 +164,20 @@ impl App {
             return;
         }
         if key.code == CrosstermKeyCode::PageDown {
-            self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_add(3);
+            self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_add(PROMPT_PAGE_ROWS);
             return;
         }
         if key.code == CrosstermKeyCode::PageUp {
-            self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_sub(3);
+            self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_sub(PROMPT_PAGE_ROWS);
             return;
         }
-        let text_form = self.inbox_editor_active();
-        if matches!(key.code, CrosstermKeyCode::Left | CrosstermKeyCode::Right)
-            && self.inbox_common_key(key)
-        {
-            return;
-        }
-        if !text_form && key.code == CrosstermKeyCode::Char('[') {
-            self.change_request(-1);
-            return;
-        }
-        if !text_form && key.code == CrosstermKeyCode::Char(']') {
-            self.change_request(1);
+        let bracket = match key.code {
+            CrosstermKeyCode::Char('[') if !text_form => Some(-1),
+            CrosstermKeyCode::Char(']') if !text_form => Some(1),
+            _ => None,
+        };
+        if let Some(step) = alt_arrow_request(key).or(bracket) {
+            self.change_request(step);
             return;
         }
         if !text_form && self.shared_key(key) {
@@ -157,24 +188,18 @@ impl App {
             return;
         };
 
-        if self.inbox_editor_active() {
+        if text_form {
             let Some(editor_key) = editor_key(key) else {
                 return;
             };
-            let before = self.inbox.inbox_editor.text();
-            let outcome = self.inbox.inbox_editor.handle_key(editor_key);
-            if before != self.inbox.inbox_editor.text() {
-                self.inbox.inbox_revision += 1;
+            let before = self.inbox.editor.text();
+            let outcome = self.inbox.editor.handle_key(editor_key);
+            if before != self.inbox.editor.text() {
+                self.inbox.revision += 1;
             }
             match outcome {
                 Outcome::Submit(_) => self.answer_inbox(false),
-                Outcome::Escape => {
-                    if self.hit_rects.narrow && self.inbox.inbox_detail_open {
-                        self.inbox.inbox_detail_open = false;
-                    } else {
-                        self.focus = self.prior_focus;
-                    }
-                }
+                Outcome::Escape => self.inbox_escape(),
                 Outcome::ExternalEditor => {
                     self.edit_externally(ExternalEditorTarget::Inbox, worker);
                 }
@@ -216,19 +241,18 @@ impl App {
     }
 
     pub(super) fn answer_inbox(&mut self, cancel: bool) {
-        let Some(request) = self.inbox.requests.get(self.inbox.inbox_index) else {
+        let Some(request) = self.inbox.requests.get(self.inbox.index) else {
             return;
         };
-        let Some(form) = self.selected_form() else {
+        let Some(form) = self
+            .selected_form()
+            .filter(|form| cancel || form.is_text || !form.choices.is_empty())
+        else {
             self.set_status("This request kind is not supported here; cancel with x".into());
             return;
         };
-        if !cancel && !form.is_text && form.choices.is_empty() {
-            self.set_status("This request kind is not supported here; cancel with x".into());
-            return;
-        }
         let answer = if form.is_text {
-            json!(self.inbox.inbox_editor.text())
+            json!(self.inbox.editor.text())
         } else {
             form.choices
                 .get(self.inbox.choice_index)
@@ -241,7 +265,7 @@ impl App {
                 self.queue(Work::Respond {
                     id: request_id,
                     response,
-                    revision: self.inbox.inbox_revision,
+                    revision: self.inbox.revision,
                 });
             }
             Err(error) => self.set_status(format!("Cannot encode inbox response: {error}")),
@@ -249,10 +273,17 @@ impl App {
     }
 
     pub(super) fn selected_form(&self) -> Option<Arc<RequestForm>> {
-        self.inbox
+        self.inbox.form.clone()
+    }
+
+    /// Converts the selected request once, whenever the selection or the
+    /// request set changes (a snapshot can change a request in place).
+    pub(super) fn refresh_form(&mut self) {
+        self.inbox.form = self
+            .inbox
             .requests
-            .get(self.inbox.inbox_index)
-            .map(|request| self.inbox.selected_form_cache.get(request))
+            .get(self.inbox.index)
+            .map(|request| Arc::new(RequestForm::from_request(request)));
     }
 
     pub(super) fn inbox_editor_active(&self) -> bool {
@@ -260,33 +291,18 @@ impl App {
     }
 
     pub(super) fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let title = if self.hit_rects.narrow && !self.inbox.inbox_detail_open {
-            format!(
-                " Inbox {}/{} · j/k select · Enter open · Esc back ",
-                self.inbox
-                    .inbox_index
-                    .saturating_add(1)
-                    .min(self.inbox.requests.len()),
-                self.inbox.requests.len()
-            )
-        } else if self.hit_rects.narrow {
-            format!(
-                " Request {}/{} · Esc list ",
-                self.inbox
-                    .inbox_index
-                    .saturating_add(1)
-                    .min(self.inbox.requests.len()),
-                self.inbox.requests.len()
-            )
-        } else {
-            format!(
-                " Inbox {}/{} · alt+←/→ request · ctrl+x cancel · esc back ",
-                self.inbox
-                    .inbox_index
-                    .saturating_add(1)
-                    .min(self.inbox.requests.len()),
-                self.inbox.requests.len()
-            )
+        let narrow = self.hit_rects.narrow;
+        let narrow_detail = narrow && self.inbox.detail_open;
+        let total = self.inbox.requests.len();
+        let position = self.inbox.index.saturating_add(1).min(total);
+        let title = match (narrow, narrow_detail) {
+            (true, false) => {
+                format!(" Inbox {position}/{total} · j/k select · Enter open · Esc back ")
+            }
+            (true, true) => format!(" Request {position}/{total} · Esc list "),
+            (false, _) => {
+                format!(" Inbox {position}/{total} · alt+←/→ request · ctrl+x cancel · esc back ")
+            }
         };
         let outer = Block::default()
             .title(title)
@@ -294,12 +310,12 @@ impl App {
             .border_style(theme::ATTENTION);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
-        let parts = if self.hit_rects.narrow && self.inbox.inbox_detail_open {
+        let parts = if narrow_detail {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(0), Constraint::Min(1)])
                 .split(inner)
-        } else if self.hit_rects.narrow {
+        } else if narrow {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(1), Constraint::Length(0)])
@@ -313,48 +329,44 @@ impl App {
                 ])
                 .split(inner)
         };
-        let list_block = if self.hit_rects.narrow {
+        let list_block = if narrow {
             Block::default()
         } else {
             Block::bordered().title(" Requests ")
         };
-        self.hit_rects.inbox_list_rect = if self.hit_rects.narrow && self.inbox.inbox_detail_open {
+        self.hit_rects.inbox_list_rect = if narrow_detail {
             Rect::default()
-        } else if self.hit_rects.narrow {
+        } else if narrow {
             inner
         } else {
             list_block.inner(parts[0])
         };
-        let detail_block = if self.hit_rects.narrow {
+        let detail_block = if narrow {
             Block::default()
         } else {
             Block::bordered().title(" Request ")
         };
-        let detail = if self.hit_rects.narrow {
+        let detail = if narrow {
             parts[1]
         } else {
             detail_block.inner(parts[1])
         };
-        if !self.hit_rects.narrow {
+        if !narrow {
             frame.render_widget(detail_block, parts[1]);
         }
 
         let list_height = self.hit_rects.inbox_list_rect.height as usize;
         let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
-        self.inbox.inbox_scroll = self.inbox.inbox_scroll.min(max_scroll);
-        if !self.inbox.inbox_free_scroll && list_height > 0 {
-            scroll_into_view(
-                &mut self.inbox.inbox_scroll,
-                self.inbox.inbox_index,
-                list_height,
-            );
+        self.inbox.scroll = self.inbox.scroll.min(max_scroll);
+        if !self.inbox.free_scroll && list_height > 0 {
+            scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
         }
         let list_items = self
             .inbox
             .requests
             .iter()
             .enumerate()
-            .skip(self.inbox.inbox_scroll)
+            .skip(self.inbox.scroll)
             .map(|(i, request)| {
                 let agent = self
                     .agents
@@ -366,7 +378,7 @@ impl App {
                     Span::styled(format!("{agent} "), theme::ACCENT),
                     Span::raw(message),
                 ]);
-                let style = if i == self.inbox.inbox_index {
+                let style = if i == self.inbox.index {
                     theme::HIGHLIGHT
                 } else {
                     Style::default()
@@ -374,10 +386,10 @@ impl App {
                 ListItem::new(line.style(style))
             })
             .collect::<Vec<_>>();
-        if !self.hit_rects.narrow || !self.inbox.inbox_detail_open {
+        if !narrow_detail {
             frame.render_widget(List::new(list_items).block(list_block), parts[0]);
         }
-        if self.hit_rects.narrow && !self.inbox.inbox_detail_open {
+        if narrow && !self.inbox.detail_open {
             return;
         }
         let Some(form) = self.selected_form() else {
@@ -393,11 +405,11 @@ impl App {
             ])
             .split(detail);
         let mut detail_lines: Vec<_> = Vec::new();
-        if self.hit_rects.narrow && self.inbox.inbox_detail_open {
+        if narrow_detail {
             let asker = self
                 .inbox
                 .requests
-                .get(self.inbox.inbox_index)
+                .get(self.inbox.index)
                 .and_then(|request| {
                     self.agents
                         .iter()
@@ -447,10 +459,10 @@ impl App {
         frame.render_widget(Paragraph::new(hint).style(theme::MUTED), content[1]);
         if form.is_text {
             self.inbox
-                .inbox_editor
+                .editor
                 .set_viewport_width(EditorView::content_width(content[2].width));
             let editor = EditorView {
-                editor: &self.inbox.inbox_editor,
+                editor: &self.inbox.editor,
                 styles: editor_styles(theme::ATTENTION),
             };
             if let Some(cursor) = editor.render_with_cursor(content[2], frame.buffer_mut()) {
@@ -483,11 +495,7 @@ impl App {
                 }
             }
             let height = choices_area.height as usize;
-            if height == 0 {
-                self.inbox.choice_scroll = selected_row + 1;
-            } else {
-                scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
-            }
+            scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
             frame.render_widget(
                 Paragraph::new(
                     lines
@@ -498,62 +506,6 @@ impl App {
                 ),
                 choices_area,
             );
-        }
-    }
-}
-
-/// Lazily materializes only the selected request's form. The whole request is
-/// the key: IDs can remain stable while an authoritative snapshot changes it.
-#[derive(Default)]
-pub(super) struct SelectedFormCache {
-    pub(super) entry: RefCell<Option<SelectedFormCacheEntry>>,
-    #[cfg(test)]
-    pub(super) conversions: Cell<usize>,
-}
-
-pub(super) struct SelectedFormCacheEntry {
-    request: InteractionRequest,
-    form: Arc<RequestForm>,
-}
-
-impl SelectedFormCache {
-    pub(super) fn get(&self, request: &InteractionRequest) -> Arc<RequestForm> {
-        let mut entry = self.entry.borrow_mut();
-        if let Some(cached) = entry.as_ref().filter(|cached| &cached.request == request) {
-            return Arc::clone(&cached.form);
-        }
-
-        let form = Arc::new(RequestForm::from_request(request));
-        *entry = Some(SelectedFormCacheEntry {
-            request: request.clone(),
-            form: Arc::clone(&form),
-        });
-        #[cfg(test)]
-        self.conversions.set(self.conversions.get() + 1);
-        form
-    }
-
-    pub(super) fn clear(&self) {
-        self.entry.borrow_mut().take();
-    }
-
-    pub(super) fn evict_request(&self, request_id: &RequestId) {
-        let mut entry = self.entry.borrow_mut();
-        if entry
-            .as_ref()
-            .is_some_and(|cached| &cached.request.id == request_id)
-        {
-            entry.take();
-        }
-    }
-
-    pub(super) fn evict_agent(&self, agent_id: &AgentId) {
-        let mut entry = self.entry.borrow_mut();
-        if entry
-            .as_ref()
-            .is_some_and(|cached| &cached.request.agent_id == agent_id)
-        {
-            entry.take();
         }
     }
 }
@@ -591,12 +543,7 @@ impl RequestForm {
                     })
                     .collect();
                 RequestForm {
-                    message: format!(
-                        "Allow {}?",
-                        wire["toolCall"]["title"]
-                            .as_str()
-                            .unwrap_or("tool operation")
-                    ),
+                    message: request_message(request),
                     hint: (!wire["toolCall"]["rawInput"].is_null())
                         .then(|| wire["toolCall"]["rawInput"].to_string()),
                     choices,
@@ -607,10 +554,6 @@ impl RequestForm {
             }
             RequestBody::Elicitation(elicitation) => {
                 let wire = serde_json::to_value(elicitation).unwrap_or_default();
-                let message = wire["message"]
-                    .as_str()
-                    .unwrap_or("Input requested")
-                    .to_owned();
                 let schema = &wire["requestedSchema"];
                 let property = &schema["properties"]["answer"];
                 let mut choices = Vec::new();
@@ -655,7 +598,7 @@ impl RequestForm {
                     initial_text = property["default"].as_str().map(str::to_owned);
                 }
                 RequestForm {
-                    message,
+                    message: request_message(request),
                     hint: property["description"].as_str().map(str::to_owned),
                     choices,
                     initial_text,

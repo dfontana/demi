@@ -114,8 +114,12 @@ def event(agent, value):
     seq += 1
     push('event', {'agentId':agent, 'cursor':{'launch':1,'seq':seq,'idx':0}, 'at':seq, 'event':value})
 def rows():
+    if mode == 'narrow':
+        # The director, a worker, its subagent and an unrelated top-level agent.
+        return [{'id':id,'name':id,'role':role,'depth':depth,'parentId':parent,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0}
+            for id, role, depth, parent in [('w1','director',0,None),('w2','worker',1,'w1'),('w3','worker',2,'w2'),('solo','worker',0,None)]]
     ids = ['w1','w2','w3'] if mode == 'help-mouse' else ['w1','w2']
-    return [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0,'subagentsRunning':0} for id in ids]
+    return [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0} for id in ids]
 def open_request(req):
     requests.append(req)
     event(req['agentId'], {'type':'interaction_open', 'data':req})
@@ -218,10 +222,11 @@ if mode == 'backspace':
     os.environ['EDITOR'] = 'python3 '+shlex.quote(str(editor))
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
-fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',28,110,1100 if mode.startswith('graphics') else 0,560 if mode.startswith('graphics') else 0))
+SIZE = (20, 40) if mode == 'narrow' else (28, 110)
+fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',*SIZE,1100 if mode.startswith('graphics') else 0,560 if mode.startswith('graphics') else 0))
 "#,
     pty_screen!(),
-    r#"screen = Screen()
+    r#"screen = Screen(*SIZE)
 def shown(text): return text in screen.text()
 buf, status = bytearray(), None
 def collect(duration=.15):
@@ -553,11 +558,7 @@ try:
                 assert shown(row), screen.text()
             key(b'?')
             wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
-            for entry in ['pgup/pgdn  move 10 agents', 'Leader (space + key)',
-                          'space a  attach', 'space r  inbox', 'space s  park',
-                          'space x, then y  kill (confirm; parked: stop)',
-                          'space R  resume', 'space ctrl+r  resume all', 'space ?  this help']:
-                assert shown(entry), screen.text()
+            assert not shown('space a'), 'leader actions belong in the popup'
             key(ESC)
             wait_for(lambda: not shown('Keys'))
             quit_ui()
@@ -618,6 +619,75 @@ try:
             wait_for(lambda: len(sent) == 1)
             assert sent[0]['text'] == expected, sent
             wait_for(lambda: shown('Message accepted'))
+            quit_ui()
+        elif mode == 'narrow':
+            # 40x20: one pane at a time; the tree nests, folds and opens transcripts.
+            def column(name):
+                row = next(l for l in screen.text().split('\n') if l.startswith('│') and ' '+name+' ' in l)
+                return row.index(' '+name+' ')
+            assert column('w1') == column('solo') < column('w2') < column('w3'), screen.text()
+            key(b'h')
+            wait_for(lambda: not shown('w2'))
+            key(b'l')
+            wait_for(lambda: shown('w3'))
+            key(b'j')
+            key(b'\x1b[D')
+            wait_for(lambda: not shown('w3'))
+            key(b'l')
+            wait_for(lambda: shown('w3'))
+            key(b'k\r')
+            wait_for(lambda: not shown('Agents') and shown('w1 Pi'))
+            key(ESC)
+            wait_for(lambda: shown('Agents'))
+            # Long requests stay readable in a full-pane detail.
+            long = text_request('S', 'w2')
+            long['body']['request']['message'] = 'A deliberately long question that wraps across the narrow pane and remains readable.'
+            long['body']['request']['requestedSchema']['properties']['answer'] = {'type':'string','enum':['Alpha has a long explanatory description that stays readable','Beta']}
+            open_request(long)
+            open_request({'id':'P', 'agentId':'w3', 'createdAt':2, 'nativeId':'P', 'body':{'kind':'permission','request':{
+                'sessionId':'s', 'toolCall':{'toolCallId':'t','title':'bash'},
+                'options':[{'optionId':'allow','name':'Allow this operation after reviewing its long explanation','kind':'allow_once'}]}}})
+            wait_for(lambda: shown('inbox 2'))
+            # Tab cycles tree, transcript, inbox and input, one pane at a time.
+            key(b'\t')
+            wait_for(lambda: not shown('Agents') and shown('w1 Pi'))
+            key(b'\t')
+            wait_for(lambda: shown('Inbox') and not shown('w1 Pi'))
+            key(b'\r')
+            wait_for(lambda: shown('From w2') and shown('deliberately long question') and shown('remains readable') and shown('stays readable'))
+            key(ESC)
+            key(b'j\r')
+            wait_for(lambda: shown('From w3') and shown('long explanation') and shown('allow once'))
+            key(ESC)
+            wait_for(lambda: not shown('From w3') and shown('Inbox'))
+            key(ESC)
+            wait_for(lambda: shown('w1 Pi') and not shown('Inbox'))
+            key(b'\t\t')
+            key(b'typed')
+            wait_for(lambda: shown('typed') and shown('w1 Pi'))
+            key(ESC+b'\t')
+            wait_for(lambda: shown('Agents'))
+            # A click on a tree row opens that agent's transcript.
+            row = next(i for i, l in enumerate(screen.text().split('\n')) if ' w3 ' in l)
+            key(b'\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (column('w3')+2, row+1, column('w3')+2, row+1))
+            wait_for(lambda: shown('w3 Pi') and not shown('Agents'))
+            # ctrl+c, the wheel and a paste each cancel an armed kill.
+            for cancel in (b'\x03', b'\x1b[<65;5;5M', b'\x1b[200~y\x1b[201~'):
+                key(b' x')
+                wait_for(lambda: shown('Kill w3?'))
+                key(cancel)
+                wait_for(lambda: shown('Kill w3 cancelled'))
+            assert 'agents.stop' not in calls and interrupts == [], (calls, interrupts)
+            # Help is one column that scrolls to its last entry.
+            key(b'?')
+            wait_for(lambda: shown('Keys') and shown('next pane / focus pane') and not shown('decline'))
+            for _ in range(60): key(b'j', .01)
+            wait_for(lambda: shown('decline') and shown('return to previous pane') and not shown('next pane / focus pane'))
+            key(ESC)
+            wait_for(lambda: not shown('Keys'))
+            # A click on the input focuses it; the slash popup still draws.
+            key(b'\x1b[<0;3;18M\x1b[<0;3;18m/')
+            wait_for(lambda: shown('Commands') and shown('no matching command') and shown('w3 Pi'))
             quit_ui()
         elif mode == 'attach-quit':
             key(b' a')
@@ -687,6 +757,11 @@ auto-update-stale = false
 #[test]
 fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     adversarial_pty("bell");
+}
+
+#[test]
+fn narrow_terminal_shows_one_pane_at_a_time() {
+    adversarial_pty("narrow");
 }
 
 #[test]
@@ -793,20 +868,7 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
 #[test]
 fn tui_sends_from_editor_and_restores_the_terminal() {
     let world = World::new();
-    let repo = world.path("work/repo");
-    let init = world
-        .cmd("jj")
-        .args(["git", "init", "--colocate", repo.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        init.status.success(),
-        "jj init: {}",
-        String::from_utf8_lossy(&init.stderr)
-    );
-    fs::write(repo.join("a.txt"), "base contents\n").unwrap();
-    world.jj(&repo, &["commit", "-m", "base"]);
-    world.jj(&repo, &["bookmark", "create", "main", "-r", "@-"]);
+    let repo = world.init_repo("repo", "a.txt", "base contents\n", true);
 
     let task = format!(
         "fake:{}",
@@ -998,9 +1060,7 @@ fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_histo
 fn global_director_journey(director_name: &str) {
     let world = World::new();
     if director_name != "director" {
-        let config = world.path("home/config/demi/config.toml");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(config, "[director]\nname = 'Demi'\n").unwrap();
+        world.config("[director]\nname = 'Demi'\n");
     }
     let driver = concat!(
         r#"
@@ -1104,22 +1164,18 @@ fail('TUI did not exit after q')
         "home/data/demi/pi-sessions/{old_id}/{old_id}.jsonl"
     ));
     let old_history = fs::read(&session).expect("fake Pi persisted director history");
-    let socket = world.path("rt/demid.sock");
     let task = r#"fake:{"reply":"child ready"}"#;
-    let child = world
-        .cmd(BIN)
-        .args(["dispatch", "--cwd"])
-        .arg(world.path("work"))
-        .args(["--name", "director-child", task])
-        .env("DEMI_AGENT_ID", &old_id)
-        .env("DEMI_SOCKET", socket)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "director child dispatch: {}{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
+    world.demi_as(
+        &world.path("work"),
+        &old_id,
+        &[
+            "dispatch",
+            "--cwd",
+            world.path("work").to_str().unwrap(),
+            "--name",
+            "director-child",
+            task,
+        ],
     );
     let mut children = world.rows();
     let until = Instant::now() + WAIT;
@@ -1295,99 +1351,6 @@ except Exception:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn tui_path_popup_scroll_click_and_insert_keep_displayed_row_mapping_in_both_layouts() {
-    for width in [60, 120] {
-        let world = World::new();
-        fs::create_dir(world.path("work/paths")).unwrap();
-        for name in [
-            "c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09", "c10", "c11",
-        ] {
-            fs::write(world.path("work/paths").join(name), "").unwrap();
-        }
-        let driver = concat!(
-            r#"
-import codecs, fcntl, json, os, pathlib, pty, re, select, signal, struct, subprocess, termios, time
-binary, width = os.environ['DEMI_BIN'], int(os.environ['PTY_WIDTH'])
-pid, fd = pty.fork()
-if pid == 0:
-    os.execve(binary, [binary], os.environ.copy())
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, width, 0, 0))
-"#,
-            pty_screen!(),
-            r#"
-screen = Screen(rows=28, cols=width)
-def collect(duration=.08):
-    end = time.monotonic() + duration
-    while time.monotonic() < end:
-        ready, _, _ = select.select([fd], [], [], .02)
-        if ready:
-            try: data = os.read(fd, 65536)
-            except OSError: return
-            if not data: return
-            screen.feed(data)
-def wait_for(predicate, timeout=15):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if predicate(): return
-        collect(.04)
-    raise AssertionError(('timeout', screen.text()))
-def cli(args):
-    return subprocess.run([binary] + args, capture_output=True, text=True, env=os.environ.copy())
-def director_idle():
-    result = cli(['ls', '--json'])
-    return result.returncode == 0 and any(r['role'] == 'director' and r['status'] == 'idle' for r in json.loads(result.stdout))
-try:
-    wait_for(lambda: 'director' in screen.text() and director_idle())
-    os.write(fd, b'i@./paths/')
-    wait_for(lambda: ' Files ' in screen.text() and ' ./paths/c07 ' in screen.text())
-    os.write(fd, b'\x1b[B' * 9)
-    wait_for(lambda: ' ./paths/c09 ' in screen.text() and ' ./paths/c00 ' not in screen.text())
-    rows = screen.text().splitlines()
-    first = next(i for i, line in enumerate(rows) if ' ./paths/c02 ' in line)
-    left = 0 if width == 60 else 40
-    assert [rows[first + i][left+1:width-1].rstrip() for i in range(8)] == [' ./paths/c%02d' % i for i in range(2, 10)], rows
-    # Third visible row is match four, not match two or six. SGR mouse is
-    # one-based; click and complete through the same public terminal boundary.
-    click_row = first + 2
-    click_column = rows[click_row].index(' ./paths/c04 ') + 3
-    os.write(fd, ('\x1b[<0;%d;%dM' % (click_column + 1, click_row + 1)).encode())
-    os.write(fd, b'\t')
-    wait_for(lambda: ' Files ' not in screen.text())
-    os.write(fd, b'\r')
-    expected = '@' + str(pathlib.Path.cwd()) + '/./paths/c04'
-    def delivered():
-        result = cli(['show', 'director'])
-        return result.returncode == 0 and '> ' + expected in result.stdout and 'ok: ' + expected in result.stdout
-    wait_for(delivered)
-    os.kill(pid, signal.SIGTERM)
-    _, status = os.waitpid(pid, 0)
-    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
-except Exception:
-    try: os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError: pass
-    os.waitpid(pid, 0)
-    raise
-finally:
-    os.close(fd)
-"#
-        );
-        let output = world
-            .cmd("python3")
-            .args(["-c", driver])
-            .env("DEMI_BIN", BIN)
-            .env("PTY_WIDTH", width.to_string())
-            .output()
-            .expect("Python standard-library PTY required");
-        assert!(
-            output.status.success(),
-            "path-popup PTY width {width}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
 
 #[test]

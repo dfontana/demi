@@ -3,7 +3,7 @@
 //! daemon restart, all under a temporary HOME with the fake Pi.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,6 @@ mod common;
 use common::{BIN, WAIT, World, fake};
 
 impl World {
-    fn new() -> Self {
-        Self::sandbox()
-    }
-
-    fn idle(&self, name: &str) {
-        self.idle_row(name);
-    }
-
     fn daemon_log(&self) -> String {
         fs::read_to_string(self.path("home/state/demi/demid.log")).unwrap_or_default()
     }
@@ -29,7 +21,7 @@ impl World {
 
 #[test]
 fn bridge_install_failure_fails_the_agent_with_a_useful_reason() {
-    let w = World::new();
+    let w = World::sandbox();
     fs::write(w.path("home/data"), "not a directory").unwrap();
     w.ok(&["dispatch", "bridge install must fail"]);
     w.until("w1", "failed", |r| r["lifecycle"]["state"] == "failed");
@@ -43,7 +35,7 @@ fn bridge_install_failure_fails_the_agent_with_a_useful_reason() {
 
 #[test]
 fn a_pi_extension_startup_exit_keeps_the_diagnostic_in_interrupted_reason() {
-    let w = World::new();
+    let w = World::sandbox();
     let diagnostic = "Error loading extension /private/bridge/index.ts: simulated startup failure";
     let mut command = w.cmd(BIN);
     let output = command
@@ -67,7 +59,7 @@ fn a_pi_extension_startup_exit_keeps_the_diagnostic_in_interrupted_reason() {
 
 #[test]
 fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
-    let w = World::new();
+    let w = World::sandbox();
     assert!(w.ok(&["daemon", "status"]).contains("not running"));
     let out = w.ok(&["dispatch", "hello", "there"]);
     assert!(out.starts_with("w1  "), "{out}");
@@ -95,7 +87,7 @@ fn the_first_command_starts_the_daemon_then_dispatch_send_show() {
 
 #[test]
 fn dispatch_accepts_launch_options_and_parsed_mcp_but_rejects_mixed_tools() {
-    let w = World::new();
+    let w = World::sandbox();
 
     let invalid = w.demi(&["dispatch", "--tools", "read,+edit", "invalid"]);
     let error = String::from_utf8_lossy(&invalid.stderr);
@@ -182,7 +174,7 @@ fn dispatch_accepts_launch_options_and_parsed_mcp_but_rejects_mixed_tools() {
 
 #[test]
 fn concurrent_first_commands_start_one_daemon() {
-    let w = World::new();
+    let w = World::sandbox();
     let kids: Vec<_> = (0..6)
         .map(|_| {
             w.cmd(BIN)
@@ -202,7 +194,7 @@ fn concurrent_first_commands_start_one_daemon() {
 
 #[test]
 fn inbox_answer_park_and_relaunch() {
-    let w = World::new();
+    let w = World::sandbox();
     let ask = json!({"method": "select", "title": "Pick a colour", "options": ["red", "blue"]});
     let task = fake(
         json!({"tools": [{"name": "ask_user_question", "args": {}, "result": "ok", "ask": ask}],
@@ -220,6 +212,30 @@ fn inbox_answer_park_and_relaunch() {
     assert_eq!(w.ok(&["inbox"]), "");
     assert!(w.ok(&["show", "w1"]).contains("thanks"));
 
+    // A confirm takes yes or no in any case, or --cancel.
+    let confirm = json!({"method": "confirm", "title": "Continue?"});
+    for (answer, result) in [("YES", "confirmed: true"), ("--cancel", "cancelled")] {
+        let task = fake(json!({"tools": [{"name": "confirm", "args": {}, "ask": confirm}]}));
+        w.ok(&["send", "w1", &task]);
+        w.until("w1", "asks", |r| r["openRequests"] == 1);
+        let req = w
+            .ok(&["inbox"])
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let wrong = w.demi(&["answer", &req, "maybe"]);
+        assert_eq!(
+            String::from_utf8_lossy(&wrong.stderr),
+            "demi: answer yes or no\n"
+        );
+        assert_eq!(w.ok(&["answer", &req, answer]), "");
+        w.idle("w1");
+        let id = w.row("w1")["id"].as_str().unwrap().to_owned();
+        let transcript = w.client().transcript(&id).to_string();
+        assert!(transcript.contains(result), "{transcript}");
+    }
+
     assert_eq!(w.ok(&["stop", "w1"]), "w1: parked\n");
     assert_eq!(w.row("w1")["lifecycle"]["state"], "parked");
     assert_eq!(w.ok(&["send", "w1", "more"]), "w1: relaunched\n");
@@ -228,20 +244,8 @@ fn inbox_answer_park_and_relaunch() {
 
 #[test]
 fn isolated_dispatch_works_in_a_colocated_jj_workspace() {
-    let w = World::new();
-    let repo = w.path("work/repo");
-    let jj = |dir: &Path, args: &[&str]| {
-        let out = w.cmd("jj").current_dir(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "jj {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    jj(&w.path("work"), &["git", "init", "--colocate", "repo"]);
-    fs::write(repo.join("a.txt"), "one\n").unwrap();
-    jj(&repo, &["commit", "-m", "base"]);
-    jj(&repo, &["bookmark", "create", "main", "-r", "@-"]);
+    let w = World::sandbox();
+    let repo = w.init_repo("repo", "a.txt", "one\n", true);
 
     let out = w.ok(&[
         "dispatch",
@@ -279,7 +283,7 @@ fn isolated_dispatch_works_in_a_colocated_jj_workspace() {
 
 #[test]
 fn cli_compact_model_and_thinking_use_running_pi_session_controls() {
-    let w = World::new();
+    let w = World::sandbox();
     w.ok(&["dispatch", "hello"]);
     w.idle("w1");
 
@@ -322,7 +326,7 @@ fn cli_compact_model_and_thinking_use_running_pi_session_controls() {
 
 #[test]
 fn daemon_restart_and_stop_leave_agents_running() {
-    let w = World::new();
+    let w = World::sandbox();
     let slow = fake(json!({"reply": "a b c d", "chunks": 4, "delay_ms": 300}));
     w.ok(&["dispatch", &slow]);
     w.until("w1", "thinks", |r| r["status"] == "thinking");
@@ -341,7 +345,7 @@ fn daemon_restart_and_stop_leave_agents_running() {
 
 #[test]
 fn interrupt_prints_the_cleared_queue_and_ls_shows_why_an_agent_crashed() {
-    let w = World::new();
+    let w = World::sandbox();
     let slow = fake(json!({"reply": "a b c d e f g h", "chunks": 8, "delay_ms": 500}));
     w.ok(&["dispatch", &slow]);
     w.until("w1", "thinking", |r| r["status"] == "thinking");
@@ -399,7 +403,7 @@ fn kill_pi(w: &World, name: &str) {
 
 #[test]
 fn rate_limited_agent_is_listed_and_resume_continues_the_interrupted_turn() {
-    let w = World::new();
+    let w = World::sandbox();
     let script = w.path("rate-limit-turns.jsonl");
     fs::write(
         &script,
@@ -458,7 +462,7 @@ fn rate_limited_agent_is_listed_and_resume_continues_the_interrupted_turn() {
 
 #[test]
 fn resume_all_relaunches_only_interrupted_agents() {
-    let w = World::new();
+    let w = World::sandbox();
     for _ in 0..3 {
         w.ok(&["dispatch", "hi"]);
     }
@@ -484,23 +488,22 @@ fn resume_all_relaunches_only_interrupted_agents() {
     w.idle("w3");
     assert_eq!(w.row("w2")["lifecycle"]["state"], "parked");
     assert_eq!(w.ok(&["resume", "--all"]), "no interrupted agents\n");
+
+    // Named resumes run each agent once, report each failure once and go on.
+    let w1 = w.row("w1")["id"].as_str().unwrap().to_owned();
+    let out = w.demi(&["resume", "w1", &w1, "missing", "missing", "w2"]);
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "w2: resumed\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "w1: not resumed: the agent is running\nmissing: not resumed: no agent named missing\ndemi: 2 of 3 agents not resumed\n"
+    );
 }
 
 #[test]
 fn failed_agents_read_failed_refuse_attach_and_remove_without_workspace_advice() {
-    let w = World::new();
-    let repo = w.path("work/repo");
-    let jj = |dir: &Path, args: &[&str]| {
-        let out = w.cmd("jj").current_dir(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "jj {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    jj(&w.path("work"), &["git", "init", "--colocate", "repo"]);
-    fs::write(repo.join("a.txt"), "one\n").unwrap();
-    jj(&repo, &["commit", "-m", "base"]);
+    let w = World::sandbox();
+    let repo = w.init_repo("repo", "a.txt", "one\n", false);
     for name in ["bad", "bad2"] {
         w.ok(&[
             "dispatch",
@@ -575,7 +578,7 @@ fn failed_agents_read_failed_refuse_attach_and_remove_without_workspace_advice()
 
 #[test]
 fn ls_into_a_closed_pipe_exits_quietly() {
-    let w = World::new();
+    let w = World::sandbox();
     w.ok(&["dispatch", "hi"]);
     w.idle("w1");
     let (read, write) = std::io::pipe().unwrap();

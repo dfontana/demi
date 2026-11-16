@@ -31,18 +31,15 @@ fn image(b: &ContentBlock) -> Option<Image> {
 
 fn kind(t: &ToolCall) -> ToolKind {
     match DemiMeta::read(t.meta.as_ref()).tool_kind {
-        Some(ExtraToolKind::Delegate) => return ToolKind::Delegate,
-        Some(ExtraToolKind::Todo) => return ToolKind::Todo,
-        Some(ExtraToolKind::Mcp) => return ToolKind::Mcp,
-        Some(ExtraToolKind::Question) => return ToolKind::Question,
+        Some(ExtraToolKind::Delegate) => return ToolKind::Prose,
+        Some(_) => return ToolKind::Other,
         None => {}
     }
     match t.kind {
         AcpKind::Read => ToolKind::Read,
-        AcpKind::Edit | AcpKind::Delete | AcpKind::Move => ToolKind::Edit,
         AcpKind::Search => ToolKind::Search,
         AcpKind::Execute => ToolKind::Execute,
-        AcpKind::Fetch => ToolKind::Fetch,
+        AcpKind::Fetch => ToolKind::Prose,
         _ => ToolKind::Other,
     }
 }
@@ -90,11 +87,8 @@ fn tool(t: &ToolCall) -> Tool {
                 }
                 let s = text(&c.content);
                 Some(if kind == ToolKind::Execute {
-                    ToolOut::Terminal {
-                        text: s,
-                        exit_code: None,
-                    }
-                } else if matches!(kind, ToolKind::Delegate | ToolKind::Fetch) {
+                    ToolOut::Terminal(s)
+                } else if kind == ToolKind::Prose {
                     // Prose-producing tools (classified by the adapter), not arbitrary
                     // file/terminal data.
                     ToolOut::Markdown(s)

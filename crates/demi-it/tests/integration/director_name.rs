@@ -1,13 +1,7 @@
 use super::*;
 
 fn name_config(w: &World, name: Option<&str>) {
-    let path = w.path("home/config/demi/config.toml");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(
-        path,
-        name.map_or_else(String::new, |name| format!("[director]\nname = '{name}'\n")),
-    )
-    .unwrap();
+    w.config(name.map_or_else(String::new, |name| format!("[director]\nname = '{name}'\n")));
 }
 
 fn persisted_director_state(w: &World) -> Vec<Value> {
@@ -183,15 +177,9 @@ fn configured_name_applies_to_first_session_and_collisions_refuse_without_renami
     name_config(&w, Some("Demi"));
     w.start();
     let mut c = w.client();
-    let conflict = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"name":"Demi","task":"worker owns name"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let conflict = c.spawn_named(&w.path("work"), "worker owns name", "Demi");
     c.idle(&conflict);
-    let error = c.call("director.ensure", json!({})).unwrap_err();
+    let error = c.request("director.ensure", json!({})).unwrap_err();
     assert!(
         error.to_string().contains("already used by agent"),
         "{error}"
@@ -209,18 +197,9 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     c.idle(&director);
-    let worker = c.ok(
-        "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"name":"Demi","task":"owns name"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let worker = c.spawn_named(&w.path("work"), "owns name", "Demi");
     c.idle(&worker);
     name_config(&w, Some("Demi"));
     w.kill_daemon();
@@ -247,18 +226,9 @@ fn configured_name_ambiguity_on_restart_surfaces_a_domain_error_and_leaves_db_un
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let director = c.ok("director.ensure", json!({}))["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let director = c.id("director.ensure", json!({}));
     c.idle(&director);
-    let other = c.ok(
-        "agents.spawn",
-        json!({"role":"worker", "cwd":w.path("work"), "name":"other", "task":"other session"}),
-    )["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let other = c.spawn_named(&w.path("work"), "other session", "other");
     c.idle(&other);
     w.kill_daemon();
     // Reproduce an ambiguous persisted registry; the public spawn API rightly

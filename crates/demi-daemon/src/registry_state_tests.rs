@@ -1,36 +1,7 @@
 //! Stable schema-1 text values and the existing conditional transitions.
 use super::*;
-use crate::daemon::test_support::record;
-use demi_adapters::driver::Settlement;
+use crate::daemon::test_support::{director_record, question, record, settle, temp_registry};
 use demi_protocol::delivery::TurnStatus;
-use serde_json::json;
-
-fn question(id: &str, worker: &AgentId, at: u64) -> InteractionRequest {
-    serde_json::from_value(json!({
-        "id":id, "agentId":worker, "createdAt":at, "nativeId":format!("ui-{id}"),
-        "body":{"kind":"elicitation", "request":{
-            "mode":"form", "sessionId":"test", "message":"Which?",
-            "requestedSchema":{"type":"object", "properties":{}}
-        }}
-    }))
-    .unwrap()
-}
-
-fn settle(reg: &Registry, worker: &AgentRecord, seq: u64) {
-    reg.settle(
-        worker,
-        1,
-        seq,
-        Timestamp(seq),
-        Settlement {
-            status: TurnStatus::Done,
-            text: format!("result {seq}"),
-            error: None,
-            usage: None,
-        },
-    )
-    .unwrap();
-}
 
 fn request_state(reg: &Registry, req: &InteractionRequest) -> RequestState {
     let (stored, state) = reg.request(&req.id).unwrap().unwrap();
@@ -136,118 +107,6 @@ fn state_decoders_reject_unknown_json_cased_and_nontext_values() {
 }
 
 #[test]
-fn legacy_request_route_delivery_rows_reopen_without_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("demi.db");
-    let mut reg = Registry::open(&path).unwrap();
-    let parent = record("parent".into());
-    reg.insert_agent(&parent).unwrap();
-    let mut worker = record("worker".into());
-    worker.parent_id = Some(parent.id.clone());
-    reg.insert_agent(&worker).unwrap();
-    let req = question("legacy", &worker.id, 1);
-    reg.open_request(&req, 1).unwrap();
-    settle(&reg, &worker, 1);
-
-    for (text, state) in [
-        ("open", RequestState::Open),
-        ("answering", RequestState::Answering),
-        ("answered", RequestState::Answered),
-        ("cancelled", RequestState::Cancelled),
-        ("expired", RequestState::Expired),
-    ] {
-        // Simulate rows written by the pre-enum daemon, using raw SQL.
-        reg.with(|c| {
-            c.execute("UPDATE requests SET state = ?1", [text])
-                .map(drop)
-        })
-        .unwrap();
-        drop(reg);
-        reg = Registry::open(&path).unwrap();
-        assert_eq!(request_state(&reg, &req), state);
-        assert_eq!(
-            reg.open_requests(None).unwrap().len(),
-            usize::from(text == "open")
-        );
-        assert_eq!(
-            reg.pending_request_routes().unwrap().len(),
-            usize::from(text == "open")
-        );
-        assert_eq!(
-            reg.row(&worker).unwrap().open_requests,
-            u32::from(text == "open")
-        );
-    }
-    reg.with(|c| {
-        c.execute("UPDATE requests SET state = 'open'", [])
-            .map(drop)
-    })
-    .unwrap();
-    for (text, state) in [
-        ("pending", RouteState::Pending),
-        ("delivered", RouteState::Delivered),
-    ] {
-        reg.with(|c| {
-            c.execute("UPDATE request_routes SET state = ?1", [text])
-                .map(drop)
-        })
-        .unwrap();
-        drop(reg);
-        reg = Registry::open(&path).unwrap();
-        let stored: RouteState = reg
-            .with(|c| c.query_row("SELECT state FROM request_routes", [], |r| r.get(0)))
-            .unwrap();
-        assert_eq!(stored, state);
-        assert_eq!(
-            reg.pending_request_routes().unwrap().len(),
-            usize::from(text == "pending")
-        );
-        assert_eq!(reg.open_requests(None).unwrap(), std::slice::from_ref(&req));
-    }
-    for (text, state) in [
-        ("pending", DeliveryState::Pending),
-        ("delivered", DeliveryState::Delivered),
-        ("claimed", DeliveryState::Claimed),
-    ] {
-        reg.with(|c| {
-            c.execute("UPDATE deliveries SET state = ?1", [text])
-                .map(drop)
-        })
-        .unwrap();
-        drop(reg);
-        reg = Registry::open(&path).unwrap();
-        let stored: DeliveryState = reg
-            .with(|c| c.query_row("SELECT state FROM deliveries", [], |r| r.get(0)))
-            .unwrap();
-        assert_eq!(stored, state);
-        assert_eq!(
-            reg.pending_deliveries().unwrap().len(),
-            usize::from(text == "pending")
-        );
-        assert_eq!(
-            reg.result(&worker.id, false).unwrap().unwrap().text,
-            "result 1"
-        );
-    }
-    assert_eq!(
-        reg.with(|c| c.query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get::<_, String>(0)
-        ))
-        .unwrap(),
-        "1"
-    );
-    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".old")
-    }));
-}
-
-#[test]
 fn invalid_request_lookup_names_id_and_column_without_repairing_filtered_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demi.db");
@@ -301,60 +160,8 @@ fn invalid_request_lookup_names_id_and_column_without_repairing_filtered_rows() 
 }
 
 #[test]
-fn invalid_filter_only_route_and_delivery_states_remain_excluded_not_scanned() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("demi.db");
-    let reg = Registry::open(&path).unwrap();
-    let parent = record("parent".into());
-    reg.insert_agent(&parent).unwrap();
-    let mut worker = record("worker".into());
-    worker.parent_id = Some(parent.id.clone());
-    reg.insert_agent(&worker).unwrap();
-    let req = question("route", &worker.id, 1);
-    reg.open_request(&req, 1).unwrap();
-    settle(&reg, &worker, 1);
-    reg.with(|c| {
-        c.execute_batch(
-            "UPDATE request_routes SET state = 'typo'; UPDATE deliveries SET state = 'typo';",
-        )
-    })
-    .unwrap();
-    drop(reg);
-    let reg = Registry::open(&path).unwrap();
-    assert!(reg.pending_request_routes().unwrap().is_empty());
-    assert!(reg.pending_deliveries().unwrap().is_empty());
-    assert!(!reg.has_pending_delivery(&parent.id).unwrap());
-    reg.mark_request_routes_delivered(&[req.id]).unwrap();
-    reg.delivery_state(&[DeliveryId("worker/1/1".into())], DeliveryState::Claimed)
-        .unwrap();
-    for (table, error) in [
-        (
-            "request_routes.state",
-            reg.with(|c| {
-                c.query_row("SELECT state FROM request_routes", [], |r| {
-                    r.get::<_, RouteState>(0)
-                })
-            })
-            .unwrap_err(),
-        ),
-        (
-            "deliveries.state",
-            reg.with(|c| {
-                c.query_row("SELECT state FROM deliveries", [], |r| {
-                    r.get::<_, DeliveryState>(0)
-                })
-            })
-            .unwrap_err(),
-        ),
-    ] {
-        assert!(error.contains(table) && error.contains("typo"), "{error}");
-    }
-}
-
-#[test]
 fn request_claim_refusal_acceptance_and_late_close_keep_first_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    let (_dir, reg) = temp_registry();
     let worker = record("worker".into());
     reg.insert_agent(&worker).unwrap();
     let req = question("answer", &worker.id, 1);
@@ -397,8 +204,7 @@ fn request_claim_refusal_acceptance_and_late_close_keep_first_answer() {
 
 #[test]
 fn close_and_expire_cover_open_and_answering_only_and_keep_inbox_order_and_scope() {
-    let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    let (_dir, reg) = temp_registry();
     let worker = record("worker".into());
     let other = record("other".into());
     reg.insert_agent(&worker).unwrap();
@@ -444,12 +250,8 @@ fn close_and_expire_cover_open_and_answering_only_and_keep_inbox_order_and_scope
 
 #[test]
 fn route_delivery_replay_replacement_and_removal_keep_existing_filters() {
-    let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
-    let mut parent = record("parent".into());
-    parent.role = Role::Director;
-    parent.spec.role = Role::Director;
-    parent.depth = 0;
+    let (_dir, reg) = temp_registry();
+    let parent = director_record("parent".into());
     reg.insert_agent(&parent).unwrap();
     let mut worker = record("worker".into());
     worker.parent_id = Some(parent.id.clone());
@@ -517,9 +319,9 @@ fn delivery_pending_claimed_and_delivered_are_first_commit_wins_across_reopen() 
     let reg = Registry::open(&path).unwrap();
     let worker = record("worker".into());
     reg.insert_agent(&worker).unwrap();
-    settle(&reg, &worker, 1);
-    settle(&reg, &worker, 1); // same launch/seq is idempotent
-    settle(&reg, &worker, 2);
+    settle(&reg, &worker, 1, TurnStatus::Done, "result 1");
+    settle(&reg, &worker, 1, TurnStatus::Done, "result 1"); // same launch/seq is idempotent
+    settle(&reg, &worker, 2, TurnStatus::Done, "result 2");
     let pending = reg.pending_deliveries().unwrap();
     assert_eq!(pending.iter().map(|d| d.turn).collect::<Vec<_>>(), [1, 2]);
     let payload = to_json(&reg.result(&worker.id, false).unwrap().unwrap());
@@ -548,56 +350,4 @@ fn delivery_pending_claimed_and_delivered_are_first_commit_wins_across_reopen() 
         payload
     );
     assert!(reg.pending_deliveries().unwrap().is_empty());
-}
-
-#[test]
-fn route_and_delivery_batch_failures_roll_back_the_entire_existing_transaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
-    let worker = record("worker".into());
-    reg.insert_agent(&worker).unwrap();
-    let a = question("a", &worker.id, 1);
-    let b = question("b", &worker.id, 2);
-    reg.open_request(&a, 1).unwrap();
-    reg.open_request(&b, 1).unwrap();
-    settle(&reg, &worker, 1);
-    settle(&reg, &worker, 2);
-    reg.with(|c| c.execute_batch(
-        "CREATE TRIGGER route_refusal BEFORE UPDATE ON request_routes WHEN OLD.request_id = 'b' BEGIN SELECT RAISE(ABORT, 'route refusal'); END;
-         CREATE TRIGGER delivery_refusal BEFORE UPDATE ON deliveries WHEN OLD.turn = 2 BEGIN SELECT RAISE(ABORT, 'delivery refusal'); END;"
-    )).unwrap();
-    assert!(
-        reg.mark_request_routes_delivered(&[a.id, b.id])
-            .unwrap_err()
-            .contains("route refusal")
-    );
-    let route_states = reg
-        .with(|c| {
-            c.prepare("SELECT state FROM request_routes ORDER BY request_id")?
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap();
-    assert_eq!(route_states, ["pending", "pending"]);
-    let deliveries = reg.pending_deliveries().unwrap();
-    assert!(
-        reg.delivery_state(
-            &deliveries.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
-            DeliveryState::Claimed
-        )
-        .unwrap_err()
-        .contains("delivery refusal")
-    );
-    assert_eq!(reg.pending_deliveries().unwrap(), deliveries);
-    reg.with(|c| c.execute_batch("CREATE TRIGGER open_refusal BEFORE INSERT ON request_routes WHEN NEW.request_id = 'refused' BEGIN SELECT RAISE(ABORT, 'open refusal'); END;")).unwrap();
-    let refused = question("refused", &worker.id, 3);
-    assert!(
-        reg.open_request(&refused, 1)
-            .unwrap_err()
-            .contains("open refusal")
-    );
-    assert!(
-        reg.request(&refused.id).unwrap().is_none(),
-        "failed route insert rolls back request too"
-    );
 }

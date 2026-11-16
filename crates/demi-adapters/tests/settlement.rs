@@ -16,16 +16,7 @@ fn settled_status_preserves_error_rate_limit_and_abort() {
             json!({"type":"message_end", "message":{"role":"assistant", "content":[{"type":"text","text":"partial answer"}], "stopReason":"error", "errorMessage":error}}),
         );
         let output = decode(&mut c, json!({"type":"agent_settled", "aborted":aborted}));
-        let result = output
-            .iter()
-            .find_map(|o| {
-                if let Decoded::Settled(s) = o {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
+        let result = settlements(&output).remove(0);
         assert_eq!(result.status, status);
         assert_eq!(result.text, "partial answer");
     }
@@ -50,8 +41,8 @@ fn settlement_uses_first_matching_rate_limit_error_for_all_outputs() {
     let output = decode(&mut c, json!({"type":"agent_settled", "aborted":false}));
     let [
         Decoded::Settled(settlement),
-        Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),
         Decoded::Event(AgentEvent::Status { status, detail }),
+        Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),
     ] = &output[..]
     else {
         panic!("unexpected settlement output: {output:?}");
@@ -67,6 +58,15 @@ fn settlement_uses_first_matching_rate_limit_error_for_all_outputs() {
 
 fn decode(c: &mut PiCodec, value: Value) -> Vec<Decoded> {
     c.decode(value.to_string().as_bytes(), Timestamp(42))
+}
+
+fn settlements(out: &[Decoded]) -> Vec<&demi_adapters::driver::Settlement> {
+    out.iter()
+        .filter_map(|o| match o {
+            Decoded::Settled(s) => Some(s),
+            _ => None,
+        })
+        .collect()
 }
 #[test]
 fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_retry() {
@@ -86,16 +86,7 @@ fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_re
         decode(&mut c, json!({"type":"agent_start"}));
     }
     let out = decode(&mut c, json!({"type":"agent_settled","aborted":false}));
-    let settled: Vec<_> = out
-        .into_iter()
-        .filter_map(|o| {
-            if let Decoded::Settled(s) = o {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let settled = settlements(&out);
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].text, "final ✓");
     assert_eq!(settled[0].status, TurnStatus::Done);
@@ -113,16 +104,7 @@ fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_re
     assert_eq!(usage.at, Timestamp(42));
     decode(&mut c, json!({"type":"agent_start"}));
     let out = decode(&mut c, json!({"type":"agent_settled","aborted":true}));
-    let s = out
-        .iter()
-        .find_map(|o| {
-            if let Decoded::Settled(s) = o {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    let s = settlements(&out).remove(0);
     assert_eq!(s.status, TurnStatus::Aborted);
     assert!(s.text.is_empty());
     assert!(s.usage.is_none());

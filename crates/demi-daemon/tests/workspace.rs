@@ -401,20 +401,24 @@ fn refusals() {
 }
 
 /// Probe and update like the daemon does before a turn.
-fn update(sb: &Sandbox, plan: &workspace::Plan) -> Option<workspace::Kept> {
+fn update(sb: &Sandbox, plan: &workspace::Plan) -> Option<demi_protocol::workspace::KeptEdits> {
     let op = sb.jj.stale_since(&plan.path).unwrap().expect("stale");
     sb.jj.update_stale(&plan.path, &plan.name, &op).unwrap()
 }
 
 /// Runs the kept commit's restore command in the workspace, exactly as the
 /// agent is told to, and returns the files it changed in `@`.
-fn follow(sb: &Sandbox, plan: &workspace::Plan, kept: &workspace::Kept) -> Vec<String> {
+fn follow(
+    sb: &Sandbox,
+    plan: &workspace::Plan,
+    kept: &demi_protocol::workspace::KeptEdits,
+) -> Vec<String> {
     let at = sb.sh(
         &plan.path,
         "jj",
         &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
     );
-    sb.sh(&plan.path, "sh", &["-c", &kept.restore_command()]);
+    sb.sh(&plan.path, "sh", &["-c", &workspace::restore_command(kept)]);
     let changed = sb.sh(
         &plan.path,
         "jj",
@@ -472,7 +476,7 @@ fn stale_workspace_is_detected_and_updated() {
     );
     fs::write(plan.path.join("d.txt"), "unsaved\n").unwrap();
     let kept = update(&sb, &plan).expect("kept");
-    assert_eq!(kept.paths, ["d.txt"]);
+    assert_eq!(kept.files, ["d.txt"]);
     let all = sb.sh(
         &repo,
         "jj",
@@ -502,7 +506,7 @@ fn stale_workspace_is_detected_and_updated() {
     fs::write(plan.path.join("h.txt"), "unsaved\n").unwrap();
     fs::write(plan.path.join("sp ace.txt"), "unsaved\n").unwrap();
     let kept = update(&sb, &plan).expect("kept");
-    assert_eq!(kept.paths, ["h.txt", "sp ace.txt"]);
+    assert_eq!(kept.files, ["h.txt", "sp ace.txt"]);
     let divergent = sb.sh(
         &repo,
         "jj",
