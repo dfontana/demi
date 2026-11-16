@@ -300,7 +300,7 @@ impl Daemon {
     /// that agent could still be resumed there; a workspace-wide forget is
     /// the owner's explicit choice to strand them. `Jj::forget` snapshots
     /// first and deletes only a Demi-owned directory under the workspaces
-    /// root; an already forgotten workspace's leftover directory is refused.
+    /// root; a forgotten workspace's leftover directory may still be deleted.
     /// Deleting the directory also deletes the workspace's cache directory
     /// (`cache/ws/<id>`); without `delete_dir` both are kept.
     pub async fn forget_workspace(
