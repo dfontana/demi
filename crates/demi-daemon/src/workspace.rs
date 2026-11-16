@@ -30,6 +30,11 @@ pub enum Error {
     Io(std::io::Error),
     /// Refused to delete a directory Demi doesn't own.
     NotOwned(PathBuf),
+    /// The recorded jj workspace name now belongs to another directory.
+    NameReused {
+        name: String,
+        root: PathBuf,
+    },
 }
 
 impl fmt::Display for Error {
@@ -43,6 +48,11 @@ impl fmt::Display for Error {
                 f,
                 "refusing to delete {}: not a Demi-created workspace",
                 p.display()
+            ),
+            Error::NameReused { name, root } => write!(
+                f,
+                "jj workspace {name} is now registered at {}; refusing to touch it",
+                root.display()
             ),
         }
     }
@@ -450,11 +460,19 @@ impl Jj {
         self.run(path, &[], ["util", "snapshot"]).map(drop)
     }
 
-    /// Forgets the jj workspace (and its git worktree, if colocated). An
-    /// existing directory is snapshotted first so unsaved agent edits survive
-    /// as a visible commit; that snapshot must succeed before deleting. A
-    /// stale Demi-owned workspace is updated instead, and edits jj then kept
-    /// in a separate commit are returned.
+    /// Forgets the jj workspace (and its git worktree, if colocated).
+    ///
+    /// The recorded name must still be registered at the recorded path: a
+    /// forgotten name may since have been reused by an unrelated workspace,
+    /// which must never be forgotten. A name no longer registered is already
+    /// forgotten; with `delete_dir` its leftover directory is still deleted.
+    ///
+    /// An existing registered directory is snapshotted first, so unsaved
+    /// agent edits survive as a visible commit; the forget refuses if that
+    /// fails. A stale Demi-owned workspace is updated instead, and edits jj
+    /// then kept in a separate commit are returned.
+    ///
+    /// With `delete_dir`, the Demi-owned directory is deleted afterwards.
     pub fn forget(
         &self,
         workspaces_root: &Path,
@@ -465,39 +483,98 @@ impl Jj {
         if delete_dir {
             check_owned(workspaces_root, plan, owned)?;
         }
-        let mut kept = None;
-        if plan.path.exists() {
-            let mut snapshot = self.snapshot(&plan.path);
-            // A stale Demi-owned workspace: updating it keeps unsaved edits
-            // as a visible commit, which is all the snapshot was for.
-            if owned
-                && let Err(e) = &snapshot
-                && e.is_stale()
-            {
-                let op = e.stale_op().unwrap_or_default();
-                snapshot = self
-                    .update_stale(&plan.path, &plan.name, &op)
-                    .map(|k| kept = k);
-            }
+        if !self.registered_at_plan(plan)? {
             if delete_dir {
-                snapshot?;
+                remove_dir(workspaces_root, plan, owned)?;
             }
+            return Ok(None);
         }
-        self.run(
-            &plan.repo,
-            &["--ignore-working-copy"],
-            ["workspace", "forget", plan.name.as_str()],
-        )?;
+        let kept = if plan.path.exists() {
+            match self.snapshot(&plan.path) {
+                Ok(()) => None,
+                // A stale Demi-owned workspace: updating it keeps unsaved
+                // edits as a visible commit, which is all the snapshot was for.
+                Err(e) if owned && e.is_stale() => {
+                    let op = e.stale_op().unwrap_or_default();
+                    self.update_stale(&plan.path, &plan.name, &op)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
         if delete_dir {
             remove_dir(workspaces_root, plan, owned)?;
         }
         Ok(kept)
     }
+
+    /// Whether `plan.name` is a registered jj workspace, refusing when that
+    /// name now belongs to a workspace at another path.
+    fn registered_at_plan(&self, plan: &Plan) -> Result<bool> {
+        let out = self.query(
+            &plan.repo,
+            [
+                "workspace",
+                "list",
+                "-T",
+                r#"name ++ "\t" ++ root.absolute() ++ "\n""#,
+            ],
+        )?;
+        let Some(root) = out
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find_map(|(name, root)| (name == plan.name).then(|| PathBuf::from(root)))
+        else {
+            return Ok(false);
+        };
+        if canonical(&root) != canonical(&plan.path) {
+            return Err(Error::NameReused {
+                name: plan.name.clone(),
+                root,
+            });
+        }
+        Ok(true)
+    }
 }
 
+/// `path` with symlinks resolved in its longest existing ancestor, so a
+/// deleted directory still compares equal to jj's resolved record of it
+/// (jj stores roots resolved; macOS `/var` is a symlink to `/private/var`).
+fn canonical(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut base = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(base) {
+            return rest.iter().rev().fold(resolved, |p, c| p.join(c));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// The directory must be Demi's: created by it, strictly inside the
+/// workspaces root by plain path components, under a parent that resolves
+/// inside the root, and not itself a symlink.
 fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
-    let inside = plan.path.starts_with(workspaces_root) && plan.path != workspaces_root;
-    if !owned || !inside {
+    let inside = plan.path.strip_prefix(workspaces_root).is_ok_and(|rest| {
+        rest.components().next().is_some()
+            && rest
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    });
+    let safe_parent = plan
+        .path
+        .parent()
+        .is_some_and(|p| canonical(p).starts_with(canonical(workspaces_root)));
+    let symlink = std::fs::symlink_metadata(&plan.path).is_ok_and(|m| m.file_type().is_symlink());
+    if !owned || !inside || !safe_parent || symlink {
         return Err(Error::NotOwned(plan.path.clone()));
     }
     Ok(())
@@ -506,10 +583,10 @@ fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
 /// Deletes the directory only when Demi created it under `workspaces_root`.
 pub fn remove_dir(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
     check_owned(workspaces_root, plan, owned)?;
-    if plan.path.exists() {
-        std::fs::remove_dir_all(&plan.path)?;
+    match std::fs::remove_dir_all(&plan.path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// A workspace's cache directory, `<cache root>/<workspace id>`, or `None`

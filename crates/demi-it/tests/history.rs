@@ -444,10 +444,18 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
     );
     assert!(ws_path.is_dir());
     c.park(&reviewer);
+    // A parked agent can still be resumed there: removing another agent
+    // must not delete the workspace under it.
+    let refused = c
+        .call("agents.remove", json!({"id":owner,"workspace":"forget"}))
+        .unwrap_err();
+    assert!(refused["message"].as_str().unwrap().contains("reviewer"));
     fs::write(ws_path.join("unsaved.txt"), "agent edit\n").unwrap();
+    // Removed together, the shared workspace is forgotten by its last user.
+    let out = w.cli(&["remove", "reviewer", "owner", "--forget-workspace"]);
     assert!(
-        w.cli(&["remove", "owner", "--forget-workspace"])
-            .contains("owner: removed")
+        out.contains("reviewer: removed") && out.contains("owner: removed"),
+        "{out}"
     );
     assert!(!ws_path.exists());
     let log = w.jj(&[
@@ -463,7 +471,6 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
         log.contains("unsaved.txt"),
         "removal's forget snapshots before deleting: {log}"
     );
-    c.ok("agents.remove", json!({"id":reviewer}));
     assert!(
         w.path("work/source.txt").is_file(),
         "owner's checkout untouched"

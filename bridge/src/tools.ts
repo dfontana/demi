@@ -288,7 +288,7 @@ export function registerDemiTools(
     name: "remove",
     label: "Remove",
     description:
-      "Remove a stopped, parked, exited or failed Demi agent from the tree and delete its Demi logs; stop it first, and remove its children first (refused while it has any). The director can remove any worker, other agents only their own descendants. Its workspace is kept by default; forget_workspace also forgets it and deletes its Demi-created directory (refused while another active agent uses it). Only forget a workspace whose changes are integrated or that the owner said to discard.",
+      "Remove a stopped, parked, exited or failed Demi agent from the tree and delete its Demi logs; stop it first, and remove its children first (refused while it has any). The director can remove any worker, other agents only their own descendants. Its workspace is kept by default; forget_workspace also forgets it and deletes its Demi-created directory (refused while any other agent uses it, parked ones included). Only forget a workspace whose changes are integrated or that the owner said to discard.",
     promptSnippet: "Remove a stopped Demi agent, optionally forgetting its workspace.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),

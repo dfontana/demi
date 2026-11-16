@@ -445,3 +445,91 @@ fn stale_workspace_is_detected_and_updated() {
         "the unsaved edit survives as a commit"
     );
 }
+
+#[test]
+fn forget_refuses_a_name_reused_at_another_path() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("reused", false);
+    let plan = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "old",
+        "demi-old".into(),
+        Some("main"),
+    );
+    sb.jj.create_from(&plan, &repo).unwrap();
+    sb.jj.forget(&sb.workspaces, &plan, true, false).unwrap();
+    fs::remove_dir_all(&plan.path).unwrap();
+    let other = workspace::Plan {
+        path: sb.root.join("external"),
+        ..plan.clone()
+    };
+    sb.jj.create_from(&other, &repo).unwrap();
+    fs::write(other.path.join("edit.txt"), "theirs\n").unwrap();
+    for delete_dir in [false, true] {
+        assert!(matches!(
+            sb.jj.forget(&sb.workspaces, &plan, true, delete_dir),
+            Err(Error::NameReused { .. })
+        ));
+    }
+    assert!(sb.jj.workspace_names(&repo).unwrap().contains(&other.name));
+    assert!(other.path.join("edit.txt").exists());
+}
+
+#[test]
+fn deleting_a_forgotten_workspace_later_touches_only_its_own_directory() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("leftover", false);
+    let plan = workspace::plan(&sb.workspaces, &repo, "w", "demi-w".into(), Some("main"));
+    sb.jj.create_from(&plan, &repo).unwrap();
+    sb.jj.forget(&sb.workspaces, &plan, true, false).unwrap();
+    assert!(plan.path.exists(), "plain forget keeps the directory");
+    // A symlink or a path escaping the root is never deleted.
+    let outside = sb.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "keep\n").unwrap();
+    let real = sb.root.join("real");
+    fs::rename(&plan.path, &real).unwrap();
+    std::os::unix::fs::symlink(&outside, &plan.path).unwrap();
+    assert!(matches!(
+        sb.jj.forget(&sb.workspaces, &plan, true, true),
+        Err(Error::NotOwned(_))
+    ));
+    let escape = workspace::Plan {
+        path: sb.workspaces.join("../outside"),
+        ..plan.clone()
+    };
+    assert!(matches!(
+        workspace::remove_dir(&sb.workspaces, &escape, true),
+        Err(Error::NotOwned(_))
+    ));
+    assert!(outside.join("keep.txt").exists());
+    fs::remove_file(&plan.path).unwrap();
+    fs::rename(&real, &plan.path).unwrap();
+    sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
+    assert!(!plan.path.exists());
+    sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
+}
+
+#[test]
+fn deleting_a_workspace_whose_directory_vanished_leaves_the_owner_checkout_alone() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("vanished", false);
+    // Behind a symlinked data root (as macOS `/var`), jj records the
+    // resolved path; the comparison must still match once the dir is gone.
+    fs::create_dir(sb.root.join("real")).unwrap();
+    std::os::unix::fs::symlink(sb.root.join("real"), sb.root.join("link")).unwrap();
+    let root = sb.root.join("link/workspaces");
+    let plan = workspace::plan(&root, &repo, "w", "demi-w".into(), Some("main"));
+    sb.jj.create_from(&plan, &repo).unwrap();
+    let owner_at = sb.jj.resolve(&repo, "@").unwrap();
+    fs::write(repo.join("owner-unsaved.txt"), "owner work\n").unwrap();
+    fs::remove_dir_all(plan.path.parent().unwrap()).unwrap();
+    sb.jj.forget(&root, &plan, true, true).unwrap();
+    assert!(!sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
+    assert_eq!(
+        sb.jj.resolve(&repo, "@").unwrap(),
+        owner_at,
+        "owner checkout not snapshotted"
+    );
+}

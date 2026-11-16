@@ -949,14 +949,26 @@ fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             let all = rows(c)?;
             agents
                 .sort_by_key(|who| std::cmp::Reverse(resolve_in(&all, who).map_or(0, |r| r.depth)));
+            // A workspace shared within the batch is forgotten by its last
+            // remover: the daemon refuses while another agent, even a parked
+            // one, still uses it.
+            let mut pending: Vec<_> = agents
+                .iter()
+                .map(|who| resolve_in(&all, who).ok().and_then(|r| r.workspace_id))
+                .collect();
+            pending.reverse();
             each_agent(c, agents, "removed", |c, a| {
+                if let Some(i) = pending.iter().rposition(|w| *w == a.workspace_id) {
+                    pending.remove(i);
+                }
+                let forget = forget_workspace
+                    && !(a.workspace_id.is_some() && pending.contains(&a.workspace_id));
                 let r = c.call(
-                "agents.remove",
-                json!({"id": a.id, "workspace": if forget_workspace { "forget" } else { "keep" }}),
-            )?;
+                    "agents.remove",
+                    json!({"id": a.id, "workspace": if forget { "forget" } else { "keep" }}),
+                )?;
                 outln!("{}: removed", a.name);
                 kept_edits_line(&a.name, &r["keptEdits"]);
-                cache_warning_line(&a.name, &r["cacheWarning"]);
                 // Another agent (the owner, or a sibling that joined) still uses
                 // the workspace: it isn't this removal's to forget.
                 if r["workspaceForgotten"] != true

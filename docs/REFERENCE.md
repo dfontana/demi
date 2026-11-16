@@ -323,6 +323,10 @@ Sources: [harnessnotes.com/acp](https://harnessnotes.com/acp) and the [schema](h
 
 Cursor's ACP sessions are separate from its terminal chats, so attach varies by agent.
 
+## jj workspace names and roots (2026-11-16)
+
+**[L] Local disposable-repository tests, Linux, jj 0.47.1.** `jj --ignore-working-copy workspace list -T 'name ++ "\t" ++ root.absolute() ++ "\n"'` lists each registered workspace name with its absolute root, so a name reused at another path can be told apart before `workspace forget` (`crates/demi-daemon/tests/workspace.rs`). `workspace forget --ignore-working-copy` unregisters a workspace whose directory was deleted by hand without snapshotting the owner's checkout. macOS and other jj versions are not revalidated.
+
 ## jj repository identity (M2-10)
 
 Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/network): `jj root` / `jj workspace root` names the current workspace, not its owning checkout. The owner's checkout has a `.jj/repo` directory; `jj workspace add` creates a `.jj/repo` text pointer in the new workspace (observed `../../repo/.jj/repo`, relative to that workspace's `.jj`). M2-10 canonicalizes the directory or resolved pointer and takes its owning root for writer accounting, so symlinks, subdirectories, ordinary jj workspaces and Demi-created workspaces share one repo allowance. The fake-daemon writer-limit test covers a symlink to a separately added jj workspace. This is verified against this installed jj layout, not a stable-layout guarantee for future jj versions; macOS remains unverified.

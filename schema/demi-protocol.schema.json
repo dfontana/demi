@@ -5607,7 +5607,7 @@
           ]
         },
         {
-          "description": "Explicitly forget and delete the Demi-owned workspace. Refused if\nanother active agent uses it. The owner checks/merges changes first.",
+          "description": "Explicitly forget and delete the Demi-owned workspace. Refused while\nany other agent uses it, parked or ended ones included (they could\nbe resumed there). The owner checks/merges changes first.",
           "type": "string",
           "const": "forget"
         }
@@ -5655,7 +5655,7 @@
           ]
         },
         "cacheWarning": {
-          "description": "The workspace's cache directory could not be deleted, and why (the\nremoval and forget still happened).",
+          "description": "Unused since a cache delete failure fails the removal instead (the\nagent is kept, so a retry finishes the cleanup). Kept for older\nclients until the next protocol bump.",
           "type": [
             "string",
             "null"

@@ -2306,8 +2306,9 @@ export interface RemoveParams {
 export type RemoveWorkspace =
   | "keep"
   /**
-   * Explicitly forget and delete the Demi-owned workspace. Refused if
-   * another active agent uses it. The owner checks/merges changes first.
+   * Explicitly forget and delete the Demi-owned workspace. Refused while
+   * any other agent uses it, parked or ended ones included (they could
+   * be resumed there). The owner checks/merges changes first.
    */
   | "forget";
 
@@ -2321,8 +2322,9 @@ export interface RemoveResult {
   /** The forgotten workspace was stale and its unsaved edits were kept. */
   keptEdits?: KeptEdits | null;
   /**
-   * The workspace's cache directory could not be deleted, and why (the
-   * removal and forget still happened).
+   * Unused since a cache delete failure fails the removal instead (the
+   * agent is kept, so a retry finishes the cleanup). Kept for older
+   * clients until the next protocol bump.
    */
   cacheWarning?: string | null;
 }

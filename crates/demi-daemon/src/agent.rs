@@ -3167,7 +3167,10 @@ impl Actor {
         };
         if !ws.owned
             || ws.state != "active"
-            || !self.d.workspace_users(&ws, Some(&self.id))?.is_empty()
+            || !self
+                .d
+                .workspace_users(&ws, Some(&self.id), false)?
+                .is_empty()
         {
             return Ok(());
         }
