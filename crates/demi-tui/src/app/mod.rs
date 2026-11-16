@@ -667,6 +667,22 @@ impl App {
         }
     }
 
+    /// Caller-specific title invalidation and terminal error handling stay at
+    /// the call sites; only visibility/presence and image bookkeeping is shared.
+    fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
+        self.visible = false;
+        self.link_state.reported_presence = None;
+        if let Some(worker) = worker {
+            self.send_presence_now(worker);
+        }
+    }
+
+    fn finish_terminal_handoff(&mut self) {
+        self.transcript_state.images.forget();
+        self.visible = true;
+        self.link_state.reported_presence = None;
+    }
+
     fn external_editor_target(&mut self, target: ExternalEditorTarget) -> (&mut Editor, &mut u64) {
         match target {
             ExternalEditorTarget::Input => (&mut self.editor, &mut self.editor_revision),
@@ -696,20 +712,14 @@ impl App {
         text: &str,
         worker: Option<&Worker>,
     ) -> Result<String, String> {
-        #[cfg(test)]
-        if let Some(result) = regressions::external_editor_result(self, text) {
-            return result;
-        }
-        self.visible = false;
-        self.link_state.reported_presence = None;
         self.title_request_count = None;
-        if let Some(worker) = worker {
-            self.send_presence_now(worker);
-        }
+        self.begin_terminal_handoff(worker);
+        #[cfg(test)]
+        let result =
+            regressions::external_editor_result(self, text).unwrap_or_else(|| external_edit(text));
+        #[cfg(not(test))]
         let result = external_edit(text);
-        self.visible = true;
-        self.link_state.reported_presence = None;
-        self.transcript_state.images.forget();
+        self.finish_terminal_handoff();
         result
     }
 
@@ -828,15 +838,11 @@ impl App {
     ) -> Result<(), String> {
         loop {
             if let Some(foreground) = self.pump(worker) {
-                self.visible = false;
-                self.link_state.reported_presence = None;
-                self.send_presence_now(worker);
+                self.begin_terminal_handoff(Some(worker));
                 let result = with_terminal_suspended(foreground.action)
                     .map_err(|e| format!("suspend terminal: {e}"))?;
                 let _ = foreground.done.send(result);
-                self.transcript_state.images.forget();
-                self.visible = true;
-                self.link_state.reported_presence = None;
+                self.finish_terminal_handoff();
                 self.title_request_count = None;
                 self.set_status("Foreground command returned; confirming with demid…".into());
                 self.dirty = true;

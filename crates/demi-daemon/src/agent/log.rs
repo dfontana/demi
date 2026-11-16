@@ -20,11 +20,11 @@ impl Actor {
         match m {
             ShimMsg::Record(r) => self.on_record(r).await,
             ShimMsg::Reply(v) => {
-                let tag = self.pending.pop_front().flatten();
+                let tag = self.receipts.pending.pop_front().flatten();
                 if let Some(native) = tag {
                     if v["ok"] == false {
                         eprintln!("demid: {}: shim refused: {v}", self.id);
-                        if let Some(receipt) = self.answer_receipts.remove(&native) {
+                        if let Some(receipt) = self.receipts.answer_receipts.remove(&native) {
                             if let Err(e) =
                                 self.d.reg.finish_request_answer(&receipt.request_id, false)
                             {
@@ -33,10 +33,10 @@ impl Actor {
                             let _ = receipt.reply.send(Err("shim refused answer write".into()));
                         }
                         self.notification_prompts.remove(&native);
-                        if let Some(reply) = self.delivery_receipts.remove(&native) {
+                        if let Some(reply) = self.receipts.delivery_receipts.remove(&native) {
                             let _ = reply.send(Err("shim refused delivery write".into()));
                         }
-                    } else if let Some(receipt) = self.answer_receipts.remove(&native) {
+                    } else if let Some(receipt) = self.receipts.answer_receipts.remove(&native) {
                         match self.d.reg.finish_request_answer(&receipt.request_id, true) {
                             Ok(()) => {
                                 let _ = receipt.reply.send(Ok(()));
@@ -97,7 +97,7 @@ impl Actor {
                             if result.is_err() {
                                 self.notification_prompts.remove(&id);
                             }
-                            if let Some(reply) = self.delivery_receipts.remove(&id) {
+                            if let Some(reply) = self.receipts.delivery_receipts.remove(&id) {
                                 let _ = reply.send(result);
                             }
                         }
@@ -119,13 +119,13 @@ impl Actor {
                             }
                         }
                         Output::Hydrated(Ok(h)) => {
-                            self.awaiting_hydrate = false;
+                            self.attach.awaiting_hydrate = false;
                             markers.push(AgentEvent::Hydrated);
                             for e in h.entries {
                                 self.transcript.apply(e.at, &e.update);
                             }
                             self.idle_after_hydrate();
-                            if let Some(l) = &mut self.lease
+                            if let Some(l) = &mut self.attach.lease
                                 && l.status.state == LeaseState::Resuming
                             {
                                 l.status.state = LeaseState::Completed;
@@ -134,7 +134,7 @@ impl Actor {
                             self.d.publish_row(&self.id);
                         }
                         Output::Hydrated(Err(e)) => {
-                            self.awaiting_hydrate = false;
+                            self.attach.awaiting_hydrate = false;
                             self.idle_after_hydrate();
                             self.attach_failed(e);
                             self.d.publish_row(&self.id);
@@ -143,7 +143,7 @@ impl Actor {
                             if !live {
                                 continue;
                             }
-                            let Some(clearing) = self.clearing.pop_front() else {
+                            let Some(clearing) = self.receipts.clearing.pop_front() else {
                                 continue;
                             };
                             let mut texts = owner;
@@ -252,18 +252,24 @@ impl Actor {
         }
     }
 
+    /// A settled status with a driver and no open dialogs allows diffstat
+    /// capture and park completion. Unlike new-turn readiness, pending
+    /// prompts/input and driver busy state do not block these actions.
+    fn ready_for_post_record_actions(&self) -> bool {
+        self.status.is_settled() && self.codec.as_ref().is_some_and(|c| !c.has_open_requests())
+    }
+
     /// Follow-up actions once a live record is in.
     async fn after_record(&mut self) {
         if std::mem::take(&mut self.want_stats) {
             self.stats_at = Some(Instant::now());
             let _ = self.write_cmd(AgentCommand::GetStats).await;
         }
-        let settled =
-            self.status.is_settled() && self.codec.as_ref().is_some_and(|c| !c.has_open_requests());
-        if settled && std::mem::take(&mut self.want_diffstat) {
+        let ready = self.ready_for_post_record_actions();
+        if ready && std::mem::take(&mut self.want_diffstat) {
             self.snapshot_diffstat().await;
         }
-        if settled
+        if ready
             && let Some(s) = self.stopping.as_mut()
             && s.mode == StopMode::Park
             && !s.escalated
@@ -320,9 +326,8 @@ impl Actor {
                 ) {
                     self.notification_prompts.clear();
                 }
-                self.status = *status;
                 row = true;
-                let r = reg.set_status(&self.id, *status);
+                let r = self.set_run_status(*status);
                 // A worker leaving its turn frees its capacity slot (§11).
                 if live && previous_status != *status && !status.is_starting_or_mid_turn() {
                     self.d.drain_queue();
@@ -392,15 +397,7 @@ impl Actor {
         if self.d.reg.end_live_process(&self.id) {
             self.d.publish_row(&self.id);
         }
-        self.delivery_receipts.clear();
-        for (_, receipt) in self.answer_receipts.drain() {
-            let _ = receipt
-                .reply
-                .send(Err("agent exited before answer receipt".into()));
-        }
-        for r in self.clearing.drain(..).filter_map(|c| c.reply) {
-            let _ = r.send(Ok(Vec::new()));
-        }
+        self.receipts.reset();
         if let Some(mut codec) = self.codec.take() {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
@@ -433,11 +430,10 @@ impl Actor {
             }
         }
         self.conn = None;
-        self.pending.clear();
+        self.receipts.pending.clear();
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         self.persist_stop(None);
-        self.status = RunStatus::Idle;
-        let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
+        let _ = self.set_run_status(RunStatus::Idle);
         let lifecycle = match self.stopping.take() {
             Some(s) => {
                 let terminal_lifecycle = s.terminal_lifecycle();
@@ -477,8 +473,8 @@ impl Actor {
     async fn lost(&mut self) {
         self.idle_since = None;
         self.conn = None;
-        self.pending.clear();
-        for (_, receipt) in self.answer_receipts.drain() {
+        self.receipts.pending.clear();
+        for (_, receipt) in self.receipts.answer_receipts.drain() {
             let _ = receipt
                 .reply
                 .send(Err("shim disconnected before answer receipt".into()));
@@ -495,7 +491,7 @@ impl Actor {
                 .is_ok()
             {
                 self.conn = Some(c);
-                self.pending.push_back(None);
+                self.receipts.pending.push_back(None);
                 return;
             }
             if Instant::now() >= end {

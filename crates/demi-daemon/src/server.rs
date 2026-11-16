@@ -47,10 +47,7 @@ fn refused(e: impl Into<String>) -> RpcError {
 }
 
 fn agent(d: &Daemon, id: &AgentId) -> std::result::Result<AgentRecord, RpcError> {
-    d.reg
-        .agent(id)
-        .map_err(refused)?
-        .ok_or_else(|| refused(format!("unknown agent {id}")))
+    d.reg.require_agent(id).map_err(refused)
 }
 
 fn agent_workspace(
@@ -580,9 +577,7 @@ fn authorize_target(
     let Some(caller_id) = caller_id else {
         return Ok(());
     };
-    if d.reg.agent(target).map_err(refused)?.is_none() {
-        return Err(refused(format!("unknown agent {target}")));
-    }
+    agent(d, target)?;
     if caller_id == target {
         return Err(refused(format!(
             "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
@@ -616,9 +611,7 @@ fn authorize_wait(
     p: &WaitParams,
 ) -> std::result::Result<(), RpcError> {
     for id in p.ids.iter().flatten() {
-        if d.reg.agent(id).map_err(refused)?.is_none() {
-            return Err(refused(format!("unknown agent {id}")));
-        }
+        agent(d, id)?;
         authorize_target(d, caller_id, id, "wait on", false)?;
     }
     Ok(())
@@ -1053,6 +1046,115 @@ mod tests {
         let error = agent_workspace(&d, &rec.id).unwrap_err();
         assert_eq!(error.code, RpcError::REFUSED);
         assert_eq!(error.message, "agent A1 has no workspace");
+    }
+
+    #[test]
+    fn required_agent_authorization_keeps_lookup_order_and_caller_policies() {
+        use crate::daemon::test_support::{daemon, record};
+
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let mut director = record("director".into());
+        director.role = Role::Director;
+        director.spec.role = Role::Director;
+        director.depth = 0;
+        let parent = record("parent".into());
+        let mut caller = record("caller".into());
+        caller.parent_id = Some(parent.id.clone());
+        let mut child = record("child".into());
+        child.parent_id = Some(caller.id.clone());
+        let unrelated = record("unrelated".into());
+        for rec in [&director, &parent, &caller, &child, &unrelated] {
+            d.reg.insert_agent(rec).unwrap();
+        }
+        let missing = AgentId("missing".into());
+        let wait_on = |ids| WaitParams {
+            ids: Some(ids),
+            timeout_ms: Some(0),
+        };
+        let check = |result: std::result::Result<(), RpcError>, expected: &str| {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, RpcError::REFUSED);
+            assert_eq!(error.message, expected);
+        };
+        for caller_id in [None, Some(&caller.id), Some(&director.id), Some(&missing)] {
+            check(
+                authorize_wait(&d, caller_id, &wait_on(vec![missing.clone()])),
+                "unknown agent missing",
+            );
+        }
+        // The owner bypasses target authorization itself, but not wait's
+        // explicit existence checks. A missing target precedes self/caller checks.
+        assert!(authorize_target(&d, None, &missing, "send to", true).is_ok());
+        check(
+            authorize_target(&d, Some(&missing), &missing, "send to", true),
+            "unknown agent missing",
+        );
+        check(
+            authorize_target(&d, Some(&missing), &child.id, "send to", true),
+            "unknown caller agent missing",
+        );
+        check(
+            authorize_wait(&d, Some(&caller.id), &wait_on(vec![caller.id.clone()])),
+            "an agent cannot wait on itself; caller is your own id (your parent is in your `agents` row)",
+        );
+        check(
+            authorize_wait(
+                &d,
+                Some(&caller.id),
+                &wait_on(vec![unrelated.id.clone(), missing.clone()]),
+            ),
+            "unrelated is outside your reach: an agent may wait on only its own descendants",
+        );
+        check(
+            authorize_wait(
+                &d,
+                Some(&caller.id),
+                &wait_on(vec![child.id.clone(), missing]),
+            ),
+            "unknown agent missing",
+        );
+        assert!(authorize_target(&d, Some(&caller.id), &parent.id, "send to", true).is_ok());
+        check(
+            authorize_wait(&d, Some(&caller.id), &wait_on(vec![parent.id.clone()])),
+            "parent is outside your reach: an agent may wait on only its own descendants",
+        );
+        for caller_id in [None, Some(&caller.id), Some(&director.id)] {
+            assert!(authorize_wait(&d, caller_id, &wait_on(vec![child.id.clone()])).is_ok());
+        }
+        assert!(authorize_wait(&d, Some(&caller.id), &wait_on(vec![])).is_ok());
+        for rec in [&director, &parent, &caller, &child, &unrelated] {
+            assert!(
+                d.existing_handle(&rec.id).is_none(),
+                "validation is read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn required_agent_rpc_validation_preserves_registry_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = crate::daemon::test_support::daemon(temp.path());
+        let rec = crate::daemon::test_support::record("broken".into());
+        d.reg.insert_agent(&rec).unwrap();
+        rusqlite::Connection::open(d.cfg.paths.db())
+            .unwrap()
+            .execute("UPDATE agents SET spec = 'not json'", [])
+            .unwrap();
+        let expected = d.reg.agent(&rec.id).unwrap_err();
+        let wait = WaitParams {
+            ids: Some(vec![rec.id.clone()]),
+            timeout_ms: Some(0),
+        };
+        for error in [
+            agent(&d, &rec.id).unwrap_err(),
+            authorize_target(&d, Some(&rec.id), &rec.id, "send to", true).unwrap_err(),
+            authorize_wait(&d, None, &wait).unwrap_err(),
+            authorize_wait(&d, Some(&rec.id), &wait).unwrap_err(),
+        ] {
+            assert_eq!(error.code, RpcError::REFUSED);
+            assert_eq!(error.message, expected);
+        }
     }
 
     #[tokio::test]

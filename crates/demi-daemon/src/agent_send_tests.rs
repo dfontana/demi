@@ -1,4 +1,4 @@
-//! Focused coverage for reply-free sends issued internally during launches.
+//! Focused coverage for send receipts and shared relaunch admission.
 use super::*;
 use crate::daemon::test_support::{daemon, record};
 use demi_adapters::driver::{ControlResponse, EncodedCommand, PromptDisposition};
@@ -100,25 +100,18 @@ impl World {
             ring: Arc::default(),
             status: RunStatus::Idle,
             stopping: None,
-            answer_receipts: HashMap::new(),
+            receipts: Receipts::default(),
             want_stats: false,
             stats_at: None,
-            pending: VecDeque::new(),
             tick_for: None,
-            lease: None,
-            attach_replies: vec![],
-            attach_closed: false,
+            attach: AttachState::default(),
             awaiting_input: false,
-            awaiting_hydrate: false,
             checking_idle: false,
             probe_state: false,
             idle_since: None,
             removed: false,
             want_diffstat: false,
             stale_note: None,
-            clearing: VecDeque::new(),
-            delivery_receipts: HashMap::new(),
-            pending_controls: HashMap::new(),
             commands: None,
         };
         Self {
@@ -136,6 +129,126 @@ impl World {
             .unwrap()
             .unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+}
+
+fn fill_capacity(actor: &Actor) {
+    for index in 0..8 {
+        let mut blocker = record(AgentId(format!("blocker-{index}")));
+        blocker.lifecycle = Lifecycle::Starting;
+        actor.d.reg.insert_agent(&blocker).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn send_and_relaunch_keep_distinct_never_launched_checks() {
+    for launch in [0, 1] {
+        for persisted_launch in [false, true] {
+            for send in [false, true] {
+                let mut world = World::new().await;
+                let actor = &mut world.actor;
+                actor.conn = None;
+                actor.launch = launch;
+                if persisted_launch {
+                    actor.d.reg.insert_launch(&actor.id, 1).unwrap();
+                }
+                fill_capacity(actor);
+                if send {
+                    let (tx, rx) = oneshot::channel();
+                    actor
+                        .send("caller".into(), SendMode::Steer, Origin::Human, tx)
+                        .await;
+                    assert_eq!(rx.await.unwrap().unwrap(), Disposition::Queued);
+                } else {
+                    assert!(!actor.relaunch(None).await.unwrap());
+                }
+                let queue = actor.d.reg.queue().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].0, actor.id);
+                assert_eq!(
+                    queue[0].2.prepare,
+                    if send { launch == 0 } else { !persisted_launch }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn submit_launch_queues_all_prompts_before_applying_immediate_receipt_policy() {
+    for prompts in [
+        launch::LaunchPrompts::All,
+        launch::LaunchPrompts::RetainLast,
+    ] {
+        let mut world = World::new().await;
+        let actor = &mut world.actor;
+        fill_capacity(actor);
+        let prompt = |text: &str, mode, origin| Prompt {
+            text: text.into(),
+            mode,
+            origin,
+        };
+        actor
+            .d
+            .reg
+            .set_held_prompts(&actor.id, &[prompt("held", SendMode::Steer, Origin::Agent)])
+            .unwrap();
+        let intent = LaunchIntent {
+            prepare: true,
+            prompt: Some(prompt("task", SendMode::Auto, Origin::Demi)),
+            followups: vec![prompt("caller", SendMode::FollowUp, Origin::Human)],
+        };
+        let mut expected = intent.clone();
+        expected.merge_held(actor.d.reg.held_prompts(&actor.id).unwrap());
+        assert!(!actor.submit_launch(None, intent, prompts).await.unwrap());
+        let queue = actor.d.reg.queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&queue[0].2).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert!(actor.d.reg.held_prompts(&actor.id).unwrap().is_empty());
+        assert!(world.encoded.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn submit_launch_execution_error_marks_failed_and_returns_the_original_error() {
+    for prompts in [
+        launch::LaunchPrompts::All,
+        launch::LaunchPrompts::RetainLast,
+    ] {
+        let mut world = World::new().await;
+        let actor = &mut world.actor;
+        actor
+            .d
+            .reg
+            .set_cwd(
+                &actor.id,
+                &PathBuf::from("/unused"),
+                Some(&WorkspaceId("missing".into())),
+            )
+            .unwrap();
+        let error = actor
+            .submit_launch(
+                None,
+                LaunchIntent {
+                    prepare: false,
+                    prompt: None,
+                    followups: vec![],
+                },
+                prompts,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "unknown workspace missing");
+        assert_eq!(
+            actor.record().unwrap().lifecycle,
+            Lifecycle::Failed { message: error }
+        );
+        assert_eq!(actor.status, RunStatus::Idle);
+        assert!(actor.d.reg.queue().unwrap().is_empty());
+        assert!(world.encoded.lock().unwrap().is_empty());
     }
 }
 
@@ -167,7 +280,7 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
         json!({"op":"write", "line":"line-0"})
     );
     assert!(matches!(
-        world.actor.pending_controls.get("request-0"),
+        world.actor.receipts.pending_controls.get("request-0"),
         Some(PendingControl::SendPreflight { reply: None, .. })
     ));
 
@@ -186,7 +299,7 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
         json!({"op":"write", "line":"line-1"})
     );
     assert!(matches!(
-        world.actor.pending_controls.get("request-1"),
+        world.actor.receipts.pending_controls.get("request-1"),
         Some(PendingControl::Prompt {
             reply: None,
             disposition: Disposition::Sent,
@@ -211,7 +324,7 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
             Ok(ControlResponse::Prompt(PromptDisposition::Queued)),
         )
         .await;
-    assert!(world.actor.pending_controls.is_empty());
+    assert!(world.actor.receipts.pending_controls.is_empty());
 }
 
 #[tokio::test]
@@ -243,6 +356,6 @@ async fn no_reply_send_preflight_refuses_attach_only_without_prompt() {
         )
         .await;
 
-    assert!(world.actor.pending_controls.is_empty());
+    assert!(world.actor.receipts.pending_controls.is_empty());
     assert_eq!(*world.encoded.lock().unwrap(), [AgentCommand::GetCommands]);
 }

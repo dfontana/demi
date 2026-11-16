@@ -797,6 +797,12 @@ impl Registry {
         })
     }
 
+    /// Required-row lookup for RPC validation; optional reads keep using `agent`.
+    /// Registry errors pass through unchanged, distinct from an absent row.
+    pub(crate) fn require_agent(&self, id: &AgentId) -> Result<AgentRecord> {
+        self.agent(id)?.ok_or_else(|| format!("unknown agent {id}"))
+    }
+
     pub fn agents(&self) -> Result<Vec<AgentRecord>> {
         self.with(|c| {
             let mut st = c.prepare("SELECT * FROM agents ORDER BY created_at, id")?;
@@ -1685,6 +1691,39 @@ mod tests {
             owned: false,
             state: WorkspaceState::Creating,
         }
+    }
+
+    #[test]
+    fn required_agent_lookup_preserves_rows_absence_and_registry_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        let agent = record("A1", "worker");
+        reg.insert_agent(&agent).unwrap();
+        let loaded = reg.require_agent(&agent.id).unwrap();
+        assert_eq!(
+            format!("{loaded:?}"),
+            format!("{:?}", reg.agent(&agent.id).unwrap().unwrap())
+        );
+        let missing = AgentId("missing".into());
+        assert!(reg.agent(&missing).unwrap().is_none());
+        assert_eq!(
+            reg.require_agent(&missing).unwrap_err(),
+            "unknown agent missing"
+        );
+
+        // A malformed existing row is a registry error, not an unknown id.
+        reg.with(|conn| conn.execute("UPDATE agents SET spec = 'not json' WHERE id = 'A1'", []))
+            .unwrap();
+        let expected = reg.agent(&agent.id).unwrap_err();
+        assert!(expected.starts_with("registry: "));
+        assert_eq!(reg.require_agent(&agent.id).unwrap_err(), expected);
+
+        reg.with(|conn| conn.execute_batch("DROP TABLE agents"))
+            .unwrap();
+        assert_eq!(
+            reg.require_agent(&missing).unwrap_err(),
+            reg.agent(&missing).unwrap_err()
+        );
     }
 
     #[test]

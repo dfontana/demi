@@ -33,6 +33,7 @@ The built review-workflow improvements below remain in M3 for owner acceptance. 
 ## Backlog (unscheduled; owner to pick)
 
 - **TUI leader actions**: `w` workspace diff/forget, `c` compact, `m` model; `gd`/`gp`/`gi`/`gw` chords outside the input.
+- **Attached-agent steering visibility**: surface owner messages sent directly in an attached agent's Pi TUI to the director, so it can account for manual steering before messaging that agent.
 - **TUI worker removal**: offer a tree action to remove a stopped worker, distinct from leader `x` stop/kill. Confirm the action and make workspace retention versus forgetting and deleting its Demi-owned directory and cache explicit; do not silently choose deletion. Preserve existing removal and shared-workspace safeguards, and surface kept edits and cache warnings.
 - **Config files**: one TOML keymap, Demi's theme file with optional Pi theme import.
 - **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Transcript drag-to-copy is built (DESIGN §12); owner clipboard/terminal acceptance remains.

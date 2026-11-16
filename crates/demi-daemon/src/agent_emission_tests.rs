@@ -12,6 +12,8 @@ use tokio::sync::broadcast;
 
 struct EventsDriver {
     events: Vec<AgentEvent>,
+    busy: bool,
+    open_requests: bool,
 }
 
 impl Driver for EventsDriver {
@@ -47,11 +49,11 @@ impl Driver for EventsDriver {
     }
 
     fn is_busy(&self) -> bool {
-        false
+        self.busy
     }
 
     fn has_open_requests(&self) -> bool {
-        false
+        self.open_requests
     }
 
     fn idle(&self) -> Idle {
@@ -70,7 +72,11 @@ fn actor(d: Arc<Daemon>, events: Vec<AgentEvent>) -> Actor {
         d,
         id,
         launch: 1,
-        codec: Some(Box::new(EventsDriver { events })),
+        codec: Some(Box::new(EventsDriver {
+            events,
+            busy: false,
+            open_requests: false,
+        })),
         conn: None,
         notification_busy: Arc::new(AtomicBool::new(true)),
         notification_restored: Arc::new(AtomicBool::new(true)),
@@ -83,27 +89,331 @@ fn actor(d: Arc<Daemon>, events: Vec<AgentEvent>) -> Actor {
         ring: Arc::default(),
         status: RunStatus::Thinking,
         stopping: None,
-        answer_receipts: HashMap::new(),
+        receipts: Receipts::default(),
         want_stats: false,
         stats_at: None,
-        pending: VecDeque::new(),
         tick_for: None,
-        lease: None,
-        attach_replies: vec![],
-        attach_closed: false,
+        attach: AttachState::default(),
         awaiting_input: false,
-        awaiting_hydrate: false,
         checking_idle: false,
         probe_state: false,
         idle_since: None,
         removed: false,
         want_diffstat: false,
         stale_note: None,
-        clearing: VecDeque::new(),
-        delivery_receipts: HashMap::new(),
-        pending_controls: HashMap::new(),
         commands: None,
     }
+}
+
+fn refuse_status_writes(a: &Actor) {
+    rusqlite::Connection::open(a.d.cfg.paths.db())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_status BEFORE UPDATE OF run_status ON agents
+             BEGIN SELECT RAISE(ABORT, 'status write refused'); END;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn run_status_helper_persists_every_status_without_publishing_or_side_actions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = actor(daemon(temp.path()), vec![]);
+    let mut rx = a.d.bus.subscribe();
+    a.notification_prompts.insert("pending-prompt".into());
+    for status in [
+        RunStatus::Starting,
+        RunStatus::Idle,
+        RunStatus::Thinking,
+        RunStatus::Tool,
+        RunStatus::WaitingInput,
+        RunStatus::Compacting,
+        RunStatus::Retrying,
+        RunStatus::RateLimited,
+        RunStatus::Error,
+    ] {
+        a.set_run_status(status).unwrap();
+        assert_eq!(a.status, status);
+        assert_eq!(a.record().unwrap().run_status, status);
+        assert_eq!(a.record().unwrap().lifecycle, Lifecycle::Running);
+        assert!(notifications(&mut rx).is_empty());
+        assert!(a.ring.lock().unwrap().events.is_empty());
+        assert!(a.cursor.is_none());
+        assert!(!a.want_stats);
+        assert!(!a.want_diffstat);
+        assert!(a.notification_prompts.contains("pending-prompt"));
+    }
+}
+
+#[test]
+fn run_status_helper_returns_the_registry_error_after_updating_local_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = actor(daemon(temp.path()), vec![]);
+    refuse_status_writes(&a);
+    let mut rx = a.d.bus.subscribe();
+    assert_eq!(
+        a.set_run_status(RunStatus::Tool),
+        Err("registry: status write refused".into())
+    );
+    assert_eq!(a.status, RunStatus::Tool);
+    assert_eq!(a.record().unwrap().run_status, RunStatus::Thinking);
+    assert!(notifications(&mut rx).is_empty());
+}
+
+#[test]
+fn run_status_failure_path_keeps_lifecycle_publication_even_if_status_write_fails() {
+    for refused in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = actor(daemon(temp.path()), vec![]);
+        if refused {
+            refuse_status_writes(&a);
+        }
+        let mut rx = a.d.bus.subscribe();
+        a.fail("launch failed".into());
+        let lifecycle = Lifecycle::Failed {
+            message: "launch failed".into(),
+        };
+        let stored_status = if refused {
+            RunStatus::Thinking
+        } else {
+            RunStatus::Idle
+        };
+        assert_eq!(a.status, RunStatus::Idle);
+        assert_eq!(a.record().unwrap().run_status, stored_status);
+        assert_eq!(a.record().unwrap().lifecycle, lifecycle);
+        assert!(
+            matches!(notifications(&mut rx).as_slice(), [Notification::Row(row)]
+            if row.status == stored_status && row.lifecycle == lifecycle)
+        );
+    }
+}
+
+#[test]
+fn run_status_hydration_keeps_its_guard_and_silent_persistence_policy() {
+    for refused in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = actor(daemon(temp.path()), vec![]);
+        a.set_run_status(RunStatus::Starting).unwrap();
+        if refused {
+            refuse_status_writes(&a);
+        }
+        let mut rx = a.d.bus.subscribe();
+        a.awaiting_input = true;
+        a.idle_after_hydrate();
+        assert_eq!(a.status, RunStatus::Starting);
+        assert_eq!(a.record().unwrap().run_status, RunStatus::Starting);
+        a.awaiting_input = false;
+        a.idle_after_hydrate();
+        assert_eq!(a.status, RunStatus::Idle);
+        assert_eq!(
+            a.record().unwrap().run_status,
+            if refused {
+                RunStatus::Starting
+            } else {
+                RunStatus::Idle
+            }
+        );
+        assert!(notifications(&mut rx).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn run_status_emit_keeps_event_before_row_and_replay_policy_on_write_failure() {
+    for mode in [EmitMode::Live, EmitMode::Replay, EmitMode::SyntheticClose] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = actor(daemon(temp.path()), vec![]);
+        refuse_status_writes(&a);
+        let mut rx = a.d.bus.subscribe();
+        let event = AgentEvent::Status {
+            status: RunStatus::Idle,
+            detail: None,
+        };
+        a.emit(
+            Cursor {
+                launch: 1,
+                seq: 1,
+                idx: 0,
+            },
+            Timestamp(1234),
+            event.clone(),
+            mode,
+        );
+        assert_eq!(a.status, RunStatus::Idle);
+        assert_eq!(a.record().unwrap().run_status, RunStatus::Thinking);
+        let notes = notifications(&mut rx);
+        let published = !matches!(mode, EmitMode::Replay);
+        if published {
+            assert!(matches!(&notes[0], Notification::Event(env) if env.event == event));
+        }
+        assert!(
+            matches!(&notes[usize::from(published)], Notification::Row(row)
+            if row.status == RunStatus::Thinking)
+        );
+        assert_eq!(notes.len(), usize::from(published) + 1);
+        assert_eq!(a.ring.lock().unwrap().events.len(), usize::from(published));
+        assert_eq!(a.want_stats, matches!(mode, EmitMode::Live));
+        assert_eq!(a.want_diffstat, matches!(mode, EmitMode::Live));
+    }
+}
+
+#[tokio::test]
+async fn run_status_exit_keeps_ignored_write_errors_and_lifecycle_publication() {
+    for refused in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = actor(daemon(temp.path()), vec![]);
+        if refused {
+            refuse_status_writes(&a);
+        }
+        let mut rx = a.d.bus.subscribe();
+        a.exited(json!({"code":0, "signal":null})).await;
+        let stored_status = if refused {
+            RunStatus::Thinking
+        } else {
+            RunStatus::Idle
+        };
+        assert_eq!(a.status, RunStatus::Idle);
+        assert_eq!(a.record().unwrap().run_status, stored_status);
+        assert_eq!(a.record().unwrap().lifecycle, Lifecycle::Exited);
+        assert!(
+            matches!(notifications(&mut rx).as_slice(), [Notification::Row(row)]
+            if row.status == stored_status && row.lifecycle == Lifecycle::Exited)
+        );
+        assert!(a.codec.is_none());
+        assert!(a.conn.is_none());
+    }
+}
+
+#[test]
+fn readiness_policies_preserve_each_status_driver_input_and_prompt_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = actor(daemon(temp.path()), vec![]);
+    for status in [
+        RunStatus::Starting,
+        RunStatus::Idle,
+        RunStatus::Thinking,
+        RunStatus::Tool,
+        RunStatus::WaitingInput,
+        RunStatus::Compacting,
+        RunStatus::Retrying,
+        RunStatus::RateLimited,
+        RunStatus::Error,
+    ] {
+        for driver in [
+            None,
+            Some((false, false)),
+            Some((false, true)),
+            Some((true, false)),
+            Some((true, true)),
+        ] {
+            for awaiting_input in [false, true] {
+                for pending in ["none", "prompt", "preflight", "commands"] {
+                    a.status = status;
+                    a.codec = driver.map(|(busy, open_requests)| {
+                        Box::new(EventsDriver {
+                            events: vec![],
+                            busy,
+                            open_requests,
+                        }) as Box<dyn Driver>
+                    });
+                    a.awaiting_input = awaiting_input;
+                    a.receipts.pending_controls.clear();
+                    let control = match pending {
+                        "none" => None,
+                        "prompt" => Some(PendingControl::Prompt {
+                            reply: None,
+                            disposition: Disposition::Sent,
+                        }),
+                        "preflight" => Some(PendingControl::SendPreflight {
+                            text: "/custom".into(),
+                            mode: SendMode::Auto,
+                            origin: Origin::Human,
+                            disposition: Disposition::Sent,
+                            reply: None,
+                        }),
+                        "commands" => Some(PendingControl::Commands(oneshot::channel().0)),
+                        _ => unreachable!(),
+                    };
+                    if let Some(control) = control {
+                        a.receipts
+                            .pending_controls
+                            .insert("pending".into(), control);
+                    }
+
+                    let settled_status = matches!(status, RunStatus::Idle | RunStatus::RateLimited);
+                    let new_turn = settled_status
+                        && !awaiting_input
+                        && matches!(driver, None | Some((false, false)))
+                        && matches!(pending, "none" | "commands");
+                    let post_record = settled_status && matches!(driver, Some((_, false)));
+                    assert_eq!(
+                        a.ready_for_new_turn(),
+                        new_turn,
+                        "new turn: {status:?}, {driver:?}, input={awaiting_input}, {pending}"
+                    );
+                    assert_eq!(
+                        a.ready_for_post_record_actions(),
+                        post_record,
+                        "post record: {status:?}, {driver:?}, input={awaiting_input}, {pending}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_record_diffstat_and_park_keep_their_distinct_readiness_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = actor(daemon(temp.path()), vec![]);
+    a.status = RunStatus::Idle;
+    a.awaiting_input = true;
+    a.receipts.pending_controls.insert(
+        "prompt".into(),
+        PendingControl::Prompt {
+            reply: None,
+            disposition: Disposition::Sent,
+        },
+    );
+    a.want_diffstat = true;
+    a.stopping = Some(Stopping {
+        mode: StopMode::Park,
+        replies: vec![],
+        deadline: Instant::now(),
+        escalated: false,
+        terminal_lifecycle: None,
+    });
+
+    // Missing drivers and open dialogs block both post-record side actions.
+    for driver in [None, Some((false, true))] {
+        a.codec = driver.map(|(busy, open_requests)| {
+            Box::new(EventsDriver {
+                events: vec![],
+                busy,
+                open_requests,
+            }) as Box<dyn Driver>
+        });
+        a.after_record().await;
+        assert!(a.want_diffstat);
+        assert!(!a.stopping.as_ref().unwrap().escalated);
+    }
+
+    // An accepted record can finish the old turn while a new prompt/input
+    // and driver activity still prevent the new-turn workspace preparation.
+    a.codec = Some(Box::new(EventsDriver {
+        events: vec![],
+        busy: true,
+        open_requests: false,
+    }));
+    assert!(!a.ready_for_new_turn());
+    let before = Instant::now();
+    a.after_record().await;
+    assert!(!a.want_diffstat);
+    let stopping = a.stopping.as_ref().unwrap();
+    assert!(stopping.escalated);
+    assert!(stopping.deadline >= before + PARK_GRACE);
+    assert!(stopping.deadline <= Instant::now() + PARK_GRACE);
+    assert!(a.awaiting_input);
+    assert!(a.receipts.pending_controls.contains_key("prompt"));
 }
 
 fn status(status: RunStatus) -> AgentEvent {

@@ -1,5 +1,26 @@
 use super::*;
 
+/// Queued intents always keep every prompt. Only an immediately admitted
+/// send retains its last prompt for the caller's correlated receipt.
+#[derive(Clone, Copy)]
+pub(super) enum LaunchPrompts {
+    All,
+    RetainLast,
+}
+
+impl LaunchPrompts {
+    fn for_immediate_launch(self, mut intent: LaunchIntent) -> LaunchIntent {
+        if matches!(self, Self::RetainLast) {
+            if intent.followups.is_empty() {
+                intent.prompt = None;
+            } else {
+                intent.followups.pop();
+            }
+        }
+        intent
+    }
+}
+
 impl Actor {
     async fn prepare_workspace(&mut self) -> Result<()> {
         let rec = self.record()?;
@@ -48,15 +69,13 @@ impl Actor {
             // No prompt has been submitted yet on this fresh launch. A refused
             // preflight must not strand its row in Starting forever.
             if text.trim_start().starts_with('/') {
-                self.status = RunStatus::Idle;
-                self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+                self.set_run_status(RunStatus::Idle)?;
                 self.d.publish_row(&self.id);
             }
             self.send_running(text, mode, origin, Disposition::Sent, None)
                 .await;
         } else {
-            self.status = RunStatus::Idle;
-            self.d.reg.set_status(&self.id, RunStatus::Idle)?;
+            self.set_run_status(RunStatus::Idle)?;
             self.d.publish_row(&self.id);
         }
         // Messages sent while queued (or held by a queued stop) follow in
@@ -72,17 +91,35 @@ impl Actor {
     pub(super) async fn relaunch(&mut self, prompt: Option<Prompt>) -> Result<bool> {
         let rec = self.record()?;
         let repo = self.d.writer_repo(&rec).await?;
-        let mut intent = LaunchIntent {
+        let intent = LaunchIntent {
             prepare: self.d.reg.latest_launch(&self.id)?.is_none() && rec.workspace_id.is_none(),
             prompt,
             followups: Vec::new(),
         };
-        let admitted = self.d.submit(&self.id, repo.as_deref(), &mut intent)?;
-        if admitted && let Err(e) = self.execute_launch(intent).await {
-            self.fail(e.clone());
-            return Err(e);
+        self.submit_launch(repo.as_deref(), intent, LaunchPrompts::All)
+            .await
+    }
+
+    /// Admission persists/merges the complete intent before prompt ownership
+    /// differs for an immediate send. Workspace planning stays with callers:
+    /// send uses the actor's launch number, relaunch queries the registry.
+    pub(super) async fn submit_launch(
+        &mut self,
+        repo: Option<&std::path::Path>,
+        mut intent: LaunchIntent,
+        prompts: LaunchPrompts,
+    ) -> Result<bool> {
+        if !self.d.submit(&self.id, repo, &mut intent)? {
+            return Ok(false);
         }
-        Ok(admitted)
+        if let Err(error) = self
+            .execute_launch(prompts.for_immediate_launch(intent))
+            .await
+        {
+            self.fail(error.clone());
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// Intent first: the workspace row and the agent's new cwd are written
@@ -253,7 +290,7 @@ impl Actor {
         self.codec = None;
         self.conn = None;
         self.commands = None;
-        self.pending.clear();
+        self.receipts.pending.clear();
         self.transcript = Transcript::default();
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
             launch: n,
@@ -322,11 +359,10 @@ impl Actor {
         };
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.conn = Some(conn);
-        self.pending.push_back(None);
+        self.receipts.pending.push_back(None);
         self.last_seq = 0;
         self.replay_until = 0;
-        self.status = RunStatus::Starting;
-        self.d.reg.set_status(&self.id, RunStatus::Starting)?;
+        self.set_run_status(RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
         // Learn the harness's actual model/thinking (its defaults when the
         // launch chose none). Until it answers, the row shows the selection.
@@ -364,7 +400,7 @@ impl Actor {
         let mut conn = ShimConn::connect(&sock).await?;
         conn.request(ShimRequest::Read { from: 1 }).await?;
         self.conn = Some(conn);
-        self.pending.push_back(None);
+        self.receipts.pending.push_back(None);
         self.replay_until = l.last_seq;
         // Replayed records are not published again; the logs serve them.
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
@@ -399,5 +435,81 @@ impl Actor {
         // row's model/thinking from the still-running harness.
         self.probe_state = self.stopping.is_none();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(text: &str, origin: Origin) -> Prompt {
+        Prompt {
+            text: text.into(),
+            mode: SendMode::FollowUp,
+            origin,
+        }
+    }
+
+    #[test]
+    fn launch_prompts_preserve_all_or_only_retain_the_last_after_held_merge() {
+        for prepare in [false, true] {
+            for original_task in [false, true] {
+                for held in [false, true] {
+                    let own = prompt("caller", Origin::Human);
+                    let mut intent = LaunchIntent {
+                        prepare,
+                        prompt: Some(if original_task {
+                            prompt("task", Origin::Demi)
+                        } else {
+                            own.clone()
+                        }),
+                        followups: if original_task { vec![own] } else { vec![] },
+                    };
+                    if held {
+                        intent.merge_held(vec![
+                            prompt("held one", Origin::Agent),
+                            prompt("held two", Origin::Director),
+                        ]);
+                    }
+                    let full = serde_json::to_value(&intent).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(
+                            LaunchPrompts::All.for_immediate_launch(intent.clone())
+                        )
+                        .unwrap(),
+                        full
+                    );
+                    let mut expected = full;
+                    if let Some(followups) = expected.get_mut("followups") {
+                        let followups = followups.as_array_mut().unwrap();
+                        assert_eq!(followups.pop().unwrap()["text"], "caller");
+                        if followups.is_empty() {
+                            expected.as_object_mut().unwrap().remove("followups");
+                        }
+                    } else {
+                        assert_eq!(expected["prompt"]["text"], "caller");
+                        expected["prompt"] = serde_json::Value::Null;
+                    }
+                    assert_eq!(
+                        serde_json::to_value(
+                            LaunchPrompts::RetainLast.for_immediate_launch(intent)
+                        )
+                        .unwrap(),
+                        expected
+                    );
+                }
+            }
+            let empty = LaunchIntent {
+                prepare,
+                prompt: None,
+                followups: vec![],
+            };
+            for prompts in [LaunchPrompts::All, LaunchPrompts::RetainLast] {
+                assert_eq!(
+                    serde_json::to_value(prompts.for_immediate_launch(empty.clone())).unwrap(),
+                    serde_json::to_value(&empty).unwrap()
+                );
+            }
+        }
     }
 }

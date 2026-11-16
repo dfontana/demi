@@ -83,8 +83,8 @@ struct ExternalEditorResult {
 }
 
 thread_local! {
-    // A one-shot, thread-local replacement avoids both terminal handoff and
-    // process-global $EDITOR changes in the key-routing unit tests.
+    // A one-shot, thread-local replacement avoids real terminal/process work
+    // and process-global $EDITOR changes, but exercises handoff bookkeeping.
     static EXTERNAL_EDITOR_RESULT: RefCell<Option<ExternalEditorResult>> = const { RefCell::new(None) };
 }
 
@@ -96,6 +96,8 @@ pub(super) fn external_editor_result(app: &App, text: &str) -> Option<Result<Str
                 "redraw must be armed before invocation"
             );
             assert_eq!(text, stub.original, "the caller must send its own draft");
+            assert!(!app.visible, "the editor runs while Demi is hidden");
+            assert_eq!(app.title_request_count, None, "invalidate before editing");
             stub.result
         })
     })
@@ -111,6 +113,8 @@ fn check_external_editor_key(focus: Focus, result: Result<String, String>) {
     app.editor_revision = 7;
     app.inbox.inbox_revision = 19;
     app.set_status_kind(StatusKind::Disconnected, "existing status".into());
+    app.title_request_count = Some(1);
+    app.link_state.reported_presence = Some(app.presence());
     let input = focus == Focus::Input;
     let original = if input { "input draft" } else { "inbox draft" };
     EXTERNAL_EDITOR_RESULT.with(|slot| {
@@ -125,6 +129,9 @@ fn check_external_editor_key(focus: Focus, result: Result<String, String>) {
 
     EXTERNAL_EDITOR_RESULT.with(|slot| assert!(slot.borrow().is_none(), "editor was invoked"));
     assert!(app.redraw_after_external);
+    assert!(app.visible);
+    assert_eq!(app.title_request_count, None);
+    assert_eq!(app.link_state.reported_presence, None);
     let (expected_text, increment, status, kind) = match &result {
         Ok(text) => (
             text.as_str(),
@@ -172,6 +179,128 @@ fn inbox_external_editor_success_unchanged_and_error_preserve_target_and_status(
         Err("editor failed".into()),
     ] {
         check_external_editor_key(Focus::Inbox, result);
+    }
+}
+
+#[test]
+fn terminal_handoff_reports_hidden_presence_and_retransmits_images_on_return() {
+    let (commands, received) = mpsc::sync_channel(4);
+    let (_replies, replies) = mpsc::channel();
+    let worker = Worker { commands, replies };
+    let mut app = image_app(Some(Kitty {
+        cell_width: 10,
+        cell_height: 20,
+    }));
+    app.transcript_state.previous_transcript_max = usize::MAX;
+    app.title_request_count = Some(3);
+    app.link_state.reported_presence = Some(app.presence());
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    assert!(!draw_images(&mut app, &mut terminal).is_empty());
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+
+    app.begin_terminal_handoff(Some(&worker));
+    assert!(!app.visible);
+    let hidden = TuiPresenceParams {
+        visible: false,
+        focused_agent_id: Some("agent-a".into()),
+    };
+    match received.try_recv().unwrap() {
+        Work::Presence(presence) => assert_eq!(presence, hidden),
+        _ => panic!("handoff must send only hidden presence"),
+    }
+    assert_eq!(app.link_state.reported_presence, Some(hidden));
+    assert_eq!(
+        app.title_request_count,
+        Some(3),
+        "title timing is caller-owned"
+    );
+    assert!(draw_images(&mut app, &mut terminal).is_empty());
+
+    app.finish_terminal_handoff();
+    assert!(app.visible);
+    assert_eq!(app.link_state.reported_presence, None);
+    assert_eq!(
+        app.title_request_count,
+        Some(3),
+        "title timing is caller-owned"
+    );
+    assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+    let resent = String::from_utf8(draw_images(&mut app, &mut terminal)).unwrap();
+    assert!(resent.starts_with("\x1b_Ga=d,d=I,i="), "{resent:?}");
+    assert!(resent.contains("\x1b_Ga=T,U=1,"), "{resent:?}");
+}
+
+#[test]
+fn terminal_handoff_without_worker_or_after_send_failure_stays_unreported() {
+    let (commands, received) = mpsc::sync_channel(1);
+    drop(received);
+    let (_replies, replies) = mpsc::channel();
+    let worker = Worker { commands, replies };
+    for worker in [None, Some(&worker)] {
+        let mut app = app();
+        app.link_state.reported_presence = Some(app.presence());
+        app.begin_terminal_handoff(worker);
+        assert!(!app.visible);
+        assert_eq!(app.link_state.reported_presence, None);
+        app.finish_terminal_handoff();
+        assert!(app.visible);
+        assert_eq!(app.link_state.reported_presence, None);
+    }
+}
+
+#[test]
+fn terminal_handoff_editor_success_and_error_restore_display_and_presence() {
+    for result in [Ok("edited".into()), Err("editor failed".into())] {
+        let (commands, received) = mpsc::sync_channel(1);
+        let (_replies, replies) = mpsc::channel();
+        let worker = Worker { commands, replies };
+        let mut app = image_app(Some(Kitty {
+            cell_width: 10,
+            cell_height: 20,
+        }));
+        app.transcript_state.previous_transcript_max = usize::MAX;
+        app.focus = Focus::Input;
+        app.editor.set_text("draft");
+        app.editor_revision = 7;
+        app.title_request_count = Some(2);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        assert!(!draw_images(&mut app, &mut terminal).is_empty());
+        assert!(draw_images(&mut app, &mut terminal).is_empty());
+        EXTERNAL_EDITOR_RESULT.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(ExternalEditorResult {
+                original: "draft".into(),
+                result: result.clone(),
+            });
+        });
+
+        assert!(app.key_with_worker(ctrl('g'), Some(&worker)).is_none());
+
+        EXTERNAL_EDITOR_RESULT.with(|slot| assert!(slot.borrow().is_none()));
+        match received.try_recv().unwrap() {
+            Work::Presence(presence) => {
+                assert!(!presence.visible);
+                assert_eq!(presence.focused_agent_id, Some("agent-a".into()));
+            }
+            _ => panic!("editor must report hidden presence"),
+        }
+        assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+        assert!(app.visible && app.redraw_after_external);
+        assert_eq!(app.title_request_count, None);
+        assert_eq!(app.link_state.reported_presence, None);
+        match result {
+            Ok(text) => {
+                assert_eq!(app.editor.text(), text);
+                assert_eq!(app.editor_revision, 8);
+            }
+            Err(error) => {
+                assert_eq!(app.editor.text(), "draft");
+                assert_eq!(app.editor_revision, 7);
+                assert_eq!(app.status, error);
+            }
+        }
+        let resent = String::from_utf8(draw_images(&mut app, &mut terminal)).unwrap();
+        assert!(resent.contains("\x1b_Ga=T,U=1,"), "{resent:?}");
     }
 }
 

@@ -8,7 +8,7 @@ impl Actor {
     pub(super) fn with_stale_note(&mut self, text: String) -> String {
         let fresh_launch =
             self.status == RunStatus::Starting && self.codec.as_ref().is_none_or(|c| !c.is_busy());
-        if text.trim_start().starts_with('/') || !(self.settled() || fresh_launch) {
+        if text.trim_start().starts_with('/') || !(self.ready_for_new_turn() || fresh_launch) {
             return text;
         }
         match self.stale_note.take() {

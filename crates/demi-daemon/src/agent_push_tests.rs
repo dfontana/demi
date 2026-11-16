@@ -29,25 +29,18 @@ fn actor(dir: &std::path::Path) -> Actor {
         ring: Arc::new(Mutex::new(Ring::default())),
         status: RunStatus::Idle,
         stopping: None,
-        answer_receipts: HashMap::new(),
+        receipts: Receipts::default(),
         want_stats: false,
         stats_at: None,
-        pending: VecDeque::new(),
         tick_for: None,
-        lease: None,
-        attach_replies: Vec::new(),
-        attach_closed: false,
+        attach: AttachState::default(),
         awaiting_input: false,
-        awaiting_hydrate: false,
         checking_idle: false,
         probe_state: false,
         idle_since: None,
         removed: false,
         want_diffstat: false,
         stale_note: None,
-        clearing: VecDeque::new(),
-        delivery_receipts: HashMap::new(),
-        pending_controls: HashMap::new(),
         commands: None,
     }
 }
@@ -122,3 +115,6 @@ async fn ntfy_handled_and_refused_prompts_do_not_strand_idle_notifications() {
 
 #[path = "agent_push_regressions.rs"]
 mod regressions;
+
+#[path = "agent_state_tests.rs"]
+mod state_tests;

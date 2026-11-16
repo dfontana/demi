@@ -191,7 +191,7 @@ impl Actor {
         };
         let lease_active = match self.d.reg.lease(&self.id) {
             Ok(lease) => {
-                self.lease.as_ref().is_some_and(Lease::active)
+                self.attach.lease.as_ref().is_some_and(Lease::active)
                     || lease.is_some_and(|lease| lease.active())
             }
             Err(error) => {
@@ -209,11 +209,11 @@ impl Actor {
                     return;
                 }
             };
-        let pending_receipt = !self.pending.is_empty()
+        let pending_receipt = !self.receipts.pending.is_empty()
             || self.awaiting_input
-            || !self.delivery_receipts.is_empty()
-            || !self.answer_receipts.is_empty()
-            || !self.pending_controls.is_empty();
+            || !self.receipts.delivery_receipts.is_empty()
+            || !self.receipts.answer_receipts.is_empty()
+            || !self.receipts.pending_controls.is_empty();
         if !auto_park_eligible(AutoParkState {
             role: rec.role,
             lifecycle: rec.lifecycle,

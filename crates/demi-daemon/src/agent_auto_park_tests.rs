@@ -105,25 +105,18 @@ impl World {
             ring: Arc::default(),
             status: RunStatus::Idle,
             stopping: None,
-            answer_receipts: HashMap::new(),
+            receipts: Receipts::default(),
             want_stats: false,
             stats_at: None,
-            pending: VecDeque::new(),
             tick_for: None,
-            lease: None,
-            attach_replies: vec![],
-            attach_closed: false,
+            attach: AttachState::default(),
             awaiting_input: false,
-            awaiting_hydrate: false,
             checking_idle: false,
             probe_state: false,
             idle_since: None,
             removed: false,
             want_diffstat: false,
             stale_note: None,
-            clearing: VecDeque::new(),
-            delivery_receipts: HashMap::new(),
-            pending_controls: HashMap::new(),
             commands: None,
         };
         Self {
@@ -328,14 +321,15 @@ async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle
         let mut w = World::new().await;
         match blocker {
             "input" => w.actor.awaiting_input = true,
-            "shim" => w.actor.pending.push_back(None),
+            "shim" => w.actor.receipts.pending.push_back(None),
             "delivery" => {
                 w.actor
+                    .receipts
                     .delivery_receipts
                     .insert("delivery".into(), oneshot::channel().0);
             }
             "answer" => {
-                w.actor.answer_receipts.insert(
+                w.actor.receipts.answer_receipts.insert(
                     "answer".into(),
                     AnswerReceipt {
                         request_id: RequestId("request".into()),
@@ -344,7 +338,7 @@ async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle
                 );
             }
             "control" => {
-                w.actor.pending_controls.insert(
+                w.actor.receipts.pending_controls.insert(
                     "control".into(),
                     PendingControl::Prompt {
                         reply: None,
@@ -365,7 +359,7 @@ async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle
             "cached-lease" | "stored-lease" => {
                 let lease = Lease::new(&w.actor.d.cfg, &w.actor.record().unwrap(), false).unwrap();
                 if blocker == "cached-lease" {
-                    w.actor.lease = Some(lease);
+                    w.actor.attach.lease = Some(lease);
                 } else {
                     w.actor.d.reg.save_lease(&w.actor.id, &lease).unwrap();
                 }

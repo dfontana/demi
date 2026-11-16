@@ -329,25 +329,18 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         ring: ring.clone(),
         status: RunStatus::Starting,
         stopping: None,
-        answer_receipts: HashMap::new(),
+        receipts: Receipts::default(),
         want_stats: false,
         stats_at: None,
-        pending: VecDeque::new(),
         tick_for: None,
-        lease: None,
-        attach_replies: Vec::new(),
-        attach_closed: false,
+        attach: AttachState::default(),
         awaiting_input: false,
-        awaiting_hydrate: false,
         checking_idle: false,
         probe_state: false,
         idle_since: None,
         removed: false,
         want_diffstat: false,
         stale_note: None,
-        clearing: VecDeque::new(),
-        delivery_receipts: HashMap::new(),
-        pending_controls: HashMap::new(),
         commands: None,
     };
     tokio::spawn(actor.run(rx, boot));
@@ -391,6 +384,53 @@ impl Stopping {
     }
 }
 
+/// In-memory callers waiting for shim or harness receipts. These have
+/// different completion boundaries: process exit, connection loss and control
+/// failure must not be collapsed into one blanket reset.
+#[derive(Default)]
+struct Receipts {
+    delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
+    /// A successful shim write is the answer receipt; persist the state only
+    /// when that correlated write is accepted.
+    answer_receipts: HashMap<String, AnswerReceipt>,
+    /// One entry per shim request awaiting its reply, in order: the native
+    /// id for an answer's write, so a refused write un-answers it.
+    pending: VecDeque<Option<String>>,
+    /// One entry per interrupt written, awaiting its cleared queue; `None`
+    /// for interrupts no client waits on (park, forced attach).
+    clearing: VecDeque<Clearing>,
+    /// RPC ids awaiting one of the control/prompt replies. Kept out of the
+    /// persisted event stream; after a daemon restart no caller is waiting.
+    pending_controls: HashMap<String, PendingControl>,
+}
+
+impl Receipts {
+    /// Reset process-owned waiters once the harness is gone. Shim reply tags
+    /// and controls stay live until their separate caller-owned cleanup phase
+    /// (a normal exit still writes AckExit after this reset).
+    fn reset(&mut self) {
+        self.delivery_receipts.clear();
+        for (_, receipt) in self.answer_receipts.drain() {
+            let _ = receipt
+                .reply
+                .send(Err("agent exited before answer receipt".into()));
+        }
+        for r in self.clearing.drain(..).filter_map(|c| c.reply) {
+            let _ = r.send(Ok(Vec::new()));
+        }
+    }
+}
+
+/// The lease and its in-memory handoff bookkeeping. The persisted lease and
+/// hydration wait survive process-receipt cleanup during the attach handoff.
+#[derive(Default)]
+struct AttachState {
+    lease: Option<Lease>,
+    attach_replies: Vec<oneshot::Sender<Result<AttachResult>>>,
+    attach_closed: bool,
+    awaiting_hydrate: bool,
+}
+
 struct Actor {
     notification_busy: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
@@ -398,7 +438,8 @@ struct Actor {
     // (Q46). Keep only notification intent until a run event/settlement, or a
     // handled/refused receipt; never change admission or public run status.
     notification_prompts: HashSet<String>,
-    delivery_receipts: HashMap<String, oneshot::Sender<Result<()>>>,
+    receipts: Receipts,
+    attach: AttachState,
     d: Arc<Daemon>,
     id: AgentId,
     /// The current (or last) launch number; 0 before the first.
@@ -414,22 +455,12 @@ struct Actor {
     ring: Arc<Mutex<Ring>>,
     status: RunStatus,
     stopping: Option<Stopping>,
-    /// A successful shim write is the answer receipt; persist the state only
-    /// when that correlated write is accepted.
-    answer_receipts: HashMap<String, AnswerReceipt>,
     want_stats: bool,
     /// When session stats were last requested (throttles turn-end refreshes).
     stats_at: Option<Instant>,
-    /// One entry per shim request awaiting its reply, in order: the native
-    /// id for an answer's write, so a refused write un-answers it.
-    pending: VecDeque<Option<String>>,
     /// The dialog deadline a `tick` was already requested for.
     tick_for: Option<Timestamp>,
-    lease: Option<Lease>,
-    attach_replies: Vec<oneshot::Sender<Result<AttachResult>>>,
-    attach_closed: bool,
     awaiting_input: bool,
-    awaiting_hydrate: bool,
     checking_idle: bool,
     /// Ask the restored harness for its model/thinking once replay catches up.
     probe_state: bool,
@@ -441,12 +472,6 @@ struct Actor {
     /// Demi's note for the agent after a stale update kept unsaved edits in
     /// a separate commit; prepended to the next plain prompt.
     stale_note: Option<String>,
-    /// One entry per interrupt written, awaiting its cleared queue; `None`
-    /// for interrupts no client waits on (park, forced attach).
-    clearing: VecDeque<Clearing>,
-    /// RPC ids awaiting one of the control/prompt replies. Kept out of the
-    /// persisted event stream; after a daemon restart no caller is waiting.
-    pending_controls: HashMap<String, PendingControl>,
     /// Refreshed from Pi while a launch is live; used to refuse extension
     /// commands which require Pi's own interactive screen.
     commands: Option<Vec<CommandInfo>>,
@@ -891,7 +916,7 @@ impl Actor {
         }
         // A lease still releasing after a restart keeps waiting for idle.
         if let Ok(lease) = self.d.reg.lease(&self.id) {
-            self.lease = lease;
+            self.attach.lease = lease;
         }
         let mut attach_tick = tokio::time::interval(ATTACH_POLL_INTERVAL);
         attach_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -926,12 +951,12 @@ impl Actor {
                 !caught_up
                     || !rx.is_empty()
                     || self.stopping.is_some()
-                    || !self.pending.is_empty()
+                    || !self.receipts.pending.is_empty()
                     || self.awaiting_input
-                    || self.awaiting_hydrate
-                    || !self.delivery_receipts.is_empty()
-                    || !self.answer_receipts.is_empty()
-                    || !self.pending_controls.is_empty()
+                    || self.attach.awaiting_hydrate
+                    || !self.receipts.delivery_receipts.is_empty()
+                    || !self.receipts.answer_receipts.is_empty()
+                    || !self.receipts.pending_controls.is_empty()
                     || !self.notification_prompts.is_empty()
                     || (self.codec.is_some() && self.conn.is_none())
                     || self.codec.as_ref().is_some_and(|codec| codec.is_busy()),
@@ -956,7 +981,7 @@ impl Actor {
                     self.req(ShimRequest::Tick, None).await;
                 }
                 () = sleep_until(stop_due) => self.stop_timeout().await,
-                _ = attach_tick.tick(), if caught_up && self.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
+                _ = attach_tick.tick(), if caught_up && self.attach.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
                 _ = auto_park_tick.tick(), if caught_up => self.auto_park_check(&rx).await,
             }
             if self.removed {
@@ -976,7 +1001,7 @@ impl Actor {
         };
         match c.request(request).await {
             Ok(()) => {
-                self.pending.push_back(tag);
+                self.receipts.pending.push_back(tag);
                 true
             }
             Err(e) => {
@@ -1018,11 +1043,17 @@ impl Actor {
         }
     }
 
+    /// Update local state before attempting persistence. Error handling and
+    /// row publication stay with each caller, in their original order.
+    fn set_run_status(&mut self, status: RunStatus) -> Result<()> {
+        self.status = status;
+        self.d.reg.set_status(&self.id, status)
+    }
+
     fn fail(&mut self, e: String) {
         eprintln!("demid: {}: {e}", self.id);
         // No harness runs, so no turn is starting (as after an exit).
-        self.status = RunStatus::Idle;
-        if let Err(e) = self.d.reg.set_status(&self.id, RunStatus::Idle) {
+        if let Err(e) = self.set_run_status(RunStatus::Idle) {
             eprintln!("demid: {}: {e}", self.id);
         }
         self.set_lifecycle(Lifecycle::Failed { message: e });
@@ -1044,9 +1075,11 @@ impl Actor {
         }
         // While a default attach waits, dialogs stay answerable and an
         // interrupt ends the wait early, like `force`.
-        let Some(c) = c.refuse_during_attach(self.lease.as_ref(), self.attach_closed, || {
-            self.d.cfg.harness.builtin_commands()
-        }) else {
+        let Some(c) = c.refuse_during_attach(
+            self.attach.lease.as_ref(),
+            self.attach.attach_closed,
+            || self.d.cfg.harness.builtin_commands(),
+        ) else {
             return;
         };
         match c {
@@ -1057,18 +1090,20 @@ impl Actor {
                 // Detach is NOT release; observe the interactive exit now
                 // rather than answering from the last watch tick.
                 let ours = self
+                    .attach
                     .lease
                     .as_ref()
                     .is_some_and(|l| l.status.lease_id == lease_id);
                 if ours
                     && self
+                        .attach
                         .lease
                         .as_ref()
                         .is_some_and(|l| l.status.state == LeaseState::Attached)
                 {
                     self.attach_poll().await;
                 }
-                let r = match &self.lease {
+                let r = match &self.attach.lease {
                     Some(l) if ours => Ok(l.status.clone()),
                     _ => Err("stale or unknown attach lease".into()),
                 };
@@ -1086,7 +1121,7 @@ impl Actor {
                 }
             }
             Cmd::Dequeue { reply } => match self.write_cmd(AgentCommand::Dequeue).await {
-                Ok(()) => self.clearing.push_back(Clearing {
+                Ok(()) => self.receipts.clearing.push_back(Clearing {
                     reply: Some(reply),
                     requeue: true,
                 }),
@@ -1124,7 +1159,8 @@ impl Actor {
                         .await;
                     match r {
                         Ok(()) => {
-                            self.answer_receipts
+                            self.receipts
+                                .answer_receipts
                                 .insert(native_id, AnswerReceipt { request_id, reply });
                         }
                         Err(e) => {

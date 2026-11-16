@@ -287,9 +287,7 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
     }
     if let Some(ids) = &p.ids {
         for id in ids {
-            if d.reg.agent(id)?.is_none() {
-                return Err(format!("unknown agent {id}"));
-            }
+            d.reg.require_agent(id)?;
         }
     }
     let registration = {
@@ -694,6 +692,78 @@ mod tests {
     use super::*;
     use crate::daemon::test_support::{daemon, record};
     use demi_protocol::{delivery::TurnStatus, ids::Timestamp};
+
+    #[tokio::test]
+    async fn required_agent_wait_validation_keeps_error_order_and_registration_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = daemon(temp.path());
+        let valid = record("valid".into());
+        let broken = record("broken".into());
+        for rec in [&valid, &broken] {
+            d.reg.insert_agent(rec).unwrap();
+        }
+        rusqlite::Connection::open(d.cfg.paths.db())
+            .unwrap()
+            .execute(
+                "UPDATE agents SET spec = 'not json' WHERE id = 'broken'",
+                [],
+            )
+            .unwrap();
+        let registry_error = d.reg.agent(&broken.id).unwrap_err();
+        let missing = AgentId("missing".into());
+        for (ids, ms, expected) in [
+            (
+                vec![missing.clone()],
+                MAX_WAIT_MS + 1,
+                format!("timeoutMs must be at most {MAX_WAIT_MS}"),
+            ),
+            (
+                vec![valid.id.clone(), missing.clone(), broken.id.clone()],
+                0,
+                "unknown agent missing".into(),
+            ),
+            (vec![broken.id.clone(), missing], 0, registry_error),
+        ] {
+            let result = wait(
+                d.clone(),
+                None,
+                WaitParams {
+                    ids: Some(ids),
+                    timeout_ms: Some(ms),
+                },
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("invalid wait must be refused");
+            };
+            assert_eq!(error, expected);
+            let state = d.deliveries.state.lock().unwrap();
+            assert_eq!(state.next, 0, "validation precedes registration");
+            assert!(state.waits.is_empty());
+            assert!(state.reserved.is_empty());
+        }
+        // Successful validation still registers and releases a zero-timeout wait.
+        for ids in [
+            Some(vec![valid.id.clone(), valid.id.clone()]),
+            Some(vec![]),
+            None,
+        ] {
+            let claim = wait(
+                d.clone(),
+                None,
+                WaitParams {
+                    ids,
+                    timeout_ms: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(claim.deliveries.is_empty());
+            assert!(!claim.owner_message);
+            assert!(d.deliveries.state.lock().unwrap().waits.is_empty());
+        }
+        assert_eq!(d.deliveries.state.lock().unwrap().next, 3);
+    }
 
     #[test]
     fn ancestry_walk_matches_parent_chain_policies_and_edges() {

@@ -2,7 +2,7 @@ use super::*;
 
 impl Actor {
     pub(super) fn save_attach(&self) -> Result<()> {
-        if let Some(l) = &self.lease {
+        if let Some(l) = &self.attach.lease {
             self.d.reg.save_lease(&self.id, l)?;
         }
         self.d.publish_row(&self.id);
@@ -16,18 +16,18 @@ impl Actor {
     ) {
         // A create may have completed after its client timed out or demid died.
         // Recover that exact lease/name instead of creating another TUI.
-        if let Some(l) = &self.lease
+        if let Some(l) = &self.attach.lease
             && l.status.state == LeaseState::Failed
             && self.conn.is_none()
             && attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true)
         {
-            if let Some(l) = &mut self.lease {
+            if let Some(l) = &mut self.attach.lease {
                 l.status.state = LeaseState::Attached;
             }
             let _ = self.save_attach();
             self.set_lifecycle(Lifecycle::Attached);
         }
-        if let Some(l) = &self.lease {
+        if let Some(l) = &self.attach.lease {
             if l.status.state == LeaseState::Attached {
                 let _ = reply.send(self.record().map(|r| l.result(&self.d.cfg, &r)));
                 return;
@@ -132,7 +132,7 @@ impl Actor {
             return;
         }
         // Intent is committed before interrupt, stdin close, or zmx spawn.
-        self.lease = match Lease::new(&self.d.cfg, &rec, force) {
+        self.attach.lease = match Lease::new(&self.d.cfg, &rec, force) {
             Ok(lease) => Some(lease),
             Err(e) => {
                 if reserved {
@@ -143,15 +143,15 @@ impl Actor {
             }
         };
         if let Err(e) = self.save_attach() {
-            self.lease = None;
+            self.attach.lease = None;
             if reserved {
                 self.set_lifecycle(rec.lifecycle);
             }
             let _ = reply.send(Err(e));
             return;
         }
-        self.attach_replies.push(reply);
-        self.attach_closed = false;
+        self.attach.attach_replies.push(reply);
+        self.attach.attach_closed = false;
         self.checking_idle = false;
         if force
             && self.conn.is_some()
@@ -169,8 +169,7 @@ impl Actor {
             && !self.awaiting_input
             && !self.codec.as_ref().is_some_and(|c| c.is_busy())
         {
-            self.status = RunStatus::Idle;
-            let _ = self.d.reg.set_status(&self.id, RunStatus::Idle);
+            let _ = self.set_run_status(RunStatus::Idle);
         }
     }
 
@@ -179,7 +178,7 @@ impl Actor {
             Ok(record) if record.role == Role::Worker => Lifecycle::Parked { auto: None },
             Ok(_) | Err(_) => Lifecycle::Stopped(StopReason::User),
         };
-        if let Some(l) = &mut self.lease {
+        if let Some(l) = &mut self.attach.lease {
             l.status.state = LeaseState::Failed;
             l.status.notice = Some(message.clone());
         }
@@ -191,13 +190,13 @@ impl Actor {
         } else {
             no_writer_lifecycle
         });
-        for r in self.attach_replies.drain(..) {
+        for r in self.attach.attach_replies.drain(..) {
             let _ = r.send(Err(message.clone()));
         }
     }
 
     pub(super) async fn attach_poll(&mut self) {
-        let Some(mut l) = self.lease.clone() else {
+        let Some(mut l) = self.attach.lease.clone() else {
             return;
         };
         match l.status.state {
@@ -205,10 +204,10 @@ impl Actor {
                 if self.conn.is_some() {
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
                         && !self.awaiting_input;
-                    if candidate && !self.attach_closed {
+                    if candidate && !self.attach.attach_closed {
                         let idle = self.codec.as_ref().map(|c| c.idle());
                         if idle == Some(Idle::Confirmed) {
-                            self.attach_closed = true;
+                            self.attach.attach_closed = true;
                             self.close_stdin().await;
                         } else if !self.checking_idle && idle != Some(Idle::AwaitingReceipts) {
                             self.checking_idle = true;
@@ -234,7 +233,7 @@ impl Actor {
                 // Claim the attached phase before external creation. Reconcile checks
                 // this exact unique name if demid dies anywhere inside zmx create.
                 l.status.state = LeaseState::Attached;
-                self.lease = Some(l.clone());
+                self.attach.lease = Some(l.clone());
                 if let Err(e) = self.save_attach() {
                     self.attach_failed(e);
                     return;
@@ -252,15 +251,15 @@ impl Actor {
                         }
                         Ok(true) => {
                             l.status.notice = Some(e);
-                            self.lease = Some(l.clone());
+                            self.attach.lease = Some(l.clone());
                             let _ = self.save_attach();
                         }
                         Err(probe) => {
                             // Unknown is NOT dead: retain lease; never start another writer.
                             l.status.notice = Some(format!("{e}; {probe}; lease retained"));
-                            self.lease = Some(l);
+                            self.attach.lease = Some(l);
                             let _ = self.save_attach();
-                            for r in self.attach_replies.drain(..) {
+                            for r in self.attach.attach_replies.drain(..) {
                                 let _ =
                                     r.send(Err("zmx state unknown; attach lease retained".into()));
                             }
@@ -268,7 +267,7 @@ impl Actor {
                         }
                     }
                 }
-                for r in self.attach_replies.drain(..) {
+                for r in self.attach.attach_replies.drain(..) {
                     let _ = r.send(Ok(l.result(&self.d.cfg, &rec)));
                 }
             }
@@ -281,7 +280,7 @@ impl Actor {
                     Err(e) => {
                         if l.status.notice.as_ref() != Some(&e) {
                             l.status.notice = Some(e);
-                            self.lease = Some(l);
+                            self.attach.lease = Some(l);
                             let _ = self.save_attach();
                         }
                         return;
@@ -297,7 +296,7 @@ impl Actor {
                 // switched sessions in Pi (DESIGN §8).
                 l.status.notice = (!l.exit.is_file())
                     .then(|| "the interactive harness left no exit receipt".to_owned());
-                self.lease = Some(l);
+                self.attach.lease = Some(l);
                 if let Err(e) = self.save_attach() {
                     self.attach_failed(e);
                     return;
@@ -313,7 +312,7 @@ impl Actor {
                 // A daemon restart during return never initiates work. The existing
                 // RPC shim (if any) is reconciled, otherwise leave the agent parked.
                 if self.conn.is_some() {
-                    if !self.awaiting_hydrate
+                    if !self.attach.awaiting_hydrate
                         && let Err(e) = self.hydrate().await
                     {
                         self.attach_failed(e);
@@ -333,17 +332,18 @@ impl Actor {
     pub(super) async fn attach_release(
         &mut self,
     ) -> std::result::Result<AttachStatus, AttachReleaseError> {
-        let Some(l) = self.lease.clone().filter(Lease::active) else {
+        let Some(l) = self.attach.lease.clone().filter(Lease::active) else {
             return Err(AttachReleaseError::NoActiveLease);
         };
         // A wait that has not closed stdin is only intent: cancelling it
         // leaves the RPC harness running under Demi, its turn untouched.
         if l.status.state == LeaseState::Releasing && self.conn.is_some() {
-            if self.attach_closed {
+            if self.attach.attach_closed {
                 return Err(AttachReleaseError::TooLate);
             }
             self.attach_failed("attach cancelled by the owner before the turn settled".into());
             return self
+                .attach
                 .lease
                 .as_ref()
                 .map(|l| l.status.clone())
@@ -363,13 +363,14 @@ impl Actor {
                 l.status.zmx_session
             )));
         }
-        self.awaiting_hydrate = false;
+        self.attach.awaiting_hydrate = false;
         let notice = match self.record() {
             Ok(record) if record.role == Role::Worker => "released by the owner; parked",
             Ok(_) | Err(_) => "released by the owner; director stopped",
         };
         self.attach_failed(notice.into());
-        self.lease
+        self.attach
+            .lease
             .as_ref()
             .map(|l| l.status.clone())
             .ok_or_else(|| AttachReleaseError::Other("lease lost".into()))
@@ -379,7 +380,7 @@ impl Actor {
     /// before the attach is read whole.
     pub(super) async fn hydrate(&mut self) -> Result<()> {
         let since = self.d.reg.lease(&self.id)?.and_then(|l| l.since);
-        self.awaiting_hydrate = true;
+        self.attach.awaiting_hydrate = true;
         self.write_cmd(AgentCommand::Hydrate { since }).await
     }
 }

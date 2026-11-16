@@ -79,7 +79,9 @@ impl Actor {
             self.notification_prompts.insert(request_id.clone());
             self.awaiting_input = true;
         }
-        self.pending_controls.insert(request_id.clone(), pending);
+        self.receipts
+            .pending_controls
+            .insert(request_id.clone(), pending);
         for line in encoded.lines {
             if !self
                 .req(ShimRequest::Write { line: Some(line) }, None)
@@ -87,7 +89,7 @@ impl Actor {
             {
                 let error = SHIM_CONNECTION_FAILED.to_owned();
                 self.notification_prompts.remove(&request_id);
-                if let Some(pending) = self.pending_controls.remove(&request_id) {
+                if let Some(pending) = self.receipts.pending_controls.remove(&request_id) {
                     fail_control(pending, error.clone());
                 }
                 return Err(error);
@@ -212,7 +214,7 @@ impl Actor {
         {
             self.d.publish_row(&self.id);
         }
-        let Some(pending) = self.pending_controls.remove(&request_id) else {
+        let Some(pending) = self.receipts.pending_controls.remove(&request_id) else {
             return;
         };
         let response = match result {
@@ -411,7 +413,7 @@ impl Actor {
     }
 
     pub(super) fn fail_controls(&mut self, error: &str) {
-        for (_, pending) in self.pending_controls.drain() {
+        for (_, pending) in self.receipts.pending_controls.drain() {
             fail_control(pending, error.to_owned());
         }
     }

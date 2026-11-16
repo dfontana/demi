@@ -1,3 +1,4 @@
+use super::launch::LaunchPrompts;
 use super::*;
 
 impl Actor {
@@ -9,7 +10,7 @@ impl Actor {
     ) -> Result<()> {
         match self.write_cmd(AgentCommand::Interrupt).await {
             Ok(()) => {
-                self.clearing.push_back(Clearing {
+                self.receipts.clearing.push_back(Clearing {
                     reply,
                     requeue: false,
                 });
@@ -38,7 +39,7 @@ impl Actor {
                 if !self.relaunch(None).await? {
                     return Err("parent relaunch queued for capacity".into());
                 }
-            } else if self.settled() {
+            } else if self.ready_for_new_turn() {
                 self.refresh_stale_workspace().await?;
             }
             let text = self.with_stale_note(text);
@@ -60,13 +61,13 @@ impl Actor {
         match ready {
             Ok((id, line)) => {
                 self.notification_prompts.insert(id.clone());
-                self.delivery_receipts.insert(id.clone(), reply);
+                self.receipts.delivery_receipts.insert(id.clone(), reply);
                 self.awaiting_input = true;
                 if !self
                     .req(ShimRequest::Write { line: Some(line) }, Some(id.clone()))
                     .await
                 {
-                    self.delivery_receipts.remove(&id);
+                    self.receipts.delivery_receipts.remove(&id);
                     self.notification_prompts.remove(&id);
                 }
             }
@@ -192,7 +193,7 @@ impl Actor {
                     origin,
                 };
                 let repo = self.d.writer_repo(&rec).await?;
-                let mut intent = match task {
+                let intent = match task {
                     Some(task) => LaunchIntent {
                         prepare: rec.workspace_id.is_none(),
                         prompt: Some(Prompt {
@@ -208,25 +209,15 @@ impl Actor {
                         followups: Vec::new(),
                     },
                 };
-                if !self.d.submit(&self.id, repo.as_deref(), &mut intent)? {
+                if !self
+                    .submit_launch(repo.as_deref(), intent, LaunchPrompts::RetainLast)
+                    .await?
+                {
                     return Ok(Disposition::Queued);
-                }
-                // Immediate sends retain their caller until Pi's receipt. A
-                // queued send is durable and runs through execute_launch later.
-                // Held messages merged ahead of this one (`merge_held`) are
-                // delivered by the launch; this send's own text came last.
-                if intent.followups.is_empty() {
-                    intent.prompt = None;
-                } else {
-                    intent.followups.pop();
-                }
-                if let Err(error) = self.execute_launch(intent).await {
-                    self.fail(error.clone());
-                    return Err(error);
                 }
                 disposition = Disposition::Relaunched;
             } else {
-                if self.settled() {
+                if self.ready_for_new_turn() {
                     // This send starts a new turn: never update mid-turn.
                     self.refresh_stale_workspace().await?;
                 }
@@ -357,14 +348,16 @@ impl Actor {
     }
 
     /// No turn is running or waiting to start: the next prompt starts one.
-    pub(super) fn settled(&self) -> bool {
+    /// Unlike post-record actions, this waits for pending prompts/input and
+    /// a non-busy driver, but permits an absent driver.
+    pub(super) fn ready_for_new_turn(&self) -> bool {
         self.status.is_settled()
             && !self.awaiting_input
             && self
                 .codec
                 .as_ref()
                 .is_none_or(|c| !c.has_open_requests() && !c.is_busy())
-            && !self.pending_controls.values().any(|p| {
+            && !self.receipts.pending_controls.values().any(|p| {
                 matches!(
                     p,
                     PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }
