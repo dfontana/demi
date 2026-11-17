@@ -8,6 +8,8 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 - **Transcript drag-to-copy** (integrated on local `main`, not included in the installed binary): left-drag highlights visible source cells and release copies automatically with a two-second **Copied!** toast. Logical source mapping preserves real newlines, Unicode, tabs and Markdown/table semantics without copying soft-wrap artifacts; existing arboard is retained for drag-copy, yanks and `/copy`. Independent review approved. Rust 1.96.1 offline/locked: 218 render/TUI tests plus scoped formatting and clippy passed; 40,960 Unicode/whitespace combinations and prior regressions passed across widths 1–80. No full-workspace build or real desktop/macOS clipboard test; owner terminal/clipboard acceptance remains.
 
+- **OSC 52 copy** (local `main`, not installed): copies also go to the terminal over OSC 52, so they reach the owner's clipboard over SSH and through zmx. arboard now has Wayland (`wayland-data-control`, pure Rust, so nothing new to link) and is used as a best-effort local copy. Owner checked that OSC 52 passes through zmx over SSH to kitty; the TUI build itself has not been tried live.
+
 - **Inter-agent mail rows** (working revision, not installed): received envelopes now share tool/thinking indentation and have no `›`; sent messages remain ordinary `send` tool rows. Focused render/TUI tests, fmt and scoped clippy pass offline on Rust 1.96.1. Next: independent review and owner visual acceptance.
 
 - **M1** passed the owner's Linux dogfood. **M2** (directors) is built and in daily use: the owner drives a director and its workers on Demi itself, and the director integrates worker changes into mainline on request. Formal M2 exit is the owner's call (Q45).

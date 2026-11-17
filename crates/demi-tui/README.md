@@ -90,7 +90,8 @@ it is attached`), or how many of a Resume all were refused and why.
   pane lists leader actions while the space prefix is pending. The footer shows
   `q quit` only while the agents pane is focused and never names the active pane.
 - `$EDITOR` is parsed as an argv command and run as a child while the terminal
-  is suspended. Clipboard yanks use `arboard`; failures are shown in the UI.
+  is suspended. Clipboard yanks are sent over OSC 52 and also set through `arboard`;
+  failures are shown only when both fail.
   Terminal state (raw mode, alternate screen, mouse capture, and kitty keyboard
   flags) is restored on normal exit, external-command returns, and panic paths.
 

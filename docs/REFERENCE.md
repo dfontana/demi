@@ -340,7 +340,7 @@ Local disposable-repository probe on Linux, jj 0.46.0 (2026-10-30; no harness/ne
 | Registry | rusqlite 0.40 (bundled) | |
 | Paths | etcetera 0.10, `base_strategy::Xdg` | `~/.config`, `~/.local/state` on both OSes. Not `dirs` (returns `~/Library` on macOS). |
 | Notifications | notify-rust 4.18 | zbus on Linux; `mac-notification-sys` on macOS compiles Objective-C in `build.rs` (needs Xcode CLT; can't be cross-checked from Linux) and borrows a bundle id from a detached CLI. |
-| Clipboard | arboard 3.7 | The TUI owns it; a Wayland clipboard from a headless demid is unreliable. |
+| Clipboard | arboard 3.7 (`wayland-data-control`, pure-Rust `wayland-backend`, no libwayland link) plus OSC 52 | The TUI owns it; a Wayland clipboard from a headless demid is unreliable. OSC 52 through zmx over SSH to kitty: owner-verified 2026-11-16 (manual `printf`). |
 | MCP server | rmcp 3.7 (official) | |
 | ACP | `agent-client-protocol-schema =1.12.0` (types only; default features off, `schemars`) | Demi's vocabulary, in `demi-protocol`. The `agent-client-protocol` 3.5.0 connection runtime is not used. |
 | Schema export | schemars → JSON Schema (`schema/`); TS types for `demi-bridge` are generated from it when the bridge returns (M2) | |
