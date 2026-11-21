@@ -26,7 +26,7 @@ mod stop;
 use control::PendingControl;
 pub use ring::Ring;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -256,9 +256,16 @@ pub struct Handle {
     pub ring: Arc<Mutex<Ring>>,
     notification_busy: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
+    delivery_hold: Arc<AtomicBool>,
 }
 
 impl Handle {
+    /// The live harness is mid-run or about to start one, so result and
+    /// request pushes wait and reach it later as one new turn (DESIGN §5 Push).
+    pub(crate) fn holds_deliveries(&self) -> bool {
+        self.delivery_hold.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn notification_busy(&self) -> bool {
         self.notification_busy.load(Ordering::Relaxed)
     }
@@ -280,6 +287,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         ring,
         notification_busy: actor.notification_busy.clone(),
         notification_restored: actor.notification_restored.clone(),
+        delivery_hold: actor.delivery_hold.clone(),
     };
     tokio::spawn(actor.run(rx, boot));
     handle
@@ -379,11 +387,9 @@ struct AttachState {
 
 struct Actor {
     notification_busy: Arc<AtomicBool>,
+    /// Published [`Actor::holds_deliveries`] for the delivery pump.
+    delivery_hold: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
-    // A started receipt may precede agent_start while the public row is Idle
-    // (Q46). Keep only notification intent until a run event/settlement, or a
-    // handled/refused receipt; never change admission or public run status.
-    notification_prompts: HashSet<String>,
     receipts: Receipts,
     attach: AttachState,
     d: Arc<Daemon>,
@@ -421,6 +427,9 @@ struct Actor {
     /// Refreshed from Pi while a launch is live; used to refuse extension
     /// commands which require Pi's own interactive screen.
     commands: Option<Vec<AgentCommand>>,
+    /// The excerpt of the owner's latest message in the current run; the
+    /// run's settlement takes it (`<agent-result prompted_by="owner">`).
+    owner_prompt: Option<String>,
 }
 
 /// Answer a caller who may not be waiting (a park the daemon started
@@ -436,8 +445,8 @@ impl Actor {
     fn new(d: Arc<Daemon>, id: AgentId, ring: Arc<Mutex<Ring>>) -> Self {
         Self {
             notification_busy: Arc::new(AtomicBool::new(true)),
+            delivery_hold: Arc::new(AtomicBool::new(true)),
             notification_restored: Arc::new(AtomicBool::new(false)),
-            notification_prompts: HashSet::new(),
             receipts: Receipts::default(),
             attach: AttachState::default(),
             d,
@@ -464,6 +473,7 @@ impl Actor {
             want_diffstat: false,
             stale_note: None,
             commands: None,
+            owner_prompt: None,
         }
     }
 }
@@ -535,22 +545,28 @@ impl Actor {
                 .and_then(|c| c.next_deadline())
                 .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
-            // Push must not confuse the prompt receipt -> agent_start gap
-            // (or a queued command) with an idle director/tree.
+            // Push must not confuse a prompt awaiting its receipt (or a
+            // queued command) with an idle director/tree.
             self.notification_busy.store(
                 self.busy_for_notifications(!rx.is_empty()),
+                Ordering::Relaxed,
+            );
+            self.delivery_hold.store(
+                self.holds_deliveries(caught_up, !rx.is_empty()),
                 Ordering::Relaxed,
             );
             tokio::select! {
                 cmd = rx.recv(), if caught_up => match cmd {
                     Some(c) => {
                         self.notification_busy.store(true, Ordering::Relaxed);
+                        self.delivery_hold.store(true, Ordering::Relaxed);
                         self.command(c).await;
                     },
                     None => break,
                 },
                 msg = next_msg(&mut self.conn) => {
                     self.notification_busy.store(true, Ordering::Relaxed);
+                    self.delivery_hold.store(true, Ordering::Relaxed);
                     self.shim_msg(msg).await;
                 },
                 () = sleep_until(deadline.map(instant_of)) => {

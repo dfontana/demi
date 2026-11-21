@@ -3,6 +3,9 @@
 //! rebuildable metadata. An unknown schema version is renamed aside, never
 //! migrated and never deleted.
 
+mod boards;
+pub(crate) use boards::BoardError;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -422,6 +425,11 @@ impl Registry {
         )
         .map_err(ctx("pragmas"))?;
         conn.execute_batch(DDL).map_err(ctx("schema"))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(ctx("board schema transaction"))?;
+        tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
+        tx.commit().map_err(ctx("board schema commit"))?;
         Ok(conn)
     }
 
@@ -468,6 +476,7 @@ impl Registry {
         seq: u64,
         at: Timestamp,
         s: demi_adapters::driver::Settlement,
+        owner_prompt: Option<String>,
     ) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
@@ -481,7 +490,7 @@ impl Registry {
             }
             let result = AgentResult {
                 id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
-                text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), settled_at: at,
+                text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), owner_prompt, settled_at: at,
             };
             tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![format!("{}/{launch}/{seq}", a.id), a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text, DeliveryState::Pending])?;
@@ -515,6 +524,7 @@ impl Registry {
                     truncated: a.truncated,
                     error: a.error,
                     usage: a.usage,
+                    owner_prompt: a.owner_prompt,
                     settled_at: a.settled_at,
                 })
             })?
@@ -1268,6 +1278,8 @@ impl Registry {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
             tx.execute("DELETE FROM deliveries WHERE worker_id = ?1", [&id.0])?;
+            tx.execute("DELETE FROM board_posts WHERE parent_id = ?1", [&id.0])?;
+            tx.execute("DELETE FROM board_threads WHERE parent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
             tx.commit()
         })

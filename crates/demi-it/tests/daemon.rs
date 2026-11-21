@@ -706,7 +706,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -729,7 +729,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -903,7 +903,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
                 ("--thinking", "high"),
                 (
                     "--tools",
-                    "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer",
+                    "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post",
                 ),
             ] {
                 assert!(
@@ -1997,12 +1997,7 @@ fn park_then_send_relaunches_on_the_same_session() {
         c.ok("agents.send", json!({"id": id, "text": "two"})),
         "relaunched"
     );
-    // A send returns at Pi's receipt, before its turn starts; the row is
-    // still idle until then. Wait for the reply, not an idle row.
-    assert!(wait(|| {
-        c.messages(&id)
-            .contains(&("agent_message_chunk".into(), "ok: two".into()))
-    }));
+    // The send returns with the row running: idle means its turn settled.
     c.idle(&id);
     let msgs = c.messages(&id);
     for want in ["ok: one", "ok: two"] {
@@ -2423,6 +2418,45 @@ fn replay_after_deadlines_reproduces_the_live_events() {
     }
 }
 
+/// A send returns at Pi's `started` receipt with the row already running,
+/// both to a live idle agent and through a relaunch, so `ls`, the TUI and an
+/// idle wait never see the pre-send idle row. The fake holds `agent_start`
+/// back, so only the receipt can have set the status.
+#[test]
+fn a_send_reports_running_at_its_receipt_and_an_early_interrupt_settles_it() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), "one");
+    c.idle(&id);
+    let gated = fake(json!({"reply": "late", "start_delay_ms": 600_000}));
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": gated})),
+        "sent"
+    );
+    assert_eq!(c.row(&id)["status"], "thinking");
+    // An interrupt before agent_start: Pi still starts and settles the run.
+    c.ok("agents.interrupt", json!({"id": id}));
+    c.idle(&id);
+    assert!(
+        !c.messages(&id).iter().any(|(_, text)| text == "late"),
+        "the interrupted run never replied"
+    );
+
+    c.ok("agents.stop", json!({"id": id, "mode": "park"}));
+    c.until(&id, "parked", |r| r["lifecycle"]["state"] == "parked");
+    assert!(wait(|| !w.runtime().join(format!("s/{id}.sock")).exists()));
+    assert_eq!(
+        c.ok("agents.send", json!({"id": id, "text": gated})),
+        "relaunched"
+    );
+    let row = c.row(&id);
+    assert_eq!(
+        (&row["lifecycle"]["state"], &row["status"]),
+        (&json!("running"), &json!("thinking"))
+    );
+}
+
 /// Review finding 3: a launch that fails doesn't block the next one.
 #[test]
 fn a_failed_relaunch_does_not_block_the_next() {
@@ -2708,20 +2742,16 @@ fn a_harness_killed_mid_turn_is_interrupted_with_its_reason_and_send_resumes_it(
         c.ok("agents.send", json!({"id": id, "text": "carry on"})),
         "relaunched"
     );
-    // Prompt acceptance can precede agent_start and the streamed reply; a
-    // freshly relaunched process can still report its initial idle status.
-    // Observe this send's reply before checking that its turn has settled.
+    // The send returns with the row running: idle means its turn settled.
+    c.idle(&id);
     let prefix = concat!(
         "ok: Demi: your previous turn was interrupted (",
         "its process ended: killed by SIGKILL",
     );
-    let resumed = wait(|| {
-        c.messages(&id).iter().any(|(kind, text)| {
-            kind == "agent_message_chunk" && text.starts_with(prefix) && text.ends_with("carry on")
-        })
+    let resumed = c.messages(&id).iter().any(|(kind, text)| {
+        kind == "agent_message_chunk" && text.starts_with(prefix) && text.ends_with("carry on")
     });
     assert!(resumed, "{:?}", c.messages(&id));
-    c.idle(&id);
 
     // A crash at idle is interrupted too, but nothing was cut off: resume
     // sends no resume message.

@@ -2,7 +2,7 @@
 // module. Do not edit; regenerate with
 // `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.
 
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 /** Wait default and ceiling, in milliseconds. */
 export const MAX_WAIT_MS = 120000;
 /** Result display cap, in UTF-8 bytes (not characters). */
@@ -1233,7 +1233,9 @@ export interface DeliveriesClaim {
 /**
  * One settled worker turn on its way to the worker's parent (a `deliveries`
  * row). Rendered to the parent as
- * `<agent-result id="<workerName>" status turn="t<turn>">text</agent-result>`.
+ * `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
+ * plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
+ * then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
  * Delivery is at least once: a parent can see the same `id` and `turn` twice.
  */
 export interface Delivery {
@@ -1253,6 +1255,12 @@ export interface Delivery {
   /** The harness's error message for an `error` or `rate_limited` turn. */
   error?: string | null;
   usage?: UsageSnapshot | null;
+  /**
+   * The owner (a human client) prompted or steered this turn: an excerpt
+   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+   * turn only agents and Demi prompted, or one typed inside an attached Pi.
+   */
+  ownerPrompt?: string | null;
   settledAt: Timestamp;
 }
 
@@ -1456,6 +1464,12 @@ export interface AgentResult {
   usage?: UsageSnapshot | null;
   /** The harness session holding the full transcript. */
   session?: SessionRef | null;
+  /**
+   * The owner (a human client) prompted or steered this turn: an excerpt
+   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+   * turn only agents and Demi prompted, or one typed inside an attached Pi.
+   */
+  ownerPrompt?: string | null;
   settledAt: Timestamp;
 }
 
@@ -1520,7 +1534,12 @@ export type RemoveWorkspace =
    * any other agent uses it, parked or ended ones included (they could
    * be resumed there). The owner checks/merges changes first.
    */
-  | "forget";
+  | "forget"
+  /**
+   * `Forget` under the same checks, but the directory and its cache stay
+   * (the TUI's forget-and-keep choice).
+   */
+  | "forget_keep_dir";
 
 export interface RemoveResult {
   workspaceId?: WorkspaceId | null;
@@ -1661,6 +1680,120 @@ export interface DeliveryAckParams {
   ids: DeliveryId[];
 }
 
+/** `boards.threads`: a creation-ordered thread list for one parent node. */
+export interface BoardThreadsParams {
+  parentId: AgentId;
+  /** Opaque continuation cursor bound to this method and parent. */
+  after?: string | null;
+  /** Defaults to 20; valid values are 1 through 50. */
+  limit?: number | null;
+}
+
+/**
+ * A keyset-paged result. `next` is present as a key whose value is null when
+ * there is no following page.
+ */
+export interface BoardPage {
+  items: BoardThreadSummary[];
+  next?: string | null;
+}
+
+/** Summary of a thread, ordered by immutable creation order in list results. */
+export interface BoardThreadSummary {
+  parentId: AgentId;
+  threadId: ThreadId;
+  topic: BoardTopic;
+  title: string;
+  createdAt: Timestamp;
+  /** Last post time. */
+  updatedAt: Timestamp;
+  replyCount: number;
+}
+
+/** A board-local thread ID (an opaque ULID). */
+export type ThreadId = string;
+
+/** A thread's root topic. */
+export type BoardTopic =
+  | "contract"
+  | "question"
+  | "handoff";
+
+/** `boards.thread`: one thread and its separately paged replies. */
+export interface BoardThreadParams {
+  parentId: AgentId;
+  threadId: ThreadId;
+  after?: string | null;
+  limit?: number | null;
+}
+
+/** The thread detail pins its root separately; replies never repeat it. */
+export interface BoardThreadPage {
+  thread: BoardThreadSummary;
+  root: BoardPost;
+  replies: BoardPage2;
+}
+
+/** An immutable post with author and mention snapshots. */
+export interface BoardPost {
+  postId: PostId;
+  author: BoardAgent;
+  body: string;
+  mentions: BoardAgent[];
+  createdAt: Timestamp;
+}
+
+/** A board-local post ID (an opaque ULID). */
+export type PostId = string;
+
+/** A current agent identity or an immutable display-name snapshot. */
+export interface BoardAgent {
+  id: AgentId;
+  name: string;
+}
+
+/**
+ * A keyset-paged result. `next` is present as a key whose value is null when
+ * there is no following page.
+ */
+export interface BoardPage2 {
+  items: BoardPost[];
+  next?: string | null;
+}
+
+/** `boards.post`: no actor/author override; it is bound to the connection. */
+export interface BoardPostParams {
+  parentId: AgentId;
+  clientKey: string;
+  draft: BoardDraft;
+}
+
+/**
+ * A new root post or a flat reply. The author is derived from the RPC
+ * connection and cannot be supplied in a draft.
+ */
+export type BoardDraft =
+  | {
+    topic: BoardTopic;
+    title: string;
+    body: string;
+    mentionIds?: AgentId[];
+    kind: "root";
+  }
+  | {
+    threadId: ThreadId;
+    body: string;
+    mentionIds?: AgentId[];
+    kind: "reply";
+  };
+
+/** Receipt returned after a post has committed. */
+export interface BoardPostReceipt {
+  parentId: AgentId;
+  threadId: ThreadId;
+  postId: PostId;
+}
+
 /** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */
 export const method = {
   HELLO: "hello",
@@ -1677,6 +1810,9 @@ export const method = {
   REQUESTS_RESPOND: "requests.respond",
   REQUESTS_ACK: "requests.ack",
   DELIVERIES_ACK: "deliveries.ack",
+  BOARDS_THREADS: "boards.threads",
+  BOARDS_THREAD: "boards.thread",
+  BOARDS_POST: "boards.post",
 } as const;
 
 /** Shared tolerant-reader types; result fields are not serialization-exact. */
@@ -1695,6 +1831,9 @@ export interface Methods {
   "requests.respond": { params: RespondParams; result: Empty };
   "requests.ack": { params: RequestsAckParams; result: Empty };
   "deliveries.ack": { params: DeliveryAckParams; result: Empty };
+  "boards.threads": { params: BoardThreadsParams; result: BoardPage };
+  "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
+  "boards.post": { params: BoardPostParams; result: BoardPostReceipt };
 }
 
 export type Method = keyof Methods;

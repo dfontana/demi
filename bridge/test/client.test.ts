@@ -110,7 +110,7 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
           send(socket, {
             jsonrpc: "2.0",
             id: request.id,
-            result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
+            result: { daemonVersion: "test", protocolVersion: 6, capabilities: [] },
           });
           // Future methods and malformed known envelopes must not reach listeners.
           send(socket, { method: "future.push", params: {} });
@@ -169,7 +169,7 @@ test("lazy hello, RPC calls, notifications, reconnect, and Pi lifecycle are cont
       jsonrpc: "2.0",
       id: hellos[0].id,
       method: "hello",
-      params: { client: "bridge", protocolVersion: 5, agentId: "agent-7" },
+      params: { client: "bridge", protocolVersion: 6, agentId: "agent-7" },
     });
     assert.deepEqual(await notification, {
       method: "deliveries.claim",
@@ -220,7 +220,7 @@ test("hello refusals reject waiting calls and disconnected in-flight calls are n
             send(socket, {
               jsonrpc: "2.0",
               id: request.id,
-              result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
+              result: { daemonVersion: "test", protocolVersion: 6, capabilities: [] },
             });
           }
         } else if (request.method) {
@@ -285,7 +285,7 @@ test("RPC reply errors preserve details and create fresh errors for ordinary and
           send(socket, {
             jsonrpc: "2.0",
             id: request.id,
-            result: { daemonVersion: "test", protocolVersion: 5, capabilities: [] },
+            result: { daemonVersion: "test", protocolVersion: 6, capabilities: [] },
           });
         } else if (request.method) {
           methods.push(request.method);

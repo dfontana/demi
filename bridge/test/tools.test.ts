@@ -261,7 +261,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
         if (request.method === "hello") {
           identity = String(params.agentId);
           connections.add(socket);
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 6 } });
         } else if (request.method === "agents.spawn") {
           const parent = identity ? agents.get(identity) : undefined;
           const depth = parent ? parent.depth + 1 : 1;
@@ -354,7 +354,7 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     }, () => {}, fakeTypebox()),
   ]);
   assert.ok(extensionClients.every(Boolean));
-  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "dispatch", "inbox", "remove", "result", "send", "stop", "wait"]);
+  assert.deepEqual([...directors.tools.keys()].sort(), ["agents", "answer", "board_post", "board_read", "dispatch", "inbox", "remove", "result", "send", "stop", "wait"]);
   directors.emit("session_start");
   children.emit("session_start");
   grandchildren.emit("session_start");
@@ -498,7 +498,7 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
         if (request.method === "hello") {
           hellos.push({ kind: params.client, agentId: params.agentId });
           if (params.client === "bridge") bridgeSocket = socket;
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 6 } });
         } else if (request.method === "agents.wait") {
           // Never reply: only the abort can end this call.
           const entry = { socket, params, closed: false };
@@ -583,7 +583,7 @@ test("native wait retries across a daemon restart within its timeout and reports
         input = input.slice(newline + 1);
         const params = request.params ?? {};
         if (request.method === "hello") {
-          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 5 } });
+          send(socket, { id: request.id, result: { daemonVersion: "test", protocolVersion: 6 } });
         } else if (request.method === "agents.wait") {
           waits.push(params);
           if (refuse) {

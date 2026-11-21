@@ -150,6 +150,33 @@
       "result": {
         "$ref": "#/$defs/Empty"
       }
+    },
+    "boards.threads": {
+      "constant": "BOARDS_THREADS",
+      "params": {
+        "$ref": "#/$defs/BoardThreadsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BoardPage"
+      }
+    },
+    "boards.thread": {
+      "constant": "BOARDS_THREAD",
+      "params": {
+        "$ref": "#/$defs/BoardThreadParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BoardThreadPage"
+      }
+    },
+    "boards.post": {
+      "constant": "BOARDS_POST",
+      "params": {
+        "$ref": "#/$defs/BoardPostParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BoardPostReceipt"
+      }
     }
   },
   "$defs": {
@@ -2737,7 +2764,7 @@
       ]
     },
     "Delivery": {
-      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerName>\" status turn=\"t<turn>\">text</agent-result>`.\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
       "type": "object",
       "properties": {
         "id": {
@@ -2790,6 +2817,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "ownerPrompt": {
+          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "settledAt": {
@@ -3435,6 +3469,13 @@
             }
           ]
         },
+        "ownerPrompt": {
+          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "settledAt": {
           "$ref": "#/$defs/Timestamp"
         }
@@ -3614,6 +3655,11 @@
           "description": "Explicitly forget and delete the Demi-owned workspace. Refused while\nany other agent uses it, parked or ended ones included (they could\nbe resumed there). The owner checks/merges changes first.",
           "type": "string",
           "const": "forget"
+        },
+        {
+          "description": "`Forget` under the same checks, but the directory and its cache stay\n(the TUI's forget-and-keep choice).",
+          "type": "string",
+          "const": "forget_keep_dir"
         }
       ]
     },
@@ -4024,6 +4070,337 @@
       },
       "required": [
         "ids"
+      ]
+    },
+    "BoardThreadsParams": {
+      "description": "`boards.threads`: a creation-ordered thread list for one parent node.",
+      "type": "object",
+      "properties": {
+        "parentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "after": {
+          "description": "Opaque continuation cursor bound to this method and parent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Defaults to 20; valid values are 1 through 50.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 50
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parentId"
+      ]
+    },
+    "BoardPage": {
+      "description": "A keyset-paged result. `next` is present as a key whose value is null when\nthere is no following page.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardThreadSummary"
+          }
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "BoardThreadSummary": {
+      "description": "Summary of a thread, ordered by immutable creation order in list results.",
+      "type": "object",
+      "properties": {
+        "parentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "topic": {
+          "$ref": "#/$defs/BoardTopic"
+        },
+        "title": {
+          "type": "string"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "description": "Last post time.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "replyCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "parentId",
+        "threadId",
+        "topic",
+        "title",
+        "createdAt",
+        "updatedAt",
+        "replyCount"
+      ]
+    },
+    "ThreadId": {
+      "description": "A board-local thread ID (an opaque ULID).",
+      "type": "string"
+    },
+    "BoardTopic": {
+      "description": "A thread's root topic.",
+      "type": "string",
+      "enum": [
+        "contract",
+        "question",
+        "handoff"
+      ]
+    },
+    "BoardThreadParams": {
+      "description": "`boards.thread`: one thread and its separately paged replies.",
+      "type": "object",
+      "properties": {
+        "parentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 50
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parentId",
+        "threadId"
+      ]
+    },
+    "BoardThreadPage": {
+      "description": "The thread detail pins its root separately; replies never repeat it.",
+      "type": "object",
+      "properties": {
+        "thread": {
+          "$ref": "#/$defs/BoardThreadSummary"
+        },
+        "root": {
+          "$ref": "#/$defs/BoardPost"
+        },
+        "replies": {
+          "$ref": "#/$defs/BoardPage2"
+        }
+      },
+      "required": [
+        "thread",
+        "root",
+        "replies"
+      ]
+    },
+    "BoardPost": {
+      "description": "An immutable post with author and mention snapshots.",
+      "type": "object",
+      "properties": {
+        "postId": {
+          "$ref": "#/$defs/PostId"
+        },
+        "author": {
+          "$ref": "#/$defs/BoardAgent"
+        },
+        "body": {
+          "type": "string"
+        },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardAgent"
+          }
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "postId",
+        "author",
+        "body",
+        "mentions",
+        "createdAt"
+      ]
+    },
+    "PostId": {
+      "description": "A board-local post ID (an opaque ULID).",
+      "type": "string"
+    },
+    "BoardAgent": {
+      "description": "A current agent identity or an immutable display-name snapshot.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "BoardPage2": {
+      "description": "A keyset-paged result. `next` is present as a key whose value is null when\nthere is no following page.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoardPost"
+          }
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "BoardPostParams": {
+      "description": "`boards.post`: no actor/author override; it is bound to the connection.",
+      "type": "object",
+      "properties": {
+        "parentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "clientKey": {
+          "type": "string"
+        },
+        "draft": {
+          "$ref": "#/$defs/BoardDraft"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parentId",
+        "clientKey",
+        "draft"
+      ]
+    },
+    "BoardDraft": {
+      "description": "A new root post or a flat reply. The author is derived from the RPC\nconnection and cannot be supplied in a draft.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "topic": {
+              "$ref": "#/$defs/BoardTopic"
+            },
+            "title": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "mentionIds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AgentId"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "root"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "topic",
+            "title",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "threadId": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "body": {
+              "type": "string"
+            },
+            "mentionIds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AgentId"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "reply"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "threadId",
+            "body"
+          ]
+        }
+      ]
+    },
+    "BoardPostReceipt": {
+      "description": "Receipt returned after a post has committed.",
+      "type": "object",
+      "properties": {
+        "parentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "postId": {
+          "$ref": "#/$defs/PostId"
+        }
+      },
+      "required": [
+        "parentId",
+        "threadId",
+        "postId"
       ]
     }
   }

@@ -1,0 +1,108 @@
+[
+  {
+    "name": "nothing",
+    "deliveries": [],
+    "requests": [],
+    "expected": ""
+  },
+  {
+    "name": "requests alone",
+    "deliveries": [],
+    "requests": [
+      {
+        "request": {
+          "id": "R2",
+          "agentId": "A2",
+          "createdAt": 2,
+          "nativeId": "p-1",
+          "body": {
+            "kind": "permission",
+            "request": {
+              "sessionId": "s2",
+              "toolCall": {
+                "toolCallId": "t1",
+                "title": "rm -rf build"
+              },
+              "options": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "deny",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        "agentName": "perm"
+      }
+    ],
+    "expected": "<agent-request id=\"R2\" agent=\"perm\">\n{\n  \"kind\": \"permission\",\n  \"request\": {\n    \"sessionId\": \"s2\",\n    \"toolCall\": {\n      \"toolCallId\": \"t1\",\n      \"title\": \"rm -rf build\"\n    },\n    \"options\": [\n      {\n        \"optionId\": \"allow\",\n        \"name\": \"Allow\",\n        \"kind\": \"allow_once\"\n      },\n      {\n        \"optionId\": \"deny\",\n        \"name\": \"Deny\",\n        \"kind\": \"reject_once\"\n      }\n    ]\n  }\n}\nanswer with: answer {\"request_id\":\"R2\",\"option_id\":\"<one of: allow, deny>\"} or {\"request_id\":\"R2\",\"action\":\"cancel\"}\n</agent-request>"
+  },
+  {
+    "name": "results come first, then requests, joined by one newline",
+    "deliveries": [
+      {
+        "id": "D1",
+        "workerId": "W1",
+        "workerName": "one",
+        "parentId": "P1",
+        "turn": 1,
+        "status": "done",
+        "text": "first",
+        "truncated": false,
+        "settledAt": 1
+      },
+      {
+        "id": "D2",
+        "workerId": "W2",
+        "workerName": "two",
+        "parentId": "P1",
+        "turn": 3,
+        "status": "done",
+        "text": "second",
+        "truncated": false,
+        "ownerPrompt": "why?",
+        "settledAt": 2
+      }
+    ],
+    "requests": [
+      {
+        "request": {
+          "id": "R2",
+          "agentId": "A2",
+          "createdAt": 2,
+          "nativeId": "p-1",
+          "body": {
+            "kind": "permission",
+            "request": {
+              "sessionId": "s2",
+              "toolCall": {
+                "toolCallId": "t1",
+                "title": "rm -rf build"
+              },
+              "options": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "deny",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            }
+          }
+        },
+        "agentName": "perm"
+      }
+    ],
+    "expected": "<agent-result id=\"W1\" name=\"one\" turn=\"1\" status=\"done\">\nfirst\n</agent-result>\n<agent-result id=\"W2\" name=\"two\" turn=\"3\" status=\"done\" prompted_by=\"owner\" prompt=\"why?\">\nsecond\n</agent-result>\n<agent-request id=\"R2\" agent=\"perm\">\n{\n  \"kind\": \"permission\",\n  \"request\": {\n    \"sessionId\": \"s2\",\n    \"toolCall\": {\n      \"toolCallId\": \"t1\",\n      \"title\": \"rm -rf build\"\n    },\n    \"options\": [\n      {\n        \"optionId\": \"allow\",\n        \"name\": \"Allow\",\n        \"kind\": \"allow_once\"\n      },\n      {\n        \"optionId\": \"deny\",\n        \"name\": \"Deny\",\n        \"kind\": \"reject_once\"\n      }\n    ]\n  }\n}\nanswer with: answer {\"request_id\":\"R2\",\"option_id\":\"<one of: allow, deny>\"} or {\"request_id\":\"R2\",\"action\":\"cancel\"}\n</agent-request>"
+  }
+]

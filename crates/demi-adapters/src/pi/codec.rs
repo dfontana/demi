@@ -133,7 +133,11 @@ pub struct PiCodec {
     dialogs: BTreeMap<String, Dialog>,
     status: Option<(RunStatus, Option<String>)>,
     running: bool,
-    /// The outer agent_start -> agent_settled run, distinct from manual
+    /// Pi's `started` receipt arrived and its `agent_start` has not: the run
+    /// exists (Pi emits `agent_settled` for it even if aborted first).
+    starting: bool,
+    /// The outer run, from its `started` receipt (or `agent_start`) to
+    /// `agent_settled`, distinct from manual
     /// compaction and transient get_state/retry liveness samples.
     run_open: bool,
     run_generation: u64,
@@ -233,6 +237,7 @@ impl PiCodec {
             dialogs: BTreeMap::new(),
             status: None,
             running: false,
+            starting: false,
             run_open: false,
             run_generation: 0,
             pending_prompts: HashSet::new(),
@@ -271,14 +276,14 @@ impl PiCodec {
         })
     }
 
-    /// Includes work written to stdin whose agent_start has not arrived yet.
-    /// The driver must not close stdin for a waiting attach in this gap.
     pub(crate) fn run_generation(&self) -> u64 {
         self.run_generation
     }
 
+    /// Includes work written to stdin whose agent_start has not arrived yet.
+    /// The driver must not close stdin for a waiting attach in this gap.
     pub fn is_busy(&self) -> bool {
-        self.running || !self.pending_prompts.is_empty()
+        self.running || self.starting || !self.pending_prompts.is_empty()
     }
 
     /// Prompts written whose correlated receipt has not arrived. A get_state
@@ -360,6 +365,7 @@ impl PiCodec {
             self.close_dialog(&native, CloseOutcome::Expired, &mut out);
         }
         self.running = false;
+        self.starting = false;
         self.pending_prompts.clear();
         self.idle_checks.clear();
         self.idle_confirmed = false;
@@ -512,10 +518,7 @@ impl PiCodec {
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
-                if !self.run_open {
-                    self.run_generation = self.run_generation.wrapping_add(1);
-                    self.run_open = true;
-                }
+                self.open_run();
                 self.idle_confirmed = false;
                 self.idle_checks.clear();
                 if !self.running {
@@ -523,6 +526,7 @@ impl PiCodec {
                     self.turn_usage = None;
                 }
                 self.running = true;
+                self.starting = false;
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_settled" => self.agent_settled(r, at, out),
@@ -578,8 +582,12 @@ impl PiCodec {
             }
             "extension_ui_request" => self.ui_request(r, at, out),
             "response" => {
+                let was_starting = self.starting;
                 let cleared = self.response_bookkeeping(r, out);
                 self.response(r, at, out);
+                if self.starting && !was_starting {
+                    self.set_status(out, RunStatus::Thinking, None);
+                }
                 if let Some(cleared) = cleared {
                     out.push(Decoded::QueueCleared(cleared));
                 }
@@ -601,10 +609,19 @@ impl PiCodec {
         }
     }
 
+    /// Starts the outer run once, at its `started` receipt or `agent_start`.
+    fn open_run(&mut self) {
+        if !self.run_open {
+            self.run_generation = self.run_generation.wrapping_add(1);
+            self.run_open = true;
+        }
+    }
+
     fn agent_settled(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
         self.run_open = false;
         self.idle_confirmed = false;
         self.running = false;
+        self.starting = false;
         self.idle_checks.clear();
         // Queued messages survive a settled/aborted run. A transformed
         // started prompt cannot safely be matched in a later run.
@@ -685,6 +702,7 @@ impl PiCodec {
                 && r["data"]["pendingMessageCount"].as_u64().unwrap_or(0) == 0;
             if self.idle_confirmed {
                 self.running = false;
+                self.starting = false;
             }
         }
         if r["command"] == wire::PROMPT
@@ -696,6 +714,12 @@ impl PiCodec {
             // resolve preflight. Neither proves the whole session idle.
             self.idle_confirmed = false;
             self.idle_checks.clear();
+            // `started` means the run exists: report it now rather than at
+            // `agent_start`, which follows once Pi's request is under way.
+            if r["success"] == true && r["data"]["disposition"] == "started" && !self.running {
+                self.starting = true;
+                self.open_run();
+            }
         }
         if r["command"] == wire::PROMPT {
             if r["success"] == false || r["data"]["disposition"] == "handled" {

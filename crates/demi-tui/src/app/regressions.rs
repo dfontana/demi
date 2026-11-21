@@ -373,13 +373,19 @@ fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
 }
 
 #[test]
-fn terminal_dispatch_leader_key_is_unbound() {
+fn space_d_is_removal_not_the_retired_terminal_dispatch() {
     let mut app = app();
     app.key(key(' '));
     let action = app.key(key('d'));
 
-    assert_eq!(app.status, "Unknown leader key");
+    // agent-a is running, so removal is refused before any dialog.
+    assert!(
+        app.status.starts_with("Remove agent-a refused"),
+        "{}",
+        app.status
+    );
     assert!(action.is_none());
+    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -503,12 +509,74 @@ fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows(
 fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
     let mut app = app();
     app.agents[0].status = RunStatus::Thinking;
-    app.set_status("Message accepted".into());
+    app.set_status("Review the agent's draft".into());
     let rendered = screen(&mut app, 40, 12);
     let header = rendered.lines().next().expect("header");
     let footer = rendered.lines().last().expect("footer");
     assert!(!header.contains('⠋') && !header.contains('✉'), "{header}");
-    assert!(footer.starts_with("⠋ ✉ Message accepted"), "{footer}");
+    assert!(
+        footer.starts_with("⠋ ✉ Review the agent's draft"),
+        "{footer}"
+    );
+}
+
+#[test]
+fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() {
+    let mut sent = app();
+    sent.editor.set_text("prompt");
+    sent.submit_input("agent-a".into(), "prompt".into(), SendMode::Auto, 0);
+    sent.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Ok(()),
+    });
+    assert_eq!(sent.status, "", "no success-only acknowledgement remains");
+    assert!(
+        sent.editor.text().is_empty(),
+        "send success still clears its draft"
+    );
+    assert!(!sent.mutation_pending);
+
+    let mut answered = app();
+    answered.inbox.requests = vec![text_request("A", "agent-a")];
+    answered.open_inbox();
+    answered.inbox.editor.set_text("answer");
+    let revision = answered.inbox.revision;
+    answered.answer_inbox(false);
+    answered.complete(Completion::Responded {
+        id: "A".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert_eq!(
+        answered.status, "",
+        "no success-only acknowledgement remains"
+    );
+    assert!(answered.inbox.editor.text().is_empty());
+    assert!(!answered.mutation_pending);
+
+    let mut newer_status = app();
+    newer_status.editor.set_text("prompt");
+    newer_status.submit_input("agent-a".into(), "prompt".into(), SendMode::Auto, 0);
+    newer_status.set_status("A newer actionable status".into());
+    newer_status.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: 0,
+        result: Ok(()),
+    });
+    assert_eq!(newer_status.status, "A newer actionable status");
+
+    let mut failed_answer = app();
+    failed_answer.inbox.requests = vec![text_request("A", "agent-a")];
+    failed_answer.open_inbox();
+    failed_answer.answer_inbox(false);
+    let revision = failed_answer.inbox.revision;
+    failed_answer.complete(Completion::Responded {
+        id: "A".into(),
+        revision,
+        result: Err("answer refused".into()),
+    });
+    assert!(failed_answer.status.starts_with("Error: answer refused"));
 }
 
 #[test]
@@ -1283,7 +1351,7 @@ fn leader_inbox_help_and_resume_all_do_not_require_a_selection() {
         } else {
             assert!(matches!(app.pending, Some(Work::Resume(ref ids))
                 if ids == &[AgentId::from("agent-b")]));
-            assert_eq!(app.status, "Resuming 1 interrupted agent(s)…");
+            assert_eq!(app.status, "Resuming 1 agent(s)…");
         }
     }
 }
@@ -1379,7 +1447,7 @@ fn leader_sequence_succeeds_before_its_deadline() {
     assert!(app.leader_deadline.is_some());
 
     let popup = screen(&mut app, 80, 24);
-    for pair in ["attach", "inbox", "park", "kill", "resume all"] {
+    for pair in ["attach", "inbox", "park", "kill", "resume all", "review"] {
         assert!(popup.contains(pair), "missing {pair}: {popup}");
     }
     assert!(!popup.lines().last().unwrap().contains("Leader"), "{popup}");
@@ -1390,6 +1458,47 @@ fn leader_sequence_succeeds_before_its_deadline() {
     );
     assert!(app.leader_deadline.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
+}
+
+#[test]
+fn feature_review_is_global_and_escape_restores_the_previous_pane() {
+    let mut app = app();
+    app.focus = Focus::Transcript;
+    app.key(key(' '));
+    app.key(key('v'));
+    assert!(app.feature_review_open);
+    assert_eq!(app.feature_review_return_focus, Focus::Transcript);
+    assert!(matches!(app.pending, Some(Work::ReviewList { .. })));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.feature_review_open);
+    assert_eq!(app.focus, Focus::Transcript);
+}
+
+#[test]
+fn feature_review_leader_is_available_from_input_normal_but_not_insert_mode() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    assert!(app.editor.is_inserting());
+    app.key(key(' '));
+    assert!(
+        app.leader_deadline.is_none(),
+        "insert-mode space is draft text"
+    );
+    app.editor.set_text("keep this draft");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.editor.is_inserting());
+    let draft = app.editor.text();
+    app.key(key(' '));
+    assert!(app.leader_deadline.is_some());
+    app.key(key('v'));
+    assert!(app.feature_review_open);
+    assert_eq!(app.feature_review_return_focus, Focus::Input);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(
+        app.editor.text(),
+        draft,
+        "review navigation preserves draft"
+    );
 }
 
 #[test]
@@ -1937,7 +2046,7 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
         !app.tick_mail_pulse(start),
         "initial tick only arms the timer"
     );
-    assert_eq!(app.mail_style().fg, Some(Color::Yellow));
+    assert_eq!(app.mail_style(), theme::ATTENTION_BOLD);
     assert!(
         !app.spinner_active(),
         "waiting requests do not spin the footer"
@@ -1945,12 +2054,21 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     assert_eq!(app.spinner_glyph(), None);
     assert!(!app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL - Duration::from_millis(1)));
     assert!(app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style().fg, Some(Color::Magenta));
+    assert_eq!(app.mail_style(), theme::MAIL_FLASH);
+    assert_eq!(theme::MAIL_FLASH.bg, theme::SELECTED.fg);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 17)].symbol(), "✉");
+    assert_eq!(buffer[(0, 17)].bg, Color::Cyan);
+    assert_eq!(buffer[(0, 17)].fg, Color::Black);
+    assert_ne!(buffer[(1, 17)].bg, Color::Cyan, "only the glyph flashes");
+    assert_ne!(buffer[(0, 0)].bg, Color::Cyan, "no screen-wide flash");
     assert!(!app.spinner_active());
     assert!(app.tick_mail_pulse(start + 2 * MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style().fg, Some(Color::Yellow));
+    assert_eq!(app.mail_style(), theme::ATTENTION_BOLD);
 
-    // Start stale while visibly in the magenta phase: stale gating must both
+    // Start stale while visibly in the cyan-background phase: stale gating must both
     // stop the pulse and reset its frame/timer independently.
     app.mail_pulse_frame = true;
     app.mail_pulse_next_tick = Some(start + 3 * MAIL_PULSE_INTERVAL);
@@ -1998,7 +2116,7 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
     app.link.connected = true;
     assert!(!app.tick_mail_pulse(start + 6 * MAIL_PULSE_INTERVAL));
     assert!(app.tick_mail_pulse(start + 7 * MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style().fg, Some(Color::Magenta));
+    assert_eq!(app.mail_style(), theme::MAIL_FLASH);
 }
 
 #[test]
@@ -2636,6 +2754,10 @@ impl Host for FakeHost {
         self.events.send("snapshot").unwrap();
         Ok(snapshot(Vec::new()))
     }
+    fn board_read(&mut self, _: BoardRead) -> Result<BoardReadResult, String> {
+        self.events.send("board_read").unwrap();
+        Err("board read failed".into())
+    }
     fn transcript(
         &mut self,
         _: &AgentId,
@@ -2677,6 +2799,14 @@ impl Host for FakeHost {
         } else {
             Ok(())
         }
+    }
+    fn remove(
+        &mut self,
+        _: &AgentId,
+        _: demi_protocol::history::RemoveWorkspace,
+    ) -> Result<demi_protocol::history::RemoveResult, String> {
+        self.events.send("remove").unwrap();
+        Err("removal is unavailable".into())
     }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
         Ok(())
@@ -2722,6 +2852,28 @@ fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) 
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn board_shortcut_and_keys_never_fall_through_to_message_or_interrupt_actions() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('b'));
+    assert_eq!(app.focus, Focus::Board);
+    assert!(app.board.is_open());
+    assert!(app.board.take_due().is_some());
+
+    app.key(ctrl('c'));
+    app.key(key('r'));
+    app.key(key('x'));
+    app.paste("not a message");
+    assert!(app.pending.is_none());
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.focus, Focus::Board);
+
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, Focus::Tree);
+    assert!(!app.board.is_open());
 }
 
 #[test]
@@ -3286,12 +3438,14 @@ fn tree_rows_keep_common_prefix_names_distinguishable_before_optional_metadata()
         },
         ..App::default()
     };
-    for width in [92, 100, 120] {
+    for width in [92, 100, 120, 150] {
         let text = screen(&mut app, width, 28);
         for name in ["backend-impl", "backend-tests"] {
+            // Truncated names keep their distinguishing characters.
+            let shown = if width >= 150 { name } else { &name[..9] };
             let line = text
                 .lines()
-                .find(|line| line.starts_with('│') && line.contains(name))
+                .find(|line| line.starts_with('│') && line.contains(shown))
                 .unwrap_or_else(|| panic!("{name} missing at {width} columns: {text}"));
             assert!(line.contains("?1"), "{width} columns: {line}");
         }
@@ -3405,12 +3559,13 @@ fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
     };
     let text = rows(&mut app);
     assert!(
-        text[0].contains("w1") && text[0].contains("⚙ tool 34% $1.23"),
+        text[0].contains("w1") && text[0].contains("⚙ tool     34% $1.23   "),
         "{text:?}"
     );
-    assert!(text[1].contains("? waiting input ?2"), "{text:?}");
-    assert!(text[2].contains("○ parked 80% $12"), "{text:?}");
-    assert!(text[3].contains("○ idle 12% $0.50"), "{text:?}");
+    // Columns line up: activity, context, cost, then questions.
+    assert!(text[1].contains("? waiting…           ?2"), "{text:?}");
+    assert!(text[2].contains("○ parked   80%   $12   "), "{text:?}");
+    assert!(text[3].contains("○ idle     12% $0.50   "), "{text:?}");
     assert!(!text.iter().any(|l| l.contains("running")), "{text:?}");
     // The focused agent's running tool replaces the bare "tool".
     app.transcript.view = TranscriptView::new(vec![demi_render::model::Item {
@@ -3425,7 +3580,7 @@ fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
             summary: None,
         }),
     }]);
-    assert!(rows(&mut app)[0].contains("⚙ bash 34%"));
+    assert!(rows(&mut app)[0].contains("⚙ bash     34%"));
     assert_eq!(natural_cmp("a02b", "a2c"), std::cmp::Ordering::Less);
     assert_eq!(natural_cmp("w9", "w10"), std::cmp::Ordering::Less);
 }
@@ -3508,24 +3663,36 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     let text = screen(&mut app, 100, 30);
     assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
     app.key(key('?'));
-    let text = screen(&mut app, 80, 24);
+    let mut page = screen(&mut app, 80, 24);
+    let mut help_text = page.clone();
+    // With the board section, help can use its scrolling layout at this size.
+    loop {
+        app.key(key('j'));
+        let next = screen(&mut app, 80, 24);
+        if next == page {
+            break;
+        }
+        help_text.push_str(&next);
+        page = next;
+    }
     for want in [
         "Keys",
         "ctrl+c",
         "alt+enter",
         "needing input",
+        "Board",
         "Inbox",
         "alt+←/→",
     ] {
-        assert!(text.contains(want), "{want}: {text}");
+        assert!(help_text.contains(want), "missing help entry: {want}");
     }
     assert!(
-        !text.contains("space a"),
-        "leader actions belong in the popup: {text}"
+        !help_text.contains("space a"),
+        "leader actions belong in the popup"
     );
     assert!(
-        !text.contains("space ctrl+r"),
-        "leader actions belong in the popup: {text}"
+        !help_text.contains("space ctrl+r"),
+        "leader actions belong in the popup"
     );
     // Pane-local keys are swallowed until the overlay closes.
     app.key(key('i'));
@@ -3723,7 +3890,8 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         "- ",
         "+ ",
         "w2",
-        "⚙ bash 34% $0.31",
+        "⚙ bash",
+        "$0.31",
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
@@ -4005,30 +4173,39 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     };
     let mut director = interrupted("agent-d", 0);
     director.role = Role::Director;
+    let mut limited = interrupted("agent-c", 3);
+    limited.lifecycle = Lifecycle::Stopped(StopReason::RateLimited { resets_at: None });
+    let mut stopped = interrupted("agent-e", 10);
+    stopped.lifecycle = Lifecycle::Stopped(StopReason::User);
+    let mut parked = interrupted("agent-f", 11);
+    parked.lifecycle = Lifecycle::Parked { auto: None };
     app.agents = vec![
         interrupted("agent-a", 1),
         interrupted("agent-b", 5),
-        row("agent-c"),
+        limited,
         director,
+        stopped.clone(),
+        parked.clone(),
+        row("agent-g"),
     ];
-    let order: Vec<String> = resume_all_order(&app.agents)
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    assert_eq!(order, ["agent-d", "agent-b", "agent-a"]);
     app.key(key(' '));
     app.key(ctrl('r'));
-    assert_eq!(app.status, "Resuming 3 interrupted agent(s)…");
+    assert_eq!(app.status, "Resuming 4 agent(s)…");
+    assert!(matches!(&app.pending, Some(Work::Resume(ids))
+        if ids.iter().map(|id| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
     assert_eq!(
         app.status,
-        "Resumed 2 of 3 interrupted agents; refused: agent-b: the agent is running"
+        "Resumed 3 of 4 agents; refused: agent-b: the agent is running"
     );
 
-    app.agents = vec![row("agent-a")];
+    app.agents = vec![row("agent-a"), stopped, parked];
     app.key(key(' '));
     app.key(ctrl('r'));
-    assert_eq!(app.status, "No interrupted agents to resume");
+    assert_eq!(
+        app.status,
+        "No interrupted or rate-limited agents to resume"
+    );
     assert!(app.pending.is_none());
 }
 
@@ -5662,4 +5839,203 @@ fn without_confirmed_graphics_images_are_text_and_no_escapes_are_written() {
     assert!(placeholder_cells(&terminal).is_empty());
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("[image: image/png 100×100]"), "{text}");
+}
+
+fn stopped(id: &str) -> AgentRow {
+    let mut agent = row(id);
+    agent.lifecycle = Lifecycle::Stopped(StopReason::User);
+    agent
+}
+
+#[test]
+fn space_d_refuses_the_director_live_agents_and_parents_without_a_dialog() {
+    let mut director = row("boss");
+    director.role = Role::Director;
+    let mut parent = stopped("parent");
+    parent.workspace_id = Some("ws".into());
+    let child = tree_agent("child", "child", Some("parent"));
+    for (selected, expected) in [
+        ("boss", "the global director cannot be removed"),
+        ("agent-a", "it is running; stop it before removal"),
+        ("parent", "still has children (child); remove them first"),
+    ] {
+        let mut app = app();
+        app.agents
+            .extend([director.clone(), parent.clone(), child.clone()]);
+        app.selected = Some(selected.into());
+        app.key(key(' '));
+        app.key(key('d'));
+        assert!(app.remove.is_none(), "{selected}: no dialog");
+        assert!(app.status.contains(expected), "{selected}: {}", app.status);
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
+    let mut isolated = stopped("solo");
+    isolated.workspace_id = Some("ws-solo".into());
+    isolated.jj_workspace = Some("demi-solo".into());
+    let mut joined = stopped("joined");
+    joined.workspace_id = Some("ws-shared".into());
+    joined.jj_workspace = Some("demi-joined".into());
+    let mut sibling = row("sibling");
+    sibling.workspace_id = Some("ws-shared".into());
+    let mut forgotten = stopped("forgotten");
+    forgotten.workspace_id = Some("ws-gone".into());
+    let shared = stopped("shared");
+    for (selected, available, reason) in [
+        ("solo", "kfD", None),
+        ("joined", "k", Some("also used by sibling")),
+        (
+            "forgotten",
+            "kD",
+            Some("already forgotten or was never created"),
+        ),
+        ("shared", "k", Some("shared mode")),
+    ] {
+        let mut app = app();
+        app.agents.extend([
+            isolated.clone(),
+            joined.clone(),
+            sibling.clone(),
+            forgotten.clone(),
+            shared.clone(),
+        ]);
+        app.selected = Some(selected.into());
+        app.key(key(' '));
+        app.key(key('d'));
+        let text = screen(&mut app, 100, 30);
+        assert!(
+            text.contains(&format!("Remove {selected} (stopped)?")),
+            "{selected}: {text}"
+        );
+        if let Some(reason) = reason {
+            assert!(text.contains(reason), "{selected}: {text}");
+        }
+        for choice in ['f', 'D'] {
+            if available.contains(choice) {
+                continue;
+            }
+            app.key(key(choice));
+            assert!(app.pending.is_none(), "{selected}: {choice} must not run");
+            assert!(
+                screen(&mut app, 100, 30).contains(&format!("{choice} is unavailable")),
+                "{selected}: {choice}"
+            );
+        }
+        // Keys never reach the tree behind the dialog.
+        app.key(key('j'));
+        assert_eq!(app.selected.as_ref().unwrap().0, selected);
+        app.key(key('n'));
+        assert!(app.remove.is_none());
+        assert!(app.status.contains("cancelled"), "{}", app.status);
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
+    use crate::app::remove::RemoveChoice;
+    use demi_protocol::history::{RemoveResult, RemoveWorkspace};
+    use demi_protocol::workspace::KeptEdits;
+    let mut solo = stopped("solo");
+    solo.workspace_id = Some("ws-solo".into());
+    solo.jj_workspace = Some("demi-solo".into());
+    let mut app = app();
+    app.agents.push(solo);
+    app.selected = Some("solo".into());
+    app.key(key(' '));
+    app.key(key('d'));
+    app.key(key('f'));
+    let Some(Work::Remove { choice, .. }) = &app.pending else {
+        panic!("f queues a removal");
+    };
+    assert_eq!(choice.workspace(), RemoveWorkspace::ForgetKeepDir);
+    assert!(app.mutation_pending);
+    app.key(key('k'));
+    assert!(
+        matches!(&app.pending, Some(Work::Remove { choice, .. }) if *choice == RemoveChoice::Forget),
+        "a second choice is not queued"
+    );
+    let result = |forgotten, kept_edits| RemoveResult {
+        workspace_id: Some("ws-solo".into()),
+        workspace_path: Some("/ws/solo".into()),
+        jj_workspace: Some("demi-solo".into()),
+        workspace_forgotten: forgotten,
+        kept_edits,
+    };
+
+    let kept = KeptEdits {
+        commit: "abc123".into(),
+        files: vec!["src/a.rs".into(), "b.txt".into()],
+    };
+    app.removed(
+        &"solo".into(),
+        RemoveChoice::Forget,
+        Ok(result(true, Some(kept))),
+    );
+    assert!(!app.mutation_pending);
+    let text = screen(&mut app, 120, 30);
+    assert!(text.contains("Removed solo."), "{text}");
+    assert!(text.contains("directory kept at /ws/solo"), "{text}");
+    assert!(text.contains("unsaved edits (src/a.rs, b.txt)"), "{text}");
+    assert!(text.contains("jj abandon abc123"), "{text}");
+    app.key(key('x'));
+    assert!(app.remove.is_none(), "any key closes the result");
+
+    // demid's refusal is shown as it is.
+    app.removed(
+        &"solo".into(),
+        RemoveChoice::Delete,
+        Err("workspace forgotten and its directory deleted, but cache directory not deleted: busy; agent kept".into()),
+    );
+    let text = screen(&mut app, 120, 30);
+    assert!(
+        text.contains("solo was not removed: workspace forgotten"),
+        "{text}"
+    );
+    assert!(text.contains("cache directory not deleted: busy"), "{text}");
+    assert!(app.status.contains("refused"), "{}", app.status);
+    app.key(key('x'));
+
+    // Keep: the CLI's hint names the jj workspace to forget.
+    app.removed(&"solo".into(), RemoveChoice::Keep, Ok(result(false, None)));
+    let text = screen(&mut app, 120, 30);
+    assert!(text.contains("Workspace kept at /ws/solo"), "{text}");
+    assert!(
+        text.contains("run in its repo: jj workspace forget demi-solo"),
+        "{text}"
+    );
+}
+
+#[test]
+fn removal_choices_stay_visible_on_a_short_narrow_screen() {
+    let mut solo = stopped("solo");
+    solo.workspace_id = Some("ws-solo".into());
+    solo.jj_workspace = Some("demi-solo".into());
+    let mut app = app();
+    app.agents.push(solo);
+    app.selected = Some("solo".into());
+    app.key(key(' '));
+    app.key(key('d'));
+    let text = screen(&mut app, 40, 14);
+    for label in [" k remove", " f remove", " D remove"] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+}
+
+#[test]
+fn removing_the_selected_row_selects_its_neighbour() {
+    let mut app = app();
+    app.agents.push(row("agent-c"));
+    app.selected = Some("agent-b".into());
+    app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+        id: "agent-b".into(),
+    }));
+    assert_eq!(app.selected.as_ref().unwrap().0, "agent-c");
+    app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
+        id: "agent-c".into(),
+    }));
+    assert_eq!(app.selected.as_ref().unwrap().0, "agent-a");
 }

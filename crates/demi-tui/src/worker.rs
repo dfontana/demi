@@ -11,12 +11,14 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{Notification, SendMode, StopMode, TuiPresenceParams};
-use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 
 use crate::app::{
-    ActionJob, ForegroundAction, Host, HostAction, PickerKind, Snapshot, Subscription,
+    ActionJob, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction, PickerKind,
+    RemoveChoice, Snapshot, Subscription,
 };
 use crate::files::{self, Entry, Source};
 
@@ -27,6 +29,17 @@ const FEED: usize = 1024;
 pub(crate) enum Work {
     Subscribe(BTreeMap<AgentId, Cursor>),
     Snapshot,
+    ReviewList {
+        generation: u64,
+    },
+    ReviewGet {
+        params: ReviewGetParams,
+        generation: u64,
+    },
+    BoardRead {
+        generation: u64,
+        request: BoardRead,
+    },
     Hydrate {
         id: AgentId,
         before: Option<TranscriptPosition>,
@@ -48,6 +61,11 @@ pub(crate) enum Work {
     },
     /// Resume each agent in order; a refusal does not stop the rest.
     Resume(Vec<AgentId>),
+    /// Remove a stopped agent, doing `choice` with its workspace.
+    Remove {
+        id: AgentId,
+        choice: RemoveChoice,
+    },
     Respond {
         id: RequestId,
         response: InteractionResponse,
@@ -84,6 +102,19 @@ pub(crate) enum Work {
 pub(crate) enum Completion {
     Subscribed(Result<Box<dyn Subscription>, String>),
     Snapshot(Result<Snapshot, String>),
+    ReviewList {
+        generation: u64,
+        result: Result<Vec<ReviewSummary>, String>,
+    },
+    ReviewGet {
+        generation: u64,
+        result: Result<Box<ReviewDetail>, String>,
+    },
+    BoardRead {
+        generation: u64,
+        request: BoardRead,
+        result: Result<BoardReadResult, String>,
+    },
     Hydrated {
         id: AgentId,
         before: Option<TranscriptPosition>,
@@ -117,6 +148,11 @@ pub(crate) enum Completion {
         result: Result<Lifecycle, String>,
     },
     Resumed(Vec<(AgentId, Result<(), String>)>),
+    Removed {
+        id: AgentId,
+        choice: RemoveChoice,
+        result: Result<RemoveResult, String>,
+    },
     Commands {
         id: AgentId,
         result: Result<Vec<AgentCommand>, String>,
@@ -184,6 +220,22 @@ impl Worker {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
+                    Work::ReviewList { generation } => Completion::ReviewList {
+                        generation,
+                        result: host.review_list(),
+                    },
+                    Work::ReviewGet { params, generation } => Completion::ReviewGet {
+                        generation,
+                        result: host.review_get(params).map(Box::new),
+                    },
+                    Work::BoardRead {
+                        generation,
+                        request,
+                    } => Completion::BoardRead {
+                        generation,
+                        result: host.board_read(request.clone()),
+                        request,
+                    },
                     Work::Hydrate { id, before } => {
                         let result = host.transcript(&id, before);
                         Completion::Hydrated { id, before, result }
@@ -223,6 +275,11 @@ impl Worker {
                             })
                             .collect(),
                     ),
+                    Work::Remove { id, choice } => Completion::Removed {
+                        result: host.remove(&id, choice.workspace()),
+                        id,
+                        choice,
+                    },
                     Work::Respond {
                         id,
                         response,

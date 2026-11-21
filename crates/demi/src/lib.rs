@@ -15,6 +15,8 @@ mod client;
 mod commands;
 mod exec;
 mod host;
+mod review;
+mod review_hunk;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -103,7 +105,7 @@ enum Cmd {
     Resume {
         #[arg(value_name = "AGENT")]
         agents: Vec<String>,
-        /// Resume every interrupted agent (directors first).
+        /// Resume every interrupted or rate-limited agent (directors first).
         #[arg(long)]
         all: bool,
     },
@@ -128,6 +130,8 @@ enum Cmd {
         #[arg(long)]
         delete_dir: bool,
     },
+    /// Manage durable feature reviews.
+    Review(Review),
     /// List open questions from all agents.
     Inbox,
     /// Answer an open question (a value from `demi inbox`), or cancel it.
@@ -157,6 +161,111 @@ enum Cmd {
     /// Internal desktop notification helper, launched with the TUI's session environment.
     #[command(name = "__notify", hide = true)]
     Notify { summary: String, body: String },
+}
+
+#[derive(Args)]
+struct Review {
+    #[command(subcommand)]
+    action: ReviewAction,
+}
+
+#[derive(Subcommand)]
+enum ReviewAction {
+    /// List feature reviews.
+    List,
+    /// Create a feature review rooted at a repository directory.
+    Create {
+        #[arg(long)]
+        repo_dir: Option<PathBuf>,
+        #[arg(required = true, trailing_var_arg = true)]
+        title: Vec<String>,
+    },
+    /// Publish a pinned base/tip pair as a new review round.
+    Publish {
+        feature: String,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        tip: String,
+        #[arg(long)]
+        summary: String,
+    },
+    /// Record or resolve decisions and blockers, evidence, or approval.
+    Record {
+        #[command(subcommand)]
+        action: ReviewRecordAction,
+    },
+    /// Inspect one feature review (the latest round by default).
+    #[command(alias = "show")]
+    Get {
+        feature: String,
+        #[arg(long)]
+        round: Option<u32>,
+    },
+    /// Save or detach an advisory Hunk window ID.
+    Bind {
+        feature: String,
+        #[arg(long, conflicts_with = "detach", required_unless_present = "detach")]
+        session_id: Option<String>,
+        #[arg(long, required_unless_present = "session_id")]
+        detach: bool,
+    },
+    /// Print a manually invokable Hunk command plan for a review.
+    Hunk {
+        feature: String,
+        #[arg(long)]
+        round: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewRecordAction {
+    Decision {
+        feature: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    ResolveDecision {
+        feature: String,
+        item: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    Blocker {
+        feature: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    ResolveBlocker {
+        feature: String,
+        item: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    Evidence {
+        feature: String,
+        #[arg(long)]
+        round: u32,
+        #[arg(long)]
+        tip: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long)]
+        detail: String,
+    },
+    Approval {
+        feature: String,
+        #[arg(long)]
+        round: u32,
+        #[arg(long)]
+        tip: String,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long)]
+        text: String,
+    },
 }
 
 #[derive(Args)]
@@ -342,6 +451,32 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn review_commands_parse_quoted_content_and_require_explicit_binding() {
+        let cli = Cli::try_parse_from([
+            "demi",
+            "review",
+            "publish",
+            "feature",
+            "--summary",
+            "Why it changed",
+            "--tip",
+            "tip",
+            "--base",
+            "base",
+        ])
+        .unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Review(Review {
+            action: ReviewAction::Publish { summary, .. }
+        })) if summary == "Why it changed"));
+        for tail in [&["--detach"][..], &["--session-id", "window-1"]] {
+            let prefix = ["demi", "review", "bind", "feature"];
+            assert!(Cli::try_parse_from(prefix.into_iter().chain(tail.iter().copied())).is_ok());
+        }
+        assert!(Cli::try_parse_from(["demi", "review", "bind", "feature"]).is_err());
+        assert!(Cli::try_parse_from(["demi", "review", "hunk", "feature", "--round", "2"]).is_ok());
+    }
 
     #[test]
     fn notification_helper_stays_parseable_but_hidden() {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use demi_protocol::attach::LeaseState;
 use demi_protocol::delivery::{Delivery, MAX_WAIT_MS, WaitParams};
-use demi_protocol::envelope::{self, format_requests, format_results};
+use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::RoutedRequest;
 use tokio::sync::{mpsc, oneshot};
@@ -359,40 +359,70 @@ pub fn start(d: Arc<Daemon>) {
 }
 /// The claims retain their typed reservations and registry commits while the
 /// transport waits for acceptance. Merely enqueueing a batch is not acceptance.
-enum PushClaim {
-    Deliveries(Claim),
-    Requests(RequestClaim),
+/// One parent's push carries its pending results and requests together.
+#[derive(Default)]
+struct PushClaim {
+    results: Option<Claim>,
+    requests: Option<RequestClaim>,
 }
 
 impl PushClaim {
-    fn bridge_batch(&self, accepted: oneshot::Sender<()>) -> BridgeBatch {
-        match self {
-            Self::Deliveries(claim) => BridgeBatch::Deliveries {
-                deliveries: claim.deliveries.clone(),
-                accepted,
-            },
-            Self::Requests(claim) => BridgeBatch::Requests {
-                requests: claim.requests.clone(),
-                accepted,
-            },
-        }
-    }
-
+    /// The headless prompt: results, then requests, as one text.
     fn text(&self) -> String {
-        match self {
-            Self::Deliveries(claim) => format_results(&claim.deliveries),
-            Self::Requests(claim) => format_requests(&claim.requests),
-        }
+        envelope::format_batch(
+            self.results.as_ref().map_or(&[][..], |c| &c.deliveries),
+            self.requests.as_ref().map_or(&[][..], |c| &c.requests),
+        )
     }
 
     fn commit(&self) {
-        let (result, context) = match self {
-            Self::Deliveries(claim) => (claim.commit(DeliveryState::Delivered), "deliveries"),
-            Self::Requests(claim) => (claim.commit(), "request routes"),
-        };
-        if let Err(e) = result {
-            eprintln!("demid: {context}: {e}");
+        if let Some(claim) = &self.results
+            && let Err(e) = claim.commit(DeliveryState::Delivered)
+        {
+            eprintln!("demid: deliveries: {e}");
         }
+        if let Some(claim) = &self.requests
+            && let Err(e) = claim.commit()
+        {
+            eprintln!("demid: request routes: {e}");
+        }
+    }
+
+    /// The bridge's protocol has one claim notification per kind, each
+    /// acknowledged on its own; the bridge itself joins what Pi gets.
+    fn bridge_batches(self) -> Vec<(BridgeBatch, oneshot::Receiver<()>, PushClaim)> {
+        let mut out = Vec::new();
+        if let Some(claim) = self.results {
+            let (accepted, rx) = oneshot::channel();
+            let batch = BridgeBatch::Deliveries {
+                deliveries: claim.deliveries.clone(),
+                accepted,
+            };
+            out.push((
+                batch,
+                rx,
+                PushClaim {
+                    results: Some(claim),
+                    requests: None,
+                },
+            ));
+        }
+        if let Some(claim) = self.requests {
+            let (accepted, rx) = oneshot::channel();
+            let batch = BridgeBatch::Requests {
+                requests: claim.requests.clone(),
+                accepted,
+            };
+            out.push((
+                batch,
+                rx,
+                PushClaim {
+                    results: None,
+                    requests: Some(claim),
+                },
+            ));
+        }
+        out
     }
 }
 
@@ -407,6 +437,14 @@ fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTar
     }
     let bridge = s.bridges.get(parent).filter(|(_, tx)| !tx.is_closed());
     Ok(match recipient(d, parent, bridge.is_some())? {
+        // A busy parent gets everything that settled meanwhile at once,
+        // as one new turn, once it is idle (DESIGN §5 Push).
+        Some(Recipient::Headless)
+            if d.existing_handle(parent)
+                .is_some_and(|h| h.holds_deliveries()) =>
+        {
+            None
+        }
         Some(Recipient::Headless) => Some(PushTarget::Headless),
         Some(Recipient::Bridge) => Some(PushTarget::Bridge(bridge.unwrap().1.clone())),
         None => None,
@@ -414,15 +452,20 @@ fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTar
 }
 
 fn push_batch(d: Arc<Daemon>, parent: AgentId, target: PushTarget, claim: PushClaim) {
-    tokio::spawn(async move {
-        let accepted = match target {
-            PushTarget::Bridge(tx) => {
-                let (accepted, rx) = oneshot::channel();
-                tx.send(claim.bridge_batch(accepted)).is_ok() && rx.await.is_ok()
+    match target {
+        PushTarget::Bridge(tx) => {
+            for (batch, rx, claim) in claim.bridge_batches() {
+                let (d, parent, tx) = (d.clone(), parent.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let accepted = tx.send(batch).is_ok() && rx.await.is_ok();
+                    settle_push(&d, &parent, accepted, claim);
+                });
             }
-            PushTarget::Headless => {
+        }
+        PushTarget::Headless => {
+            tokio::spawn(async move {
                 let (reply, rx) = oneshot::channel();
-                match d.handle(&parent) {
+                let accepted = match d.handle(&parent) {
                     Ok(h)
                         if h.tx
                             .send(Cmd::Deliver {
@@ -436,21 +479,25 @@ fn push_batch(d: Arc<Daemon>, parent: AgentId, target: PushTarget, claim: PushCl
                         matches!(rx.await, Ok(Ok(())))
                     }
                     _ => false,
-                }
-            }
-        };
-        pushed(&d, &parent, accepted);
-        if accepted {
-            claim.commit();
+                };
+                settle_push(&d, &parent, accepted, claim);
+            });
         }
-        // Keep reservations through acceptance and commit. Failed/refused
-        // writes or cancellation drop the claim so a later pump can retry.
-    });
+    }
+}
+
+/// Keep reservations through acceptance and commit. Failed/refused writes or
+/// cancellation drop the claim so a later pump can retry.
+fn settle_push(d: &Daemon, parent: &AgentId, accepted: bool, claim: PushClaim) {
+    pushed(d, parent, accepted);
+    if accepted {
+        claim.commit();
+    }
 }
 
 fn pump(d: &Arc<Daemon>) -> Result<()> {
     let mut s = d.deliveries.state.lock().unwrap();
-    let mut groups: HashMap<AgentId, Vec<Delivery>> = HashMap::new();
+    let mut groups: HashMap<AgentId, (Vec<Delivery>, Vec<RoutedRequest>)> = HashMap::new();
     for v in d.reg.pending_deliveries()? {
         let Some(parent) = &v.parent_id else { continue };
         if s.reserved.contains(&v.id) {
@@ -464,41 +511,36 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
             }
         }
         if !waiting {
-            groups.entry(parent.clone()).or_default().push(v);
+            groups.entry(parent.clone()).or_default().0.push(v);
         }
     }
-    for (parent, deliveries) in groups {
-        let Some(target) = push_target(d, &s, &parent)? else {
-            continue;
-        };
-        for v in &deliveries {
-            s.reserved.insert(v.id.clone());
-        }
-        let claim = Claim {
-            d: d.clone(),
-            deliveries,
-            owner_message: false,
-        };
-        push_batch(d.clone(), parent, target, PushClaim::Deliveries(claim));
-    }
-
-    let mut request_groups: HashMap<AgentId, Vec<RoutedRequest>> = HashMap::new();
     for (parent, request) in d.reg.pending_request_routes()? {
         if !s.reserved_requests.contains(&request.request.id) {
-            request_groups.entry(parent).or_default().push(request);
+            groups.entry(parent).or_default().1.push(request);
         }
     }
-    for (parent, requests) in request_groups {
+    for (parent, (deliveries, requests)) in groups {
         let Some(target) = push_target(d, &s, &parent)? else {
             continue;
         };
-        s.reserved_requests
-            .extend(requests.iter().map(|r| r.request.id.clone()));
-        let claim = RequestClaim {
-            d: d.clone(),
-            requests,
-        };
-        push_batch(d.clone(), parent, target, PushClaim::Requests(claim));
+        let mut claim = PushClaim::default();
+        if !deliveries.is_empty() {
+            s.reserved.extend(deliveries.iter().map(|v| v.id.clone()));
+            claim.results = Some(Claim {
+                d: d.clone(),
+                deliveries,
+                owner_message: false,
+            });
+        }
+        if !requests.is_empty() {
+            s.reserved_requests
+                .extend(requests.iter().map(|r| r.request.id.clone()));
+            claim.requests = Some(RequestClaim {
+                d: d.clone(),
+                requests,
+            });
+        }
+        push_batch(d.clone(), parent, target, claim);
     }
     Ok(())
 }
@@ -541,6 +583,7 @@ mod tests {
             truncated: false,
             error: None,
             usage: None,
+            owner_prompt: None,
             settled_at: Timestamp(1),
         }
     }

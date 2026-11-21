@@ -5,12 +5,13 @@ use crate::shim::{Dir, Record, ShimConn, ShimMsg};
 use crate::util::now;
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Output;
+use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::{Lifecycle, RunStatus};
 use demi_protocol::attach::{ExitReceipt, LeaseState};
 use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::{Cursor, Timestamp};
-use demi_protocol::meta::Origin;
+use demi_protocol::meta::{DemiMeta, Origin};
 use demi_protocol::transcript::Transcript;
 use demi_shim::ShimRequest;
 use std::sync::atomic::Ordering;
@@ -31,11 +32,55 @@ enum EmitMode {
 }
 
 #[cfg(test)]
+#[test]
+fn owner_prompt_excerpts_skip_demis_prepended_paragraphs() {
+    let resume = crate::daemon::RESUME_MESSAGE
+        .replace("{reason}", "its process ended")
+        .replace("{time}", "now");
+    let note = format!("{} (details).", super::stale::STALE_NOTE_PREFIX);
+    assert_eq!(
+        owners_words(&format!("{resume}\n\n{note}\n\nfix it\n\nplease")),
+        "fix it\n\nplease"
+    );
+    assert_eq!(owners_words("just mine"), "just mine");
+}
+
+#[cfg(test)]
 #[path = "emission_tests.rs"]
 mod emission_tests;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
+
+/// The excerpt of an owner's message that reached the session (a human
+/// client's send or steer, DESIGN §5 Push), which marks the run's result
+/// owner-prompted. Messages typed inside an attached Pi carry no origin.
+fn owner_prompt(event: &AgentEvent) -> Option<String> {
+    let AgentEvent::Update(SessionUpdate::UserMessageChunk(chunk)) = event else {
+        return None;
+    };
+    let ContentBlock::Text(text) = &chunk.content else {
+        return None;
+    };
+    (DemiMeta::read(chunk.meta.as_ref()).origin == Some(Origin::Human))
+        .then(|| demi_protocol::delivery::owner_prompt_excerpt(owners_words(&text.text)))
+}
+
+/// The owner's own text, without the paragraphs Demi prepends to a prompt
+/// (the resume message, the stale-workspace note).
+fn owners_words(mut text: &str) -> &str {
+    let resume = crate::daemon::RESUME_MESSAGE
+        .split('{')
+        .next()
+        .unwrap_or_default();
+    while text.starts_with(resume) || text.starts_with(super::stale::STALE_NOTE_PREFIX) {
+        match text.split_once("\n\n") {
+            Some((_, rest)) => text = rest,
+            None => break,
+        }
+    }
+    text
+}
 
 impl Actor {
     pub(super) async fn shim_msg(&mut self, m: ShimMsg) {
@@ -50,7 +95,6 @@ impl Actor {
                             self.rollback_answer(&receipt.request_id);
                             let _ = receipt.reply.send(Err("shim refused answer write".into()));
                         }
-                        self.notification_prompts.remove(&native);
                         if let Some(reply) = self.receipts.delivery.remove(&native) {
                             let _ = reply.send(Err("shim refused delivery write".into()));
                         }
@@ -78,6 +122,9 @@ impl Actor {
             return;
         };
         let mut requeue = Vec::new();
+        // Receipts are answered once this record's events (a `started`
+        // receipt's running status) are persisted and published.
+        let mut receipts = Vec::new();
         let events: Vec<AgentEvent> = match r.dir {
             Dir::Out | Dir::Oversized { .. } => {
                 let previous_run = codec.run_generation();
@@ -95,7 +142,12 @@ impl Actor {
                 let mut events = Vec::new();
                 for d in decoded {
                     match d {
-                        Output::Event(e) => events.push(e),
+                        Output::Event(e) => {
+                            if let Some(excerpt) = owner_prompt(&e) {
+                                self.owner_prompt = Some(excerpt);
+                            }
+                            events.push(e)
+                        }
                         Output::Probed => self.checking_idle = false,
                         Output::TurnEnded => {
                             if live
@@ -106,21 +158,22 @@ impl Actor {
                                 self.want_stats = true;
                             }
                         }
-                        Output::Accepted { id, result } => {
-                            if result.is_err() {
-                                self.notification_prompts.remove(&id);
-                            }
-                            if let Some(reply) = self.receipts.delivery.remove(&id) {
-                                let _ = reply.send(result);
-                            }
-                        }
+                        o @ (Output::Accepted { .. } | Output::Control { .. }) => receipts.push(o),
                         Output::Settled(settlement) => {
-                            self.notification_prompts.clear();
+                            // Replay rebuilds the same attribution from the log.
+                            let owner_prompt = self.owner_prompt.take();
                             if live {
                                 // Persist before advancing the launch cursor. A repeated
                                 // record is idempotent by (worker, launch, settle seq).
                                 let result = self.record().and_then(|a| {
-                                    self.d.reg.settle(&a, self.launch, r.seq, r.at, settlement)
+                                    self.d.reg.settle(
+                                        &a,
+                                        self.launch,
+                                        r.seq,
+                                        r.at,
+                                        settlement,
+                                        owner_prompt,
+                                    )
                                 });
                                 if let Err(e) = result {
                                     // Do not checkpoint past an unpersisted settlement.
@@ -186,9 +239,6 @@ impl Actor {
                                 let _ = r.send(Ok(texts));
                             }
                         }
-                        Output::Control { request_id, result } => {
-                            self.control_response(request_id, result).await;
-                        }
                     }
                 }
                 markers.extend(events);
@@ -239,6 +289,15 @@ impl Actor {
         }
         if live && rate_limited {
             self.begin_rate_limit_stop();
+        }
+        for receipt in receipts {
+            if let Output::Accepted { id, result } = receipt {
+                if let Some(reply) = self.receipts.delivery.remove(&id) {
+                    let _ = reply.send(result);
+                }
+            } else if let Output::Control { request_id, result } = receipt {
+                self.control_response(request_id, result).await;
+            }
         }
         self.last_seq = r.seq;
         self.last_at = Some(r.at);
@@ -318,9 +377,6 @@ impl Actor {
                     self.want_stats = true;
                     self.want_diffstat = true;
                 }
-                if status.is_working() {
-                    self.notification_prompts.clear();
-                }
                 row = true;
                 let r = self.set_run_status(*status);
                 // A worker leaving its turn frees its capacity slot (§11).
@@ -384,7 +440,6 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
-        self.notification_prompts.clear();
         // Clean exit or lost shim alike: the process's extension UI and
         // queue went with it.
         if self.d.reg.end_live_process(&self.id) {

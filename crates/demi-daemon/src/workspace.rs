@@ -197,8 +197,7 @@ impl Jj {
         self.run(repo, &["--ignore-working-copy"], args)
     }
 
-    /// The jj repository root containing `dir`.
-    pub fn repo_root(&self, dir: &Path) -> Result<PathBuf> {
+    fn root_output(&self, dir: &Path) -> Result<Vec<u8>> {
         let out = self
             .command()
             .args(FIXED_ARGS)
@@ -208,14 +207,24 @@ impl Jj {
         if !out.status.success() {
             return Err(Error::NotJj(dir.to_owned()));
         }
-        Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+        Ok(out.stdout)
+    }
+
+    /// The jj repository root containing `dir`.
+    pub fn repo_root(&self, dir: &Path) -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            String::from_utf8_lossy(&self.root_output(dir)?).trim(),
+        ))
     }
 
     /// Canonical owning root, shared by all workspaces of a repository.
     /// jj root names the current workspace; .jj/repo is either the owning
     /// repository directory or a pointer relative to .jj (jj 0.46).
     pub(crate) fn canonical_repo_root(&self, dir: &Path) -> Result<PathBuf> {
-        let root = self.repo_root(dir)?;
+        Self::owning_root(&self.repo_root(dir)?)
+    }
+
+    fn owning_root(root: &Path) -> Result<PathBuf> {
         let store = root.join(".jj/repo");
         let store = if store.is_file() {
             root.join(".jj")
@@ -228,7 +237,41 @@ impl Jj {
             .parent()
             .and_then(Path::parent)
             .map(Path::to_path_buf)
-            .ok_or_else(|| Error::NotJj(dir.to_owned()))
+            .ok_or_else(|| Error::NotJj(root.to_owned()))
+    }
+
+    /// Identify the exact workspace and owning jj store for a feature review.
+    pub(crate) fn review_workspace(&self, dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        let invalid_path = || {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "review requires an absolute UTF-8 jj workspace path without control characters",
+            ))
+        };
+        let checked = |path: &Path| {
+            path.is_absolute()
+                && path
+                    .to_str()
+                    .is_some_and(|s| !s.chars().any(char::is_control))
+        };
+        if !checked(dir) {
+            return Err(invalid_path());
+        }
+        let output = self.root_output(dir)?;
+        let bytes = output.strip_suffix(b"\n").unwrap_or(&output);
+        let root = Path::new(std::str::from_utf8(bytes).map_err(|_| invalid_path())?);
+        if !checked(root) {
+            return Err(invalid_path());
+        }
+        let root = root.canonicalize()?;
+        let owner = Self::owning_root(&root)?;
+        if !checked(&root) || !checked(&owner) {
+            return Err(invalid_path());
+        }
+        // `jj git root` supports colocated and internal Git backends, but
+        // refuses a jj repository backed by another store implementation.
+        self.query(&root, ["git", "root"])?;
+        Ok((root, owner))
     }
 
     /// Resolves a revset to exactly one commit id.
@@ -253,6 +296,70 @@ impl Jj {
                 ids.len()
             ))),
         }
+    }
+
+    /// Validate an immutable review pair and count changed paths without
+    /// updating the working copy or resolving any user-provided revset.
+    pub fn review_pair(&self, repo: &Path, base: &str, tip: &str) -> Result<u32> {
+        fn full_id(id: &str) -> bool {
+            id.len() == 40
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        if !full_id(base)
+            || !full_id(tip)
+            || base == "0000000000000000000000000000000000000000"
+            || tip == "0000000000000000000000000000000000000000"
+            || base == tip
+        {
+            return Err(Error::BadBase(
+                "review endpoints must be distinct lowercase full commit IDs".into(),
+            ));
+        }
+        for id in [base, tip] {
+            let out = self.query(
+                repo,
+                [
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    id,
+                    "-T",
+                    r#"commit_id ++ " " ++ conflict ++ "\n""#,
+                ],
+            )?;
+            let mut lines = out.lines();
+            let Some(line) = lines.next() else {
+                return Err(Error::BadBase(format!("commit {id} does not resolve")));
+            };
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some(id) {
+                return Err(Error::BadBase(format!(
+                    "commit {id} does not resolve to itself"
+                )));
+            }
+            if fields.next() != Some("false") {
+                return Err(Error::BadBase(format!("commit {id} has conflicts")));
+            }
+            if lines.next().is_some() {
+                return Err(Error::BadBase(format!("commit {id} is ambiguous")));
+            }
+        }
+        let out = self.query(
+            repo,
+            [
+                "diff",
+                "--from",
+                base,
+                "--to",
+                tip,
+                "-T",
+                r#"status ++ "\n""#,
+            ],
+        )?;
+        u32::try_from(out.lines().filter(|line| !line.is_empty()).count())
+            .map_err(|_| Error::BadBase("review diff has too many paths".into()))
     }
 
     /// Creates in the same repository but from a chosen existing workspace.
@@ -756,6 +863,32 @@ fn count(git_diff: &str) -> Diffstat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_pair_rejects_noncanonical_or_repeated_ids_before_running_jj() {
+        let jj = Jj::default();
+        let repo = Path::new("/does/not/need/to/exist");
+        for (base, tip) in [
+            ("abc", "def"),
+            (
+                "A000000000000000000000000000000000000000",
+                "b000000000000000000000000000000000000000",
+            ),
+            (
+                "0000000000000000000000000000000000000000",
+                "b000000000000000000000000000000000000000",
+            ),
+            (
+                "a000000000000000000000000000000000000000",
+                "a000000000000000000000000000000000000000",
+            ),
+        ] {
+            assert!(matches!(
+                jj.review_pair(repo, base, tip),
+                Err(Error::BadBase(_))
+            ));
+        }
+    }
 
     #[test]
     fn slugs_are_stable_and_distinct() {

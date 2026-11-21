@@ -56,8 +56,18 @@ const PI_TOOLS: &[(&str, Class)] = &[
 ];
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 9] = [
-    "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer",
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
+    "dispatch",
+    "send",
+    "agents",
+    "stop",
+    "remove",
+    "wait",
+    "result",
+    "inbox",
+    "answer",
+    "board_read",
+    "board_post",
 ];
 
 pub(crate) fn classify_pi(name: &str) -> Option<Class> {
@@ -252,6 +262,8 @@ mod tests {
             };
             assert_eq!(classify_pi(name), expected, "{name}");
         }
+        assert_eq!(classify_pi("board_read"), None);
+        assert_eq!(classify_pi("board_post"), None);
         assert_eq!(classify_pi("unknown-tool"), None);
 
         let dispatch = d("dispatch", json!({"name": "scout"}));

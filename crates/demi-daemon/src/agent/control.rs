@@ -85,7 +85,6 @@ impl Actor {
             return Err(error);
         };
         if matches!(cmd, HarnessCommand::Send { .. }) {
-            self.notification_prompts.insert(request_id.clone());
             self.awaiting_input = true;
         }
         self.receipts.controls.insert(request_id.clone(), pending);
@@ -95,7 +94,6 @@ impl Actor {
                 .await
             {
                 let error = SHIM_CONNECTION_FAILED.to_owned();
-                self.notification_prompts.remove(&request_id);
                 if let Some(pending) = self.receipts.controls.remove(&request_id) {
                     fail_control(pending, error.clone());
                 }
@@ -200,9 +198,6 @@ impl Actor {
         request_id: String,
         result: std::result::Result<ControlResponse, String>,
     ) {
-        if result.is_err() || matches!(&result, Ok(ControlResponse::Prompt { handled: true })) {
-            self.notification_prompts.remove(&request_id);
-        }
         // Every state reply, including idle probes nobody awaits, says what
         // the harness is really running; rows show it.
         if let Ok(ControlResponse::SessionState {

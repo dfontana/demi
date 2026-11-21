@@ -8,18 +8,22 @@ Setup: Pi 1.4.0, `zmx` and `jj` on `PATH` (`DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND
 
 These remain outstanding M3 acceptance checks ([ROADMAP](ROADMAP.md)); the image/Mermaid terminal checklist and probe limitation are in [STATUS › Owner next](../STATUS.md#owner-next) and Known limits. The real-Mac check below is also outstanding M3 owner acceptance.
 
-1. **`@` file completion** (M3-01). In a worker's input type `@` and part of a file name: the popup lists matching paths from its cwd (ignored files such as `target/` absent); Tab or Enter inserts `@path ` and only the next Enter sends. Pick a directory: the popup searches inside it. Try `@~/` and `@../` (one level, the form you typed kept). ↑ recalls an earlier message containing `@` and Enter resends it. `me@example.com` opens nothing. Check Pi reads a file you named, including a quoted `@"path with spaces"`.
-2. **Stale workspaces** (M3-02). `demi dispatch --isolated --name lander "write hello.txt"` from a repo; once idle, `jj squash --from demi-lander@ --into @`. `demi diff lander` refuses (stale) and `demi ls` shows `stale`. `demi send lander "write bye.txt"`: the turn runs, `stale` clears and `demi diff lander` shows only the new file.
-3. **Extension UI and the queue** (M2-16/17). On a busy worker your extensions' status entries (e.g. `mcp N/M`) show under the input; widgets only from extensions that send plain text over RPC (your `todo` widget is TUI-only). Send a follow-up (Alt+Enter): it shows as `Follow-up: …`; Alt+↑ returns it to your draft while the turn runs on; other agents' queued messages stay as one `Also queued: N` line. If Alt+↑ only recalls your last sent message, the terminal isn't sending Alt+↑ (seen over SSH with Termius emulating xterm-256color).
-4. **Desktop notification** (M2-14 step 8). With another window focused, have a worker ask a question: a desktop notification appears and kitty's title shows `demi (N)`; nothing for the agent you have focused.
-5. **Sleep/wake.** With a worker busy, sleep and wake the machine; check `demi ls`, reopen the TUI and resume only if the agent is `interrupted`.
+1. **Stale workspaces** (M3-02). `demi dispatch --isolated --name lander "write hello.txt"` from a repo; once idle, `jj squash --from demi-lander@ --into @`. `demi diff lander` refuses (stale) and `demi ls` shows `stale`. `demi send lander "write bye.txt"`: the turn runs, `stale` clears and `demi diff lander` shows only the new file.
+2. **Extension UI and the queue** (M2-16/17). On a busy worker your extensions' status entries (e.g. `mcp N/M`) show under the input; widgets only from extensions that send plain text over RPC (your `todo` widget is TUI-only). Send a follow-up (Alt+Enter): it shows as `Follow-up: …`; Alt+↑ returns it to your draft while the turn runs on; other agents' queued messages stay as one `Also queued: N` line. If Alt+↑ only recalls your last sent message, the terminal isn't sending Alt+↑ (seen over SSH with Termius emulating xterm-256color).
+3. **Sleep/wake.** With a worker busy, sleep and wake the machine; check `demi ls`, reopen the TUI and resume only if the agent is `interrupted`.
+
+## Feature-review candidate
+
+Owner-only acceptance, not yet run. Use a disposable Git-backed jj repository, temporary Demi state and a candidate build—not your installed daemon or registry. Follow the [two-round exercise](FEATURE-REVIEW-MVP.md#cli-handoff-and-owner-acceptance-script). Reopen Demi, press `space v` without selecting an agent, and within 30 seconds identify what changed, pending decisions, open blockers, current evidence gaps and approval. Verify round 1 evidence and approval remain in `demi review get <feature> --round 1`, not in round 2. Escape should preserve the original pane and draft.
+
+For the real-terminal check, run the printed Hunk command yourself. Verify the first pair, then verify the second pair after explicitly reloading the same window. Close Hunk and verify Demi's metadata is still readable and the saved window ID is only advisory. Do not assume Hunk restores notes or anchors after reload or closure. Try this on Linux and later on a real Mac.
 
 ## Real-Mac check
 
 Outstanding M3 owner acceptance, whenever the Mac is available. Nothing in Demi has run on macOS. Needs the Xcode Command Line Tools (`xcode-select --install`) for the C build of `helix-core`'s `tree-house` and SQLite. Stop at the first failure:
 
 1. `cargo test --workspace --locked` (needs Python 3 for the PTY tests); report failures with output.
-2. Dispatch two or three short isolated workers, open the TUI, answer a question, attach to one (`space a`) and return. Quit the terminal application itself (Cmd+Q) while an agent is busy: agents should survive under launchd (unverified, DESIGN §14 gap 23). Watch the socket under `/tmp`, flock, zmx attach and exit watch, terminal restore after attach and `$EDITOR`, kitty keyboard handling.
+2. Dispatch two or three short isolated workers, open the TUI, answer a question, attach to one (`space a`) and return. Quit the terminal application itself (Cmd+Q) while an agent is busy: agents should survive under launchd (unverified; [ROADMAP › Owner checks](ROADMAP.md#owner-checks)). Watch the socket under `/tmp`, flock, zmx attach and exit watch, terminal restore after attach and `$EDITOR`, kitty keyboard handling.
 3. Sleep and wake with an agent busy, then `demi ls`.
 
 Not testable in a short run: whether macOS's periodic `/tmp` cleaning removes a long-idle daemon's or agent's socket; if `demi` later can't reach one, log it.
@@ -35,3 +39,4 @@ Not testable in a short run: whether macOS's periodic `/tmp` cleaning removes a 
 | 2026-11-01 | Linux, M2 build | M2-14 1–7, 9 | Pass: one director across two TUIs; three workers, third queued until idle park freed a slot; results pushed unprompted; a question routed to the director, owner answered first, the director's late answer refused; tools + MCP loadout; slash commands, `/model` picker, Shift+Tab, busy `/compact` refused; auto-park and relaunch on the same session; `director new` with children moved. UX findings fixed then. Step 8 not run. |
 | 2026-11-03 | — | M2-14 decide | `/vibe` let go; profiles removed; M2-16/17 built (owner). |
 | 2026-11-04/05 | Linux, over SSH from iOS (Termius) and kitty | daily use on Demi | Director plus up to 23 workers on Demi's own TUI work. Findings fixed in the dogfood batch (ROADMAP). Held Backspace and Alt+↑ failed over SSH with Termius emulating xterm-256color; switching Termius to `linux` emulation fixed Backspace (owner, 2026-11-05). |
+| 2026-11-18 | — | owner report | `@` completion (M3-01) and notifications tested; the post-cleanup build in use; M2 called done. |

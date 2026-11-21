@@ -1,0 +1,861 @@
+use super::{App, BoardRead, BoardReadResult};
+use demi_protocol::board::{
+    BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadSummary,
+    BoardThreadsParams, BoardTopic,
+};
+use demi_protocol::ids::AgentId;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+#[derive(Default)]
+pub(super) struct BoardState {
+    parent: Option<AgentId>,
+    parent_name: String,
+    generation: u64,
+    screen: Screen,
+    request: Option<BoardRead>,
+    query_due: bool,
+    loading: bool,
+    error: Option<String>,
+    list: Vec<BoardThreadSummary>,
+    list_next: Option<String>,
+    list_selected: usize,
+    list_scroll: usize,
+    detail: Option<ThreadDetail>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    #[default]
+    Closed,
+    Threads,
+    Thread,
+}
+
+#[derive(Default)]
+struct ThreadDetail {
+    summary: Option<BoardThreadSummary>,
+    root: Option<BoardPost>,
+    replies: Vec<BoardPost>,
+    next: Option<String>,
+    selected: usize,
+    scroll: usize,
+    follow_selected: bool,
+}
+
+impl BoardState {
+    pub(super) fn is_open(&self) -> bool {
+        self.screen != Screen::Closed
+    }
+
+    pub(super) fn take_due(&mut self) -> Option<(u64, BoardRead)> {
+        if !self.query_due {
+            return None;
+        }
+        self.query_due = false;
+        self.request
+            .clone()
+            .map(|request| (self.generation, request))
+    }
+
+    pub(super) fn retry_due(&mut self) {
+        if self.is_open() && self.request.is_some() {
+            self.query_due = true;
+        }
+    }
+
+    fn start(&mut self, request: BoardRead) {
+        self.generation = self.generation.wrapping_add(1);
+        self.request = Some(request);
+        self.query_due = true;
+        self.loading = true;
+        self.error = None;
+    }
+
+    fn threads_request(&self, after: Option<String>) -> BoardRead {
+        BoardRead::Threads(BoardThreadsParams {
+            parent_id: self.parent.as_ref().expect("board parent is set").clone(),
+            after,
+            limit: None,
+        })
+    }
+
+    fn thread_request(
+        &self,
+        thread_id: demi_protocol::board::ThreadId,
+        after: Option<String>,
+    ) -> BoardRead {
+        BoardRead::Thread(BoardThreadParams {
+            parent_id: self.parent.as_ref().expect("board parent is set").clone(),
+            thread_id,
+            after,
+            limit: None,
+        })
+    }
+
+    pub(super) fn open(&mut self, parent: AgentId, parent_name: String) {
+        self.parent = Some(parent);
+        self.parent_name = parent_name;
+        self.screen = Screen::Threads;
+        self.list.clear();
+        self.list_next = None;
+        self.list_selected = 0;
+        self.list_scroll = 0;
+        self.detail = None;
+        self.error = None;
+        let request = self.threads_request(None);
+        self.start(request);
+    }
+
+    pub(super) fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.screen = Screen::Closed;
+        self.request = None;
+        self.query_due = false;
+        self.loading = false;
+        self.error = None;
+        self.detail = None;
+    }
+
+    pub(super) fn refresh(&mut self) {
+        if !self.is_open() {
+            return;
+        }
+        self.error = None;
+        match self.screen {
+            Screen::Threads => {
+                self.list.clear();
+                self.list_next = None;
+                self.list_selected = 0;
+                self.list_scroll = 0;
+                let request = self.threads_request(None);
+                self.start(request);
+            }
+            Screen::Thread => {
+                let thread_id = self
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.summary.as_ref())
+                    .map(|summary| summary.thread_id.clone())
+                    .or_else(|| self.request.as_ref().and_then(thread_id_from_request));
+                let Some(thread_id) = thread_id else {
+                    return;
+                };
+                if let Some(detail) = self.detail.as_mut() {
+                    detail.summary = None;
+                    detail.root = None;
+                    detail.replies.clear();
+                    detail.next = None;
+                    detail.selected = 0;
+                    detail.scroll = 0;
+                    detail.follow_selected = true;
+                }
+                let request = self.thread_request(thread_id, None);
+                self.start(request);
+            }
+            Screen::Closed => {}
+        }
+    }
+
+    pub(super) fn back(&mut self) -> bool {
+        match self.screen {
+            Screen::Thread => {
+                self.generation = self.generation.wrapping_add(1);
+                self.screen = Screen::Threads;
+                self.request = None;
+                self.query_due = false;
+                self.loading = false;
+                self.error = None;
+                self.detail = None;
+                true
+            }
+            Screen::Threads => {
+                self.close();
+                true
+            }
+            Screen::Closed => false,
+        }
+    }
+
+    pub(super) fn move_selection(&mut self, delta: isize) {
+        match self.screen {
+            Screen::Threads => {
+                let count = self.list.len() + usize::from(self.list_next.is_some());
+                if count > 0 {
+                    self.list_selected = self
+                        .list_selected
+                        .saturating_add_signed(delta)
+                        .min(count - 1);
+                }
+            }
+            Screen::Thread => {
+                let Some(detail) = self.detail.as_mut() else {
+                    return;
+                };
+                let count = usize::from(detail.root.is_some())
+                    + detail.replies.len()
+                    + usize::from(detail.next.is_some());
+                if count > 0 {
+                    detail.selected = detail.selected.saturating_add_signed(delta).min(count - 1);
+                    detail.follow_selected = true;
+                }
+            }
+            Screen::Closed => {}
+        }
+    }
+
+    pub(super) fn open_selected(&mut self) {
+        if self.loading || self.query_due {
+            return;
+        }
+        match self.screen {
+            Screen::Threads => {
+                if self.list_selected == self.list.len() && self.list_next.is_some() {
+                    self.more();
+                    return;
+                }
+                let Some(summary) = self.list.get(self.list_selected) else {
+                    return;
+                };
+                let thread_id = summary.thread_id.clone();
+                self.screen = Screen::Thread;
+                self.detail = Some(ThreadDetail {
+                    follow_selected: true,
+                    ..ThreadDetail::default()
+                });
+                let request = self.thread_request(thread_id, None);
+                self.start(request);
+            }
+            Screen::Thread => {
+                let Some(detail) = self.detail.as_ref() else {
+                    return;
+                };
+                let more_index = usize::from(detail.root.is_some()) + detail.replies.len();
+                if detail.next.is_some() && detail.selected == more_index {
+                    self.more();
+                }
+            }
+            Screen::Closed => {}
+        }
+    }
+
+    pub(super) fn more(&mut self) {
+        match self.screen {
+            Screen::Threads => {
+                let Some(after) = self.list_next.clone() else {
+                    return;
+                };
+                let selected = self.list.len();
+                let request = self.threads_request(Some(after));
+                self.start(request);
+                self.list_selected = selected;
+            }
+            Screen::Thread => {
+                let Some(detail) = self.detail.as_ref() else {
+                    return;
+                };
+                let (Some(after), Some(summary)) = (detail.next.clone(), detail.summary.as_ref())
+                else {
+                    return;
+                };
+                let selected = usize::from(detail.root.is_some()) + detail.replies.len();
+                let thread_id = summary.thread_id.clone();
+                let request = self.thread_request(thread_id, Some(after));
+                self.start(request);
+                if let Some(detail) = self.detail.as_mut() {
+                    detail.selected = selected;
+                }
+            }
+            Screen::Closed => {}
+        }
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        generation: u64,
+        request: BoardRead,
+        result: Result<BoardReadResult, String>,
+    ) {
+        if generation != self.generation || self.request.as_ref() != Some(&request) {
+            return;
+        }
+        self.query_due = false;
+        self.loading = false;
+        match result {
+            Err(error) => self.error = Some(error),
+            Ok(BoardReadResult::Threads(page))
+                if matches!(&request, BoardRead::Threads(_)) && self.screen == Screen::Threads =>
+            {
+                self.accept_threads(request, page);
+                self.error = None;
+            }
+            Ok(BoardReadResult::Thread(page))
+                if matches!(&request, BoardRead::Thread(_)) && self.screen == Screen::Thread =>
+            {
+                self.accept_thread(request, *page);
+                self.error = None;
+            }
+            Ok(_) => self.error = Some("Board response did not match the requested view".into()),
+        }
+    }
+
+    fn accept_threads(&mut self, request: BoardRead, page: BoardPage<BoardThreadSummary>) {
+        let append = match request {
+            BoardRead::Threads(params) => params.after.is_some(),
+            BoardRead::Thread(_) => false,
+        };
+        if append {
+            self.list.extend(page.items);
+        } else {
+            self.list = page.items;
+        }
+        self.list_next = page.next;
+        if self.list.is_empty() {
+            self.list_selected = 0;
+        } else {
+            self.list_selected = self
+                .list_selected
+                .min(self.list.len().saturating_sub(1) + usize::from(self.list_next.is_some()));
+        }
+    }
+
+    fn accept_thread(&mut self, request: BoardRead, page: BoardThreadPage) {
+        let append = match request {
+            BoardRead::Thread(params) => params.after.is_some(),
+            BoardRead::Threads(_) => false,
+        };
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        if append {
+            detail.replies.extend(page.replies.items);
+        } else {
+            detail.replies = page.replies.items;
+        }
+        detail.summary = Some(page.thread);
+        detail.root = Some(page.root);
+        detail.next = page.replies.next;
+        let count = usize::from(detail.root.is_some())
+            + detail.replies.len()
+            + usize::from(detail.next.is_some());
+        detail.selected = detail.selected.min(count.saturating_sub(1));
+    }
+
+    pub(super) fn title(&self) -> String {
+        format!("Board · {}", safe_inline(&self.parent_name))
+    }
+
+    pub(super) fn parent(&self) -> Option<&AgentId> {
+        self.parent.as_ref()
+    }
+
+    pub(super) fn is_detail(&self) -> bool {
+        self.screen == Screen::Thread
+    }
+
+    pub(super) fn scroll_detail(&mut self, delta: isize) {
+        if let Some(detail) = self.detail.as_mut() {
+            detail.scroll = detail.scroll.saturating_add_signed(delta);
+            detail.follow_selected = false;
+        }
+    }
+
+    pub(super) fn scroll_list(&mut self, delta: isize) {
+        self.list_scroll = self.list_scroll.saturating_add_signed(delta);
+    }
+
+    fn scroll_list_to(&mut self, scroll: usize) {
+        self.list_scroll = scroll;
+    }
+
+    fn has_thread_data(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.root.is_some() || !detail.replies.is_empty())
+    }
+
+    fn error_label(&self, error: &str) -> String {
+        if error.contains("Boards unavailable") || error.contains("method not found") {
+            "Boards unavailable".into()
+        } else {
+            format!("Read failed: {}", safe_inline(error))
+        }
+    }
+
+    fn scroll_detail_to(&mut self, scroll: usize) {
+        if let Some(detail) = self.detail.as_mut() {
+            detail.scroll = scroll;
+        }
+    }
+}
+
+fn thread_id_from_request(request: &BoardRead) -> Option<demi_protocol::board::ThreadId> {
+    match request {
+        BoardRead::Thread(params) => Some(params.thread_id.clone()),
+        BoardRead::Threads(_) => None,
+    }
+}
+
+impl App {
+    pub(super) fn draw_board(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        self.hit_rects.board_rect = area;
+        self.hit_rects.board_content = Rect::default();
+        self.hit_rects.input_rect = Rect::default();
+        self.hit_rects.slash_popup = None;
+        self.hit_rects.transcript_hidden = true;
+        self.hit_rects.transcript_inner = Rect::default();
+
+        let block = Block::default()
+            .title(self.board.title())
+            .borders(Borders::ALL)
+            .border_style(super::theme::ACCENT);
+        let inner = block.inner(area);
+        self.hit_rects.board_content = inner;
+        let mut lines = Vec::new();
+        let available = inner.height.saturating_sub(1) as usize;
+        let mut selected_line = 0;
+
+        if self.board.is_detail() {
+            if let Some(detail) = self.board.detail.as_ref() {
+                if let (Some(summary), Some(root)) = (&detail.summary, &detail.root) {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} · ", topic_label(summary.topic)),
+                            super::theme::ACCENT,
+                        ),
+                        Span::styled(safe_inline(&summary.title), super::theme::SELECTED),
+                        Span::styled(
+                            format!(
+                                " · {} repl{}",
+                                summary.reply_count,
+                                if summary.reply_count == 1 { "y" } else { "ies" }
+                            ),
+                            super::theme::MUTED,
+                        ),
+                    ]));
+                    lines.push(Line::from(""));
+                    let root_header = post_header("Root", root);
+                    if detail.selected == 0 {
+                        selected_line = lines.len();
+                    }
+                    lines.push(Line::from(root_header).style(if detail.selected == 0 {
+                        super::theme::HIGHLIGHT
+                    } else {
+                        Style::default()
+                    }));
+                    lines.extend(body_lines(&root.body));
+                    lines.extend(mention_lines(root));
+                    lines.push(Line::from(""));
+                    let mut item_line = 1;
+                    for reply in &detail.replies {
+                        if detail.selected == item_line {
+                            selected_line = lines.len();
+                        }
+                        lines.push(Line::from(post_header("Reply", reply)).style(
+                            if detail.selected == item_line {
+                                super::theme::HIGHLIGHT
+                            } else {
+                                Style::default()
+                            },
+                        ));
+                        lines.extend(body_lines(&reply.body));
+                        lines.extend(mention_lines(reply));
+                        lines.push(Line::from(""));
+                        item_line += 1;
+                    }
+                    if detail.next.is_some() {
+                        if detail.selected == item_line {
+                            selected_line = lines.len();
+                        }
+                        lines.push(Line::from("More…  (Enter)").style(
+                            if detail.selected == item_line {
+                                super::theme::HIGHLIGHT
+                            } else {
+                                super::theme::MUTED
+                            },
+                        ));
+                    }
+                } else if self.board.loading {
+                    lines.push(Line::from("Loading thread…"));
+                }
+            }
+            if self.board.loading {
+                lines.push(
+                    Line::from(if self.board.has_thread_data() {
+                        "Refreshing… (showing stale data)"
+                    } else {
+                        "Loading…"
+                    })
+                    .style(super::theme::MUTED),
+                );
+            }
+            if let Some(error) = &self.board.error {
+                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
+            }
+        } else {
+            if self.board.loading && self.board.list.is_empty() {
+                lines.push(Line::from("Loading threads…").style(super::theme::MUTED));
+            }
+            for (index, thread) in self.board.list.iter().enumerate() {
+                if index == self.board.list_selected {
+                    selected_line = lines.len();
+                }
+                let topic = topic_label(thread.topic);
+                let line = Line::from(vec![
+                    Span::styled(format!("{topic:<9} "), super::theme::ACCENT),
+                    Span::styled(safe_inline(&thread.title), Style::default()),
+                    Span::styled(
+                        format!(
+                            "  · {} repl{}",
+                            thread.reply_count,
+                            if thread.reply_count == 1 { "y" } else { "ies" }
+                        ),
+                        super::theme::MUTED,
+                    ),
+                ]);
+                lines.push(if index == self.board.list_selected {
+                    line.style(super::theme::HIGHLIGHT)
+                } else {
+                    line
+                });
+            }
+            if self.board.list_next.is_some() {
+                if self.board.list_selected == self.board.list.len() {
+                    selected_line = lines.len();
+                }
+                let line = Line::from("More…  (Enter)").style(
+                    if self.board.list_selected == self.board.list.len() {
+                        super::theme::HIGHLIGHT
+                    } else {
+                        super::theme::MUTED
+                    },
+                );
+                lines.push(line);
+            }
+            if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
+                lines.push(Line::from("No threads yet."));
+            }
+            if self.board.loading && !self.board.list.is_empty() {
+                lines.push(
+                    Line::from("Refreshing… (showing stale data)").style(super::theme::MUTED),
+                );
+            }
+            if let Some(error) = &self.board.error {
+                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
+            }
+        }
+
+        let hints = if self.board.is_detail() {
+            "↑/↓ select · Enter More… · Ctrl+r refresh · Esc threads"
+        } else {
+            "↑/↓ select · Enter detail/More… · Ctrl+r refresh · Esc back"
+        };
+        lines.push(Line::from(hints).style(super::theme::MUTED));
+        let (lines, selected_line) =
+            wrap_board_lines(lines, inner.width.max(1) as usize, selected_line);
+        let follow_selected = self
+            .board
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.follow_selected);
+        let current_scroll = if self.board.is_detail() {
+            self.board.detail.as_ref().map_or(0, |d| d.scroll)
+        } else {
+            self.board.list_scroll
+        };
+        let scroll = if !self.board.is_detail() || follow_selected {
+            visible_scroll(current_scroll, selected_line, available)
+        } else {
+            current_scroll
+        }
+        .min(lines.len().saturating_sub(inner.height as usize));
+        if self.board.is_detail() {
+            self.board.scroll_detail_to(scroll);
+        } else {
+            self.board.scroll_list_to(scroll);
+        }
+        let viewport = lines
+            .into_iter()
+            .skip(scroll)
+            .take(inner.height as usize)
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(viewport).block(block), area);
+    }
+}
+
+fn wrap_board_lines(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    selected_line: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let mut wrapped = Vec::new();
+    let mut selected_row = 0;
+    for (index, line) in lines.into_iter().enumerate() {
+        if index == selected_line {
+            selected_row = wrapped.len();
+        }
+        let mut rows = demi_render::wrap::wrap_line_indent(line, width.max(1), None);
+        if rows.is_empty() {
+            rows.push(Line::default());
+        }
+        wrapped.extend(rows);
+    }
+    (wrapped, selected_row)
+}
+
+fn visible_scroll(current: usize, selected_line: usize, height: usize) -> usize {
+    if height == 0 {
+        current
+    } else if selected_line < current {
+        selected_line
+    } else if selected_line >= current.saturating_add(height) {
+        selected_line.saturating_add(1).saturating_sub(height)
+    } else {
+        current
+    }
+}
+
+fn topic_label(topic: BoardTopic) -> &'static str {
+    match topic {
+        BoardTopic::Contract => "Contract",
+        BoardTopic::Question => "Question",
+        BoardTopic::Handoff => "Handoff",
+    }
+}
+
+fn post_header(label: &str, post: &BoardPost) -> String {
+    format!(
+        "{label} · {} ({}) · post {} · {} ms",
+        safe_inline(&post.author.name),
+        safe_inline(&post.author.id.0),
+        safe_inline(&post.post_id.0),
+        post.created_at.0
+    )
+}
+
+fn mention_lines(post: &BoardPost) -> Vec<Line<'static>> {
+    if post.mentions.is_empty() {
+        return Vec::new();
+    }
+    let mentions = post
+        .mentions
+        .iter()
+        .map(|mention| {
+            format!(
+                "{} ({})",
+                safe_inline(&mention.name),
+                safe_inline(&mention.id.0)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![Line::from(vec![
+        Span::styled("Mentions: ", super::theme::MUTED),
+        Span::raw(mentions),
+    ])]
+}
+
+fn body_lines(body: &str) -> Vec<Line<'static>> {
+    body.split('\n')
+        .map(|line| Line::from(safe_body_line(line)))
+        .collect()
+}
+
+fn safe_inline(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_control() || is_bidi_control(ch) {
+            out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn safe_body_line(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            ch if ch.is_control() || is_bidi_control(ch) => {
+                out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch as u32, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_protocol::board::{
+        BoardAgent, BoardPost, BoardThreadPage, BoardThreadSummary, BoardTopic,
+    };
+    use demi_protocol::board::{PostId, ThreadId};
+    use demi_protocol::ids::Timestamp;
+
+    fn sample_thread(parent: &AgentId, thread: &str) -> BoardThreadSummary {
+        BoardThreadSummary {
+            parent_id: parent.clone(),
+            thread_id: ThreadId::from(thread),
+            topic: BoardTopic::Contract,
+            title: "Safe title".into(),
+            created_at: Timestamp(1),
+            updated_at: Timestamp(2),
+            reply_count: 1,
+        }
+    }
+
+    fn post(id: &str, body: &str, name: &str) -> BoardPost {
+        BoardPost {
+            post_id: PostId::from(id),
+            author: BoardAgent {
+                id: AgentId::from("01ABCDEF0123456789ABCDEF01"),
+                name: name.into(),
+            },
+            body: body.into(),
+            mentions: vec![],
+            created_at: Timestamp(1),
+        }
+    }
+
+    #[test]
+    fn ignores_a_late_result_after_switching_parent_or_closing() {
+        let mut board = BoardState::default();
+        let first = AgentId::from("parent-a");
+        board.open(first.clone(), "A".into());
+        let (old_generation, old_request) = board.take_due().unwrap();
+        board.open(AgentId::from("parent-b"), "B".into());
+        let page = BoardPage {
+            items: vec![sample_thread(&first, "thread-a")],
+            next: None,
+        };
+        board.complete(
+            old_generation,
+            old_request,
+            Ok(BoardReadResult::Threads(page)),
+        );
+        assert!(board.list.is_empty());
+        board.close();
+        assert!(!board.is_open());
+    }
+
+    #[test]
+    fn paging_appends_in_order_and_refresh_starts_from_page_one() {
+        let parent = AgentId::from("parent-a");
+        let mut board = BoardState::default();
+        board.open(parent.clone(), "Lead".into());
+        let (generation, request) = board.take_due().unwrap();
+        board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Threads(BoardPage {
+                items: vec![sample_thread(&parent, "t1")],
+                next: Some("cursor".into()),
+            })),
+        );
+        board.list_selected = 1;
+        board.open_selected();
+        let (generation, request) = board.take_due().unwrap();
+        assert!(
+            matches!(request, BoardRead::Threads(ref params) if params.after.as_deref() == Some("cursor"))
+        );
+        board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Threads(BoardPage {
+                items: vec![sample_thread(&parent, "t2")],
+                next: None,
+            })),
+        );
+        assert_eq!(
+            board
+                .list
+                .iter()
+                .map(|t| t.thread_id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t2"]
+        );
+        board.list_selected = 0;
+        board.open_selected();
+        let (_, request) = board.take_due().unwrap();
+        assert!(matches!(request, BoardRead::Thread(_)));
+        board.back();
+        board.refresh();
+        let (_, request) = board.take_due().unwrap();
+        assert!(matches!(request, BoardRead::Threads(ref params) if params.after.is_none()));
+    }
+
+    #[test]
+    fn wrapped_board_rows_stay_within_width_and_keep_selected_physical_row() {
+        let lines = vec![
+            Line::from("short"),
+            Line::from("a long unbroken title that must wrap across physical rows"),
+        ];
+        let (rows, selected) = wrap_board_lines(lines, 12, 1);
+        assert!(rows.iter().all(|line| line.width() <= 12));
+        assert_eq!(selected, 1);
+        assert!(rows.len() > 2);
+        assert_eq!(visible_scroll(0, 1, 2), 0);
+        assert_eq!(visible_scroll(0, 4, 2), 3);
+        assert_eq!(visible_scroll(4, 1, 2), 1);
+    }
+
+    #[test]
+    fn displayed_untrusted_text_cannot_emit_terminal_controls_or_bidi_overrides() {
+        assert_eq!(
+            safe_inline("x\u{1b}[31m\u{202e}name"),
+            "x\\u{001b}[31m\\u{202e}name"
+        );
+        assert_eq!(safe_body_line("a\tb\u{1b}"), "a    b\\u{001b}");
+    }
+
+    #[test]
+    fn detail_response_pins_root_and_keeps_reply_pages_separate() {
+        let parent = AgentId::from("parent-a");
+        let mut board = BoardState::default();
+        board.open(parent.clone(), "Lead".into());
+        let (generation, request) = board.take_due().unwrap();
+        board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Threads(BoardPage {
+                items: vec![sample_thread(&parent, "t1")],
+                next: None,
+            })),
+        );
+        board.open_selected();
+        let (generation, request) = board.take_due().unwrap();
+        let page = BoardThreadPage {
+            thread: sample_thread(&parent, "t1"),
+            root: post("root", "root body", "root-author"),
+            replies: BoardPage {
+                items: vec![post("reply", "reply body", "reply-author")],
+                next: Some("reply-next".into()),
+            },
+        };
+        board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Thread(Box::new(page))),
+        );
+        let detail = board.detail.as_ref().unwrap();
+        assert_eq!(detail.root.as_ref().unwrap().post_id.0, "root");
+        assert_eq!(detail.replies.len(), 1);
+        board.move_selection(1);
+        board.move_selection(1);
+        board.open_selected();
+        let (_, request) = board.take_due().unwrap();
+        assert!(
+            matches!(request, BoardRead::Thread(params) if params.after.as_deref() == Some("reply-next"))
+        );
+    }
+}

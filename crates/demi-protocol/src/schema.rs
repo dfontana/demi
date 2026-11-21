@@ -28,6 +28,9 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::REQUESTS_RESPOND,
     method::REQUESTS_ACK,
     method::DELIVERIES_ACK,
+    method::BOARDS_THREADS,
+    method::BOARDS_THREAD,
+    method::BOARDS_POST,
 ];
 
 /// Notifications the bridge handles; it ignores any other push.

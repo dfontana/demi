@@ -1,15 +1,24 @@
+mod board;
+mod feature_review;
 mod help;
 mod host;
 mod inbox;
 mod keys;
 mod mouse;
+mod remove;
 mod sync;
 mod text;
 mod tree;
 
-pub use host::{ActionJob, ForegroundAction, Host, HostAction, Snapshot, Subscription};
+pub use host::{
+    ActionJob, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction, Snapshot,
+    Subscription,
+};
+pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
 
+use board::BoardState;
+use feature_review::{FeatureReviewState, draw_feature_review};
 use help::{draw_help, draw_leader};
 use inbox::RequestForm;
 #[cfg(test)]
@@ -60,6 +69,7 @@ const EVENT_POLL: Duration = Duration::from_millis(35);
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
+const ACTION_PENDING_STATUS: &str = "Action pending; draft retained until confirmed";
 const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
 /// The toast a mouse-selection copy shows.
 const COPY_TOAST: &str = "Copied!";
@@ -81,7 +91,9 @@ const HISTORY: usize = 100;
 const POPUP_ROWS: usize = 8;
 const NARROW_LAYOUT_BREAKPOINT: u16 = 92;
 const TREE_MIN_WIDTH: u16 = 25;
-const TREE_MAX_WIDTH: u16 = 42;
+const TREE_MAX_WIDTH: u16 = 56;
+/// Columns a dragged tree border always leaves the agent pane.
+const AGENT_PANE_MIN_WIDTH: u16 = 40;
 const AGENT_HEADER_HEIGHT: u16 = 2;
 const AGENT_LAYOUT_BASE_HEIGHT: u16 = 4;
 const EDITOR_MAX_CONTENT_ROWS: u16 = 5;
@@ -251,6 +263,7 @@ enum Focus {
     Transcript,
     Input,
     Inbox,
+    Board,
 }
 
 #[derive(Clone, Copy)]
@@ -429,6 +442,8 @@ struct PopupState {
 struct HitRects {
     tree_rect: Rect,
     inbox_list_rect: Rect,
+    board_rect: Rect,
+    board_content: Rect,
     /// The last draw used the narrow layout, where one main pane shows at a
     /// time: the agent tree or inbox when focused, otherwise the transcript.
     narrow: bool,
@@ -490,8 +505,16 @@ struct App {
     prior_focus: Focus,
     editor: Editor,
     inbox: InboxState,
+    feature_review: FeatureReviewState,
+    feature_review_open: bool,
+    feature_review_return_focus: Focus,
+    board: BoardState,
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
+    /// The side tree's width set by dragging its border; this session only.
+    tree_width: Option<u16>,
+    /// A left-button drag that started on the side tree's right border.
+    tree_resizing: bool,
     copied_until: Option<Instant>,
     clipboard: Box<dyn TextClipboard>,
     /// Each agent's slash-command catalog, and whether to fetch the
@@ -499,6 +522,8 @@ struct App {
     commands: HashMap<AgentId, Vec<AgentCommand>>,
     commands_due: bool,
     help: bool,
+    /// The `space d` removal dialog, from confirmation to result.
+    remove: Option<remove::RemoveDialog>,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
     /// Runs `$EDITOR` on a draft while the terminal is handed over; tests
@@ -558,13 +583,20 @@ impl Default for App {
             prior_focus: Focus::Tree,
             editor: Editor::default(),
             inbox,
+            feature_review: FeatureReviewState::default(),
+            feature_review_open: false,
+            feature_review_return_focus: Focus::Tree,
+            board: BoardState::default(),
             transcript,
             transcript_drag: None,
+            tree_width: None,
+            tree_resizing: false,
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
             commands: HashMap::new(),
             commands_due: false,
             help: false,
+            remove: None,
             help_scroll: 0,
             external_editor: |_, text| external_edit(text),
             popup,
@@ -639,6 +671,13 @@ impl App {
     fn set_status_kind(&mut self, kind: StatusKind, text: String) {
         self.status_kind = kind;
         self.status = text;
+    }
+
+    pub(super) fn clear_action_pending_status(&mut self) {
+        if self.status == ACTION_PENDING_STATUS {
+            self.set_status(String::new());
+            self.dirty = true;
+        }
     }
 
     fn presence(&self) -> TuiPresenceParams {
@@ -806,7 +845,7 @@ impl App {
         if self.inbox.requests.is_empty() {
             theme::MUTED
         } else if self.mail_pulse_frame {
-            theme::TOOL_NAME
+            theme::MAIL_FLASH
         } else {
             theme::ATTENTION_BOLD
         }
@@ -1003,7 +1042,7 @@ impl App {
         let (tree_area, right_area) = if narrow {
             (Rect::default(), body)
         } else {
-            let split = (area.width / 3).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH);
+            let split = side_tree_width(area.width, self.tree_width);
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(split), Constraint::Min(1)])
@@ -1014,7 +1053,18 @@ impl App {
             self.hit_rects.tree_rect = tree_area;
             self.draw_tree(frame, tree_area);
         }
-        self.draw_agent(frame, right_area);
+        self.hit_rects.board_rect = Rect::default();
+        self.hit_rects.board_content = Rect::default();
+        if self.feature_review_open {
+            self.hit_rects.transcript_hidden = true;
+            self.hit_rects.transcript_inner = Rect::default();
+            self.hit_rects.input_rect = Rect::default();
+            draw_feature_review(frame, body, &self.feature_review);
+        } else if self.focus == Focus::Board {
+            self.draw_board(frame, right_area);
+        } else {
+            self.draw_agent(frame, right_area);
+        }
         // The throbber and the inbox glyph lead the footer at every width.
         let mut lead = Vec::new();
         if let Some(glyph) = self.spinner_glyph() {
@@ -1055,6 +1105,7 @@ impl App {
         } else if self.leader_deadline.is_some() && !self.help {
             draw_leader(frame, area);
         }
+        self.draw_remove(frame, area);
     }
 
     fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1550,6 +1601,21 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     }
     below.extend(widget_lines(WidgetPlacement::BelowEditor));
     (above, below)
+}
+
+/// The side tree's width: a third of the screen within limits, or the
+/// dragged width, which may exceed the default maximum but always leaves
+/// the agent pane `AGENT_PANE_MIN_WIDTH` columns.
+fn side_tree_width(screen: u16, dragged: Option<u16>) -> u16 {
+    match dragged {
+        Some(width) => {
+            let max = screen
+                .saturating_sub(AGENT_PANE_MIN_WIDTH)
+                .max(TREE_MIN_WIDTH);
+            width.clamp(TREE_MIN_WIDTH, max)
+        }
+        None => (screen / 3).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH),
+    }
 }
 
 #[cfg(test)]

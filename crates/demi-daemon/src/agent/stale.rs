@@ -2,6 +2,9 @@ use super::Actor;
 use crate::util::Result;
 use demi_protocol::agent::RunStatus;
 
+/// How Demi's stale-workspace note, prepended to a prompt, begins.
+pub(super) const STALE_NOTE_PREFIX: &str = "[Demi] Your workspace was stale";
+
 impl Actor {
     /// Prepends Demi's stale-update note to a prompt that starts a turn.
     /// Slash commands keep their text; the note waits for a plain prompt.
@@ -84,7 +87,7 @@ impl Actor {
                 )),
             );
             self.stale_note = Some(format!(
-                "[Demi] Your workspace was stale (its commit was rewritten outside this workspace) and has been updated. Edits you made that weren't recorded yet ({files}) were saved in commit {}. Before continuing, bring back exactly those files with `{restore}`. It restores whole files: if one of them was already taken from your workspace (it may be in your parent commits now) or you changed it again since, check the result with `jj diff` and merge by hand. Then run `jj abandon {}` so the saved commit doesn't linger.",
+                "{STALE_NOTE_PREFIX} (its commit was rewritten outside this workspace) and has been updated. Edits you made that weren't recorded yet ({files}) were saved in commit {}. Before continuing, bring back exactly those files with `{restore}`. It restores whole files: if one of them was already taken from your workspace (it may be in your parent commits now) or you changed it again since, check the result with `jj diff` and merge by hand. Then run `jj abandon {}` so the saved commit doesn't linger.",
                 kept.commit, kept.commit
             ));
         }

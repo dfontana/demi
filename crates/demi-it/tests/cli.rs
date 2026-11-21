@@ -461,7 +461,7 @@ fn rate_limited_agent_is_listed_and_resume_continues_the_interrupted_turn() {
 }
 
 #[test]
-fn resume_all_relaunches_only_interrupted_agents() {
+fn resume_all_relaunches_only_interrupted_and_rate_limited_agents() {
     let w = World::sandbox();
     for _ in 0..3 {
         w.ok(&["dispatch", "hi"]);
@@ -470,8 +470,16 @@ fn resume_all_relaunches_only_interrupted_agents() {
         w.idle(name);
     }
     w.ok(&["stop", "w2"]);
+    w.ok(&["stop", "--kill", "w3"]);
     kill_pi(&w, "w1");
-    kill_pi(&w, "w3");
+    let task = fake(json!({"error":"429 TOO MANY REQUESTS"}));
+    w.ok(&["dispatch", "--name", "limited", &task]);
+    // The rate-limit lifecycle appears before the shim finishes stopping.
+    w.until("limited", "fully stopped on a rate limit", |row| {
+        row["lifecycle"]["state"] == "stopped"
+            && row["lifecycle"]["reason"] == "rate_limited"
+            && row["status"] == "idle"
+    });
 
     let bare = w.demi(&["resume"]);
     assert!(!bare.status.success(), "an agent or --all");
@@ -483,11 +491,17 @@ fn resume_all_relaunches_only_interrupted_agents() {
         .map(str::to_owned)
         .collect();
     out.sort();
-    assert_eq!(out, ["w1: resumed", "w3: resumed"]);
+    assert_eq!(out, ["limited: resumed", "w1: resumed"]);
     w.idle("w1");
-    w.idle("w3");
+    w.idle("limited");
+    let show = w.ok(&["show", "limited"]);
+    assert!(show.contains("stopped on a rate limit"), "{show}");
     assert_eq!(w.row("w2")["lifecycle"]["state"], "parked");
-    assert_eq!(w.ok(&["resume", "--all"]), "no interrupted agents\n");
+    assert_eq!(w.row("w3")["lifecycle"]["reason"], "user");
+    assert_eq!(
+        w.ok(&["resume", "--all"]),
+        "no interrupted or rate-limited agents\n"
+    );
 
     // Named resumes run each agent once, report each failure once and go on.
     let w1 = w.row("w1")["id"].as_str().unwrap().to_owned();

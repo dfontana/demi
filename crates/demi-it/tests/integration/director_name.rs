@@ -52,10 +52,12 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
         "agents.send",
         json!({"id":id,"text":fake(json!({"reply":"original history"}))}),
     );
-    assert!(wait(|| c.messages(&id).iter().any(|(kind, text)| kind
-        == "agent_message_chunk"
-        && text == "original history")));
     c.idle(&id);
+    assert!(
+        c.messages(&id)
+            .iter()
+            .any(|(kind, text)| kind == "agent_message_chunk" && text == "original history")
+    );
     let original_session = sql(
         &w,
         &format!("SELECT session_ref FROM agents WHERE id='{id}'"),
@@ -63,8 +65,8 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     let mut director = w.agent_client(&id);
     let child = director.spawn(&w.path("work"), "worker task");
     c.idle(&child);
-    // Await the director's result-push reply, not just an idle row that can
-    // precede the queued turn's agent_start.
+    // Await the director's result-push reply: the push is delivered after
+    // the child settles, so the director's row can still be idle first.
     assert!(wait(|| c
         .messages(&id)
         .iter()

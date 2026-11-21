@@ -1,13 +1,23 @@
-//! Notification-only intent must bridge the observed receipt/start status gap
-//! without changing public run status or admission (Q46).
+//! A send's `started` receipt is the start of its run: the row reports it
+//! (status, admission, push busy-ness) before the receipt's caller is
+//! answered, and the run's settlement or the process exit ends it.
 use super::super::*;
 use super::*;
-use crate::daemon::test_support::{daemon, director_record};
-use demi_adapters::driver::ControlResponse;
+use crate::daemon::test_support::{daemon, director_record, record};
+use demi_adapters::driver::Harness;
+use serde_json::{Value, json};
 
 fn actor(dir: &std::path::Path) -> Actor {
-    let d = daemon(dir);
-    let mut rec = director_record("receipt-gap".into());
+    actor_for(dir, director_record("receipt-gap".into()))
+}
+
+fn actor_for(dir: &std::path::Path, mut rec: AgentRecord) -> Actor {
+    let mut d = daemon(dir);
+    Arc::get_mut(&mut d).unwrap().cfg.limits =
+        Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+            max_running: std::num::NonZeroU32::new(1).unwrap(),
+            ..crate::config::Limits::default()
+        }));
     rec.lifecycle = Lifecycle::Running;
     d.reg.insert_agent(&rec).unwrap();
     let mut actor = Actor::new(d, rec.id, Arc::default());
@@ -16,69 +26,106 @@ fn actor(dir: &std::path::Path) -> Actor {
     actor
 }
 
-#[tokio::test]
-async fn ntfy_started_receipts_stay_pending_until_real_run_events_not_public_idle() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut a = actor(temp.path());
-    for (id, handled) in [("started", false), ("queued", false)] {
-        a.notification_prompts.insert(id.into());
-        a.control_response(id.into(), Ok(ControlResponse::Prompt { handled }))
-            .await;
-        assert!(a.notification_prompts.contains(id));
-        assert_eq!(a.status, RunStatus::Idle);
-        assert_eq!(
-            a.d.reg.agent(&a.id).unwrap().unwrap().run_status,
-            RunStatus::Idle
-        );
-    }
-    a.emit(
-        Cursor {
-            launch: 1,
-            seq: 1,
-            idx: 0,
-        },
-        Timestamp(1),
-        AgentEvent::Status {
-            status: RunStatus::Thinking,
-            detail: None,
-        },
-        EmitMode::Replay,
-    );
-    assert!(
-        a.notification_prompts.is_empty(),
-        "actual run event resolves notification-only intent"
-    );
-    // A delayed started receipt must not re-create intent after that run.
-    a.control_response(
-        "started".into(),
-        Ok(ControlResponse::Prompt { handled: false }),
-    )
+/// An idle worker with the real Pi driver, fed records as the shim log would.
+fn pi_worker(dir: &std::path::Path) -> Actor {
+    let mut a = actor_for(dir, record("worker".into()));
+    let harness = demi_adapters::pi::PiHarness {
+        command: vec!["unused".into()],
+        data: dir.to_path_buf(),
+    };
+    a.launch = 1;
+    a.codec = Some(harness.driver(a.id.clone(), 1, dir.to_path_buf()));
+    a.d.reg.insert_launch(&a.id, 1).unwrap();
+    a.d.reg.set_status(&a.id, RunStatus::Idle).unwrap();
+    a
+}
+
+async fn feed(a: &mut Actor, seq: u64, dir: Dir, value: Value) {
+    a.on_record(Record {
+        seq,
+        dir,
+        at: Timestamp(seq),
+        body: serde_json::to_vec(&value).unwrap(),
+    })
     .await;
-    assert!(a.notification_prompts.is_empty());
+}
+
+async fn prompt(a: &mut Actor, seq: u64) {
+    let line = json!({"type":"prompt","id":"d1","message":"go"});
+    feed(a, seq, Dir::In, line).await;
+}
+
+fn row_status(a: &Actor) -> RunStatus {
+    a.d.reg.agent(&a.id).unwrap().unwrap().run_status
+}
+
+/// Push busy-ness short of the test's missing shim connection.
+fn harness_busy(a: &Actor) -> bool {
+    a.awaiting_input || a.codec.as_ref().is_some_and(|c| c.is_busy())
+}
+
+fn receipt(disposition: &str) -> Value {
+    json!({"type":"response","command":"prompt","id":"d1","success":true,"data":{"disposition":disposition}})
 }
 
 #[tokio::test]
-async fn ntfy_handled_and_refused_prompts_do_not_strand_idle_notifications() {
+async fn a_started_receipt_marks_the_row_running_until_the_run_settles() {
     let temp = tempfile::tempdir().unwrap();
-    let mut a = actor(temp.path());
-    a.notification_prompts
-        .extend(["handled".into(), "refused".into(), "other".into()]);
-    a.control_response(
-        "handled".into(),
-        Ok(ControlResponse::Prompt { handled: true }),
-    )
-    .await;
-    assert!(!a.notification_prompts.contains("handled"));
-    assert!(a.notification_prompts.contains("other"));
-    a.control_response("refused".into(), Err("prompt refused".into()))
-        .await;
-    assert!(!a.notification_prompts.contains("refused"));
-    assert!(a.notification_prompts.contains("other"));
-    a.finish_launch();
-    assert!(
-        a.notification_prompts.is_empty(),
-        "process exit resolves all notification intent"
+    let mut a = pi_worker(temp.path());
+    let (reply, mut rx) = oneshot::channel();
+    a.receipts.controls.insert(
+        "d1".into(),
+        PendingControl::Prompt {
+            reply: Some(reply),
+            disposition: Disposition::Sent,
+        },
     );
+    a.awaiting_input = true;
+    prompt(&mut a, 1).await;
+    assert_eq!(row_status(&a), RunStatus::Idle, "written, not yet accepted");
+    assert!(harness_busy(&a));
+    feed(&mut a, 2, Dir::Out, receipt("started")).await;
+    assert_eq!(rx.try_recv().unwrap(), Ok(Disposition::Sent));
+    assert_eq!(a.status, RunStatus::Thinking);
+    assert_eq!(row_status(&a), RunStatus::Thinking);
+    assert!(!a.d.capacity(None).unwrap(), "a started run holds its slot");
+    assert!(harness_busy(&a));
+    assert!(!a.ready_for_new_turn());
+    feed(&mut a, 3, Dir::Out, json!({"type":"agent_start"})).await;
+    assert_eq!(row_status(&a), RunStatus::Thinking);
+    let settled = json!({"type":"agent_settled","aborted":false});
+    feed(&mut a, 4, Dir::Out, settled).await;
+    assert_eq!(row_status(&a), RunStatus::Idle);
+    assert!(a.d.capacity(None).unwrap());
+    assert!(!harness_busy(&a));
+}
+
+#[tokio::test]
+async fn an_interrupt_before_agent_start_returns_the_row_to_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = pi_worker(temp.path());
+    prompt(&mut a, 1).await;
+    feed(&mut a, 2, Dir::Out, receipt("started")).await;
+    assert_eq!(row_status(&a), RunStatus::Thinking);
+    // Pi settles a run aborted while its before_agent_start handlers ran.
+    let aborted = json!({"type":"agent_settled","aborted":true});
+    feed(&mut a, 3, Dir::Out, aborted).await;
+    assert_eq!(row_status(&a), RunStatus::Idle);
+    assert!(!harness_busy(&a));
+}
+
+#[tokio::test]
+async fn handled_and_refused_prompts_leave_the_row_idle_and_not_busy() {
+    let refused =
+        json!({"type":"response","command":"prompt","id":"d1","success":false,"error":"no"});
+    for response in [receipt("handled"), refused] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = pi_worker(temp.path());
+        prompt(&mut a, 1).await;
+        feed(&mut a, 2, Dir::Out, response.clone()).await;
+        assert_eq!(row_status(&a), RunStatus::Idle, "{response}");
+        assert!(!harness_busy(&a), "{response}");
+    }
 }
 
 #[path = "push_regressions.rs"]

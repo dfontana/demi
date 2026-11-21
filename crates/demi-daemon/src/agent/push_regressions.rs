@@ -36,6 +36,7 @@ fn with_push(dir: &Path, extra: &str) -> (Actor, PathBuf, mpsc::UnboundedReceive
             ring: a.ring.clone(),
             notification_busy: a.notification_busy.clone(),
             notification_restored: a.notification_restored.clone(),
+            delivery_hold: a.delivery_hold.clone(),
         },
     );
     (a, log, rx)
@@ -104,6 +105,7 @@ async fn ntfy_fresh_root_attention_is_immediate_while_an_unrelated_actor_replays
                 ring: Arc::new(Mutex::new(Ring::default())),
                 notification_busy: Arc::new(AtomicBool::new(true)),
                 notification_restored: restored.clone(),
+                delivery_hold: Arc::new(AtomicBool::new(false)),
             },
         );
         if start_phase != 2 {

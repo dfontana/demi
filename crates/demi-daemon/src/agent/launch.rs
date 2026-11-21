@@ -366,6 +366,7 @@ impl Actor {
             }
         };
         self.codec = Some(self.launch_driver(n, rec.cwd));
+        self.owner_prompt = None;
         self.conn = Some(conn);
         self.receipts.pending.push_back(None);
         self.last_seq = 0;
@@ -402,6 +403,7 @@ impl Actor {
             return Ok(());
         }
         self.codec = Some(self.launch_driver(l.n, rec.cwd));
+        self.owner_prompt = None;
         let sock = l
             .shim_sock
             .unwrap_or_else(|| self.d.cfg.paths.shim_sock(&self.id));

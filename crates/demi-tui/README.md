@@ -26,9 +26,9 @@ the same lease (see `crates/demi-daemon/ATTACH.md`).
 
 From the tree or transcript pane, `space s` parks the selected agent,
 `space x` kills it after a `y` confirmation (any other key cancels), `space R`
-resumes it, and `space ctrl+r` resumes every `interrupted` agent (directors
-first, then workers by most recent activity; `resume_all_order`, shared with
-`demi resume --all`). They call the host's `stop`/`resume`, i.e. the daemon's
+resumes it, and `space ctrl+r` resumes interrupted agents and agents stopped
+by a rate limit (directors first, then workers by most recent activity;
+`resume_all_order`, shared with `demi resume --all`). They call the daemon's
 `agents.stop`/`agents.resume`, one at a time like other mutations, and are
 never retried or run automatically. The status line reports the outcome:
 `Parked w1`, `Killed w1`, `Resumed w1`, a daemon refusal (`Resume w1 refused:

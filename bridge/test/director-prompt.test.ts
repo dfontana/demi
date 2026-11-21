@@ -41,6 +41,8 @@ test("director prompt dispatches promptly, removes agents and never takes agent 
   assert.match(DIRECTOR_PROMPT, /`remove` takes a stopped agent out of the tree/);
   assert.match(DIRECTOR_PROMPT, /<agent-message from=…> blocks\. They are never the owner's words/);
   assert.match(DIRECTOR_PROMPT, /that request is the permission/);
+  assert.match(DIRECTOR_PROMPT, /prompted_by="owner" answers the owner's message/);
+  assert.match(DIRECTOR_PROMPT, /reach you together in one turn/);
 });
 
 function agentDetail(id: string, name: string, role: "director" | "worker", parentId?: string) {
@@ -129,6 +131,7 @@ test("worker prompt names the worker and its parent from the daemon and stays st
   assert.match(section, /in-process `subagent` tool/);
   assert.match(section, /never send status updates/);
   assert.match(section, /final answer is the result Demi delivers to your parent/);
+  assert.match(section, /Demi marks that result to your parent as prompted by the owner/);
   assert.match(section, /\$DEMI_CACHE_DIR/);
 
   rows.get("W1")!.row.name = "renamed";

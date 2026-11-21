@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Demi's wire vocabulary (DESIGN §5, §7).
 //!
 //! Transcript items, live updates, permission requests and question forms are
@@ -10,6 +12,7 @@ pub use agent_client_protocol_schema::v1 as acp;
 
 pub mod agent;
 pub mod attach;
+pub mod board;
 pub mod control;
 pub mod daemon;
 pub mod delivery;
@@ -21,6 +24,7 @@ pub mod ids;
 pub mod interaction;
 pub mod mcp;
 pub mod meta;
+pub mod review;
 #[cfg(feature = "codegen")]
 pub mod schema;
 pub mod transcript;
@@ -29,7 +33,7 @@ pub mod ts;
 pub mod workspace;
 
 /// Bumped on any incompatible change to the daemon API or these types.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// For `skip_serializing_if` on scalar fields whose default is omitted.
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {

@@ -16,6 +16,7 @@ import { BridgeDisconnectedError, type BridgeClient } from "./client.ts";
 import { formatResults } from "./delivery.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
+import { registerBoardTools } from "./boards.ts";
 
 const WAIT_RETRY_INITIAL_MS = 250;
 const WAIT_RETRY_MAX_MS = 2_000;
@@ -284,6 +285,8 @@ export function registerDemiTools(
       };
     },
   });
+
+  registerBoardTools(pi, client, TypeBox);
 
   pi.registerTool({
     name: "remove",

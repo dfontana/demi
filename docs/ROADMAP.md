@@ -1,63 +1,99 @@
 # Roadmap
 
-What is built, what is next, and the backlog. Behaviour is specified in [DESIGN.md](DESIGN.md); current state and evidence in [STATUS.md](../STATUS.md); out of scope in [SCOPE.md](SCOPE.md); open owner questions in [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md). Each milestone ends in something the owner can dogfood. Per-ticket briefs, review reports and evidence for M1–M3 are in jj history (the M1/M2/M3 ticket files and PI-UX-GAPS were folded in here on 2026-11-05 in jj change `pplnkzzl`; read them with `jj file show -r pplnkzzl- docs/M2.md`).
+What to build next, in order. Behaviour: [DESIGN](DESIGN.md); current state: [STATUS](../STATUS.md); out of scope: [SCOPE](SCOPE.md); owner questions: [OPEN-QUESTIONS](OPEN-QUESTIONS.md). Older milestone plans, ticket briefs and the retired gap/risk lists are in jj history (`jj file show -r 811433f8 docs/ROADMAP.md`, `… docs/DESIGN.md`).
 
-## Done
+**Built so far** (M0–M2, M3 tickets, images/Mermaid, phone push, cleanup): Pi agents under shims with demid, jj workspaces, CLI and TUI, zmx attach; one global director with native dispatch tools, result/question routing, capacity limits, idle park, notifications; `@` completion, stale-workspace refresh, agent-named workspaces.
 
-**M0 · Spikes.** [REFERENCE › Spike findings](REFERENCE.md#spike-findings).
+**Parent-node boards:** the merged scratch candidate has pull-only coordination for the parent and its immediate children, plus the owner's read-only `space b` view. See [message board](MESSAGE-BOARD.md) for boundaries and acceptance.
 
-**M1 · Pi core, human-driven** (passed the owner's Linux dogfood 2026-10-30, Pi 1.4.0, zmx 0.8.1). Shim, demid (registry, push, park/resume, restart reconcile, history, retention), the Pi adapter, jj workspaces (create, diff, forget), the CLI, TUI v1 and the zmx attach lease. Sleep/wake and kitty graphics after reattach were not run.
+## 1. Director loop (owner, 2026-11-18)
 
-**M2 · Directors** (built 2026-10-31 to 11-03; the M2-14 owner run passed steps 1–7 and 9 on 2026-11-01). The embedded `demi-bridge` Pi extension with native `dispatch`/`send`/`agents`/`stop`/`remove`/`wait`/`result`/`inbox`/`answer` tools; caller identity, attribution and reach; persisted results pushed to parents; question routing to parents with the owner's inbox; one global director with `director new`; launch loadouts (model, thinking, tools, MCP, workspace; profiles were built and then removed); capacity limits with a durable FIFO; idle auto-park; desktop/bell/kitty notifications; rate-limit stop; slash commands, `/model`, `/thinking` and `/compact` from Demi's input; extension status lines and widgets; Pi-style queued messages with alt+↑. **Exit** (the owner adopts the director workflow for daily work) is the owner's call: see Q45.
+Friction from running a director with many workers.
 
-**Dogfood batch (2026-11-04/05)**, from the owner driving a director and workers on Demi itself: agent messages wrapped as `<agent-message>`, agent reach rules, a waiting parent frees its slot, held sends to queued agents, live-reloaded limits, worker role prompt, director `remove`, per-workspace `DEMI_CACHE_DIR` with `[launch.env]` templates, workers' children join the parent's workspace, `[director] exclude_tools`, and TUI work (narrow stacked layout, inbox as a pane, frameless transcript, compact header, tool-row and thinking styling, leader timeout, Backspace over SSH).
+**Built 2026-11-18** (awaiting the owner's try-out): results and questions to a busy parent are held and arrive as one turn when it is idle (DESIGN §5 Push); a worker's result after an owner send carries `prompted_by="owner"` and an excerpt; tree names truncate with aligned status columns at every width; `space d` removes a stopped worker with an explicit workspace choice (DESIGN §12 Removal); a send's `started` receipt reports `thinking` at once (Q46).
 
-**Images and Mermaid diagrams** (built 2026-11-07, display only; moved out of Later): kitty graphics detection that fails closed, Pi image blocks in tool results and user messages, and complete Mermaid blocks as images, drawn with kitty Unicode placeholders; text and ASCII fallbacks otherwise (DESIGN §12). Live terminal behaviour is an owner check (STATUS).
+Next:
+- **Join worker messages.** Worker `send`s (`<agent-message>`) still reach a busy recipient one per model call; joining them needs a durable message queue in demid (DESIGN §5 limit).
+- **Tree metrics on phones.** Below about 34 columns of tree, cost and context % give way to the name; the layout still jumps from full width at 91 columns to a 30-column tree at 92. Revisit after the owner's try-out.
+- **Restart edge cases** (seen in review, not observed): restart replay can briefly free a busy worker's slot before replay catches up; a worker settling while demid is down and whose shim then dies loses that settlement.
 
-**Opt-in phone push** (implemented on mainline in an isolated workspace, not installed): `[notify.ntfy]` configures a server URL/topic for curl delivery of global director questions, errors/rate limits and aggregate idle. iOS-compatible title/plain text/emoji tag only, normal priority; focused fake-curl/config/lifecycle checks, not live delivery (DESIGN §12).
+## 2. Attach less
 
-## M3 · Review (in progress)
+- **MCP and Pi windows in Demi.** Many Pi commands (MCP management and others) need an attach today. First find what Pi's RPC mode exposes, then bring the useful ones into the TUI.
+- **Steering inside an attached Pi** reaches the dispatcher (see §1).
+- **MCP OAuth visibility:** show "needs auth" rather than hiding the server; browser-opening extensions (e.g. plannotator) as a notice.
 
-The built review-workflow improvements below remain in M3 for owner acceptance. The unstarted review and workspace actions move to M6; conflict surfacing remains Later (owner).
+## 3. Remote hosts
 
-| Ticket | State |
-|---|---|
-| M3-01 `@` file completion in the input (DESIGN §12) | built, reviewed; owner try-out pending |
-| M3-02 stale workspaces updated before the next turn (DESIGN §9) | built, reviewed and re-reviewed; owner try-out pending |
-| M3-03 workspaces named `demi-<agent>` (DESIGN §9) | built, reviewed and re-reviewed; in daily use |
+Each machine keeps its own daemon and state; the local TUI and CLI reach a remote demid over SSH; `AgentRow` and the registry gain `host`. Write the design first.
 
-**Outstanding owner decisions:** Q45 (formal M2 exit) and Q46 (report `thinking` on send receipt versus the brief idle lag); neither is decided.
+## 4. Claude Code
 
-**Outstanding acceptance:** after activation, check images and Mermaid in kitty (scroll, resize, attach/return and SSH), and text fallback in Termius and tmux; note zmx behavior and the known terminal-probe input limitation (STATUS › Owner next and Known limits). Try `@` completion, stale-workspace handling, extension UI and Alt+↑, desktop notification and sleep/wake with a busy agent ([DOGFOOD](DOGFOOD.md#owner-try-outs)). These are live owner checks, not implied passes. The [real-Mac check](DOGFOOD.md#real-mac-check) is also outstanding M3 owner acceptance, whenever the Mac is available.
+The Claude adapter (codec, driver, fixtures in `fixtures/claude/`), the permission and questionnaire inbox, `demi mcp` (rmcp stdio MCP server) for Claude directors, the rate-limit meter, per-account capacity (default 4, `limits.per_account`), mixed-harness dispatch. Facts: [REFERENCE › Claude Code headless](REFERENCE.md#claude-code-headless-v21310); design notes in the appendix.
 
-## Backlog (unscheduled; owner to pick)
+**First:** record the residual headless facts REFERENCE lists as unverified (elicitation, `request_user_dialog`, multi-select AskUserQuestion, auto-compaction, `rate_limit_event` warning/rejected states, `--fork-session`, `stop_task`, `initialize` hooks, leaf choice on resume, whether `now` hard-aborts unbackgroundable tools, `get_usage` stability). **Pre-authorized** on S4 terms: Haiku, low effort, subscription, disposable `/tmp` repos, scrubbed, owner checks before commit, about $0.10. Rate-limit states only if they occur naturally; never provoke one.
 
-- **TUI leader actions**: `w` workspace diff/forget, `c` compact, `m` model; `gd`/`gp`/`gi`/`gw` chords outside the input.
-- **Attached-agent steering visibility**: surface owner messages sent directly in an attached agent's Pi TUI to the director, so it can account for manual steering before messaging that agent.
-- **TUI worker removal**: offer a tree action to remove a stopped worker, distinct from leader `x` stop/kill. Confirm the action and make workspace retention versus forgetting and deleting its Demi-owned directory and cache explicit; do not silently choose deletion. Preserve existing removal and shared-workspace safeguards, and surface kept edits and cache warnings.
-- **Config files**: one TOML keymap, Demi's theme file with optional Pi theme import.
-- **Smaller Pi-UX items**: JSONL export, extension `set_editor_text` prefill, jump between prompts. Transcript drag-to-copy is built (DESIGN §12); owner clipboard/terminal acceptance remains.
-- **Engineering debt**: tests that send and then wait for an idle row can pass early: a send returns at Pi's receipt and the row stays idle until `agent_start` (STATUS › Known limits; Q46). An attached-restart test once reported an unexplained `ConnectionReset` (STATUS › Known limits).
+## 5. Review and workspace actions
 
-What Demi won't do is in [SCOPE](SCOPE.md).
+**Feature-review MVP** (merged scratch candidate; owner acceptance pending): review a durable feature across pinned jj rounds, record decisions, blockers, evidence and approval, and reopen its metadata from the CLI or read-only TUI. Demi prints manual Hunk commands and stores only an advisory window ID. See [feature review](FEATURE-REVIEW.md).
 
-## M4 · Claude Code
+- Deeper Hunk integration remains unstarted: no automatic reload, persisted Hunk recovery, comment import or inline diffs in the MVP.
+- kitty `space A`: attach in a new tab (`kitty @ launch --type=tab --cwd <ws> …`, needs `allow_remote_control`), behind a small terminal strategy so other terminals can be added.
+- `space t` / `space e`: a shell or `$EDITOR` in the agent's workspace without touching the lease.
 
-The Claude adapter (codec, driver, fixtures in `fixtures/claude/`), the permission and questionnaire inbox, `demi mcp` (stdio MCP server) for Claude directors, the rate-limit meter, per-account capacity, mixed-harness dispatch. Residual headless facts to record first: DESIGN §14 gap 17 (pre-authorized on S4 terms).
+## Pick up when nearby work touches it
 
-## M5 · Remote hosts
+- TUI leader actions (`w` workspace diff/forget, `c` compact, `m` model) and `gd`/`gp`/`gi`/`gw` chords outside the input.
+- Config: a TOML keymap; a theme file with optional Pi theme import; `resume.message`, `workspaces.root`, `workspaces.default_base`, `harness.<id>.{command, extra_args}`.
+- Workspaces: a not-a-repo badge on shared agents; a CLI flag for `join`.
+- Pi UX: JSONL export, extension `set_editor_text` prefill, jump between prompts; image animation and placement ids.
+- Debt: the unexplained attached-restart `ConnectionReset`; no recorded-fixture test for the Pi codec's `thinking_delta` path and edit diffs (recording needs owner authorization).
+- Daemon API and registry additions (`agents.list` filter, `AgentDetail`, image sends, event-kind filters, `daemon.shutdown(park)`, RSS in `daemon.status`, request kind, usage history) only when a feature needs them.
 
-Right after M4 (owner). Each machine keeps its own daemon and state; the local TUI and CLI reach a remote demid over SSH; `AgentRow` gains `host`. Design to be written before M5.
+### Multi-director mode (proposed; unscheduled)
 
-## M6 · Review and workspace actions
-
-After M5: make reviewing an agent's diff and entering its workspace more convenient. All three items are **not started**:
-
-- Hunk integration: review an agent's diff in Hunk.
-- kitty `space A`: attach in a new kitty tab (DESIGN §12 Attach gestures).
-- `space t` / `space e`: shell or `$EDITOR` in the agent's workspace.
+Retain the single-root tree and default single-director workflow. Only when the owner explicitly adds a project thread, show independently expandable groups with owner-editable labels and restore each group's selection/context without pausing others. Each thread would have its own director context, workers and todos; sends, results and questions/answers must reach the right thread even when not selected. Routing, ownership, persistence and review links remain open design questions. Not part of either the feature-review or board MVP.
 
 ## Later
 
-The ACP adapter once the owner uses an ACP agent (owner); conflict surfacing; transcript search; budgets (spawn `limits`); a session-file fallback for expired launch logs.
+- The ACP adapter once the owner uses an ACP agent. ACP maps `session/prompt`, `session/cancel`, `session/update`, `session/request_permission` and `elicitation/create` almost one-to-one onto Demi's vocabulary; no steer or follow-up; MCP through `session/new.mcpServers`; attach depends on the agent.
+- Conflict surfacing; transcript search; budgets; a session-file fallback for expired launch logs (and a persistent transcript index).
 
+## Owner checks
+
+Live checks only the owner can run; not implementation work. Steps: [DOGFOOD](DOGFOOD.md#owner-try-outs), STATUS › Owner next.
+- **Images and Mermaid** in kitty (scroll clipping, resize refit, recovery after `space a` and `ctrl+g`, over SSH), text fallbacks in Termius and tmux, Demi inside zmx, the terminal-probe input limit.
+- **Stale workspaces**, extension UI and Alt+↑ try-outs.
+- **Sleep/wake** with a busy agent and in-flight requests.
+- **Bridge delivery while attached:** results and questions reaching an attached parent (fake and mocked tests only so far).
+- **[Real-Mac check](DOGFOOD.md#real-mac-check)** when the Mac is available: launchd reparenting, notify-rust's ObjC half, zmx, kitty remote control, `periodic` tmp cleaning of live sockets, Mermaid font discovery.
+
+## Risks
+
+| Risk | Signal | Fallback |
+|---|---|---|
+| `tui-markdown` falls short | dogfooding vs S5b snapshots | an own pulldown-cmark renderer (~1.9k lines); never two, never vendor |
+| `helix-core` git dependency (unversioned API, rare releases) | a tag bump breaks the build | stay pinned; if irrecoverable, reimplement the needed motions (~1k lines) rather than vendor |
+| Harness protocol drift | fixture tests fail on a bump | `#[serde(other)]`/untagged fallbacks; `raw` events |
+| Memory per idle harness | RSS (planned) | parking; lower `max_running`; `--no-extensions` list for Pi workers |
+| A systemd unit stop kills agents (S2c) | agents go `interrupted` with the terminal | accepted (owner) |
+| Claude headless differs from its docs | fixture recording | degrade capabilities (no questionnaires → plain permission) |
+| Handoff feels clunky | dogfooding | a PTY preview (tui-term + vt100), or keep the agent attached until it exits |
+| jj churn with many writers | dogfooding | shared mode for read-only work; the owner (or the director on request) integrates |
+| Shared Claude rate limits | `rate_limit_event` | stop as rate-limited (owner); per-account capacity; manual handoff |
+| Fake-harness fidelity (fake Pi, Python fake zmx) | dogfood differs | fix the fake from the observation; new fixtures only with owner authorization |
+| macOS untested, no CI | the real-Mac check fails | fix on the Mac |
+
+## Appendix: Claude Code design notes (planned, not built)
+
+- **Launch:** `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --permission-prompt-tool stdio --session-id <uuid>` (later `--resume <uuid>`), `--mcp-config <agentDir>/mcp.json --strict-mcp-config`, explicit `--permission-mode auto` (owner; no permission field in `SpawnSpec`). First strip every inherited `CLAUDE*` variable (else transcript saving stops), then set `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`. Never `--bare` (ignores subscription OAuth). Don't send `initialize.supportedDialogKinds` until rendered. The generated `mcp.json` holds the selected servers plus `demi`, with Demi's identity env set explicitly in the `demi` server's `env`; for a Claude director `inherit` means its `mcp_status` set. Plugins, user hooks and CLAUDE.md still load (owner).
+- **Spawn handshake:** `initialize`, with capabilities from the first `system/init` (feature-detect there). A `Capabilities` struct (steer, follow-up, interrupt, compact kind, stats, interaction kinds, MCP scoping kind, set_model, thinking, commands, attach) drives the UI; features degrade, never break.
+- **Send:** user message with Demi's `uuid` and `priority:"next"` (steer) or `"later"` (follow-up), never `"now"`; `cancel_async_message` withdraws one. Receipts: `command_lifecycle` keyed by the uuid. `Interrupt{cancel_queued}`: one `ctrl+c` keeps the queue (runs next), a second cancels it.
+- **Codec:** `stream_event` deltas → chunks; `assistant`/`user` → finalized items; `tool_use`/`tool_result` nested by `parent_tool_use_id`; `result` → usage and turn boundary; `can_use_tool` → interaction, `control_cancel_request` → `Cancelled`; ignore Demi's echoed `control_response`s; own serde types after the TS SDK's `SDKMessage`, with `#[serde(other)]` and a raw fallback. Synthesize a diff for Edit (from `old_string`/`new_string` or `structuredPatch`), make paths cwd-relative, strip Read's `cat -n` gutter. Tool kinds: `Read`/`LS` read, `Grep`/`Glob` search, `Edit`/`MultiEdit`/`Write` edit, `Bash`/`BashOutput`/`KillShell` execute, `WebFetch`/`WebSearch` fetch, `Task`/`Agent` delegate, `TodoWrite` todo, `mcp__server__tool` mcp, `AskUserQuestion` question.
+- **Status and autonomous turns:** `session_state_changed` drives status, not Demi's sends. Background-task completions start turns Demi didn't send (`system/task_notification`, `origin: Harness`); status, delivery and the inbox can't assume a Demi send per turn. Test with `stream-now-backgrounds-bash`.
+- **Stats:** `result.usage` per turn; `get_context_usage` at turn ends and on demand, never on a timer; `rate_limit_event`; `get_usage` read tolerantly.
+- **Compact:** `/compact` prompt; `compact_boundary`. **Hydrate:** the transcript JSONL leaf walk.
+- **Inbox kinds:** permission (allow / allow always / deny, message, updated input); `AskUserQuestion` questionnaire (multi-question, multi-select, previews; answers in `updatedInput`); `elicitation` forms (accept/decline + content); multiselect as checkboxes, questionnaires as tabs with previews, forms generated from JSON schema. Any `can_use_tool` that auto mode still raises routes like other requests.
+- **Rate limits:** `rate_limit_event` with status `rejected` stops the agent as rate-limited (shape to verify).
+- **Attach:** `claude --resume <id>` from the recorded cwd (session ids are per project dir). A second writer forks the session, so attach and resume check `claude agents --json` first and refuse with a notice. `attach.begin` waits only for the current turn; if background tasks still run, offer attach anyway, keep waiting, or interrupt. Decide then whether to detect a `/resume` or fork while attached. Agents without a TUI hide `space a`/`A`.
+- **Trust proposal:** before an attach, read `~/.claude.json`; if neither the cwd nor an ancestor is trusted, ask once ("Trust <workspaces root> for Claude?") and on yes write that root's `hasTrustDialogAccepted: true` (re-read, atomic replace, re-check, since running Claude rewrites the file); on no, attach and let Claude ask. Shared-mode agents use their repo's trust. No setup command (owner).

@@ -118,6 +118,17 @@ def rows():
         # The director, a worker, its subagent and an unrelated top-level agent.
         return [{'id':id,'name':id,'role':role,'depth':depth,'parentId':parent,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0}
             for id, role, depth, parent in [('w1','director',0,None),('w2','worker',1,'w1'),('w3','worker',2,'w2'),('solo','worker',0,None)]]
+    if mode == 'narrow-tree':
+        # A director and workers with long names, questions and usage.
+        def worker(id, name, status, extra):
+            return {'id':id,'name':name,'role':'worker','depth':1,'parentId':'w1','harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':status,'openRequests':0, **extra}
+        cost = lambda p, c: {'usage':{'input':1,'output':1,'cacheRead':0,'cacheWrite':0,'costUsd':c,'at':1,'context':{'window':200000,'percent':p}}}
+        return [{'id':'w1','name':'w1','role':'director','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'thinking','openRequests':0}] + [
+            worker('a', 'refactor-the-authentication-middleware', 'tool', {'openRequests':2, **cost(34, 1.25)}),
+            worker('b', 'short', 'idle', cost(5, 0.1)),
+            worker('c', 'investigate-the-flaky-integration-tests', 'thinking', {'openRequests':1}),
+            worker('d', 'docs', 'idle', {}),
+        ]
     ids = ['w1','w2','w3'] if mode == 'help-mouse' else ['w1','w2']
     return [{'id':id,'name':id,'role':'worker','depth':0,'harness':'pi','cwd':str(root),'lifecycle':{'state':'running'},'status':'idle','openRequests':0} for id in ids]
 def open_request(req):
@@ -222,7 +233,7 @@ if mode == 'backspace':
     os.environ['EDITOR'] = 'python3 '+shlex.quote(str(editor))
 pid, fd = pty.fork()
 if pid == 0: os.execve(binary,[binary],os.environ.copy())
-SIZE = (20, 40) if mode == 'narrow' else (28, 110)
+SIZE = (20, 40) if mode == 'narrow' else (20, 36) if mode == 'narrow-tree' else (28, 110)
 fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',*SIZE,1100 if mode.startswith('graphics') else 0,560 if mode.startswith('graphics') else 0))
 "#,
     pty_screen!(),
@@ -256,6 +267,9 @@ def quiet(period):
     before = len(buf)
     collect(period)
     return len(buf) == before
+def wait_inbox_response():
+    wait_for(lambda: shown('inbox 0') and shown('q quit') and not shown('Action pending'))
+    assert not shown('Inbox response accepted'), screen.text()
 def quit_ui():
     key(ESC+ESC+b'q')
 def wait_exit():
@@ -337,7 +351,8 @@ try:
                     key(b'\r')
                     wait_for(lambda: len(sent) == n+1)
                     assert sent[-1]['text'] == expected, (phase, label, sent[-1])
-                    wait_for(lambda: shown('Message accepted') and not shown('KEEP'))
+                    wait_for(lambda: not shown('KEEP') and not shown('Action pending'))
+                    assert not shown('Message accepted'), screen.text()
             # The inbox editor uses the same terminal-event normalization.
             open_request(text_request('BS', 'w1'))
             key(ESC+ESC+b'r')
@@ -345,7 +360,7 @@ try:
             key(b'\x08'*2+b'\x1b[127;1:2u\x1b[127;1:3u\r')
             wait_for(lambda: len(responses) == 1)
             assert responses[0]['response']['response']['content']['answer'] == 'default', responses
-            wait_for(lambda: shown('Inbox response accepted'))
+            wait_inbox_response()
             quit_ui()
         elif mode == 'gw':
             key(b'ithe dog goes')
@@ -358,7 +373,7 @@ try:
             key(b'creplacement\r')
             wait_for(lambda: len(sent) == 1)
             assert sent[0]['text'] == 'the dog replacement', sent
-            wait_for(lambda: shown('Message accepted'))
+            wait_for(lambda: not shown('the dog replacement') and not shown('Action pending'))
             quit_ui()
         elif mode == 'paste':
             key(b'iPRIVATE DRAFT'+ESC)
@@ -381,10 +396,14 @@ try:
             wait_for(lambda: shown('not sent again') and shown('original new draft'))
             assert len(sent)==1, sent
             release.set()
-            wait_for(lambda: shown('Message accepted'))
-            wait_for(lambda: shown('original new draft'))
-            key(b'\r')
-            wait_for(lambda: len(sent)==2)
+            # Quiet success preserves the draft and the duplicate-send warning.
+            # Try Enter until the worker has processed the first completion.
+            def submit_after_completion():
+                if len(sent) == 2:
+                    return True
+                key(b'\r')
+                return len(sent) == 2
+            wait_for(submit_after_completion)
             assert sent[0]['text']=='original' and sent[1]['text']=='original new draft', sent
             # The accepted send clears the draft and puts the input back in
             # Insert; an Esc sent before that completion would be undone.
@@ -425,8 +444,9 @@ try:
             push('row', busy)
             wait_for(lambda: shown('thinking'))
             release.set()
-            wait_for(lambda: 'Message accepted' in footer())
-            animates('Message accepted')
+            wait_for(lambda: spinning() and 'Action pending' not in footer())
+            assert 'Message accepted' not in footer(), footer()
+            animates('')
             assert shown('original edited while waiting'), screen.text()
             # Ctrl+C is the existing interrupt action, not a local spinner
             # cancellation. It stops only after the daemon confirms idle.
@@ -488,7 +508,7 @@ try:
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B', responses
             assert responses[0]['response']['response']['content']['answer']=='default-B', responses
-            wait_for(lambda: shown('Inbox response accepted'))
+            wait_inbox_response()
             quit_ui()
         elif mode == 'cancel':
             key(b'r[]x')
@@ -502,7 +522,7 @@ try:
             wait_for(lambda: len(responses)==1)
             assert responses[0]['requestId']=='B' and responses[0]['response']['response']['action']=='cancel', responses
             # The completion resets the inbox editor; quit only after it.
-            wait_for(lambda: shown('Inbox response accepted'))
+            wait_inbox_response()
             quit_ui()
         elif mode == 'inbox-help':
             key(b'r')
@@ -554,8 +574,9 @@ try:
             wait_for(lambda: buf.count(b'\x07')==2)
             key(b' ')
             wait_for(lambda: shown('Leader') and shown('ctrl+r resume all'))
-            for row in ['a attach    r inbox', 's park      x kill', 'R resume   ctrl+r resume all', '? help']:
-                assert shown(row), screen.text()
+            for action in ['a attach', 'r inbox', 's park', 'x kill', 'R resume',
+                           'ctrl+r resume all', 'b Board', 'v review', '? help', 'd remove']:
+                assert shown(action), screen.text()
             key(b'?')
             wait_for(lambda: shown('Keys') and shown('needing input') and shown('Inbox'))
             assert not shown('space a'), 'leader actions belong in the popup'
@@ -618,7 +639,7 @@ try:
                 key(b'iplain\r')
             wait_for(lambda: len(sent) == 1)
             assert sent[0]['text'] == expected, sent
-            wait_for(lambda: shown('Message accepted'))
+            wait_for(lambda: expected not in '\n'.join(screen.text().splitlines()[-4:]) and not shown('Action pending'))
             quit_ui()
         elif mode == 'narrow':
             # 40x20: one pane at a time; the tree nests, folds and opens transcripts.
@@ -688,6 +709,24 @@ try:
             # A click on the input focuses it; the slash popup still draws.
             key(b'\x1b[<0;3;18M\x1b[<0;3;18m/')
             wait_for(lambda: shown('Commands') and shown('no matching command') and shown('w3 Pi'))
+            quit_ui()
+        elif mode == 'narrow-tree':
+            # 36x20, a phone over SSH: long names truncate; the status glyph,
+            # cost and question badge columns line up and stay on screen.
+            wait_for(lambda: shown('Agents') and shown('docs') and shown('?2'))
+            tree = [l for l in screen.text().split('\n') if l.startswith('│') and l.rstrip().endswith('│') and any(g in l for g in '◐○⚙')]
+            assert len(tree) == 5, screen.text()
+            glyph = [next(i for i, ch in enumerate(l) if ch in '◐○⚙') for l in tree]
+            assert len(set(glyph)) == 1, screen.text()
+            assert all(len(l) == 36 for l in tree), screen.text()
+            long = next(l for l in tree if 'refac' in l)
+            assert '…' in long and long.endswith('?2│') and '$1.25' in long, long
+            assert next(l for l in tree if 'inves' in l).endswith('?1│'), screen.text()
+            assert len({l.index('$') + len(l.split('$')[1].split()[0]) for l in tree if '$' in l}) == 1, screen.text()
+            # The selected truncated name shows whole on the bottom border.
+            assert not shown('investigate-the-flaky'), screen.text()
+            key(b'jj')
+            wait_for(lambda: shown('investigate-the-flaky'))
             quit_ui()
         elif mode == 'attach-quit':
             key(b' a')
@@ -762,6 +801,11 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
 #[test]
 fn narrow_terminal_shows_one_pane_at_a_time() {
     adversarial_pty("narrow");
+}
+
+#[test]
+fn narrow_tree_truncates_long_names_and_keeps_status_columns_aligned() {
+    adversarial_pty("narrow-tree");
 }
 
 #[test]
@@ -969,11 +1013,11 @@ until_cli(['show', 'w1'], lambda out: 'message from pty' in out)
 # Its completion clears the draft and puts the input back in Insert; an
 # Esc sent before the TUI handled it would be undone.
 deadline = time.monotonic() + 10
-while 'Message accepted' not in screen.text():
+while 'message from pty' in '\n'.join(screen.text().splitlines()[-4:]) or 'Action pending' in screen.text():
     if time.monotonic() >= deadline:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
-        print('TUI did not report the send accepted', file=sys.stderr)
+        print('TUI did not clear the sent draft', file=sys.stderr)
         sys.exit(2)
     collect(b'__never__', 0.1)
 os.write(fd, esc + esc + b'q')
@@ -1116,11 +1160,19 @@ wait_reply()
 # The send's completion clears the draft and puts the input back in Insert;
 # an Esc sent before the TUI handled it would be undone.
 end = time.monotonic() + 10
-while 'Message accepted' not in screen.text():
-    if time.monotonic() >= end: fail('TUI did not report the send accepted')
+def draft_cleared():
+    prompt = '\n'.join(screen.text().splitlines()[-4:])
+    return 'INSERT' in prompt and 'fake:{"reply":"director reply"}' not in prompt and 'Action pending' not in prompt
+while not draft_cleared():
+    if time.monotonic() >= end: fail('TUI did not clear the sent draft')
     pump(.1)
-# Esc to Normal, Esc to the tree, then quit.
-os.write(fd, b'\x1b[27u\x1b[27uq')
+# Wait for tree focus and pace raw Esc separately from the quit key.
+while 'q quit' not in screen.text().splitlines()[-1]:
+    if time.monotonic() >= end: fail('TUI did not return to the tree')
+    os.write(fd, b'\x1b')
+    until = time.monotonic() + .15
+    while time.monotonic() < until: pump(.03)
+os.write(fd, b'q')
 end = time.monotonic() + 8
 while time.monotonic() < end:
     got, status = os.waitpid(pid, os.WNOHANG)
@@ -1537,7 +1589,7 @@ crash('w3')
 os.write(fd, b' \x12')
 wait_state('w3', 'running')
 wait_state('w4', 'running')
-wait_screen('Resumed all 2 interrupted agents')
+wait_screen('Resumed all 2 agents')
 if rows()['w1']['lifecycle']['state'] != 'stopped': fail('resume all touched a stopped agent')
 os.write(fd, b'q')
 end = time.monotonic() + 8
@@ -1562,4 +1614,259 @@ fail('TUI did not exit after q')
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
+    use serde_json::json;
+
+    let mut world = World::socket_only();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let parent = common::ensure_director(&mut owner);
+    let mut lead = world.agent_client(&parent);
+    let author = lead.id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":world.path("work"), "name":"board-author"}),
+    );
+    let mut worker = world.agent_client(&author);
+    let posted = worker.ok(
+        "boards.post",
+        json!({"parentId":parent,"clientKey":"contract-1","draft":{
+            "kind":"root","topic":"contract","title":"Shared status schema",
+            "body":format!("Status can be absent. {}\nEND-OF-ROOT", "Status is optional for every entry. ".repeat(45))
+        }}),
+    );
+    let script = concat!(
+        r#"
+import codecs, fcntl, os, pty, re, select, signal, struct, sys, termios, time
+"#,
+        pty_screen!(),
+        r#"
+binary = os.environ['DEMI_BIN']
+esc = b'\x1b[27u'
+cols = int(sys.argv[1])
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 28, cols, 0, 0))
+    os.execve(binary, [binary], os.environ.copy())
+screen = Screen(28, cols)
+
+def until(text):
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        if text in screen.text(): return
+        if select.select([fd], [], [], 0.09)[0]:
+            screen.feed(os.read(fd, 65536))
+    raise AssertionError('missing %r:\n%s' % (text, screen.text()))
+
+try:
+    until('director')
+    # The terminal probe initially drains keystrokes. Give it time to settle.
+    time.sleep(1.1)
+    os.write(fd, b' b')
+    until('Shared status schema')
+    os.write(fd, b'\r')
+    until('Status can be absent.')
+    until('board-author')
+    os.write(fd, b'iDO-NOT-SEND\r')
+    # PageDown repeatedly to the long root's tail (not a separate post).
+    os.write(fd, b'\x1b[6~' * 10)
+    until('END-OF-ROOT')
+    os.write(fd, esc)
+    until('Shared status schema')
+    os.write(fd, esc + b'q')
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got:
+            pid = 0
+            assert os.waitstatus_to_exitcode(status) == 0, status
+            break
+        time.sleep(.05)
+    assert not pid, 'TUI did not exit on q after leaving the board'
+finally:
+    if pid:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+"#
+    );
+    for cols in ["56", "110"] {
+        let output = world
+            .cmd("python3")
+            .args(["-c", script, cols])
+            .env("TERM", "xterm-256color")
+            .env("DEMI_BIN", BIN)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "board PTY at {cols} columns:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    let detail = owner.ok(
+        "boards.thread",
+        json!({"parentId":parent,"threadId":posted["threadId"]}),
+    );
+    assert_eq!(detail["thread"]["replyCount"], 0);
+    for agent in [&parent, &author] {
+        assert!(!owner.transcript(agent).to_string().contains("DO-NOT-SEND"));
+    }
+}
+
+/// `space d` removes stopped workers with each workspace choice and refuses
+/// a running one, over plain keys only (SSH clients drop many modified keys).
+#[test]
+fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_one() {
+    let world = World::new();
+    let repo = world.init_repo("repo", "a.txt", "base contents\n", true);
+    // Names sort before the director, so the tree order is known.
+    let names = ["a1-busy", "a2-keep", "a3-forget", "a4-delete"];
+    for name in names {
+        world.ok(&[
+            "dispatch",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--isolated",
+            "--base",
+            "main",
+            "--name",
+            name,
+            "task",
+        ]);
+    }
+    for name in names {
+        world.idle(name);
+    }
+    for name in &names[1..] {
+        world.ok(&["stop", "--kill", name]);
+        world.until(name, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+    }
+    let dir = |name: &str| PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
+    let (keep, forget, delete) = (dir("a2-keep"), dir("a3-forget"), dir("a4-delete"));
+    let delete_cache = world.path(&format!(
+        "home/.cache/demi/ws/{}",
+        world.row("a4-delete")["workspaceId"].as_str().unwrap()
+    ));
+    fs::create_dir_all(delete_cache.join("target")).unwrap();
+    fs::write(delete_cache.join("target/built"), "x").unwrap();
+
+    let driver = concat!(
+        r#"
+import codecs, fcntl, os, pty, re, select, signal, struct, sys, termios, time
+binary = os.environ['DEMI_BIN']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(binary, [binary], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 110, 0, 0))
+"#,
+        pty_screen!(),
+        r#"
+screen = Screen()
+def fail(message):
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print(message + '\n' + screen.text(), file=sys.stderr)
+    sys.exit(2)
+def pump(timeout):
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if ready:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            return
+        screen.feed(data)
+def wait(*texts):
+    deadline = time.monotonic() + 15
+    while not all(t in screen.text() for t in texts):
+        if time.monotonic() >= deadline:
+            fail('timed out waiting for %r' % (texts,))
+        pump(0.08)
+def gone(text):
+    deadline = time.monotonic() + 15
+    while text in screen.text():
+        if time.monotonic() >= deadline:
+            fail('%r still on screen' % text)
+        pump(0.08)
+def keys(data):
+    os.write(fd, data)
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        pump(0.05)
+def select_row(index):
+    keys(b'k' * 12 + b'j' * index)
+wait('a1-busy', 'a4-delete')
+# A running worker is refused without a dialog.
+select_row(0)
+keys(b' d')
+wait('Remove a1-busy refused', 'stop it before removal')
+# Keep: the default.
+select_row(1)
+keys(b' d')
+wait('Remove a2-keep (stopped)?', 'Workspace: demi-a2-keep@')
+# Enter is the default choice.
+keys(b'\r')
+wait('Removed a2-keep.', 'Workspace kept at', 'run in its repo: jj workspace forget demi-a2-keep')
+keys(b'x')
+gone('·   a2-keep')  # its tree row
+# Forget, keeping the directory.
+select_row(1)
+keys(b' d')
+wait('Remove a3-forget (stopped)?')
+keys(b'f')
+wait('Removed a3-forget.', 'Workspace forgotten; directory kept at')
+keys(b'x')
+gone('·   a3-forget')  # its tree row
+# Forget and delete the directory and cache.
+select_row(1)
+keys(b' d')
+wait('Remove a4-delete (stopped)?')
+keys(b'D')
+wait('Removed a4-delete.', 'directory and cache deleted')
+keys(b'x')
+gone('·   a4-delete')  # its tree row
+keys(b'q')
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    got, status = os.waitpid(pid, os.WNOHANG)
+    if got == pid:
+        sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 4)
+    pump(0.1)
+fail('TUI did not exit after q')
+"#
+    );
+    let out = world
+        .cmd("python3")
+        .arg("-c")
+        .arg(driver)
+        .env("DEMI_BIN", BIN)
+        .output()
+        .expect("python3 with stdlib pty is required for this test");
+    assert!(
+        out.status.success(),
+        "PTY driver failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let left: Vec<String> = world
+        .rows()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(left.iter().any(|n| n == "a1-busy"), "{left:?}");
+    for gone in &names[1..] {
+        assert!(
+            !left.iter().any(|n| n == gone),
+            "{gone} still listed: {left:?}"
+        );
+    }
+    let jj_workspaces = world.jj(&repo, &["workspace", "list"]);
+    assert!(jj_workspaces.contains("demi-a2-keep"), "{jj_workspaces}");
+    assert!(!jj_workspaces.contains("demi-a3-forget"), "{jj_workspaces}");
+    assert!(!jj_workspaces.contains("demi-a4-delete"), "{jj_workspaces}");
+    assert!(keep.join("a.txt").exists() && forget.join("a.txt").exists());
+    assert!(!delete.exists(), "deleted workspace dir remains");
+    assert!(!delete_cache.exists(), "workspace cache remains");
 }

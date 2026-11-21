@@ -627,6 +627,11 @@ fn idle_requires_each_prompt_receipt_before_a_fresh_state_sample() {
         second["command"] = json!("prompt");
         second["id"] = json!("d2");
         feed(&mut c, &[second, during_preflight, early_state]);
+        if receipt["data"]["disposition"] == "started" {
+            // The started run keeps the agent busy until it settles.
+            assert!(c.is_busy());
+            feed(&mut c, &[json!({"type":"agent_settled","aborted":false})]);
+        }
         assert!(!c.is_busy());
         assert!(
             !c.idle_confirmed(),
@@ -670,6 +675,89 @@ fn prompt_acceptance_is_not_run_completion() {
     );
     assert!(!c.idle_confirmed());
     assert!(c.is_busy());
+}
+
+fn prompt_receipt(id: &str, disposition: &str) -> Value {
+    json!({"type":"response","command":"prompt","id":id,"success":true,"data":{"disposition":disposition}})
+}
+
+#[test]
+fn a_started_receipt_reports_thinking_before_agent_start() {
+    let mut c = codec();
+    c.decode_input(
+        br#"{"type":"prompt","id":"d1","message":"one"}"#,
+        Timestamp(1),
+    );
+    let receipt = feed(&mut c, &[prompt_receipt("d1", "started")]);
+    assert_eq!(statuses(&receipt), [(RunStatus::Thinking, None)]);
+    assert!(c.is_busy(), "the run exists before agent_start");
+    let started = feed(&mut c, &[json!({"type":"agent_start"})]);
+    assert!(statuses(&started).is_empty(), "no duplicate status");
+    let settled = feed(&mut c, &[json!({"type":"agent_settled","aborted":false})]);
+    assert_eq!(statuses(&settled), [(RunStatus::Idle, None)]);
+    assert!(!c.is_busy());
+}
+
+#[test]
+fn a_started_run_aborted_or_exited_before_agent_start_does_not_stay_thinking() {
+    // Pi emits agent_settled for every started run, also one aborted while
+    // its before_agent_start handlers ran.
+    let mut c = codec();
+    c.decode_input(
+        br#"{"type":"prompt","id":"d1","message":"one"}"#,
+        Timestamp(1),
+    );
+    let events = feed(
+        &mut c,
+        &[
+            prompt_receipt("d1", "started"),
+            json!({"type":"agent_settled","aborted":true}),
+        ],
+    );
+    assert_eq!(
+        statuses(&events),
+        [
+            (RunStatus::Thinking, None),
+            (RunStatus::Idle, Some("interrupted".into()))
+        ]
+    );
+    assert!(!c.is_busy());
+    // A process exit in the gap: the driver forgets the run.
+    c.decode_input(
+        br#"{"type":"prompt","id":"d2","message":"two"}"#,
+        Timestamp(2),
+    );
+    feed(&mut c, &[prompt_receipt("d2", "started")]);
+    assert!(c.is_busy());
+    c.finish();
+    assert!(!c.is_busy());
+}
+
+#[test]
+fn queued_handled_and_refused_receipts_change_no_status() {
+    for receipt in [
+        prompt_receipt("d1", "queued"),
+        prompt_receipt("d1", "handled"),
+        json!({"type":"response","command":"prompt","id":"d1","success":false,"error":"no"}),
+        // A receipt nobody sent is not a run.
+        prompt_receipt("stranger", "started"),
+    ] {
+        let mut c = codec();
+        c.decode_input(
+            br#"{"type":"prompt","id":"d1","message":"one"}"#,
+            Timestamp(1),
+        );
+        let events = feed(&mut c, std::slice::from_ref(&receipt));
+        assert!(statuses(&events).is_empty(), "{receipt}");
+    }
+    // Steering a running agent is answered `queued`: still one run.
+    let mut c = codec();
+    feed(&mut c, &[json!({"type":"agent_start"})]);
+    c.decode_input(
+        br#"{"type":"prompt","id":"d1","message":"steer","streamingBehavior":"steer"}"#,
+        Timestamp(1),
+    );
+    assert!(statuses(&feed(&mut c, &[prompt_receipt("d1", "queued")])).is_empty());
 }
 
 #[test]

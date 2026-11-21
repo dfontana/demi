@@ -109,5 +109,23 @@
       }
     ],
     "expected": "<agent-result id=\"W4\" name=\"limited\" turn=\"5\" status=\"rate_limited\">\npartial\nmore\n\n\nerror: quota\r\ntry <later> &gt; λ\n</agent-result>\n<agent-result id=\"W5\" name=\"interrupted\" turn=\"6\" status=\"interrupted\">\nlast text\n</agent-result>\n<agent-result id=\"W6\" name=\"empty error\" turn=\"7\" status=\"error\">\n\n</agent-result>\n<agent-result id=\"W7\" name=\"reply\" turn=\"8\" status=\"done\">\nreply\nmore\n</agent-result>"
+  },
+  {
+    "name": "an owner-prompted turn carries prompted_by and its escaped excerpt as attributes",
+    "deliveries": [
+      {
+        "id": "D8",
+        "workerId": "W8",
+        "workerName": "steered",
+        "parentId": "P1",
+        "turn": 9,
+        "status": "done",
+        "text": "did what the owner asked",
+        "truncated": false,
+        "ownerPrompt": "use <b>\"quotes\"</b> & stop … 雪🦀",
+        "settledAt": 49
+      }
+    ],
+    "expected": "<agent-result id=\"W8\" name=\"steered\" turn=\"9\" status=\"done\" prompted_by=\"owner\" prompt=\"use &lt;b&gt;&quot;quotes&quot;&lt;/b&gt; &amp; stop … 雪🦀\">\ndid what the owner asked\n</agent-result>"
   }
 ]

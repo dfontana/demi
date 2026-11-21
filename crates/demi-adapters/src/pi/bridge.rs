@@ -30,6 +30,10 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../../../../bridge/src/tools.ts"),
     ),
     (
+        "boards.ts",
+        include_bytes!("../../../../bridge/src/boards.ts"),
+    ),
+    (
         "delivery.ts",
         include_bytes!("../../../../bridge/src/delivery.ts"),
     ),

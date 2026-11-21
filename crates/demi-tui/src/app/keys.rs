@@ -37,12 +37,21 @@ impl App {
         self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
+        if self.focus == Focus::Board {
+            if self.help {
+                self.route_help_key(key);
+            } else {
+                self.board_key(key);
+            }
+            return None;
+        }
         // Cancel the prefix before modal/focus routing, but let Esc continue to
         // the same handler it would have reached without a pending leader.
         if key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some() {
             self.clear_leader();
         }
-        if self.route_kill_confirmation(key)
+        if self.route_remove_dialog(key)
+            || self.route_kill_confirmation(key)
             || self.picker_key(key)
             || self.route_alt_up(key)
             || self.route_interrupt_key(key)
@@ -57,11 +66,27 @@ impl App {
             self.clear_leader();
             return self.leader_key(key);
         }
+        if self.feature_review_open {
+            self.feature_review_key(key);
+            return None;
+        }
+
+        // The global leader is available from the editor's Normal mode too;
+        // in Insert mode a space remains ordinary prompt text.
+        if self.focus == Focus::Input
+            && !self.editor.is_inserting()
+            && key.code == CrosstermKeyCode::Char(' ')
+        {
+            self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
+            self.dirty = true;
+            return None;
+        }
 
         let focus = self.focus;
         match focus {
             Focus::Inbox => self.inbox_key(key, worker),
             Focus::Input => self.input_key(key, worker),
+            Focus::Board => self.board_key(key),
             _ if self.shared_key(key) => {}
             Focus::Tree => self.tree_key(key),
             Focus::Transcript => self.transcript_key(key),
@@ -89,7 +114,7 @@ impl App {
         // running turn continues.
         if key.modifiers == KeyModifiers::ALT
             && key.code == CrosstermKeyCode::Up
-            && self.focus != Focus::Inbox
+            && !matches!(self.focus, Focus::Inbox | Focus::Board)
         {
             match self.selected.clone() {
                 // Nothing of the owner's queued: clearing would only requeue the rest.
@@ -117,7 +142,9 @@ impl App {
     }
 
     fn route_interrupt_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('c')
+        if self.focus != Focus::Board
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == CrosstermKeyCode::Char('c')
         {
             let target = if self.focus == Focus::Inbox {
                 self.inbox
@@ -211,6 +238,108 @@ impl App {
         true
     }
 
+    fn open_feature_review(&mut self) {
+        if !self.feature_review_open {
+            self.feature_review_return_focus = self.focus;
+            self.feature_review_open = true;
+        }
+        self.feature_review.detail = None;
+        self.feature_review.detail_scroll = 0;
+        self.request_review_list();
+    }
+
+    fn request_review_list(&mut self) {
+        if self.pending.is_some() {
+            self.set_status("Another host request is queued; press r to refresh review".into());
+            return;
+        }
+        self.feature_review.generation = self.feature_review.generation.wrapping_add(1);
+        self.feature_review.refreshing = true;
+        self.feature_review.loading_detail = false;
+        self.feature_review.error = None;
+        self.pending = Some(Work::ReviewList {
+            generation: self.feature_review.generation,
+        });
+        self.dirty = true;
+    }
+
+    fn request_review_detail(&mut self) {
+        if self.pending.is_some() {
+            self.set_status(
+                "Another host request is queued; press Enter to open review detail".into(),
+            );
+            return;
+        }
+        let Some(summary) = self.feature_review.selected() else {
+            return;
+        };
+        let params = demi_protocol::review::ReviewGetParams {
+            feature_id: summary.feature_id.clone(),
+            round: None,
+        };
+        self.feature_review.generation = self.feature_review.generation.wrapping_add(1);
+        self.feature_review.refreshing = true;
+        self.feature_review.loading_detail = true;
+        self.feature_review.error = None;
+        self.pending = Some(Work::ReviewGet {
+            params,
+            generation: self.feature_review.generation,
+        });
+        self.dirty = true;
+    }
+
+    fn feature_review_key(&mut self, key: KeyEvent) {
+        match key.code {
+            CrosstermKeyCode::Esc => {
+                self.feature_review.invalidate_request();
+                if self.feature_review.detail.take().is_some() {
+                    self.feature_review.detail_scroll = 0;
+                } else {
+                    self.feature_review_open = false;
+                    self.focus = self.feature_review_return_focus;
+                    self.sync_editor_agent();
+                }
+            }
+            CrosstermKeyCode::Char('r') => {
+                if self.feature_review.detail.is_some() {
+                    self.request_review_detail();
+                } else {
+                    self.request_review_list();
+                }
+            }
+            CrosstermKeyCode::Enter if self.feature_review.detail.is_none() => {
+                self.request_review_detail();
+            }
+            CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
+                if self.feature_review.detail.is_some() {
+                    self.feature_review.detail_scroll =
+                        self.feature_review.detail_scroll.saturating_sub(1);
+                } else {
+                    self.feature_review.move_selection(-1);
+                }
+            }
+            CrosstermKeyCode::Down | CrosstermKeyCode::Char('j') => {
+                if self.feature_review.detail.is_some() {
+                    self.feature_review.detail_scroll =
+                        self.feature_review.detail_scroll.saturating_add(1);
+                } else {
+                    self.feature_review.move_selection(1);
+                }
+            }
+            CrosstermKeyCode::PageUp if self.feature_review.detail.is_some() => {
+                self.feature_review.detail_scroll =
+                    self.feature_review.detail_scroll.saturating_sub(10);
+            }
+            CrosstermKeyCode::PageDown if self.feature_review.detail.is_some() => {
+                self.feature_review.detail_scroll =
+                    self.feature_review.detail_scroll.saturating_add(10);
+            }
+            CrosstermKeyCode::Char('?') => self.help = true,
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
     pub(super) fn shared_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             CrosstermKeyCode::Tab => self.cycle_focus(),
@@ -274,9 +403,17 @@ impl App {
                 self.set_status_kind(StatusKind::ConfirmKill(id), prompt);
                 None
             }
+            (LeaderAction::Remove, _) => {
+                self.open_remove();
+                None
+            }
             (LeaderAction::Resume, Some(id)) => {
                 let status = format!("Resuming {}…", self.agent_name(&id));
                 self.queue_lifecycle(Work::Resume(vec![id]), status);
+                None
+            }
+            (LeaderAction::Board, _) => {
+                self.open_board();
                 None
             }
             (LeaderAction::Inbox, _) => {
@@ -289,11 +426,70 @@ impl App {
                 self.resume_all();
                 None
             }
+            (LeaderAction::FeatureReview, _) => {
+                self.open_feature_review();
+                None
+            }
             (LeaderAction::Help, _) => {
                 self.help = true;
                 None
             }
         }
+    }
+
+    fn board_key(&mut self, key: KeyEvent) {
+        match key.code {
+            CrosstermKeyCode::Esc => {
+                if self.board.back() {
+                    if !self.board.is_open() {
+                        self.focus = Focus::Tree;
+                    }
+                    self.dirty = true;
+                }
+            }
+            CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
+                self.board.move_selection(-1);
+                self.dirty = true;
+            }
+            CrosstermKeyCode::Down | CrosstermKeyCode::Char('j') => {
+                self.board.move_selection(1);
+                self.dirty = true;
+            }
+            CrosstermKeyCode::PageUp => {
+                self.board.scroll_detail(-(PAGE_ROWS as isize));
+                self.dirty = true;
+            }
+            CrosstermKeyCode::PageDown => {
+                self.board.scroll_detail(PAGE_ROWS as isize);
+                self.dirty = true;
+            }
+            CrosstermKeyCode::Enter => {
+                self.board.open_selected();
+                self.dirty = true;
+            }
+            CrosstermKeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.board.refresh();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_board(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            self.set_status(NO_AGENT_SELECTED.into());
+            return;
+        };
+        let Some(row) = self.agents.iter().find(|row| row.id == id) else {
+            self.set_status(NO_AGENT_SELECTED.into());
+            return;
+        };
+        self.transcript_drag = None;
+        self.board.open(row.id.clone(), row.name.clone());
+        self.popup.picker = None;
+        self.popup.picker_load = None;
+        self.focus = Focus::Board;
+        self.dirty = true;
     }
 
     /// Whether the visible footer is still the kill confirmation.
@@ -317,14 +513,14 @@ impl App {
         Work::Stop { id, mode, before }
     }
 
-    /// Resume every `interrupted` agent; only ever on the owner's request.
+    /// Resume interrupted and rate-limit-stopped agents on the owner's request.
     fn resume_all(&mut self) {
         let ids = resume_all_order(&self.agents);
         if ids.is_empty() {
-            self.set_status("No interrupted agents to resume".into());
+            self.set_status("No interrupted or rate-limited agents to resume".into());
             return;
         }
-        let status = format!("Resuming {} interrupted agent(s)…", ids.len());
+        let status = format!("Resuming {} agent(s)…", ids.len());
         self.queue_lifecycle(Work::Resume(ids), status);
     }
 
@@ -782,7 +978,7 @@ impl App {
                 Focus::Inbox
             }
             Focus::Inbox => Focus::Input,
-            Focus::Input => Focus::Tree,
+            Focus::Input | Focus::Board => Focus::Tree,
         };
     }
 

@@ -2,7 +2,7 @@
 
 ## Pick up a session
 
-1. Read `STATUS.md`, `docs/ROADMAP.md` (milestones and backlog), `docs/SCOPE.md` (what Demi won't do), `docs/OPEN-QUESTIONS.md` (questions waiting on the owner), and the parts of `docs/DESIGN.md` you'll touch (§14 lists the open gaps). Check external facts in `docs/REFERENCE.md`, not from memory.
+1. Read `STATUS.md`, `docs/ROADMAP.md` (milestones, backlog, open gaps, risks), `docs/SCOPE.md` (what Demi won't do), `docs/OPEN-QUESTIONS.md` (questions waiting on the owner), and the parts of `docs/DESIGN.md` you'll touch. Check external facts in `docs/REFERENCE.md`, not from memory.
 2. Use **jj**, not git. Inspect `jj diff -r @` first. Continue a revision only for the same task; otherwise create and describe a new one. Use jj workspaces for parallel work.
 3. Do a bounded piece of work and test it. Keep `STATUS.md` short and current: replace stale entries rather than appending history (jj keeps it), record evidence and limits briefly, and leave an explicit next action. Update DESIGN.md whenever behaviour or a boundary changes. When the owner answers a question, take it out of `docs/OPEN-QUESTIONS.md` and record the answer where it applies: DESIGN, SCOPE or ROADMAP.
 

@@ -65,6 +65,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Forget { agents, delete_dir } => {
             each_agent(c, agents, "forgotten", |c, a| forget(c, a, delete_dir))
         }
+        Cmd::Review(review) => super::review::command(c, review),
         Cmd::Inbox => inbox(c),
         Cmd::Answer {
             request,
@@ -361,7 +362,7 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
         })
         .collect::<Vec<_>>();
     if targets.is_empty() {
-        outln!("no interrupted agents");
+        outln!("no interrupted or rate-limited agents");
     }
     each_target(c, targets, "resumed", resume_one)
 }

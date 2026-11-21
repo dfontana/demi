@@ -142,6 +142,7 @@ pub(crate) struct Client {
     /// Notifications read while awaiting a reply (subscribers only).
     notes: VecDeque<Value>,
     notification_settings: NotificationSettings,
+    capabilities: Vec<String>,
 }
 
 impl Client {
@@ -159,6 +160,7 @@ impl Client {
             poisoned: false,
             notes: VecDeque::new(),
             notification_settings: NotificationSettings::default(),
+            capabilities: Vec::new(),
         })
     }
 
@@ -200,6 +202,10 @@ impl Client {
         self.notification_settings
     }
 
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
+    }
+
     fn hello(&mut self, paths: &Paths) -> Result<()> {
         self.hello_as(paths, ClientKind::Cli)
     }
@@ -232,6 +238,7 @@ impl Client {
                 }
             })?;
         self.notification_settings = info.notification_settings;
+        self.capabilities = info.capabilities;
         Ok(())
     }
 

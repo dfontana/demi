@@ -51,6 +51,9 @@ pub enum RemoveWorkspace {
     /// any other agent uses it, parked or ended ones included (they could
     /// be resumed there). The owner checks/merges changes first.
     Forget,
+    /// `Forget` under the same checks, but the directory and its cache stay
+    /// (the TUI's forget-and-keep choice).
+    ForgetKeepDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

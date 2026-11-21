@@ -1,13 +1,17 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
+use demi_protocol::board::{
+    BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
+};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
     Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
 };
-use demi_protocol::history::{TranscriptPage, TranscriptPosition};
+use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
+use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
@@ -18,6 +22,20 @@ pub struct Snapshot {
     pub agents: Vec<AgentRow>,
     pub requests: Vec<InteractionRequest>,
     pub notification_settings: NotificationSettings,
+}
+
+/// On-demand read-only board operations. They deliberately stay outside the
+/// event stream and never carry a post or attention mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardRead {
+    Threads(BoardThreadsParams),
+    Thread(BoardThreadParams),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardReadResult {
+    Threads(BoardPage<BoardThreadSummary>),
+    Thread(Box<BoardThreadPage>),
 }
 
 /// The daemon's push stream (`events.subscribe`).
@@ -46,6 +64,17 @@ pub trait Host {
     ) -> Result<Box<dyn Subscription>, String>;
     /// Fetch rows and the open inbox.
     fn snapshot(&mut self) -> Result<Snapshot, String>;
+    /// Fetch durable feature-review summaries. Optional until the host/daemon
+    /// supports review.v1.
+    fn review_list(&mut self) -> Result<Vec<ReviewSummary>, String> {
+        Err("Feature review unavailable".into())
+    }
+    /// Fetch current-round detail for one feature.
+    fn review_get(&mut self, _params: ReviewGetParams) -> Result<ReviewDetail, String> {
+        Err("Feature review unavailable".into())
+    }
+    /// Fetch one bounded board view on demand; boards are never pushed.
+    fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;
     /// The newest transcript page, or the page before `before`.
     fn transcript(
         &mut self,
@@ -61,6 +90,8 @@ pub trait Host {
     /// an agent that isn't running may change nothing.
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
     fn resume(&mut self, id: &AgentId) -> Result<(), String>;
+    /// `agents.remove`: demid enforces every removal rule.
+    fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult, String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
     fn compact(

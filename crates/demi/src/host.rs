@@ -13,11 +13,15 @@ use demi_protocol::daemon::{
     Notification, RequestsListParams, RespondParams, SendMode, SendParams, StopMode, StopParams,
     SubscribeParams, TuiPresenceParams,
 };
-use demi_protocol::history::{TranscriptPage, TranscriptParams, TranscriptPosition};
+use demi_protocol::history::{
+    RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
+    TranscriptPosition,
+};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 
-use crate::client::CallResult;
+use crate::client::{CallError, CallResult};
 use crate::{Client, attach};
 
 #[cfg(test)]
@@ -73,6 +77,7 @@ impl demi_tui::Host for TuiHost {
     ) -> Result<Box<dyn demi_tui::Subscription>> {
         let mut client = Client::connect_tui(&self.paths)?;
         client.subscribe(SubscribeParams { ids: None, since })?;
+        self.client = None;
         Ok(Box::new(Subscription(client)))
     }
 
@@ -89,6 +94,34 @@ impl demi_tui::Host for TuiHost {
             agents,
             requests,
             notification_settings,
+        })
+    }
+
+    fn review_list(&mut self) -> Result<Vec<ReviewSummary>> {
+        self.rpc(Client::review_list)
+            .map_err(|error| error.to_string())
+    }
+
+    fn review_get(&mut self, params: ReviewGetParams) -> Result<ReviewDetail> {
+        self.rpc(|client| client.review_get(params))
+            .map_err(|error| error.to_string())
+    }
+
+    fn board_read(&mut self, request: demi_tui::BoardRead) -> Result<demi_tui::BoardReadResult> {
+        self.rpc(|client| {
+            if !client.has_capability("boards.v1") {
+                return Err(CallError::message(
+                    "Boards unavailable (daemon does not advertise boards.v1)",
+                ));
+            }
+            match request {
+                demi_tui::BoardRead::Threads(params) => client
+                    .boards_threads(params)
+                    .map(demi_tui::BoardReadResult::Threads),
+                demi_tui::BoardRead::Thread(params) => client
+                    .boards_thread(params)
+                    .map(|page| demi_tui::BoardReadResult::Thread(Box::new(page))),
+            }
         })
     }
 
@@ -138,6 +171,15 @@ impl demi_tui::Host for TuiHost {
 
     fn resume(&mut self, id: &AgentId) -> Result<()> {
         self.rpc(|c| c.resume(id)).map(drop)
+    }
+
+    fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
+        self.rpc(|c| {
+            c.remove(RemoveParams {
+                id: id.clone(),
+                workspace,
+            })
+        })
     }
 
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {

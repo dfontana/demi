@@ -77,6 +77,15 @@ fn quiet(w: &World, n: usize) {
     assert_eq!(calls(w).len(), n, "{:?}", titles(w, calls(w).len()));
 }
 
+fn quiet_for(w: &World, n: usize, duration: Duration) {
+    std::thread::sleep(duration);
+    let got: Vec<_> = calls(w)
+        .iter()
+        .map(|call| call.title().to_owned())
+        .collect();
+    assert_eq!(got.len(), n, "unexpected ntfy calls: {got:?}");
+}
+
 fn answer(c: &mut Client, id: &str) {
     c.until(id, "waiting", |r| r["status"] == "waiting_input");
     let request = c.ok("requests.list", json!({"agentId": id}))[0]["id"].clone();
@@ -184,21 +193,27 @@ fn ntfy_pushes_director_attention_once_with_fixed_text_and_curl_arguments() {
 }
 
 #[test]
-fn ntfy_idle_waits_for_the_whole_tree_and_ignores_worker_questions_interrupts_and_stats() {
+fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attention() {
     let mut w = ntfy_world();
     w.config(NTFY);
     w.start();
     let mut c = w.client();
     let d = ensure_director(&mut c);
-    // A worker waiting on its own question still has work in progress, so
-    // the director's finish is not global idle, nor is the question pushed.
+    // This human-parented worker is outside the director's tree. Its open
+    // question neither becomes phone attention nor delays the director's idle.
     let worker = c.spawn(&w.path("work"), &ask("select", json!({})));
     c.until(&worker, "waiting", |r| r["status"] == "waiting_input");
     c.ok("agents.send", json!({"id": d, "text": "quick"}));
     c.idle(&d);
-    quiet(&w, 0);
-    answer(&mut c, &worker);
     assert_eq!(titles(&w, 1), ["Director settled"]);
+    answer(&mut c, &worker);
+    c.idle(&worker);
+    c.ok(
+        "agents.send",
+        json!({"id":worker, "text":"another unrelated worker turn"}),
+    );
+    c.idle(&worker);
+    quiet(&w, 1);
     // Passive session statistics are not new work.
     for _ in 0..3 {
         c.ok(
@@ -209,9 +224,61 @@ fn ntfy_idle_waits_for_the_whole_tree_and_ignores_worker_questions_interrupts_an
     // An interrupted run is not a successful finish.
     let slow = json!({"reply": "slow", "chunks": 1, "delay_ms": 4000});
     c.ok("agents.send", json!({"id": d, "text": fake(slow)}));
-    c.until(&d, "busy", |r| r["status"] != "idle");
     c.ok("agents.interrupt", json!({"id": d}));
     c.idle(&d);
+    quiet(&w, 1);
+}
+
+#[test]
+fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_director_turn() {
+    let mut w = ntfy_world();
+    w.config(NTFY);
+    w.start();
+    let mut c = w.client();
+    let d = ensure_director(&mut c);
+
+    // The first worker is an idle parent; its own child is deep in the tree.
+    // Stop the parent while the child runs so the result can be claimed by the
+    // owner without starting another agent or director turn.
+    let mut from_director = w.agent_client(&d);
+    let parent = from_director.id(
+        "agents.spawn",
+        json!({"role":"worker", "name":"idle-parent", "cwd":w.path("work")}),
+    );
+    c.idle(&parent);
+    let task = ask("select", json!({}));
+    let mut from_parent = w.agent_client(&parent);
+    let delegate = from_parent.id(
+        "agents.spawn",
+        json!({"role":"worker", "name":"deep-delegate", "cwd":w.path("work"), "task":task}),
+    );
+    c.until(&delegate, "waiting for input", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "waiting_input"
+    });
+    c.ok("agents.stop", json!({"id":parent, "mode":"kill"}));
+
+    // The director's successful finish cannot notify while a descendant is
+    // active, even though its own row is idle.
+    c.ok(
+        "agents.send",
+        json!({"id":d, "text":"finish while delegate runs"}),
+    );
+    c.idle(&d);
+    quiet_for(&w, 0, Duration::from_millis(2500));
+    answer(&mut c, &delegate);
+    c.idle(&delegate);
+
+    // Claim the descendant's owed result as the owner. That clears the final
+    // pending route without producing another director turn.
+    let result = c.ok("agents.wait", json!({"timeoutMs":1000}));
+    let deliveries = result["deliveries"].as_array().unwrap();
+    assert!(
+        deliveries
+            .iter()
+            .any(|delivery| delivery["workerId"] == delegate)
+    );
+    assert_eq!(c.ok("agents.result", json!({"id":d}))["turn"], 1);
+    assert_eq!(titles(&w, 1), ["Director settled"]);
     quiet(&w, 1);
 }
 

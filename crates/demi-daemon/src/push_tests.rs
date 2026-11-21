@@ -135,6 +135,8 @@ fn ntfy_queued_prompts_and_owed_results_are_work_in_progress() {
     settle(&d.reg, &a, 1, TurnStatus::Done, "not sent to phone");
     assert_eq!(snapshot(&service, &d), Some(Alert::Idle));
     let mut worker = record("worker".into());
+    worker.parent_id = Some(a.id.clone());
+    worker.spec.parent_id = worker.parent_id.clone();
     worker.lifecycle = Lifecycle::Running;
     d.reg.insert_agent(&worker).unwrap();
     d.reg.apply_live_event(
@@ -149,7 +151,6 @@ fn ntfy_queued_prompts_and_owed_results_are_work_in_progress() {
     d.reg
         .apply_live_event(&worker.id, &AgentEvent::Queue(vec![]));
     // A result still owed to a parent is work, even while both rows say idle.
-    worker.parent_id = Some(a.id.clone());
     settle(&d.reg, &worker, 1, TurnStatus::Done, "not sent to phone");
     assert_eq!(snapshot(&service, &d), None);
     let deliveries = d.reg.pending_deliveries().unwrap();
@@ -160,6 +161,96 @@ fn ntfy_queued_prompts_and_owed_results_are_work_in_progress() {
         )
         .unwrap();
     assert_eq!(snapshot(&service, &d), Some(Alert::Idle));
+}
+
+#[test]
+fn ntfy_idle_uses_only_the_director_tree_and_matches_lifecycle_work_states() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = configured(temp.path());
+    let service = PushService::default();
+    let director = director(&d);
+    settle(&d.reg, &director, 1, TurnStatus::Done, "finished");
+
+    let mut child = record("child".into());
+    child.parent_id = Some(director.id.clone());
+    child.spec.parent_id = child.parent_id.clone();
+    child.lifecycle = Lifecycle::Running;
+    d.reg.insert_agent(&child).unwrap();
+
+    let mut grandchild = record("grandchild".into());
+    grandchild.parent_id = Some(child.id.clone());
+    grandchild.spec.parent_id = grandchild.parent_id.clone();
+    grandchild.lifecycle = Lifecycle::Running;
+    grandchild.run_status = RunStatus::Thinking;
+    d.reg.insert_agent(&grandchild).unwrap();
+    assert_eq!(snapshot(&service, &d), None, "deep active work blocks idle");
+
+    // An unrelated human-parented worker is not part of this director's tree.
+    let mut unrelated = record("unrelated".into());
+    unrelated.lifecycle = Lifecycle::Running;
+    unrelated.run_status = RunStatus::Thinking;
+    d.reg.insert_agent(&unrelated).unwrap();
+    d.reg.set_status(&grandchild.id, RunStatus::Idle).unwrap();
+    assert_eq!(
+        snapshot(&service, &d),
+        Some(Alert::Idle),
+        "the director tree is quiet even if a separate tree is active"
+    );
+
+    for status in [
+        RunStatus::Starting,
+        RunStatus::Thinking,
+        RunStatus::Tool,
+        RunStatus::WaitingInput,
+        RunStatus::Compacting,
+        RunStatus::Retrying,
+        RunStatus::RateLimited,
+        RunStatus::Error,
+    ] {
+        d.reg.set_lifecycle(&child.id, &Lifecycle::Running).unwrap();
+        d.reg.set_status(&child.id, status).unwrap();
+        assert_eq!(
+            snapshot(&service, &d),
+            None,
+            "running {status:?} blocks idle"
+        );
+    }
+    d.reg.set_status(&child.id, RunStatus::Idle).unwrap();
+
+    // Queued/starting/attached are pending or owner-driven work even before a
+    // harness status can say why. Terminal process states are not work alone.
+    for lifecycle in [Lifecycle::Queued, Lifecycle::Starting, Lifecycle::Attached] {
+        d.reg.set_lifecycle(&child.id, &lifecycle).unwrap();
+        assert_eq!(snapshot(&service, &d), None, "{lifecycle:?} blocks idle");
+    }
+    for lifecycle in [
+        Lifecycle::Parked { auto: None },
+        Lifecycle::Stopped(StopReason::User),
+        Lifecycle::Stopped(StopReason::RateLimited { resets_at: None }),
+        Lifecycle::Exited,
+        Lifecycle::Interrupted {
+            reason: Some("test".into()),
+        },
+        Lifecycle::Failed {
+            message: "test".into(),
+        },
+    ] {
+        d.reg.set_lifecycle(&child.id, &lifecycle).unwrap();
+        assert_eq!(
+            snapshot(&service, &d),
+            Some(Alert::Idle),
+            "terminal child state is not active work: {lifecycle:?}"
+        );
+    }
+
+    d.reg
+        .set_lifecycle(&director.id, &Lifecycle::Stopped(StopReason::User))
+        .unwrap();
+    assert_eq!(
+        snapshot(&service, &d),
+        None,
+        "a stopped director did not finish"
+    );
 }
 
 #[tokio::test]

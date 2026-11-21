@@ -31,7 +31,7 @@ test("normal and isolated typed calls keep wire params, scalar/list/null replies
         requests.push(request);
         let result: unknown;
         switch (request.method) {
-          case "hello": result = { daemonVersion: "test", protocolVersion: 5, capabilities: [] }; break;
+          case "hello": result = { daemonVersion: "test", protocolVersion: 6, capabilities: [] }; break;
           case "agents.send": result = "queued"; break;
           case "requests.list": result = []; break;
           case "agents.result":
@@ -62,8 +62,8 @@ test("normal and isolated typed calls keep wire params, scalar/list/null replies
       { method: "agents.send", params: { id: "a", text: "λ🙂" } },
     ]);
     assert.deepEqual(requests.filter((r) => r.method === "hello").map((r) => r.params), [
-      { client: "bridge", protocolVersion: 5, agentId: "caller" },
-      ...Array.from({ length: 3 }, () => ({ client: "cli", protocolVersion: 5, agentId: "caller" })),
+      { client: "bridge", protocolVersion: 6, agentId: "caller" },
+      ...Array.from({ length: 3 }, () => ({ client: "cli", protocolVersion: 6, agentId: "caller" })),
     ]);
     drop = true;
     await assert.rejects(client.callIsolated("agents.result", { id: "a" }), BridgeDisconnectedError);

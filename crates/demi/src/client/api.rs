@@ -3,6 +3,9 @@
 
 use demi_protocol::agent::{AgentRow, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams, AttachStatus};
+use demi_protocol::board::{
+    BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
+};
 use demi_protocol::control::{
     AgentCommand, AgentControlParams, AgentControlResult, CompactParams, CompactResult,
     ConfigureParams, ConfigureResult, ModelsResult,
@@ -14,6 +17,10 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use demi_protocol::interaction::InteractionRequest;
+use demi_protocol::review::{
+    ReviewBindParams, ReviewCreateParams, ReviewDetail, ReviewGetParams, ReviewPublishParams,
+    ReviewRecordParams, ReviewRound, ReviewSummary,
+};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -162,6 +169,20 @@ impl Client {
         self.request(method::TUI_PRESENCE, &params, "decode presence")
     }
 
+    pub(crate) fn boards_threads(
+        &mut self,
+        params: BoardThreadsParams,
+    ) -> CallResult<BoardPage<BoardThreadSummary>> {
+        self.request(method::BOARDS_THREADS, &params, "decode board threads")
+    }
+
+    pub(crate) fn boards_thread(
+        &mut self,
+        params: BoardThreadParams,
+    ) -> CallResult<BoardThreadPage> {
+        self.request(method::BOARDS_THREAD, &params, "decode board thread")
+    }
+
     pub(crate) fn workspace_diff(&mut self, id: &AgentId) -> CallResult<String> {
         self.by_id(method::WORKSPACES_DIFF, id, "decode workspace diff")
     }
@@ -175,6 +196,48 @@ impl Client {
             &params,
             "decode workspace forget",
         )
+    }
+
+    pub(crate) fn review_list(&mut self) -> CallResult<Vec<ReviewSummary>> {
+        self.request(
+            method::REVIEW_LIST,
+            &Empty::default(),
+            "decode feature reviews",
+        )
+    }
+
+    pub(crate) fn review_get(&mut self, params: ReviewGetParams) -> CallResult<ReviewDetail> {
+        self.request(method::REVIEW_GET, &params, "decode feature review")
+    }
+
+    pub(crate) fn review_create(
+        &mut self,
+        params: ReviewCreateParams,
+    ) -> CallResult<ReviewSummary> {
+        self.request(
+            method::REVIEW_CREATE,
+            &params,
+            "decode created feature review",
+        )
+    }
+
+    pub(crate) fn review_publish(
+        &mut self,
+        params: ReviewPublishParams,
+    ) -> CallResult<ReviewRound> {
+        self.request(
+            method::REVIEW_PUBLISH,
+            &params,
+            "decode published review round",
+        )
+    }
+
+    pub(crate) fn review_record(&mut self, params: ReviewRecordParams) -> CallResult<ReviewDetail> {
+        self.request(method::REVIEW_RECORD, &params, "decode recorded review")
+    }
+
+    pub(crate) fn review_bind(&mut self, params: ReviewBindParams) -> CallResult<ReviewSummary> {
+        self.request(method::REVIEW_BIND, &params, "decode review binding")
     }
 
     pub(crate) fn attach_release(&mut self, id: &AgentId) -> CallResult<AttachStatus> {

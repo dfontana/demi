@@ -5,7 +5,7 @@ use crate::daemon::RESUME_MESSAGE;
 use crate::registry::AgentRecord;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
-use demi_protocol::agent::{Lifecycle, StopReason};
+use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
 use demi_protocol::daemon::{Disposition, SendMode};
 use demi_protocol::meta::Origin;
@@ -88,7 +88,6 @@ impl Actor {
         .await;
         match ready {
             Ok((id, line)) => {
-                self.notification_prompts.insert(id.clone());
                 self.receipts.delivery.insert(id.clone(), reply);
                 self.awaiting_input = true;
                 if !self
@@ -96,7 +95,6 @@ impl Actor {
                     .await
                 {
                     self.receipts.delivery.remove(&id);
-                    self.notification_prompts.remove(&id);
                 }
             }
             Err(e) => {
@@ -119,8 +117,6 @@ impl Actor {
         };
         let encoded = codec.encode(&cmd)?;
         if matches!(cmd, HarnessCommand::Send { .. }) {
-            self.notification_prompts
-                .extend(encoded.response_ids.iter().cloned());
             self.awaiting_input = true;
         }
         for line in encoded.lines {
@@ -128,9 +124,6 @@ impl Actor {
                 .req(ShimRequest::Write { line: Some(line) }, tag.clone())
                 .await
             {
-                for id in &encoded.response_ids {
-                    self.notification_prompts.remove(id);
-                }
                 return Err(SHIM_CONNECTION_FAILED.into());
             }
         }
@@ -380,9 +373,8 @@ impl Actor {
 
     /// Whether push notifications must treat this agent as busy
     /// (`commands_waiting`: its command queue is not empty). Broader than
-    /// both readiness notions: it also covers the prompt receipt to
-    /// `agent_start` gap, replay and a lost connection. Telemetry only; it
-    /// never changes lifecycle, admission or the codec.
+    /// both readiness notions: it also covers replay and a lost connection.
+    /// Telemetry only; it never changes lifecycle, admission or the codec.
     pub(super) fn busy_for_notifications(&self, commands_waiting: bool) -> bool {
         !self.caught_up()
             || commands_waiting
@@ -390,9 +382,39 @@ impl Actor {
             || self.receipts.outstanding()
             || self.awaiting_input
             || self.attach.awaiting_hydrate
-            || !self.notification_prompts.is_empty()
             || (self.codec.is_some() && self.conn.is_none())
             || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
+    }
+
+    /// Result and request pushes wait while a live harness runs, or is about
+    /// to start, a run, so a burst of them reaches it as one new turn rather
+    /// than one queued follow-up each (Pi drains follow-ups one per model
+    /// call). A turn that ended in error takes a push like an idle one. With
+    /// no live harness (parked) nothing is held: the push relaunches it.
+    pub(super) fn holds_deliveries(&self, caught_up: bool, commands_waiting: bool) -> bool {
+        if self.conn.is_none() {
+            return false;
+        }
+        !caught_up
+            || commands_waiting
+            || self.stopping.is_some()
+            // Not a waiting_input status alone: an extension command's dialog
+            // can close outside a run and leave it behind (open dialogs and
+            // a running harness are checked below).
+            || self.status.is_working()
+            || self.status == RunStatus::Starting
+            || self.awaiting_input
+            || !self.receipts.delivery.is_empty()
+            || self
+                .codec
+                .as_ref()
+                .is_some_and(|c| c.has_open_requests() || c.is_busy())
+            || self.receipts.controls.values().any(|p| {
+                matches!(
+                    p,
+                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }
+                )
+            })
     }
 
     /// No turn is running or waiting to start: the next prompt starts one.

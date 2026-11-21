@@ -158,6 +158,7 @@ pub(crate) fn settle(
             error: None,
             usage: None,
         },
+        None,
     )
     .unwrap();
 }

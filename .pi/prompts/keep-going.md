@@ -8,7 +8,7 @@ Additional direction for this invocation: ${@:-Follow the documented next action
 
 ## Pick up the work
 
-- Follow `AGENTS.md`. Read `STATUS.md`, `docs/ROADMAP.md`, the gaps in `docs/DESIGN.md` (§14), the active ticket if any, and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
+- Follow `AGENTS.md`. Read `STATUS.md`, `docs/ROADMAP.md` (including its open gaps), the active ticket if any, and its linked evidence/handoff. Inspect the session todo list if available; reconcile it against repository state rather than treating stale todos as authoritative.
 - Read the relevant `docs/DESIGN.md` sections before changing a boundary. Check external facts in `docs/REFERENCE.md` and unresolved owner decisions in `docs/OPEN-QUESTIONS.md`.
 - Use jj, not git. Inspect `jj diff -r @` before edits. Preserve existing work; continue the revision only for the same task, otherwise create and describe a new revision. Never discard unrelated changes.
 - Run the appropriate baseline tests before implementation. Distinguish pre-existing failures from regressions. Choose a bounded acceptance increment within the active ticket; state the target briefly and track its steps with the todo tool.

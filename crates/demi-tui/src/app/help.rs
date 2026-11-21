@@ -13,8 +13,11 @@ pub(super) enum LeaderAction {
     Inbox,
     Park,
     Kill,
+    Remove,
     Resume,
     ResumeAll,
+    FeatureReview,
+    Board,
     Help,
 }
 
@@ -59,8 +62,11 @@ pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('s', false, LeaderAction::Park, "park"),
     LeaderBinding::new('x', false, LeaderAction::Kill, "kill"),
     LeaderBinding::new('R', false, LeaderAction::Resume, "resume"),
+    LeaderBinding::new('b', false, LeaderAction::Board, "Board"),
     LeaderBinding::new('r', true, LeaderAction::ResumeAll, "resume all"),
+    LeaderBinding::new('v', false, LeaderAction::FeatureReview, "review"),
     LeaderBinding::new('?', false, LeaderAction::Help, "help"),
+    LeaderBinding::new('d', false, LeaderAction::Remove, "remove"),
 ];
 
 /// The help overlay's sections. The page step is `PAGE_ROWS` (a test keeps
@@ -109,6 +115,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("/", "slash commands: ↑/↓ choose, tab complete"),
             ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
             ("/model, /thinking + space", "open the picker"),
+        ],
+    ),
+    (
+        "Board",
+        &[
+            ("j/k, ↑/↓", "select or scroll"),
+            ("enter", "open thread / More…"),
+            ("ctrl+r", "refresh from first page"),
+            ("esc", "back / close board"),
         ],
     ),
     (

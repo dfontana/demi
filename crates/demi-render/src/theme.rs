@@ -27,7 +27,8 @@ pub const AGENT_RETRYING_GLYPH: &str = "…";
 pub const AGENT_RATE_LIMITED_GLYPH: &str = "⏸";
 pub const AGENT_ERROR_GLYPH: &str = "!";
 
-pub const ACCENT: Style = Style::new().fg(Color::Cyan);
+pub const ACCENT_COLOR: Color = Color::Cyan;
+pub const ACCENT: Style = Style::new().fg(ACCENT_COLOR);
 pub const ATTENTION: Style = Style::new().fg(Color::Yellow);
 pub const SELECTED: Style = ACCENT.add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 pub const HIGHLIGHT: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -39,8 +40,13 @@ pub const OK: Style = Style::new().fg(Color::Green);
 pub const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 /// Bold in the text's own colour: headings, names, table headers.
 pub(crate) const STRONG: Style = Style::new().add_modifier(Modifier::BOLD);
-/// Tool names, and the waiting-mail pulse.
+/// Tool names.
 pub const TOOL_NAME: Style = Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD);
+/// The inbox indicator's bright phase: accent-color background with a legible foreground.
+pub const MAIL_FLASH: Style = Style::new()
+    .fg(Color::Black)
+    .bg(ACCENT_COLOR)
+    .add_modifier(Modifier::BOLD);
 pub const CODE: Style = ACCENT;
 /// The owner's turns and agent names; also the editor's normal-mode label.
 pub const OWNER: Style = ACCENT.add_modifier(Modifier::BOLD);

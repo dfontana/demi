@@ -19,7 +19,6 @@ async fn grouped_state_shim_refusals_keep_ordered_answer_and_delivery_correlatio
     );
     let (delivery, mut delivery_rx) = oneshot::channel();
     a.receipts.delivery.insert("delivery".into(), delivery);
-    a.notification_prompts.insert("delivery".into());
     a.receipts
         .pending
         .extend([Some("answer".into()), Some("delivery".into()), None]);
@@ -35,7 +34,6 @@ async fn grouped_state_shim_refusals_keep_ordered_answer_and_delivery_correlatio
         delivery_rx.try_recv().unwrap(),
         Err("shim refused delivery write".into())
     );
-    assert!(a.notification_prompts.is_empty());
     assert!(a.receipts.answers.is_empty());
     assert!(a.receipts.delivery.is_empty());
     a.shim_msg(ShimMsg::Reply(json!({"ok": true}))).await;

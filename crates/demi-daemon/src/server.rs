@@ -12,7 +12,7 @@ use demi_protocol::control::{
     AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
 };
 use demi_protocol::daemon::{
-    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Hello, IdParams, InterruptResult,
+    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Empty, Hello, IdParams, InterruptResult,
     Notification, RequestsListParams, ResolveParams, RespondParams, RpcError, RpcRequest,
     RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
 };
@@ -25,6 +25,9 @@ use demi_protocol::ids::{AgentId, Cursor};
 use demi_protocol::interaction::RequestsAckParams;
 use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
+use demi_protocol::review::{
+    ReviewBindParams, ReviewCreateParams, ReviewGetParams, ReviewPublishParams, ReviewRecordParams,
+};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +37,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::agent::{AttachReleaseError, Cmd};
+use crate::board_rpc;
 use crate::daemon::Daemon;
 use crate::registry::{AgentRecord, DeliveryState, RequestState, WorkspaceRecord};
 
@@ -169,6 +173,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut buf = Vec::new();
     let mut greeted = false;
     let mut caller_id: Option<AgentId> = None;
+    // Set only from a successful hello; review routes require this identity.
+    let mut caller_kind: Option<ClientKind> = None;
     let mut tui_registration = None;
     let mut tasks = Vec::new();
     let mut registration = None;
@@ -219,6 +225,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     match hello(&d, req.params) {
                         Ok((result, h)) => {
                             greeted = true;
+                            caller_kind = Some(h.client);
                             caller_id = h.agent_id;
                             match h.client {
                                 ClientKind::Tui => {
@@ -336,9 +343,10 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             // Everything else runs concurrently: a slow park doesn't hold up
             // the connection's other requests. Replies carry their ids.
             _ => {
-                let (d, out, caller_id) = (d.clone(), out.clone(), caller_id.clone());
+                let (d, out, caller_id, caller_kind) =
+                    (d.clone(), out.clone(), caller_id.clone(), caller_kind);
                 tasks.push(tokio::spawn(async move {
-                    let r = call(&d, &req.method, req.params, caller_id).await;
+                    let r = call(&d, &req.method, req.params, caller_id, caller_kind).await;
                     reply(&out, id, r).await;
                 }));
             }
@@ -526,13 +534,41 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     let result = DaemonInfo {
         daemon_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
-        capabilities: vec!["attach.pi.zmx".into()],
+        capabilities: vec![
+            "attach.pi.zmx".into(),
+            "review.v1".into(),
+            "boards.v1".into(),
+        ],
         notification_settings: d.cfg.notify,
     };
     Ok((
         serde_json::to_value(result).expect("hello result serializes"),
         h,
     ))
+}
+
+fn authorize_review(
+    client: Option<ClientKind>,
+    caller_id: Option<&AgentId>,
+) -> std::result::Result<(), RpcError> {
+    match (client, caller_id) {
+        (Some(ClientKind::Cli | ClientKind::Tui), None) => Ok(()),
+        _ => Err(refused(
+            "feature review is available only to an unbound CLI or TUI owner client",
+        )),
+    }
+}
+
+async fn review_blocking<T>(
+    work: impl FnOnce() -> std::result::Result<T, RpcError> + Send + 'static,
+) -> RpcResult
+where
+    T: Serialize + Send + 'static,
+{
+    let value = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| refused(format!("review operation task failed: {e}")))??;
+    ok(value)
 }
 
 fn is_in_subtree(
@@ -652,8 +688,29 @@ fn caller_origin(
     })
 }
 
-async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId>) -> RpcResult {
+async fn call(
+    d: &Arc<Daemon>,
+    method: &str,
+    p: Value,
+    caller_id: Option<AgentId>,
+    caller_kind: Option<ClientKind>,
+) -> RpcResult {
+    // Reject before parameter decoding or scheduling any review I/O.
+    if matches!(
+        method,
+        rpc_method::REVIEW_LIST
+            | rpc_method::REVIEW_GET
+            | rpc_method::REVIEW_CREATE
+            | rpc_method::REVIEW_PUBLISH
+            | rpc_method::REVIEW_RECORD
+            | rpc_method::REVIEW_BIND
+    ) {
+        authorize_review(caller_kind, caller_id.as_ref())?;
+    }
     match method {
+        rpc_method::BOARDS_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::DAEMON_STATUS => {
             let agents = d.reg.agents().map_err(refused)?;
             let running = agents
@@ -687,6 +744,38 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
         rpc_method::MCP_CATALOG => {
             let p: McpCatalogParams = params(p)?;
             ok(crate::mcp::catalog(&d.cfg.pi_agent_dir, &p.cwd).map_err(refused)?)
+        }
+        rpc_method::REVIEW_LIST => {
+            let _: Empty = params(p)?;
+            let db = d.cfg.paths.review_db();
+            review_blocking(move || crate::review::list(&db)).await
+        }
+        rpc_method::REVIEW_GET => {
+            let p: ReviewGetParams = params(p)?;
+            let db = d.cfg.paths.review_db();
+            review_blocking(move || crate::review::get(&db, p)).await
+        }
+        rpc_method::REVIEW_CREATE => {
+            let p: ReviewCreateParams = params(p)?;
+            let db = d.cfg.paths.review_db();
+            let jj = d.cfg.jj.clone();
+            review_blocking(move || crate::review::create(&db, &jj, p)).await
+        }
+        rpc_method::REVIEW_PUBLISH => {
+            let p: ReviewPublishParams = params(p)?;
+            let db = d.cfg.paths.review_db();
+            let jj = d.cfg.jj.clone();
+            review_blocking(move || crate::review::publish(&db, &jj, p)).await
+        }
+        rpc_method::REVIEW_RECORD => {
+            let p: ReviewRecordParams = params(p)?;
+            let db = d.cfg.paths.review_db();
+            review_blocking(move || crate::review::record(&db, p)).await
+        }
+        rpc_method::REVIEW_BIND => {
+            let p: ReviewBindParams = params(p)?;
+            let db = d.cfg.paths.review_db();
+            review_blocking(move || crate::review::bind(&db, p)).await
         }
         rpc_method::AGENTS_GET => {
             let p: IdParams = params(p)?;
@@ -1011,6 +1100,117 @@ async fn call(d: &Arc<Daemon>, method: &str, p: Value, caller_id: Option<AgentId
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn connected_rpc(
+        d: Arc<Daemon>,
+        socket: std::path::PathBuf,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::io::BufReader<UnixStream>,
+    ) {
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            connection(d, stream).await;
+        });
+        let stream = UnixStream::connect(socket).await.unwrap();
+        (server, BufReader::new(stream))
+    }
+
+    async fn rpc(reader: &mut BufReader<UnixStream>, request: Value) -> RpcResponse {
+        let mut request = serde_json::to_vec(&request).unwrap();
+        request.push(b'\n');
+        reader.get_mut().write_all(&request).await.unwrap();
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_until(b'\n', &mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn board_rpc_transport_requires_greeting_and_advertises_capability() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+
+        let (temp, d) = scratch_daemon();
+        let caller = record("board-caller".into());
+        d.reg.insert_agent(&caller).unwrap();
+
+        let (server, mut client) = connected_rpc(d, temp.path().join("board.sock")).await;
+        let response = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::BOARDS_THREADS,
+                "params":{"parentId":caller.id}}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, RpcError::VERSION);
+
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":2, "method":rpc_method::HELLO,
+                "params":{"client":"cli", "protocolVersion":PROTOCOL_VERSION,
+                    "agentId":caller.id}}),
+        )
+        .await;
+        let hello = hello.result.unwrap();
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|capability| capability == "boards.v1")
+        );
+
+        for (id, method, params) in [
+            (3, rpc_method::BOARDS_THREADS, json!({})),
+            (4, rpc_method::BOARDS_THREAD, json!({})),
+            (5, rpc_method::BOARDS_POST, json!({})),
+            (
+                6,
+                rpc_method::BOARDS_POST,
+                json!({"parentId":"board-caller", "clientKey":"key", "authorId":"forged"}),
+            ),
+        ] {
+            let response = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+            )
+            .await;
+            assert_eq!(response.error.unwrap().code, RpcError::INVALID_PARAMS);
+        }
+
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn review_access_requires_an_unbound_cli_or_tui_from_hello() {
+        let agent = AgentId::from("bound-agent");
+        for client in [ClientKind::Cli, ClientKind::Tui] {
+            assert!(authorize_review(Some(client), None).is_ok());
+            assert_eq!(
+                authorize_review(Some(client), Some(&agent))
+                    .unwrap_err()
+                    .code,
+                RpcError::REFUSED
+            );
+        }
+        for client in [ClientKind::Bridge, ClientKind::Mcp] {
+            assert_eq!(
+                authorize_review(Some(client), None).unwrap_err().code,
+                RpcError::REFUSED
+            );
+        }
+        assert_eq!(
+            authorize_review(None, None).unwrap_err().code,
+            RpcError::REFUSED
+        );
+    }
 
     #[test]
     fn required_agent_authorization_keeps_lookup_order_and_caller_policies() {

@@ -40,6 +40,9 @@ const all = {
   "requests.ack": client.call("requests.ack", { ids: ["r"] }),
   "deliveries.ack": client.call("deliveries.ack", { ids: ["d"] }),
   "agents.resolve": client.call("agents.resolve", { agent: "w1" }),
+  "boards.threads": client.call("boards.threads", { parentId: "a" }),
+  "boards.thread": client.call("boards.thread", { parentId: "a", threadId: "t" }),
+  "boards.post": client.call("boards.post", { parentId: "a", clientKey: "key", draft: { kind: "reply", threadId: "t", body: "note" } }),
 } satisfies { [M in Method]: Promise<MethodResult<M>> };
 void all;
 

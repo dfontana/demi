@@ -69,6 +69,11 @@ impl Paths {
         self.state.join("demi.db")
     }
 
+    /// Durable owner feature-review records (separate from rebuildable registry).
+    pub fn review_db(&self) -> PathBuf {
+        self.state.join("reviews.db")
+    }
+
     pub fn agent_dir(&self, id: &AgentId) -> PathBuf {
         self.state.join("agents").join(&id.0)
     }

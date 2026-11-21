@@ -2,9 +2,9 @@ use super::host::{Snapshot, Subscription};
 use super::text::session_summary;
 use super::tree::lifecycle_name;
 use super::{
-    AgentDraft, App, Focus, Foreground, Hydration, Link, NO_THINKING_LEVELS, NOTES_PER_TURN,
-    PendingSubmit, Picker, PickerKind, RECONNECT, StatusKind, clipboard_unavailable,
-    disconnected_status,
+    ACTION_PENDING_STATUS, AgentDraft, App, Focus, Foreground, Hydration, Link, NO_THINKING_LEVELS,
+    NOTES_PER_TURN, PendingSubmit, Picker, PickerKind, RECONNECT, StatusKind,
+    clipboard_unavailable, disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role};
@@ -77,6 +77,16 @@ impl App {
         self.sync_editor_agent();
         self.commands
             .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
+        if self.focus == Focus::Board
+            && self
+                .board
+                .parent()
+                .is_some_and(|parent| !self.agents.iter().any(|agent| &agent.id == parent))
+        {
+            self.board.close();
+            self.focus = Focus::Tree;
+            self.set_status("Board parent is no longer registered".into());
+        }
         self.clamp_tree_scroll();
     }
 
@@ -195,6 +205,18 @@ impl App {
                 self.dirty = true;
             }
             Notification::RowRemoved(p) => {
+                // Keep the place in the tree: the next row, else the one
+                // above, so removing worker after worker needs no navigation.
+                if self.selected.as_ref() == Some(&p.id) {
+                    let visible = self.visible_agents();
+                    let at = visible.iter().position(|t| t.row.id == p.id);
+                    self.selected = at.and_then(|i| {
+                        visible
+                            .get(i + 1)
+                            .or_else(|| i.checked_sub(1).and_then(|i| visible.get(i)))
+                            .map(|t| t.row.id.clone())
+                    });
+                }
                 self.agents.retain(|r| r.id != p.id);
                 self.inbox.requests.retain(|r| r.agent_id != p.id);
                 self.agents_changed();
@@ -343,7 +365,7 @@ impl App {
         }
         self.pending = Some(work);
         self.mutation_pending = true;
-        self.set_status("Action pending; draft retained until confirmed".into());
+        self.set_status(ACTION_PENDING_STATUS.into());
         true
     }
 
@@ -380,6 +402,11 @@ impl App {
             Some(Work::Action(action))
         } else if self.mutation_pending {
             None
+        } else if let Some((generation, request)) = self.board.take_due() {
+            Some(Work::BoardRead {
+                generation,
+                request,
+            })
         } else if matches!(self.link.state, Link::Down(at) if Instant::now() >= at) {
             self.link.state = Link::Subscribing;
             Some(Work::Subscribe(self.since()))
@@ -426,6 +453,9 @@ impl App {
                     if matches!(work, Work::Commands(_)) {
                         self.commands_due = true;
                     }
+                    if matches!(work, Work::BoardRead { .. }) {
+                        self.board.retry_due();
+                    }
                     self.report(Err("Host worker unavailable".into()));
                 }
             }
@@ -440,6 +470,9 @@ impl App {
                 self.link.state = Link::Up;
                 self.link.lists_due = true;
                 self.link.connected = true;
+                if self.focus == Focus::Board {
+                    self.board.refresh();
+                }
                 if matches!(
                     self.status_kind,
                     StatusKind::Disconnected | StatusKind::Connecting
@@ -486,6 +519,39 @@ impl App {
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::ReviewList { generation, result } => {
+                if self.feature_review_open && generation == self.feature_review.generation {
+                    self.feature_review.refreshing = false;
+                    match result {
+                        Ok(summaries) => self.feature_review.replace(summaries),
+                        Err(error) => self.feature_review.error = Some(error),
+                    }
+                    self.dirty = true;
+                }
+            }
+            Completion::ReviewGet { generation, result } => {
+                if self.feature_review_open && generation == self.feature_review.generation {
+                    self.feature_review.refreshing = false;
+                    self.feature_review.loading_detail = false;
+                    match result {
+                        Ok(detail) => {
+                            self.feature_review.detail = Some(*detail);
+                            self.feature_review.detail_scroll = 0;
+                            self.feature_review.error = None;
+                        }
+                        Err(error) => self.feature_review.error = Some(error),
+                    }
+                    self.dirty = true;
+                }
+            }
+            Completion::BoardRead {
+                generation,
+                request,
+                result,
+            } => {
+                self.board.complete(generation, request, result);
+                self.dirty = true;
+            }
             Completion::Hydrated { id, before, result }
                 if self.transcript.agent.as_ref() == Some(&id) =>
             {
@@ -503,10 +569,14 @@ impl App {
                 result,
             } => {
                 self.mutation_pending = false;
-                if result.is_ok() {
-                    self.clear_sent_draft(&id, revision);
+                match result {
+                    Ok(()) => {
+                        self.clear_sent_draft(&id, revision);
+                        self.clear_action_pending_status();
+                    }
+                    Err(error) => self.report(Err(error)),
                 }
-                self.report(result.map(|()| "Message accepted".into()));
+                self.dirty = true;
             }
             Completion::Responded {
                 id,
@@ -530,7 +600,11 @@ impl App {
                     self.focus = self.prior_focus;
                     self.inbox.detail_open = false;
                 }
-                self.report(result.map(|()| "Inbox response accepted".into()));
+                match result {
+                    Ok(()) => self.clear_action_pending_status(),
+                    Err(error) => self.report(Err(error)),
+                }
+                self.dirty = true;
             }
             Completion::Dequeued { id, result } => {
                 self.mutation_pending = false;
@@ -574,6 +648,7 @@ impl App {
                 });
                 self.dirty = true;
             }
+            Completion::Removed { id, choice, result } => self.removed(&id, choice, result),
             Completion::Resumed(results) => {
                 self.mutation_pending = false;
                 let failed: Vec<String> = results
@@ -589,11 +664,9 @@ impl App {
                     [(id, Err(error))] => {
                         format!("Resume {} refused: {error}", self.agent_name(id))
                     }
-                    _ if failed.is_empty() => {
-                        format!("Resumed all {} interrupted agents", results.len())
-                    }
+                    _ if failed.is_empty() => format!("Resumed all {} agents", results.len()),
                     _ => format!(
-                        "Resumed {} of {} interrupted agents; refused: {}",
+                        "Resumed {} of {} agents; refused: {}",
                         results.len() - failed.len(),
                         results.len(),
                         failed.join("; ")
@@ -791,7 +864,9 @@ impl App {
     ) {
         self.mutation_pending = false;
         if cycle {
-            self.apply_next_thinking(id, result);
+            if self.focus != Focus::Board {
+                self.apply_next_thinking(id, result);
+            }
             return;
         }
         self.popup.picker_load = None;
@@ -805,6 +880,10 @@ impl App {
             if self.editor_agent.as_ref() == Some(&owner) && self.editor_revision == submitted {
                 self.submit_input(owner, text, mode, submitted);
             }
+            return;
+        }
+        if self.focus == Focus::Board {
+            self.popup.picker = None;
             return;
         }
         let Some(revision) = revision.filter(|revision| *revision == self.editor_revision) else {

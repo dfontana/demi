@@ -224,9 +224,11 @@ impl Daemon {
         });
         let ws = ws.filter(|_| !never_created);
         let mut forgot = Forgot::default();
-        if workspace == RemoveWorkspace::Forget && rec.workspace_id.is_some() && !never_created {
+        let forget = workspace != RemoveWorkspace::Keep;
+        if forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
-            forgot = self.forget_workspace(ws, true, Some(id)).await?;
+            let delete_dir = workspace == RemoveWorkspace::Forget;
+            forgot = self.forget_workspace(ws, delete_dir, Some(id)).await?;
             if let Some(warning) = &forgot.cache_warning {
                 // Removing the agent now would orphan the cache. Keep the
                 // row so the same removal can finish once the cause is fixed;
@@ -239,7 +241,7 @@ impl Daemon {
                     )
                 });
                 return Err(format!(
-                    "{warning}; agent kept; retry the removal after fixing it{kept}"
+                    "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it{kept}"
                 ));
             }
         }
@@ -251,9 +253,9 @@ impl Daemon {
         Ok(RemoveResult {
             workspace_id: rec.workspace_id,
             workspace_path: ws.as_ref().map(|w| w.path.clone()),
-            workspace_forgotten: ws.as_ref().is_some_and(|w| {
-                workspace == RemoveWorkspace::Forget || w.state == WorkspaceState::Forgotten
-            }),
+            workspace_forgotten: ws
+                .as_ref()
+                .is_some_and(|w| forget || w.state == WorkspaceState::Forgotten),
             jj_workspace: ws.map(|w| w.jj_name),
             kept_edits: forgot.kept_edits,
         })
@@ -416,15 +418,8 @@ impl Daemon {
 
     pub fn publish_row(&self, id: &AgentId) {
         self.publish_replayed_row(id);
-        // Other agents' rows matter to phone push only through aggregate
-        // idle, which the periodic recheck covers.
-        if self.cfg.ntfy.is_some()
-            && self
-                .reg
-                .agent(id)
-                .is_ok_and(|rec| rec.is_some_and(|rec| rec.is_root_director()))
-        {
-            self.push.check(self, Instant::now());
+        if self.cfg.ntfy.is_some() {
+            self.push.row_changed(self, id, Instant::now());
         }
     }
 

@@ -46,6 +46,10 @@ struct Turn {
     chunks: Option<usize>,
     /// …with this delay before each one.
     delay_ms: u64,
+    /// Delay between the `started` receipt and `agent_start` (Pi's
+    /// `before_agent_start` handlers). An abort meanwhile still starts the
+    /// run and settles it aborted, as Pi does.
+    start_delay_ms: u64,
     /// Pads the run's `agent_end` to at least this many bytes.
     agent_end_bytes: usize,
     /// Emits an unknown record of at least this many bytes before the reply.
@@ -297,6 +301,11 @@ fn next_turn(st: &mut State, prompt: &str) -> Turn {
 
 /// One run: the prompt, then queued steering, then queued follow-ups.
 async fn run(st: Shared, wake: Rc<Notify>, prompt: String) {
+    let start_delay = prompt
+        .strip_prefix("fake:")
+        .and_then(|inline| serde_json::from_str::<Turn>(inline).ok())
+        .map_or(0, |t| t.start_delay_ms);
+    pause(&st, &wake, start_delay).await;
     out(json!({"type": "agent_start"}));
     let mut input = Some(prompt);
     while let Some(text) = input.take() {

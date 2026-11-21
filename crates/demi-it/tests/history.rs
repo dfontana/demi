@@ -138,16 +138,9 @@ fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
     let id = c.spawn_named(&w.path("work"), "finished launch", "live-mem");
     c.idle(&id);
     c.park(&w, &id);
+    // The send returns with the row running, so the next send can't steer
+    // this turn once the row is idle again.
     c.ok("agents.send", json!({"id":id,"text":"live one"}));
-    // A send's receipt can precede agent_start, while the row is still idle.
-    // Wait for this reply before the next send can steer the same turn.
-    until(|| {
-        c.ok("transcript.get", json!({"id":id}))["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["update"]["content"]["text"] == "ok: live one")
-    });
     c.idle(&id);
     // Reading the live log now fails; transcript.get must not need it.
     let live = w.agent_dir(&id).join("events.2.log");
@@ -302,6 +295,19 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
         .request("agents.remove", json!({"id":owner,"workspace":"forget"}))
         .unwrap_err();
     assert!(refused["message"].as_str().unwrap().contains("reviewer"));
+    // The TUI's forget-and-keep choice runs the same checks: a dormant user
+    // refuses it, and nothing is forgotten.
+    let refused = c
+        .request(
+            "agents.remove",
+            json!({"id":owner,"workspace":"forget_keep_dir"}),
+        )
+        .unwrap_err();
+    assert!(refused["message"].as_str().unwrap().contains("reviewer"));
+    assert!(
+        w.work_jj(&["workspace", "list"])
+            .contains(row["jjWorkspace"].as_str().unwrap())
+    );
     fs::write(ws_path.join("unsaved.txt"), "agent edit\n").unwrap();
     // Removed together, the shared workspace is forgotten by its last user.
     let out = w.ok(&["remove", "reviewer", "owner", "--forget-workspace"]);

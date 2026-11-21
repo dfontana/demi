@@ -12,7 +12,8 @@ use crate::delivery::Delivery;
 use crate::ids::AgentId;
 use crate::interaction::{InteractionRequest, RequestBody, RoutedRequest};
 
-/// A worker's settled turn: `<agent-result id name turn status>`.
+/// A worker's settled turn: `<agent-result id name turn status>`, plus
+/// `prompted_by="owner" prompt` when the owner prompted it.
 pub const RESULT: &str = "agent-result";
 /// A descendant's question: `<agent-request id agent>`.
 pub const REQUEST: &str = "agent-request";
@@ -25,8 +26,11 @@ pub fn format_results(deliveries: &[Delivery]) -> String {
     deliveries
         .iter()
         .map(|v| {
+            let prompted = v.owner_prompt.as_deref().map_or(String::new(), |p| {
+                format!(" prompted_by=\"owner\" prompt=\"{}\"", escape(p))
+            });
             format!(
-                "<{RESULT} id=\"{}\" name=\"{}\" turn=\"{}\" status=\"{}\">\n{}\n</{RESULT}>",
+                "<{RESULT} id=\"{}\" name=\"{}\" turn=\"{}\" status=\"{}\"{prompted}>\n{}\n</{RESULT}>",
                 escape(&v.worker_id.0),
                 escape(&v.worker_name),
                 v.turn,
@@ -66,6 +70,16 @@ pub fn format_requests(requests: &[RoutedRequest]) -> String {
                 answer_hint(&r.request)
             )
         })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One push to a parent: its results, then its requests, joined by a
+/// newline (either may be empty). The bridge's `formatBatch` is the same text.
+pub fn format_batch(deliveries: &[Delivery], requests: &[RoutedRequest]) -> String {
+    [format_results(deliveries), format_requests(requests)]
+        .into_iter()
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -216,6 +230,43 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn batch_envelopes_match_the_shared_golden_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            deliveries: Vec<Delivery>,
+            requests: Vec<RoutedRequest>,
+            expected: String,
+        }
+
+        // Shared with bridge/test/push.test.ts.
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../fixtures/golden/batch-envelopes.json"
+        ))
+        .unwrap();
+        for case in cases {
+            assert_eq!(
+                format_batch(&case.deliveries, &case.requests),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn owner_prompt_excerpts_flatten_whitespace_and_cap_characters() {
+        use crate::delivery::{OWNER_PROMPT_EXCERPT_CHARS, owner_prompt_excerpt};
+        assert_eq!(owner_prompt_excerpt("  fix\n\tthe  bug \n"), "fix the bug");
+        let long = "雪".repeat(OWNER_PROMPT_EXCERPT_CHARS + 5);
+        let excerpt = owner_prompt_excerpt(&long);
+        assert_eq!(excerpt.chars().count(), OWNER_PROMPT_EXCERPT_CHARS + 1);
+        assert!(excerpt.ends_with("雪…"));
+        let exact = "a".repeat(OWNER_PROMPT_EXCERPT_CHARS);
+        assert_eq!(owner_prompt_excerpt(&exact), exact);
     }
 
     #[test]

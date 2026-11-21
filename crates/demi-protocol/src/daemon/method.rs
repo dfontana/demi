@@ -6,7 +6,8 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, attach::*, control::*, delivery::*, history::*, interaction::*, mcp::*, workspace::*,
+    agent::*, attach::*, board::*, control::*, delivery::*, history::*, interaction::*, mcp::*,
+    review::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -20,11 +21,18 @@ macro_rules! methods {
 
         #[cfg(feature = "codegen")]
         pub(crate) fn schemas(generator: &mut schemars::SchemaGenerator) -> serde_json::Value {
-            serde_json::json!({$($wire: {
-                "constant": stringify!($constant),
-                "params": generator.subschema_for::<$params>(),
-                "result": generator.subschema_for::<$result>(),
-            },)*})
+            let mut methods = serde_json::Map::new();
+            $(
+                methods.insert(
+                    $wire.to_owned(),
+                    serde_json::json!({
+                        "constant": stringify!($constant),
+                        "params": generator.subschema_for::<$params>(),
+                        "result": generator.subschema_for::<$result>(),
+                    }),
+                );
+            )*
+            serde_json::Value::Object(methods)
         }
     };
 }
@@ -66,4 +74,13 @@ methods! {
     REQUESTS_ACK: "requests.ack", RequestsAckParams => Empty;
     DELIVERIES_ACK: "deliveries.ack", DeliveryAckParams => Empty;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
+    REVIEW_LIST: "review.list", Empty => Vec<ReviewSummary>;
+    REVIEW_GET: "review.get", ReviewGetParams => ReviewDetail;
+    REVIEW_CREATE: "review.create", ReviewCreateParams => ReviewSummary;
+    REVIEW_PUBLISH: "review.publish", ReviewPublishParams => ReviewRound;
+    REVIEW_RECORD: "review.record", ReviewRecordParams => ReviewDetail;
+    REVIEW_BIND: "review.bind", ReviewBindParams => ReviewSummary;
+    BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
+    BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;
+    BOARDS_POST: "boards.post", BoardPostParams => BoardPostReceipt;
 }

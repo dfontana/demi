@@ -14,6 +14,21 @@ pub const RESULT_TEXT_CAP: usize = 16 * 1024;
 /// The longest `agents.wait` (120 s).
 pub const MAX_WAIT_MS: u64 = 120_000;
 
+/// An owner-prompted turn's [`Delivery::owner_prompt`] excerpt keeps at most
+/// this many characters of the owner's message (then `…`).
+pub const OWNER_PROMPT_EXCERPT_CHARS: usize = 200;
+
+/// The excerpt of an owner's message that marks a turn owner-prompted:
+/// whitespace runs collapse to one space, and text past
+/// [`OWNER_PROMPT_EXCERPT_CHARS`] characters is cut and ends `…`.
+pub fn owner_prompt_excerpt(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(OWNER_PROMPT_EXCERPT_CHARS) {
+        Some((end, _)) => format!("{}…", &flat[..end]),
+        None => flat,
+    }
+}
+
 /// How a worker's turn settled; the `status` of an `<agent-result>` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -105,12 +120,19 @@ pub struct AgentResult {
     /// The harness session holding the full transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionRef>,
+    /// The owner (a human client) prompted or steered this turn: an excerpt
+    /// of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+    /// turn only agents and Demi prompted, or one typed inside an attached Pi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_prompt: Option<String>,
     pub settled_at: Timestamp,
 }
 
 /// One settled worker turn on its way to the worker's parent (a `deliveries`
 /// row). Rendered to the parent as
-/// `<agent-result id="<workerName>" status turn="t<turn>">text</agent-result>`.
+/// `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
+/// plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
+/// then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
 /// Delivery is at least once: a parent can see the same `id` and `turn` twice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +153,11 @@ pub struct Delivery {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
+    /// The owner (a human client) prompted or steered this turn: an excerpt
+    /// of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+    /// turn only agents and Demi prompted, or one typed inside an attached Pi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_prompt: Option<String>,
     pub settled_at: Timestamp,
 }
 

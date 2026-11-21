@@ -9,6 +9,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+#[path = "tree_tests.rs"]
+mod tests;
+
 /// One row of the agent tree as drawn.
 pub(super) struct TreeRow<'a> {
     pub(super) row: &'a AgentRow,
@@ -196,41 +200,40 @@ impl App {
         {
             scroll_into_view(&mut tree_scroll, index, inner.height as usize);
         }
-        let items: Vec<ListItem<'static>> = rows
+        let width = inner.width as usize;
+        let cells: Vec<RowCells> = rows
+            .iter()
+            .map(|tree| {
+                let selected = self.selected.as_ref() == Some(&tree.row.id);
+                let tool = if selected {
+                    self.transcript.view.running_tool()
+                } else {
+                    None
+                };
+                let disclosure = match (tree.has_children, self.collapsed.contains(&tree.row.id)) {
+                    (false, _) => "·",
+                    (true, true) => "▸",
+                    (true, false) => "▾",
+                };
+                RowCells::new(tree, disclosure, tool, selected, width)
+            })
+            .collect();
+        // Columns are sized over every visible row, not just the drawn
+        // ones, so scrolling never shifts them.
+        let columns = Columns::fit(&cells, width);
+        let block = match cells.iter().find(|cells| cells.selected) {
+            // A truncated selected name is shown whole on the bottom border.
+            Some(cells) if columns.truncates(cells) => block.title_bottom(
+                demi_render::wrap::truncate(Line::from(format!(" {} ", cells.name)), width)
+                    .patch_style(theme::SELECTED),
+            ),
+            _ => block,
+        };
+        let items: Vec<ListItem<'static>> = cells
             .iter()
             .skip(tree_scroll)
             .take(inner.height as usize)
-            .map(
-                |&TreeRow {
-                     row: agent,
-                     level,
-                     has_children,
-                 }| {
-                    let disclosure = if has_children {
-                        if self.collapsed.contains(&agent.id) {
-                            "▸"
-                        } else {
-                            "▾"
-                        }
-                    } else {
-                        "·"
-                    };
-                    let selected = self.selected.as_ref() == Some(&agent.id);
-                    let tool = if selected {
-                        self.transcript.view.running_tool()
-                    } else {
-                        None
-                    };
-                    ListItem::new(tree_row(
-                        agent,
-                        level,
-                        disclosure,
-                        tool,
-                        selected,
-                        inner.width as usize,
-                    ))
-                },
-            )
+            .map(|cells| ListItem::new(columns.line(cells, width)))
             .collect();
         self.tree_scroll = tree_scroll;
         frame.render_widget(List::new(items).block(block), area);
@@ -277,113 +280,244 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-/// One tree row: keep a recognizable name and selection before optional
-/// activity detail. Open questions, cost and context are retained before a
-/// long status/tool name is allowed to consume their space.
-fn tree_row(
-    agent: &AgentRow,
-    level: usize,
-    disclosure: &str,
-    tool: Option<&str>,
+/// Name cells kept, at the typical indent, before the optional cost,
+/// context and activity columns.
+const NAME_FLOOR: usize = 10;
+/// Activity cells kept before cost and context: enough for `parked`,
+/// `failed` or `think…`.
+const WORD_FLOOR: usize = 6;
+
+/// Cells of display width, summed per grapheme as `truncate` measures, so
+/// fitting, clipping and padding agree.
+fn cells_of(text: &str) -> usize {
+    demi_render::wrap::truncate(Line::from(text.to_owned()), usize::MAX).width()
+}
+
+/// Indentation for a nesting level: two cells a level, capped at a fifth
+/// of the row (at most 12) so deep nesting never pushes status off-screen.
+/// Rows deeper than the cap share its indent.
+fn indent_width(level: usize, width: usize) -> usize {
+    level.saturating_mul(2).min((width / 5).clamp(2, 12))
+}
+
+/// One tree row's content before column layout.
+struct RowCells {
+    /// Indent, disclosure and director mark.
+    prefix: String,
+    name: String,
+    name_style: Style,
     selected: bool,
-    width: usize,
-) -> Line<'static> {
-    let live = matches!(agent.lifecycle, Lifecycle::Running | Lifecycle::Starting);
-    let (word, word_style) = if live {
-        let word = match (agent.status, tool, &agent.last_activity) {
-            (RunStatus::Tool, Some(tool), _) => tool.to_owned(),
-            (RunStatus::Thinking | RunStatus::Tool, _, Some(activity)) => activity.summary.clone(),
-            (status, _, _) => status_name(status).to_owned(),
+    glyph: &'static str,
+    glyph_style: Style,
+    word: String,
+    /// The word's width for column sizing: the selected row's running tool
+    /// fits the column but doesn't size it, so selection never moves columns.
+    word_need: usize,
+    word_style: Style,
+    percent: Option<String>,
+    cost: Option<String>,
+    requests: Option<String>,
+}
+
+impl RowCells {
+    fn new(
+        tree: &TreeRow<'_>,
+        disclosure: &str,
+        tool: Option<&str>,
+        selected: bool,
+        width: usize,
+    ) -> Self {
+        let agent = tree.row;
+        let live = matches!(agent.lifecycle, Lifecycle::Running | Lifecycle::Starting);
+        let (word, word_style) = if live {
+            let word = match (agent.status, tool, &agent.last_activity) {
+                (RunStatus::Tool, Some(tool), _) => tool.to_owned(),
+                (RunStatus::Thinking | RunStatus::Tool, _, Some(activity)) => {
+                    activity.summary.clone()
+                }
+                (status, _, _) => status_name(status).to_owned(),
+            };
+            (word, status_style(agent.status))
+        } else {
+            (
+                lifecycle_name(&agent.lifecycle),
+                lifecycle_style(&agent.lifecycle),
+            )
         };
-        (word, status_style(agent.status))
-    } else {
-        (
-            lifecycle_name(&agent.lifecycle),
-            lifecycle_style(&agent.lifecycle),
-        )
-    };
-    // M3-02: the working copy was rewritten elsewhere; Demi updates it
-    // before the next turn.
-    let word = if agent.workspace_stale {
-        format!("{word} stale")
-    } else {
-        word
-    };
-    let usage = agent.usage.as_ref();
-    let percent = usage
-        .and_then(|u| u.context.as_ref()?.percent)
-        .map(|p| Span::styled(format!(" {p:.0}%"), theme::MUTED));
-    let cost = usage
-        .and_then(|u| u.cost_usd)
-        .map(|cost| Span::styled(format!(" {}", dollars(cost)), theme::MUTED));
-    let requests = (agent.open_requests > 0)
-        .then(|| Span::styled(format!(" ?{}", agent.open_requests), theme::ATTENTION_BOLD));
-
-    // Identity wins over optional metadata; keep the glyph and question badge
-    // alongside it, reducing indentation first when the row is tight.
-    let name_width = Line::from(agent.name.as_str()).width();
-    let fixed_width = 6 + requests.as_ref().map_or(0, Span::width);
-    let min_name_width = name_width.min(width.saturating_sub(fixed_width)).max(1);
-    let indent_width = level
-        .saturating_mul(2)
-        .min(width.saturating_sub(min_name_width.saturating_add(fixed_width)));
-    let director_mark = if agent.role == Role::Director {
-        "D"
-    } else {
-        " "
-    };
-    let prefix = format!(
-        "{}{} {director_mark} ",
-        " ".repeat(indent_width),
-        disclosure
-    );
-    let full_name = format!("{prefix}{}", agent.name);
-    let name_floor = Span::raw(prefix.clone()).width() + min_name_width;
-    let meta_budget = width.saturating_sub(name_floor.saturating_add(1));
-
-    // After the name, prioritize questions, cost and context over activity
-    // prose. The glyph still conveys state when its word does not fit.
-    let glyph = Span::raw(status_glyph(agent).to_owned());
-    let mut used = glyph.width();
-    let mut fit = |span: Option<Span<'static>>| {
-        span.filter(|span| used + span.width() <= meta_budget)
-            .inspect(|span| used += span.width())
-    };
-    let requests = fit(requests);
-    let cost = fit(cost);
-    let percent = fit(percent);
-    let word_budget = meta_budget.saturating_sub(used.saturating_add(1));
-    let word = (word_budget >= 3).then(|| {
-        demi_render::wrap::truncate(Line::from(Span::styled(word, word_style)), word_budget)
-    });
-
-    let mut meta_spans = vec![glyph];
-    if let Some(word) = word {
-        meta_spans.push(Span::raw(" "));
-        meta_spans.extend(word.spans);
+        // M3-02: the working copy was rewritten elsewhere; Demi updates it
+        // before the next turn.
+        let word = if agent.workspace_stale {
+            format!("{word} stale")
+        } else {
+            word
+        };
+        // Turn status resets to idle when an agent fails or exits, so a
+        // stopped row's glyph comes from its lifecycle when that needs
+        // attention: the activity column may not fit.
+        let (glyph, glyph_style) = match &agent.lifecycle {
+            Lifecycle::Failed { .. } | Lifecycle::Interrupted { .. } => {
+                (theme::AGENT_ERROR_GLYPH, word_style)
+            }
+            Lifecycle::Stopped(StopReason::RateLimited { .. }) => {
+                (theme::AGENT_RATE_LIMITED_GLYPH, word_style)
+            }
+            _ => (status_glyph(agent), Style::default()),
+        };
+        let word_need = match tool {
+            Some(tool) if live && agent.status == RunStatus::Tool => {
+                cells_of(&word) - cells_of(tool) + cells_of(status_name(RunStatus::Tool))
+            }
+            _ => cells_of(&word),
+        };
+        let usage = agent.usage.as_ref();
+        let director_mark = if agent.role == Role::Director {
+            "D"
+        } else {
+            " "
+        };
+        Self {
+            prefix: format!(
+                "{}{disclosure} {director_mark} ",
+                " ".repeat(indent_width(tree.level, width))
+            ),
+            name: agent.name.clone(),
+            name_style: if selected {
+                theme::SELECTED
+            } else if live {
+                Style::default()
+            } else {
+                theme::MUTED
+            },
+            selected,
+            glyph,
+            glyph_style,
+            word,
+            word_need,
+            word_style,
+            percent: usage
+                .and_then(|u| u.context.as_ref()?.percent)
+                .map(|p| format!(" {p:.0}%")),
+            cost: usage
+                .and_then(|u| u.cost_usd)
+                .map(|cost| format!(" {}", dollars(cost))),
+            requests: (agent.open_requests > 0).then(|| format!(" ?{}", agent.open_requests)),
+        }
     }
-    meta_spans.extend(percent);
-    meta_spans.extend(cost);
-    meta_spans.extend(requests);
-    let meta = Line::from(meta_spans);
-    let name_room = width.saturating_sub(meta.width().saturating_add(1));
-    let name = demi_render::wrap::truncate(Line::from(full_name), name_room);
-    let name_style = if selected {
-        theme::SELECTED
-    } else if live {
-        Style::default()
-    } else {
-        theme::MUTED
-    };
-    let pad = width.saturating_sub(name.width() + meta.width()).max(1);
-    let mut spans: Vec<Span<'static>> = name
-        .spans
-        .into_iter()
-        .map(|s| s.patch_style(name_style))
-        .collect();
-    spans.push(Span::raw(" ".repeat(pad)));
-    spans.extend(meta.spans);
-    demi_render::wrap::truncate(Line::from(spans), width)
+
+    fn name_width(&self) -> usize {
+        cells_of(&self.prefix) + cells_of(&self.name)
+    }
+}
+
+/// Column widths shared by every row of the tree, so the status glyph,
+/// activity, context, cost and question columns line up whatever the names.
+///
+/// A row reads `name… glyph activity… 34% $1.23 ?2`. The glyph and the
+/// question badge always show; the name keeps [`NAME_FLOOR`] cells; then a
+/// short activity word, cost, context, the rest of the name and the rest of
+/// the activity take what is left, in that order. Leftover space pads the
+/// name, keeping the status columns flush right.
+struct Columns {
+    name: usize,
+    glyph: usize,
+    word: usize,
+    percent: usize,
+    cost: usize,
+    requests: usize,
+}
+
+impl Columns {
+    fn fit(rows: &[RowCells], width: usize) -> Self {
+        let widest = |cell: &dyn Fn(&RowCells) -> usize| rows.iter().map(cell).max().unwrap_or(0);
+        let glyph = widest(&|row| cells_of(row.glyph)).max(1);
+        let requests = widest(&|row| row.requests.as_deref().map_or(0, cells_of));
+        let percent_need = widest(&|row| row.percent.as_deref().map_or(0, cells_of));
+        let cost_need = widest(&|row| row.cost.as_deref().map_or(0, cells_of));
+        let word_need = widest(&|row| row.word_need);
+        let name_need = widest(&|row| row.name_width()).max(1);
+        // The floor is for the typical (median) indent: a few deep rows
+        // don't cost every row its metadata.
+        let mut prefixes: Vec<usize> = rows.iter().map(|row| cells_of(&row.prefix)).collect();
+        prefixes.sort_unstable();
+        let prefix = prefixes.get(prefixes.len() / 2).copied().unwrap_or(0);
+
+        let mut free = width.saturating_sub(1 + glyph + requests);
+        let mut name = name_need.min(prefix + NAME_FLOOR).min(free);
+        free -= name;
+        // Each optional column shows whole or not at all; the activity word
+        // also needs its separating space.
+        let mut take = |need: usize| {
+            let fits = need > 0 && need <= free;
+            free -= if fits { need } else { 0 };
+            if fits { need } else { 0 }
+        };
+        let mut word = take(word_need.min(WORD_FLOOR) + 1).saturating_sub(1);
+        let cost = take(cost_need);
+        let percent = take(percent_need);
+        let grown = name_need.saturating_sub(name).min(free);
+        name += grown;
+        free -= grown;
+        if word > 0 {
+            let grown = word_need.saturating_sub(word).min(free);
+            word += grown;
+            free -= grown;
+        }
+        Self {
+            name: name + free,
+            glyph,
+            word,
+            percent,
+            cost,
+            requests,
+        }
+    }
+
+    /// The row's name doesn't fit its column and shows an ellipsis.
+    fn truncates(&self, row: &RowCells) -> bool {
+        row.name_width() > self.name
+    }
+
+    fn line(&self, row: &RowCells, width: usize) -> Line<'static> {
+        let name = demi_render::wrap::truncate(
+            Line::from(format!("{}{}", row.prefix, row.name)),
+            self.name,
+        );
+        let pad = |used: usize, column: usize| Span::raw(" ".repeat(column.saturating_sub(used)));
+        let right = |text: &Option<String>, column: usize, style: Style| {
+            let text = text.as_deref().unwrap_or("");
+            Span::styled(format!("{text:>column$}"), style)
+        };
+        let name_used = name.width();
+        let mut spans: Vec<Span<'static>> = name
+            .spans
+            .into_iter()
+            .map(|span| span.patch_style(row.name_style))
+            .collect();
+        spans.push(pad(name_used, self.name));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(row.glyph, row.glyph_style));
+        spans.push(pad(cells_of(row.glyph), self.glyph));
+        if self.word > 0 {
+            let word = demi_render::wrap::truncate(
+                Line::from(Span::styled(row.word.clone(), row.word_style)),
+                self.word,
+            );
+            let used = word.width();
+            spans.push(Span::raw(" "));
+            spans.extend(word.spans);
+            spans.push(pad(used, self.word));
+        }
+        if self.percent > 0 {
+            spans.push(right(&row.percent, self.percent, theme::MUTED));
+        }
+        if self.cost > 0 {
+            spans.push(right(&row.cost, self.cost, theme::MUTED));
+        }
+        if self.requests > 0 {
+            spans.push(right(&row.requests, self.requests, theme::ATTENTION_BOLD));
+        }
+        demi_render::wrap::truncate(Line::from(spans), width)
+    }
 }
 
 /// Orders names with digit runs compared as numbers: `w2` before `w10`.
@@ -415,12 +549,17 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// The `interrupted` agents in Resume-all order (DESIGN §4): directors
-/// first, then workers by most recent activity.
+/// Interrupted and rate-limit-stopped agents in Resume-all order (DESIGN §4):
+/// directors first, then workers by most recent activity.
 pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
     let mut rows: Vec<&AgentRow> = rows
         .iter()
-        .filter(|r| matches!(r.lifecycle, Lifecycle::Interrupted { .. }))
+        .filter(|r| {
+            matches!(
+                r.lifecycle,
+                Lifecycle::Interrupted { .. } | Lifecycle::Stopped(StopReason::RateLimited { .. })
+            )
+        })
         .collect();
     rows.sort_by_key(|r| {
         (

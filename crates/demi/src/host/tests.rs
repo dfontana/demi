@@ -7,6 +7,119 @@ use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
 #[test]
+fn board_reads_require_the_advertised_capability_and_use_the_selected_parent_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "hello");
+        writeln!(
+            stream,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION,
+                "capabilities":["boards.v1"]
+            }})
+        )
+        .unwrap();
+
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "boards.threads");
+        assert_eq!(request["params"], json!({"parentId":"AAA"}));
+        writeln!(
+            stream,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":request["id"], "result":{
+                "items":[{"parentId":"AAA", "threadId":"T1", "topic":"contract",
+                    "title":"schema", "createdAt":1, "updatedAt":2, "replyCount":0}],
+                "next":null
+            }})
+        )
+        .unwrap();
+    });
+    let mut host = TuiHost::new(paths);
+    let result = host
+        .board_read(demi_tui::BoardRead::Threads(
+            demi_protocol::board::BoardThreadsParams {
+                parent_id: AgentId::from("AAA"),
+                after: None,
+                limit: None,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        result,
+        demi_tui::BoardReadResult::Threads(page)
+            if page.items.first().is_some_and(|item| item.title == "schema")
+    ));
+    drop(host);
+    peer.join().unwrap();
+}
+
+#[test]
+fn old_daemon_boards_capability_is_not_an_empty_board() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "hello");
+        writeln!(
+            stream,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
+                "daemonVersion":"old", "protocolVersion":PROTOCOL_VERSION
+            }})
+        )
+        .unwrap();
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+    });
+    let mut host = TuiHost::new(paths);
+    let error = host
+        .board_read(demi_tui::BoardRead::Threads(
+            demi_protocol::board::BoardThreadsParams {
+                parent_id: AgentId::from("AAA"),
+                after: None,
+                limit: None,
+            },
+        ))
+        .unwrap_err();
+    assert!(error.contains("Boards unavailable"));
+    drop(host);
+    peer.join().unwrap();
+}
+
+#[test]
 fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths {

@@ -33,6 +33,14 @@ string_id!(
     WorkspaceId
 );
 string_id!(
+    /// A durable owner-defined feature review id.
+    FeatureId
+);
+string_id!(
+    /// An immutable review item id.
+    ReviewItemId
+);
+string_id!(
     /// An inbox request id assigned by demid (not the harness's native id).
     RequestId
 );

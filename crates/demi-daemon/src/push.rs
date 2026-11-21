@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::daemon::Daemon;
+use crate::registry::AgentRecord;
 use crate::util::Result;
 
 const IDLE_SETTLE: Duration = Duration::from_secs(2);
@@ -397,8 +398,9 @@ impl State {
         if self.error(snapshot).is_some() {
             self.errors_sent.insert(self.error_key(snapshot));
         }
-        // Live activity from any already-restored actor is never historical,
-        // even when it precedes the root's baseline. Replay never advances work.
+        // Live activity from any already-restored tree member is never
+        // historical, even when it precedes the root's baseline. Replay never
+        // advances work.
         let historical = IdleKey {
             director: snapshot.director.clone(),
             turn: snapshot.turn,
@@ -422,7 +424,7 @@ impl State {
         }
     }
 
-    fn evaluate(&mut self, snapshot: &Snapshot, now: Instant) -> Vec<Alert> {
+    fn evaluate_attention(&mut self, snapshot: &Snapshot) -> Vec<Alert> {
         let mut alerts = Vec::new();
         let new_question = snapshot
             .questions
@@ -433,32 +435,47 @@ impl State {
         if new_question {
             alerts.push(Alert::Question);
         }
-        let error = self.error(snapshot);
-        if let Some(error) = error
+        if let Some(error) = self.error(snapshot)
             && self.errors_sent.insert(self.error_key(snapshot))
         {
             alerts.push(error);
         }
+        alerts
+    }
+
+    fn evaluate_idle(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Alert> {
         // Questions and errors have independent identities. Neither masks the
         // other, and settlement cannot re-key an error from this active run.
-        if !snapshot.idle || error.is_some() || !snapshot.questions.is_empty() {
+        if !snapshot.idle || self.error(snapshot).is_some() || !snapshot.questions.is_empty() {
             self.idle_since = None;
-            return alerts;
+            return None;
         }
         let key = self.idle_key(snapshot);
         if self.idle_sent.as_ref() == Some(&key) {
             self.idle_since = None;
-            return alerts;
+            return None;
         }
         match &self.idle_since {
             Some((candidate, since)) if candidate == &key => {
                 if now.saturating_duration_since(*since) >= IDLE_SETTLE {
                     self.idle_sent = Some(key);
                     self.idle_since = None;
-                    alerts.push(Alert::Idle);
+                    Some(Alert::Idle)
+                } else {
+                    None
                 }
             }
-            _ => self.idle_since = Some((key, now)),
+            _ => {
+                self.idle_since = Some((key, now));
+                None
+            }
+        }
+    }
+
+    fn evaluate(&mut self, snapshot: &Snapshot, now: Instant) -> Vec<Alert> {
+        let mut alerts = self.evaluate_attention(snapshot);
+        if let Some(alert) = self.evaluate_idle(snapshot, now) {
+            alerts.push(alert);
         }
         alerts
     }
@@ -483,6 +500,23 @@ impl Default for PushService {
 }
 
 impl PushService {
+    fn in_director_tree(daemon: &Daemon, agent: &AgentRecord) -> Result<bool> {
+        if agent.is_root_director() {
+            return Ok(true);
+        }
+        let Some(director) = daemon
+            .reg
+            .directors()?
+            .into_iter()
+            .find(|director| director.is_root_director())
+        else {
+            return Ok(false);
+        };
+        daemon
+            .reg
+            .has_ancestor(agent.parent_id.clone(), &director.id)
+    }
+
     #[cfg(test)]
     pub(crate) fn testing(curl: String) -> Self {
         Self {
@@ -569,6 +603,9 @@ impl PushService {
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
+        if !Self::in_director_tree(daemon, &record).unwrap_or(false) {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         state.work = state.work.wrapping_add(1);
         state.idle_since = None;
@@ -635,6 +672,9 @@ impl PushService {
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
+        if !Self::in_director_tree(daemon, &record).unwrap_or(false) {
+            return;
+        }
         let launch = if error.is_some() {
             daemon
                 .reg
@@ -698,18 +738,39 @@ impl PushService {
         } else {
             None
         };
-        // Running is a process lifecycle, not a busy status. Inspect the whole
-        // tree, but distinguish meaningful work from passive statistics I/O.
-        let mut meaningful_busy = !daemon.reg.open_requests(None)?.is_empty();
+        // Only this director and its currently linked descendants form the
+        // aggregate tree. Human-parented workers and retired, detached rows
+        // are separate trees and must not delay this director's idle notice.
+        let mut tree_ids = HashSet::from([director.id.clone()]);
+        let mut parents = vec![director.id.clone()];
+        while let Some(parent) = parents.pop() {
+            for child in agents
+                .iter()
+                .filter(|agent| agent.parent_id.as_ref() == Some(&parent))
+            {
+                if tree_ids.insert(child.id.clone()) {
+                    parents.push(child.id.clone());
+                }
+            }
+        }
+
+        // Queued and starting rows represent explicit admitted/pending work;
+        // attached rows are still being driven by the owner. Parked/stopped/
+        // exited/failed rows are terminal, not work by themselves. A running
+        // process is work unless both its public status and private actor
+        // telemetry confirm quiet (the accepted-prompt -> agent_start gap).
+        let mut meaningful_busy = false;
         let mut passive_busy = false;
-        for agent in &agents {
-            meaningful_busy |= matches!(
-                agent.lifecycle,
-                Lifecycle::Queued | Lifecycle::Starting | Lifecycle::Attached
-            ) || (agent.lifecycle == Lifecycle::Running
-                && (agent.run_status != RunStatus::Idle
-                    || agent.stop_intent.is_some()
-                    || !daemon.reg.row(agent)?.queued.is_empty()))
+        for agent in agents.iter().filter(|agent| tree_ids.contains(&agent.id)) {
+            meaningful_busy |= !daemon.reg.open_requests(Some(&agent.id))?.is_empty()
+                || matches!(
+                    agent.lifecycle,
+                    Lifecycle::Queued | Lifecycle::Starting | Lifecycle::Attached
+                )
+                || (agent.lifecycle == Lifecycle::Running
+                    && (agent.run_status != RunStatus::Idle
+                        || agent.stop_intent.is_some()
+                        || !daemon.reg.row(agent)?.queued.is_empty()))
                 || daemon.reg.has_pending_delivery(&agent.id)?;
             passive_busy |= agent.lifecycle == Lifecycle::Running
                 && daemon
@@ -742,10 +803,41 @@ impl PushService {
         }))
     }
 
+    /// Recheck after a row changes. Director rows retain attention behavior;
+    /// only rows inside its current descendant tree can advance aggregate idle.
+    /// This lets the last delegate's settlement start the existing debounce
+    /// without waiting for another director turn.
+    pub fn row_changed(
+        self: &std::sync::Arc<Self>,
+        daemon: &Daemon,
+        agent: &AgentId,
+        now: Instant,
+    ) {
+        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
+            return;
+        }
+        let Ok(Some(record)) = daemon.reg.agent(agent) else {
+            return;
+        };
+        if record.is_root_director() {
+            self.check(daemon, now);
+        } else if Self::in_director_tree(daemon, &record).unwrap_or(false) {
+            self.check_idle(daemon, now);
+        }
+    }
+
     /// Called after reconciliation for a silent baseline, on director attention
     /// events/lifecycle changes, and every two seconds for aggregate idle.
     /// Polling never retries a failed transition or sends idle spam.
     pub fn check(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant) {
+        self.check_inner(daemon, now, true);
+    }
+
+    fn check_idle(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant) {
+        self.check_inner(daemon, now, false);
+    }
+
+    fn check_inner(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant, attention: bool) {
         let Some(config) = daemon.cfg.ntfy.clone() else {
             return;
         };
@@ -761,7 +853,11 @@ impl PushService {
                 return;
             };
             snapshot.idle &= state.phase == Phase::IdleBaselined && daemon.notifications_restored();
-            let alerts = state.evaluate(&snapshot, now);
+            let alerts = if attention {
+                state.evaluate(&snapshot, now)
+            } else {
+                state.evaluate_idle(&snapshot, now).into_iter().collect()
+            };
             (snapshot, alerts)
         };
         for alert in alerts {

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fakeClient } from "./fake-client.ts";
 import { formatRequests, registerRequestPush } from "../src/requests.ts";
+import { PUSH_JOIN_MS } from "../src/acked-push.ts";
 import type { RoutedRequest } from "../src/protocol.ts";
 
 test("request envelopes match the daemon's shared golden fixture", () => {
@@ -58,6 +59,8 @@ test("request push uses Pi follow-up and acknowledges matching custom message_en
 
   registerRequestPush(pi, client);
   await client.notify({ method: "requests.claim", params: { requests: [request] } });
+  assert.equal(sent.length, 0, "an idle push waits the join window for a companion claim");
+  await new Promise((resolve) => setTimeout(resolve, PUSH_JOIN_MS + 10));
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
   assert.equal(sent[0]!.message.customType, "demi-requests");
