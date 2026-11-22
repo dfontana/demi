@@ -240,10 +240,21 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_di
     // The first worker is an idle parent; its own child is deep in the tree.
     // Stop the parent while the child runs so the result can be claimed by the
     // owner without starting another agent or director turn.
+    //
+    // The child's question is pushed to the idle parent, which would otherwise
+    // settle a relay turn whenever it liked and wake the director with it -
+    // turning "the director has exactly one turn" into a race with this kill.
+    // The parent's own turn never ends, so it is deep in the relay when it
+    // dies: the row returns to pending, no relay result exists, and the
+    // director stays at the one turn the owner's send gave it.
+    let relay = json!({"reply": "relaying", "chunks": 1, "delay_ms": 600_000});
+    let parent_script = w.path("idle-parent.jsonl");
+    fs::write(&parent_script, format!("{relay}\n")).unwrap();
     let mut from_director = w.agent_client(&d);
     let parent = from_director.id(
         "agents.spawn",
-        json!({"role":"worker", "name":"idle-parent", "cwd":w.path("work")}),
+        json!({"role":"worker", "name":"idle-parent", "cwd":w.path("work"),
+            "env":{"DEMI_FAKE_SCRIPT":parent_script}}),
     );
     c.idle(&parent);
     let task = ask("select", json!({}));
@@ -255,6 +266,7 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_di
     c.until(&delegate, "waiting for input", |row| {
         row["lifecycle"]["state"] == "running" && row["status"] == "waiting_input"
     });
+    c.working(&parent);
     c.ok("agents.stop", json!({"id":parent, "mode":"kill"}));
 
     // The director's successful finish cannot notify while a descendant is
