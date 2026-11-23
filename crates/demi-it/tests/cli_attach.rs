@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
-use common::{BIN, WAIT, World, wait_for_interval};
+use common::{BIN, WAIT, World, process_alive, wait, wait_for_interval};
 
 impl World {
     fn new() -> Self {
@@ -22,7 +22,6 @@ impl World {
         fs::write(world.path("zmx.py"), ZMX).unwrap();
         fs::write(world.path("jj.toml"), "").unwrap();
         world.extra_env.extend([
-            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
             (
                 "DEMI_PI_COMMAND".into(),
                 json!(["python3", world.path("pi.py"), BIN]).to_string(),
@@ -264,7 +263,9 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     let refused = world.demi(&["attach", "--release", "w1"]);
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("lock"),
+        ["lock", "is live"]
+            .iter()
+            .any(|s| String::from_utf8_lossy(&refused.stderr).contains(s)),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -364,14 +365,18 @@ while True: time.sleep(1)
     let driver = r#"
 import json, os, pathlib, pty, select, signal, sys, time
 root = pathlib.Path(os.environ['HOME'])
-receipt = root/'receipt.json'
+agent = root/'agent'; agent.mkdir()
+lock = agent/'shim.lock'
+receipt = agent/'attach.lease123.exit'
+authority = agent/'attach.lease123.authority'
+authority.write_bytes(b'armed\n')
 pid, fd = pty.fork()
 if pid == 0:
     # The helper must reset the child's signals even when its launcher ignored them.
     for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP): signal.signal(sig, signal.SIG_IGN)
     binary = os.environ['DEMI_BIN']
-    os.execve(binary, [binary, 'attach-exec', '--lock', str(root/'shim.lock'), '--exit', str(receipt),
-        '--', sys.executable, os.environ['INTERACTIVE']], os.environ.copy())
+    os.execve(binary, [binary, 'attach-exec', '--lock', str(lock), '--exit', str(receipt),
+        '--authority', str(authority), '--', sys.executable, os.environ['INTERACTIVE']], os.environ.copy())
 buf, reaped = bytearray(), False
 try:
     deadline = time.monotonic() + 10
@@ -411,6 +416,145 @@ finally:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let agent = world.path("home/agent");
+    assert_eq!(
+        fs::read_to_string(agent.join("writer.attach-lease123.proof")).unwrap(),
+        "attach-lease123 reaped\n"
+    );
+    let duplicate = world
+        .cmd(BIN)
+        .args([
+            "attach-exec",
+            "--lock",
+            agent.join("shim.lock").to_str().unwrap(),
+            "--exit",
+            agent.join("attach.lease123.exit").to_str().unwrap(),
+            "--authority",
+            agent.join("attach.lease123.authority").to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(duplicate.status.code(), Some(125));
+    assert_eq!(
+        fs::read_to_string(agent.join("attach.lease123.exit")).unwrap(),
+        "{\"code\":null,\"signal\":\"SIGINT\"}\n"
+    );
+}
+
+#[test]
+fn attach_exec_requires_exact_armed_generation_authority() {
+    let world = World::new();
+    let agent = world.path("home/authority-agent");
+    fs::create_dir_all(&agent).unwrap();
+    let lock = agent.join("shim.lock");
+    let exit = agent.join("attach.lease123.exit");
+    let authority = agent.join("attach.lease123.authority");
+    let invoke = || {
+        world
+            .cmd(BIN)
+            .args([
+                "attach-exec",
+                "--lock",
+                lock.to_str().unwrap(),
+                "--exit",
+                exit.to_str().unwrap(),
+                "--authority",
+                authority.to_str().unwrap(),
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    fs::write(&authority, b"armed").unwrap();
+    let refused = invoke();
+    assert_eq!(refused.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not authorized"));
+    assert!(!exit.exists());
+    assert!(!agent.join("writer.may-start").exists());
+
+    fs::write(&authority, b"armed\n").unwrap();
+    let allowed = invoke();
+    assert!(
+        allowed.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(exit).unwrap(),
+        "{\"code\":0,\"signal\":null}\n"
+    );
+}
+
+#[test]
+fn attach_exec_crash_without_generation_proof_refuses_replacement_and_leaves_child_alone() {
+    let world = World::new();
+    let agent = world.path("home/guarded-agent");
+    fs::create_dir_all(&agent).unwrap();
+    let lock = agent.join("shim.lock");
+    let exit = agent.join("attach.lease123.exit");
+    let authority = agent.join("attach.lease123.authority");
+    let child_pid = world.path("home/orphan.pid");
+    fs::write(&authority, b"armed\n").unwrap();
+    let script = "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text(str(__import__('os').getpid())); time.sleep(60)";
+    let mut helper = world
+        .cmd(BIN)
+        .args([
+            "attach-exec",
+            "--lock",
+            lock.to_str().unwrap(),
+            "--exit",
+            exit.to_str().unwrap(),
+            "--authority",
+            authority.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            script,
+            child_pid.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    assert!(wait(|| child_pid.is_file()), "attach child never started");
+    let pid: i32 = fs::read_to_string(&child_pid).unwrap().parse().unwrap();
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+
+    let replacement = world
+        .cmd(BIN)
+        .args([
+            "attach-exec",
+            "--lock",
+            lock.to_str().unwrap(),
+            "--exit",
+            exit.to_str().unwrap(),
+            "--authority",
+            authority.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(replacement.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&replacement.stderr).contains("unresolved writer fence"),
+        "{}",
+        String::from_utf8_lossy(&replacement.stderr)
+    );
+    assert!(
+        !exit.exists(),
+        "missing proof must not be replaced by an exit receipt"
+    );
+    assert!(
+        process_alive(pid),
+        "refusing replacement must not kill the old child"
+    );
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    assert!(wait(|| !process_alive(pid)), "orphaned child did not exit");
 }
 
 #[test]

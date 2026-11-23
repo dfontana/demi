@@ -8,8 +8,7 @@ mod hydrate;
 mod text;
 mod wire;
 
-/// How diagnostics name the shim's record cap (`demi_shim`'s `MAX_RECORD`,
-/// 8 MiB; adapters may not depend on the shim, DESIGN §3).
+/// How diagnostics name demid's 8 MiB framing cap (DESIGN §4).
 const RECORD_CAP_LABEL: &str = "8 MiB";
 
 pub use hydrate::{entry_tail, hydrate_entries};

@@ -1,41 +1,48 @@
-//! Grouping state must not merge the process, connection, control or lease
-//! cleanup boundaries: an attach handoff crosses all of them.
+//! Write acknowledgements affect only the matching request, and a written
+//! delivery still waits for its own harness consumption receipt.
 use super::*;
-use demi_protocol::ids::RequestId;
-use serde_json::json;
+use crate::daemon::test_support::question;
+use crate::registry::RequestState;
 use tokio::sync::oneshot::error::TryRecvError;
 
 #[tokio::test]
-async fn grouped_state_shim_refusals_keep_ordered_answer_and_delivery_correlation() {
+async fn answer_write_receipt_persists_only_the_correlated_claim() {
     let temp = tempfile::tempdir().unwrap();
     let mut a = actor(temp.path());
-    let (answer, mut answer_rx) = oneshot::channel();
-    a.receipts.answers.insert(
-        "answer".into(),
-        AnswerReceipt {
-            request_id: RequestId("request".into()),
-            reply: answer,
-        },
-    );
     let (delivery, mut delivery_rx) = oneshot::channel();
     a.receipts.delivery.insert("delivery".into(), delivery);
-    a.receipts
-        .pending
-        .extend([Some("answer".into()), Some("delivery".into()), None]);
-    a.shim_msg(ShimMsg::Reply(json!({"ok": false}))).await;
-    assert_eq!(
-        answer_rx.try_recv().unwrap(),
-        Err("shim refused answer write".into())
-    );
+    for (native, success) in [("one", false), ("two", true)] {
+        let request = question(native, &a.id, 1);
+        a.d.reg.open_request(&request, 1).unwrap();
+        assert!(a.d.reg.claim_request_answer(&request.id).unwrap());
+        let (answer, mut answer_rx) = oneshot::channel();
+        a.receipts.answers.insert(
+            native.into(),
+            AnswerReceipt {
+                request_id: request.id.clone(),
+                reply: answer,
+            },
+        );
+        let result = if success {
+            Ok(())
+        } else {
+            Err("broken pipe".into())
+        };
+        a.write_receipt(WriteTag::Answer(native.into()), result.clone());
+        assert_eq!(answer_rx.try_recv().unwrap(), result);
+        let expected = if success {
+            RequestState::Answered
+        } else {
+            RequestState::Open
+        };
+        assert_eq!(a.d.reg.request(&request.id).unwrap().unwrap().1, expected);
+        assert!(matches!(delivery_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+    a.write_receipt(WriteTag::Delivery("delivery".into()), Ok(()));
     assert!(matches!(delivery_rx.try_recv(), Err(TryRecvError::Empty)));
-    assert_eq!(a.receipts.pending, [Some("delivery".into()), None]);
-    a.shim_msg(ShimMsg::Reply(json!({"ok": false}))).await;
-    assert_eq!(
-        delivery_rx.try_recv().unwrap(),
-        Err("shim refused delivery write".into())
+    a.write_receipt(
+        WriteTag::Delivery("delivery".into()),
+        Err("closed pipe".into()),
     );
-    assert!(a.receipts.answers.is_empty());
-    assert!(a.receipts.delivery.is_empty());
-    a.shim_msg(ShimMsg::Reply(json!({"ok": true}))).await;
-    assert!(a.receipts.pending.is_empty());
+    assert_eq!(delivery_rx.try_recv().unwrap(), Err("closed pipe".into()));
 }

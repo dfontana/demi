@@ -180,7 +180,6 @@ impl AgentRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRecord {
     pub n: u32,
-    pub shim_sock: Option<PathBuf>,
     pub last_seq: u64,
     pub exit: Option<serde_json::Value>,
 }
@@ -189,9 +188,8 @@ impl LaunchRecord {
     fn from_row(r: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
             n: r.get(0)?,
-            shim_sock: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-            last_seq: r.get::<_, i64>(2)? as u64,
-            exit: opt_json(r.get(3)?)?,
+            last_seq: r.get::<_, i64>(1)? as u64,
+            exit: opt_json(r.get(2)?)?,
         })
     }
 }
@@ -1185,21 +1183,6 @@ impl Registry {
         )
     }
 
-    pub fn set_launch_shim(
-        &self,
-        id: &AgentId,
-        n: u32,
-        sock: &Path,
-        shim: i32,
-        child: i32,
-    ) -> Result<()> {
-        self.exec(
-            "UPDATE launches SET shim_sock = ?1, shim_pid = ?2, child_pid = ?3
-                 WHERE agent_id = ?4 AND n = ?5",
-            params![sock.to_string_lossy(), shim, child, id.0, n],
-        )
-    }
-
     pub fn set_last_seq(&self, id: &AgentId, n: u32, seq: u64) -> Result<()> {
         self.exec(
             "UPDATE launches SET last_seq = ?1 WHERE agent_id = ?2 AND n = ?3 AND last_seq < ?1",
@@ -1216,9 +1199,8 @@ impl Registry {
 
     pub fn launches(&self, id: &AgentId) -> Result<Vec<LaunchRecord>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n",
-            )?;
+            let mut st =
+                c.prepare("SELECT n, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n")?;
             st.query_map([&id.0], LaunchRecord::from_row)?.collect()
         })
     }
@@ -1227,7 +1209,7 @@ impl Registry {
     pub fn latest_launch(&self, id: &AgentId) -> Result<Option<LaunchRecord>> {
         self.with(|c| {
             c.query_row(
-                "SELECT n, shim_sock, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n DESC LIMIT 1",
+                "SELECT n, last_seq, exit FROM launches WHERE agent_id = ?1 ORDER BY n DESC LIMIT 1",
                 [&id.0],
                 LaunchRecord::from_row,
             ).optional()

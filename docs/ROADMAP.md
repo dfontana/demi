@@ -2,7 +2,7 @@
 
 What to build next, in order. Behaviour: [DESIGN](DESIGN.md); current state: [STATUS](../STATUS.md); out of scope: [SCOPE](SCOPE.md); owner questions: [OPEN-QUESTIONS](OPEN-QUESTIONS.md). Older milestone plans, ticket briefs and the retired gap/risk lists are in jj history (`jj file show -r 811433f8 docs/ROADMAP.md`, `… docs/DESIGN.md`).
 
-**Built so far** (M0–M2, M3 tickets, images/Mermaid, phone push, cleanup): Pi agents under shims with demid, jj workspaces, CLI and TUI, zmx attach; one global director with native dispatch tools, result/question routing, capacity limits, idle park, notifications; `@` completion, stale-workspace refresh, agent-named workspaces.
+**Built so far** (M0–M2, M3 tickets, images/Mermaid, phone push, cleanup): Pi agents under demid, jj workspaces, CLI and TUI, zmx attach; one global director with native dispatch tools, result/question routing, capacity limits, idle park, notifications; `@` completion, stale-workspace refresh, agent-named workspaces.
 
 **Parent-node boards:** the merged scratch candidate has pull-only coordination for the parent and its immediate children, plus the owner's read-only `space b` view. See [message board](MESSAGE-BOARD.md) for boundaries and acceptance.
 
@@ -15,7 +15,7 @@ Friction from running a director with many workers.
 Next:
 - **Join worker messages.** Worker `send`s (`<agent-message>`) still reach a busy recipient one per model call; joining them needs a durable message queue in demid (DESIGN §5 limit).
 - **Tree metrics on phones.** Below about 34 columns of tree, cost and context % give way to the name; the layout still jumps from full width at 91 columns to a 30-column tree at 92. Revisit after the owner's try-out.
-- **Restart edge cases** (seen in review, not observed): restart replay can briefly free a busy worker's slot before replay catches up; a worker settling while demid is down and whose shim then dies loses that settlement.
+- **Shim removal candidate** (isolated, not deployed): daemon-owned headless I/O, no adoption after restart, explicit resume, generation-fenced cleanup. Live Mac and terminal verification and a quiescent cutover are separate owner steps. See [DESIGN §4](DESIGN.md#4-process-model).
 
 ## 2. Attach less
 

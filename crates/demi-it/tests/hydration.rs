@@ -1,4 +1,4 @@
-//! Display hydration journeys: real daemon/shim/CLI and fake Pi/zmx only.
+//! Display hydration journeys: real daemon/CLI and fake Pi/zmx only.
 use serde_json::{Value, json};
 use std::{fs, process::Command};
 mod common;
@@ -10,7 +10,6 @@ impl World {
         fs::write(world.path("pi.py"), PI).unwrap();
         fs::write(world.path("zmx.py"), ZMX).unwrap();
         world.extra_env.extend([
-            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
             (
                 "DEMI_PI_COMMAND".into(),
                 json!(["python3", world.path("pi.py"), BIN]).to_string(),
@@ -173,11 +172,13 @@ fn compaction_attach_twice_restart_and_park_never_duplicate_or_reinject_history(
     );
     w.restart();
     c = w.client();
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    c.call("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(
         c.entries(&id),
         before,
-        "log replay retains the exact display"
+        "explicit resume retains the exact display without rehydrating"
     );
     assert_eq!(w.requests(&id), requests, "restart never asks again");
     c.call("agents.stop", json!({"id":id,"mode":"park"}));
@@ -262,6 +263,8 @@ fn a_typed_branch_change_appends_after_a_notice() {
     assert!(requests.iter().all(|r| r["since"].is_string()));
     w.restart();
     c = w.client();
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    c.call("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(c.entries(&id), branched);
     assert_eq!(c.paged(&id, 3), branched);

@@ -1,4 +1,4 @@
-//! Ticket 12: real daemon + shim + scripted fake Pi, with a fake interactive
+//! Ticket 12: real daemon + guarded harness writer + scripted fake Pi, with a fake interactive
 //! host and fake zmx. No credentials, network, terminal, or owner's HOME.
 use demi_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
@@ -19,7 +19,6 @@ impl World {
         fs::write(world.path("jj.toml"), "").unwrap();
         world.extra_env.extend([
             ("ZMX_SESSION".into(), "owner-parent-must-not-leak".into()),
-            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
             (
                 "DEMI_PI_COMMAND".into(),
                 json!(["python3", world.path("pi.py"), BIN]).to_string(),
@@ -596,7 +595,7 @@ fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
 }
 
 #[test]
-fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
+fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -616,18 +615,14 @@ fn restart_midstream_after_completed_attach_keeps_the_whole_reply() {
     }));
     w.restart();
     let mut c = w.client();
-    assert!(wait(|| {
-        assistant_messages(&c.ok("transcript.get", json!({"id":id})))
-            .iter()
-            .any(|t| t.ends_with("END-SUFFIX"))
-    }));
-    c.idle(&id);
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
     let finished = c.ok("transcript.get", json!({"id":id}));
-    assert_eq!(
-        assistant_messages(&finished),
-        ["ok: seed", "attached reply", &reply]
-    );
-    assert_eq!(w.launches().len(), 3, "restart must reuse the live RPC");
+    let messages = assistant_messages(&finished);
+    assert_eq!(&messages[..2], ["ok: seed", "attached reply"]);
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages[2].starts_with("BEGIN-PREFIX"));
+    assert!(!messages[2].ends_with("END-SUFFIX"));
+    assert_eq!(w.launches().len(), 3, "restart must not launch another RPC");
     let log =
         fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
     assert_eq!(
@@ -672,7 +667,7 @@ fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
 }
 
 #[test]
-fn restart_during_release_keeps_waiting_under_the_persisted_lease() {
+fn restart_during_release_fails_without_restarting_the_handoff() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -694,28 +689,15 @@ fn restart_during_release_keeps_waiting_under_the_persisted_lease() {
     let lease = c.state(&id)["leaseId"].clone();
     w.restart();
     let mut c = w.client();
-    // Still waiting: the busy turn is never cut off by closing stdin.
-    assert_eq!(c.state(&id)["state"], "releasing");
-    assert!(
-        c.request("agents.send", json!({"id":id,"text":"no"}))
-            .is_err()
-    );
-    assert!(
-        wait(|| c.state(&id)["state"] == "attached"),
-        "{}",
-        w.daemon_logs()
-    );
-    assert_eq!(c.begin(&id, false)["leaseId"], lease);
-    let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
-    assert_eq!(said, reply.trim_end(), "the whole turn finished first");
-    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    assert_eq!(c.state(&id)["state"], "failed");
+    assert_eq!(c.state(&id)["leaseId"], lease);
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.path(&format!("home/attached-{id}")).exists());
     assert_eq!(
         w.launches().len(),
-        2,
-        "one RPC, then the TUI the owner asked for"
+        1,
+        "restart must neither relaunch RPC nor start zmx"
     );
-    w.finish(&id);
-    c.completed(&id);
 }
 
 #[test]
@@ -730,7 +712,7 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     let lease = json!({"id":id,"leaseId":a["leaseId"]});
     // The interactive harness holds the lock, so the lease is not stuck.
     let refused = c.request("attach.release", json!({"id":id})).unwrap_err();
-    assert!(refused.to_string().contains("lock"), "{refused}");
+    assert!(matches!(refused["code"].as_i64(), Some(5 | 6)), "{refused}");
     w.finish(&id);
     assert!(wait(|| !w
         .path(&format!(
@@ -1076,9 +1058,8 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
     );
     drop(bridge);
 
-    // Pending bridge claims are memory-reserved only. A daemon restart must
-    // reoffer the same still-open request with another connection token.
-    w.restart();
+    // Reconnect while the worker is still alive to check reoffer. A daemon
+    // restart would instead expire the headless worker's open request.
     let mut bridge = delivery_bridge(&w, &parent);
     let third = request_claim(&mut bridge);
     assert_eq!(third["text"], first["text"]);
@@ -1113,8 +1094,9 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
         "an acknowledged request is not pushed again after daemon restart: {line}"
     );
     assert_eq!(
-        c.ok("requests.list", json!({})).as_array().unwrap().len(),
-        1
+        c.ok("requests.list", json!({})),
+        json!([]),
+        "dead headless requests expire"
     );
     w.finish(&parent);
     c.completed(&parent);
@@ -1264,8 +1246,8 @@ if '--mode' in args:
 else:
     assert 'ZMX_SESSION' not in os.environ
     assert 'DEMI_HEADLESS' not in os.environ
-    # demi attach-exec holds shim.lock for the whole interactive run, so no
-    # RPC shim can start beside it (and none was still running before).
+    # demi attach-exec holds the shared session-writer lock for the interactive
+    # run, so no headless writer can start beside it.
     with open(home/'state/demi/agents'/ident/'shim.lock','a') as f:
         try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('shim.lock was not held')
         except BlockingIOError: pass

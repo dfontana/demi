@@ -48,7 +48,7 @@ env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'XDG_STATE_HOME': str(home
        'XDG_DATA_HOME': str(home / 'data'), 'XDG_CONFIG_HOME': str(home / 'config'),
        'DEMI_RUNTIME_DIR': str(root / 'rt'), 'JJ_CONFIG': str(root / 'jj.toml'),
        'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
-       'DEMI_PI_COMMAND': json.dumps([BIN, 'fake-pi']), 'DEMI_SHIM_COMMAND': json.dumps([BIN, 'shim']),
+       'DEMI_PI_COMMAND': json.dumps([BIN, 'fake-pi']),
        'TERM': 'xterm-256color', 'TMPDIR': str(root)}
 sock = root / 'rt/demid.sock'
 daemon = None

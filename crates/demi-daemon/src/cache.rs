@@ -25,10 +25,7 @@ pub(crate) fn places(d: &Daemon, rec: &AgentRecord) -> Result<Places> {
     if rec.role == Role::Director {
         return Ok(Places::default());
     }
-    let ws = match &rec.workspace_id {
-        Some(id) => d.reg.workspace(id)?,
-        None => containing_workspace(d, &rec.cwd)?,
-    };
+    let ws = launch_workspace(d, rec)?;
     let places = if let Some(ws) = ws {
         Places {
             cache: crate::workspace::cache_dir(&d.cfg.paths.workspace_caches(), &ws.id.0),
@@ -53,6 +50,17 @@ pub(crate) fn places(d: &Daemon, rec: &AgentRecord) -> Result<Places> {
         crate::util::private_dirs(cache)?;
     }
     Ok(places)
+}
+
+pub(crate) fn launch_workspace(d: &Daemon, rec: &AgentRecord) -> Result<Option<WorkspaceRecord>> {
+    match &rec.workspace_id {
+        Some(id) => d
+            .reg
+            .workspace(id)?
+            .map(Some)
+            .ok_or_else(|| format!("unknown workspace {id}")),
+        None => containing_workspace(d, &rec.cwd),
+    }
 }
 
 /// The Demi workspace whose directory (`workspaces/<repo slug>/<id>`)

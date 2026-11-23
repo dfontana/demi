@@ -203,43 +203,6 @@ async fn live_record_publishes_in_order_checkpoints_and_requests_settlement_work
     assert_eq!(a.transcript.entries().len(), 1);
 }
 
-#[tokio::test]
-async fn replay_record_rebuilds_state_and_rows_without_republishing_or_checkpointing() {
-    let (_temp, d) = scratch_daemon();
-    let mut a = actor(d.clone(), record_events());
-    a.replay_until = 8; // The boundary record is still replay, not live.
-    // A replay must not write its record sequence into the registry.
-    d.reg.set_last_seq(&a.id, 1, 6).unwrap();
-    let mut rx = d.bus.subscribe();
-    read_record(&mut a).await;
-
-    let notes = notifications(&mut rx);
-    assert!(
-        matches!(notes.as_slice(), [Notification::Row(idle), Notification::Row(thinking)]
-        if idle.status == RunStatus::Idle && thinking.status == RunStatus::Thinking)
-    );
-    assert!(published_events(&a).is_empty());
-    assert_eq!(
-        a.cursor,
-        Some(Cursor {
-            launch: 1,
-            seq: 8,
-            idx: 2
-        })
-    );
-    assert_eq!(a.last_seq, 8);
-    assert_eq!(a.last_at, Some(Timestamp(1234)));
-    assert_eq!(
-        d.reg.agent(&a.id).unwrap().unwrap().run_status,
-        RunStatus::Thinking
-    );
-    assert_eq!(a.transcript.entries().len(), 1);
-    assert_eq!(d.reg.latest_launch(&a.id).unwrap().unwrap().last_seq, 6);
-    assert!(a.stats_at.is_none());
-    assert!(!a.want_stats);
-    assert!(!a.want_diffstat);
-}
-
 #[test]
 fn synthetic_closes_publish_after_the_last_record_and_update_requests_and_transcript() {
     let (_temp, d) = scratch_daemon();
@@ -316,25 +279,84 @@ fn synthetic_closes_publish_after_the_last_record_and_update_requests_and_transc
     assert_eq!(a.last_at, Some(Timestamp(1234)));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn a_lost_shim_with_an_undecodable_receipt_still_finishes_the_stop() {
-    // Like reconcile: the receipt's existence, not its decoding, says the
-    // harness exited, so a park under way ends parked, not interrupted.
-    let (_temp, d) = scratch_daemon();
-    let mut a = actor(d.clone(), vec![]);
-    let dir = d.cfg.paths.agent_dir(&a.id);
+fn with_pipe_ends(a: &mut Actor) -> std::path::PathBuf {
+    let dir = a.d.cfg.paths.agent_dir(&a.id);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(demi_shim::paths::exit_json(1)), "{torn").unwrap();
-    a.stopping = Some(Stopping {
-        mode: StopMode::Park,
-        replies: Vec::new(),
-        deadline: Instant::now(),
-        escalated: true,
-        terminal_lifecycle: None,
-    });
-    a.lost().await;
-    assert_eq!(
-        a.record().unwrap().lifecycle,
-        Lifecycle::Parked { auto: None }
-    );
+    let path = dir.join(crate::paths::events_log(a.launch));
+    a.conn = Some(Stdio::new(
+        crate::journal::Journal::create(&path).unwrap(),
+        tokio::io::sink(),
+        tokio::io::empty(),
+        tokio::io::empty(),
+    ));
+    a.rpc_live.store(true, Ordering::Relaxed);
+    path
+}
+
+async fn drain_empty_pipes(a: &mut Actor) {
+    for _ in 0..2 {
+        let event = next_pipe(&mut a.conn).await;
+        a.pipe_event(event).await;
+    }
+}
+
+#[tokio::test]
+async fn eof_does_not_complete_a_stop_or_substitute_for_guard_proof() {
+    for proved in [false, true] {
+        let (_temp, d) = scratch_daemon();
+        let mut a = actor(d, vec![]);
+        with_pipe_ends(&mut a);
+        let dir = a.d.cfg.paths.agent_dir(&a.id);
+        let lock = writer::acquire(&dir).unwrap();
+        writer::arm(&lock, &dir, "headless-1").unwrap();
+        let (reply, mut rx) = oneshot::channel();
+        a.stop(StopMode::Kill, None, Some(reply)).await;
+        drain_empty_pipes(&mut a).await;
+        assert!(a.conn.is_some());
+        assert!(a.record().unwrap().stop_intent.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        if proved {
+            writer::resolve(&lock, &dir, "headless-1", Proof::Reaped).unwrap();
+        }
+        drop(lock);
+        let status = std::process::ExitStatus::from_raw(0);
+        a.pipe_event(PipeEvent::Reaped(Ok(status))).await;
+        assert_eq!(rx.try_recv().unwrap().is_ok(), proved);
+        let row = a.record().unwrap();
+        assert_eq!(row.stop_intent.is_none(), proved);
+        assert_eq!(dir.join(exit_json(1)).is_file(), proved);
+        assert_eq!(matches!(row.lifecycle, Lifecycle::Stopped(_)), proved);
+        assert_eq!(a.d.writer_busy(&a.id).unwrap(), !proved);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_journals_final_stdout_without_overwriting_stop_intent_or_status() {
+    let (_temp, d) = scratch_daemon();
+    let mut a = actor(d.clone(), vec![status(RunStatus::Idle)]);
+    let journal = with_pipe_ends(&mut a);
+    a.persist_stop(Some(StopMode::Park));
+    d.begin_shutdown();
+    a.record_frame(Dir::Out, b"final".to_vec()).await;
+    drain_empty_pipes(&mut a).await;
+    let dir = a.d.cfg.paths.agent_dir(&a.id);
+    let lock = writer::acquire(&dir).unwrap();
+    writer::arm(&lock, &dir, "headless-1").unwrap();
+    writer::resolve(&lock, &dir, "headless-1", Proof::Reaped).unwrap();
+    drop(lock);
+    a.pipe_event(PipeEvent::Reaped(Ok(std::process::ExitStatus::from_raw(0))))
+        .await;
+    assert!(a.conn.is_none());
+    assert!(!dir.join(exit_json(1)).exists());
+    let row = a.record().unwrap();
+    assert_eq!(row.lifecycle, Lifecycle::Running);
+    assert_eq!(row.run_status, RunStatus::Thinking);
+    assert_eq!(row.stop_intent.unwrap().mode, StopMode::Park);
+    let retained = crate::journal::read_log(&journal, 0).unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].body, b"final");
 }

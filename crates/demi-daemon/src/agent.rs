@@ -1,11 +1,6 @@
-//! One task per agent (DESIGN §4). It owns the current launch's codec and
-//! shim connection, decodes every log record (both directions) into events,
-//! folds them into the transcript and registry, and publishes them.
-//!
-//! All state comes from the shim log. After a daemon restart the actor
-//! replays only the current live launch from seq 1; registry writes
-//! are idempotent and side actions (stats requests, closing stdin) only
-//! happen for records past the persisted `last_seq`.
+//! One task per agent owns its launch's pipes, journal, and codec. The journal
+//! sequences input, output, and time marks before the live reducer sees them.
+//! Finished journals are query-only; a daemon never resumes old pipes.
 
 #[cfg(test)]
 mod connected_actor;
@@ -21,12 +16,14 @@ mod send;
 #[cfg(test)]
 mod send_tests;
 mod stale;
+mod stdio;
 mod stop;
 
 use control::PendingControl;
 pub use ring::Ring;
+use stdio::{PipeEvent, Stdio, WriteTag};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -47,28 +44,19 @@ use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
-use demi_shim::ShimRequest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::daemon::Daemon;
+use crate::journal::Dir;
 use crate::registry::{AgentRecord, StopIntent};
-use crate::shim::{ShimConn, ShimMsg};
 use crate::util::{Result, now};
 
 /// How long a park waits for the turn to settle before closing stdin anyway.
 const PARK_GRACE: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
-/// A park found under way after a restart closes stdin this soon.
-const RESTORED_STOP: Duration = Duration::from_secs(1);
-/// How long a lost connection to a live shim is retried.
-const RECONNECT: Duration = Duration::from_secs(5);
-/// Delay between attempts to reconnect to a live shim.
-const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-/// How long an acknowledged shim gets to exit and release the session lock.
-const SHIM_EXIT_GRACE: Duration = Duration::from_secs(2);
-/// Delay between checks for the shim to release its session lock.
-const SHIM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(7);
+const SHUTDOWN_STDIN_GRACE: Duration = Duration::from_secs(1);
 /// Interval for checking attach lease state while the actor is running.
 const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Idle state and delivery blockers are rechecked at a low rate while a
@@ -82,7 +70,6 @@ const TURN_STATS_EVERY: Duration = Duration::from_secs(10);
 const PI_EXITED_BEFORE_REPLY: &str = "Pi exited before replying";
 const AGENT_NOT_RUNNING: &str = "the agent is not running";
 const AGENT_STOPPING: &str = "the agent is stopping";
-const SHIM_CONNECTION_FAILED: &str = "the shim connection failed";
 const DELIVERY_ACK_REFUSAL: &str = "harness cannot acknowledge deliveries";
 const ATTACH_LEASE_REFUSAL: &str = "attach lease owns the session";
 const DIRECTOR_ATTACH_REFUSAL: &str =
@@ -100,6 +87,7 @@ pub(crate) enum AttachReleaseError {
         session: String,
     },
     LeaseLost,
+    ProofUnavailable(String),
 }
 
 impl std::fmt::Display for AttachReleaseError {
@@ -117,6 +105,7 @@ impl std::fmt::Display for AttachReleaseError {
                 write!(f, "zmx session {session} is live; attach and quit Pi first")
             }
             Self::LeaseLost => f.write_str("lease lost"),
+            Self::ProofUnavailable(message) => f.write_str(message),
         }
     }
 }
@@ -246,8 +235,8 @@ impl Cmd {
 pub enum Boot {
     /// A reserved launch; queued actors receive the same intent by command.
     Launch(LaunchIntent),
-    /// After a daemon restart. `live`: the last launch's shim still runs.
-    Restore { live: bool },
+    /// Process-free. Load registry metadata, not a codec or launch pipes.
+    Dormant,
 }
 
 #[derive(Clone)]
@@ -257,6 +246,8 @@ pub struct Handle {
     notification_busy: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
     delivery_hold: Arc<AtomicBool>,
+    rpc_live: Arc<AtomicBool>,
+    done: watch::Receiver<bool>,
 }
 
 impl Handle {
@@ -264,6 +255,14 @@ impl Handle {
     /// request pushes wait and reach it later as one new turn (DESIGN §5 Push).
     pub(crate) fn holds_deliveries(&self) -> bool {
         self.delivery_hold.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rpc_live(&self) -> bool {
+        self.rpc_live.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn shutdown_done(&self) -> watch::Receiver<bool> {
+        self.done.clone()
     }
 
     pub(crate) fn notification_busy(&self) -> bool {
@@ -282,14 +281,20 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
     actor
         .notification_restored
         .store(matches!(&boot, Boot::Launch(_)), Ordering::Relaxed);
+    let (done_tx, done) = watch::channel(false);
     let handle = Handle {
         tx,
         ring,
         notification_busy: actor.notification_busy.clone(),
         notification_restored: actor.notification_restored.clone(),
         delivery_hold: actor.delivery_hold.clone(),
+        rpc_live: actor.rpc_live.clone(),
+        done,
     };
-    tokio::spawn(actor.run(rx, boot));
+    tokio::spawn(async move {
+        actor.run(rx, boot).await;
+        done_tx.send_replace(true);
+    });
     handle
 }
 
@@ -298,6 +303,16 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
 struct Clearing {
     reply: Option<oneshot::Sender<Result<Vec<String>>>>,
     requeue: bool,
+}
+
+/// Accepted admission/held input waiting to enter the bounded stdio queue.
+/// It is volatile actor state and is never replayed after daemon restart.
+struct StagedInput {
+    line: String,
+    tag: Option<WriteTag>,
+    prompt: Option<String>,
+    request: Option<demi_protocol::ids::RequestId>,
+    barrier_after: Option<String>,
 }
 
 struct AnswerReceipt {
@@ -328,18 +343,13 @@ impl Stopping {
     }
 }
 
-/// In-memory callers waiting for shim or harness receipts. These have
-/// different completion boundaries: process exit, connection loss and control
-/// failure must not be collapsed into one blanket reset.
+/// In-memory callers waiting for stdin-write or harness receipts.
 #[derive(Default)]
 struct Receipts {
     delivery: HashMap<String, oneshot::Sender<Result<()>>>,
-    /// A successful shim write is the answer receipt; persist the state only
-    /// when that correlated write is accepted.
+    /// A completed stdin write is the answer receipt; persist the state only
+    /// when that correlated write finishes.
     answers: HashMap<String, AnswerReceipt>,
-    /// One entry per shim request awaiting its reply, in order: the native
-    /// id for an answer's write, so a refused write un-answers it.
-    pending: VecDeque<Option<String>>,
     /// One entry per interrupt written, awaiting its cleared queue; `None`
     /// for interrupts no client waits on (park, forced attach).
     clearing: VecDeque<Clearing>,
@@ -349,12 +359,11 @@ struct Receipts {
 }
 
 impl Receipts {
-    /// Any shim reply, delivery, answer or control still awaits its receipt.
     fn outstanding(&self) -> bool {
-        !self.pending.is_empty()
-            || !self.delivery.is_empty()
+        !self.delivery.is_empty()
             || !self.answers.is_empty()
             || !self.controls.is_empty()
+            || !self.clearing.is_empty()
     }
 
     fn fail_answers(&mut self, reason: &str) {
@@ -364,8 +373,6 @@ impl Receipts {
     }
 
     /// Release the waiters the harness process owned once it has exited.
-    /// Shim reply tags and controls stay live until their separate
-    /// caller-owned cleanup (a normal exit still writes AckExit after this).
     fn release_on_exit(&mut self) {
         self.delivery.clear();
         self.fail_answers("agent exited before answer receipt");
@@ -389,6 +396,7 @@ struct Actor {
     notification_busy: Arc<AtomicBool>,
     /// Published [`Actor::holds_deliveries`] for the delivery pump.
     delivery_hold: Arc<AtomicBool>,
+    rpc_live: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
     receipts: Receipts,
     attach: AttachState,
@@ -397,13 +405,19 @@ struct Actor {
     /// The current (or last) launch number; 0 before the first.
     launch: u32,
     codec: Option<Box<dyn Driver>>,
-    conn: Option<ShimConn>,
+    conn: Option<Stdio>,
+    /// Scoped marker for enqueueing work already accepted by admission.
+    stage_input: bool,
+    /// The next staged command is a slash preflight whose response gates FIFO.
+    stage_barrier_next: bool,
+    staged_input: VecDeque<StagedInput>,
+    staged_waiting: Option<String>,
     transcript: Transcript,
     cursor: Option<Cursor>,
     last_seq: u64,
     last_at: Option<Timestamp>,
-    /// Records up to here were handled by an earlier daemon.
-    replay_until: u64,
+    /// An I/O or persistence failure requires terminating this writer.
+    transport_error: Option<String>,
     ring: Arc<Mutex<Ring>>,
     status: RunStatus,
     stopping: Option<Stopping>,
@@ -413,9 +427,9 @@ struct Actor {
     /// The dialog deadline a `tick` was already requested for.
     tick_for: Option<Timestamp>,
     awaiting_input: bool,
+    /// Prompt ids whose execution might not yet be reflected in run_status.
+    pending_prompts: HashSet<String>,
     checking_idle: bool,
-    /// Ask the restored harness for its model/thinking once replay catches up.
-    probe_state: bool,
     /// Starts only after a fresh harness idle confirmation; never restored
     /// across daemon restarts.
     idle_since: Option<Instant>,
@@ -446,6 +460,7 @@ impl Actor {
         Self {
             notification_busy: Arc::new(AtomicBool::new(true)),
             delivery_hold: Arc::new(AtomicBool::new(true)),
+            rpc_live: Arc::new(AtomicBool::new(false)),
             notification_restored: Arc::new(AtomicBool::new(false)),
             receipts: Receipts::default(),
             attach: AttachState::default(),
@@ -454,11 +469,15 @@ impl Actor {
             launch: 0,
             codec: None,
             conn: None,
+            stage_input: false,
+            stage_barrier_next: false,
+            staged_input: VecDeque::new(),
+            staged_waiting: None,
             transcript: Transcript::default(),
             cursor: None,
             last_seq: 0,
             last_at: None,
-            replay_until: 0,
+            transport_error: None,
             ring,
             status: RunStatus::Starting,
             stopping: None,
@@ -466,8 +485,8 @@ impl Actor {
             stats_at: None,
             tick_for: None,
             awaiting_input: false,
+            pending_prompts: HashSet::new(),
             checking_idle: false,
-            probe_state: false,
             idle_since: None,
             removed: false,
             want_diffstat: false,
@@ -483,9 +502,9 @@ fn reply_error<T>(reply: oneshot::Sender<Result<T>>, error: impl Into<String>) {
     let _ = reply.send(Err(error.into()));
 }
 
-async fn next_msg(conn: &mut Option<ShimConn>) -> ShimMsg {
+async fn next_pipe(conn: &mut Option<Stdio>) -> PipeEvent {
     match conn {
-        Some(c) => c.recv().await,
+        Some(c) => c.next().await,
         None => std::future::pending().await,
     }
 }
@@ -503,17 +522,13 @@ fn instant_of(t: Timestamp) -> Instant {
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, boot: Boot) {
-        match boot {
-            Boot::Launch(intent) => {
-                if let Err(e) = self.execute_launch(intent).await {
-                    self.fail(e);
-                }
-            }
-            Boot::Restore { live } => {
-                if let Err(e) = self.restore(live).await {
-                    self.fail(e);
-                }
-            }
+        let mut shutdown = self.d.shutdown_signal();
+        let booted = match boot {
+            Boot::Launch(intent) => self.execute_launch(intent).await,
+            Boot::Dormant => self.load_dormant(),
+        };
+        if let Err(error) = booted {
+            self.fail(error);
         }
         // A lease still releasing after a restart keeps waiting for idle.
         if let Ok(lease) = self.d.reg.lease(&self.id) {
@@ -526,24 +541,19 @@ impl Actor {
         let mut auto_park_tick = tokio::time::interval(auto_park_recheck);
         auto_park_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            // Until the replay of a live launch has caught up, the codec's
-            // state is partial: commands wait, and so do dialog timers.
-            let caught_up = self.caught_up();
-            if caught_up && !self.notification_restored.swap(true, Ordering::Relaxed) {
-                self.d.push.check(&self.d, std::time::Instant::now());
+            if self.d.closing() {
+                self.shutdown().await;
+                break;
             }
-            if caught_up
-                && std::mem::take(&mut self.probe_state)
-                && self.conn.is_some()
-                && let Err(error) = self.write_cmd(HarnessCommand::GetState).await
-            {
-                eprintln!("demid: {}: state probe: {error}", self.id);
+            self.pump_staged_input();
+            if !self.notification_restored.swap(true, Ordering::Relaxed) {
+                self.d.push.check(&self.d, std::time::Instant::now());
             }
             let deadline = self
                 .codec
                 .as_ref()
                 .and_then(|c| c.next_deadline())
-                .filter(|d| caught_up && self.conn.is_some() && self.tick_for != Some(*d));
+                .filter(|d| self.rpc_live.load(Ordering::Relaxed) && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             // Push must not confuse a prompt awaiting its receipt (or a
             // queued command) with an idle director/tree.
@@ -551,33 +561,31 @@ impl Actor {
                 self.busy_for_notifications(!rx.is_empty()),
                 Ordering::Relaxed,
             );
-            self.delivery_hold.store(
-                self.holds_deliveries(caught_up, !rx.is_empty()),
-                Ordering::Relaxed,
-            );
+            self.delivery_hold
+                .store(self.holds_deliveries(!rx.is_empty()), Ordering::Relaxed);
             tokio::select! {
-                cmd = rx.recv(), if caught_up => match cmd {
+                _ = shutdown.changed() => {},
+                cmd = rx.recv() => match cmd {
                     Some(c) => {
                         self.notification_busy.store(true, Ordering::Relaxed);
                         self.delivery_hold.store(true, Ordering::Relaxed);
-                        self.command(c).await;
+                        if !self.d.closing() { self.command(c).await; }
                     },
                     None => break,
                 },
-                msg = next_msg(&mut self.conn) => {
+                event = next_pipe(&mut self.conn) => {
                     self.notification_busy.store(true, Ordering::Relaxed);
                     self.delivery_hold.store(true, Ordering::Relaxed);
-                    self.shim_msg(msg).await;
+                    self.pipe_event(event).await;
+                    self.release_staged_barrier_if_done();
                 },
                 () = sleep_until(deadline.map(instant_of)) => {
-                    // Expiry must have a place in the log, so a replay
-                    // expires the dialog at the same point: ask for a tick.
                     self.tick_for = deadline;
-                    self.req(ShimRequest::Tick, None).await;
+                    self.record_frame(Dir::Tick, Vec::new()).await;
                 }
-                () = sleep_until(stop_due) => self.stop_timeout().await,
-                _ = attach_tick.tick(), if caught_up && self.attach.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
-                _ = auto_park_tick.tick(), if caught_up => self.auto_park_check(&rx).await,
+                () = sleep_until(stop_due), if !self.d.closing() => self.stop_timeout().await,
+                _ = attach_tick.tick(), if !self.d.closing() && self.attach.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
+                _ = auto_park_tick.tick(), if !self.d.closing() => self.auto_park_check(&rx).await,
             }
             if self.removed {
                 break;
@@ -585,24 +593,30 @@ impl Actor {
         }
     }
 
-    fn caught_up(&self) -> bool {
-        self.conn.is_none() || self.last_seq >= self.replay_until
+    async fn shutdown(&mut self) {
+        self.rpc_live.store(false, Ordering::Relaxed);
+        self.abort_input("daemon is shutting down");
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        let mut release_at = Some(Instant::now() + SHUTDOWN_STDIN_GRACE);
+        while self.conn.is_some() {
+            tokio::select! {
+                () = sleep_until(Some(deadline)) => break,
+                () = sleep_until(release_at) => {
+                    self.stop_writer();
+                    release_at = None;
+                }
+                event = next_pipe(&mut self.conn) => self.pipe_event(event).await,
+            }
+        }
+        self.stop_writer();
+        self.save_stderr_tail();
+        self.conn = None;
     }
 
-    /// Sends a shim request; `tag` marks an answer's write.
-    async fn req(&mut self, request: ShimRequest, tag: Option<String>) -> bool {
-        let Some(c) = self.conn.as_mut() else {
-            return false;
-        };
-        match c.request(request).await {
-            Ok(()) => {
-                self.receipts.pending.push_back(tag);
-                true
-            }
-            Err(e) => {
-                eprintln!("demid: {}: {e}", self.id);
-                false
-            }
+    fn stop_writer(&mut self) {
+        self.rpc_live.store(false, Ordering::Relaxed);
+        if let Some(conn) = self.conn.as_mut() {
+            conn.stop();
         }
     }
 
@@ -663,6 +677,13 @@ impl Actor {
     }
 
     fn fail(&mut self, e: String) {
+        if self.d.closing() {
+            return;
+        }
+        if self.conn.is_some() {
+            self.fail_transport(e);
+            return;
+        }
         eprintln!("demid: {}: {e}", self.id);
         // No harness runs, so no turn is starting (as after an exit).
         if let Err(e) = self.set_run_status(RunStatus::Idle) {
@@ -748,25 +769,20 @@ impl Actor {
                 if !claimed {
                     let _ = reply.send(Err("already answered".into()));
                 } else {
-                    let r = self
+                    self.receipts
+                        .answers
+                        .insert(native_id.clone(), AnswerReceipt { request_id, reply });
+                    let result = self
                         .write_tagged(
                             HarnessCommand::Respond {
                                 native_id: native_id.clone(),
                                 response,
                             },
-                            Some(native_id.clone()),
+                            Some(WriteTag::Answer(native_id.clone())),
                         )
                         .await;
-                    match r {
-                        Ok(()) => {
-                            self.receipts
-                                .answers
-                                .insert(native_id, AnswerReceipt { request_id, reply });
-                        }
-                        Err(e) => {
-                            self.rollback_answer(&request_id);
-                            let _ = reply.send(Err(e));
-                        }
+                    if let Err(error) = result {
+                        self.write_receipt(WriteTag::Answer(native_id), Err(error));
                     }
                 }
             }
@@ -824,7 +840,7 @@ impl Actor {
             Cmd::Control { action, reply } => self.control(action, reply).await,
             Cmd::Remove { workspace, reply } => {
                 let result = if self.conn.is_some() {
-                    Err("the agent has a live shim; stop it before removal".into())
+                    Err("the agent has a live harness; stop it before removal".into())
                 } else {
                     self.d.remove(&self.id, workspace).await
                 };

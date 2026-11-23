@@ -1,4 +1,4 @@
-//! Cross-ticket regressions: use the real daemon/shim and fake harness only.
+//! Cross-ticket regressions: use the real daemon and fake harness only.
 use super::*;
 
 mod base;
@@ -9,70 +9,27 @@ mod requests;
 fn delayed_rate_limit_exit_survives_restart_and_explicit_resume_or_send_continues() {
     for action in ["resume", "send"] {
         let mut w = World::new();
-        let wrapper = w.path("delayed-exit.py");
-        fs::write(
-            &wrapper,
-            r#"import os,subprocess,sys,time
-child=subprocess.Popen([sys.argv[1],'fake-pi']+sys.argv[2:],stdin=sys.stdin,stdout=sys.stdout)
-code=child.wait()
-gate=os.environ.get('DEMI_TEST_EXIT_GATE')
-if gate and '--mode' in sys.argv:
-    open(gate+'.closing','w').close()
-    while not os.path.exists(gate+'.release'): time.sleep(.01)
-sys.exit(code)
-"#,
-        )
-        .unwrap();
-        let command = json!(["python3", wrapper, BIN]);
-        w.start_with_pi(command.clone());
+        w.start();
         let mut c = w.client();
-        let gate = w.path("exit-gate");
         let id = c.id(
             "agents.spawn",
             json!({
                 "role":"worker", "cwd":w.path("work"),
-                "task":fake(json!({"error":"429 rate limit"})),
-                "env":{"DEMI_TEST_EXIT_GATE":gate}
+                "task":fake(json!({"error":"429 rate limit"}))
             }),
         );
-        assert!(wait(|| w.path("exit-gate.closing").exists()));
         let terminal = json!({"state":"stopped", "reason":"rate_limited"});
-        assert_eq!(c.row(&id)["lifecycle"], terminal);
+        c.until(&id, "rate-limited stop", |row| row["lifecycle"] == terminal);
+        let proof = w.agent_dir(&id).join("writer.headless-1.proof");
+        assert!(wait(|| proof.is_file()), "writer cleanup proof missing");
+        assert_eq!(fs::read_to_string(&proof).unwrap(), "headless-1 reaped\n");
         let launches = sql(&w, "SELECT COUNT(*) FROM launches");
-        assert_eq!(
-            serde_json::from_str::<Value>(
-                sql(&w, "SELECT stop_intent FROM agents")[0][0]
-                    .as_str()
-                    .unwrap()
-            )
-            .unwrap(),
-            json!({"mode":"park"})
-        );
-        assert!(
-            !w.agent_dir(&id).join("exit.1.json").exists(),
-            "supervised process is still closing"
-        );
 
         w.kill_daemon();
-        w.start_with_pi(command);
+        w.start();
         c = w.client();
-        // Query immediately while the deterministic gate is still closed:
-        // reconciliation must not transiently erase the terminal reason.
         assert_eq!(c.row(&id)["lifecycle"], terminal);
-        assert_eq!(
-            serde_json::from_str::<Value>(
-                sql(&w, "SELECT stop_intent FROM agents")[0][0]
-                    .as_str()
-                    .unwrap()
-            )
-            .unwrap(),
-            json!({"mode":"park"})
-        );
-        fs::write(w.path("exit-gate.release"), "").unwrap();
-        assert!(wait(
-            || sql(&w, "SELECT stop_intent FROM agents")[0][0] == Value::Null
-        ));
-        assert_eq!(c.row(&id)["lifecycle"], terminal);
+        assert_eq!(fs::read_to_string(&proof).unwrap(), "headless-1 reaped\n");
         assert_eq!(
             sql(&w, "SELECT COUNT(*) FROM launches"),
             launches,
@@ -260,8 +217,9 @@ fn parked_parent_delivery_queues_behind_existing_admission_without_duplicate_pro
     w.kill_daemon();
     w.start();
     c = w.client();
-    assert_eq!(c.row(&parent)["lifecycle"]["state"], "queued");
-    c.ok("agents.stop", json!({"id":ahead,"mode":"park"}));
+    assert_eq!(c.row(&ahead)["lifecycle"]["state"], "interrupted");
+    // The queued delivery intent drains after restart because the prior
+    // capacity holder is interrupted rather than adopted.
     assert!(wait(|| c.messages(&parent).iter().any(|(kind, text)| kind
         == "user_message_chunk"
         && text.starts_with("<agent-result"))));

@@ -40,7 +40,6 @@ use crate::daemon::Daemon;
 use crate::registry::{AgentRecord, DeliveryState, RequestState, WorkspaceRecord};
 
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
-const SHUTDOWN_REPLY_FLUSH: std::time::Duration = std::time::Duration::from_millis(50);
 
 type RpcResult = std::result::Result<Value, RpcError>;
 
@@ -268,12 +267,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 reply(&out, id, result).await;
             }
             rpc_method::DAEMON_SHUTDOWN => {
+                d.begin_shutdown();
                 reply(&out, id, Ok(json!({}))).await;
-                // Let the reply go out; shims and agents keep running.
-                tokio::time::sleep(SHUTDOWN_REPLY_FLUSH).await;
-                d.push.shutdown().await;
-                let _ = std::fs::remove_file(d.cfg.paths.socket());
-                std::process::exit(0);
             }
             rpc_method::EVENTS_SUBSCRIBE => {
                 let p = params::<SubscribeParams>(req.params);
@@ -478,7 +473,7 @@ impl Refusal for AttachReleaseError {
             Self::TooLate => RpcError::ATTACH_TOO_LATE,
             Self::SessionLocked { .. } => RpcError::ATTACH_SESSION_LOCKED,
             Self::ZmxSessionLive { .. } => RpcError::ATTACH_ZMX_SESSION_LIVE,
-            Self::LeaseLost => RpcError::REFUSED,
+            Self::LeaseLost | Self::ProofUnavailable(_) => RpcError::REFUSED,
         };
         RpcError::new(code, self.to_string())
     }

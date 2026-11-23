@@ -18,15 +18,15 @@ use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::meta::Origin;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
 
 use crate::admission::{LaunchIntent, Prompt};
 use crate::agent::{self, Boot, Handle};
 use crate::paths::Paths;
 use crate::registry::{AgentRecord, Registry, StopIntent, WorkspaceRecord, WorkspaceState};
-use crate::shim;
 use crate::util::{Result, ctx, now, ulid};
 use crate::workspace::Jj;
+use crate::writer::{self, Proof};
 
 /// How often demid re-checks the admission queue on its own.
 const QUEUE_RECHECK: Duration = Duration::from_secs(2);
@@ -54,8 +54,6 @@ pub struct Forgot {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
-    /// The command that starts a shim; `demi shim` in the product.
-    pub shim: Vec<String>,
     /// The attach helper that runs the interactive harness holding
     /// `shim.lock`: `demi attach-exec`.
     pub exec: Vec<String>,
@@ -87,9 +85,8 @@ impl Config {
         Duration::from_secs(u64::from(self.idle_park_minutes) * 60)
     }
 
-    /// Paths from the XDG environment. `DEMI_SHIM_COMMAND` and
-    /// `DEMI_ZMX_COMMAND` (JSON string arrays) override the commands; the
-    /// harness reads its own overrides.
+    /// Paths from the XDG environment. `DEMI_ZMX_COMMAND` (a JSON string
+    /// array) overrides zmx; the harness reads its own overrides.
     pub fn from_env() -> Result<Config> {
         let argv = |var: &str, default: Vec<String>| -> Result<Vec<String>> {
             match std::env::var(var) {
@@ -112,7 +109,6 @@ impl Config {
         let pi_agent_dir = crate::pi_agent_dir::agent_dir_from_env()?;
         Ok(Config {
             paths,
-            shim: argv("DEMI_SHIM_COMMAND", vec![exe.clone(), "shim".into()])?,
             exec: vec![exe.clone(), ATTACH_EXEC_COMMAND.into()],
             harness,
             zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
@@ -140,6 +136,7 @@ pub struct Daemon {
     pub(crate) push: Arc<crate::push::PushService>,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub(crate) admission: Mutex<()>,
+    pub(crate) shutdown: watch::Sender<bool>,
     /// Serializes global director ensure/replace operations in one daemon.
     director_lock: AsyncMutex<()>,
     /// Per repository (canonical owning store root, shared by all of its
@@ -158,25 +155,74 @@ impl Daemon {
             return Ok(h.clone());
         }
         self.reg.require_agent(id)?;
-        let h = agent::start(
-            self.clone(),
-            id.clone(),
-            Boot::Restore {
-                live: self.rpc_live(id)?,
-            },
-        );
+        self.require_open()?;
+        let h = agent::start(self.clone(), id.clone(), Boot::Dormant);
         agents.insert(id.clone(), h.clone());
         Ok(h)
     }
 
-    /// A live RPC shim holds `shim.lock`; while attached, the interactive
-    /// helper holds it instead.
     pub(crate) fn rpc_live(&self, id: &AgentId) -> Result<bool> {
-        let attached = self
-            .reg
-            .lease(id)?
-            .is_some_and(|l| l.status.state == LeaseState::Attached);
-        Ok(!attached && shim::alive(&self.cfg.paths.agent_dir(id)))
+        Ok(!self.closing() && self.existing_handle(id).is_some_and(|h| h.rpc_live()))
+    }
+
+    /// No writer may start or have its workspace destroyed without both
+    /// an available flock and positive resolution of any may-start fence.
+    pub(crate) fn writer_busy(&self, id: &AgentId) -> Result<bool> {
+        let dir = self.cfg.paths.agent_dir(id);
+        if writer::held(&dir).map_err(ctx("writer lock"))? {
+            return Ok(true);
+        }
+        if let Some(generation) = writer::active_generation(&dir).map_err(ctx("writer fence"))? {
+            return Ok(writer::proof(&dir, &generation)
+                .map_err(ctx("writer proof"))?
+                .is_none());
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    pub(crate) fn require_open(&self) -> Result<()> {
+        if self.closing() {
+            Err("demid is shutting down".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        let _gate = self.admission.lock().unwrap();
+        self.shutdown.send_replace(true);
+    }
+
+    async fn await_shutdown(&self) {
+        let waiters = self
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .map(Handle::shutdown_done)
+            .collect::<Vec<_>>();
+        let drain = async {
+            for mut done in waiters {
+                let _ = done.wait_for(|done| *done).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(8), drain)
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "demid: shutdown deadline reached; unresolved writer fences remain in effect"
+            );
+        }
+        self.push.shutdown().await;
     }
 
     pub fn existing_handle(&self, id: &AgentId) -> Option<Handle> {
@@ -195,7 +241,7 @@ impl Daemon {
                 Lifecycle::Starting | Lifecycle::Queued | Lifecycle::Running | Lifecycle::Attached
             )
         {
-            return Err("the agent has a live shim or active lease; stop it before removal".into());
+            return Err("the agent has a live or unproven session writer or active lease; stop it before removal".into());
         }
         // Its children report to it: removing it would orphan them.
         let children: Vec<String> = self
@@ -278,6 +324,13 @@ impl Daemon {
         delete_dir: bool,
         except: Option<&AgentId>,
     ) -> Result<Forgot> {
+        // Serialize the user check and destruction with the final workspace
+        // recheck before a launch or an attach can acquire writer authority.
+        let _repo_lock = self.repo_lock(&ws.repo_root).await;
+        let ws = &self
+            .reg
+            .workspace(&ws.id)?
+            .ok_or("workspace metadata missing")?;
         let forgotten = ws.state == WorkspaceState::Forgotten;
         if !(ws.state.is_active() || forgotten && delete_dir) {
             return Err(format!("workspace is {}", ws.state));
@@ -297,8 +350,6 @@ impl Daemon {
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
         let (caches, ws_id) = (self.cfg.paths.workspace_caches(), ws.id.0.clone());
-        // A stale workspace's forget may run update-stale.
-        let _repo_lock = self.repo_lock(&ws.repo_root).await;
         let kept = tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete_dir))
             .await
             .map_err(ctx("jj forget task"))?
@@ -330,7 +381,7 @@ impl Daemon {
 
     /// Agents that run in the workspace now or after a restart: members by
     /// id, or by cwd (canonical aliases too). Unless `include_dormant`,
-    /// parked and ended agents don't count while no live shim or attach
+    /// parked and ended agents don't count while no writer veto or attach
     /// lease remains; a later resume fails because the workspace is gone.
     pub(crate) fn workspace_users(
         &self,
@@ -362,6 +413,24 @@ impl Daemon {
             }
         }
         Ok(users)
+    }
+
+    pub(crate) async fn lock_launch_workspace(
+        self: &Arc<Self>,
+        rec: &AgentRecord,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        let Some(workspace) = crate::cache::launch_workspace(self, rec)? else {
+            return Ok(None);
+        };
+        let guard = self.repo_lock(&workspace.repo_root).await;
+        let current = self
+            .reg
+            .workspace(&workspace.id)?
+            .ok_or("workspace metadata missing")?;
+        if !current.state.is_active() {
+            return Err(format!("agent workspace is {}", current.state));
+        }
+        Ok(Some(guard))
     }
 
     /// Holds this repository's workspace lock (see `repo_locks`). `dir` is
@@ -711,6 +780,7 @@ impl Daemon {
             followups: Vec::new(),
         };
         let _gate = self.admission.lock().unwrap();
+        self.require_open()?;
         // The director is exempt from `max_running` and never queues.
         let admitted = spec.role == Role::Director
             || (self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?);
@@ -742,44 +812,97 @@ impl Daemon {
         Ok(SpawnResult { id, name })
     }
 
-    /// Startup: live shims are reattached and replayed; dead ones leave
-    /// their agent `exited` (an exit file exists) or `interrupted`. Nothing
-    /// is resumed.
+    /// Reconcile previous processes without adopting their pipes or reducing
+    /// their journal into live state. Query-only history still reads it.
     async fn reconcile(self: &Arc<Self>) -> Result<()> {
-        for rec in self.reg.agents()? {
-            // Seed writer keys for rows from pre-queue versions, without
-            // enqueueing or resuming interrupted work.
+        let rows = self.reg.agents()?;
+        // After a hard daemon crash, guards receive EOF at once but can still
+        // be reaping. Give them one shared cleanup window before admitting
+        // work. Unknown proof after that window stays a per-writer veto.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && rows.iter().any(|rec| {
+                let dir = self.cfg.paths.agent_dir(&rec.id);
+                let headless = writer::active_generation(&dir).is_ok_and(|g| match g {
+                    Some(g) => g.starts_with("headless-"),
+                    None => matches!(rec.lifecycle, Lifecycle::Starting | Lifecycle::Running),
+                });
+                headless && writer::held(&dir).is_ok_and(|held| held)
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        for rec in rows {
+            let id = &rec.id;
             if matches!(
                 rec.lifecycle,
                 Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
-            ) && self.reg.admission_repo(&rec.id)?.is_none()
+            ) && self.reg.admission_repo(id)?.is_none()
                 && let Some(repo) = self.writer_repo(&rec).await?
             {
-                self.reg.remember_repo(&rec.id, &repo)?;
+                self.reg.remember_repo(id, &repo)?;
             }
-            let dir = self.cfg.paths.agent_dir(&rec.id);
-            // Any agent whose shim still runs is reattached, whatever the
-            // registry says: a live harness is never left unread.
-            let live = self.rpc_live(&rec.id)?;
-            let launch = self.reg.latest_launch(&rec.id)?;
-            let attached = self.reg.lease(&rec.id)?.is_some_and(|l| l.active());
-            if attached {
-                // The actor reconciles the persisted lease before accepting writers.
-            } else if live {
-                // A live shim may still be draining a persisted terminal
-                // stop. Keep the reason and intent for Actor::restore.
-                if rec.lifecycle != Lifecycle::Running
-                    && rec.stop_intent.is_none()
-                    && !matches!(
-                        rec.lifecycle,
-                        Lifecycle::Stopped(StopReason::RateLimited { .. })
-                    )
-                {
-                    self.reg.set_lifecycle(&rec.id, &Lifecycle::Running)?;
+            let mut handoff_failed = false;
+            if let Some(mut lease) = self.reg.lease(id)? {
+                if lease.status.state == LeaseState::Attached {
+                    // Only zmx owns this writer; the actor polls the lease.
+                    self.handle(id)?;
+                    continue;
                 }
-            } else if matches!(rec.lifecycle, Lifecycle::Starting | Lifecycle::Running) {
-                let l = if launch.is_none() {
-                    // demid stopped while preparing the workspace or launch.
+                if matches!(
+                    lease.status.state,
+                    LeaseState::Releasing | LeaseState::Resuming
+                ) {
+                    lease.status.state = LeaseState::Failed;
+                    lease.status.notice = Some("demid stopped during the attach handoff".into());
+                    self.reg.save_lease(id, &lease)?;
+                    handoff_failed = true;
+                }
+            }
+            if handoff_failed
+                || matches!(
+                    rec.lifecycle,
+                    Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
+                )
+                || rec.stop_intent.is_some()
+            {
+                let dir = self.cfg.paths.agent_dir(id);
+                let launch = self.reg.latest_launch(id)?;
+                let generation = launch.as_ref().map(|l| format!("headless-{}", l.n));
+                let evidence = (|| -> Result<_> {
+                    let active = writer::active_generation(&dir).map_err(ctx("writer fence"))?;
+                    let proof = match generation.as_deref() {
+                        Some(g) => writer::proof(&dir, g).map_err(ctx("writer proof"))?,
+                        None => None,
+                    };
+                    Ok((self.writer_busy(id)?, active, proof))
+                })();
+                let (busy, active, proof) = evidence.unwrap_or_else(|error| {
+                    eprintln!("demid: {id}: writer evidence unavailable: {error}");
+                    (true, None, None)
+                });
+                let stop = rec.stop_intent.as_ref().map(StopIntent::terminal_lifecycle);
+                let no_spawn = proof == Some(Proof::NoSpawn)
+                    || (matches!(rec.lifecycle, Lifecycle::Starting)
+                        && !busy
+                        && proof.is_none()
+                        && (generation.is_none() || active != generation));
+                let lifecycle = if matches!(
+                    rec.lifecycle,
+                    Lifecycle::Stopped(StopReason::RateLimited { .. })
+                ) && !matches!(stop, Some(Lifecycle::Stopped(StopReason::User)))
+                {
+                    // Rate-limit cleanup uses the park intent to close stdin,
+                    // not to override the durable terminal reason.
+                    rec.lifecycle.clone()
+                } else if matches!(rec.lifecycle, Lifecycle::Running)
+                    && rec.run_status == RunStatus::RateLimited
+                    && !matches!(stop, Some(Lifecycle::Stopped(StopReason::User)))
+                {
+                    Lifecycle::Stopped(StopReason::RateLimited { resets_at: None })
+                } else if let Some(stopped) = stop {
+                    stopped
+                } else if no_spawn && !handoff_failed {
                     if let Some(ws) = &rec.workspace_id
                         && self
                             .reg
@@ -788,37 +911,38 @@ impl Daemon {
                     {
                         self.reg.set_workspace_state(ws, WorkspaceState::Failed)?;
                     }
-                    // No harness ever ran, so no turn is starting.
-                    self.reg.set_status(&rec.id, RunStatus::Idle)?;
+                    self.reg.set_status(id, RunStatus::Idle)?;
                     Lifecycle::Failed {
                         message: "demid stopped before the agent started".into(),
                     }
                 } else {
-                    let n = launch.as_ref().map_or(0, |l| l.n);
-                    let exit_file = dir.join(demi_shim::paths::exit_json(n));
-                    let exited = exit_file.exists();
-                    let info = shim::read_exit(&exit_file);
-                    if let Some(info) = &info {
-                        self.reg
-                            .set_launch_exit(&rec.id, n, &serde_json::json!(info))?;
+                    // An observed mid-turn status is more specific than the
+                    // pending-input marker. Before the first event, Starting
+                    // must not hide that a prompt may already be in Pi.
+                    let status = if rec.run_status.is_mid_turn() {
+                        rec.run_status
+                    } else {
+                        rec.last_status_before_interrupt.unwrap_or(rec.run_status)
+                    };
+                    self.reg
+                        .set_last_status_before_interrupt(id, Some(status))?;
+                    let message = if handoff_failed {
+                        "demid stopped during the attach handoff"
+                    } else if busy {
+                        "demid stopped; previous writer cleanup has not been proved"
+                    } else {
+                        "demid stopped while the harness was running"
+                    };
+                    Lifecycle::Interrupted {
+                        reason: Some(message.into()),
                     }
-                    let stop = rec.stop_intent.as_ref().map(StopIntent::terminal_lifecycle);
-                    let l = conclude_launch(&dir, n, exited, stop, info.as_ref());
-                    if matches!(l, Lifecycle::Interrupted { .. }) {
-                        self.reg
-                            .set_last_status_before_interrupt(&rec.id, Some(rec.run_status))?;
-                    }
-                    l
                 };
-                self.reg.set_stop_intent(&rec.id, None)?;
-                self.reg.set_lifecycle(&rec.id, &l)?;
+                self.reg.set_lifecycle(id, &lifecycle)?;
+                if !busy {
+                    self.reg.set_stop_intent(id, None)?;
+                }
             }
-            if live || attached {
-                let handle = agent::start(self.clone(), rec.id.clone(), Boot::Restore { live });
-                self.agents.lock().unwrap().insert(rec.id, handle);
-            } else {
-                self.reg.expire_requests(&rec.id)?;
-            }
+            self.reg.expire_requests(id)?;
         }
         Ok(())
     }
@@ -929,7 +1053,7 @@ pub(crate) fn conclude_launch(
 /// exit record) plus the tail of `stderr.<n>.log`. None for a clean exit.
 pub(crate) fn crash_reason(agent_dir: &Path, n: u32, exit: Option<&ExitReceipt>) -> Option<String> {
     let head = match exit {
-        None => "the shim ended without recording the harness's exit".to_owned(),
+        None => "the harness ended without a proved exit".to_owned(),
         Some(e) => match (e.code, e.signal.as_deref()) {
             (Some(0), _) => return None,
             (Some(code), _) => format!("exit code {code}"),
@@ -939,7 +1063,7 @@ pub(crate) fn crash_reason(agent_dir: &Path, n: u32, exit: Option<&ExitReceipt>)
     };
     // Read at most STDERR_TAIL_MAX_BYTES, not the whole log (which may be arbitrarily large).
     let stderr = (|| -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(agent_dir.join(demi_shim::paths::stderr_log(n)))?;
+        let mut file = std::fs::File::open(agent_dir.join(crate::paths::stderr_log(n)))?;
         let start = file.metadata()?.len().saturating_sub(STDERR_TAIL_MAX_BYTES);
         file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
@@ -964,7 +1088,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // reach the daemon. Fails harmlessly when already a group leader (run
     // by hand from a shell).
     let _ = nix::unistd::setsid();
-    demi_shim::private_dir(&cfg.paths.runtime)?;
+    crate::paths::private_dir(&cfg.paths.runtime)?;
     crate::util::private_dirs(&cfg.paths.state)?;
     crate::util::private_dirs(&cfg.paths.state.join("agents"))?;
     let lockf = OpenOptions::new()
@@ -980,7 +1104,10 @@ pub fn run(cfg: Config) -> Result<()> {
         .enable_all()
         .build()
         .map_err(ctx("runtime"))?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
+        let mut terminated =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(ctx("register SIGTERM"))?;
         let sock: PathBuf = cfg.paths.socket();
         // A stale socket; safe to remove because we hold the lock.
         let _ = std::fs::remove_file(&sock);
@@ -1001,12 +1128,22 @@ pub fn run(cfg: Config) -> Result<()> {
             push: Arc::default(),
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
+            shutdown: watch::channel(false).0,
             director_lock: AsyncMutex::new(()),
             repo_locks: Mutex::default(),
             started: Instant::now(),
             deliveries: crate::delivery::Router::default(),
         });
-        d.reconcile().await?;
+        tokio::select! {
+            biased;
+            _ = terminated.recv() => {
+                d.begin_shutdown();
+                d.await_shutdown().await;
+                let _ = std::fs::remove_file(&sock);
+                return Ok(());
+            }
+            result = d.reconcile() => result?,
+        }
         d.push.start(&d);
         d.push.check(&d, Instant::now());
         // Queued intents are explicit pending requests, not interrupted turns.
@@ -1023,7 +1160,7 @@ pub fn run(cfg: Config) -> Result<()> {
         });
         crate::delivery::start(d.clone());
         // Retention is metadata-driven and never reads finished logs. Sweep
-        // once on startup, then hourly; protect every live shim/active lease.
+        // once on startup, then hourly; protect every unresolved writer/active lease.
         let maintenance = d.clone();
         tokio::spawn(async move {
             loop {
@@ -1039,9 +1176,24 @@ pub fn run(cfg: Config) -> Result<()> {
             }
         });
         eprintln!("demid: ready on {}", sock.display());
-        crate::server::serve(d, listener).await;
+        let mut shutdown = d.shutdown_signal();
+        tokio::select! {
+            biased;
+            _ = terminated.recv() => d.begin_shutdown(),
+            _ = crate::server::serve(d.clone(), listener) => d.begin_shutdown(),
+            _ = shutdown.wait_for(|closing| *closing) => {},
+        }
+        // Keep existing connection writers scheduled for the shutdown RPC reply,
+        // even if there are no actors to drain.
+        tokio::join!(
+            d.await_shutdown(),
+            tokio::time::sleep(Duration::from_millis(50))
+        );
+        let _ = std::fs::remove_file(&sock);
         Ok(())
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(100));
+    result
 }
 
 #[cfg(test)]
@@ -1080,7 +1232,7 @@ mod crash_tests {
         assert!(
             crash_reason(dir.path(), 1, None)
                 .unwrap()
-                .starts_with("the shim ended without")
+                .starts_with("the harness ended without")
         );
         std::fs::write(dir.path().join("stderr.1.log"), "x".repeat(1 << 20)).unwrap();
         let failure = receipt(json!({"code": 1}));
@@ -1398,9 +1550,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_stop_intent_uses_receipt_existence_not_decode_success() {
+    async fn reconcile_preserves_stop_intent_but_unproved_writer_still_blocks() {
         for mode in [StopMode::Park, StopMode::Kill] {
-            for kind in ["missing", "malformed", "unreadable", "valid"] {
+            for proved in [true, false] {
                 let (_temp, d) = scratch_daemon();
                 let mut rec = record(AgentId("receipt".into()));
                 rec.lifecycle = Lifecycle::Running;
@@ -1410,40 +1562,76 @@ mod tests {
                 d.reg.set_stop_intent(&rec.id, Some(mode)).unwrap();
                 let dir = d.cfg.paths.agent_dir(&rec.id);
                 std::fs::create_dir_all(&dir).unwrap();
-                let path = dir.join("exit.7.json");
-                match kind {
-                    "missing" => {}
-                    "malformed" => std::fs::write(&path, "{torn").unwrap(),
-                    "unreadable" => std::fs::create_dir(&path).unwrap(),
-                    "valid" => std::fs::write(&path, r#"{"code":0,"extra":"kept"}"#).unwrap(),
-                    _ => unreachable!(),
+                let lock = writer::acquire(&dir).unwrap();
+                writer::arm(&lock, &dir, "headless-7").unwrap();
+                if proved {
+                    writer::resolve(&lock, &dir, "headless-7", Proof::Reaped).unwrap();
                 }
-                let exists = path.exists();
-                let decoded = shim::read_exit(&path);
-                assert_eq!(exists, kind != "missing");
-                assert_eq!(decoded.is_some(), kind == "valid");
+                drop(lock);
 
                 d.reconcile().await.unwrap();
 
-                let updated = d.reg.agent(&rec.id).unwrap().unwrap();
-                let expected = if !exists {
-                    Lifecycle::Interrupted {
-                        reason: Some("the shim ended without recording the harness's exit".into()),
-                    }
-                } else if mode == StopMode::Park {
+                let updated = d.reg.require_agent(&rec.id).unwrap();
+                let expected = if mode == StopMode::Park {
                     Lifecycle::Parked { auto: None }
                 } else {
                     Lifecycle::Stopped(StopReason::User)
                 };
-                assert_eq!(updated.lifecycle, expected, "{mode:?}, {kind}");
-                assert!(updated.stop_intent.is_none());
-                assert_eq!(
-                    d.reg.latest_launch(&rec.id).unwrap().unwrap().exit,
-                    decoded.map(|receipt| json!(receipt)),
-                    "only decoded receipts are persisted: {mode:?}, {kind}"
-                );
+                assert_eq!(updated.lifecycle, expected);
+                assert_eq!(d.writer_busy(&rec.id), Ok(!proved));
+                assert_eq!(updated.stop_intent.is_none(), proved);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_rate_limit_during_its_park_cleanup() {
+        for lifecycle in [
+            Lifecycle::Running,
+            Lifecycle::Stopped(StopReason::RateLimited { resets_at: None }),
+        ] {
+            let (_temp, d) = scratch_daemon();
+            let mut rec = record(AgentId("limited".into()));
+            rec.lifecycle = lifecycle;
+            rec.run_status = RunStatus::RateLimited;
+            d.reg.insert_agent(&rec).unwrap();
+            d.reg
+                .set_stop_intent(&rec.id, Some(StopMode::Park))
+                .unwrap();
+            d.reconcile().await.unwrap();
+            assert_eq!(
+                d.reg.require_agent(&rec.id).unwrap().lifecycle,
+                Lifecycle::Stopped(StopReason::RateLimited { resets_at: None })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_treats_cleanup_exit_as_natural_and_keeps_pending_prompt_status() {
+        let (_temp, d) = scratch_daemon();
+        let mut rec = record(AgentId("pending".into()));
+        rec.lifecycle = Lifecycle::Running;
+        rec.run_status = RunStatus::Idle;
+        rec.last_status_before_interrupt = Some(RunStatus::Thinking);
+        d.reg.insert_agent(&rec).unwrap();
+        d.reg.insert_launch(&rec.id, 1).unwrap();
+        let dir = d.cfg.paths.agent_dir(&rec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = writer::acquire(&dir).unwrap();
+        writer::arm(&lock, &dir, "headless-1").unwrap();
+        writer::resolve(&lock, &dir, "headless-1", Proof::Reaped).unwrap();
+        drop(lock);
+        std::fs::write(dir.join(crate::paths::exit_json(1)), r#"{"code":0}"#).unwrap();
+
+        d.reconcile().await.unwrap();
+
+        let updated = d.reg.require_agent(&rec.id).unwrap();
+        assert!(matches!(updated.lifecycle, Lifecycle::Interrupted { .. }));
+        assert_eq!(
+            updated.last_status_before_interrupt,
+            Some(RunStatus::Thinking)
+        );
+        assert!(d.existing_handle(&rec.id).is_none());
     }
 
     #[tokio::test]
@@ -1514,6 +1702,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_rechecks_workspace_under_the_forget_lock() {
+        let (_temp, d) = scratch_daemon();
+        let mut rec = record(AgentId("RACING-LAUNCH".into()));
+        let ws = crate::registry::WorkspaceRecord {
+            id: WorkspaceId("racing-forget".into()),
+            repo_root: d.cfg.paths.data.clone(),
+            path: d.cfg.paths.workspaces().join("repo/racing-forget"),
+            jj_name: "racing-forget".into(),
+            base: "trunk()".into(),
+            base_commit: None,
+            colocated: None,
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        std::fs::create_dir_all(&ws.path).unwrap();
+        d.reg.insert_workspace(&ws).unwrap();
+        rec.workspace_id = Some(ws.id.clone());
+        rec.cwd = ws.path.clone();
+        let forget_lock = d.repo_lock(&ws.repo_root).await;
+        let waiting = d.lock_launch_workspace(&rec);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        d.reg.forget_workspace(&ws.id).unwrap();
+        drop(forget_lock);
+        assert!(
+            waiting
+                .await
+                .unwrap_err()
+                .contains("workspace is forgotten")
+        );
+    }
+
+    #[tokio::test]
+    async fn free_lock_without_proof_vetoes_remove_forget_and_launch() {
+        let (_temp, d) = scratch_daemon();
+        let mut rec = record(AgentId("UNPROVED".into()));
+        let ws = crate::registry::WorkspaceRecord {
+            id: WorkspaceId("protected".into()),
+            repo_root: d.cfg.paths.data.clone(),
+            path: d.cfg.paths.workspaces().join("repo/protected"),
+            jj_name: "protected".into(),
+            base: "trunk()".into(),
+            base_commit: None,
+            colocated: None,
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        rec.workspace_id = Some(ws.id.clone());
+        rec.cwd = ws.path.clone();
+        d.reg.insert_agent(&rec).unwrap();
+        d.reg.insert_workspace(&ws).unwrap();
+        std::fs::create_dir_all(&ws.path).unwrap();
+        let dir = d.cfg.paths.agent_dir(&rec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = writer::try_lock(&dir).unwrap();
+        writer::arm(&lock, &dir, "headless-1").unwrap();
+        drop(lock);
+        assert!(!writer::held(&dir).unwrap());
+        assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
+        assert!(
+            d.forget_workspace(&ws, true, None)
+                .await
+                .unwrap_err()
+                .contains("still used")
+        );
+        assert!(
+            d.reserve_attach(&rec.id, None)
+                .unwrap_err()
+                .contains("not been proved")
+        );
+        let mut intent = LaunchIntent {
+            prepare: false,
+            prompt: None,
+            followups: Vec::new(),
+        };
+        assert!(
+            d.submit(&rec.id, None, &mut intent)
+                .unwrap_err()
+                .contains("not been proved")
+        );
+        assert!(ws.path.is_dir());
+    }
+
+    #[tokio::test]
     async fn removal_and_retention_refuse_active_leases_and_live_shim_locks() {
         let (_temp, d) = scratch_daemon();
         let rec = record(AgentId("LEASE".into()));
@@ -1536,7 +1812,7 @@ mod tests {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(demi_shim::paths::SHIM_LOCK))
+            .open(dir.join(crate::paths::SHIM_LOCK))
             .unwrap();
         let held = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
         assert!(d.remove(&rec.id, RemoveWorkspace::Keep).await.is_err());
@@ -1548,6 +1824,6 @@ mod tests {
         assert!(dir.join("events.1.log").exists());
         crate::history::sweep(&d, Timestamp(30 * 86_400_000 + 1000)).unwrap();
         assert!(!dir.join("events.1.log").exists());
-        assert!(dir.join(demi_shim::paths::SHIM_LOCK).exists());
+        assert!(dir.join(crate::paths::SHIM_LOCK).exists());
     }
 }

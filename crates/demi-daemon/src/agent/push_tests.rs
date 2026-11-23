@@ -26,7 +26,7 @@ fn actor_for(dir: &std::path::Path, mut rec: AgentRecord) -> Actor {
     actor
 }
 
-/// An idle worker with the real Pi driver, fed records as the shim log would.
+/// An idle worker with the real Pi driver, fed records as the actor journal would.
 fn pi_worker(dir: &std::path::Path) -> Actor {
     let mut a = actor_for(dir, record("worker".into()));
     let harness = demi_adapters::pi::PiHarness {
@@ -41,13 +41,17 @@ fn pi_worker(dir: &std::path::Path) -> Actor {
 }
 
 async fn feed(a: &mut Actor, seq: u64, dir: Dir, value: Value) {
-    a.on_record(Record {
+    let r = Record {
         seq,
         dir,
         at: Timestamp(seq),
         body: serde_json::to_vec(&value).unwrap(),
-    })
-    .await;
+    };
+    if dir == Dir::In {
+        a.reduce_input(&r, None);
+    } else {
+        a.on_record(r).await;
+    }
 }
 
 async fn prompt(a: &mut Actor, seq: u64) {
@@ -59,7 +63,7 @@ fn row_status(a: &Actor) -> RunStatus {
     a.d.reg.agent(&a.id).unwrap().unwrap().run_status
 }
 
-/// Push busy-ness short of the test's missing shim connection.
+/// Push busy-ness short of the test's missing harness transport.
 fn harness_busy(a: &Actor) -> bool {
     a.awaiting_input || a.codec.as_ref().is_some_and(|c| c.is_busy())
 }

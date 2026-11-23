@@ -1,7 +1,10 @@
 //! Where demid keeps things (DESIGN §4 Filesystem). XDG paths on both OSes,
 //! never `~/Library`; one short runtime directory for sockets.
 
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
 use demi_protocol::env;
 use demi_protocol::ids::AgentId;
@@ -40,11 +43,6 @@ impl Paths {
 
     pub fn socket(&self) -> PathBuf {
         self.runtime.join("demid.sock")
-    }
-
-    /// Per-agent shim control socket: `<runtime>/s/<id>.sock`.
-    pub fn shim_sock(&self, id: &AgentId) -> PathBuf {
-        demi_shim::paths::shim_sock(&self.runtime, &id.0)
     }
 
     pub fn lock(&self) -> PathBuf {
@@ -94,19 +92,38 @@ impl Paths {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Keep the old filename: every session writer must contend for the same lock.
+pub const SHIM_LOCK: &str = "shim.lock";
 
-    #[test]
-    fn the_shim_resolves_its_runtime_directory_as_demid_does() {
-        // The shim keeps its own copies (it depends on no Demi crate, DESIGN §3).
-        assert_eq!(demi_shim::paths::RUNTIME_DIR_ENV, env::RUNTIME_DIR);
-        for uid in [0, 1000] {
-            assert_eq!(
-                demi_shim::paths::default_runtime_dir(uid),
-                env::default_runtime_dir(uid)
-            );
-        }
+pub(crate) fn events_log(n: u32) -> PathBuf {
+    format!("events.{n}.log").into()
+}
+
+pub(crate) fn stderr_log(n: u32) -> PathBuf {
+    format!("stderr.{n}.log").into()
+}
+
+pub(crate) fn exit_json(n: u32) -> PathBuf {
+    format!("exit.{n}.json").into()
+}
+
+pub(crate) fn launch_json(n: u32) -> PathBuf {
+    format!("launch.{n}.json").into()
+}
+
+/// Creates an owner-only directory or checks a preexisting one without following links.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    if let Err(e) = DirBuilder::new().mode(0o700).create(dir)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(format!("mkdir {}: {e}", dir.display()));
     }
+    let m = fs::symlink_metadata(dir).map_err(crate::util::ctx("stat runtime dir"))?;
+    if !m.is_dir() || m.uid() != nix::unistd::getuid().as_raw() || m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must be a 0700 directory owned by us",
+            dir.display()
+        ));
+    }
+    Ok(())
 }

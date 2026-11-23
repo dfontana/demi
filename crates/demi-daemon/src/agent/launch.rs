@@ -1,20 +1,23 @@
 use super::ring::Ring;
-use super::{Actor, PI_EXITED_BEFORE_REPLY, RESTORED_STOP, Stopping};
+use super::{Actor, PI_EXITED_BEFORE_REPLY, Stdio};
 use crate::admission::{LaunchIntent, Prompt};
+use crate::journal::Journal;
+use crate::paths::{events_log, launch_json, stderr_log};
 use crate::registry::{AgentRecord, WorkspaceRecord, WorkspaceState};
-use crate::shim::ShimConn;
 use crate::util::{Result, canonicalize_or_keep, ctx};
-use crate::{attach, shim, workspace};
+use crate::{attach, guard, workspace};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Driver;
-use demi_protocol::agent::{Lifecycle, RunStatus, StopReason, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, RunStatus, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
-use demi_protocol::daemon::{Disposition, StopMode};
+use demi_protocol::daemon::Disposition;
 use demi_protocol::ids::{Cursor, WorkspaceId};
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
 use std::path::PathBuf;
-use tokio::time::Instant;
+use std::process::Stdio as Pipe;
+use tokio::process::Command;
+use tokio::time::{Duration, timeout};
 
 /// Queued intents always keep every prompt. Only an immediately admitted
 /// send retains its last prompt for the caller's correlated receipt.
@@ -66,6 +69,7 @@ impl Actor {
     }
 
     pub(super) async fn execute_launch(&mut self, intent: LaunchIntent) -> Result<()> {
+        self.d.require_open()?;
         // A queued stop can cancel a reservation before this command arrives.
         if self.record()?.lifecycle != Lifecycle::Starting {
             return Ok(());
@@ -75,9 +79,6 @@ impl Actor {
         }
         self.refresh_stale_workspace().await?;
         self.launch().await?;
-        self.d
-            .reg
-            .set_last_status_before_interrupt(&self.id, None)?;
         let followups = intent.followups;
         if let Some(Prompt { text, mode, origin }) = intent.prompt {
             // Delayed admission must do the same dynamic slash preflight as
@@ -88,7 +89,7 @@ impl Actor {
                 self.set_run_status(RunStatus::Idle)?;
                 self.d.publish_row(&self.id);
             }
-            self.send_running(text, mode, origin, Disposition::Sent, None)
+            self.send_running_staged(text, mode, origin, Disposition::Sent)
                 .await;
         } else {
             self.set_run_status(RunStatus::Idle)?;
@@ -98,7 +99,7 @@ impl Actor {
         // order, with their senders' modes, as if they had arrived just
         // after the launch prompt.
         for Prompt { text, mode, origin } in followups {
-            self.send_running(text, mode, origin, Disposition::Sent, None)
+            self.send_running_staged(text, mode, origin, Disposition::Sent)
                 .await;
         }
         Ok(())
@@ -251,24 +252,20 @@ impl Actor {
         driver
     }
 
-    /// Starts launch n+1 under a new shim and begins reading its log.
+    /// Persist launch n+1, then start a guard with pipes owned by this actor.
     pub(super) async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
-        if let Some(workspace_id) = &rec.workspace_id {
-            let workspace = self
-                .d
-                .reg
-                .workspace(workspace_id)?
-                .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
-            if !workspace.state.is_active() {
-                return Err(format!("agent workspace is {}", workspace.state));
-            }
-        }
+        let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
         crate::util::private_dirs(&agent_dir)?;
 
+        if self.d.writer_busy(&self.id)? {
+            return Err(
+                "another writer owns the agent's session or has not proved it stopped".into(),
+            );
+        }
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
         let places = crate::cache::places(&self.d, &rec)?;
@@ -280,97 +277,91 @@ impl Actor {
             "env": env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
             "cwd": rec.cwd,
         });
-        std::fs::write(
-            agent_dir.join(demi_shim::paths::launch_json(n)),
-            format!("{manifest}\n"),
+        crate::writer::write_atomic(
+            &agent_dir.join(launch_json(n)),
+            format!("{manifest}\n").as_bytes(),
         )
         .map_err(ctx("launch manifest"))?;
 
-        if shim::alive(&agent_dir) {
-            return Err(
-                "another writer (a shim or attached Pi) still holds the agent's session lock"
-                    .into(),
-            );
-        }
         // Persist intent before any external launch. Failed attempts still
         // consume their launch number.
         self.d.reg.insert_launch(&self.id, n)?;
         self.launch = n;
+        let journal =
+            Journal::create(&agent_dir.join(events_log(n))).map_err(ctx("launch journal"))?;
+        // Keep the launch artifact path; only the bounded tail will be saved.
+        crate::writer::write_atomic(&agent_dir.join(stderr_log(n)), b"")
+            .map_err(ctx("launch stderr"))?;
+        self.d
+            .reg
+            .set_last_status_before_interrupt(&self.id, None)?;
+        self.pending_prompts.clear();
         self.idle_since = None;
-        self.codec = None;
-        self.conn = None;
+        self.awaiting_input = false;
+        self.checking_idle = false;
         self.commands = None;
-        self.receipts.pending.clear();
+        self.transport_error = None;
         self.transcript = Transcript::default();
+        self.last_seq = 0;
+        self.last_at = None;
+        self.cursor = None;
+        self.tick_for = None;
+        self.want_stats = false;
+        self.want_diffstat = false;
+        self.stats_at = None;
         *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
             launch: n,
             seq: 0,
             idx: 0,
         }));
-        let sock = cfg.paths.shim_sock(&self.id);
-        self.d.reg.set_launch_shim(&self.id, n, &sock, 0, 0)?;
-        let (shim_cmd, id, cwd) = (cfg.shim.clone(), self.id.0.clone(), rec.cwd.clone());
-        let dir = agent_dir.clone();
-        let ready = tokio::task::spawn_blocking(move || {
-            shim::spawn(&shim::Launch {
-                shim: &shim_cmd,
-                agent_dir: &dir,
-                id: &id,
-                n,
-                cwd: &cwd,
-                argv: &argv,
-                env: &env,
-                unset: &unset,
-            })
-        })
-        .await
-        .map_err(ctx("shim"))?;
-        let ready = match ready {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = self
-                    .d
-                    .reg
-                    .set_launch_exit(&self.id, n, &json!({"error": e}));
-                return Err(e);
-            }
-        };
-        let connected = async {
-            self.d.reg.set_launch_shim(
-                &self.id,
-                n,
-                &ready.sock,
-                ready.shim_pid,
-                ready.child_pid,
-            )?;
-            ShimConn::connect_reading(&ready.sock, 1).await
+
+        let (program, args) = argv.split_first().ok_or("empty harness command")?;
+        let mut cmd = Command::new(program);
+        for name in unset {
+            cmd.env_remove(name);
         }
-        .await;
-        let conn = match connected {
-            Ok(c) => c,
-            Err(e) => {
-                // Don't leave a harness running that nobody reads.
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(ready.shim_pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(ready.child_pid),
-                    nix::sys::signal::Signal::SIGTERM,
-                );
-                let _ = self
-                    .d
-                    .reg
-                    .set_launch_exit(&self.id, n, &json!({"error": e}));
-                return Err(e);
+        cmd.args(args)
+            .current_dir(&rec.cwd)
+            .envs(env)
+            .stdin(Pipe::piped())
+            .stdout(Pipe::piped())
+            .stderr(Pipe::piped());
+        let mut shutdown = self.d.shutdown_signal();
+        let guard::GuardedProcess {
+            mut child,
+            lifeline,
+            ready,
+        } = {
+            let _gate = self.d.admission.lock().unwrap();
+            self.d.require_open()?;
+            guard::spawn(cmd, &agent_dir, &format!("headless-{n}"))
+                .map_err(ctx("start writer guard"))?
+        };
+        drop(workspace_guard);
+        let mut conn = Stdio::new(
+            journal,
+            child.stdin.take().expect("piped guard stdin"),
+            child.stdout.take().expect("piped guard stdout"),
+            child.stderr.take().expect("piped guard stderr"),
+        );
+        conn.child = Some(child);
+        conn.lifeline = Some(lifeline);
+        self.conn = Some(conn);
+        let ready = tokio::select! {
+            _ = shutdown.wait_for(|closing| *closing) => return Err("demid is shutting down".into()),
+            ready = timeout(Duration::from_secs(5), ready.wait()) => {
+                ready.map_err(ctx("writer guard readiness")).and_then(|res| res.map_err(ctx("writer guard readiness")))
             }
         };
+        if let Err(error) = ready {
+            self.fail_transport(error.clone());
+            return Err(error);
+        }
+        self.d.require_open()?;
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
-        self.conn = Some(conn);
-        self.receipts.pending.push_back(None);
-        self.last_seq = 0;
-        self.replay_until = 0;
+        self.rpc_live
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.set_run_status(RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
         // Learn the harness's actual model/thinking (its defaults when the
@@ -390,58 +381,11 @@ impl Actor {
         Ok(())
     }
 
-    /// Finished history is query-only. Restore just the latest live codec;
-    /// a dormant actor created for a command needs only the launch number.
-    pub(super) async fn restore(&mut self, live: bool) -> Result<()> {
-        let rec = self.record()?;
-        self.status = rec.run_status;
-        let Some(l) = self.d.reg.latest_launch(&self.id)? else {
-            return Ok(());
-        };
-        self.launch = l.n;
-        if !live {
-            return Ok(());
-        }
-        self.codec = Some(self.launch_driver(l.n, rec.cwd));
-        self.owner_prompt = None;
-        let sock = l
-            .shim_sock
-            .unwrap_or_else(|| self.d.cfg.paths.shim_sock(&self.id));
-        self.conn = Some(ShimConn::connect_reading(&sock, 1).await?);
-        self.receipts.pending.push_back(None);
-        self.replay_until = l.last_seq;
-        // Replayed records are not published again; the logs serve them.
-        *self.ring.lock().unwrap() = Ring::starting_after(Some(Cursor {
-            launch: l.n,
-            seq: l.last_seq,
-            idx: u32::MAX,
-        }));
-        let terminal_lifecycle = match &rec.lifecycle {
-            Lifecycle::Stopped(StopReason::RateLimited { .. }) => Some(rec.lifecycle.clone()),
-            _ => rec
-                .stop_intent
-                .as_ref()
-                .and_then(|intent| intent.auto_park.clone())
-                .map(|auto| Lifecycle::Parked { auto: Some(auto) }),
-        };
-        if let Some(mode) = rec
-            .stop_intent
-            .map(|intent| intent.mode)
-            .or_else(|| terminal_lifecycle.as_ref().map(|_| StopMode::Park))
-        {
-            self.stopping = Some(Stopping {
-                mode,
-                replies: Vec::new(),
-                deadline: Instant::now() + RESTORED_STOP,
-                escalated: mode == StopMode::Kill,
-                terminal_lifecycle,
-            });
-        }
-        // Replay the logged hydration at its original boundary; never fetch
-        // a new snapshot during restore (it can erase an in-flight prefix).
-        // A state probe is safe once replay catches up: it refreshes the
-        // row's model/thinking from the still-running harness.
-        self.probe_state = self.stopping.is_none();
+    /// Load only the metadata required to handle a command. No old process
+    /// or journal is ever treated as a live stream.
+    pub(super) fn load_dormant(&mut self) -> Result<()> {
+        self.status = self.record()?.run_status;
+        self.launch = self.d.reg.latest_launch(&self.id)?.map_or(0, |l| l.n);
         Ok(())
     }
 }

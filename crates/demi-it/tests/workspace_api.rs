@@ -72,6 +72,18 @@ fn rpc(world: &World, method: &str, params: Value) -> Value {
     world.client().ok(method, params)
 }
 
+fn writer_lock_held(agent_dir: &Path) -> bool {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(agent_dir.join("shim.lock"))
+    else {
+        return false;
+    };
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).is_err()
+}
+
 #[test]
 fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
     let world = World::new();
@@ -136,7 +148,16 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
     world.ok(&["daemon", "restart"]);
     assert_eq!(world.row("reviewer")["diffstat"], row["diffstat"]);
 
-    world.ok(&["stop", "joiner", "--kill"]);
+    assert_eq!(world.row("joiner")["lifecycle"]["state"], "interrupted");
+    let joiner_id = world.row("joiner")["id"].as_str().unwrap().to_owned();
+    // Interrupted users remain potential relaunches even after writer cleanup.
+    // Remove the user (keeping the shared workspace) before forgetting it.
+    common::until(|| !writer_lock_held(&world.agent_dir(&joiner_id)));
+    let refused = world.demi(&["forget", "reviewer", "--delete-dir"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("still used by agent(s): joiner"));
+    let removed = world.ok(&["remove", "joiner"]);
+    assert!(removed.contains("joiner: removed"), "{removed}");
     let forgotten = world.ok(&["forget", "reviewer", "--delete-dir"]);
     assert!(forgotten.contains("directory deleted"), "{forgotten}");
     assert!(!workspace.exists());

@@ -16,7 +16,7 @@ What Demi won't do, by the owner's decision. Don't build these, or design around
 ## Process and integration
 
 - **Service-manager units** (systemd, launchd), Linux-only escape wrappers (`systemd-run`), `loginctl enable-linger`. Agents dying with the terminal's unit is accepted.
-- **Version gates:** no refusing or warning about untested harness versions; no shim version check.
+- **Version gates:** no refusing or warning about untested harness versions; no rolling adoption of old shim-managed processes.
 - **Demi code in harness extensions** other than `demi-bridge`: no `/vibe` guard or self-disable code in the owner's extensions; no upstream PR for `rpiv-ask-user-question` (it works as sequential dialogs).
 - **Claude Code extras:** no trust setup command; no routing of Claude's `WorktreeCreate` hooks to jj; never `claude -w`.
 - **Launch profiles** (removed 2026-11-03). Dispatch takes model, thinking, tools, MCP and workspace directly; `[defaults]` fills gaps.

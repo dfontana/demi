@@ -1,6 +1,6 @@
 [package]
 name = "demi-it"
-description = "Test-only: end-to-end tests of demid with the shim and the fake Pi"
+description = "Test-only: end-to-end tests of demid with the fake Pi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

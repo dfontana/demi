@@ -253,7 +253,8 @@ impl World {
             .ok()
     }
 
-    /// `kill -9`: no graceful shutdown, and shims must survive until World drops.
+    /// `kill -9`: no graceful shutdown. The daemon's generation guard must
+    /// clean up its headless children before a new daemon can launch them.
     pub fn kill_daemon(&mut self) {
         if let Some(mut child) = self.daemon.take() {
             child.kill().unwrap();
@@ -300,13 +301,32 @@ impl Drop for World {
                 let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
             }
         }
-        // Every shim/fake command carries this unique path. Never use a broad
+        // Every test harness argv carries this unique path. Never use a broad
         // executable-name match that could kill another World or the owner.
         let _ = Command::new("pkill")
             .args(["-9", "-f"])
             .arg(self.tmp.path())
             .status();
     }
+}
+
+/// Find the test fake Pi for an agent without matching a wrapper process.
+pub fn harness_pid(id: &str) -> i32 {
+    let out = Command::new("pgrep")
+        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("fake Pi running")
+        .parse()
+        .unwrap()
+}
+
+pub fn process_alive(pid: i32) -> bool {
+    kill(Pid::from_raw(pid), None).is_ok()
 }
 
 pub fn wait(predicate: impl FnMut() -> bool) -> bool {

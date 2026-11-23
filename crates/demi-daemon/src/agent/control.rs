@@ -1,4 +1,4 @@
-use super::{AGENT_NOT_RUNNING, Actor, SHIM_CONNECTION_FAILED, answer, reply_error};
+use super::{AGENT_NOT_RUNNING, Actor, WriteTag, answer, reply_error};
 use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
@@ -6,7 +6,6 @@ use demi_adapters::driver::ControlResponse;
 use demi_protocol::agent::RunStatus;
 use demi_protocol::daemon::{Disposition, SendMode};
 use demi_protocol::meta::Origin;
-use demi_shim::ShimRequest;
 use tokio::sync::oneshot;
 
 use demi_protocol::control::AgentCommand;
@@ -62,7 +61,7 @@ fn fail_control(pending: PendingControl, error: String) {
 
 impl Actor {
     /// Write a correlated Pi command and keep its caller until the adapter
-    /// decodes the response from the shim log.
+    /// decodes the response from stdout.
     pub(super) async fn write_control(
         &mut self,
         cmd: HarnessCommand,
@@ -84,23 +83,23 @@ impl Actor {
             fail_control(pending, error.clone());
             return Err(error);
         };
-        if matches!(cmd, HarnessCommand::Send { .. }) {
-            self.awaiting_input = true;
-        }
         self.receipts.controls.insert(request_id.clone(), pending);
-        for line in encoded.lines {
-            if !self
-                .req(ShimRequest::Write { line: Some(line) }, None)
-                .await
-            {
-                let error = SHIM_CONNECTION_FAILED.to_owned();
-                if let Some(pending) = self.receipts.controls.remove(&request_id) {
-                    fail_control(pending, error.clone());
-                }
-                return Err(error);
-            }
+        let prompt = matches!(cmd, HarnessCommand::Send { .. }).then_some(request_id.as_str());
+        let result = self.queue_lines(
+            encoded.lines,
+            Some(WriteTag::Control(request_id.clone())),
+            prompt,
+        );
+        if let Err(error) = &result {
+            self.fail_control_write(&request_id, error.clone());
         }
-        Ok(())
+        result
+    }
+
+    pub(super) fn fail_control_write(&mut self, id: &str, error: String) {
+        if let Some(pending) = self.receipts.controls.remove(id) {
+            fail_control(pending, error);
+        }
     }
 
     pub(super) async fn compact(

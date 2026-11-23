@@ -3,6 +3,7 @@
 //! daemon restart, all under a temporary HOME with the fake Pi.
 
 use std::fs;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 mod common;
-use common::{BIN, WAIT, World, fake};
+use common::{BIN, WAIT, World, fake, harness_pid, process_alive, wait};
 
 impl World {
     fn daemon_log(&self) -> String {
@@ -325,22 +326,125 @@ fn cli_compact_model_and_thinking_use_running_pi_session_controls() {
 }
 
 #[test]
-fn daemon_restart_and_stop_leave_agents_running() {
+fn daemon_restart_interrupts_clean_launch_until_explicit_resume_all() {
     let w = World::sandbox();
-    let slow = fake(json!({"reply": "a b c d", "chunks": 4, "delay_ms": 300}));
-    w.ok(&["dispatch", &slow]);
-    w.until("w1", "thinks", |r| r["status"] == "thinking");
-    assert_eq!(w.ok(&["daemon", "restart"]), "demid restarted\n");
+    let reply = fake(json!({"reply": "a b c d", "chunks": 4, "delay_ms": 1}));
+    w.ok(&["dispatch", &reply]);
     w.idle("w1");
-    assert!(w.ok(&["show", "w1"]).contains("a b c d"));
+    let id = w.row("w1")["id"].as_str().unwrap().to_owned();
+    let pi = harness_pid(&id);
+    let before = w.ok(&["show", "w1"]);
+
+    assert_eq!(w.ok(&["daemon", "restart"]), "demid restarted\n");
+    let interrupted = w.until("w1", "interrupted after restart", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    assert!(interrupted["lifecycle"]["reason"].is_string());
+    assert!(
+        wait(|| !process_alive(pi)),
+        "daemon restart left headless Pi alive"
+    );
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+    let after = w.ok(&["show", "w1"]);
+    assert!(after.lines().any(|line| line == "a b c d"), "{after}");
+    assert_eq!(
+        after.lines().filter(|line| *line == "a b c d").count(),
+        1,
+        "{after}"
+    );
+    assert_eq!(
+        before.lines().filter(|line| *line == "a b c d").count(),
+        1,
+        "{before}"
+    );
+
+    w.ok(&["resume", "--all"]);
+    w.idle("w1");
+    assert!(w.agent_dir(&id).join("launch.2.json").is_file());
+    let resumed = w.ok(&["show", "w1"]);
+    assert_eq!(
+        resumed.lines().filter(|line| *line == "a b c d").count(),
+        1,
+        "{resumed}"
+    );
 
     w.ok(&["daemon", "stop"]);
     assert!(w.ok(&["daemon", "status"]).contains("not running"));
-    // The agent's shim outlives the daemon.
-    assert!(w.path("rt/s").read_dir().unwrap().next().is_some());
-    // The next command starts a fresh daemon that finds the agent again.
-    assert_eq!(w.row("w1")["lifecycle"]["state"], "running");
+    // A clean daemon shutdown still interrupts its current headless launch;
+    // only a later explicit resume may create another one.
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.3.json").exists());
     assert_eq!(w.daemon_log().matches("demid: ready").count(), 3);
+}
+
+#[test]
+fn daemon_sigterm_drains_the_guard_before_releasing_writer_authority() {
+    let w = World::sandbox();
+    w.ok(&["dispatch", "before SIGTERM"]);
+    w.idle("w1");
+    let id = w.row("w1")["id"].as_str().unwrap().to_owned();
+    let pi = harness_pid(&id);
+    let daemon = w.daemon_pid().expect("autostarted daemon pid");
+    kill(Pid::from_raw(daemon), Signal::SIGTERM).unwrap();
+    assert!(wait(|| !w.runtime().join("demid.sock").exists()));
+    assert!(
+        !process_alive(pi),
+        "daemon released its socket before the launch was reaped"
+    );
+    assert_eq!(
+        fs::read_to_string(w.agent_dir(&id).join("writer.headless-1.proof")).unwrap(),
+        "headless-1 reaped\n"
+    );
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
+    assert!(w.ok(&["show", "w1"]).contains("ok: before SIGTERM"));
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+}
+
+#[test]
+fn cli_crash_history_resume_park_remove_journey() {
+    let w = World::sandbox();
+    w.ok(&["dispatch", "history anchor"]);
+    w.idle("w1");
+    let id = w.row("w1")["id"].as_str().unwrap().to_owned();
+    let pi = harness_pid(&id);
+    let old_daemon = w.daemon_pid().expect("autostarted daemon pid");
+
+    kill(Pid::from_raw(old_daemon), Signal::SIGKILL).unwrap();
+    assert!(
+        wait(|| UnixStream::connect(w.runtime().join("demid.sock")).is_err()),
+        "crashed daemon socket stayed live"
+    );
+    assert!(
+        wait(|| !process_alive(pi)),
+        "daemon crash left headless Pi alive"
+    );
+
+    // A normal CLI command starts the replacement daemon and reads the same
+    // journal; it must not restart the admitted launch as a side effect.
+    let history = w.ok(&["show", "w1"]);
+    assert!(history.contains("ok: history anchor"), "{history}");
+    assert_eq!(
+        history.matches("ok: history anchor").count(),
+        1,
+        "{history}"
+    );
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+
+    w.ok(&["resume", "--all"]);
+    w.idle("w1");
+    assert!(w.agent_dir(&id).join("launch.2.json").is_file());
+    let history = w.ok(&["show", "w1"]);
+    assert_eq!(
+        history.matches("ok: history anchor").count(),
+        1,
+        "{history}"
+    );
+
+    w.ok(&["stop", "w1"]);
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "parked");
+    assert!(w.ok(&["remove", "w1"]).contains("w1: removed"));
+    assert!(w.rows().is_empty());
 }
 
 #[test]
@@ -474,7 +578,7 @@ fn resume_all_relaunches_only_interrupted_and_rate_limited_agents() {
     kill_pi(&w, "w1");
     let task = fake(json!({"error":"429 TOO MANY REQUESTS"}));
     w.ok(&["dispatch", "--name", "limited", &task]);
-    // The rate-limit lifecycle appears before the shim finishes stopping.
+    // The rate-limit lifecycle appears before writer cleanup finishes.
     w.until("limited", "fully stopped on a rate limit", |row| {
         row["lifecycle"]["state"] == "stopped"
             && row["lifecycle"]["reason"] == "rate_limited"

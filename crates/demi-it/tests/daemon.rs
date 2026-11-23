@@ -1,6 +1,6 @@
-//! demid end to end (M1 ticket 06): the real daemon, shim and fake Pi as
-//! separate processes under a temporary HOME and runtime dir. No network,
-//! no credentials, nothing of the owner's.
+//! demid end to end (M1 ticket 06): the real daemon and fake Pi as separate
+//! processes under a temporary HOME and runtime dir. No network, no
+//! credentials, nothing of the owner's.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -15,7 +15,10 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 mod common;
-use common::{BIN, Client, WAIT, World, ensure_director, fake, sql, wait, wait_for};
+use common::{
+    BIN, Client, WAIT, World, ensure_director, fake, harness_pid, process_alive, sql, wait,
+    wait_for,
+};
 
 #[test]
 fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
@@ -32,12 +35,16 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     let beside = c.spawn(&w.path("work"), "admitted beside idle worker");
     c.idle(&beside);
 
-    // The elapsed baseline is intentionally not persisted. After a restart,
-    // this worker must get a fresh full minute before it is parked.
+    // Shutdown interrupts every running headless launch. An explicit Resume
+    // All starts a fresh idle baseline rather than reusing the old one.
     std::thread::sleep(Duration::from_secs(15));
     w.restart();
     let mut c = w.client();
-    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
+    w.ok(&["resume", "--all"]);
+    c.idle(&worker);
+    c.idle(&beside);
+    c.idle(&director);
     std::thread::sleep(Duration::from_secs(50));
     assert_eq!(
         c.row(&worker)["lifecycle"]["state"],
@@ -76,7 +83,7 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     );
     c.ok("agents.stop", json!({"id":holder,"mode":"park"}));
     c.idle(&worker);
-    assert!(w.agent_dir(&worker).join("launch.2.json").is_file());
+    assert!(w.agent_dir(&worker).join("launch.3.json").is_file());
     let worker_messages = c.messages(&worker);
     assert!(
         worker_messages
@@ -111,7 +118,7 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
         assert_eq!(c.row(id)["lifecycle"]["state"], "queued");
         assert!(
             !w.agent_dir(id).exists(),
-            "no shim, manifest or launch before admission"
+            "no agent directory, manifest or launch before admission"
         );
     }
     // A send to a queued agent is held for its admission, not refused.
@@ -127,17 +134,20 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park_and_kill() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("queued"));
 
+    // Restart interrupts the live launches, freeing capacity for queued work.
+    // The existing FIFO admission drains only the oldest intent.
+    w.limits(1, 3);
     w.restart();
     let mut c = w.client();
-    assert_eq!(c.row(&third)["lifecycle"]["state"], "queued");
-    c.ok("agents.stop", json!({"id":a,"mode":"park"}));
+    assert_eq!(c.row(&a)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.row(&b)["lifecycle"]["state"], "interrupted");
     c.working(&third);
     assert_eq!(
         c.row(&fourth)["lifecycle"]["state"],
         "queued",
         "strict FIFO"
     );
-    c.ok("agents.stop", json!({"id":b,"mode":"kill"}));
+    c.ok("agents.stop", json!({"id":third,"mode":"park"}));
     c.idle(&fourth);
     assert!(wait(|| c.user_texts(&fourth) == ["fourth", "jump queue"]));
 }
@@ -202,7 +212,6 @@ fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
     assert!(!w.agent_dir(&a).join("launch.2.json").exists());
     w.restart();
     let mut c = w.client();
-    kill(Pid::from_raw(harness_pid(&b)), Signal::SIGKILL).unwrap();
     c.until(&b, "interrupted", |r| {
         r["lifecycle"]["state"] == "interrupted"
     });
@@ -227,10 +236,13 @@ fn limits_restart_admits_queued_intent_but_not_an_interrupted_turn() {
     let mut c = w.client();
     let crashed = c.spawn(&w.path("work"), &busy());
     c.working(&crashed);
+    let crashed_pid = harness_pid(&crashed);
     let queued = c.spawn(&w.path("work"), "pending explicit dispatch");
     w.kill_daemon();
-    kill(Pid::from_raw(harness_pid(&crashed)), Signal::SIGKILL).unwrap();
-    assert!(wait(|| w.agent_dir(&crashed).join("exit.1.json").is_file()));
+    assert!(
+        wait(|| !process_alive(crashed_pid)),
+        "daemon crash left Pi alive"
+    );
     w.start();
     let mut c = w.client();
     c.idle(&queued);
@@ -553,10 +565,9 @@ impl World {
             "[snapshot]\nauto-update-stale = false\n",
         )
         .unwrap();
-        world.extra_env.extend([
-            ("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()),
-            ("DEMI_FAKE_COMPACT_DELAY_MS".into(), "300".into()),
-        ]);
+        world
+            .extra_env
+            .push(("DEMI_FAKE_COMPACT_DELAY_MS".into(), "300".into()));
         world
     }
 
@@ -858,8 +869,9 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
         w.restart();
         let mut c = w.client();
-        assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
-        c.ok("agents.stop", json!({"id":tail,"mode":"park"}));
+        assert_eq!(c.row(&tail)["lifecycle"]["state"], "interrupted");
+        // The continuation was an explicit queued intent before restart, so
+        // FIFO admission drains it now that the old capacity holder is dead.
         c.idle(&limited);
         let transcript = c.transcript(&limited);
         let users = transcript["entries"]
@@ -1442,7 +1454,7 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
 }
 
 #[test]
-fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
+fn queued_pi_messages_keep_caller_origins_in_history_across_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -1467,8 +1479,6 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
         "agents.send",
         json!({"id":target,"text":"queued director steer","mode":"steer","origin":"human"}),
     );
-    w.restart();
-    let mut c = w.client();
     assert!(wait(|| {
         let messages = c.messages(&target);
         messages
@@ -1479,30 +1489,61 @@ fn queued_pi_messages_keep_caller_origins_across_daemon_restart() {
                 .any(|(_, text)| *text == format!("ok: {director_text}"))
     }));
     c.idle(&target);
-    let transcript = c.transcript(&target);
-    let users = transcript["entries"]
+    let before = c.transcript(&target)["entries"].clone();
+    let before_users = before
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["update"]["sessionUpdate"] == "user_message_chunk")
         .map(|e| &e["update"])
         .collect::<Vec<_>>();
-    assert_eq!(
-        users.len(),
-        3,
-        "no original prompt or queued work is replayed"
-    );
+    assert_eq!(before_users.len(), 3);
     // The worker dispatched the target, so its task is the worker's.
-    assert_eq!(users[0]["_meta"]["demi"]["origin"], "agent");
-    assert_eq!(users[1]["content"]["text"], director_text.as_str());
-    assert_eq!(users[1]["_meta"]["demi"]["origin"], "director");
-    assert_eq!(users[2]["content"]["text"], worker_text.as_str());
-    assert_eq!(users[2]["_meta"]["demi"]["origin"], "agent");
-    c.ok("agents.stop", json!({"id":target,"mode":"park"}));
-    assert_eq!(
-        c.transcript(&target)["entries"],
-        transcript["entries"],
-        "disk replay agrees"
+    assert_eq!(before_users[0]["_meta"]["demi"]["origin"], "agent");
+    assert_eq!(before_users[1]["content"]["text"], director_text.as_str());
+    assert_eq!(before_users[1]["_meta"]["demi"]["origin"], "director");
+    assert_eq!(before_users[2]["content"]["text"], worker_text.as_str());
+    assert_eq!(before_users[2]["_meta"]["demi"]["origin"], "agent");
+
+    // The completed inputs and their origins remain queryable after restart;
+    // history reads do not adopt the now-interrupted headless session.
+    w.restart();
+    let mut c = w.client();
+    assert_eq!(c.row(&target)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.transcript(&target)["entries"], before);
+}
+
+#[test]
+fn interrupted_live_inputs_are_not_replayed_on_explicit_resume() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), &busy());
+    c.working(&id);
+    for (mode, text) in [("follow_up", "dead-follow-up"), ("steer", "dead-steer")] {
+        c.ok("agents.send", json!({"id":id,"text":text,"mode":mode}));
+    }
+    let dir = w.agent_dir(&id);
+    let old = fs::read_to_string(dir.join("events.1.log")).unwrap();
+    for text in ["dead-follow-up", "dead-steer"] {
+        assert!(
+            old.lines()
+                .any(|line| line.contains("\ti\t") && line.contains(text)),
+            "{old}"
+        );
+    }
+    c.working(&id);
+    w.restart();
+    let mut c = w.client();
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!dir.join("events.2.log").exists());
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    let new = fs::read_to_string(dir.join("events.2.log")).unwrap();
+    assert!(new.lines().any(|line| line.contains("\ti\t")), "{new}");
+    assert!(
+        !new.contains("dead-follow-up") && !new.contains("dead-steer"),
+        "{new}"
     );
 }
 
@@ -1587,7 +1628,7 @@ fn configured_max_depth_is_enforced_before_recording_a_child() {
 }
 
 #[test]
-fn daemon_kill_mid_turn_replays_without_duplicates() {
+fn daemon_crash_kills_headless_pi_and_preserves_partial_history_without_delivery() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -1600,40 +1641,113 @@ fn daemon_kill_mid_turn_replays_without_duplicates() {
         .messages(&id)
         .iter()
         .all(|(k, _)| k != "agent_message_chunk")));
-    let before = c.transcript(&id)["cursor"].clone();
+    let pi = harness_pid(&id);
+    let before = c.transcript(&id);
+    let before_entries = before["entries"].as_array().unwrap().clone();
+    let before_cursor = before["cursor"].clone();
 
     w.kill_daemon();
-    // The shim keeps the agent alive and logging while demid is down.
-    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        wait(|| !process_alive(pi)),
+        "daemon crash left headless Pi alive"
+    );
     w.start();
     let mut c = w.client();
-    let row = c.idle(&id);
-    assert_eq!(row["lifecycle"]["state"], "running");
-    let replies: Vec<_> = c
-        .messages(&id)
-        .into_iter()
-        .filter(|(k, _)| k == "agent_message_chunk")
-        .collect();
-    assert_eq!(
-        replies,
-        [(
-            "agent_message_chunk".into(),
-            "one two three four five six".into()
-        )],
-        "one merged reply, nothing doubled"
+    let row = c.row(&id);
+    assert_eq!(row["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+    let after = c.transcript(&id);
+    let after_entries = after["entries"].as_array().unwrap();
+    assert!(after_entries.len() >= before_entries.len());
+    assert_eq!(&after_entries[..before_entries.len()], before_entries);
+    assert_eq!(after["cursor"]["launch"], before_cursor["launch"]);
+    assert!(
+        after["cursor"]["seq"].as_u64() >= before_cursor["seq"].as_u64(),
+        "cursor regressed: before={before_cursor}, after={}",
+        after["cursor"]
     );
-    // A subscriber that saw events up to `before` gets only later ones.
-    let mut sub = w.client();
-    sub.ok("events.subscribe", json!({"since": {id.clone(): before}}));
-    let n = sub.note().unwrap();
-    let c0 = &n["params"]["cursor"];
-    let b = &before;
-    let key = |c: &Value| (c["launch"].as_u64(), c["seq"].as_u64(), c["idx"].as_u64());
-    assert!(key(c0) > key(b), "{c0} > {b}");
+    assert!(
+        !c.messages(&id)
+            .iter()
+            .any(|(_, text)| text == "one two three four five six"),
+        "unfinished assistant output was delivered"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
 }
 
 #[test]
-fn requests_survive_restart_and_answers_stay_answered() {
+fn initial_prompt_consumed_without_receipt_gets_one_continuation_after_crash() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let original = "fake-prompt-without-receipt: initial task";
+    let id = c.spawn(&w.path("work"), original);
+    let agent_dir = w.agent_dir(&id);
+    let manifest_path = agent_dir.join("launch.1.json");
+    assert!(wait(|| manifest_path.is_file()));
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+    let session = manifest["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|pair| pair[0] == "--session")
+        .unwrap()[1]
+        .as_str()
+        .unwrap();
+    assert!(
+        wait(|| fs::read_to_string(session).is_ok_and(|text| text.contains(original))),
+        "fake Pi did not consume the initial prompt"
+    );
+    assert_eq!(c.row(&id)["status"], "starting");
+    let journal_prompts = |launch| {
+        fs::read_to_string(agent_dir.join(format!("events.{launch}.log")))
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(4, '\t');
+                if fields.nth(1)? != "i" {
+                    return None;
+                }
+                let command: Value = serde_json::from_str(fields.nth(1)?).unwrap();
+                (command["type"] == "prompt")
+                    .then(|| command["message"].as_str().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(journal_prompts(1), [original]);
+    let first_journal = fs::read_to_string(agent_dir.join("events.1.log")).unwrap();
+    assert!(first_journal.lines().all(|line| {
+        let mut fields = line.splitn(4, '\t');
+        fields.nth(1) != Some("o")
+            || serde_json::from_str::<Value>(fields.nth(1).unwrap()).unwrap()["command"] != "prompt"
+    }));
+    w.kill_daemon();
+    w.start();
+    let mut c = w.client();
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!agent_dir.join("launch.2.json").exists());
+    c.ok("agents.resume", json!({"id": id}));
+    c.idle(&id);
+    let prompts = journal_prompts(2);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].starts_with("Demi: your previous turn was interrupted"),
+        "{prompts:?}"
+    );
+    assert!(!prompts[0].contains(original));
+    assert_eq!(
+        fs::read_to_string(session)
+            .unwrap()
+            .matches(original)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn dead_requests_expire_on_restart_and_answered_requests_stay_closed() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -1641,22 +1755,16 @@ fn requests_survive_restart_and_answers_stay_answered() {
     c.until(&id, "waiting", |r| r["status"] == "waiting_input");
     let reqs = c.ok("requests.list", json!({}));
     assert_eq!(reqs.as_array().unwrap().len(), 1, "{reqs}");
-    let req_id = reqs[0]["id"].clone();
-
-    w.restart();
-    let mut c = w.client();
-    let reqs = c.ok("requests.list", json!({"agentId": id}));
-    assert_eq!(reqs[0]["id"], req_id, "the request survives the restart");
-    assert_eq!(c.row(&id)["openRequests"], 1);
+    let answered_id = reqs[0]["id"].clone();
 
     let answer = json!({"kind": "elicitation", "response": {"action": "accept", "content": {"answer": "blue"}}});
     c.ok(
         "requests.respond",
-        json!({"requestId": req_id, "response": answer}),
+        json!({"requestId": answered_id, "response": answer}),
     );
     let again = c.request(
         "requests.respond",
-        json!({"requestId": req_id, "response": answer}),
+        json!({"requestId": answered_id, "response": answer}),
     );
     assert!(again.is_err(), "a second answer is refused: {again:?}");
     c.idle(&id);
@@ -1665,16 +1773,40 @@ fn requests_survive_restart_and_answers_stay_answered() {
             .contains(&("agent_message_chunk".into(), "thanks".into()))
     );
 
-    // Restart again: the answer is in the log, so nothing reopens.
+    // A distinct unanswered request belongs to the live writer. Restart must
+    // interrupt it and expire that request, rather than adopting the old pipe.
+    c.ok(
+        "agents.send",
+        json!({"id": id, "text": ask("select", json!({}))}),
+    );
+    c.until(&id, "second waiting request", |r| {
+        r["status"] == "waiting_input"
+    });
+    let open_id = c.ok("requests.list", json!({"agentId": id}))[0]["id"].clone();
+    assert_ne!(open_id, answered_id);
+
     w.restart();
     let mut c = w.client();
-    c.idle(&id);
-    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.row(&id)["openRequests"], 0);
+    assert_eq!(c.ok("requests.list", json!({"agentId": id})), json!([]));
+    assert!(
+        c.request(
+            "requests.respond",
+            json!({"requestId": open_id, "response": answer}),
+        )
+        .is_err(),
+        "a request from the dead writer cannot be answered"
+    );
+    let again = c.request(
+        "requests.respond",
+        json!({"requestId": answered_id, "response": answer}),
+    );
+    assert_eq!(again.unwrap_err()["message"], "already answered");
 }
 
 #[test]
-fn pending_parent_request_route_survives_daemon_restart() {
+fn pending_route_for_a_dead_request_is_not_replayed_after_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -1700,18 +1832,10 @@ fn pending_parent_request_route_survives_daemon_restart() {
 
     w.restart();
     c = w.client();
-    assert_eq!(
-        c.ok("requests.list", json!({})).as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "stopped");
-
-    c.ok("agents.resume", json!({"id":parent}));
-    c.idle(&parent);
-    assert!(
-        wait(|| request_pushes(&mut c, &parent).len() == 1),
-        "the persisted pending route is delivered when the parent returns"
-    );
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
+    assert!(request_pushes(&mut c, &parent).is_empty());
 }
 
 #[test]
@@ -1750,18 +1874,6 @@ fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox()
     c.idle(&parent);
     assert_eq!(request_pushes(&mut c, &parent).len(), 1);
 
-    // A daemon restart replays the child's open request but must not re-push
-    // a route already accepted by the fake director.
-    w.restart();
-    c = w.client();
-    c.idle(&parent);
-    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
-    assert_eq!(
-        c.ok("requests.list", json!({})).as_array().unwrap().len(),
-        1
-    );
-
-    let mut director = w.agent_client(&parent);
     let answer =
         json!({"kind":"elicitation", "response":{"action":"accept", "content":{"answer":"red"}}});
     director.ok(
@@ -1770,6 +1882,20 @@ fn child_question_is_pushed_to_its_fake_director_and_answer_closes_owner_inbox()
     );
     c.idle(&worker);
     assert_eq!(c.ok("requests.list", json!({})), json!([]));
+    let late = c.request(
+        "requests.respond",
+        json!({"requestId":request_id,"response":answer}),
+    );
+    assert_eq!(late.unwrap_err()["message"], "already answered");
+
+    // Restarting the now-idle launches must not reopen the answered request
+    // or push the already accepted route a second time.
+    w.restart();
+    c = w.client();
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.ok("requests.list", json!({})), json!([]));
+    assert_eq!(request_pushes(&mut c, &parent).len(), 1);
     let late = c.request(
         "requests.respond",
         json!({"requestId":request_id,"response":answer}),
@@ -2161,34 +2287,23 @@ fn scripted_pi_rate_limits_stop_but_aborted_retries_do_not() {
 }
 
 #[test]
-fn an_interrupted_turn_resumes_only_on_request_with_the_resume_message() {
+fn daemon_crash_requires_explicit_resume_all_with_the_interruption_notice() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
     let id = c.spawn(&w.path("work"), &slow("a b c d e f g h", 8, 500));
     c.until(&id, "thinking", |r| r["status"] == "thinking");
+    let pi = harness_pid(&id);
 
-    // demid and the shim both die; the harness sees stdin EOF and exits.
     w.kill_daemon();
-    let mut shim = Client::connect(&w.runtime().join(format!("s/{id}.sock")));
-    shim.w.write_all(b"{\"op\":\"status\"}\n").unwrap();
-    let st = loop {
-        let v = shim.line().unwrap();
-        if v.get("op").is_some() {
-            break v;
-        }
-    };
-    let (shim_pid, child) = (
-        st["shimPid"].as_i64().unwrap(),
-        st["childPid"].as_i64().unwrap(),
+    assert!(
+        wait(|| !process_alive(pi)),
+        "daemon crash left headless Pi alive"
     );
-    kill(Pid::from_raw(shim_pid as i32), Signal::SIGKILL).unwrap();
-    assert!(wait(|| kill(Pid::from_raw(child as i32), None).is_err()));
-
     w.start();
     let mut c = w.client();
-    let row = c.row(&id);
-    assert_eq!(row["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         c.row(&id)["lifecycle"]["state"],
@@ -2196,8 +2311,9 @@ fn an_interrupted_turn_resumes_only_on_request_with_the_resume_message() {
         "never resumed by itself"
     );
 
-    c.ok("agents.resume", json!({"id": id}));
+    w.ok(&["resume", "--all"]);
     c.idle(&id);
+    assert!(w.agent_dir(&id).join("launch.2.json").is_file());
     let msgs = c.messages(&id);
     let resume = msgs.iter().find(|(k, t)| {
         k == "agent_message_chunk" && t.starts_with("ok: Demi: your previous turn was interrupted")
@@ -2391,9 +2507,9 @@ impl Client {
     }
 }
 
-/// Review finding 1/2: a dialog that timed out and one that was answered
-/// replay to exactly the live events, cursors included, however long after
-/// the deadlines demid restarts.
+/// A dialog that timed out and one that was answered remain queryable as the
+/// exact live event sequence, including cursors, after restart. History reads
+/// do not adopt the interrupted launch or recreate the answered request.
 #[test]
 fn replay_after_deadlines_reproduces_the_live_events() {
     let mut w = World::new();
@@ -2437,8 +2553,9 @@ fn replay_after_deadlines_reproduces_the_live_events() {
         w.kill_daemon();
         std::thread::sleep(Duration::from_millis(350));
         w.start();
-        w.client().idle(&id);
-        assert_eq!(Client::history(&sock, &id), live, "replay == live");
+        let mut c = w.client();
+        assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+        assert_eq!(Client::history(&sock, &id), live, "query history == live");
     }
 }
 
@@ -2721,22 +2838,6 @@ fn pruned_logs_resync_and_closes_and_removals_are_pushed() {
     assert_eq!(n["params"]["id"], id.as_str());
 }
 
-/// The pid of the agent's fake Pi (its argv names the agent's session),
-/// not its shim's (whose argv ends with the same command).
-fn harness_pid(id: &str) -> i32 {
-    let out = Command::new("pgrep")
-        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .next()
-        .expect("fake pi running")
-        .parse()
-        .unwrap()
-}
-
 #[test]
 fn a_harness_killed_mid_turn_is_interrupted_with_its_reason_and_send_resumes_it() {
     let mut w = World::new();
@@ -2842,7 +2943,7 @@ fn nonzero_exit_across_restart_resumes_with_context_but_clean_idle_exit_is_exite
     let mut w = World::new();
     let script = w.path("exiting-pi.py");
     fs::write(&script, r#"
-import json, os, pathlib, sys, time
+import json, os, pathlib, sys
 home = pathlib.Path(os.environ['HOME'])
 ident = os.environ['DEMI_AGENT_ID']
 finished = home/('finished-'+ident)
@@ -2854,7 +2955,6 @@ for line in sys.stdin:
     for event in [dict(type='response', command='prompt', id=r['id'], success=True, data={'disposition':'started'}), dict(type='agent_start')]:
         print(json.dumps(event), flush=True)
     if code:
-        while not (home/('exit-'+ident)).exists(): time.sleep(.01)
         print('FATAL: fake startup failed', file=sys.stderr, flush=True)
     else:
         print(json.dumps(dict(type='agent_settled', aborted=False)), flush=True)
@@ -2868,19 +2968,20 @@ for line in sys.stdin:
         "agents.spawn",
         json!({"task":"work", "role":"worker", "cwd":w.path("work"), "env":{"DEMI_TEST_EXIT":"7"}}),
     );
-    c.until(&id, "thinking", |r| r["status"] == "thinking");
-    w.kill_daemon();
-    fs::write(w.path(&format!("home/exit-{id}")), "").unwrap();
-    assert!(wait(|| w.agent_dir(&id).join("exit.1.json").is_file()));
-    w.start_with_pi(pi);
-    let mut c = w.client();
-    let row = c.until(&id, "interrupted", |r| {
+    let row = c.until(&id, "nonzero interrupted exit", |r| {
         r["lifecycle"]["state"] == "interrupted"
     });
-    assert_eq!(
-        row["lifecycle"]["reason"],
-        "exit code 7\nFATAL: fake startup failed"
-    );
+    let reason = "exit code 7\nFATAL: fake startup failed";
+    assert_eq!(row["lifecycle"]["reason"], reason);
+
+    // The nonzero exit is durably classified before restarting the daemon.
+    w.kill_daemon();
+    w.start_with_pi(pi);
+    let mut c = w.client();
+    let row = c.until(&id, "preserved nonzero exit", |r| {
+        r["lifecycle"]["state"] == "interrupted"
+    });
+    assert_eq!(row["lifecycle"]["reason"], reason);
     c.ok("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert!(
@@ -2985,12 +3086,19 @@ fn oversized_records_end_the_turn_and_replay_bounded() {
     let text = fs::read_to_string(&log).unwrap();
     assert_eq!(text.matches("\tx\t").count(), 2, "{}", &text[..2000]);
 
-    // A restarted daemon replays the same log to the same transcript.
+    // Querying after restart reads the same log without adopting the launch.
     let before = c.transcript(&id)["entries"].clone();
     w.restart();
     let mut c = w.client();
-    c.idle(&id);
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.transcript(&id)["entries"], before);
+    c.ok("agents.resume", json!({"id": id}));
+    c.idle(&id);
+    let after_resume = c.transcript(&id)["entries"].clone();
+    assert_eq!(
+        &after_resume.as_array().unwrap()[..before.as_array().unwrap().len()],
+        before.as_array().unwrap()
+    );
     assert_eq!(
         c.ok("agents.send", json!({"id": id, "text": "again"})),
         "sent"
@@ -3020,12 +3128,19 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
         row["thinking"] == "high" && row["model"] == "fake/fake-1"
     });
 
-    // A restarted demid learns it again from the still-running harness.
+    // Restart interrupts both launches; explicit resume relaunches the same
+    // sessions and learns their harness-reported settings again.
     w.restart();
     let mut c = w.client();
-    c.until(&director, "reported model after restart", |row| {
-        row["model"] == "fake/fake-1" && row["thinking"] == "minimal"
-    });
+    for id in [&director, &worker] {
+        assert_eq!(c.row(id)["lifecycle"]["state"], "interrupted");
+        c.ok("agents.resume", json!({"id": id}));
+        c.idle(id);
+        c.until(id, "reported model after resume", |row| {
+            row["model"] == "fake/fake-1"
+                && row["thinking"] == if id == &director { "minimal" } else { "high" }
+        });
+    }
 }
 
 #[test]
@@ -3363,6 +3478,13 @@ fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
 
     w.restart();
     let mut c = w.client();
+    // The active holder is interrupted by restart; explicitly resume it to
+    // keep the slot occupied while testing FIFO admission of the parked row.
+    assert_eq!(c.row(&holder)["lifecycle"]["state"], "interrupted");
+    c.ok("agents.resume", json!({"id": holder}));
+    c.idle(&holder);
+    c.ok("agents.send", json!({"id": holder, "text": busy()}));
+    c.working(&holder);
     c.ok("agents.resume", json!({"id": q1}));
     assert_eq!(c.row(&q1)["lifecycle"]["state"], "queued");
     assert_eq!(
@@ -3552,6 +3674,13 @@ fn a_send_relaunch_of_a_stopped_never_launched_agent_keeps_its_task() {
 
     w.restart();
     let mut c = w.client();
+    // Preserve the capacity pressure explicitly; restart interrupts the old
+    // holder instead of adopting it.
+    assert_eq!(c.row(&holder)["lifecycle"]["state"], "interrupted");
+    c.ok("agents.resume", json!({"id": holder}));
+    c.idle(&holder);
+    c.ok("agents.send", json!({"id": holder, "text": busy()}));
+    c.working(&holder);
     assert_eq!(
         c.ok("agents.send", json!({"id": q, "text": "new text"})),
         "queued"

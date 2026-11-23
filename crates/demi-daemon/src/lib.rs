@@ -1,5 +1,5 @@
 //! `demid`: the per-user daemon (DESIGN §4, §5). It supervises harness
-//! children through per-agent shims, keeps the registry, and serves the
+//! children with direct stdio and private writer guards, keeps the registry, and serves the
 //! JSON-RPC API on `<runtime>/demid.sock`.
 
 mod admission;
@@ -10,7 +10,9 @@ mod cache;
 pub mod config;
 mod daemon;
 mod delivery;
+pub mod guard;
 mod history;
+mod journal;
 mod mcp;
 mod notifications;
 pub mod paths;
@@ -19,8 +21,8 @@ mod push;
 mod registry;
 mod review;
 mod server;
-mod shim;
 pub mod util;
 pub mod workspace;
+pub mod writer;
 
 pub use daemon::{Config, run};

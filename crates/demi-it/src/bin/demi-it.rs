@@ -1,7 +1,10 @@
-//! `demi` plus a fake Pi: `demi-it fake-pi …` runs the fake, anything else
-//! is the real `demi` (CLI, `daemon`, `shim`).
+//! `demi` plus a fake Pi: `demi-it fake-pi …` runs the fake; anything else
+//! is the real `demi` CLI.
 
 fn main() {
+    if let Some(code) = demi::try_guard_entry() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().collect();
     // Integration tests must never reach the real desktop API, even if a
     // TUI captures desktop-looking environment variables. This fake notifier

@@ -98,6 +98,7 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
         json!({"id":id,"name":"Demi"})
     );
     assert_eq!(sql(&w, "SELECT COUNT(*) FROM launches"), launches);
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.row(&child)["parentId"], id);
     assert_eq!(c.row(&child)["name"], "w1");
     assert!(
@@ -112,6 +113,10 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     )
     .unwrap();
     assert_eq!(spec["name"], "Demi");
+    // Startup is query-only; explicitly resume the same director session
+    // before checking its next child-result attribution.
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
     // CLI name lookup, worker dispatch and message attribution use the same row.
     let mut show = Command::new(BIN);
     w.env(&mut show);
@@ -169,6 +174,8 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     w.start();
     c = w.client();
     assert_eq!(c.row(&next_id)["name"], "Demi");
+    assert_eq!(c.row(&next_id)["lifecycle"]["state"], "interrupted");
+    c.ok("agents.resume", json!({"id":next_id}));
     c.idle(&next_id);
     assert_eq!(c.ok("director.new", json!({}))["name"], "director");
 }

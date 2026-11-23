@@ -1,5 +1,5 @@
 //! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon`,
-//! `demi shim`, and the default terminal UI. `demi mcp` arrives in M4.
+//! and the default terminal UI. `demi mcp` arrives in M4.
 
 /// Command output: a closed pipe (`demi ls | head`) exits quietly.
 macro_rules! outln {
@@ -313,9 +313,9 @@ enum DirectorAction {
 enum DaemonAction {
     /// Show whether the daemon is running.
     Status,
-    /// Stop the daemon. Agents keep running under their shims.
+    /// Stop the daemon and its headless agents. Interactive attachments stay up.
     Stop,
-    /// Stop and start the daemon (after an upgrade). Agents keep running.
+    /// Stop and start the daemon. Interrupted agents require explicit resume.
     Restart,
 }
 
@@ -330,15 +330,48 @@ fn write_stdout(args: std::fmt::Arguments<'_>) {
     }
 }
 
-/// Internal helpers all dispatch here before paths, clients or the TUI are
-/// initialized. Shim/attach-exec retain their own raw argument contracts;
-/// in particular the forking shim runs even before clap is initialized.
+/// Internal helpers dispatch before paths, clients or the TUI are initialized.
 fn internal(args: &[String]) -> Option<i32> {
     match args.get(1)?.as_str() {
-        "shim" => demi_shim::main(&args[2..]),
         ATTACH_EXEC_COMMAND => Some(exec::main(&args[2..])),
         _ => None,
     }
+}
+
+/// Private guard dispatch for the product and test multicall binaries. Keep
+/// OS strings intact for inherited paths and arguments.
+pub fn try_guard_entry() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    (args.next().as_deref() == Some(demi_daemon::guard::ENTRY_ARG.as_ref()))
+        .then(|| guard_entry(args))
+}
+
+#[allow(unsafe_code)]
+fn guard_entry(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    // SAFETY: this private command runs immediately after exec; its handoff
+    // descriptors are inherited and have no Rust owners in this process.
+    let status = match unsafe { demi_daemon::guard::entry(args) } {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("demi: process guard: {error}");
+            return 125;
+        }
+    };
+    if let Some(number) = status.signal()
+        && let Ok(signal) = nix::sys::signal::Signal::try_from(number)
+    {
+        use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, pthread_sigmask, raise};
+        // SAFETY: the private entry runs in a single-threaded process. The
+        // guard has already reaped the child and released writer authority.
+        let _ = unsafe { nix::sys::signal::signal(signal, SigHandler::SigDfl) };
+        let mut set = SigSet::empty();
+        set.add(signal);
+        let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
+        let _ = raise(signal);
+        return 128 + number;
+    }
+    status.code().unwrap_or(125)
 }
 
 fn notify(summary: &str, body: &str) -> Result<()> {
@@ -437,14 +470,17 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
 
 /// Shutdown is accepted before hello, so restart works across versions.
 fn stop_daemon(paths: &Paths) -> Result<()> {
-    let Ok(mut c) = Client::raw(paths) else {
-        outln!("demid is not running");
-        return Ok(());
-    };
-    c.shutdown()?;
     let end = Instant::now() + client::START_WAIT;
+    let mut requested = false;
     while Instant::now() < end {
-        if Client::raw(paths).is_err() && client::daemon_lock(paths) == client::DaemonLock::Unheld {
+        if !requested && let Ok(mut c) = Client::raw(paths) {
+            c.shutdown()?;
+            requested = true;
+        }
+        if client::daemon_lock(paths) == client::DaemonLock::Unheld {
+            if !requested {
+                outln!("demid is not running");
+            }
             return Ok(());
         }
         std::thread::sleep(client::START_POLL);

@@ -1,8 +1,9 @@
 use super::idle_park::resets_idle_baseline;
 use super::ring::Ring;
-use crate::shim;
-use crate::shim::{Dir, Record, ShimConn, ShimMsg};
+use crate::journal::{Dir, Record};
+use crate::paths::{exit_json, stderr_log};
 use crate::util::now;
+use crate::writer::{self, Proof};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Output;
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
@@ -13,23 +14,13 @@ use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::ids::{Cursor, Timestamp};
 use demi_protocol::meta::{DemiMeta, Origin};
 use demi_protocol::transcript::Transcript;
-use demi_shim::ShimRequest;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 use super::{
-    Actor, PARK_GRACE, PI_EXITED_BEFORE_REPLY, RECONNECT, RECONNECT_RETRY_INTERVAL,
-    SHIM_EXIT_GRACE, SHIM_EXIT_POLL_INTERVAL, Stopping, TURN_STATS_EVERY,
+    Actor, PARK_GRACE, PI_EXITED_BEFORE_REPLY, PipeEvent, Result, TURN_STATS_EVERY, WriteTag,
 };
-
-/// Live records may trigger side actions; replay only rebuilds state.
-/// Synthetic launch closes are published without live-record side actions.
-#[derive(Clone, Copy)]
-enum EmitMode {
-    Live,
-    Replay,
-    SyntheticClose,
-}
 
 #[cfg(test)]
 #[test]
@@ -83,45 +74,141 @@ fn owners_words(mut text: &str) -> &str {
 }
 
 impl Actor {
-    pub(super) async fn shim_msg(&mut self, m: ShimMsg) {
-        match m {
-            ShimMsg::Record(r) => self.on_record(r).await,
-            ShimMsg::Reply(v) => {
-                let tag = self.receipts.pending.pop_front().flatten();
-                if let Some(native) = tag {
-                    if v["ok"] == false {
-                        eprintln!("demid: {}: shim refused: {v}", self.id);
-                        if let Some(receipt) = self.receipts.answers.remove(&native) {
-                            self.rollback_answer(&receipt.request_id);
-                            let _ = receipt.reply.send(Err("shim refused answer write".into()));
-                        }
-                        if let Some(reply) = self.receipts.delivery.remove(&native) {
-                            let _ = reply.send(Err("shim refused delivery write".into()));
-                        }
-                    } else if let Some(receipt) = self.receipts.answers.remove(&native) {
-                        let _ = receipt
-                            .reply
-                            .send(self.d.reg.finish_request_answer(&receipt.request_id, true));
-                    }
+    pub(super) async fn pipe_event(&mut self, event: PipeEvent) {
+        match event {
+            PipeEvent::Output(Ok(Some((dir, body)))) => self.record_frame(dir, body).await,
+            PipeEvent::Output(Ok(None)) | PipeEvent::Stderr(Ok(_)) | PipeEvent::DrainTimeout => {}
+            PipeEvent::Output(Err(error)) => self.fail_transport(format!("read stdout: {error}")),
+            PipeEvent::Stderr(Err(error)) => eprintln!("demid: {}: read stderr: {error}", self.id),
+            PipeEvent::Write(result, tag) => {
+                let result = result.map_err(|e| format!("harness stdin write: {e}"));
+                if let Some(tag) = tag {
+                    self.write_receipt(tag, result.clone());
+                }
+                if let Err(error) = result {
+                    // A harness exiting as stdin writes race its close is
+                    // ordinary. Await its reaped result, not a synthetic exit.
+                    self.abort_input(&error);
+                    self.stop_writer();
                 }
             }
-            ShimMsg::Exit(v) => self.exited(v).await,
-            ShimMsg::Closed => self.lost().await,
+            PipeEvent::Reaped(status) => {
+                let conn = self.conn.as_mut().unwrap();
+                match status {
+                    Ok(status) => conn.reaped = Some(status),
+                    Err(error) => {
+                        conn.wait_failed = true;
+                        self.fail_transport(format!("wait for writer guard: {error}"));
+                    }
+                }
+                self.stop_writer();
+                self.abort_input(PI_EXITED_BEFORE_REPLY);
+            }
+        }
+        if self
+            .conn
+            .as_ref()
+            .is_some_and(|c| (c.reaped.is_some() || c.wait_failed) && c.drains_done())
+        {
+            self.finish_process().await;
         }
     }
 
-    async fn on_record(&mut self, r: Record) {
-        let live = r.seq > self.replay_until;
-        if live {
-            // This actor has crossed its own replay boundary. Capture the
-            // preceding root snapshot before this new record mutates it.
-            self.notification_restored.store(true, Ordering::Relaxed);
-            self.d.push.live_boundary(&self.d, &self.id);
+    pub(super) fn abort_input(&mut self, error: &str) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        for tag in conn.abort_input() {
+            self.write_receipt(tag, Err(error.into()));
         }
+    }
+
+    pub(super) fn fail_transport(&mut self, error: String) {
+        if self.transport_error.is_none() {
+            eprintln!("demid: {}: {error}", self.id);
+            self.abort_input(&error);
+            self.stop_writer();
+            self.transport_error = Some(error);
+        }
+    }
+
+    pub(super) fn write_receipt(&mut self, tag: WriteTag, result: Result<()>) {
+        match tag {
+            WriteTag::Answer(native) => {
+                if let Some(receipt) = self.receipts.answers.remove(&native) {
+                    let result = match result {
+                        Ok(()) => self
+                            .d
+                            .reg
+                            .finish_request_answer(&receipt.request_id, true)
+                            .inspect(|()| self.d.publish_row(&self.id)),
+                        Err(error) => {
+                            self.rollback_answer(&receipt.request_id);
+                            Err(error)
+                        }
+                    };
+                    let _ = receipt.reply.send(result);
+                }
+            }
+            WriteTag::Delivery(id) => {
+                if let Err(error) = result
+                    && let Some(reply) = self.receipts.delivery.remove(&id)
+                {
+                    let _ = reply.send(Err(error));
+                }
+            }
+            WriteTag::Control(id) => {
+                if let Err(error) = result {
+                    self.fail_control_write(&id, error);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn record_frame(&mut self, dir: Dir, body: Vec<u8>) {
+        if self.transport_error.is_some() {
+            return;
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        match conn.journal.append(dir, body) {
+            // During daemon shutdown, retain history but don't settle a run,
+            // publish new deliveries, or erase the run status/stop intent.
+            Ok(record) if !self.d.closing() => self.on_record(record).await,
+            Ok(_) => {}
+            Err(error) => self.fail_transport(format!("append launch journal: {error}")),
+        }
+    }
+
+    pub(super) fn reduce_input(
+        &mut self,
+        record: &Record,
+        answer: Option<&demi_protocol::ids::RequestId>,
+    ) {
+        self.begin_record();
+        if let Some(codec) = self.codec.as_mut() {
+            let events = codec.decode_input(&record.body, record.at);
+            // The reducer reflects the journaled input intent at its exact
+            // cursor. The registry keeps the claimed answer in Answering
+            // until the correlated write actually completes.
+            self.emit_record_events(record, events, answer);
+        }
+        self.checkpoint(record);
+    }
+
+    fn begin_record(&self) {
+        self.notification_restored.store(true, Ordering::Relaxed);
+        self.d.push.live_boundary(&self.d, &self.id);
+    }
+
+    async fn on_record(&mut self, r: Record) {
+        self.begin_record();
         let Some(codec) = self.codec.as_mut() else {
             return;
         };
         let mut requeue = Vec::new();
+        let mut cleared = Vec::new();
         // Receipts are answered once this record's events (a `started`
         // receipt's running status) are persisted and published.
         let mut receipts = Vec::new();
@@ -133,7 +220,7 @@ impl Actor {
                     _ => codec.decode(&r.body, r.at),
                 };
                 let generation = codec.run_generation();
-                if live && generation != previous_run {
+                if generation != previous_run {
                     self.d.push.run_started(&self.d, &self.id, generation);
                 }
                 // Hydration markers come first in their record, as the
@@ -150,39 +237,32 @@ impl Actor {
                         }
                         Output::Probed => self.checking_idle = false,
                         Output::TurnEnded => {
-                            if live
-                                && self
-                                    .stats_at
-                                    .is_none_or(|at| at.elapsed() >= TURN_STATS_EVERY)
+                            if self
+                                .stats_at
+                                .is_none_or(|at| at.elapsed() >= TURN_STATS_EVERY)
                             {
                                 self.want_stats = true;
                             }
                         }
                         o @ (Output::Accepted { .. } | Output::Control { .. }) => receipts.push(o),
                         Output::Settled(settlement) => {
-                            // Replay rebuilds the same attribution from the log.
                             let owner_prompt = self.owner_prompt.take();
-                            if live {
-                                // Persist before advancing the launch cursor. A repeated
-                                // record is idempotent by (worker, launch, settle seq).
-                                let result = self.record().and_then(|a| {
-                                    self.d.reg.settle(
-                                        &a,
-                                        self.launch,
-                                        r.seq,
-                                        r.at,
-                                        settlement,
-                                        owner_prompt,
-                                    )
-                                });
-                                if let Err(e) = result {
-                                    // Do not checkpoint past an unpersisted settlement.
-                                    eprintln!("demid: {}: {e}", self.id);
-                                    self.conn = None;
-                                    return;
-                                }
-                                self.d.push.settled(&self.d, &self.id, self.launch);
+                            // Persist before advancing the launch cursor.
+                            let result = self.record().and_then(|a| {
+                                self.d.reg.settle(
+                                    &a,
+                                    self.launch,
+                                    r.seq,
+                                    r.at,
+                                    settlement,
+                                    owner_prompt,
+                                )
+                            });
+                            if let Err(error) = result {
+                                self.fail_transport(error);
+                                return;
                             }
+                            self.d.push.settled(&self.d, &self.id, self.launch);
                         }
                         Output::Hydrated(Ok(h)) => {
                             self.attach.awaiting_hydrate = false;
@@ -206,9 +286,6 @@ impl Actor {
                             self.d.publish_row(&self.id);
                         }
                         Output::QueueCleared { owner, others } => {
-                            if !live {
-                                continue;
-                            }
                             let Some(clearing) = self.receipts.clearing.pop_front() else {
                                 continue;
                             };
@@ -236,7 +313,7 @@ impl Actor {
                                 }));
                             }
                             if let Some(r) = clearing.reply {
-                                let _ = r.send(Ok(texts));
+                                cleared.push((r, texts));
                             }
                         }
                     }
@@ -244,7 +321,7 @@ impl Actor {
                 markers.extend(events);
                 markers
             }
-            Dir::In => codec.decode_input(&r.body, r.at),
+            Dir::In => unreachable!("input is reduced before writing stdin"),
             Dir::Tick => {
                 self.tick_for = None;
                 codec.expire(r.at)
@@ -265,30 +342,28 @@ impl Actor {
                 }
             )
         });
-        // Extension status/widgets and the queue live on the row; a replay
-        // rebuilds them silently.
+        // Extension status/widgets and the queue also live on the row.
         let mut live_ui_changed = false;
         for e in &events {
             live_ui_changed |= self.d.reg.apply_live_event(&self.id, e);
         }
-        if live && live_ui_changed {
+        if live_ui_changed {
             self.d.publish_row(&self.id);
         }
-        for (i, e) in events.into_iter().enumerate() {
-            let cursor = Cursor {
-                launch: self.launch,
-                seq: r.seq,
-                idx: i as u32,
-            };
-            let mode = if live {
-                EmitMode::Live
-            } else {
-                EmitMode::Replay
-            };
-            self.emit(cursor, r.at, e, mode);
-        }
-        if live && rate_limited {
+        self.emit_record_events(&r, events, None);
+        if rate_limited {
             self.begin_rate_limit_stop();
+        }
+        self.checkpoint(&r);
+        for (reply, texts) in cleared {
+            let _ = reply.send(Ok(texts));
+        }
+        // Accepted may follow Control for the same Pi response. Commit the
+        // pending prompt marker before releasing either caller.
+        for receipt in &receipts {
+            if let Output::Accepted { id, .. } = receipt {
+                self.prompt_received(id);
+            }
         }
         for receipt in receipts {
             if let Output::Accepted { id, result } = receipt {
@@ -298,11 +373,6 @@ impl Actor {
             } else if let Output::Control { request_id, result } = receipt {
                 self.control_response(request_id, result).await;
             }
-        }
-        self.last_seq = r.seq;
-        self.last_at = Some(r.at);
-        if live && let Err(e) = self.d.reg.set_last_seq(&self.id, self.launch, r.seq) {
-            eprintln!("demid: {}: {e}", self.id);
         }
         for m in requeue {
             let mode = if m.follow_up {
@@ -320,8 +390,14 @@ impl Actor {
                 eprintln!("demid: {}: requeue after dequeue: {e}", self.id);
             }
         }
-        if live {
-            self.after_record().await;
+        self.after_record().await;
+    }
+
+    fn checkpoint(&mut self, record: &Record) {
+        self.last_seq = record.seq;
+        self.last_at = Some(record.at);
+        if let Err(e) = self.d.reg.set_last_seq(&self.id, self.launch, record.seq) {
+            eprintln!("demid: {}: {e}", self.id);
         }
     }
 
@@ -361,9 +437,31 @@ impl Actor {
         }
     }
 
-    fn emit(&mut self, cursor: Cursor, at: Timestamp, event: AgentEvent, mode: EmitMode) {
-        let live = matches!(mode, EmitMode::Live);
-        let publish = !matches!(mode, EmitMode::Replay);
+    fn emit_record_events(
+        &mut self,
+        record: &Record,
+        events: Vec<AgentEvent>,
+        answer: Option<&demi_protocol::ids::RequestId>,
+    ) {
+        for (i, event) in events.into_iter().enumerate() {
+            let cursor = Cursor {
+                launch: self.launch,
+                seq: record.seq,
+                idx: i as u32,
+            };
+            let pending_answer = matches!(&event, AgentEvent::InteractionClose { request_id, outcome: demi_protocol::interaction::CloseOutcome::Answered } if Some(request_id) == answer);
+            self.emit(cursor, record.at, event, true, !pending_answer);
+        }
+    }
+
+    fn emit(
+        &mut self,
+        cursor: Cursor,
+        at: Timestamp,
+        event: AgentEvent,
+        live: bool,
+        persist_close: bool,
+    ) {
         let reg = &self.d.reg;
         let previous_status = self.status;
         let mut row = false;
@@ -396,7 +494,7 @@ impl Actor {
             AgentEvent::InteractionClose {
                 request_id,
                 outcome,
-            } => {
+            } if persist_close => {
                 row = true;
                 reg.close_request(request_id, *outcome)
             }
@@ -425,22 +523,16 @@ impl Actor {
             at,
             event,
         };
-        if publish {
-            self.ring.lock().unwrap().push(env.clone());
-            let _ = self.d.bus.send(Notification::Event(env));
-        }
+        self.ring.lock().unwrap().push(env.clone());
+        let _ = self.d.bus.send(Notification::Event(env));
         if row {
-            if publish {
-                self.d.publish_row(&self.id);
-            } else {
-                self.d.publish_replayed_row(&self.id);
-            }
+            self.d.publish_row(&self.id);
         }
     }
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
-        // Clean exit or lost shim alike: the process's extension UI and
+        // The process's extension UI and
         // queue went with it.
         if self.d.reg.end_live_process(&self.id) {
             self.d.publish_row(&self.id);
@@ -450,7 +542,7 @@ impl Actor {
             let at = self.last_at.unwrap_or_else(now);
             for e in codec.finish() {
                 let cursor = self.next_cursor();
-                self.emit(cursor, at, e, EmitMode::SyntheticClose);
+                self.emit(cursor, at, e, false, true);
             }
         }
     }
@@ -462,112 +554,109 @@ impl Actor {
         *self.ring.lock().unwrap() = Ring::starting_after(self.cursor);
     }
 
-    async fn exited(&mut self, info: serde_json::Value) {
-        let before = self.status;
-        self.finish_launch();
-        if let Err(e) = self.d.reg.set_launch_exit(&self.id, self.launch, &info) {
-            eprintln!("demid: {}: {e}", self.id);
-        }
-        if self.req(ShimRequest::AckExit, None).await {
-            // The shim exits on the ack. Wait for it to release the session
-            // lock, so an immediate resume or send never finds the old writer.
+    pub(super) fn save_stderr_tail(&mut self) {
+        if let Some(conn) = self.conn.as_mut()
+            && !conn.stderr_tail.is_empty()
+        {
             let dir = self.d.cfg.paths.agent_dir(&self.id);
-            let deadline = Instant::now() + SHIM_EXIT_GRACE;
-            while shim::alive(&dir) && Instant::now() < deadline {
-                tokio::time::sleep(SHIM_EXIT_POLL_INTERVAL).await;
+            if let Err(error) = writer::write_atomic(
+                &dir.join(stderr_log(self.launch)),
+                conn.stderr_tail.make_contiguous(),
+            ) {
+                eprintln!("demid: {}: persist stderr tail: {error}", self.id);
             }
         }
-        self.conn = None;
-        self.receipts.pending.clear();
+    }
+
+    async fn finish_process(&mut self) {
+        self.save_stderr_tail();
+        let status = self.conn.take().and_then(|c| c.reaped);
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
-        self.persist_stop(None);
-        let _ = self.set_run_status(RunStatus::Idle);
-        let stopping = self.stopping.take();
-        let receipt = serde_json::from_value::<ExitReceipt>(info).ok();
-        let lifecycle = self.conclude(true, stopping.as_ref(), receipt.as_ref(), before);
-        for r in stopping.into_iter().flat_map(|s| s.replies) {
-            let _ = r.send(Ok(()));
-        }
-        self.set_lifecycle(lifecycle);
+        let d = self.d.clone();
+        // Whichever happens first under admission—the completed launch or
+        // daemon shutdown—owns the terminal classification. Do not hold the
+        // gate while waiting on I/O or while draining the admission queue.
+        let finished = {
+            let _gate = d.admission.lock().unwrap();
+            if d.closing() {
+                return;
+            }
+            self.classify_reaped_guard(status)
+        };
+        d.publish_row(&self.id);
+        d.drain_queue();
         self.release_history();
+        for r in finished.0.into_iter().flat_map(|s| s.replies) {
+            let _ = r.send(if finished.1 {
+                Ok(())
+            } else {
+                Err("writer stopped without proof of harness reap".into())
+            });
+        }
         self.snapshot_diffstat().await;
     }
 
-    /// [`conclude_launch`](crate::daemon::conclude_launch) for this launch,
-    /// recording the run status (`before`) an interruption cut short.
-    fn conclude(
+    fn classify_reaped_guard(
         &mut self,
-        exited: bool,
-        stopping: Option<&Stopping>,
-        exit: Option<&ExitReceipt>,
-        before: RunStatus,
-    ) -> Lifecycle {
+        status: Option<std::process::ExitStatus>,
+    ) -> (Option<super::Stopping>, bool) {
         let dir = self.d.cfg.paths.agent_dir(&self.id);
-        let stop = stopping.map(Stopping::terminal_lifecycle);
-        let lifecycle = crate::daemon::conclude_launch(&dir, self.launch, exited, stop, exit);
+        let generation = format!("headless-{}", self.launch);
+        let proved =
+            writer::proof(&dir, &generation).is_ok_and(|proof| proof == Some(Proof::Reaped));
+        let released = self.d.writer_busy(&self.id).is_ok_and(|busy| !busy);
+        let confirmed = proved && released;
+        let stopping = self.stopping.take();
+        let stop = stopping.as_ref().map(|s| s.terminal_lifecycle());
+        let before = if self.pending_prompts.is_empty() || self.status.is_mid_turn() {
+            self.status
+        } else {
+            RunStatus::Thinking
+        };
+        let mut receipt = None;
+        if proved && let Some(status) = status {
+            let signal = status
+                .signal()
+                .and_then(|n| nix::sys::signal::Signal::try_from(n).ok())
+                .map(|s| s.to_string());
+            // Legacy exit artifacts use Unix seconds (unlike journal records).
+            let info = serde_json::json!({"code": status.code(), "signal": signal, "lastSeq": self.last_seq, "at": now().0 / 1_000});
+            receipt = serde_json::from_value::<ExitReceipt>(info.clone()).ok();
+            if let Err(error) = writer::write_atomic(
+                &dir.join(exit_json(self.launch)),
+                format!("{info}\n").as_bytes(),
+            )
+            .map_err(crate::util::ctx("persist launch exit"))
+            .and_then(|()| self.d.reg.set_launch_exit(&self.id, self.launch, &info))
+            {
+                eprintln!("demid: {}: {error}", self.id);
+            }
+        }
+        self.finish_launch();
+        if let Err(error) = self.d.reg.expire_requests(&self.id) {
+            eprintln!("demid: {}: expire requests: {error}", self.id);
+        }
+        let _ = self.set_run_status(RunStatus::Idle);
+        let transport_error = self.transport_error.take();
+        let lifecycle = if confirmed && let Some(stop) = stop {
+            stop
+        } else if let Some(message) = transport_error {
+            Lifecycle::Failed { message }
+        } else {
+            crate::daemon::conclude_launch(&dir, self.launch, confirmed, None, receipt.as_ref())
+        };
         if matches!(lifecycle, Lifecycle::Interrupted { .. }) {
             let _ = self
                 .d
                 .reg
                 .set_last_status_before_interrupt(&self.id, Some(before));
         }
-        lifecycle
-    }
-
-    /// The connection dropped without an exit event. A shim that still
-    /// holds its lock evicted us for another client: reconnect. A dead shim
-    /// means the agent was interrupted.
-    async fn lost(&mut self) {
-        self.idle_since = None;
-        self.conn = None;
-        self.receipts.pending.clear();
-        self.receipts
-            .fail_answers("shim disconnected before answer receipt");
-        let agent_dir = self.d.cfg.paths.agent_dir(&self.id);
-        let sock = self.d.cfg.paths.shim_sock(&self.id);
-        let end = Instant::now() + RECONNECT;
-        while shim::alive(&agent_dir) {
-            if let Ok(c) = ShimConn::connect_reading(&sock, self.last_seq + 1).await {
-                self.conn = Some(c);
-                self.receipts.pending.push_back(None);
-                return;
-            }
-            if Instant::now() >= end {
-                // Never mark a live harness interrupted: a resume would
-                // start a second one on the same session.
-                eprintln!("demid: {}: shim alive but unreachable", self.id);
-                return;
-            }
-            tokio::time::sleep(RECONNECT_RETRY_INTERVAL).await;
+        self.pending_prompts.clear();
+        match self.d.reg.set_lifecycle(&self.id, &lifecycle) {
+            Ok(()) if confirmed => self.persist_stop(None),
+            Ok(()) => {}
+            Err(error) => eprintln!("demid: {}: {error}", self.id),
         }
-        // The shim is gone. Take in whatever it logged that we hadn't read.
-        let log = agent_dir.join(demi_shim::paths::events_log(self.launch));
-        let rest: Vec<Record> =
-            tokio::task::block_in_place(|| shim::read_log(&log, self.last_seq)).unwrap_or_default();
-        for r in rest {
-            self.on_record(r).await;
-        }
-        // Like reconcile, a receipt that exists means the harness exited,
-        // even when it can't be decoded.
-        let exit_file = agent_dir.join(demi_shim::paths::exit_json(self.launch));
-        let had_exit = exit_file.exists();
-        let exit = shim::read_exit(&exit_file);
-        if let Some(info) = &exit {
-            let _ = self
-                .d
-                .reg
-                .set_launch_exit(&self.id, self.launch, &serde_json::json!(info));
-        }
-        let before = self.status;
-        self.persist_stop(None);
-        self.finish_launch();
-        let stopping = self.stopping.take();
-        let lifecycle = self.conclude(had_exit, stopping.as_ref(), exit.as_ref(), before);
-        self.set_lifecycle(lifecycle);
-        self.fail_controls(PI_EXITED_BEFORE_REPLY);
-        for r in stopping.into_iter().flat_map(|s| s.replies) {
-            let _ = r.send(Ok(()));
-        }
-        self.release_history();
+        (stopping, confirmed)
     }
 }

@@ -1315,7 +1315,7 @@ fail('TUI did not exit after q')
 fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     let world = World::new();
     let driver = r#"
-import os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
+import json, os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
 binary = os.environ['DEMI_BIN']
 pid, fd = pty.fork()
 if pid == 0:
@@ -1382,6 +1382,11 @@ try:
     os.kill(pid, signal.SIGTERM)
     _, status = os.waitpid(pid, 0)
     assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
+    rows = json.loads(cli(['ls', '--json']).stdout)
+    director = next(row for row in rows if row['role'] == 'director')
+    assert director['lifecycle']['state'] == 'running' and director['status'] == 'idle', director
+    shown = cli(['show', 'director'])
+    assert shown.returncode == 0 and 'ok: preserved draft' in shown.stdout, (shown.stdout, shown.stderr)
 except Exception:
     try: os.kill(pid, signal.SIGKILL)
     except ProcessLookupError: pass
@@ -1869,4 +1874,185 @@ fail('TUI did not exit after q')
     assert!(keep.join("a.txt").exists() && forget.join("a.txt").exists());
     assert!(!delete.exists(), "deleted workspace dir remains");
     assert!(!delete_cache.exists(), "workspace cache remains");
+}
+
+#[test]
+fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch() {
+    let world = World::new();
+    let driver = concat!(
+        r#"
+import atexit, codecs, fcntl, json, os, pathlib, pty, re, select, signal, struct, subprocess, sys, termios, time
+binary = os.environ['DEMI_BIN']
+runtime = pathlib.Path(os.environ['DEMI_RUNTIME_DIR'])
+sessions = []
+def cleanup():
+    for session in sessions:
+        fd = session['fd']
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+            session['fd'] = None
+        if session['live']:
+            try: os.kill(session['pid'], signal.SIGKILL)
+            except ProcessLookupError: pass
+            try: os.waitpid(session['pid'], 0)
+            except ChildProcessError: pass
+            session['live'] = False
+atexit.register(cleanup)
+def start_tui():
+    pid, fd = pty.fork()
+    if pid == 0: os.execve(binary, [binary], os.environ.copy())
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 110, 0, 0))
+    session = {'pid':pid, 'fd':fd, 'live':True}
+    sessions.append(session)
+    return session
+"#,
+        pty_screen!(),
+        r#"
+def pump(session, timeout=.08):
+    fd = session['fd']
+    if fd is None: return
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if ready:
+        try: data = os.read(fd, 65536)
+        except OSError: return
+        if data: session['screen'].feed(data)
+def fail(message, session=None):
+    detail = '\n' + session['screen'].text() if session is not None else ''
+    raise AssertionError(message + detail)
+def cli(*args):
+    out = subprocess.run([binary, *args], capture_output=True, text=True,
+                         env=os.environ.copy(), timeout=5)
+    if out.returncode: fail('demi %r failed: %s%s' % (args, out.stdout, out.stderr))
+    return out.stdout
+def rows(): return json.loads(cli('ls', '--json'))
+def director_row():
+    return next((row for row in rows() if row['role'] == 'director'), None)
+def wait_for(description, predicate, timeout=15, session=None):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate(): return
+        if session is not None: pump(session)
+        else: time.sleep(.05)
+    fail('timed out waiting for ' + description, session)
+def daemon_pid():
+    status = cli('daemon', 'status')
+    found = re.search(r'\bpid\s+(\d+)\b', status)
+    if not found: fail('could not read demid PID from: ' + status)
+    return int(found.group(1))
+def pi_pids(agent_id):
+    pattern = r'^[^ ]+ fake-pi --mode rpc --session .*' + re.escape(agent_id)
+    out = subprocess.run(['pgrep', '-f', pattern], capture_output=True, text=True, timeout=5)
+    if out.returncode not in (0, 1): fail('pgrep failed: ' + out.stderr)
+    return [int(line) for line in out.stdout.splitlines() if line]
+def launch_files(agent_id):
+    agent_dir = pathlib.Path(os.environ['XDG_STATE_HOME']) / 'demi' / 'agents' / agent_id
+    return sorted(path.name for path in agent_dir.glob('launch.*.json'))
+def wait_for_row(description, predicate, timeout=15, session=None):
+    found = None
+    def check():
+        nonlocal found
+        found = director_row()
+        return found is not None and predicate(found)
+    wait_for(description, check, timeout, session)
+    return found
+
+# No command has touched this World's runtime yet. The TUI PTY itself must
+# create the daemon; in particular, don't use `demi ls` as a startup trigger.
+first = start_tui()
+first['screen'] = Screen()
+socket_path = runtime / 'demid.sock'
+wait_for('the TUI to autostart demid and render its director',
+         lambda: socket_path.exists() and 'director' in first['screen'].text(),
+         session=first)
+row = wait_for_row('the autostarted director to become idle',
+                  lambda row: row['status'] == 'idle', session=first)
+agent_id = row['id']
+daemon_before = daemon_pid()
+
+# A deliberately slow fake-Pi turn leaves time to close the real PTY and
+# reconnect without changing the harness process or letting a new launch hide
+# a disconnect-triggered shutdown.
+prompt = 'fake:{"reply":"turn finished after PTY disconnect","delay_ms":12000}'
+os.write(first['fd'], b'i' + prompt.encode() + b'\r')
+row = wait_for_row('the fake Pi turn to be mid-flight',
+                  lambda row: row['id'] == agent_id and row['status'] == 'thinking',
+                  session=first)
+pi_before = pi_pids(agent_id)
+launches_before = launch_files(agent_id)
+if len(pi_before) != 1: fail('expected exactly one fake Pi process, got %r' % pi_before, first)
+if len(launches_before) != 1: fail('expected one launch artifact, got %r' % launches_before, first)
+
+# Closing the PTY master causes a real terminal hangup to the launching TUI;
+# this intentionally does not send SIGTERM to the TUI or daemon.
+os.close(first['fd'])
+first['fd'] = None
+end = time.monotonic() + 5
+status = None
+while time.monotonic() < end:
+    got, status = os.waitpid(first['pid'], os.WNOHANG)
+    if got == first['pid']:
+        first['live'] = False
+        break
+    time.sleep(.05)
+if first['live']: fail('TUI did not exit after its PTY master was closed')
+
+# Open a fresh real PTY and TUI. It must reconnect to the original daemon and
+# the still-running Pi process/launch while the exact same turn is in progress.
+second = start_tui()
+second['screen'] = Screen()
+wait_for('the new TUI to reconnect and render the director',
+         lambda: 'director' in second['screen'].text(), session=second)
+row = wait_for_row('the same director launch to remain busy after reconnect',
+                  lambda row: row['id'] == agent_id and row['status'] != 'idle',
+                  timeout=8, session=second)
+wait_for('the reconnected TUI to render the in-progress turn',
+         lambda: 'thinking' in second['screen'].text(), timeout=8, session=second)
+if daemon_pid() != daemon_before:
+    fail('reconnect started a different daemon: before=%d after=%d' % (daemon_before, daemon_pid()), second)
+if pi_pids(agent_id) != pi_before:
+    fail('reconnect changed the Pi process: before=%r after=%r' % (pi_before, pi_pids(agent_id)), second)
+if launch_files(agent_id) != launches_before:
+    fail('reconnect changed the agent launch: before=%r after=%r' % (launches_before, launch_files(agent_id)), second)
+
+wait_for_row('the original fake-Pi turn to settle',
+             lambda row: row['id'] == agent_id and row['status'] == 'idle',
+             timeout=25, session=second)
+show = cli('show', 'director')
+if not any(line.strip() == 'turn finished after PTY disconnect' for line in show.splitlines()):
+    fail('the in-flight turn did not complete in the original session: ' + show, second)
+if daemon_pid() != daemon_before or pi_pids(agent_id) != pi_before:
+    fail('daemon or Pi process changed after the turn settled', second)
+if launch_files(agent_id) != launches_before:
+    fail('a replacement launch was created after the turn settled', second)
+
+# Leave no live TUI process behind; this is ordinary key-based exit, unlike
+# the deliberate PTY-close path above.
+os.write(second['fd'], b'q')
+end = time.monotonic() + 5
+while time.monotonic() < end:
+    got, status = os.waitpid(second['pid'], os.WNOHANG)
+    if got == second['pid']:
+        second['live'] = False
+        break
+    pump(second, .05)
+if second['live']: fail('reconnected TUI did not exit after q', second)
+os.close(second['fd'])
+second['fd'] = None
+"#,
+    );
+
+    let out = world
+        .cmd("python3")
+        .arg("-c")
+        .arg(driver)
+        .env("DEMI_BIN", BIN)
+        .output()
+        .expect("python3 with stdlib pty is required for this test");
+    assert!(
+        out.status.success(),
+        "PTY autostart/reconnect driver failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

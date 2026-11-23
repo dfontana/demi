@@ -52,7 +52,6 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         reg: Registry::open(&paths.db()).unwrap(),
         cfg: Config {
             paths,
-            shim: vec![],
             exec: vec![],
             harness: Arc::new(NoReplay),
             zmx: vec![],
@@ -81,6 +80,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         push: Arc::default(),
         agents: Mutex::new(HashMap::new()),
         admission: Mutex::new(()),
+        shutdown: tokio::sync::watch::channel(false).0,
         director_lock: AsyncMutex::new(()),
         repo_locks: Mutex::default(),
         started: Instant::now(),

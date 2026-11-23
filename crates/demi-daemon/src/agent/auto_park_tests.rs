@@ -5,7 +5,6 @@ use crate::agent::connected_actor::ConnectedActor;
 use crate::daemon::test_support::{FakeDriver, question, record, settle};
 use crate::registry::DeliveryState;
 use demi_protocol::delivery::{TurnStatus, WaitParams};
-use serde_json::json;
 
 struct World {
     base: ConnectedActor,
@@ -17,7 +16,7 @@ impl World {
     async fn new() -> Self {
         let (tx, commands) = mpsc::unbounded_channel();
         Self {
-            base: ConnectedActor::new("parent").await,
+            base: ConnectedActor::new("parent"),
             _tx: tx,
             commands,
         }
@@ -120,7 +119,7 @@ async fn actor_waits_for_reserved_results_and_pending_request_routes_before_park
     assert_eq!(intent.auto_park.unwrap().idle_minutes, 20);
     let stopping = w.actor.stopping.as_ref().unwrap();
     assert!(stopping.replies.is_empty());
-    assert_eq!(w.shim_request().await, json!({"op":"close_stdin"}));
+    assert_eq!(w.read_stdin().await, "", "stdin closed after parking");
 }
 
 #[tokio::test]
@@ -139,11 +138,7 @@ async fn actor_requires_confirmed_idle_and_only_probes_when_receipts_allow_it() 
     w.assert_blocked();
     assert!(w.actor.checking_idle);
     assert_eq!(*w.encoded.lock().unwrap(), [HarnessCommand::GetState]);
-    assert_eq!(
-        w.shim_request().await,
-        json!({"op":"write", "line":"line-0"})
-    );
-    w.actor.shim_msg(ShimMsg::Reply(json!({"ok":true}))).await;
+    assert_eq!(w.stdin_write().await, "line-0\n");
     w.check().await;
     w.assert_blocked();
     assert_eq!(w.encoded.lock().unwrap().len(), 1);

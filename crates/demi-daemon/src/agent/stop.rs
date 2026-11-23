@@ -1,10 +1,7 @@
 use super::{Actor, DIRECTOR_ATTACH_REFUSAL, KILL_GRACE, PARK_GRACE, Stopping, answer};
-use crate::shim;
 use crate::util::Result;
 use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason};
 use demi_protocol::daemon::StopMode;
-use demi_shim::ShimRequest;
-use nix::sys::signal::Signal;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -51,10 +48,8 @@ impl Actor {
             }
             return Ok(true);
         }
-        if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
-            return Err(
-                "director has a live shim whose state is unavailable; refusing replacement".into(),
-            );
+        if self.d.writer_busy(&self.id)? {
+            return Err("director has an unresolved writer; refusing replacement".into());
         }
         // Cancel a not-yet-admitted director before replacing it, too.
         Ok(matches!(
@@ -121,7 +116,8 @@ impl Actor {
                 s.escalated = true;
                 s.deadline = Instant::now() + KILL_GRACE;
                 self.persist_stop(Some(StopMode::Kill));
-                self.signal(Signal::SIGTERM).await;
+                self.abort_input(super::AGENT_STOPPING);
+                self.stop_writer();
             }
             return;
         }
@@ -158,7 +154,8 @@ impl Actor {
                 }
             }
             StopMode::Kill => {
-                self.signal(Signal::SIGTERM).await;
+                self.abort_input(super::AGENT_STOPPING);
+                self.stop_writer();
                 s.escalated = true;
                 s.deadline = Instant::now() + KILL_GRACE;
             }
@@ -172,7 +169,8 @@ impl Actor {
         };
         if s.escalated {
             s.deadline = Instant::now() + KILL_GRACE;
-            self.signal(Signal::SIGKILL).await;
+            self.abort_input(super::AGENT_STOPPING);
+            self.stop_writer();
         } else {
             s.escalated = true;
             s.deadline = Instant::now() + PARK_GRACE;
@@ -181,18 +179,9 @@ impl Actor {
     }
 
     pub(super) async fn close_stdin(&mut self) {
-        self.req(ShimRequest::CloseStdin, None).await;
-    }
-
-    async fn signal(&mut self, sig: Signal) {
-        self.req(
-            ShimRequest::Signal {
-                sig: sig.into(),
-                group: true,
-            },
-            None,
-        )
-        .await;
+        if let Some(conn) = self.conn.as_mut() {
+            conn.close_input();
+        }
     }
 
     /// A normalized adapter outcome, not a Pi wire record. Persist the

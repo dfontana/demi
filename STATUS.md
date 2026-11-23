@@ -2,6 +2,8 @@
 
 Current state only; keep it short. History, per-ticket evidence and review reports are in jj history. Milestones and backlog: [ROADMAP](docs/ROADMAP.md).
 
+**Shim simplification candidate (isolated; not installed):** demid owns headless pipes and the journal; a private guard retains writer authority through cleanup. Headless runs become interrupted across daemon restart, stable zmx attaches remain, and `demi resume --all` is explicit. See [handoff and cutover limits](docs/SHIM-SIMPLIFICATION.md). Do not roll the candidate onto a runtime with old writers. Linux fake-harness coverage includes crash and SIGTERM cleanup, explicit continuation without stdin replay, admitted prompt backpressure, workspace protection, attach/TUI, and closing the autostarting TUI's PTY mid-turn before reconnecting to the same daemon and launch. Next: owner checks real macOS and terminal/zmx behaviour, then decides whether to schedule a quiesced cutover. The installed/main status below is unchanged by this candidate.
+
 ## Now (2026-11-21)
 
 - **Integrated on `main` (local, not pushed)**: one revision on top of the cleanup holds the director-loop stack (protocol **6**: joined deliveries to a busy parent, owner-prompt attribution, aligned and drag-resizable tree, `space d` removal) plus the overnight work: durable `demi review` / read-only `space v`, pull-only [parent boards](docs/MESSAGE-BOARD.md) / read-only `space b` with `board_read`/`board_post` in the default Pi tools, quiet send/inbox receipts and the glyph-only mail flash, `ntfy` idle scoped to the director subtree, and Resume All (`demi resume --all`, `space ctrl+r`) for interrupted and rate-limit-stopped agents only. demid names agents itself (`agents.resolve`, D25).

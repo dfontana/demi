@@ -113,7 +113,7 @@ impl Daemon {
                     && !self.deliveries.waiting(&a.id)
                     && (a.lifecycle == Lifecycle::Running
                         || (a.lifecycle != Lifecycle::Queued
-                            && crate::shim::alive(&self.cfg.paths.agent_dir(&a.id))
+                            && self.writer_busy(&a.id)?
                             && self
                                 .reg
                                 .latest_launch(&a.id)?
@@ -196,6 +196,13 @@ impl Daemon {
         intent: &mut LaunchIntent,
     ) -> Result<bool> {
         let _gate = self.admission.lock().unwrap();
+        self.require_open()?;
+        if self.writer_busy(id)? {
+            return Err("previous session writer has not been proved stopped".into());
+        }
+        // A guard can finish after startup's bounded wait. Its proof makes
+        // the old terminal intent obsolete before this next generation.
+        self.reg.set_stop_intent(id, None)?;
         intent.merge_held(self.reg.held_prompts(id)?);
         let admitted =
             self.is_director(id)? || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
@@ -210,6 +217,9 @@ impl Daemon {
     /// queue, even if another repository could use an otherwise free slot.
     pub(crate) fn drain_queue(self: &Arc<Self>) {
         let _gate = self.admission.lock().unwrap();
+        if self.closing() {
+            return;
+        }
         let drain = || -> Result<()> {
             for (id, repo, intent) in self.reg.queue()? {
                 // A director queued by an older demid is admitted regardless.
@@ -267,6 +277,10 @@ impl Daemon {
     /// already owns a slot and retains it until the lease is completed.
     pub(crate) fn reserve_attach(&self, id: &AgentId, repo: Option<&Path>) -> Result<()> {
         let _gate = self.admission.lock().unwrap();
+        self.require_open()?;
+        if self.writer_busy(id)? {
+            return Err("previous session writer has not been proved stopped".into());
+        }
         let rec = self.reg.agent(id)?.ok_or("unknown agent")?;
         if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
             return Err("agent is queued or starting; wait for admission before attaching".into());
@@ -276,6 +290,7 @@ impl Daemon {
                 "capacity limit reached; resume the agent to queue it before attaching".into(),
             );
         }
+        self.reg.set_stop_intent(id, None)?;
         self.reg.schedule(id, repo, None)
     }
 }

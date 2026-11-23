@@ -1,8 +1,6 @@
 //! Environment variables Demi sets for, or reads from, the processes it
 //! launches (DESIGN §5). demid writes them into every agent's environment; the
-//! CLI and the bridge read them back. `demi-shim` depends on no Demi crate and
-//! keeps its own copies of [`RUNTIME_DIR`] and [`default_runtime_dir`], pinned to
-//! these by a daemon test.
+//! CLI and the bridge read them back.
 
 use std::path::PathBuf;
 
@@ -14,7 +12,7 @@ pub const ROLE: &str = "DEMI_ROLE";
 pub const DEPTH: &str = "DEMI_DEPTH";
 /// demid's socket.
 pub const SOCKET: &str = "DEMI_SOCKET";
-/// Demi's runtime directory; it also overrides the default for demid and the shim.
+/// Overrides the default Demi runtime directory.
 pub const RUNTIME_DIR: &str = "DEMI_RUNTIME_DIR";
 /// The parent's id, empty for the director.
 pub const PARENT_ID: &str = "DEMI_PARENT_ID";

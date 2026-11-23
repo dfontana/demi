@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -445,7 +446,7 @@ enum StartLock {
 }
 
 fn start(paths: &Paths) -> Result<Client> {
-    demi_shim::private_dir(&paths.runtime)?;
+    demi_daemon::paths::private_dir(&paths.runtime)?;
     let f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -474,13 +475,13 @@ fn start(paths: &Paths) -> Result<Client> {
     // errors of earlier failed starts above it in the same log.
     let log_start = log.metadata().map_or(0, |m| m.len());
     let exe = std::env::current_exe().map_err(ctx("current exe"))?;
-    let mut child = Command::new(exe)
-        .arg("daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(ctx("demid.log"))?)
-        .stderr(log)
-        .spawn()
-        .map_err(ctx("start demid"))?;
+        .stderr(log);
+    detach_daemon(&mut cmd);
+    let mut child = cmd.spawn().map_err(ctx("start demid"))?;
     wait_for_daemon(paths, &mut child, &log_path, log_start, START_WAIT)
 }
 
@@ -510,6 +511,15 @@ fn acquire_start_lock(paths: &Paths, mut file: File, timeout: Duration) -> Resul
                 thread::sleep(delay.min(START_POLL));
             }
         }
+    }
+}
+
+#[allow(unsafe_code)]
+fn detach_daemon(cmd: &mut Command) {
+    // SAFETY: setsid is async-signal-safe. The child exits if it fails,
+    // rather than briefly running demid in the client's terminal session.
+    unsafe {
+        cmd.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(Into::into));
     }
 }
 

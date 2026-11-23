@@ -5,7 +5,6 @@ use demi_adapters::driver::ControlResponse;
 use demi_protocol::control::AgentCommand;
 use demi_protocol::control::CommandAction;
 use demi_protocol::control::CommandSource;
-use serde_json::json;
 
 fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
     AgentCommand {
@@ -17,8 +16,111 @@ fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
 }
 
 #[tokio::test]
+async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
+    let mut world = ConnectedActor::new("staged-prompt");
+    world
+        .actor
+        .send_running_staged(
+            "accepted prompt".into(),
+            SendMode::Auto,
+            Origin::Demi,
+            Disposition::Sent,
+        )
+        .await;
+
+    assert!(
+        crate::journal::read_log(&world.journal, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(world.actor.pending_prompts.is_empty());
+    assert_eq!(
+        world.actor.record().unwrap().last_status_before_interrupt,
+        None,
+        "do not persist a possible-consumption marker while only staged"
+    );
+    assert!(world.actor.conn.as_ref().unwrap().input_pending());
+
+    world.actor.pump_staged_input();
+    let logged = crate::journal::read_log(&world.journal, 0).unwrap();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].dir, Dir::In);
+    assert_eq!(logged[0].body, b"line-0");
+    assert!(world.actor.pending_prompts.contains("request-0"));
+    assert_eq!(
+        world.actor.record().unwrap().last_status_before_interrupt,
+        Some(RunStatus::Thinking)
+    );
+}
+
+#[tokio::test]
+async fn attach_waits_for_staged_preflight_and_following_prompts() {
+    let mut world = ConnectedActor::new("attach-staged-input");
+    world.actor.attach.lease = Some(crate::attach::Lease::new(
+        &world.actor.d.cfg,
+        &world.actor.record().unwrap(),
+        false,
+    ));
+    for text in ["/custom continue", "after preflight"] {
+        world
+            .actor
+            .send_running_staged(text.into(), SendMode::Auto, Origin::Demi, Disposition::Sent)
+            .await;
+    }
+
+    // The fake driver's last sample is idle, and no prompt has reached the
+    // bounded pipe. The staged inputs alone must keep the lease waiting.
+    assert!(!world.actor.awaiting_input);
+    world.actor.attach_poll().await;
+    assert!(!world.actor.attach.closed);
+    world.actor.pump_staged_input();
+    assert_eq!(world.stdin_write().await, "line-0\n");
+    assert!(!world.actor.awaiting_input);
+    world.actor.attach_poll().await;
+    assert!(!world.actor.attach.closed);
+    assert_eq!(
+        world.actor.attach.lease.as_ref().unwrap().status.state,
+        LeaseState::Releasing
+    );
+    assert_eq!(
+        world.encoded.lock().unwrap().len(),
+        2,
+        "no idle probe jumped ahead of the preflight"
+    );
+
+    world
+        .actor
+        .control_response(
+            "request-0".into(),
+            Ok(ControlResponse::Commands(vec![prompt_command(
+                "custom",
+                CommandAction::Prompt,
+            )])),
+        )
+        .await;
+    world.actor.release_staged_barrier_if_done();
+    world.actor.pump_staged_input();
+    // The earlier ordinary send was encoded before the preflight returned;
+    // on the wire it still follows the slash prompt.
+    assert_eq!(world.stdin_write().await, "line-2\n");
+    assert_eq!(world.stdin_write().await, "line-1\n");
+    world.actor.attach_poll().await;
+    assert!(!world.actor.attach.closed, "receipts are still outstanding");
+    for id in ["request-2", "request-1"] {
+        world.actor.prompt_received(id);
+        world
+            .actor
+            .control_response(id.into(), Ok(ControlResponse::Prompt { handled: false }))
+            .await;
+    }
+    world.actor.attach_poll().await;
+    assert!(world.actor.attach.closed);
+    assert_eq!(world.read_stdin().await, "");
+}
+
+#[tokio::test]
 async fn no_reply_send_preflight_validates_then_writes_follow_up() {
-    let mut world = ConnectedActor::new("send-test").await;
+    let mut world = ConnectedActor::new("send-test");
     world
         .actor
         .send_running(
@@ -30,10 +132,11 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
         )
         .await;
 
-    assert_eq!(
-        world.shim_request().await,
-        json!({"op":"write", "line":"line-0"})
-    );
+    let logged = crate::journal::read_log(&world.journal, 0).unwrap();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].dir, Dir::In);
+    assert_eq!(logged[0].body, b"line-0");
+    assert_eq!(world.stdin_write().await, "line-0\n");
     assert!(matches!(
         world.actor.receipts.controls.get("request-0"),
         Some(PendingControl::SendPreflight { reply: None, .. })
@@ -50,9 +153,11 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
         )
         .await;
     assert_eq!(
-        world.shim_request().await,
-        json!({"op":"write", "line":"line-1"})
+        world.actor.record().unwrap().last_status_before_interrupt,
+        Some(RunStatus::Thinking),
+        "possible started turn is durable before stdin writes"
     );
+    assert_eq!(world.stdin_write().await, "line-1\n");
     assert!(matches!(
         world.actor.receipts.controls.get("request-1"),
         Some(PendingControl::Prompt {

@@ -1,5 +1,5 @@
 //! Feed real Pi driver records through Actor::on_record, including the same
-//! private busy telemetry/row publication as a shim read. No live harness.
+//! private busy telemetry/row publication as live stdout. No live harness.
 use super::*;
 use demi_adapters::driver::Harness;
 use serde_json::{Value, json};
@@ -37,6 +37,8 @@ fn with_push(dir: &Path, extra: &str) -> (Actor, PathBuf, mpsc::UnboundedReceive
             notification_busy: a.notification_busy.clone(),
             notification_restored: a.notification_restored.clone(),
             delivery_hold: a.delivery_hold.clone(),
+            rpc_live: Arc::default(),
+            done: watch::channel(false).1,
         },
     );
     (a, log, rx)
@@ -82,16 +84,16 @@ fn select(id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn ntfy_fresh_root_attention_is_immediate_while_an_unrelated_actor_replays() {
+async fn ntfy_fresh_root_attention_does_not_wait_for_an_unrelated_actor() {
     // Startup with slow workers, live records before daemon-start completion,
-    // and a later lazy worker restore must all preserve fresh root attention.
+    // and later on-demand actors must all preserve fresh root attention.
     for start_phase in 0..3 {
         let temp = tempfile::tempdir().unwrap();
         let (mut a, log, _rx) = with_push(temp.path(), "");
         if start_phase == 2 {
             a.d.push.start(&a.d);
         }
-        let mut worker = crate::daemon::test_support::record("slow-replay-worker".into());
+        let mut worker = crate::daemon::test_support::record("slow-worker".into());
         worker.lifecycle = Lifecycle::Running;
         worker.run_status = RunStatus::Thinking;
         a.d.reg.insert_agent(&worker).unwrap();
@@ -106,6 +108,8 @@ async fn ntfy_fresh_root_attention_is_immediate_while_an_unrelated_actor_replays
                 notification_busy: Arc::new(AtomicBool::new(true)),
                 notification_restored: restored.clone(),
                 delivery_hold: Arc::new(AtomicBool::new(false)),
+                rpc_live: Arc::default(),
+                done: watch::channel(false).1,
             },
         );
         if start_phase != 2 {
@@ -114,10 +118,6 @@ async fn ntfy_fresh_root_attention_is_immediate_while_an_unrelated_actor_replays
         if start_phase == 0 {
             a.d.push.start(&a.d);
         }
-        assert_eq!(
-            a.replay_until, 0,
-            "the root's next records are live, not historical"
-        );
         feed(&mut a, 1, json!({"type":"agent_start"})).await;
         feed(&mut a, 2, json!({"type":"extension_error","event":"tool_call","extensionPath":"/fake","error":"fresh live error"})).await;
         feed(&mut a, 3, select("fresh-live-question")).await;

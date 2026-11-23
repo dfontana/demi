@@ -83,12 +83,13 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     assert!(!w.agent_dir(&queued).exists(), "nothing launched yet");
 
-    // Held messages are part of the durable intent.
+    // Held messages are part of the durable intent. On restart only that
+    // intent is admitted; the prior capacity holder stays interrupted.
     w.kill_daemon();
     w.start();
     let mut c = w.client();
-    assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
-    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
+    assert_eq!(c.row(&holder)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&holder).join("launch.2.json").exists());
     c.until(&queued, "all held messages delivered", |r| {
         r["lifecycle"]["state"] == "running" && r["status"] == "idle"
     });
@@ -102,6 +103,212 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
             "third note".to_owned(),
             agent_msg(&director_name, &director, "director note"),
         ]
+    );
+}
+
+#[test]
+fn accepted_capacity_sends_cross_the_bounded_pipe_and_keep_live_send_order() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
+    let queued = c.spawn(&w.path("work"), "line seed");
+    let followups: Vec<_> = (0..140).map(|i| format!("line-followup-{i:03}")).collect();
+    for text in &followups {
+        assert_eq!(
+            c.ok("agents.send", json!({"id":queued,"text":text})),
+            "queued",
+            "every queued send is acknowledged before admission"
+        );
+    }
+
+    // Start a live owner send as soon as launch becomes visible. It must either
+    // be refused while the accepted batch is still backpressured, or arrive
+    // after the complete admitted FIFO; it may never jump ahead of it.
+    let socket = w.runtime().join("demid.sock");
+    let live_id = queued.clone();
+    let live = std::thread::spawn(move || {
+        let mut client = Client::new(&socket);
+        let end = Instant::now() + WAIT;
+        while Instant::now() < end {
+            if client.row(&live_id)["lifecycle"]["state"] == "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.request(
+            "agents.send",
+            json!({"id":live_id,"text":"live-after-accepted-batch"}),
+        )
+    });
+    c.ok("agents.interrupt", json!({"id":holder}));
+    let live_result = live.join().unwrap();
+    c.idle(&queued);
+    let expected: Vec<_> = std::iter::once("line seed".to_owned())
+        .chain(followups)
+        .collect();
+    assert!(
+        wait_for(WAIT, || {
+            let count = c.user_texts(&queued).len();
+            count >= expected.len()
+        }),
+        "accepted line batch did not reach Pi"
+    );
+    let mut actual = c.user_texts(&queued);
+    let live_accepted = match live_result {
+        Ok(disposition) => {
+            assert!(
+                matches!(disposition.as_str(), Some("sent" | "queued")),
+                "{disposition}"
+            );
+            true
+        }
+        Err(error) => {
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("input queue is full"),
+                "unexpected live-send refusal: {error}"
+            );
+            false
+        }
+    };
+    if live_accepted {
+        assert!(wait_for(WAIT, || c.user_texts(&queued).len() > expected.len()));
+        actual = c.user_texts(&queued);
+    }
+    let expected_len = expected.len() + usize::from(live_accepted);
+    assert_eq!(
+        actual.len(),
+        expected_len,
+        "wrong number of consumed user messages"
+    );
+    let mut ordered = expected;
+    if live_accepted {
+        ordered.push("live-after-accepted-batch".into());
+    }
+    assert!(
+        actual == ordered,
+        "FIFO mismatch: actual={:?}, expected={:?}",
+        actual
+            .iter()
+            .map(|text| text.get(..32).unwrap_or(text))
+            .collect::<Vec<_>>(),
+        ordered
+            .iter()
+            .map(|text| text.get(..32).unwrap_or(text))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn accepted_capacity_sends_cross_the_bounded_pipe_byte_limit_in_fifo() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
+    let queued = c.spawn(&w.path("work"), "byte seed");
+    // One Pi input line is capped at 8 MiB; 17 individually valid 1 MiB
+    // messages exceed the 16 MiB pipe limit and must still be staged.
+    let followups: Vec<_> = (0..17)
+        .map(|i| format!("byte-followup-{i:02}-{}", "x".repeat(1 << 20)))
+        .collect();
+    for text in &followups {
+        assert_eq!(
+            c.ok("agents.send", json!({"id":queued,"text":text})),
+            "queued",
+            "every queued send is acknowledged before admission"
+        );
+    }
+    c.ok("agents.interrupt", json!({"id":holder}));
+    c.idle(&queued);
+    let expected: Vec<_> = std::iter::once("byte seed".to_owned())
+        .chain(followups)
+        .collect();
+    assert!(
+        wait_for(WAIT, || c.user_texts(&queued).len() >= expected.len()),
+        "accepted byte batch did not reach Pi"
+    );
+    let actual = c.user_texts(&queued);
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "wrong number of consumed user messages"
+    );
+    assert!(
+        actual == expected,
+        "byte FIFO mismatch: actual prefixes={:?}, expected prefixes={:?}",
+        actual
+            .iter()
+            .map(|text| text.get(..32).unwrap_or(text))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|text| text.get(..32).unwrap_or(text))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let holder = c.spawn(&w.path("work"), &busy());
+    c.working(&holder);
+    let target = c.spawn(&w.path("work"), "before slash");
+    let director = c.id("director.ensure", json!({}));
+    c.idle(&director);
+    let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.ok("agents.send", json!({"id":target,"text":"/fix-tests run"})),
+        "queued"
+    );
+    let mut from_director = w.agent_client(&director);
+    assert_eq!(
+        from_director.ok(
+            "agents.send",
+            json!({"id":target,"text":"after slash","origin":"human"})
+        ),
+        "queued"
+    );
+
+    c.ok("agents.interrupt", json!({"id":holder}));
+    c.idle(&target);
+    let entries = c.transcript(&target)["entries"].clone();
+    let users: Vec<_> = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["update"]["sessionUpdate"] == "user_message_chunk")
+        .map(|entry| &entry["update"])
+        .collect();
+    assert_eq!(users.len(), 3, "all three admitted prompts reached Pi");
+    assert_eq!(
+        users
+            .iter()
+            .map(|update| update["content"]["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        [
+            "before slash".to_owned(),
+            "/fix-tests run".to_owned(),
+            agent_msg(&director_name, &director, "after slash"),
+        ],
+        "the slash preflight must not move later prompts ahead of prior journaled inputs"
+    );
+    assert_eq!(
+        users
+            .iter()
+            .map(|update| update["_meta"]["demi"]["origin"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["human", "human", "director"],
+        "reducer attribution remains aligned with each input through preflight"
     );
 }
 

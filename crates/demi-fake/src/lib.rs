@@ -669,6 +669,15 @@ fn handle(st: &Shared, wake: &Rc<Notify>, line: &[u8]) {
             }
             if !s.streaming {
                 s.streaming = true;
+                if text.starts_with("fake-prompt-without-receipt:") {
+                    // Crash-test gate: consume the prompt into the session,
+                    // but never emit a receipt or a turn event for it.
+                    append_session(
+                        &mut s,
+                        &json!({"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now_ms()}),
+                    );
+                    return;
+                }
                 drop(s);
                 respond(&id, kind, Some(json!({"disposition": "started"})));
                 tokio::task::spawn_local(run(st.clone(), wake.clone(), text));

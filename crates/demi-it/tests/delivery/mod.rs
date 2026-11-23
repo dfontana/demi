@@ -115,6 +115,10 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
     w.kill_daemon();
     w.start();
     c = w.client();
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert_eq!(result(&mut c, &id)["turn"], 2);
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0], 2);
+    c.ok("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(result(&mut c, &id)["turn"], 2);
     c.ok("agents.send", json!({"id":id,"text":"third"}));
@@ -403,14 +407,19 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     sql(&w, "DROP TRIGGER fail_delivery_mark");
     w.start();
     c = w.client();
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "interrupted");
+    // The pending result is durable, but restart does not adopt the parent.
+    // Explicit resume reoffers the same worker/turn after the failed mark.
+    c.ok("agents.resume", json!({"id":parent}));
     assert!(
         wait(|| pushes(&mut c, &parent)
             .iter()
             .filter(|t| t.contains(&worker) && t.contains("turn=\"1\""))
             .count()
             >= 2),
-        "restart must repeat the accepted result"
+        "explicit resume must repeat the accepted result"
     );
+    c.idle(&parent);
     assert_eq!(result(&mut c, &worker)["turn"], 1);
     assert!(wait(|| sql(
         &w,
@@ -569,12 +578,14 @@ fn held_results_survive_a_daemon_restart_and_arrive_joined_once() {
     w.kill_daemon();
     w.start();
     c = w.client();
-    // The restored director is still mid-turn: the rows stay held.
-    c.until(&parent, "still holding", |r| r["status"] == "waiting_input");
+    // The old dialog is dead and the director is interrupted; pending result
+    // rows remain durable but are not sent until the owner explicitly resumes.
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.ok("requests.list", json!({"agentId":parent})), json!([]));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(pending_results(&w), 2);
     assert!(!written_to(&w, &parent, &a) && !written_to(&w, &parent, &b));
-    release(&mut c, &parent);
+    c.ok("agents.resume", json!({"id":parent}));
     assert!(wait(|| pending_results(&w) == 0));
     c.idle(&parent);
     let joined: Vec<String> = pushes(&mut c, &parent)
@@ -655,8 +666,9 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     c.idle(&steered);
     c.idle(&parent);
 
-    // A daemon restart after the owner's message was consumed, mid-run,
-    // rebuilds the attribution from the log.
+    // A daemon restart after the owner's message was consumed mid-run must
+    // not synthesize a result for an unfinished turn. Earlier settled turns
+    // above retain their owner attribution and delivery evidence.
     c.ok(
         "agents.send",
         json!({"id":worker,"text":slow("owner slow",20,100)}),
@@ -669,13 +681,37 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     w.kill_daemon();
     w.start();
     c = w.client();
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
+    assert_eq!(result(&mut c, &worker)["turn"], 3);
     assert!(
-        wait(|| pushes(&mut c, &parent)
-            .iter()
-            .any(|t| t.contains("turn=\"4\"") && t.contains("prompted_by=\"owner\""))),
-        "{:?}",
         pushes(&mut c, &parent)
+            .iter()
+            .all(|t| !t.contains("turn=\"4\""))
     );
+    c.ok("agents.resume", json!({"id":worker}));
+    c.idle(&worker);
+    let resumed = result(&mut c, &worker);
+    assert_eq!(resumed["turn"], 4);
+    assert_eq!(resumed["ownerPrompt"], Value::Null);
+    c.ok("agents.resume", json!({"id":parent}));
+    c.idle(&parent);
+    assert!(wait(|| pushes(&mut c, &parent)
+        .iter()
+        .any(|t| t.contains("turn=\"4\""))));
+
+    // Only a new owner-originated run gets a new ownerPrompt after resume.
+    c.ok(
+        "agents.send",
+        json!({"id":worker,"text":"owner after resume"}),
+    );
+    assert!(wait(|| pushes(&mut c, &parent).iter().any(|t| {
+        t.contains("turn=\"5\"")
+            && t.contains("prompted_by=\"owner\"")
+            && t.contains("prompt=\"owner after resume\"")
+    })));
+    c.idle(&worker);
+    c.idle(&parent);
+    assert_eq!(result(&mut c, &worker)["ownerPrompt"], "owner after resume");
 }
 
 #[test]

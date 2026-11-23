@@ -12,8 +12,8 @@ use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::transcript::Transcript;
 
 use crate::daemon::Daemon;
+use crate::journal::{self, Dir};
 use crate::registry::AgentRecord;
-use crate::shim::{self, Dir};
 use crate::util::{Result, ctx};
 
 pub(crate) const DEFAULT_LIMIT: usize = 200;
@@ -69,7 +69,7 @@ fn walk(
     finished: bool,
     mut f: impl FnMut(Cursor, Timestamp, Step) -> bool,
 ) -> Result<bool> {
-    let records = match shim::records(path) {
+    let records = match journal::records(path) {
         Ok(records) => records,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("history {}: {e}", path.display())),
@@ -176,13 +176,13 @@ fn launch_driver(
         .harness
         .driver(rec.id.clone(), launch, rec.cwd.clone());
     driver.set_rate_limit_patterns(&d.cfg.rate_limit.patterns);
-    let path = agent_dir.join(demi_shim::paths::events_log(launch));
+    let path = agent_dir.join(crate::paths::events_log(launch));
     (path, driver)
 }
 
 /// Streams the agent's events after `since` from its launch logs, for a
 /// subscriber the ring no longer covers. The latest launch counts as
-/// finished once its shim is gone. `f` returns false to stop. Ok(false):
+/// finished once its live reader is gone. `f` returns false to stop. Ok(false):
 /// a log that had records is gone (pruned), so the events can't be served.
 pub(crate) fn events_after(
     d: &Daemon,
@@ -195,7 +195,10 @@ pub(crate) fn events_after(
     let latest = launches.last().map_or(0, |l| l.n);
     let mut open = true;
     for launch in launches.into_iter().filter(|l| l.n >= since.launch) {
-        let finished = launch.exit.is_some() || launch.n < latest || !shim::alive(&dir);
+        let live = d
+            .existing_handle(&rec.id)
+            .is_some_and(|handle| handle.rpc_live());
+        let finished = launch.exit.is_some() || launch.n < latest || !live;
         let (path, driver) = launch_driver(d, rec, &dir, launch.n);
         let found = walk(&path, driver, launch.n, finished, |cursor, at, step| {
             if cursor <= since {
@@ -289,10 +292,10 @@ pub(crate) fn page(
 /// harness session. Unknown files, attach records and shim.lock are retained.
 pub(crate) fn prune_launch(dir: &Path, n: u32) -> Result<()> {
     for name in [
-        demi_shim::paths::events_log(n),
-        demi_shim::paths::stderr_log(n),
-        demi_shim::paths::exit_json(n),
-        demi_shim::paths::launch_json(n),
+        crate::paths::events_log(n),
+        crate::paths::stderr_log(n),
+        crate::paths::exit_json(n),
+        crate::paths::launch_json(n),
     ] {
         match std::fs::remove_file(dir.join(name)) {
             Ok(()) => {}
@@ -318,7 +321,7 @@ pub(crate) fn sweep(d: &Daemon, at: Timestamp) -> Result<()> {
 }
 
 pub(crate) fn protected(d: &Daemon, id: &AgentId) -> Result<bool> {
-    Ok(shim::alive(&d.cfg.paths.agent_dir(id)) || d.reg.lease(id)?.is_some_and(|l| l.active()))
+    Ok(d.writer_busy(id)? || d.reg.lease(id)?.is_some_and(|l| l.active()))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "demi"
-description = "One terminal to direct many coding agents: the multicall binary (CLI, daemon, shim)"
+description = "One terminal to direct many coding agents: the multicall binary (CLI, daemon, TUI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,6 @@ path = "src/bin/demi.rs"
 clap.workspace = true
 demi-daemon = { path = "../demi-daemon" }
 demi-protocol = { path = "../demi-protocol" }
-demi-shim = { path = "../demi-shim" }
 demi-tui = { path = "../demi-tui" }
 nix.workspace = true
 notify-rust.workspace = true

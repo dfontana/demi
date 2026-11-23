@@ -1,9 +1,10 @@
 //! zmx handoff primitives. All subprocess waits are asynchronous, bounded,
 //! and never run with the caller's ZMX_SESSION. See ATTACH.md for the host API.
 use crate::{
-    daemon::Config,
+    daemon::{Config, Daemon},
     registry::AgentRecord,
     util::{Result, ctx, now, ulid},
+    writer::{self, Proof},
 };
 use demi_adapters::driver::Launch;
 use demi_protocol::agent::McpSel;
@@ -11,9 +12,11 @@ use demi_protocol::attach::{
     ATTACH_EXEC_EXIT_FLAG, ATTACH_EXEC_LOCK_FLAG, ATTACH_EXEC_SEPARATOR, AttachResult,
     AttachStatus, LeaseState,
 };
-use demi_protocol::env;
+use demi_protocol::{env, ids::AgentId};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap, fs, io::ErrorKind, path::PathBuf, process::Stdio, time::Duration,
+};
 use tokio::process::Command;
 
 const ZMX_LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,6 +49,14 @@ impl Lease {
             since: None,
         }
     }
+    fn authority(&self) -> PathBuf {
+        self.exit.with_extension("authority")
+    }
+
+    fn generation(&self) -> String {
+        format!("attach-{}", self.status.lease_id)
+    }
+
     pub fn active(&self) -> bool {
         matches!(
             self.status.state,
@@ -67,6 +78,84 @@ impl Lease {
             zmx_session: self.status.zmx_session.clone(),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReturnProof {
+    Busy,
+    NoSpawn,
+    Reaped,
+    Unproven,
+}
+
+/// Prepare exactly one generation under the same flock as the headless shim.
+/// The caller must persist Attached AFTER this and BEFORE invoking zmx.
+/// Releasing on restart therefore means no zmx command could have begun.
+pub(crate) fn arm(cfg: &Config, id: &AgentId, lease: &Lease) -> Result<bool> {
+    let dir = cfg.paths.agent_dir(id);
+    let lock = match writer::try_lock(&dir) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+        Err(e) => return Err(format!("attach lock: {e}")),
+    };
+    writer::check(&lock, &dir).map_err(ctx("attach writer check"))?;
+    match fs::read(lease.authority()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read attach authority: {e}")),
+        Ok(_) => return Err("attach generation already has authority".into()),
+    }
+    writer::write_atomic(&lease.authority(), b"armed\n").map_err(ctx("arm attach authority"))?;
+    Ok(true)
+}
+
+/// A negative zmx observation is not a writer observation. Take the flock
+/// and durably revoke this generation before allowing either a replacement
+/// writer or a successful manual release. A delayed helper must recheck this
+/// exact authority under the same lock before it can publish MAY_START.
+pub(crate) fn revoke(cfg: &Config, id: &AgentId, lease: &Lease) -> Result<ReturnProof> {
+    let dir = cfg.paths.agent_dir(id);
+    let lock = match writer::try_lock(&dir) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(ReturnProof::Busy),
+        Err(e) => return Err(format!("attach lock: {e}")),
+    };
+    let path = lease.authority();
+    let authority = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("read attach authority: {e}")),
+    };
+    let proof = writer::proof(&dir, &lease.generation());
+    let clean = writer::check(&lock, &dir).is_ok();
+    // The common MAY_START record has to be durable before spawn and isn't
+    // cleared until after durable proof, so clean + armed + no proof is positive
+    // evidence that no helper got that far, not just that the flock is free.
+    let revoked_without_spawn = authority == b"revoked_no_spawn\n"
+        || (authority == b"armed\n" && matches!(proof, Ok(None)) && clean);
+    let revoked = if revoked_without_spawn {
+        &b"revoked_no_spawn\n"[..]
+    } else {
+        &b"revoked\n"[..]
+    };
+    let outcome = if !clean {
+        ReturnProof::Unproven
+    } else {
+        match proof {
+            Ok(Some(Proof::Reaped)) => ReturnProof::Reaped,
+            Ok(Some(Proof::NoSpawn)) => ReturnProof::NoSpawn,
+            Ok(None) if revoked_without_spawn => ReturnProof::NoSpawn,
+            _ => ReturnProof::Unproven,
+        }
+    };
+    // If a previous write failed after renaming, visibility alone doesn't
+    // prove revocation is durable. Sync again before saying it's safe.
+    if authority != revoked || outcome != ReturnProof::Unproven {
+        writer::write_atomic(&path, revoked).map_err(ctx("revoke attach authority"))?;
+    }
+    if clean {
+        proof.map_err(ctx("read attach writer proof"))?;
+    }
+    Ok(outcome)
 }
 
 /// The harness argv for `rec`, headless or for the interactive TUI.
@@ -176,7 +265,21 @@ async fn run_zmx(
     verb: &str,
     timed_out: &str,
 ) -> Result<std::process::Output> {
-    let out = tokio::time::timeout(timeout, c.output())
+    let child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ctx(&format!("zmx {verb}")))?;
+    wait_zmx(child, timeout, verb, timed_out).await
+}
+
+async fn wait_zmx(
+    child: tokio::process::Child,
+    timeout: Duration,
+    verb: &str,
+    timed_out: &str,
+) -> Result<std::process::Output> {
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("zmx {verb} {timed_out}"))?
         .map_err(ctx(&format!("zmx {verb}")))?;
@@ -194,15 +297,17 @@ pub(crate) async fn exists(cfg: &Config, name: &str) -> Result<bool> {
     c.arg("list");
     let out = run_zmx(c, ZMX_LIST_TIMEOUT, "list", "timed out").await?;
     // Match the whole name= token, never an id prefix or command substring.
+    let name = format!("name={name}");
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
-        .any(|l| l.split_whitespace().any(|t| t == format!("name={name}"))))
+        .any(|l| l.split_whitespace().any(|t| t == name)))
 }
 
 fn exec_argv(
     mut helper: Vec<String>,
     lock: &std::path::Path,
     exit: &std::path::Path,
+    authority: &std::path::Path,
     child: Vec<String>,
 ) -> Vec<String> {
     helper.extend([
@@ -210,6 +315,8 @@ fn exec_argv(
         lock.to_string_lossy().into_owned(),
         ATTACH_EXEC_EXIT_FLAG.into(),
         exit.to_string_lossy().into_owned(),
+        "--authority".into(),
+        authority.to_string_lossy().into_owned(),
         ATTACH_EXEC_SEPARATOR.into(),
     ]);
     helper.extend(child);
@@ -217,21 +324,21 @@ fn exec_argv(
 }
 
 pub(crate) async fn create(
-    cfg: &Config,
+    d: &Daemon,
     rec: &AgentRecord,
     lease: &Lease,
     places: &crate::config::Places,
 ) -> Result<()> {
-    demi_shim::private_dir(&cfg.paths.zmx_dir())?;
+    let cfg = &d.cfg;
+    crate::paths::private_dir(&cfg.paths.zmx_dir())?;
     let env = env(cfg, rec, false, places);
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let helper = exec_argv(
         cfg.exec.clone(),
-        &cfg.paths
-            .agent_dir(&rec.id)
-            .join(demi_shim::paths::SHIM_LOCK),
+        &writer::lock_path(&cfg.paths.agent_dir(&rec.id)),
         &lease.exit,
+        &lease.authority(),
         argv(cfg, rec, false)?,
     );
     let mut c = zmx(cfg)?;
@@ -241,13 +348,23 @@ pub(crate) async fn create(
     c.current_dir(&rec.cwd)
         .envs(env)
         .env_remove(env::HEADLESS)
+        .env_remove("ZMX_SESSION")
+        .env("ZMX_DIR", cfg.paths.zmx_dir())
         .arg("attach")
         .arg("--labels")
         .arg(format!("demi_agent={}", rec.id))
         .arg(&lease.status.zmx_session)
         .args(helper);
-    run_zmx(
-        c,
+    let child = {
+        let _admission = d.admission.lock().unwrap();
+        d.require_open()?;
+        c.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(ctx("zmx create"))?
+    };
+    wait_zmx(
+        child,
         ZMX_CREATE_TIMEOUT,
         "create",
         "timed out (lease retained until reconciled)",
@@ -269,6 +386,7 @@ mod tests {
             vec!["demi".into(), ATTACH_EXEC_COMMAND.into()],
             std::path::Path::new("agent dir/shim.lock"),
             std::path::Path::new("agent dir/attach.exit"),
+            std::path::Path::new("agent dir/attach.authority"),
             vec![
                 "pi".into(),
                 "--model".into(),
@@ -286,6 +404,8 @@ mod tests {
                 "agent dir/shim.lock",
                 "--exit",
                 "agent dir/attach.exit",
+                "--authority",
+                "agent dir/attach.authority",
                 "--",
                 "pi",
                 "--model",
@@ -294,6 +414,88 @@ mod tests {
                 "child-value",
             ]
         );
+    }
+
+    fn attach_sandbox(d: &Daemon) -> (AgentRecord, Lease, PathBuf) {
+        let rec = record("A1".into());
+        let dir = d.cfg.paths.agent_dir(&rec.id);
+        crate::util::private_dirs(&dir).unwrap();
+        let lease = Lease::new(&d.cfg, &rec, false);
+        (rec, lease, dir)
+    }
+
+    #[test]
+    fn crash_before_zmx_create_revokes_unstarted_generation() {
+        let (_temp, d) = scratch_daemon();
+        let (rec, lease, dir) = attach_sandbox(&d);
+        assert!(arm(&d.cfg, &rec.id, &lease).unwrap());
+        // Attached committed but zmx never ran (or listing precedes a late launch).
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::NoSpawn
+        );
+        assert_eq!(fs::read(lease.authority()).unwrap(), b"revoked_no_spawn\n");
+        assert!(arm(&d.cfg, &rec.id, &lease).is_err());
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::NoSpawn
+        );
+        assert!(writer::acquire(&dir).is_ok());
+    }
+
+    #[test]
+    fn absence_after_late_launch_requires_proof_even_if_lock_is_free() {
+        let (_temp, d) = scratch_daemon();
+        let (rec, lease, dir) = attach_sandbox(&d);
+        assert!(arm(&d.cfg, &rec.id, &lease).unwrap());
+        let helper_lock = writer::acquire(&dir).unwrap();
+        writer::arm(&helper_lock, &dir, &lease.generation()).unwrap();
+        assert_eq!(revoke(&d.cfg, &rec.id, &lease).unwrap(), ReturnProof::Busy);
+        assert_eq!(fs::read(lease.authority()).unwrap(), b"armed\n");
+
+        // A killed helper's lock is free, and zmx may have disappeared, but
+        // without resolution there could be a surviving interactive writer.
+        drop(helper_lock);
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::Unproven
+        );
+        assert_eq!(fs::read(lease.authority()).unwrap(), b"revoked\n");
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::Unproven
+        );
+        assert!(writer::acquire(&dir).is_err());
+    }
+
+    #[test]
+    fn revoking_a_reaped_generation_preserves_positive_proof_for_return() {
+        let (_temp, d) = scratch_daemon();
+        let (rec, lease, dir) = attach_sandbox(&d);
+        assert!(arm(&d.cfg, &rec.id, &lease).unwrap());
+        let helper_lock = writer::acquire(&dir).unwrap();
+        writer::arm(&helper_lock, &dir, &lease.generation()).unwrap();
+        writer::resolve(&helper_lock, &dir, &lease.generation(), Proof::Reaped).unwrap();
+        drop(helper_lock);
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::Reaped
+        );
+        assert_eq!(fs::read(lease.authority()).unwrap(), b"revoked\n");
+        assert!(writer::acquire(&dir).is_ok());
+    }
+
+    #[test]
+    fn a_legacy_exit_file_without_generation_proof_never_releases() {
+        let (_temp, d) = scratch_daemon();
+        let (rec, mut lease, _dir) = attach_sandbox(&d);
+        lease.status.state = LeaseState::Attached;
+        fs::write(&lease.exit, b"{\"code\":0,\"signal\":null}\n").unwrap();
+        assert_eq!(
+            revoke(&d.cfg, &rec.id, &lease).unwrap(),
+            ReturnProof::Unproven
+        );
+        assert_eq!(fs::read(lease.authority()).unwrap(), b"revoked\n");
     }
 
     #[test]

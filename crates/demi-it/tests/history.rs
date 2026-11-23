@@ -1,4 +1,4 @@
-//! Ticket 15: real daemon/shim/fake, isolated HOME, no harness credentials.
+//! Ticket 15: real daemon and fake Pi, isolated HOME, no harness credentials.
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -7,11 +7,8 @@ use common::{BIN, Client, World, until};
 
 impl World {
     fn new() -> Self {
-        let mut world = Self::socket_only();
+        let world = Self::socket_only();
         fs::create_dir_all(world.path("home/config/demi")).unwrap();
-        world
-            .extra_env
-            .push(("DEMI_SHIM_COMMAND".into(), json!([BIN, "shim"]).to_string()));
         world
     }
     fn start(&mut self) {
@@ -112,7 +109,7 @@ fn live_restart_reads_only_the_current_launch_not_older_logs() {
     w.start();
     c = w.client();
     // This waits for the live codec to catch up. Old restore would fail on
-    // events.1.log, and then refuse to launch over the existing live shim.
+    // events.1.log, and then refuse to launch over the existing live writer.
     c.ok("agents.send", json!({"id":id,"text":"after restart"}));
     fs::remove_dir(&old).unwrap();
     fs::rename(saved, &old).unwrap();
@@ -234,7 +231,7 @@ fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
         .collect();
     assert!(!sessions.is_empty());
     fs::write(w.agent_dir(&id).join("unowned-marker"), "keep").unwrap();
-    // The shim may still be exiting after ack; refusal is safe and retriable.
+    // Writer cleanup may still be finishing after ack; refusal is safe and retriable.
     until(|| c.request("agents.remove", json!({"id":id})).is_ok());
     assert!(sessions.iter().all(|p| p.is_file()));
     assert!(w.agent_dir(&id).join("unowned-marker").is_file());
@@ -399,22 +396,24 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
 }
 
 #[test]
-fn configured_zero_retention_prunes_only_finished_launch_artifacts() {
+fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_launches() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
     let old = c.spawn_named(&w.path("work"), "finished", "old");
     c.idle(&old);
     c.park(&w, &old);
-    let live = c.spawn_named(&w.path("work"), "still here", "live");
-    c.idle(&live);
+    let interrupted = c.spawn_named(&w.path("work"), "interrupted by restart", "interrupted");
+    c.idle(&interrupted);
     fs::write(w.agent_dir(&old).join("unknown.log"), "keep").unwrap();
     w.kill_and_unlink_socket();
     w.config("[logs]\nretention_days = 0\n");
     w.start();
     c = w.client();
     until(|| !w.agent_dir(&old).join("events.1.log").exists());
-    assert!(w.agent_dir(&live).join("events.1.log").is_file());
+    until(|| !w.agent_dir(&interrupted).join("events.1.log").exists());
+    assert_eq!(c.row(&interrupted)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&interrupted).join("launch.2.json").exists());
     assert!(w.agent_dir(&old).join("unknown.log").is_file());
     assert!(w.path("home/data/demi/pi-sessions").join(&old).is_dir());
     let t = c.ok("transcript.get", json!({"id":old}));
@@ -426,6 +425,11 @@ fn configured_zero_retention_prunes_only_finished_launch_artifacts() {
         String::from_utf8(out.stderr).unwrap(),
         "launch 1's log expired after 0 days (logs.retention_days); Pi's session file still has it\n"
     );
-    c.idle(&live);
-    c.park(&w, &live);
+
+    // The restart may prune its former live generation; a launch created
+    // after retention runs stays available while it is genuinely live.
+    let fresh = c.spawn_named(&w.path("work"), "fresh live", "fresh");
+    c.idle(&fresh);
+    assert!(w.agent_dir(&fresh).join("events.1.log").is_file());
+    c.park(&w, &fresh);
 }

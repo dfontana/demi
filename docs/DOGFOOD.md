@@ -2,7 +2,7 @@
 
 These use your real Pi, models and credentials, so only you run them. They are not authorization for extra live calls or fixture recording by agents. Note anything surprising in the [log](#log); a confusing moment is a finding even if nothing broke. The completed M1 and M2-14 checklists are in jj history (`jj file show -r pplnkzzl- docs/DOGFOOD.md`).
 
-Setup: Pi 1.4.0, `zmx` and `jj` on `PATH` (`DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND` JSON argv arrays override them). Install with `RUSTUP_TOOLCHAIN=1.96.1 cargo install --locked --path crates/demi`, then `demi daemon restart`. Demi's files: state in `~/.local/state/demi/` (`demi.db`, `demid.log`, per-agent logs), workspaces in `~/.local/share/demi/workspaces/`, sockets and zmx sessions in `/tmp/demi-<uid>/`.
+Setup: Pi 1.4.0, `zmx` and `jj` on `PATH` (`DEMI_PI_COMMAND` / `DEMI_ZMX_COMMAND` JSON argv arrays override them). Use an isolated candidate before changing the owner's runtime. Normal restarts interrupt active headless work; stable zmx attachments remain. **When upgrading from the old shim build**, first use that build to leave all attachments and stop/park every writer (including the director); verify none remain, then stop the old daemon. Only then replace the binary. Do not use a rolling `demi daemon restart` to cross this boundary. Demi's files: state in `~/.local/state/demi/` (`demi.db`, `demid.log`, per-agent logs), workspaces in `~/.local/share/demi/workspaces/`, sockets and zmx sessions in `/tmp/demi-<uid>/`.
 
 ## Owner try-outs
 

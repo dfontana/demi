@@ -231,7 +231,9 @@ impl Actor {
                     return None;
                 }
             };
-        let pending_receipt = self.receipts.outstanding() || self.awaiting_input;
+        let pending_receipt = self.receipts.outstanding()
+            || self.awaiting_input
+            || self.conn.as_ref().is_some_and(|c| c.input_pending());
         if !auto_park_eligible(AutoParkState {
             role: rec.role,
             lifecycle: rec.lifecycle,

@@ -324,12 +324,24 @@ fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run
     assert_eq!(titles(&w, 2)[1], "Director needs input");
 
     // Neither the open question nor the old error is new after a restart,
-    // nor is a rename; answering it is.
+    // and the dead request expires. A fresh explicit send can settle and push
+    // under the renamed director identity.
     w.config(format!("{NTFY}[director]\nname = 'Demi'\n"));
     w.restart();
     let mut c = w.client();
     quiet(&w, 2);
-    answer(&mut c, &d);
+    assert_eq!(c.row(&d)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.row(&d)["openRequests"], 0);
+    assert_eq!(c.ok("requests.list", json!({"agentId":d})), json!([]));
+    // The old turn was interrupted by restart; use a fresh named director for
+    // a new successful-settlement notification rather than resuming its dead
+    // dialog as though it were still answerable.
+    let fresh = c.id("director.new", json!({}));
+    assert_eq!(c.row(&fresh)["name"], "Demi");
+    c.ok(
+        "agents.send",
+        json!({"id": fresh, "text": fake(json!({"reply":"settled after restart"}))}),
+    );
     assert_eq!(titles(&w, 3)[2], "Director settled");
     assert_eq!(
         calls(&w)[2].body,

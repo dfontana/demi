@@ -1,13 +1,15 @@
 use super::{Actor, AttachReleaseError};
-use crate::attach::Lease;
+use crate::attach;
+use crate::attach::{Lease, ReturnProof};
 use crate::registry::AgentRecord;
 use crate::util::Result;
-use crate::{attach, shim};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Idle;
 use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use tokio::sync::oneshot;
+
+const UNPROVEN: &str = "no durable proof that the interactive writer did not start or was reaped; attach lease retained";
 
 enum Admit {
     Reply(AttachResult),
@@ -28,18 +30,9 @@ impl Actor {
         force: bool,
         reply: oneshot::Sender<Result<AttachResult>>,
     ) {
-        // A create may have completed after its client timed out or demid died.
-        // Recover that exact lease/name instead of creating another TUI.
-        if let Some(l) = &self.attach.lease
-            && l.status.state == LeaseState::Failed
-            && self.conn.is_none()
-            && attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true)
-        {
-            if let Some(l) = &mut self.attach.lease {
-                l.status.state = LeaseState::Attached;
-            }
-            let _ = self.save_attach();
-            self.set_lifecycle(Lifecycle::Attached);
+        if let Err(e) = self.d.require_open() {
+            let _ = reply.send(Err(e));
+            return;
         }
         let (rec, reserved) = match self.attach_admit().await {
             Ok(Admit::Reply(result)) => {
@@ -68,7 +61,9 @@ impl Actor {
             return;
         }
         self.attach.replies.push(reply);
-        self.attach.closed = false;
+        // A dormant attach has no input to close. For a live harness, only
+        // mark this after its receipt/idle gate, not on an unsolicited exit.
+        self.attach.closed = self.conn.is_none();
         self.checking_idle = false;
         if force
             && self.conn.is_some()
@@ -184,14 +179,20 @@ impl Actor {
     }
 
     pub(super) async fn attach_poll(&mut self) {
+        if self.d.closing() {
+            return;
+        }
         let Some(mut l) = self.attach.lease.clone() else {
             return;
         };
         match l.status.state {
             LeaseState::Releasing => {
-                if self.conn.is_some() {
+                if let Some(conn) = &self.conn {
+                    // In particular a staged slash preflight has not yet
+                    // produced a pending prompt or invalidated Pi's idle sample.
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
-                        && !self.awaiting_input;
+                        && !self.awaiting_input
+                        && !conn.input_pending();
                     if candidate && !self.attach.closed {
                         let idle = self.codec.as_ref().map(|c| c.idle());
                         if idle == Some(Idle::Confirmed) {
@@ -206,7 +207,10 @@ impl Actor {
                     }
                     return;
                 }
-                if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+                if !self.attach.closed {
+                    self.attach_failed(
+                        "the headless harness exited before confirming idle for attach".into(),
+                    );
                     return;
                 }
                 let rec = match self.record() {
@@ -216,41 +220,66 @@ impl Actor {
                         return;
                     }
                 };
-                // The RPC writer is gone, so its saved tail is final.
+                let workspace_guard = match self.d.lock_launch_workspace(&rec).await {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        self.attach_failed(e);
+                        return;
+                    }
+                };
+                let places = match crate::cache::places(&self.d, &rec) {
+                    Ok(places) => places,
+                    Err(e) => {
+                        self.attach_failed(e);
+                        return;
+                    }
+                };
+                match attach::arm(&self.d.cfg, &self.id, &l) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        self.attach_failed(e);
+                        return;
+                    }
+                }
+                // The RPC writer is gone with positive proof, so its saved tail is final.
                 l.since = self.d.cfg.harness.entry_tail(&rec.session_ref);
                 // Claim the attached phase before external creation. Reconcile checks
                 // this exact unique name if demid dies anywhere inside zmx create.
                 l.status.state = LeaseState::Attached;
                 self.attach.lease = Some(l.clone());
                 if let Err(e) = self.save_attach() {
+                    // No create was attempted. Invalidate the prepared argv/exact
+                    // authority if possible, even if the registry write was uncertain.
+                    let _ = attach::revoke(&self.d.cfg, &self.id, &l);
                     self.attach_failed(e);
                     return;
                 }
                 self.set_lifecycle(Lifecycle::Attached);
-                let created = match crate::cache::places(&self.d, &rec) {
-                    Ok(places) => attach::create(&self.d.cfg, &rec, &l, &places).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = created {
+                // The durable active lease protects the workspace from now on.
+                drop(workspace_guard);
+                if let Err(e) = attach::create(&self.d, &rec, &l, &places).await {
                     match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
-                        Ok(false) => {
+                        Ok(true) => self.attach_notice(&l, e),
+                        Ok(false)
+                            if attach::revoke(&self.d.cfg, &self.id, &l)
+                                == Ok(ReturnProof::NoSpawn) =>
+                        {
                             self.attach_failed(e);
                             return;
                         }
-                        Ok(true) => {
-                            l.status.notice = Some(e);
-                            self.attach.lease = Some(l.clone());
-                            let _ = self.save_attach();
-                        }
-                        Err(probe) => {
-                            // Unknown is NOT dead: retain lease; never start another writer.
-                            l.status.notice = Some(format!("{e}; {probe}; lease retained"));
-                            self.attach.lease = Some(l);
-                            let _ = self.save_attach();
+                        gone_or_unknown => {
+                            let notice = match gone_or_unknown {
+                                Err(probe) => format!("{e}; {probe}; attach lease retained"),
+                                _ => e,
+                            };
+                            self.attach_notice(&l, notice.clone());
                             for r in self.attach.replies.drain(..) {
-                                let _ =
-                                    r.send(Err("zmx state unknown; attach lease retained".into()));
+                                let _ = r.send(Err(notice.clone()));
                             }
+                            // Keep the exact lease until the watcher can both observe
+                            // disappearance and revoke the generation under flock.
+                            // In particular, zmx create can report an error after launch.
                             return;
                         }
                     }
@@ -266,39 +295,56 @@ impl Actor {
                         return;
                     }
                     Err(e) => {
-                        if l.status.notice.as_ref() != Some(&e) {
-                            l.status.notice = Some(e);
-                            self.attach.lease = Some(l);
-                            let _ = self.save_attach();
-                        }
+                        self.attach_notice(&l, e);
                         return;
                     }
                     Ok(false) => {}
                 }
-                // The helper holds shim.lock while the interactive harness runs.
-                if shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
+                match attach::revoke(&self.d.cfg, &self.id, &l) {
+                    Ok(ReturnProof::Busy) => return,
+                    Ok(ReturnProof::NoSpawn) => {
+                        self.attach_failed(l.status.notice.unwrap_or_else(|| {
+                            "the interactive harness did not start; attach authority revoked".into()
+                        }));
+                        return;
+                    }
+                    Ok(ReturnProof::Unproven) => {
+                        self.attach_notice(&l, UNPROVEN.into());
+                        return;
+                    }
+                    Err(e) => {
+                        self.attach_notice(&l, e);
+                        return;
+                    }
+                    Ok(ReturnProof::Reaped) => {}
+                }
+                if self.d.closing() {
                     return;
                 }
-                l.status.state = LeaseState::Resuming;
-                // Demi continues the session it launched, even if the owner
-                // switched sessions in Pi (DESIGN §8).
-                l.status.notice = (!l.exit.is_file())
-                    .then(|| "the interactive harness left no exit receipt".to_owned());
-                self.attach.lease = Some(l);
+                // Continue on Demi's exact session, even if Pi switched sessions.
+                let mut returning = l.clone();
+                returning.status.state = LeaseState::Resuming;
+                returning.status.notice = (!returning.exit.is_file())
+                    .then(|| "the interactive harness was reaped but has no exit details".into());
+                self.attach.lease = Some(returning);
                 if let Err(e) = self.save_attach() {
-                    self.attach_failed(e);
+                    // Retry the transition, still without a new writer.
+                    self.attach_notice(&l, e);
                     return;
                 }
-                // No task, no resume message, no replay. Only reconnect idle RPC.
+                // No task, resume message or replay. Start one idle RPC writer.
                 if let Err(e) = self.launch().await {
+                    if self.conn.is_some() {
+                        self.fail_transport(e.clone());
+                    }
                     self.attach_failed(e);
                 }
                 // The logged hydration response completes the lease, not
-                // merely the shim readiness line.
+                // merely exec readiness.
             }
             LeaseState::Resuming => {
-                // A daemon restart during return never initiates work. The existing
-                // RPC shim (if any) is reconciled, otherwise leave the agent parked.
+                // A daemon restart fails this phase before creating a dormant
+                // actor. Only the current launch may finish hydration here.
                 if self.conn.is_some() {
                     if !self.attach.awaiting_hydrate
                         && let Err(e) = self.hydrate().await
@@ -315,8 +361,23 @@ impl Actor {
         }
     }
 
-    /// Ends an active lease and parks workers (stopping directors), unless a
-    /// harness holds the session lock or the zmx session is still live.
+    fn attach_notice(&mut self, lease: &Lease, message: String) {
+        if self.attach.lease.as_ref().is_some_and(|current| {
+            current.status.state == lease.status.state
+                && current.status.notice.as_ref() == Some(&message)
+        }) {
+            return;
+        }
+        let mut lease = lease.clone();
+        lease.status.notice = Some(message);
+        self.attach.lease = Some(lease);
+        if let Err(e) = self.save_attach() {
+            eprintln!("demid: lease persistence failed: {e}");
+        }
+    }
+
+    /// Ends an active lease and parks workers (stopping directors), but not
+    /// while an interactive writer could still be alive.
     pub(super) async fn attach_release(
         &mut self,
     ) -> std::result::Result<AttachStatus, AttachReleaseError> {
@@ -325,10 +386,10 @@ impl Actor {
         };
         // A wait that has not closed stdin is only intent: cancelling it
         // leaves the RPC harness running under Demi, its turn untouched.
+        if l.status.state == LeaseState::Releasing && self.attach.closed {
+            return Err(AttachReleaseError::TooLate);
+        }
         if l.status.state == LeaseState::Releasing && self.conn.is_some() {
-            if self.attach.closed {
-                return Err(AttachReleaseError::TooLate);
-            }
             self.attach_failed("attach cancelled by the owner before the turn settled".into());
             return self
                 .attach
@@ -337,16 +398,36 @@ impl Actor {
                 .map(|l| l.status.clone())
                 .ok_or(AttachReleaseError::LeaseLost);
         }
-        if self.conn.is_some() || shim::alive(&self.d.cfg.paths.agent_dir(&self.id)) {
-            let agent = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-            return Err(AttachReleaseError::SessionLocked { agent });
+        let agent = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
+        let locked = || AttachReleaseError::SessionLocked { agent };
+        if self.conn.is_some() {
+            return Err(locked());
         }
-        // The lock is what guards the session; a zmx probe error alone
-        // doesn't keep the lease.
-        if attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true) {
-            return Err(AttachReleaseError::ZmxSessionLive {
-                session: l.status.zmx_session,
-            });
+        if l.status.state == LeaseState::Attached {
+            // Refuse if listed; an inconclusive zmx probe is only advisory
+            // here. The lock and generation proof decide whether a stuck
+            // lease can safely be ended without launching RPC.
+            if attach::exists(&self.d.cfg, &l.status.zmx_session).await == Ok(true) {
+                return Err(AttachReleaseError::ZmxSessionLive {
+                    session: l.status.zmx_session,
+                });
+            }
+            match attach::revoke(&self.d.cfg, &self.id, &l)
+                .map_err(AttachReleaseError::ProofUnavailable)?
+            {
+                ReturnProof::Busy => return Err(locked()),
+                ReturnProof::Unproven => {
+                    self.attach_notice(&l, UNPROVEN.into());
+                    return Err(AttachReleaseError::ProofUnavailable(UNPROVEN.into()));
+                }
+                ReturnProof::NoSpawn | ReturnProof::Reaped => {}
+            }
+        } else if self
+            .d
+            .writer_busy(&self.id)
+            .map_err(AttachReleaseError::ProofUnavailable)?
+        {
+            return Err(locked());
         }
         self.attach.awaiting_hydrate = false;
         let notice = match self.record() {
