@@ -29,7 +29,7 @@ Each machine keeps its own daemon and state; the local TUI and CLI reach a remot
 
 ## 4. Claude Code
 
-The Claude adapter (codec, driver, fixtures in `fixtures/claude/`), the permission and questionnaire inbox, `demi mcp` (rmcp stdio MCP server) for Claude directors, the rate-limit meter, per-account capacity (default 4, `limits.per_account`), mixed-harness dispatch. Facts: [REFERENCE › Claude Code headless](REFERENCE.md#claude-code-headless-v21310); design notes in the appendix.
+The Claude adapter (codec, driver, and fixture-based codec tests), the permission and questionnaire inbox, `demi mcp` (rmcp stdio MCP server) for Claude directors, the rate-limit meter, per-account capacity (default 4, `limits.per_account`), mixed-harness dispatch. Facts: [REFERENCE › Claude Code headless](REFERENCE.md#claude-code-headless-v21310); design notes in the appendix.
 
 **First:** record the residual headless facts REFERENCE lists as unverified (elicitation, `request_user_dialog`, multi-select AskUserQuestion, auto-compaction, `rate_limit_event` warning/rejected states, `--fork-session`, `stop_task`, `initialize` hooks, leaf choice on resume, whether `now` hard-aborts unbackgroundable tools, `get_usage` stability). **Pre-authorized** on S4 terms: Haiku, low effort, subscription, disposable `/tmp` repos, scrubbed, owner checks before commit, about $0.10. Rate-limit states only if they occur naturally; never provoke one.
 
