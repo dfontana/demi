@@ -18,11 +18,23 @@ node --test --experimental-strip-types bridge/test/*.test.ts
 
 Demi-managed children use `parentId`.
 
-Cargo also runs the Node tests through `demi-it` (Node 22.19+). Select the type check with `cargo test -p demi-it --test bridge_typecheck` (also included in unfiltered workspace tests). When selected, it runs if `bridge/node_modules` is a directory or `DEMI_TS_NODE_MODULES` is set; otherwise it prints a skip notice. Strict TypeScript checks cover all bridge sources, Node tests and positive/negative call contracts. Compile-only tests live in `typecheck/contracts.ts`, outside the Node test glob. Use existing TypeScript 5.4+, Pi declarations, TypeBox and `@types/node` read-only; the runner never installs packages or uses the network:
+Cargo also runs the dependency-free Node tests through `demi-it` (Node 22.19+). Strict type checking is separate: `bridge/tsconfig.json` checks bridge sources, Node tests, and the positive/negative call contracts in `test/contracts.types.ts` (not executed by Node).
+
+Provision ignored `bridge/node_modules` with existing TypeScript 5.4+, the `@earendil-works/pi-coding-agent` package for the Pi version being checked, that Pi's TypeBox version, and `@types/node` for the supported Node version being checked (22.19 is the minimum). Use the real packages with their dependencies intact, not declaration stubs. Keep `bridge/node_modules` a directory (jj can track a symlink at that path) and link packages into it. For an existing Pi installation that keeps TypeBox nested, run from the repo root:
 
 ```sh
-# Omit the variable when dependencies are already resolvable from this checkout.
-DEMI_TS_NODE_MODULES=/path/to/existing/node_modules node bridge/typecheck/check.mjs
+pi_pkg=/absolute/path/to/node_modules/@earendil-works/pi-coding-agent
+mkdir -p bridge/node_modules/@earendil-works bridge/node_modules/@types
+ln -s "$pi_pkg" bridge/node_modules/@earendil-works/pi-coding-agent
+ln -s "$pi_pkg/node_modules/typebox" bridge/node_modules/typebox
+ln -s /absolute/path/to/node_modules/@types/node bridge/node_modules/@types/node
+ln -s /absolute/path/to/node_modules/typescript bridge/node_modules/typescript
 ```
 
-The runner generates a temporary compiler config under `DEMI_CACHE_DIR` (or the system temp directory), removes it afterwards, and emits no build artifacts. Test stubs register method-specific handlers against the generated contract, rather than casting an unrestricted call implementation to `BridgeClient`.
+Run the compiler directly from the repo root:
+
+```sh
+node bridge/node_modules/typescript/bin/tsc -p bridge
+```
+
+This emits no files, installs nothing, and uses no network. Missing dependencies are errors, not a skipped check: Node reports a missing compiler if that path is unprovisioned; with an existing compiler (e.g. `tsc -p bridge`), TypeScript reports missing types/modules. The check uses dependency declarations but does not type-check their internals (`skipLibCheck`).

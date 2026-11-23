@@ -4,11 +4,11 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerDemiExtension } from "../src/index.ts";
 import { registerDemiTools, type SchemaBuilder } from "../src/tools.ts";
 import type { AgentResult, AgentRow } from "../src/protocol.ts";
 import { fakeClient } from "./fake-client.ts";
+import { fakeToolHost, fakeTypebox, invoke, text } from "./fake-tools.ts";
 import { BridgeDisconnectedError, BridgeRpcError, createBridgeClient } from "../src/client.ts";
 
 interface RpcRecord {
@@ -35,59 +35,8 @@ interface FakeAgent {
   lastActivity?: { summary: string };
 }
 
-interface ToolResult {
-  content: { type: string; text?: string }[];
-  details: unknown;
-}
-
-type Execute = (
-  id: string,
-  params: Record<string, unknown>,
-  signal: AbortSignal | undefined,
-  onUpdate: unknown,
-  ctx: { cwd: string },
-) => Promise<ToolResult>;
-
-function fakeTypebox(): SchemaBuilder {
-  return {
-    Object: (properties: unknown) => ({ type: "object", properties }),
-    String: (options?: unknown) => ({ type: "string", ...(options as object ?? {}) }),
-    Boolean: (options?: unknown) => ({ type: "boolean", ...(options as object ?? {}) }),
-    Optional: (schema: unknown) => schema,
-    Array: (items: unknown) => ({ type: "array", items }),
-    Integer: (options?: unknown) => ({ type: "integer", ...(options as object ?? {}) }),
-    Number: (options?: unknown) => ({ type: "number", ...(options as object ?? {}) }),
-    Record: (_key: unknown, value: unknown, options?: unknown) => ({ type: "object", additionalProperties: value, ...(options as object ?? {}) }),
-    Any: (options?: unknown) => ({ type: "any", ...(options as object ?? {}) }),
-    Union: (schemas: unknown[]) => ({ anyOf: schemas }),
-    Literal: (constValue: string) => ({ const: constValue }),
-  } as unknown as SchemaBuilder;
-}
-
-function mockPi() {
-  const handlers = new Map<string, () => void>();
-  const tools = new Map<string, { execute: Execute }>();
-  const api = {
-    on(event: string, handler: () => void) {
-      handlers.set(event, handler);
-      return () => handlers.delete(event);
-    },
-    registerTool(tool: unknown) {
-      const value = tool as { name: string; execute: Execute };
-      tools.set(value.name, value);
-    },
-  } as unknown as ExtensionAPI;
-  return {
-    api,
-    tools,
-    emit(event: string) {
-      handlers.get(event)?.();
-    },
-  };
-}
-
 test("host schema failures reject extension loading instead of hiding the tools", async () => {
-  const pi = mockPi();
+  const pi = fakeToolHost();
   const typebox = fakeTypebox();
   typebox.Object = (() => {
     throw new Error("tool registration unavailable");
@@ -103,20 +52,6 @@ test("host schema failures reject extension loading instead of hiding the tools"
   );
   assert.deepEqual([...pi.tools.keys()], []);
 });
-
-function text(result: ToolResult): string {
-  return result.content.map((part) => part.text ?? "").join("\n");
-}
-
-async function invoke(
-  pi: ReturnType<typeof mockPi>,
-  name: string,
-  params: Record<string, unknown> = {},
-): Promise<ToolResult> {
-  const tool = pi.tools.get(name);
-  assert.ok(tool, `missing tool ${name}`);
-  return tool.execute("call", params, undefined, undefined, { cwd: "/repo" });
-}
 
 async function waitFor(predicate: () => boolean, message: string): Promise<void> {
   const deadline = Date.now() + 3000;
@@ -146,7 +81,7 @@ test("native agents names actual parents for siblings and a later grandchild, ev
     row("child-B", "director"), row("grandchild-A", "child-A", 2),
     row("human-root"),
   ];
-  const pi = mockPi();
+  const pi = fakeToolHost();
   const client = fakeClient({ "agents.list": () => rows });
   registerDemiTools(pi.api, client, fakeTypebox());
   const result = text(await invoke(pi, "agents"));
@@ -194,7 +129,7 @@ test("native result preserves exact text, nullable details and full selection", 
       "agents.resolve": () => row,
       "agents.result": (params) => { calls.push(params); return result; },
     });
-    const pi = mockPi();
+    const pi = fakeToolHost();
     registerDemiTools(pi.api, client, fakeTypebox());
     const actual = await invoke(pi, "result", { agent_id: row.name, ...(full === undefined ? {} : { full }) });
     assert.deepEqual(actual.content, [{ type: "text", text: expected }]);
@@ -215,7 +150,7 @@ test("native result propagates lookup and result RPC errors without formatting t
       "agents.resolve": () => { if (failLookup) throw failure; return row; },
       "agents.result": () => { resultCalls += 1; throw failure; },
     });
-    const pi = mockPi();
+    const pi = fakeToolHost();
     registerDemiTools(pi.api, client, fakeTypebox());
     await assert.rejects(invoke(pi, "result", { agent_id: row.name }), (error: unknown) => error === failure);
     assert.equal(resultCalls, failLookup ? 0 : 1);
@@ -339,9 +274,9 @@ test("native dispatch tools derive nested parents and refuse work beyond max_dep
     server.listen(socketPath, resolve);
   });
 
-  const directors = mockPi();
-  const children = mockPi();
-  const grandchildren = mockPi();
+  const directors = fakeToolHost();
+  const children = fakeToolHost();
+  const grandchildren = fakeToolHost();
   const extensionClients = await Promise.all([
     registerDemiExtension(directors.api, {
       DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
@@ -516,7 +451,7 @@ test("native wait honours abort: rejects promptly and closes its own wait connec
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
-  const pi = mockPi();
+  const pi = fakeToolHost();
   const client = await registerDemiExtension(pi.api, {
     DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
   }, () => {}, fakeTypebox());
@@ -602,7 +537,7 @@ test("native wait retries across a daemon restart within its timeout and reports
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
-  const pi = mockPi();
+  const pi = fakeToolHost();
   const client = await registerDemiExtension(pi.api, {
     DEMI_AGENT_ID: "director", DEMI_SOCKET: socketPath,
   }, () => {}, fakeTypebox());
@@ -651,7 +586,7 @@ test("native wait doubles retry backoff to its cap and clips it to the original 
       throw new BridgeDisconnectedError();
     },
   });
-  const pi = mockPi();
+  const pi = fakeToolHost();
   registerDemiTools(pi.api, client, fakeTypebox());
   const pending = invoke(pi, "wait", { timeout_ms: 6000 });
   const rejected = assert.rejects(pending, /did not come back within the wait/);
@@ -690,7 +625,7 @@ test("native remove resolves the agent, keeps or forgets its workspace and repor
         : { workspaceId: "ws", workspacePath: "/ws/demi-done", jjWorkspace: "demi-done", workspaceForgotten: false };
     },
   });
-  const pi = mockPi();
+  const pi = fakeToolHost();
   registerDemiTools(pi.api, client, fakeTypebox());
 
   const kept = await invoke(pi, "remove", { agent_id: "done" });

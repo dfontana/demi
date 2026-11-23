@@ -1,5 +1,4 @@
 //! Runs the dependency-free Pi bridge tests with Node's built-in runner.
-//! The optional strict TypeScript check lives in `tests/bridge_typecheck.rs`.
 
 mod common;
 use common::World;
