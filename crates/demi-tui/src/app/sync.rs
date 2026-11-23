@@ -588,7 +588,10 @@ impl App {
                     && self.inbox.request.as_ref() == Some(&id)
                     && revision == self.inbox.revision
                 {
-                    self.inbox.editor.clear();
+                    // Not `Editor::clear`, which also enters Insert mode: an
+                    // Esc pressed while this answer was in flight left it, and
+                    // a late reply must not undo it.
+                    self.inbox.editor.set_text("");
                     self.inbox.revision += 1;
                 }
                 // Answering the last open request returns to where the owner
@@ -947,7 +950,11 @@ impl App {
     fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
         if self.editor_agent.as_ref() == Some(id) {
             if self.editor_revision == revision {
-                self.editor.clear();
+                // Not `Editor::clear`, which also enters Insert mode: an Esc
+                // pressed while this send was in flight left it, and a late
+                // reply must not undo it. A submit from Insert mode stays in
+                // Insert mode either way.
+                self.editor.set_text("");
                 self.editor_revision += 1;
             }
         } else if let Some(draft) = self.drafts.get_mut(id)

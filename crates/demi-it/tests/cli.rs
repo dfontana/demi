@@ -591,6 +591,56 @@ fn failed_agents_read_failed_refuse_attach_and_remove_without_workspace_advice()
 }
 
 #[test]
+fn dequeue_returns_queued_owner_messages_and_keeps_the_turn_running() {
+    let w = World::sandbox();
+    // A dialog with no timeout holds the turn until we answer it.
+    let reply = "finished the original turn";
+    let ask = json!({"method": "confirm", "title": "Continue the original turn?"});
+    let task =
+        fake(json!({"tools": [{"name": "confirm", "args": {}, "ask": ask}], "reply": reply}));
+    w.ok(&["dispatch", &task]);
+    w.until("w1", "asks", |r| r["openRequests"] == 1);
+    let inbox = w.ok(&["inbox"]);
+    assert!(inbox.contains("w1  Continue the original turn?"), "{inbox}");
+    let req = inbox.split_whitespace().next().unwrap();
+    // Nothing queued yet: an empty dequeue is a quiet success.
+    assert_eq!(w.ok(&["dequeue", "w1"]), "w1: dequeued\n");
+    // A follow-up sent while the turn is mid-flight waits in the harness
+    // queue, which is what dequeue pulls back.
+    w.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
+    let out = w.ok(&["dequeue", "w1"]);
+    assert_eq!(
+        out,
+        "w1: cleared from the queue: do this next\nw1: dequeued\n"
+    );
+    // Unlike interrupt, dequeue leaves the same request open.
+    assert_eq!(w.ok(&["inbox"]), inbox);
+
+    // A second name resolves up front, and an unknown one is reported in
+    // the stop/interrupt form without failing the other agent's dequeue.
+    w.ok(&["send", "--follow-up", "w1", "and", "this"]);
+    let out = w.demi(&["dequeue", "w1", "missing"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "w1: cleared from the queue: and this\nw1: dequeued\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "missing: not dequeued: no agent named missing\ndemi: 1 of 2 agents not dequeued\n"
+    );
+
+    // The turn was never interrupted: it finishes normally, and neither
+    // pulled-back message ever runs.
+    w.ok(&["answer", req, "yes"]);
+    w.idle("w1");
+    let show = w.ok(&["show", "w1"]);
+    assert!(show.lines().any(|line| line == reply), "{show}");
+    assert!(!show.contains("do this next"), "{show}");
+    assert!(!show.contains("and this"), "{show}");
+}
+
+#[test]
 fn ls_into_a_closed_pipe_exits_quietly() {
     let w = World::sandbox();
     w.ok(&["dispatch", "hi"]);

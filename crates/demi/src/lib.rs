@@ -89,6 +89,11 @@ enum Cmd {
         #[arg(required = true, value_name = "AGENT")]
         agents: Vec<String>,
     },
+    /// Owner only: take back queued owner messages without interrupting the turn.
+    Dequeue {
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
+    },
     /// Park agents (end their processes to free memory), or kill them.
     Stop {
         #[arg(required = true, value_name = "AGENT")]

@@ -104,7 +104,10 @@ pub enum Outcome {
     Handled,
     /// Not the editor's key: offer it to the TUI keymap.
     Ignored,
-    /// `enter` / `alt+enter`: the host reads `text()`, sends, then `clear()`s.
+    /// `enter` / `alt+enter`: the host reads `text()` and sends it. `clear()`
+    /// empties the buffer and switches to Insert mode. When restoring state
+    /// asynchronously after an accepted request, use `set_text("")` to empty
+    /// the buffer without changing the mode.
     Submit(SubmitKind),
     /// `esc` in Normal mode: the host's to handle (interrupt, unfocus).
     Escape,
@@ -366,7 +369,10 @@ impl Editor {
         self.exit_select();
     }
 
-    /// After a successful submit: empty, in Insert mode.
+    /// Empties the buffer and switches to Insert mode.
+    ///
+    /// When restoring state asynchronously after an accepted request, use
+    /// `set_text("")` to empty the buffer without changing the mode.
     pub fn clear(&mut self) {
         self.set_text("");
         self.mode = Mode::Insert;

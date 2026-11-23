@@ -54,6 +54,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         } => model(c, agent, value),
         Cmd::Thinking { agent, level } => thinking(c, agent, level),
         Cmd::Interrupt { agents } => each_agent(c, agents, "interrupted", interrupt),
+        Cmd::Dequeue { agents } => each_agent(c, agents, "dequeued", dequeue),
         Cmd::Stop { agents, kill } => each_agent(c, agents, "stopped", |c, a| stop(c, a, kill)),
         Cmd::Resume { agents, all } => resume(c, agents, all),
         Cmd::Remove {
@@ -331,6 +332,14 @@ fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
         outln!("{}: cleared from the queue: {text}", a.name);
     }
     outln!("{}: interrupted", a.name);
+    Ok(())
+}
+
+fn dequeue(c: &mut Client, a: &AgentRow) -> Result<()> {
+    for text in c.dequeue(&a.id)?.cleared {
+        outln!("{}: cleared from the queue: {text}", a.name);
+    }
+    outln!("{}: dequeued", a.name);
     Ok(())
 }
 

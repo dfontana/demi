@@ -579,6 +579,136 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
     assert!(failed_answer.status.starts_with("Error: answer refused"));
 }
 
+/// STATUS's Esc-before-a-send-reply limit: an accepted send empties the draft
+/// it sent, but it must not undo what the owner did with the input while that
+/// send was in flight.
+#[test]
+fn accepted_send_clears_its_draft_without_undoing_an_earlier_esc() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("first message");
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Send { revision, text, .. }) = app.pending.take() else {
+        panic!("Enter did not queue the draft")
+    };
+    assert_eq!(text, "first message");
+
+    // Esc while the send is still in flight: the input leaves Insert mode.
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.editor.is_inserting());
+
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert!(
+        app.editor.text().is_empty(),
+        "an accepted send still clears the draft it sent"
+    );
+    assert!(
+        !app.editor.is_inserting(),
+        "the accepted reply must not restore the Insert mode Esc left"
+    );
+    let rendered = screen(&mut app, 80, 20);
+    assert!(
+        rendered.contains("NORMAL") && !rendered.contains("INSERT"),
+        "the input footer must stay in Normal mode: {rendered}"
+    );
+
+    // Typing again still works: `i` enters Insert on the emptied draft.
+    app.key(key('i'));
+    assert!(app.editor.is_inserting());
+    type_text(&mut app, "next");
+    assert_eq!(app.editor.text(), "next");
+}
+
+/// What the owner types after Enter is the next message: the earlier send's
+/// reply must neither wipe it nor send anything again.
+#[test]
+fn typing_after_enter_survives_the_accepted_reply_of_the_earlier_send() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("first message");
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Send { revision, text, .. }) = app.pending.take() else {
+        panic!("Enter did not queue the draft")
+    };
+
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key('i'));
+    type_text(&mut app, " second message");
+
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert_eq!(text, "first message", "only the queued text was sent");
+    assert_eq!(
+        app.editor.text(),
+        "first message second message",
+        "a reply must not wipe a draft edited after Enter"
+    );
+    assert!(
+        app.pending.is_none(),
+        "an accepted reply must not queue the send again"
+    );
+}
+
+/// The inbox form has the same contract as the input: an accepted answer
+/// empties the box it sent, and a late reply must not undo an Esc the owner
+/// pressed while that answer was in flight.
+#[test]
+fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
+    let mut app = app();
+    // Two requests: the accepted one is not the last, so the owner stays in
+    // the inbox the way they do until the daemon's push removes the row.
+    app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+    app.open_inbox();
+    assert!(app.inbox.editor.is_inserting());
+    type_text(&mut app, " yes");
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Respond { revision, .. }) = app.pending.take() else {
+        panic!("Enter did not queue the answer")
+    };
+
+    // Esc while the answer is in flight: Helix Insert->Normal, still in the form.
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.inbox.editor.is_inserting());
+    assert_eq!(app.focus, Focus::Inbox);
+    let badge_row = screen(&mut app, 120, 40)
+        .lines()
+        .position(|line| line.contains("NORMAL"))
+        .expect("the answer form shows its Normal badge");
+
+    app.complete(Completion::Responded {
+        id: "A".into(),
+        revision,
+        result: Ok(()),
+    });
+    assert!(
+        app.inbox.editor.text().is_empty(),
+        "an accepted answer still clears the box it sent"
+    );
+    assert!(
+        !app.inbox.editor.is_inserting(),
+        "the accepted reply must not restore the Insert mode Esc left"
+    );
+    let rendered = screen(&mut app, 120, 40);
+    let form_footer = rendered.lines().nth(badge_row).unwrap_or_default();
+    assert!(
+        form_footer.contains("NORMAL") && !form_footer.contains("INSERT"),
+        "the answer form must stay in Normal mode:\n{rendered}"
+    );
+
+    // Answering the next request still works from here.
+    app.key(key('i'));
+    assert!(app.inbox.editor.is_inserting());
+    type_text(&mut app, "y");
+    assert_eq!(app.inbox.editor.text(), "y");
+}
+
 #[test]
 fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
     let mut app = app();

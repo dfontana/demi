@@ -1,4 +1,11 @@
 //! Internal renderer coverage belongs here, not in the production API.
+//!
+//! None of `tests/unit/` is a cargo test target of its own: `src/lib.rs`
+//! includes this file with `#[cfg(test)] #[path]`, and the four files that test
+//! one module's internals — `selection.rs`, `view.rs`, `markup.rs` and
+//! `reference_definitions.rs` — are `#[path]`-included by that module instead,
+//! so their `use super::*` sees its private items. The modules declared below
+//! cover the crate as a whole.
 use ratatui::text::Line;
 
 mod acp;

@@ -869,6 +869,9 @@ async fn call(
         }
         rpc_method::AGENTS_DEQUEUE => {
             let p: IdParams = params(p)?;
+            if caller_id.is_some() {
+                return Err(refused("only the owner can dequeue queued messages"));
+            }
             let cleared = ask(d, &p.id, |reply| Cmd::Dequeue { reply }).await?;
             ok(InterruptResult { cleared })
         }

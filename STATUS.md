@@ -28,7 +28,6 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 - Delivery is at-least-once; a queued result/question can be delivered twice after restart. Queued-push consumption matches exact prompt text.
 - Attached Pi changes to model/thinking are reverted by the next headless launch; attached transcript updates and session switches are unsupported.
-- TUI Esc before a send reply can be undone when the accepted send clears the draft and restores Insert mode.
 - The attached-restart test's reported `ConnectionReset` remains unexplained; 0/70 focused loaded attempts reproduced it during the investigation.
 - Terminal probe startup discards keys for 1 s; bounded late-reply filters are not lossless raw-input parsing.
 - Live image/Mermaid display, macOS behavior and sleep/wake remain unverified.

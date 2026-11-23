@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use demi_protocol::PROTOCOL_VERSION;
+use demi_protocol::{PROTOCOL_VERSION, daemon::RpcError};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
@@ -3001,6 +3001,45 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
     let mut c = w.client();
     c.until(&director, "reported model after restart", |row| {
         row["model"] == "fake/fake-1" && row["thinking"] == "minimal"
+    });
+}
+
+#[test]
+fn dequeue_refuses_agent_callers_without_changing_the_queue() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let director = ensure_director(&mut owner);
+    // An open dialog holds the turn so the queued follow-up cannot drain.
+    let task = fake(json!({"tools": [{"name": "confirm", "args": {},
+        "ask": {"method": "confirm", "title": "Continue?"}}]}));
+    let id = owner.spawn(&w.path("work"), &task);
+    owner.until(&id, "open dialog", |row| row["openRequests"] == 1);
+    owner.ok(
+        "agents.send",
+        json!({"id": id, "text": "owner follow-up", "mode": "follow_up"}),
+    );
+    let row = owner.until(&id, "queued owner follow-up", |row| {
+        row["queued"][0]["text"] == "owner follow-up"
+    });
+    for caller in [&director, &id] {
+        let error = w
+            .agent_client(caller)
+            .request("agents.dequeue", json!({"id": id}))
+            .expect_err("agent-attributed dequeue must be refused");
+        assert_eq!(error["code"], RpcError::REFUSED, "{error}");
+        assert_eq!(
+            error["message"],
+            "only the owner can dequeue queued messages"
+        );
+        let after = owner.row(&id);
+        assert_eq!(after["queued"], row["queued"]);
+        assert_eq!(after["openRequests"], 1);
+    }
+    let cleared = owner.ok("agents.dequeue", json!({"id": id}));
+    assert_eq!(cleared["cleared"], json!(["owner follow-up"]));
+    owner.until(&id, "owner cleared the queue", |row| {
+        row.get("queued").is_none()
     });
 }
 

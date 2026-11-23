@@ -18,7 +18,7 @@ node --test --experimental-strip-types bridge/test/*.test.ts
 
 Demi-managed children use `parentId`.
 
-Cargo also runs the Node tests through `demi-it` (Node 22.19+), and the type check below when `bridge/node_modules` exists or `DEMI_TS_NODE_MODULES` is set. Strict TypeScript checks cover all bridge sources, Node tests and positive/negative call contracts. Compile-only tests live in `typecheck/contracts.ts`, outside the Node test glob. Use existing TypeScript 5.4+, Pi declarations, TypeBox and `@types/node` read-only; the runner never installs packages or uses the network:
+Cargo also runs the Node tests through `demi-it` (Node 22.19+). Select the type check with `cargo test -p demi-it --test bridge_typecheck` (also included in unfiltered workspace tests). When selected, it runs if `bridge/node_modules` is a directory or `DEMI_TS_NODE_MODULES` is set; otherwise it prints a skip notice. Strict TypeScript checks cover all bridge sources, Node tests and positive/negative call contracts. Compile-only tests live in `typecheck/contracts.ts`, outside the Node test glob. Use existing TypeScript 5.4+, Pi declarations, TypeBox and `@types/node` read-only; the runner never installs packages or uses the network:
 
 ```sh
 # Omit the variable when dependencies are already resolvable from this checkout.
