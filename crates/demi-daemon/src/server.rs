@@ -17,12 +17,10 @@ use demi_protocol::daemon::{
     RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
-use demi_protocol::delivery::{
-    DeliveriesClaim, DeliveryAckParams, ResultParams, WaitParams, WaitResult,
-};
+use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
 use demi_protocol::history::{RemoveParams, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
-use demi_protocol::interaction::RequestsAckParams;
+
 use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
 use demi_protocol::review::{
@@ -62,17 +60,14 @@ async fn reply(out: &mpsc::Sender<Out>, id: Option<Value>, result: RpcResult) {
 
 fn ack_bridge(
     live_bridge: bool,
-    pending: &mut Vec<crate::delivery::BridgeBatch>,
-    ack: crate::delivery::BridgeAck<'_>,
-    (plural, singular): (&str, &str),
+    pending: &mut HashMap<String, crate::delivery::BridgeBatch>,
+    token: &str,
 ) -> RpcResult {
     if !live_bridge {
-        return Err(refused(format!(
-            "only a live bridge may acknowledge {plural}"
-        )));
+        return Err(refused("only a live bridge may acknowledge claims"));
     }
-    if !crate::delivery::acknowledge_bridge_batch(pending, ack) {
-        return Err(refused(format!("unknown {singular} batch")));
+    if !crate::delivery::acknowledge_bridge_batch(pending, token) {
+        return Err(refused("unknown, stale or foreign bridge claim token"));
     }
     Ok(json!({}))
 }
@@ -179,20 +174,23 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut tasks = Vec::new();
     let mut registration = None;
     let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<crate::delivery::BridgeBatch>();
-    let mut bridge_acks = Vec::<crate::delivery::BridgeBatch>::new();
+    // Original typed reservations, scoped to this connection's claim tokens.
+    let mut bridge_acks = HashMap::<String, crate::delivery::BridgeBatch>::new();
     loop {
         // read_until is cancellation-safe but preserves partial bytes in buf.
         tokio::select! {
             read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
             Some(batch) = bridge_rx.recv() => {
-                let push = match &batch {
-                    crate::delivery::BridgeBatch::Deliveries { deliveries, .. } =>
-                        json!({"jsonrpc":"2.0", "method":notification::DELIVERIES_CLAIM, "params": DeliveriesClaim { deliveries: deliveries.clone() }}),
-                    crate::delivery::BridgeBatch::Requests { requests, .. } =>
-                        json!({"jsonrpc":"2.0", "method":notification::REQUESTS_CLAIM, "params": demi_protocol::interaction::RequestsClaim { requests: requests.clone() }}),
+                let token = loop {
+                    let candidate = crate::util::ulid();
+                    if !bridge_acks.contains_key(&candidate) {
+                        break candidate;
+                    }
                 };
+                let claim = batch.claim(token.clone());
+                let push = json!({"jsonrpc":"2.0", "method":notification::BRIDGE_CLAIM, "params":claim});
+                bridge_acks.insert(token, batch);
                 if out.send(push.to_string().into()).await.is_err() { break }
-                bridge_acks.push(batch);
                 continue;
             }
         }
@@ -288,26 +286,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
                 }
             }
-            rpc_method::DELIVERIES_ACK => {
-                let result = params::<DeliveryAckParams>(req.params).and_then(|p| {
-                    ack_bridge(
-                        registration.is_some(),
-                        &mut bridge_acks,
-                        crate::delivery::BridgeAck::Deliveries(&p.ids),
-                        ("deliveries", "delivery"),
-                    )
-                });
-                reply(&out, id, result).await;
-            }
-            rpc_method::REQUESTS_ACK => {
-                let result = params::<RequestsAckParams>(req.params).and_then(|p| {
-                    ack_bridge(
-                        registration.is_some(),
-                        &mut bridge_acks,
-                        crate::delivery::BridgeAck::Requests(&p.ids),
-                        ("requests", "request"),
-                    )
-                });
+            rpc_method::BRIDGE_ACK => {
+                let result = params::<BridgeAckParams>(req.params)
+                    .and_then(|p| ack_bridge(registration.is_some(), &mut bridge_acks, &p.token));
                 reply(&out, id, result).await;
             }
             rpc_method::AGENTS_WAIT => {
@@ -328,6 +309,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                 text: response(
                                     id,
                                     ok(WaitResult {
+                                        rendered_results: demi_protocol::envelope::format_results(
+                                            &claim.deliveries,
+                                        ),
                                         deliveries: claim.deliveries.clone(),
                                         owner_message: claim.owner_message,
                                     }),
@@ -468,9 +452,7 @@ async fn forward(
             Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
             // Bridge claims go only to the target agent's bridge, never to
             // ordinary event subscribers.
-            Notification::Lagged
-            | Notification::DeliveriesClaim(_)
-            | Notification::RequestsClaim(_) => false,
+            Notification::Lagged | Notification::BridgeClaim(_) => false,
         };
         if forward && !send(&n) {
             return;

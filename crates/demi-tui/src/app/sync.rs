@@ -231,9 +231,7 @@ impl App {
                 }
             }
             // Bridge-only pushes; the TUI never subscribes to them.
-            Notification::Lagged
-            | Notification::DeliveriesClaim(_)
-            | Notification::RequestsClaim(_) => {}
+            Notification::Lagged | Notification::BridgeClaim(_) => {}
         }
     }
 

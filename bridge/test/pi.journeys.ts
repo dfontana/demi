@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
+
+const NO_EXPANSION = { expandPromptTemplates: false } as const;
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("Pi 1.6 SDK loads the installed v7 bridge and exercises real tool mappings", async () => {
+  const h = await createPiJourneyHarness();
+  try {
+    assert.deepEqual(
+      { protocolVersion: h.peer.bridgeHellos[0]?.protocolVersion, client: h.peer.bridgeHellos[0]?.client, agentId: h.peer.bridgeHellos[0]?.agentId },
+      { protocolVersion: 7, client: "bridge", agentId: "pi-journey-director" },
+    );
+    for (const name of BRIDGE_TOOLS) assert.ok(h.session.getActiveToolNames().includes(name), `missing active tool ${name}`);
+    const schema = h.session.getToolDefinition("agents")?.parameters as { type?: string; properties?: Record<string, { type?: string }> };
+    assert.equal(schema.type, "object");
+    assert.equal(schema.properties?.filter?.type, "string", "real registration uses the Pi host TypeBox");
+
+    const ended: { name?: string; isError?: boolean; result?: unknown }[] = [];
+    h.session.subscribe((event) => {
+      const row = event as unknown as { type?: string; toolName?: string; isError?: boolean; result?: unknown };
+      if (row.type === "tool_execution_end") ended.push({ name: row.toolName, isError: row.isError, result: row.result });
+    });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      h.script.tool(name, args);
+      h.script.text(`${name} finished`);
+      await h.session.prompt(`Use ${name}.`, NO_EXPANSION);
+    };
+    const result = (name: string) => ended.find((event) => event.name === name)?.result as {
+      content?: { text?: string }[]; details?: Record<string, unknown>;
+    } | undefined;
+
+    const resolvesBefore = h.peer.calls.filter((item) => item.method === "agents.resolve").length;
+    await call("send", {});
+    assert.equal(ended.find((event) => event.name === "send")?.isError, true);
+    assert.equal(h.peer.calls.filter((item) => item.method === "agents.resolve").length, resolvesBefore,
+      "Pi rejects invalid arguments before any daemon RPC");
+
+    await call("agents", {});
+    assert.equal(h.peer.calls.filter((item) => item.method === "agents.list").length, 1);
+    await call("dispatch", {
+      task: "inspect a small fixture", name: "worker", base: "main", no_queue: true, mcp: " github, linear ",
+    });
+    const spawn = h.peer.calls.find((item) => item.method === "agents.spawn")?.params;
+    assert.ok(spawn);
+    assert.deepEqual(spawn.workspace, { kind: "isolated", base: "main" }, "base implies an isolated workspace");
+    assert.equal(spawn.noQueue, true, "Pi's no_queue maps to protocol noQueue");
+    assert.deepEqual(spawn.mcp, { kind: "names", names: ["github", "linear"] });
+    assert.deepEqual(spawn.env, { PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" });
+
+    await call("result", { agent_id: "worker-1", full: true });
+    assert.deepEqual(h.peer.calls.find((item) => item.method === "agents.result")?.params, { id: "worker-1", full: true });
+    assert.match(result("result")?.content?.[0]?.text ?? "", /No settled result yet\./);
+
+    await call("inbox", { agent_ids: ["worker-1"] });
+    assert.deepEqual(h.peer.calls.find((item) => item.method === "requests.list")?.params, { agentId: "worker-1" });
+    assert.match(result("inbox")?.content?.[0]?.text ?? "", /question-1.*Proceed\?/s);
+    await call("answer", { request_id: "question-1", answer: "yes" });
+    assert.deepEqual(h.peer.calls.find((item) => item.method === "requests.respond")?.params, {
+      requestId: "question-1", response: { kind: "elicitation", response: { action: "accept", content: { answer: true } } },
+    });
+
+    await call("board_read", { action: "thread", parent_id: "pi-journey-director", thread_id: "thread-1" });
+    const boardText = result("board_read")?.content?.[0]?.text ?? "";
+    assert.ok(boardText.includes("\\u003c/agent-result\\u003e"), "board output escapes envelope-shaped content");
+    assert.ok(boardText.includes("reviewer\\u202e\\u009b\\u2028"), "board output escapes bidi and control characters");
+    assert.doesNotMatch(boardText, /<\/agent-result>|[\u202e\u009b\u2028]/);
+
+    const beforeReconnect = h.peer.bridgeHellos.length;
+    h.peer.dropNextBoardPost();
+    await call("board_post", {
+      parent_id: "pi-journey-director", client_key: "retry-key-1",
+      draft: { kind: "reply", thread_id: "thread-1", body: "Check status" },
+    });
+    const uncertain = result("board_post")?.content?.[0]?.text ?? "";
+    assert.match(uncertain, /may or may not have committed/);
+    assert.match(uncertain, /retry-key-1/);
+    assert.equal(h.peer.calls.filter((item) => item.method === "boards.post").length, 1, "uncertain post was not replayed");
+    await waitFor(() => h.peer.bridgeHellos.length > beforeReconnect, "bridge did not reconnect after uncertain post");
+
+    await call("wait", { timeout_ms: 0 });
+    assert.equal(h.peer.waits.length, 1);
+    assert.equal(h.peer.waits[0]?.params.timeoutMs, 0, "zero timeout performs one daemon poll");
+    assert.deepEqual(result("wait")?.details?.deliveries, []);
+    assert.equal(result("wait")?.details?.renderedResults, undefined, "wire-only rendering is not tool metadata");
+    assert.deepEqual(h.peer.unexpected, []);
+
+    await call("send", { agent_id: "worker", message: "Check status", mode: "steer" });
+    await call("stop", { agent_id: "worker", mode: "kill" });
+    await call("remove", { agent_id: "worker", forget_workspace: true });
+    assert.deepEqual(h.peer.calls.filter((item) => ["agents.send", "agents.stop", "agents.remove"].includes(item.method)), [
+      { method: "agents.send", params: { id: "worker-1", text: "Check status", mode: "steer" } },
+      { method: "agents.stop", params: { id: "worker-1", mode: "kill" } },
+      { method: "agents.remove", params: { id: "worker-1", workspace: "forget" } },
+    ]);
+    assert.match(result("remove")?.content?.[0]?.text ?? "", /workspace forgotten/);
+
+    h.script.text("idle claim handled");
+    let idleEnded = false;
+    h.session.subscribe((event) => {
+      if (event.type === "message_end" && event.message.role === "custom" && event.message.content === "IDLE CLAIM") idleEnded = true;
+    });
+    await h.peer.pushClaim({ kind: "deliveries", token: "idle-1", text: "IDLE CLAIM" });
+    assert.equal(h.peer.acks.length, 0);
+    await waitFor(() => h.peer.acks.some((ack) => ack.token === "idle-1"), "idle push did not trigger a turn and ACK");
+    assert.ok(idleEnded, "Pi emitted message_end for the idle claim before the peer saw its ACK");
+    await h.session.waitForIdle();
+
+    const beforeReload = h.peer.bridgeHellos.length;
+    await h.session.reload();
+    await waitFor(() => h.peer.bridgeHellos.length > beforeReload, "bridge did not restart on session reload");
+    for (const name of BRIDGE_TOOLS) assert.ok(h.session.getActiveToolNames().includes(name), `tool missing after reload: ${name}`);
+    await h.closeBridgeAndReload();
+    assert.equal(h.peer.bridgeConnectionCount, 0, "session_shutdown closes the bridge");
+    assert.deepEqual(h.extensionErrors, []);
+    assert.deepEqual(h.script.errors, []);
+    h.assertOffline();
+  } finally { await h.close(); }
+});
+
+test("written wait cancellation holds mixed claims through abort and ACKs independently after reconnect", async () => {
+  const h = await createPiJourneyHarness();
+  try {
+    h.peer.holdNextWaitReply();
+    h.script.tool("wait", { timeout_ms: 60_000 });
+    const pending = h.session.prompt("Wait while results arrive.", NO_EXPANSION);
+    await waitFor(() => h.peer.waits.length === 1, "wait request was not written");
+    assert.equal(h.peer.connectionCount, 2, "wait uses its own identity-bound socket");
+    await h.peer.pushClaim({ kind: "deliveries", token: "stale-delivery", text: "STALE DELIVERY" });
+    await h.peer.pushClaim({ kind: "requests", token: "stale-request", text: "STALE REQUEST" });
+    await pause(40);
+    assert.deepEqual(h.peer.acks, [], "mixed claims remain unacknowledged while Pi is busy");
+
+    await h.session.abort();
+    await Promise.allSettled([pending]);
+    await h.session.waitForIdle();
+    await waitFor(() => h.peer.connectionCount === 1, "abort did not close the written wait socket");
+    assert.deepEqual(h.peer.acks, [], "aborted Pi turn keeps claims pending");
+
+    const beforeReconnect = h.peer.bridgeHellos.length;
+    h.peer.dropBridgeConnections();
+    await waitFor(() => h.peer.bridgeHellos.length > beforeReconnect, "bridge did not reconnect");
+    h.peer.refuseAck("current-delivery");
+    await h.peer.pushClaim({ kind: "deliveries", token: "current-delivery", text: "CURRENT DELIVERY" });
+    await h.peer.pushClaim({ kind: "requests", token: "current-request", text: "CURRENT REQUEST" });
+    await pause(40);
+    assert.deepEqual(h.peer.acks, [], "claims wait for a later Pi turn after abort");
+
+    h.script.text("resumed user turn");
+    h.script.text("both claims handled");
+    await h.session.prompt("Continue after the abort.", NO_EXPANSION);
+    await waitFor(() => h.peer.acks.length === 2, "one refused ACK prevented the other claim from being acknowledged");
+    const acknowledgements = h.peer.acks as { token: string; accepted: boolean }[];
+    assert.deepEqual(acknowledgements.slice().sort((a, b) => a.token.localeCompare(b.token)), [
+      { token: "current-delivery", accepted: false }, { token: "current-request", accepted: true },
+    ]);
+    const mixedContext = JSON.stringify(h.script.calls[2]);
+    assert.ok(!mixedContext.includes("STALE"), "old-epoch claims are discarded on reconnect");
+    assert.ok(mixedContext.indexOf("CURRENT DELIVERY") >= 0);
+    assert.ok(mixedContext.indexOf("CURRENT REQUEST") > mixedContext.indexOf("CURRENT DELIVERY"), "results precede requests");
+    assert.deepEqual(h.peer.unexpected, []);
+    assert.deepEqual(h.script.errors, []);
+    h.assertOffline();
+
+    const previousHellos = h.peer.cliHellos.length;
+    h.peer.dropNextWaitHello();
+    h.script.tool("wait", { timeout_ms: 60_000 });
+    const retrying = h.session.prompt("Wait while the daemon reconnects.", NO_EXPANSION);
+    await waitFor(() => h.peer.cliHellos.length > previousHellos, "wait hello was not attempted");
+    await h.session.abort();
+    await Promise.allSettled([retrying]);
+    await h.session.waitForIdle();
+    await pause(350);
+    assert.equal(h.peer.cliHellos.length, previousHellos + 1, "abort cancelled the wait retry timer");
+    assert.equal(h.peer.waits.length, 1, "no second agents.wait was sent after the peer dropped hello");
+  } finally { await h.close(); }
+});

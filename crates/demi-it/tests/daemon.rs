@@ -2206,6 +2206,22 @@ fn an_interrupted_turn_resumes_only_on_request_with_the_resume_message() {
 }
 
 #[test]
+fn wait_returns_typed_deliveries_and_the_rust_rendered_envelopes() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let worker = c.spawn(&w.path("work"), &fake(json!({"reply":"rendered result"})));
+    c.idle(&worker);
+
+    let result = c.ok("agents.wait", json!({"ids":[worker], "timeoutMs":0}));
+    let deliveries: Vec<demi_protocol::delivery::Delivery> =
+        serde_json::from_value(result["deliveries"].clone()).unwrap();
+    let expected = demi_protocol::envelope::format_results(&deliveries);
+    assert_eq!(result["renderedResults"], expected);
+    assert!(expected.contains("rendered result"));
+}
+
+#[test]
 fn shutdown_works_before_and_after_hello() {
     for greeted in [false, true] {
         let mut w = World::new();
@@ -2241,15 +2257,14 @@ fn one_daemon_per_user_and_hello_comes_first() {
             .unwrap_err()["code"],
         2
     );
-    // An M1 (protocol 3) client gets the version-mismatch error, whose
-    // message the client prints with its "different version" hint.
-    let m1 = c
-        .request("hello", json!({"client": "cli", "protocolVersion": 3}))
+    // Protocol 6 clients are refused exactly; no legacy wire compatibility.
+    let old = c
+        .request("hello", json!({"client": "cli", "protocolVersion": 6}))
         .unwrap_err();
-    assert_eq!(m1["code"], 2);
+    assert_eq!(old["code"], 2);
     assert_eq!(
-        m1["message"],
-        format!("protocol 3 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
+        old["message"],
+        format!("protocol 6 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
     );
     assert_eq!(
         c.request(
@@ -2297,15 +2312,24 @@ fn one_daemon_per_user_and_hello_comes_first() {
     assert_eq!(c.request("nope", json!({})).unwrap_err()["code"], -32601);
     assert_eq!(
         c.ok("agents.wait", json!({"timeoutMs":0})),
-        json!({"deliveries":[]})
+        json!({"deliveries":[], "renderedResults":""})
     );
     assert_eq!(
         c.request("agents.result", json!({})).unwrap_err()["code"],
         -32602
     );
+    for legacy in ["deliveries.ack", "requests.ack"] {
+        assert_eq!(
+            c.request(legacy, json!({"ids":[]})).unwrap_err()["code"],
+            -32601,
+            "legacy method {legacy} is not served"
+        );
+    }
     assert_eq!(
-        c.request("deliveries.ack", json!({"ids":[]})).unwrap_err()["code"],
-        1
+        c.request("bridge.ack", json!({"token":"foreign"}))
+            .unwrap_err()["code"],
+        1,
+        "a non-bridge client cannot accept bridge claims"
     );
     for method in [
         "agents.commands",
@@ -3274,7 +3298,10 @@ fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
         json!({"id": director, "text": "owner: stop and look at this", "mode": "steer"}),
     );
     let (result, elapsed) = waiter.join().unwrap();
-    assert_eq!(result, json!({"deliveries": [], "ownerMessage": true}));
+    assert_eq!(
+        result,
+        json!({"deliveries": [], "renderedResults": "", "ownerMessage": true})
+    );
     assert!(
         sent.elapsed() < Duration::from_secs(8) && elapsed < Duration::from_secs(10),
         "returned after {elapsed:?}"
@@ -3297,7 +3324,7 @@ fn wait_returns_early_when_the_owner_steers_the_waiting_agent() {
     let mut from_director = w.agent_client(&director);
     let started = Instant::now();
     let result = from_director.ok("agents.wait", json!({"timeoutMs": 1000}));
-    assert_eq!(result, json!({"deliveries": []}));
+    assert_eq!(result, json!({"deliveries": [], "renderedResults": ""}));
     assert!(started.elapsed() >= Duration::from_millis(900));
 }
 

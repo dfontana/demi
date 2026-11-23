@@ -1,4 +1,5 @@
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type as TypeBox } from "typebox";
 import type {
   AgentRow,
   AgentResult,
@@ -12,24 +13,16 @@ import type {
   RemoveWorkspace,
 } from "./protocol.ts";
 import { MAX_WAIT_MS, RESULT_TEXT_CAP, method } from "./protocol.ts";
-import { BridgeDisconnectedError, type BridgeClient } from "./client.ts";
-import { formatResults } from "./delivery.ts";
+import { type BridgeClient } from "./client.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
+import { describe } from "./util.ts";
+import { waitForResults } from "./wait.ts";
 import { registerBoardTools } from "./boards.ts";
 
-const WAIT_RETRY_INITIAL_MS = 250;
-const WAIT_RETRY_MAX_MS = 2_000;
 
-export type SchemaBuilder = typeof import("typebox").Type;
-type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
-
-/** Register Demi's model-callable tools. The builder is Pi's host TypeBox. */
-export function registerDemiTools(
-  pi: ToolRegistrar,
-  client: BridgeClient,
-  TypeBox: SchemaBuilder,
-): void {
+/** Register Demi's model-callable tools using Pi's host TypeBox and registrar. */
+export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void {
   pi.registerTool({
     name: "dispatch",
     label: "Dispatch",
@@ -56,7 +49,7 @@ export function registerDemiTools(
         TypeBox.String({ description: "MCP server names as a comma-separated list, or `inherit` / `none`" }),
       ),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const workspace = parseWorkspace(params.workspace, params.base);
       const mcp = parseMcpSelection(params.mcp);
       // Collect provider state now, while the parent's Pi extensions are live;
@@ -75,12 +68,21 @@ export function registerDemiTools(
         noQueue: params.no_queue,
         mcp,
       };
-      const spawned = await client.call(method.AGENTS_SPAWN, spec);
-      const detail = await client.call(method.AGENTS_GET, { id: spawned.id });
-      return {
-        content: [{ type: "text", text: formatAgentRow(detail.row) }],
-        details: { id: spawned.id, name: spawned.name, row: detail.row },
-      };
+      const spawned = await client.callWith(method.AGENTS_SPAWN, spec, { signal });
+      try {
+        const detail = await client.callWith(method.AGENTS_GET, { id: spawned.id }, { signal });
+        return {
+          content: [{ type: "text", text: formatAgentRow(detail.row) }],
+          details: { id: spawned.id, name: spawned.name, row: detail.row },
+        };
+      } catch (error) {
+        // The spawn receipt is known success. Do not report it as a failed
+        // dispatch just because the best-effort row lookup failed.
+        return {
+          content: [{ type: "text", text: `${spawned.name}: dispatched (id ${spawned.id}); row unavailable: ${describe(error)}` }],
+          details: { id: spawned.id, name: spawned.name },
+        };
+      }
     },
   });
 
@@ -101,14 +103,14 @@ export function registerDemiTools(
         ]),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const agent = await resolveAgent(client, params.agent_id);
+    async execute(_toolCallId, params, signal) {
+      const agent = await resolveAgent(client, params.agent_id, signal);
       const mode: SendMode = params.mode ?? "auto";
-      const disposition = await client.call(method.AGENTS_SEND, {
+      const disposition = await client.callWith(method.AGENTS_SEND, {
         id: agent.id,
         text: params.message,
         mode,
-      });
+      }, { signal });
       return {
         content: [{ type: "text", text: `${agent.name}: ${disposition}` }],
         details: { agentId: agent.id, disposition },
@@ -125,8 +127,8 @@ export function registerDemiTools(
     parameters: TypeBox.Object({
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
     }),
-    async execute(_toolCallId, params) {
-      const rows = await client.call(method.AGENTS_LIST);
+    async execute(_toolCallId, params, signal) {
+      const rows = await client.callWith(method.AGENTS_LIST, {}, { signal });
       const filter = params.filter?.trim().toLowerCase();
       const selected = filter
         ? rows.filter((row) =>
@@ -151,12 +153,13 @@ export function registerDemiTools(
     }),
     async execute(_toolCallId, params, signal) {
       signal?.throwIfAborted();
-      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id)).id));
+      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id, signal)).id));
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
-      const result = await waitAcrossRestarts(client, ids, params.timeout_ms, signal);
-      return { content: [{ type: "text", text: formatWait(result) }], details: result };
+      const result = await waitForResults(client, ids, params.timeout_ms, signal);
+      const { renderedResults: _renderedResults, ...details } = result;
+      return { content: [{ type: "text", text: formatWait(result) }], details };
     },
   });
 
@@ -168,9 +171,9 @@ export function registerDemiTools(
       agent_id: TypeBox.String(),
       full: TypeBox.Optional(TypeBox.Boolean()),
     }),
-    async execute(_toolCallId, params) {
-      const agent = await resolveAgent(client, params.agent_id);
-      const result = await client.call(method.AGENTS_RESULT, { id: agent.id, full: params.full ?? false });
+    async execute(_toolCallId, params, signal) {
+      const agent = await resolveAgent(client, params.agent_id, signal);
+      const result = await client.callWith(method.AGENTS_RESULT, { id: agent.id, full: params.full ?? false }, { signal });
       return { content: [{ type: "text", text: formatResult(result) }], details: result };
     },
   });
@@ -187,14 +190,14 @@ export function registerDemiTools(
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String({ description: "Optional agent names or ids within your subtree" }))),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       const requests: InteractionRequest[] = [];
       if (params.agent_ids === undefined) {
-        requests.push(...await client.call(method.REQUESTS_LIST));
+        requests.push(...await client.callWith(method.REQUESTS_LIST, {}, { signal }));
       } else {
-        const agents = await Promise.all(params.agent_ids.map((id) => resolveAgent(client, id)));
+        const agents = await Promise.all(params.agent_ids.map((id) => resolveAgent(client, id, signal)));
         for (const agent of agents) {
-          requests.push(...await client.call(method.REQUESTS_LIST, { agentId: agent.id }));
+          requests.push(...await client.callWith(method.REQUESTS_LIST, { agentId: agent.id }, { signal }));
         }
       }
       const unique = [...new Map(requests.map((request) => [request.id, request])).values()];
@@ -236,12 +239,12 @@ export function registerDemiTools(
         }),
       ),
     }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<{
+    async execute(_toolCallId, params, signal): Promise<AgentToolResult<{
       requestId: string;
       answered: boolean;
       response?: InteractionResponse;
     }>> {
-      const open = await client.call(method.REQUESTS_LIST);
+      const open = await client.callWith(method.REQUESTS_LIST, {}, { signal });
       const request = open.find((r) => r.id === params.request_id);
       if (!request) {
         return {
@@ -250,10 +253,10 @@ export function registerDemiTools(
         };
       }
       const response = answerResponse(request, params);
-      await client.call(method.REQUESTS_RESPOND, {
+      await client.callWith(method.REQUESTS_RESPOND, {
         requestId: params.request_id,
         response,
-      });
+      }, { signal });
       return {
         content: [{ type: "text", text: `Request ${params.request_id}: answered.` }],
         details: { requestId: params.request_id, answered: true, response },
@@ -273,20 +276,32 @@ export function registerDemiTools(
         TypeBox.Union([TypeBox.Literal("park"), TypeBox.Literal("kill")]),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const agent = await resolveAgent(client, params.agent_id);
+    async execute(_toolCallId, params, signal) {
+      const agent = await resolveAgent(client, params.agent_id, signal);
       const mode = params.mode ?? "park";
-      await client.call(method.AGENTS_STOP, { id: agent.id, mode });
-      const detail = await client.call(method.AGENTS_GET, { id: agent.id });
-      const text = `${detail.row.name}: ${lifecycle(detail.row.lifecycle)}`;
-      return {
-        content: [{ type: "text", text }],
-        details: { agentId: detail.row.id, mode, lifecycle: detail.row.lifecycle },
-      };
+      await client.callWith(method.AGENTS_STOP, { id: agent.id, mode }, { signal });
+      try {
+        const detail = await client.callWith(method.AGENTS_GET, { id: agent.id }, { signal });
+        const text = `${detail.row.name}: ${lifecycle(detail.row.lifecycle)}`;
+        return {
+          content: [{ type: "text", text }],
+          details: { agentId: detail.row.id, mode, lifecycle: detail.row.lifecycle },
+        };
+      } catch {
+        // A successful stop receipt is authoritative. The lookup is only for
+        // richer display and cannot turn the known mutation into a failure.
+        const stopped = mode === "kill"
+          ? { state: "stopped", reason: "user" } as AgentRow["lifecycle"]
+          : { state: "parked" } as AgentRow["lifecycle"];
+        return {
+          content: [{ type: "text", text: `${agent.name}: ${lifecycle(stopped)}` }],
+          details: { agentId: agent.id, mode, lifecycle: stopped },
+        };
+      }
     },
   });
 
-  registerBoardTools(pi, client, TypeBox);
+  registerBoardTools(pi, client);
 
   pi.registerTool({
     name: "remove",
@@ -300,10 +315,10 @@ export function registerDemiTools(
         TypeBox.Boolean({ description: "Also forget the agent's workspace and delete its directory" }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const agent = await resolveAgent(client, params.agent_id);
+    async execute(_toolCallId, params, signal) {
+      const agent = await resolveAgent(client, params.agent_id, signal);
       const workspace: RemoveWorkspace = params.forget_workspace ? "forget" : "keep";
-      const removed = await client.call(method.AGENTS_REMOVE, { id: agent.id, workspace });
+      const removed = await client.callWith(method.AGENTS_REMOVE, { id: agent.id, workspace }, { signal });
       return {
         content: [{ type: "text", text: formatRemoval(agent.name, removed) }],
         details: { agentId: agent.id, name: agent.name, ...removed },
@@ -331,51 +346,6 @@ function formatRemoval(name: string, removed: RemoveResult): string {
  * any unwritten claim with the connection, so asking again within the
  * original deadline claims nothing twice. Refusals and aborts are not retried.
  */
-async function waitAcrossRestarts(
-  client: BridgeClient,
-  ids: string[] | undefined,
-  timeoutMs: number | undefined,
-  signal: AbortSignal | undefined,
-): Promise<WaitResult> {
-  const deadline = Date.now() + (timeoutMs ?? MAX_WAIT_MS);
-  let backoff = WAIT_RETRY_INITIAL_MS;
-  let first = true;
-  for (;;) {
-    const remaining = Math.max(0, deadline - Date.now());
-    const wanted = first ? timeoutMs : remaining;
-    first = false;
-    try {
-      return await client.callIsolated(method.AGENTS_WAIT, {
-        ...(ids === undefined ? {} : { ids }),
-        ...(wanted === undefined ? {} : { timeoutMs: wanted }),
-      }, signal);
-    } catch (error) {
-      if (!(error instanceof BridgeDisconnectedError)) throw error;
-      const left = deadline - Date.now();
-      if (left <= 0) {
-        throw new Error(`${error.message}; the Demi daemon did not come back within the wait`);
-      }
-      await sleep(Math.min(backoff, left), signal);
-      backoff = Math.min(WAIT_RETRY_MAX_MS, backoff * 2);
-    }
-  }
-}
-
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal?.throwIfAborted();
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal!.reason instanceof Error ? signal!.reason : new Error("aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function formatResult(result: AgentResult | null): string {
   if (!result) return "No settled result yet.";
   const header = `${result.name} · turn ${result.turn} · ${result.status}${result.truncated ? " · truncated; use result full" : ""}`;
@@ -389,7 +359,7 @@ export function formatWait(result: WaitResult): string {
   if (result.ownerMessage) {
     parts.push("The owner sent you a message; it arrives as soon as this call returns. Respond to it, then call wait again if you still need to.");
   }
-  if (result.deliveries.length) parts.push(formatResults(result.deliveries));
+  if (result.renderedResults) parts.push(result.renderedResults);
   else if (!result.ownerMessage) parts.push("Nothing settled yet.");
   return parts.join("\n\n");
 }
@@ -401,8 +371,8 @@ function formatRequestsForTool(requests: InteractionRequest[]): string {
 }
 
 /** The daemon's name-or-id-prefix resolution (DESIGN §5). */
-function resolveAgent(client: BridgeClient, value: string): Promise<AgentRow> {
-  return client.call(method.AGENTS_RESOLVE, { agent: value });
+function resolveAgent(client: BridgeClient, value: string, signal?: AbortSignal, deadline?: number): Promise<AgentRow> {
+  return client.callWith(method.AGENTS_RESOLVE, { agent: value }, { signal, deadline });
 }
 
 function parseMcpSelection(value?: string): McpSel | undefined {

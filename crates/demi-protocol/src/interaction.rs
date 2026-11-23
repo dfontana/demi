@@ -42,20 +42,6 @@ pub struct RoutedRequest {
     pub agent_name: String,
 }
 
-/// `requests.claim`: routed questions for an attached parent's bridge.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestsClaim {
-    pub requests: Vec<RoutedRequest>,
-}
-
-/// `requests.ack`: requests handed to Pi in one accepted custom message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestsAckParams {
-    pub ids: Vec<RequestId>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "response", rename_all = "snake_case")]
 pub enum InteractionResponse {

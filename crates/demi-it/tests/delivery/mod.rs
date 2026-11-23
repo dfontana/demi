@@ -79,12 +79,16 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
     let settled = c.ok("agents.wait", json!({"ids":[id],"timeoutMs":0}));
     assert_eq!(settled["deliveries"].as_array().unwrap().len(), 1);
     assert_eq!(settled["deliveries"][0]["parentId"], Value::Null);
-    assert!(
-        c.ok("agents.wait", json!({"ids":[id],"timeoutMs":0}))["deliveries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    let deliveries: Vec<demi_protocol::delivery::Delivery> =
+        serde_json::from_value(settled["deliveries"].clone()).unwrap();
+    assert_eq!(
+        settled["renderedResults"].as_str().unwrap(),
+        demi_protocol::envelope::format_results(&deliveries),
+        "wait rendering is byte-identical to the Rust envelope formatter"
     );
+    let empty_wait = c.ok("agents.wait", json!({"ids":[id],"timeoutMs":0}));
+    assert!(empty_wait["deliveries"].as_array().unwrap().is_empty());
+    assert_eq!(empty_wait["renderedResults"].as_str(), Some(""));
     assert!(
         c.request("agents.wait", json!({"timeoutMs":120001}))
             .is_err()
@@ -201,9 +205,9 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     );
 }
 
-/// Runs the actual bridge `wait` tool under Node against this daemon, aborts
-/// it, and keeps that bridge process (and its shared connection) alive while
-/// a covered worker settles afterwards.
+/// Runs the dependency-free real bridge wait operation under Node against
+/// this daemon, aborts it, and keeps its client process alive while a covered
+/// worker settles afterwards.
 #[test]
 fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     let mut w = World::new();
@@ -211,39 +215,8 @@ fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     let mut c = w.client();
     let parent = seeded_director(&mut c);
     c.idle(&parent);
-    let bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/src");
-    let script = w.path("abort-wait.mts");
-    fs::write(
-        &script,
-        format!(
-            r#"import {{ createBridgeClient }} from {client};
-import {{ registerDemiTools }} from {tools};
-const [socketPath, agentId] = process.argv.slice(2);
-const tools = new Map();
-const builder = new Proxy({{}}, {{ get: () => () => ({{}}) }});
-const client = createBridgeClient({{ socketPath, agentId }});
-registerDemiTools({{ registerTool: (tool) => tools.set(tool.name, tool) }}, client, builder);
-// Keep the shared bridge connection live for the whole run.
-await client.call("agents.list");
-const controller = new AbortController();
-const pending = tools.get("wait").execute("call", {{ timeout_ms: 60000 }}, controller.signal, undefined, {{ cwd: "/" }});
-await new Promise((resolve) => setTimeout(resolve, 300));
-const started = Date.now();
-controller.abort();
-let outcome = "pending";
-await Promise.race([
-  pending.then(() => {{ outcome = "resolved"; }}, () => {{ outcome = "rejected"; }}),
-  new Promise((resolve) => setTimeout(resolve, 2000)),
-]);
-console.log(JSON.stringify({{ outcome, ms: Date.now() - started }}));
-process.stdin.resume();
-process.stdin.on("end", () => {{ client.stop(); process.exit(0); }});
-"#,
-            client = json!(bridge.join("client.ts").to_str().unwrap()),
-            tools = json!(bridge.join("tools.ts").to_str().unwrap()),
-        ),
-    )
-    .unwrap();
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/test/wait-operation.ts");
     let mut node = w.cmd("node");
     node.args(["--experimental-strip-types", "--no-warnings"])
         .arg(&script)

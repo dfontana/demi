@@ -71,8 +71,7 @@ methods! {
     EVENTS_SUBSCRIBE: "events.subscribe", SubscribeParams => Empty;
     REQUESTS_LIST: "requests.list", RequestsListParams => Vec<InteractionRequest>;
     REQUESTS_RESPOND: "requests.respond", RespondParams => Empty;
-    REQUESTS_ACK: "requests.ack", RequestsAckParams => Empty;
-    DELIVERIES_ACK: "deliveries.ack", DeliveryAckParams => Empty;
+    BRIDGE_ACK: "bridge.ack", BridgeAckParams => Empty;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
     REVIEW_LIST: "review.list", Empty => Vec<ReviewSummary>;
     REVIEW_GET: "review.get", ReviewGetParams => ReviewDetail;

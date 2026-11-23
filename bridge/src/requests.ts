@@ -1,34 +1,5 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { BridgeClient } from "./client.ts";
-import { registerAckedPush } from "./acked-push.ts";
-import { method, notification, type InteractionRequest, type InteractionResponse, type RoutedRequest } from "./protocol.ts";
-import { escape, isRecord } from "./util.ts";
-
-/** Acknowledge the request claim only after Pi consumes its matching message. */
-export function registerRequestPush(pi: ExtensionAPI, client: BridgeClient): void {
-  registerAckedPush(
-    pi,
-    client,
-    notification.REQUESTS_CLAIM,
-    "demi-requests",
-    ({ params }) => ({
-      ids: params.requests.map((routed) => routed.request.id),
-      content: formatRequests(params.requests),
-    }),
-    (ids) => client.call(method.REQUESTS_ACK, { ids }),
-  );
-}
-
-/** Same text as `demi_protocol::envelope::format_requests` (golden fixture).
- * Only attributes are escaped; the JSON body is verbatim (like result text),
- * except that a literal closing tag is written `<\/agent-request`, which is
- * the same JSON. */
-export function formatRequests(requests: RoutedRequest[]): string {
-  return requests.map((r) => {
-    const body = JSON.stringify(r.request.body, null, 2).replaceAll("</agent-request", "<\\/agent-request");
-    return `<agent-request id="${escape(r.request.id)}" agent="${escape(r.agentName)}">\n${body}\n${answerHint(r.request)}\n</agent-request>`;
-  }).join("\n");
-}
+import type { InteractionRequest, InteractionResponse } from "./protocol.ts";
+import { isRecord } from "./util.ts";
 
 /** One line telling the model how to call the native `answer` tool. */
 export function answerHint(request: InteractionRequest): string {

@@ -133,19 +133,10 @@
         "$ref": "#/$defs/Empty"
       }
     },
-    "requests.ack": {
-      "constant": "REQUESTS_ACK",
+    "bridge.ack": {
+      "constant": "BRIDGE_ACK",
       "params": {
-        "$ref": "#/$defs/RequestsAckParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "deliveries.ack": {
-      "constant": "DELIVERIES_ACK",
-      "params": {
-        "$ref": "#/$defs/DeliveryAckParams"
+        "$ref": "#/$defs/BridgeAckParams"
       },
       "result": {
         "$ref": "#/$defs/Empty"
@@ -197,32 +188,15 @@
           ]
         },
         {
-          "description": "Results for the bridge's own agent (M2-05), pushed only on a\nconnection whose `hello` was `bridge` with that `agentId`. The bridge\ninjects them into its Pi session, then calls `deliveries.ack`.",
+          "description": "A typed delivery or request reservation for the bridge's own agent,\npushed only to its live identity-bound bridge connection.",
           "type": "object",
           "properties": {
             "method": {
               "type": "string",
-              "const": "deliveries.claim"
+              "const": "bridge.claim"
             },
             "params": {
-              "$ref": "#/$defs/DeliveriesClaim"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ]
-        },
-        {
-          "description": "Open descendant requests for an attached parent's bridge (M2-07).\nThe bridge acknowledges only after Pi processes the custom message.",
-          "type": "object",
-          "properties": {
-            "method": {
-              "type": "string",
-              "const": "requests.claim"
-            },
-            "params": {
-              "$ref": "#/$defs/RequestsClaim"
+              "$ref": "#/$defs/BridgeClaim"
             }
           },
           "required": [
@@ -2748,162 +2722,32 @@
         "id"
       ]
     },
-    "DeliveriesClaim": {
-      "description": "Params of the `deliveries.claim` push, in turn order.",
+    "BridgeClaim": {
+      "description": "The one bridge notification envelope. `text` is rendered by Rust from the\ntyped reservation and `token` is scoped to the live bridge connection.",
       "type": "object",
       "properties": {
-        "deliveries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Delivery"
-          }
-        }
-      },
-      "required": [
-        "deliveries"
-      ]
-    },
-    "Delivery": {
-      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/DeliveryId"
+        "kind": {
+          "$ref": "#/$defs/BridgeClaimKind"
         },
-        "workerId": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "workerName": {
+        "token": {
           "type": "string"
-        },
-        "parentId": {
-          "description": "The worker's parent; null for a human-dispatched worker.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "turn": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "status": {
-          "$ref": "#/$defs/TurnStatus"
         },
         "text": {
-          "description": "Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has\nthe rest.",
           "type": "string"
-        },
-        "truncated": {
-          "type": "boolean"
-        },
-        "error": {
-          "description": "The harness's error message for an `error` or `rate_limited` turn.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "usage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UsageSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "ownerPrompt": {
-          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "settledAt": {
-          "$ref": "#/$defs/Timestamp"
         }
       },
       "required": [
-        "id",
-        "workerId",
-        "workerName",
-        "turn",
-        "status",
-        "text",
-        "truncated",
-        "settledAt"
+        "kind",
+        "token",
+        "text"
       ]
     },
-    "DeliveryId": {
-      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
-      "type": "string"
-    },
-    "TurnStatus": {
-      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
-      "oneOf": [
-        {
-          "description": "The turn ended normally.",
-          "type": "string",
-          "const": "done"
-        },
-        {
-          "description": "The turn ended with a harness or provider error.",
-          "type": "string",
-          "const": "error"
-        },
-        {
-          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
-          "type": "string",
-          "const": "aborted"
-        },
-        {
-          "description": "The agent stopped rate-limited (M2-13).",
-          "type": "string",
-          "const": "rate_limited"
-        },
-        {
-          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
-          "type": "string",
-          "const": "interrupted"
-        }
-      ]
-    },
-    "RequestsClaim": {
-      "description": "`requests.claim`: routed questions for an attached parent's bridge.",
-      "type": "object",
-      "properties": {
-        "requests": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RoutedRequest"
-          }
-        }
-      },
-      "required": [
+    "BridgeClaimKind": {
+      "description": "The kind of typed reservation sent in a bridge claim.",
+      "type": "string",
+      "enum": [
+        "deliveries",
         "requests"
-      ]
-    },
-    "RoutedRequest": {
-      "description": "An open request offered to the agent's parent. The owner's inbox continues\nto read the underlying `InteractionRequest` rows independently.",
-      "type": "object",
-      "properties": {
-        "request": {
-          "$ref": "#/$defs/InteractionRequest"
-        },
-        "agentName": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "request",
-        "agentName"
       ]
     },
     "Hello": {
@@ -3490,6 +3334,36 @@
         "settledAt"
       ]
     },
+    "TurnStatus": {
+      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
+      "oneOf": [
+        {
+          "description": "The turn ended normally.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "The turn ended with a harness or provider error.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
+          "type": "string",
+          "const": "aborted"
+        },
+        {
+          "description": "The agent stopped rate-limited (M2-13).",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
+          "type": "string",
+          "const": "interrupted"
+        }
+      ]
+    },
     "SessionRef": {
       "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
       "oneOf": [
@@ -3590,14 +3464,101 @@
             "$ref": "#/$defs/Delivery"
           }
         },
+        "renderedResults": {
+          "description": "The results rendered as `<agent-result>` envelopes by demi-protocol.",
+          "type": "string"
+        },
         "ownerMessage": {
           "description": "The wait returned early because the owner's message is queued for the\ncaller; it arrives when this call returns. Respond, then wait again.",
           "type": "boolean"
         }
       },
       "required": [
-        "deliveries"
+        "deliveries",
+        "renderedResults"
       ]
+    },
+    "Delivery": {
+      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/DeliveryId"
+        },
+        "workerId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workerName": {
+          "type": "string"
+        },
+        "parentId": {
+          "description": "The worker's parent; null for a human-dispatched worker.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has\nthe rest.",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ownerPrompt": {
+          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "workerId",
+        "workerName",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "DeliveryId": {
+      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
+      "type": "string"
     },
     "StopParams": {
       "type": "object",
@@ -4042,34 +4003,16 @@
         }
       }
     },
-    "RequestsAckParams": {
-      "description": "`requests.ack`: requests handed to Pi in one accepted custom message.",
+    "BridgeAckParams": {
+      "description": "`bridge.ack`: accept exactly one claim held by this connection.",
       "type": "object",
       "properties": {
-        "ids": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RequestId"
-          }
+        "token": {
+          "type": "string"
         }
       },
       "required": [
-        "ids"
-      ]
-    },
-    "DeliveryAckParams": {
-      "description": "`deliveries.ack`: the bridge handed these deliveries to Pi; demid marks\nthem delivered (M2-05).",
-      "type": "object",
-      "properties": {
-        "ids": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/DeliveryId"
-          }
-        }
-      },
-      "required": [
-        "ids"
+        "token"
       ]
     },
     "BoardThreadsParams": {

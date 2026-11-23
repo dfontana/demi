@@ -1,55 +1,49 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import type { BoardDraft, BoardTopic } from "./protocol.ts";
 import { method } from "./protocol.ts";
-import { BridgeDisconnectedError, type BridgeClient } from "./client.ts";
-import type { SchemaBuilder } from "./tools.ts";
-
-type ToolRegistrar = Pick<ExtensionAPI, "registerTool">;
+import { BridgeUncertainError, type BridgeClient } from "./client.ts";
 
 /** Register the pull-only Agent tools for the project message board. */
-export function registerBoardTools(
-  pi: ToolRegistrar,
-  client: BridgeClient,
-  TypeBox: SchemaBuilder,
-): void {
+export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void {
   pi.registerTool({
     name: "board_read",
     label: "Board read",
     description:
       "Read a parent-scoped board's thread list or one thread on demand. This is pull-only: it does not notify agents, send messages, or start turns. Use the parent AgentId from agents; a lead uses its own ID.",
-    parameters: TypeBox.Object({
-      action: TypeBox.Union([TypeBox.Literal("threads"), TypeBox.Literal("thread")]),
-      parent_id: TypeBox.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
-      thread_id: TypeBox.Optional(
-        TypeBox.String({ description: "Canonical ThreadId returned by board_read" }),
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("threads"), Type.Literal("thread")]),
+      parent_id: Type.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
+      thread_id: Type.Optional(
+        Type.String({ description: "Canonical ThreadId returned by board_read" }),
       ),
-      after: TypeBox.Optional(
-        TypeBox.String({ description: "Opaque next-page cursor returned by the previous read" }),
+      after: Type.Optional(
+        Type.String({ description: "Opaque next-page cursor returned by the previous read" }),
       ),
-      limit: TypeBox.Optional(
-        TypeBox.Integer({ minimum: 1, maximum: 50, description: "Page size (1–50; default 20)" }),
+      limit: Type.Optional(
+        Type.Integer({ minimum: 1, maximum: 50, description: "Page size (1–50; default 20)" }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       const page = {
         ...(params.after === undefined ? {} : { after: params.after }),
         ...(params.limit === undefined ? {} : { limit: params.limit }),
       };
       if (params.action === "threads") {
-        const result = await client.call(method.BOARDS_THREADS, {
+        const result = await client.callWith(method.BOARDS_THREADS, {
           parentId: params.parent_id,
           ...page,
-        });
+        }, { signal });
         return boardResult("threads", result);
       }
 
       const threadId = required(params.thread_id, "thread_id is required for the thread action");
-      const result = await client.call(method.BOARDS_THREAD, {
+      const result = await client.callWith(method.BOARDS_THREAD, {
         parentId: params.parent_id,
         threadId,
         ...page,
-      });
+      }, { signal });
       return boardResult("thread", result);
     },
   });
@@ -58,38 +52,38 @@ export function registerBoardTools(
     name: "board_post",
     label: "Board post",
     description:
-      "Start a flat Contract, Question, or Handoff thread, or add a flat reply. Posts are durable informational board data only: they do not message, notify, wake, or steer an agent. Use the parent AgentId and teammate AgentIds from agents; the daemon checks membership. If a post is uncertain, reuse the reported client_key with the exact same post.",
-    parameters: TypeBox.Object({
-      parent_id: TypeBox.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
-      client_key: TypeBox.Optional(
-        TypeBox.String({
+      "Start a flat Contract, Question, or Handoff thread, or add a flat reply. Posts are durable informational data only: they do not message, notify, wake, or steer agents. Use the parent AgentId and teammate AgentIds from agents; the daemon checks membership. If a post is uncertain, reuse the reported client_key with the exact same post.",
+    parameters: Type.Object({
+      parent_id: Type.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
+      client_key: Type.Optional(
+        Type.String({
           minLength: 1,
           maxLength: 80,
           pattern: "^[A-Za-z0-9_-]+$",
           description: "Optional idempotency key; reuse it only for an exact retry of this post",
         }),
       ),
-      draft: TypeBox.Union([
-        TypeBox.Object({
-          kind: TypeBox.Literal("root"),
-          topic: TypeBox.Union([
-            TypeBox.Literal("contract"),
-            TypeBox.Literal("question"),
-            TypeBox.Literal("handoff"),
+      draft: Type.Union([
+        Type.Object({
+          kind: Type.Literal("root"),
+          topic: Type.Union([
+            Type.Literal("contract"),
+            Type.Literal("question"),
+            Type.Literal("handoff"),
           ]),
-          title: TypeBox.String({ minLength: 1, maxLength: 160 }),
-          body: TypeBox.String({ minLength: 1, maxLength: 4096 }),
-          mention_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String(), { maxItems: 8 })),
+          title: Type.String({ minLength: 1, maxLength: 160 }),
+          body: Type.String({ minLength: 1, maxLength: 4096 }),
+          mention_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
         }),
-        TypeBox.Object({
-          kind: TypeBox.Literal("reply"),
-          thread_id: TypeBox.String({ description: "Canonical ThreadId returned by board_read" }),
-          body: TypeBox.String({ minLength: 1, maxLength: 4096 }),
-          mention_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String(), { maxItems: 8 })),
+        Type.Object({
+          kind: Type.Literal("reply"),
+          thread_id: Type.String({ description: "Canonical ThreadId returned by board_read" }),
+          body: Type.String({ minLength: 1, maxLength: 4096 }),
+          mention_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
         }),
       ]),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       const clientKey = params.client_key ?? randomUUID().replaceAll("-", "");
       const draft: BoardDraft = params.draft.kind === "root"
         ? {
@@ -106,16 +100,16 @@ export function registerBoardTools(
             mentionIds: params.draft.mention_ids ?? [],
           };
       try {
-        const receipt = await client.call(method.BOARDS_POST, {
+        const receipt = await client.callWith(method.BOARDS_POST, {
           parentId: params.parent_id,
           clientKey,
           draft,
-        });
+        }, { signal });
         return boardResult("post", { clientKey, receipt });
       } catch (error) {
-        if (!(error instanceof BridgeDisconnectedError)) throw error;
+        if (!(error instanceof BridgeUncertainError)) throw error;
         const message =
-          `No reply was received; the post may or may not have committed. ` +
+          `No reply was received after the post was written; it may or may not have committed. ` +
           `Retry the exact same post with client_key ${clientKey}. The bridge did not replay it.`;
         return {
           content: [{ type: "text", text: message }],

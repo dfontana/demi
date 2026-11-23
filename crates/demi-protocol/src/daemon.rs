@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentRow;
-use crate::delivery::DeliveriesClaim;
+use crate::delivery::BridgeClaim;
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::ids::{AgentId, Cursor, RequestId};
-use crate::interaction::{InteractionRequest, InteractionResponse, RequestsClaim};
+use crate::interaction::{InteractionRequest, InteractionResponse};
 use crate::meta::Origin;
 
 pub mod method;
@@ -185,13 +185,9 @@ notifications! {
     /// The subscriber fell too far behind and this subscription ended:
     /// subscribe again `since` the last cursor seen.
     LAGGED: "lagged" => Lagged,
-    /// Results for the bridge's own agent (M2-05), pushed only on a
-    /// connection whose `hello` was `bridge` with that `agentId`. The bridge
-    /// injects them into its Pi session, then calls `deliveries.ack`.
-    DELIVERIES_CLAIM: "deliveries.claim" => DeliveriesClaim(DeliveriesClaim),
-    /// Open descendant requests for an attached parent's bridge (M2-07).
-    /// The bridge acknowledges only after Pi processes the custom message.
-    REQUESTS_CLAIM: "requests.claim" => RequestsClaim(RequestsClaim),
+    /// A typed delivery or request reservation for the bridge's own agent,
+    /// pushed only to its live identity-bound bridge connection.
+    BRIDGE_CLAIM: "bridge.claim" => BridgeClaim(BridgeClaim),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

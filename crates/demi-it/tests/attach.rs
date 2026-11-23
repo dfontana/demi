@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
-use common::{BIN, Client, World, wait};
+use common::{BIN, Client, World, sql, wait};
 
 impl World {
     fn new() -> Self {
@@ -854,25 +854,30 @@ fn delivery_bridge(w: &World, id: &str) -> Client {
     );
     c
 }
-fn delivery_claim(c: &mut Client) -> Value {
+fn bridge_claim(c: &mut Client, kind: &str) -> Value {
     loop {
-        let value = c.note().expect("delivery claim");
-        if value["method"] == "deliveries.claim" {
-            return value["params"]["deliveries"].clone();
+        let value = c.note().expect("bridge claim");
+        if value["method"] == "bridge.claim" && value["params"]["kind"] == kind {
+            let claim = value["params"].clone();
+            assert!(
+                claim["token"]
+                    .as_str()
+                    .is_some_and(|token| !token.is_empty())
+            );
+            assert!(claim["text"].is_string());
+            return claim;
         }
     }
+}
+fn delivery_claim(c: &mut Client) -> Value {
+    bridge_claim(c, "deliveries")
 }
 fn request_claim(c: &mut Client) -> Value {
-    loop {
-        let value = c.note().expect("request claim");
-        if value["method"] == "requests.claim" {
-            return value["params"]["requests"].clone();
-        }
-    }
+    bridge_claim(c, "requests")
 }
-fn assert_ack_refused(c: &mut Client, method: &str, params: Value, message: &str) {
+fn assert_ack_refused(c: &mut Client, token: &str, message: &str) {
     let error = c
-        .request(method, params)
+        .request("bridge.ack", json!({"token":token}))
         .expect_err("ack should be refused");
     assert_eq!(error["code"], 1);
     assert_eq!(error["message"], message);
@@ -916,58 +921,86 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         json!({}),
     );
     c.begin(&parent, false);
-    let batch = delivery_claim(&mut bridge);
-    assert_eq!(batch[0]["workerId"], child);
+    let first = delivery_claim(&mut bridge);
+    assert_eq!(first["kind"], "deliveries");
+    let row = sql(
+        &w,
+        &format!("SELECT id,parent_id,payload FROM deliveries WHERE worker_id='{child}'"),
+    )[0]
+    .clone();
+    let result: demi_protocol::delivery::AgentResult =
+        serde_json::from_str(row[2].as_str().unwrap()).unwrap();
+    let typed = demi_protocol::delivery::Delivery {
+        id: row[0].as_str().unwrap().into(),
+        worker_id: result.id,
+        worker_name: result.name,
+        parent_id: row[1].as_str().map(Into::into),
+        turn: result.turn,
+        status: result.status,
+        text: result.text,
+        truncated: result.truncated,
+        error: result.error,
+        usage: result.usage,
+        owner_prompt: result.owner_prompt,
+        settled_at: result.settled_at,
+    };
+    assert_eq!(
+        first["text"],
+        demi_protocol::envelope::format_results(&[typed]),
+        "bridge result bytes come from the shared Rust envelope renderer"
+    );
     assert!(
         !c.messages(&parent).contains("<agent-result"),
         "daemon must not write an attached session"
     );
     assert_ack_refused(
         &mut c,
-        "deliveries.ack",
-        json!({"ids":[batch[0]["id"]]}),
-        "only a live bridge may acknowledge deliveries",
+        first["token"].as_str().unwrap(),
+        "only a live bridge may acknowledge claims",
     );
+    let mut foreign = delivery_bridge(&w, &parent);
+    assert_ack_refused(
+        &mut foreign,
+        first["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
+    );
+    drop(foreign);
     drop(bridge);
     let mut bridge = delivery_bridge(&w, &parent);
-    assert_eq!(
-        delivery_claim(&mut bridge),
-        batch,
-        "disconnect before ack must reoffer"
+    let second = delivery_claim(&mut bridge);
+    assert_eq!(second["text"], first["text"], "disconnect reoffers payload");
+    assert_ne!(
+        second["token"], first["token"],
+        "reoffer gets a fresh token"
     );
+    assert_ack_refused(
+        &mut bridge,
+        first["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
+    );
+    drop(bridge);
+
     w.restart();
     c = w.client();
     let mut bridge = delivery_bridge(&w, &parent);
+    let third = delivery_claim(&mut bridge);
     assert_eq!(
-        delivery_claim(&mut bridge),
-        batch,
-        "daemon restart must not lose in-flight push"
+        third["text"], first["text"],
+        "daemon restart reoffers claim"
     );
-    let delivery_id = batch[0]["id"].clone();
+    assert_ne!(third["token"], second["token"]);
+    assert_ne!(third["token"], first["token"]);
     assert_ack_refused(
         &mut bridge,
-        "deliveries.ack",
-        json!({"ids":[]}),
-        "unknown delivery batch",
+        second["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
     );
+    let token = third["token"].as_str().unwrap().to_owned();
+    bridge.ok("bridge.ack", json!({"token":token}));
     assert_ack_refused(
         &mut bridge,
-        "deliveries.ack",
-        json!({"ids":[delivery_id, "extra"]}),
-        "unknown delivery batch",
-    );
-    assert_ack_refused(
-        &mut bridge,
-        "requests.ack",
-        json!({"ids":[delivery_id.clone()]}),
-        "unknown request batch",
-    );
-    bridge.ok("deliveries.ack", json!({"ids":[delivery_id.clone()]}));
-    assert_ack_refused(
-        &mut bridge,
-        "deliveries.ack",
-        json!({"ids":[delivery_id]}),
-        "unknown delivery batch",
+        &token,
+        "unknown, stale or foreign bridge claim token",
     );
     std::thread::sleep(Duration::from_millis(200));
     assert!(
@@ -1001,66 +1034,67 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
     let worker = bridge.spawn(&w.path("work"), &task);
     assert!(wait(|| c.row(&worker)["status"] == "waiting_input"));
 
-    let batch = request_claim(&mut bridge);
-    assert_eq!(batch.as_array().unwrap().len(), 1);
-    assert_eq!(batch[0]["request"]["agentId"], worker);
-    assert_eq!(batch[0]["agentName"], "w1");
+    let first = request_claim(&mut bridge);
+    assert_eq!(first["kind"], "requests");
+    let request = sql(
+        &w,
+        &format!("SELECT payload FROM requests WHERE agent_id='{worker}'"),
+    )[0][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request: demi_protocol::interaction::InteractionRequest =
+        serde_json::from_str(&request).unwrap();
+    assert_eq!(
+        first["text"],
+        demi_protocol::envelope::format_requests(&[demi_protocol::interaction::RoutedRequest {
+            request,
+            agent_name: "w1".into(),
+        }]),
+        "bridge request bytes come from the shared Rust envelope renderer"
+    );
     assert_eq!(
         c.ok("requests.list", json!({})).as_array().unwrap().len(),
         1,
         "the owner's inbox remains open while the parent receives its copy"
     );
-    let request_id = batch[0]["request"]["id"].clone();
     assert_ack_refused(
         &mut c,
-        "requests.ack",
-        json!({"ids":[request_id]}),
-        "only a live bridge may acknowledge requests",
+        first["token"].as_str().unwrap(),
+        "only a live bridge may acknowledge claims",
     );
     drop(bridge);
 
     let mut bridge = delivery_bridge(&w, &parent);
-    assert_eq!(
-        request_claim(&mut bridge),
-        batch,
-        "disconnect reoffers the pending request"
+    let second = request_claim(&mut bridge);
+    assert_eq!(second["text"], first["text"]);
+    assert_ne!(second["token"], first["token"]);
+    assert_ack_refused(
+        &mut bridge,
+        first["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
     );
     drop(bridge);
 
     // Pending bridge claims are memory-reserved only. A daemon restart must
-    // reoffer the same still-open request until the bridge acknowledges it.
+    // reoffer the same still-open request with another connection token.
     w.restart();
     let mut bridge = delivery_bridge(&w, &parent);
-    assert_eq!(
-        request_claim(&mut bridge),
-        batch,
-        "daemon restart reoffers the pending request"
-    );
-    let request_id = batch[0]["request"]["id"].clone();
+    let third = request_claim(&mut bridge);
+    assert_eq!(third["text"], first["text"]);
+    assert_ne!(third["token"], second["token"]);
+    assert_ne!(third["token"], first["token"]);
     assert_ack_refused(
         &mut bridge,
-        "requests.ack",
-        json!({"ids":[]}),
-        "unknown request batch",
+        second["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
     );
+    let token = third["token"].as_str().unwrap().to_owned();
+    bridge.ok("bridge.ack", json!({"token":token}));
     assert_ack_refused(
         &mut bridge,
-        "requests.ack",
-        json!({"ids":[request_id.clone(), "extra"]}),
-        "unknown request batch",
-    );
-    assert_ack_refused(
-        &mut bridge,
-        "deliveries.ack",
-        json!({"ids":[request_id.clone()]}),
-        "unknown delivery batch",
-    );
-    bridge.ok("requests.ack", json!({"ids":[request_id.clone()]}));
-    assert_ack_refused(
-        &mut bridge,
-        "requests.ack",
-        json!({"ids":[request_id]}),
-        "unknown request batch",
+        &token,
+        "unknown, stale or foreign bridge claim token",
     );
     std::thread::sleep(Duration::from_millis(200));
     drop(bridge);
@@ -1084,6 +1118,118 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
     );
     w.finish(&parent);
     c.completed(&parent);
+}
+
+#[test]
+fn partial_bridge_acceptance_keeps_other_kind_pending_for_lease_release() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
+    c.idle(&parent);
+    let mut bridge = delivery_bridge(&w, &parent);
+    c.begin(&parent, false);
+
+    let result_worker = bridge.spawn_worker_env(
+        &w.path("work"),
+        "fake:{\"reply\":\"partial result\"}",
+        json!({}),
+    );
+    let request_task = format!(
+        "fake:{}",
+        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Partial","options":["yes","no"]}}],"reply":"thanks"})
+    );
+    let request_worker = bridge.spawn_worker_env(&w.path("work"), &request_task, json!({}));
+    c.idle(&result_worker);
+    assert!(wait(|| c.row(&request_worker)["status"] == "waiting_input"));
+
+    let mut claims = Vec::new();
+    while claims.len() < 2 {
+        let notification = bridge.note().expect("both claim kinds");
+        if notification["method"] == "bridge.claim" {
+            claims.push(notification["params"].clone());
+        }
+    }
+    let delivery = claims
+        .iter()
+        .find(|claim| claim["kind"] == "deliveries")
+        .unwrap();
+    let request = claims
+        .iter()
+        .find(|claim| claim["kind"] == "requests")
+        .unwrap();
+    assert_ne!(delivery["token"], request["token"]);
+
+    let delivery_token = delivery["token"].as_str().unwrap().to_owned();
+    let request_token = request["token"].as_str().unwrap().to_owned();
+    let request_text = request["text"].as_str().unwrap().to_owned();
+    bridge.ok("bridge.ack", json!({"token":delivery_token}));
+    assert!(wait(|| {
+        sql(
+            &w,
+            &format!("SELECT state FROM deliveries WHERE worker_id='{result_worker}'"),
+        )[0][0]
+            == "delivered"
+    }));
+    assert_eq!(
+        sql(
+            &w,
+            &format!(
+                "SELECT state FROM request_routes WHERE request_id IN (SELECT id FROM requests WHERE agent_id='{request_worker}')"
+            ),
+        )[0][0],
+        "pending",
+        "accepting deliveries must not commit the independent request claim"
+    );
+    assert_ack_refused(
+        &mut bridge,
+        &delivery_token,
+        "unknown, stale or foreign bridge claim token",
+    );
+    drop(bridge);
+
+    let mut bridge = delivery_bridge(&w, &parent);
+    let reoffered = request_claim(&mut bridge);
+    assert_eq!(reoffered["text"], request_text);
+    assert_ne!(reoffered["token"], request_token);
+    bridge
+        .r
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(
+        bridge.note().is_none(),
+        "the accepted delivery must not reappear"
+    );
+    assert_ack_refused(
+        &mut bridge,
+        &request_token,
+        "unknown, stale or foreign bridge claim token",
+    );
+    drop(bridge);
+
+    // The unaccepted request is still pending when attach ends; it must take
+    // the normal headless path while the independently accepted result stays
+    // committed, with no stale bridge token surviving the lease.
+    w.finish(&parent);
+    c.completed(&parent);
+    assert!(wait(|| c.messages(&parent).contains("<agent-request")));
+    assert!(!c.messages(&parent).contains("<agent-result"));
+    assert!(wait(|| {
+        sql(
+            &w,
+            &format!(
+                "SELECT state FROM request_routes WHERE request_id IN (SELECT id FROM requests WHERE agent_id='{request_worker}')"
+            ),
+        )[0][0]
+            == "delivered"
+    }));
+    let mut stale = delivery_bridge(&w, &parent);
+    assert_ack_refused(
+        &mut stale,
+        reoffered["token"].as_str().unwrap(),
+        "unknown, stale or foreign bridge claim token",
+    );
 }
 
 const PI: &str = r#"

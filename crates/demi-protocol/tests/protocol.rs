@@ -144,6 +144,43 @@ fn legacy_lifecycle_hello_spawn_and_delivery_shapes_still_decode() {
 }
 
 #[test]
+fn v7_bridge_claims_are_one_typed_notification_and_wait_rendering_is_required() {
+    use demi_protocol::daemon::Notification;
+    use demi_protocol::delivery::{BridgeAckParams, BridgeClaim, BridgeClaimKind, WaitResult};
+
+    let notification: Notification = round_trip(json!({
+        "method":"bridge.claim",
+        "params":{"kind":"requests", "token":"opaque-token", "text":"<agent-request>…"}
+    }));
+    assert_eq!(
+        notification,
+        Notification::BridgeClaim(BridgeClaim {
+            kind: BridgeClaimKind::Requests,
+            token: "opaque-token".into(),
+            text: "<agent-request>…".into(),
+        })
+    );
+    let ack: BridgeAckParams = round_trip(json!({"token":"opaque-token"}));
+    assert_eq!(ack.token, "opaque-token");
+    assert!(
+        serde_json::from_value::<Notification>(json!({
+            "method":"deliveries.claim", "params":{"deliveries":[]}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Notification>(json!({
+            "method":"requests.claim", "params":{"requests":[]}
+        }))
+        .is_err()
+    );
+
+    let wait: WaitResult = round_trip(json!({"deliveries":[], "renderedResults":""}));
+    assert_eq!(wait.rendered_results, "");
+    assert!(serde_json::from_value::<WaitResult>(json!({"deliveries":[]})).is_err());
+}
+
+#[test]
 fn m1_send_without_origin_still_decodes() {
     use demi_protocol::daemon::{SendMode, SendParams};
     // M1's shape: no origin means the human.

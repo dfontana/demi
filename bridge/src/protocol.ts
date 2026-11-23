@@ -2,7 +2,7 @@
 // module. Do not edit; regenerate with
 // `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.
 
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 /** Wait default and ceiling, in milliseconds. */
 export const MAX_WAIT_MS = 120000;
 /** Result display cap, in UTF-8 bytes (not characters). */
@@ -16,16 +16,10 @@ export type Notification =
    */
   | { method: "lagged" }
   /**
-   * Results for the bridge's own agent (M2-05), pushed only on a
-   * connection whose `hello` was `bridge` with that `agentId`. The bridge
-   * injects them into its Pi session, then calls `deliveries.ack`.
+   * A typed delivery or request reservation for the bridge's own agent,
+   * pushed only to its live identity-bound bridge connection.
    */
-  | { method: "deliveries.claim"; params: DeliveriesClaim }
-  /**
-   * Open descendant requests for an attached parent's bridge (M2-07).
-   * The bridge acknowledges only after Pi processes the custom message.
-   */
-  | { method: "requests.claim"; params: RequestsClaim };
+  | { method: "bridge.claim"; params: BridgeClaim };
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
 export type AgentId = string;
@@ -1225,74 +1219,20 @@ export interface IdParams {
   id: AgentId;
 }
 
-/** Params of the `deliveries.claim` push, in turn order. */
-export interface DeliveriesClaim {
-  deliveries: Delivery[];
-}
-
 /**
- * One settled worker turn on its way to the worker's parent (a `deliveries`
- * row). Rendered to the parent as
- * `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
- * plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
- * then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
- * Delivery is at least once: a parent can see the same `id` and `turn` twice.
+ * The one bridge notification envelope. `text` is rendered by Rust from the
+ * typed reservation and `token` is scoped to the live bridge connection.
  */
-export interface Delivery {
-  id: DeliveryId;
-  workerId: AgentId;
-  workerName: string;
-  /** The worker's parent; null for a human-dispatched worker. */
-  parentId?: AgentId | null;
-  turn: number;
-  status: TurnStatus;
-  /**
-   * Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has
-   * the rest.
-   */
+export interface BridgeClaim {
+  kind: BridgeClaimKind;
+  token: string;
   text: string;
-  truncated: boolean;
-  /** The harness's error message for an `error` or `rate_limited` turn. */
-  error?: string | null;
-  usage?: UsageSnapshot | null;
-  /**
-   * The owner (a human client) prompted or steered this turn: an excerpt
-   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
-   * turn only agents and Demi prompted, or one typed inside an attached Pi.
-   */
-  ownerPrompt?: string | null;
-  settledAt: Timestamp;
 }
 
-/** A result-delivery row id assigned by demid (DESIGN §5 Result delivery). */
-export type DeliveryId = string;
-
-/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
-export type TurnStatus =
-  /** The turn ended normally. */
-  | "done"
-  /** The turn ended with a harness or provider error. */
-  | "error"
-  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
-  | "aborted"
-  /** The agent stopped rate-limited (M2-13). */
-  | "rate_limited"
-  /** The harness process died mid-turn (lifecycle `interrupted`). */
-  | "interrupted";
-
-/** `requests.claim`: routed questions for an attached parent's bridge. */
-export interface RequestsClaim {
-  requests: RoutedRequest[];
-}
-
-/**
- * An open request offered to the agent's parent. The owner's inbox continues
- * to read the underlying `InteractionRequest` rows independently.
- */
-export interface RoutedRequest {
-  request: InteractionRequest;
-  agentName: string;
-}
+/** The kind of typed reservation sent in a bridge claim. */
+export type BridgeClaimKind =
+  | "deliveries"
+  | "requests";
 
 /** The first call on every connection. */
 export interface Hello {
@@ -1473,6 +1413,19 @@ export interface AgentResult {
   settledAt: Timestamp;
 }
 
+/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
+export type TurnStatus =
+  /** The turn ended normally. */
+  | "done"
+  /** The turn ended with a harness or provider error. */
+  | "error"
+  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
+  | "aborted"
+  /** The agent stopped rate-limited (M2-13). */
+  | "rate_limited"
+  /** The harness process died mid-turn (lifecycle `interrupted`). */
+  | "interrupted";
+
 /**
  * Where the harness keeps the session. Harness session files are the truth;
  * Demi only records the reference and passes it on every launch.
@@ -1504,12 +1457,51 @@ export interface WaitParams {
 /** `agents.wait` result; empty when the timeout passed with nothing settled. */
 export interface WaitResult {
   deliveries: Delivery[];
+  /** The results rendered as `<agent-result>` envelopes by demi-protocol. */
+  renderedResults: string;
   /**
    * The wait returned early because the owner's message is queued for the
    * caller; it arrives when this call returns. Respond, then wait again.
    */
   ownerMessage?: boolean;
 }
+
+/**
+ * One settled worker turn on its way to the worker's parent (a `deliveries`
+ * row). Rendered to the parent as
+ * `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
+ * plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
+ * then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
+ * Delivery is at least once: a parent can see the same `id` and `turn` twice.
+ */
+export interface Delivery {
+  id: DeliveryId;
+  workerId: AgentId;
+  workerName: string;
+  /** The worker's parent; null for a human-dispatched worker. */
+  parentId?: AgentId | null;
+  turn: number;
+  status: TurnStatus;
+  /**
+   * Capped at [`RESULT_TEXT_CAP`] bytes; `agents.result` with `full` has
+   * the rest.
+   */
+  text: string;
+  truncated: boolean;
+  /** The harness's error message for an `error` or `rate_limited` turn. */
+  error?: string | null;
+  usage?: UsageSnapshot | null;
+  /**
+   * The owner (a human client) prompted or steered this turn: an excerpt
+   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+   * turn only agents and Demi prompted, or one typed inside an attached Pi.
+   */
+  ownerPrompt?: string | null;
+  settledAt: Timestamp;
+}
+
+/** A result-delivery row id assigned by demid (DESIGN §5 Result delivery). */
+export type DeliveryId = string;
 
 export interface StopParams {
   id: AgentId;
@@ -1667,17 +1659,9 @@ export interface ElicitationAcceptAction {
   content?: { [key: string]: ElicitationContentValue } | null;
 }
 
-/** `requests.ack`: requests handed to Pi in one accepted custom message. */
-export interface RequestsAckParams {
-  ids: RequestId[];
-}
-
-/**
- * `deliveries.ack`: the bridge handed these deliveries to Pi; demid marks
- * them delivered (M2-05).
- */
-export interface DeliveryAckParams {
-  ids: DeliveryId[];
+/** `bridge.ack`: accept exactly one claim held by this connection. */
+export interface BridgeAckParams {
+  token: string;
 }
 
 /** `boards.threads`: a creation-ordered thread list for one parent node. */
@@ -1808,8 +1792,7 @@ export const method = {
   AGENTS_REMOVE: "agents.remove",
   REQUESTS_LIST: "requests.list",
   REQUESTS_RESPOND: "requests.respond",
-  REQUESTS_ACK: "requests.ack",
-  DELIVERIES_ACK: "deliveries.ack",
+  BRIDGE_ACK: "bridge.ack",
   BOARDS_THREADS: "boards.threads",
   BOARDS_THREAD: "boards.thread",
   BOARDS_POST: "boards.post",
@@ -1829,8 +1812,7 @@ export interface Methods {
   "agents.remove": { params: RemoveParams; result: RemoveResult };
   "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
   "requests.respond": { params: RespondParams; result: Empty };
-  "requests.ack": { params: RequestsAckParams; result: Empty };
-  "deliveries.ack": { params: DeliveryAckParams; result: Empty };
+  "bridge.ack": { params: BridgeAckParams; result: Empty };
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
   "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
   "boards.post": { params: BoardPostParams; result: BoardPostReceipt };
@@ -1850,6 +1832,5 @@ export type IsolatedCallParams<M extends Method> = {} extends MethodParams<M>
 /** Notifications the bridge handles (`schema::BRIDGE_NOTIFICATIONS`). */
 export const notification = {
   LAGGED: "lagged",
-  DELIVERIES_CLAIM: "deliveries.claim",
-  REQUESTS_CLAIM: "requests.claim",
+  BRIDGE_CLAIM: "bridge.claim",
 } as const;

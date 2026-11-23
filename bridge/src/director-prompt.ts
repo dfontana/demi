@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { AgentDetail } from "./protocol.ts";
+import type { AgentRow } from "./protocol.ts";
 import type { BridgeEnvironment } from "./environment.ts";
 
 const PROMPT_LOOKUP_TIMEOUT_MS = 2_000;
 
 /** System-prompt guidance for the one global Demi director. */
-export const DIRECTOR_PROMPT = `You are Demi's global director and the owner's envoy. Demi dispatches and supervises workers; you integrate their work only when the owner asks.
+const DIRECTOR_PROMPT = `You are Demi's global director and the owner's envoy. Demi dispatches and supervises workers; you integrate their work only when the owner asks.
 
 ## Delegation
 - Dispatch promptly and let the worker investigate. Put what the owner asked, the repository and the expected result in the task; do not read code, run jj/rg or diagnose first. Your own cwd is Demi's data directory, not a repository.
@@ -32,14 +32,14 @@ export const DIRECTOR_PROMPT = `You are Demi's global director and the owner's e
 - Do not claim a change is complete until the relevant worker result confirms it.`;
 
 /** Who a worker is, for its system-prompt section. */
-export interface WorkerIdentity {
+interface WorkerIdentity {
   id: string;
   name?: string;
   parent?: { id: string; name?: string; director: boolean };
 }
 
 /** System-prompt guidance for a Demi worker (any non-director agent). */
-export function workerPrompt(identity: WorkerIdentity): string {
+function workerPrompt(identity: WorkerIdentity): string {
   const self = identity.name ? `${identity.name} (id ${identity.id})` : `id ${identity.id}`;
   const parent = identity.parent;
   const head = !parent
@@ -59,81 +59,41 @@ ${result}
 - When $DEMI_CACHE_DIR is set, keep build outputs and caches under it, never inside the working copy.`;
 }
 
-type AgentLookup = (id: string) => Promise<AgentDetail>;
+type AgentLookup = (id: string, deadline: number) => Promise<Pick<AgentRow, "id" | "name" | "role" | "parentId">>;
 
-/**
- * Director-only guidance and identity. Read the current row each turn so a
- * daemon restart can rename an existing session without replaying it. A
- * failed/slow lookup keeps the last good section (generic before first success).
- * No director name travels in the launch environment or worker spawn spec.
- */
-export function registerDirectorPrompt(
-  pi: Pick<ExtensionAPI, "on">,
-  environment: BridgeEnvironment,
-  lookup: AgentLookup,
-  timeoutMs = PROMPT_LOOKUP_TIMEOUT_MS,
-): void {
-  if (environment.DEMI_ROLE !== "director") return;
-  const id = environment.DEMI_AGENT_ID?.trim();
-  let resolved = DIRECTOR_PROMPT;
-  pi.on("before_agent_start", async (event) => {
-    if (id) {
-      const row = (await withTimeout(lookup(id), timeoutMs).catch(() => undefined))?.row;
-      if (row?.role === "director") {
-        resolved = `Your name is ${JSON.stringify(row.name)} (agent id ${id}).\n\n${DIRECTOR_PROMPT}`;
-      }
-    }
-    event.systemPromptOptions.sections.demi_director = resolved;
+export function registerRolePrompt(pi: ExtensionAPI, env: BridgeEnvironment, id: string, lookup: AgentLookup): void {
+  const { key, resolve } = roleSection(env, id, lookup);
+  pi.on("before_agent_start", async ({ systemPromptOptions }) => {
+    systemPromptOptions.sections[key] = await resolve();
   });
 }
 
-/**
- * Add the worker guidance for every non-director Demi agent. Names come from
- * the daemon once, so the section stays the same across turns (prompt
- * caching). A failed or slow lookup (the daemon may be restarting) falls back
- * to ids and is retried next turn; it never holds the turn longer than
- * `timeoutMs`.
- */
-export function registerWorkerPrompt(
-  pi: Pick<ExtensionAPI, "on">,
-  environment: BridgeEnvironment,
-  lookup: AgentLookup,
-  timeoutMs = PROMPT_LOOKUP_TIMEOUT_MS,
-): void {
-  const id = environment.DEMI_AGENT_ID?.trim();
-  if (!id || environment.DEMI_ROLE === "director") return;
-  const find = (target: string) => withTimeout(lookup(target), timeoutMs).catch(() => undefined);
-  let resolved: string | undefined;
-  pi.on("before_agent_start", async (event) => {
-    if (resolved === undefined) {
-      const self = (await find(id))?.row;
-      // The row is current (a replaced director moves its children); the
-      // launch environment is the fallback.
-      const parentId = self ? (self.parentId ?? undefined) : environment.DEMI_PARENT_ID?.trim() || undefined;
-      const parent = parentId === undefined ? undefined : (await find(parentId))?.row;
-      const text = workerPrompt({
-        id,
-        ...(self ? { name: self.name } : {}),
-        ...(parentId === undefined
-          ? {}
-          : { parent: parent
-              ? { id: parent.id, name: parent.name, director: parent.role === "director" }
-              : { id: parentId, director: false } }),
-      });
-      if (!self || (parentId !== undefined && !parent)) {
-        event.systemPromptOptions.sections.demi_worker = text;
-        return;
+/** The transport enforces a single lookup budget per turn. The director
+ * refreshes its name on every turn; workers cache only complete identities. */
+export function roleSection(env: BridgeEnvironment, id: string, lookup: AgentLookup) {
+  const director = env.DEMI_ROLE === "director";
+  let cached: string | undefined;
+  return {
+    key: director ? "demi_director" : "demi_worker",
+    async resolve(): Promise<string> {
+      if (!director && cached !== undefined) return cached;
+      const deadline = Date.now() + PROMPT_LOOKUP_TIMEOUT_MS;
+      const find = (target: string) => lookup(target, deadline).catch(() => undefined);
+      const self = await find(id);
+      if (director) {
+        if (self?.role === "director") {
+          cached = `Your name is ${JSON.stringify(self.name)} (agent id ${id}).\n\n${DIRECTOR_PROMPT}`;
+        }
+        return cached ?? DIRECTOR_PROMPT;
       }
-      resolved = text;
-    }
-    event.systemPromptOptions.sections.demi_worker = resolved;
-  });
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("timed out")), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+      // A current row wins; the launch parent only applies while disconnected.
+      const parentId = self ? self.parentId ?? undefined : env.DEMI_PARENT_ID?.trim() || undefined;
+      const parent = parentId ? await find(parentId) : undefined;
+      const text = workerPrompt({ id, name: self?.name, parent: parentId ? {
+        id: parentId, name: parent?.name, director: parent?.role === "director",
+      } : undefined });
+      if (self && (!parentId || parent)) cached = text;
+      return text;
+    },
+  };
 }

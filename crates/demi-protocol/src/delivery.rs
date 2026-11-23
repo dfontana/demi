@@ -1,6 +1,5 @@
 //! Worker results (DESIGN §5 Result delivery, §11): `agents.wait`,
-//! `agents.result`, and the `deliveries.claim` push to a bridge. Served from
-//! M2-05 (protocol 4).
+//! `agents.result`, and the bridge claim notification.
 
 use crate::agent::{SessionRef, UsageSnapshot};
 use crate::ids::{AgentId, DeliveryId, Timestamp};
@@ -83,6 +82,8 @@ pub struct WaitParams {
 #[serde(rename_all = "camelCase")]
 pub struct WaitResult {
     pub deliveries: Vec<Delivery>,
+    /// The results rendered as `<agent-result>` envelopes by demi-protocol.
+    pub rendered_results: String,
     /// The wait returned early because the owner's message is queued for the
     /// caller; it arrives when this call returns. Respond, then wait again.
     #[serde(default, skip_serializing_if = "crate::is_default")]
@@ -161,17 +162,27 @@ pub struct Delivery {
     pub settled_at: Timestamp,
 }
 
-/// Params of the `deliveries.claim` push, in turn order.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DeliveriesClaim {
-    pub deliveries: Vec<Delivery>,
+/// The kind of typed reservation sent in a bridge claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeClaimKind {
+    Deliveries,
+    Requests,
 }
 
-/// `deliveries.ack`: the bridge handed these deliveries to Pi; demid marks
-/// them delivered (M2-05).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The one bridge notification envelope. `text` is rendered by Rust from the
+/// typed reservation and `token` is scoped to the live bridge connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DeliveryAckParams {
-    pub ids: Vec<DeliveryId>,
+pub struct BridgeClaim {
+    pub kind: BridgeClaimKind,
+    pub token: String,
+    pub text: String,
+}
+
+/// `bridge.ack`: accept exactly one claim held by this connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeAckParams {
+    pub token: String,
 }

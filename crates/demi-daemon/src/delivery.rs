@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use demi_protocol::attach::LeaseState;
-use demi_protocol::delivery::{Delivery, MAX_WAIT_MS, WaitParams};
+use demi_protocol::delivery::{BridgeClaim, BridgeClaimKind, Delivery, MAX_WAIT_MS, WaitParams};
 use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::RoutedRequest;
@@ -80,31 +80,20 @@ pub enum BridgeBatch {
     },
 }
 
-/// An acknowledgement keeps delivery and request IDs distinct even though
-/// both use strings on the wire.
-#[derive(Clone, Copy)]
-pub(crate) enum BridgeAck<'a> {
-    Deliveries(&'a [DeliveryId]),
-    Requests(&'a [RequestId]),
-}
-
 impl BridgeBatch {
-    /// The acknowledgement names exactly this batch's IDs, in any order.
-    /// Batch IDs are unique, so equal lengths and containment suffice.
-    fn matches_ack(&self, ack: BridgeAck<'_>) -> bool {
-        fn same<T: PartialEq>(batch: &[&T], acked: &[T]) -> bool {
-            batch.len() == acked.len() && batch.iter().all(|id| acked.contains(id))
-        }
-        match (self, ack) {
-            (Self::Deliveries { deliveries, .. }, BridgeAck::Deliveries(ids)) => {
-                same(&deliveries.iter().map(|d| &d.id).collect::<Vec<_>>(), ids)
-            }
-            (Self::Requests { requests, .. }, BridgeAck::Requests(ids)) => same(
-                &requests.iter().map(|r| &r.request.id).collect::<Vec<_>>(),
-                ids,
+    /// Render the typed reservation before sending it across the bridge wire.
+    pub(crate) fn claim(&self, token: String) -> BridgeClaim {
+        let (kind, text) = match self {
+            Self::Deliveries { deliveries, .. } => (
+                BridgeClaimKind::Deliveries,
+                envelope::format_results(deliveries),
             ),
-            _ => false,
-        }
+            Self::Requests { requests, .. } => (
+                BridgeClaimKind::Requests,
+                envelope::format_requests(requests),
+            ),
+        };
+        BridgeClaim { kind, token, text }
     }
 
     /// Signal acceptance. A dropped waiter does not undo the bridge's
@@ -115,13 +104,16 @@ impl BridgeBatch {
     }
 }
 
-/// Match one pending batch by kind and the exact unordered set of typed IDs,
-/// then consume it and signal its acceptance. A failed match changes nothing.
-pub(crate) fn acknowledge_bridge_batch(batches: &mut Vec<BridgeBatch>, ack: BridgeAck<'_>) -> bool {
-    let Some(index) = batches.iter().position(|batch| batch.matches_ack(ack)) else {
+/// Accept one token held by this connection. Removal is the commit point; an
+/// absent, stale, duplicate or foreign token leaves every reservation alone.
+pub(crate) fn acknowledge_bridge_batch(
+    batches: &mut HashMap<String, BridgeBatch>,
+    token: &str,
+) -> bool {
+    let Some(batch) = batches.remove(token) else {
         return false;
     };
-    batches.swap_remove(index).accepted();
+    batch.accepted();
     true
 }
 
@@ -772,45 +764,43 @@ mod tests {
     }
 
     #[test]
-    fn delivery_ack_requires_the_exact_unordered_typed_batch_and_is_one_shot() {
-        let (batch, mut accepted) = delivery_batch(&["D1", "D2"]);
-        let mut batches = vec![batch];
+    fn bridge_ack_is_connection_scoped_one_shot_and_preserves_partial_acceptance() {
+        let (deliveries, mut accepted_deliveries) = delivery_batch(&["D1", "D2"]);
+        let (accepted_requests, mut requests_rx) = oneshot::channel();
+        let requests = BridgeBatch::Requests {
+            requests: vec![routed_request("R1")],
+            accepted: accepted_requests,
+        };
+        let mut batches = HashMap::from([
+            ("delivery-token".to_owned(), deliveries),
+            ("request-token".to_owned(), requests),
+        ]);
 
-        let wrong_kind = [RequestId("D1".into()), RequestId("D2".into())];
-        assert!(!acknowledge_bridge_batch(
-            &mut batches,
-            BridgeAck::Requests(&wrong_kind)
-        ));
-        let missing = [DeliveryId("D1".into())];
-        assert!(!acknowledge_bridge_batch(
-            &mut batches,
-            BridgeAck::Deliveries(&missing)
-        ));
-        let extra = [
-            DeliveryId("D1".into()),
-            DeliveryId("D2".into()),
-            DeliveryId("D3".into()),
-        ];
-        assert!(!acknowledge_bridge_batch(
-            &mut batches,
-            BridgeAck::Deliveries(&extra)
-        ));
-        assert_eq!(batches.len(), 1, "a failed match must retain the batch");
+        assert!(!acknowledge_bridge_batch(&mut batches, "foreign-token"));
+        assert!(!acknowledge_bridge_batch(&mut batches, ""));
+        assert_eq!(batches.len(), 2, "a failed token must retain both batches");
         assert!(matches!(
-            accepted.try_recv(),
+            accepted_deliveries.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            requests_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        let shuffled = [DeliveryId("D2".into()), DeliveryId("D1".into())];
-        assert!(acknowledge_bridge_batch(
-            &mut batches,
-            BridgeAck::Deliveries(&shuffled)
-        ));
+        assert!(acknowledge_bridge_batch(&mut batches, "delivery-token"));
+        assert_eq!(accepted_deliveries.try_recv(), Ok(()));
+        assert!(
+            matches!(
+                requests_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "accepting one kind cannot commit the other kind"
+        );
+        assert_eq!(batches.len(), 1);
+        assert!(!acknowledge_bridge_batch(&mut batches, "delivery-token"));
+        assert!(acknowledge_bridge_batch(&mut batches, "request-token"));
+        assert_eq!(requests_rx.try_recv(), Ok(()));
         assert!(batches.is_empty());
-        assert_eq!(accepted.try_recv(), Ok(()));
-        assert!(!acknowledge_bridge_batch(
-            &mut batches,
-            BridgeAck::Deliveries(&shuffled)
-        ));
     }
 }
