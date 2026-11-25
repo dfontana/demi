@@ -1930,6 +1930,12 @@ fn tree_click_selects_the_row_at_its_rendered_fallback_position() {
         x as u16,
         y as u16,
     );
+    app.mouse(
+        MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        x as u16,
+        y as u16,
+    );
+    app.finish_sidebar_click();
     assert_eq!(app.selected, Some("child".into()));
 
     let rendered = screen(&mut app, 120, 14);
@@ -2704,6 +2710,12 @@ fn the_wheel_scrolls_the_tree_in_both_layouts() {
             x as u16,
             y as u16,
         );
+        app.mouse(
+            MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            x as u16,
+            y as u16,
+        );
+        app.finish_sidebar_click();
         assert_eq!(app.selected, Some("agent-07".into()), "{width}");
         app.focus = Focus::Tree;
         app.mouse(MouseEventKind::ScrollUp, tree.x + 2, tree.y + 2);
@@ -4908,6 +4920,12 @@ fn clicking_a_pane_focuses_it() {
         tree.x + 1,
         tree.y + tree.height - 2,
     );
+    app.mouse(
+        MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        tree.x + 1,
+        tree.y + tree.height - 2,
+    );
+    app.finish_sidebar_click();
     assert_eq!(
         app.focus,
         Focus::Tree,

@@ -34,6 +34,7 @@ impl App {
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
         let key = input_key(key)?;
+        self.finish_sidebar_click();
         self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;

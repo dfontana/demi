@@ -97,6 +97,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("pgup/pgdn", "move 10 agents"),
             ("enter", "fold (narrow: open transcript)"),
             ("h/l, ←/→", "fold/unfold subagents"),
+            ("double-click sidebar", "toggle director rail (wide chat)"),
             ("g", "next peer root (restores its selection)"),
         ],
     ),

@@ -5,6 +5,7 @@ mod host;
 mod inbox;
 mod keys;
 mod mouse;
+mod rail;
 mod remove;
 mod sync;
 mod text;
@@ -623,6 +624,7 @@ struct App {
     tree_width: Option<u16>,
     /// A left-button drag that started on the side tree's right border.
     tree_resizing: bool,
+    rail: rail::DirectorRail,
     copied_until: Option<Instant>,
     clipboard: Box<dyn TextClipboard>,
     /// Each agent's slash-command catalog, and whether to fetch the
@@ -706,6 +708,7 @@ impl Default for App {
             transcript_drag: None,
             tree_width: None,
             tree_resizing: false,
+            rail: rail::DirectorRail::default(),
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
             commands: HashMap::new(),
@@ -818,6 +821,7 @@ impl App {
     /// Caller-specific title invalidation and terminal error handling stay at
     /// the call sites; only visibility/presence and image bookkeeping is shared.
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
+        self.rail.cancel_click();
         self.visible = false;
         self.link.reported_presence = None;
         if let Some(worker) = worker {
@@ -968,6 +972,18 @@ impl App {
         }
     }
 
+    fn terminal_resized(&mut self) {
+        self.transcript_drag = None;
+        self.rail.cancel_click();
+        self.rail.clear_hits();
+        // ratatui clears the screen on resize, including kitty images. Refit
+        // to the new cell dimensions and transmit visible images again.
+        if self.transcript.kitty.is_some() {
+            self.transcript.kitty = Some(graphics::kitty_cells());
+            self.transcript.images.forget();
+        }
+    }
+
     fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -975,6 +991,7 @@ impl App {
         mut late_reply: graphics::LateReply,
     ) -> Result<(), String> {
         loop {
+            self.expire_sidebar_click(Instant::now());
             if let Some(foreground) = self.pump(worker) {
                 self.begin_terminal_handoff(Some(worker));
                 let result = with_terminal_suspended(foreground.action)
@@ -1045,15 +1062,8 @@ impl App {
                     }
                     Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
                     Event::Paste(text) => self.paste(&text),
-                    // A font-size change resizes the cells: re-fit the images.
-                    // ratatui clears the screen on resize (`ESC[2J`, which kitty
-                    // says clears images), so the visible ones are sent again.
-                    Event::Resize(_, _) if self.transcript.kitty.is_some() => {
-                        self.transcript_drag = None;
-                        self.transcript.kitty = Some(graphics::kitty_cells());
-                        self.transcript.images.forget();
-                    }
-                    Event::Resize(_, _) => self.transcript_drag = None,
+                    Event::Resize(_, _) => self.terminal_resized(),
+                    Event::FocusLost => self.rail.cancel_click(),
                     _ => {}
                 }
             }
@@ -1156,10 +1166,20 @@ impl App {
         self.transcript.frame_live = None;
         self.hit_rects.tree_rect = Rect::default();
         self.hit_rects.inbox_list_rect = Rect::default();
+        self.rail.clear_hits();
+        let side_chat = !narrow && self.side_tree_has_chat();
+        if !side_chat {
+            self.rail.cancel_click();
+        }
+        let show_rail = side_chat && self.rail.collapsed;
         let (tree_area, right_area) = if narrow {
             (Rect::default(), body)
         } else {
-            let split = side_tree_width(area.width, self.tree_width);
+            let split = if show_rail {
+                rail::WIDTH
+            } else {
+                side_tree_width(area.width, self.rail.preview_width().or(self.tree_width))
+            };
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(split), Constraint::Min(1)])
@@ -1167,8 +1187,15 @@ impl App {
             (cols[0], cols[1])
         };
         if !narrow {
-            self.hit_rects.tree_rect = tree_area;
-            self.draw_tree(frame, tree_area);
+            if show_rail {
+                self.draw_rail(frame, tree_area);
+            } else {
+                self.hit_rects.tree_rect = tree_area;
+                self.draw_tree(frame, tree_area);
+            }
+            if side_chat {
+                self.rail.area = tree_area;
+            }
         }
         self.hit_rects.board_rect = Rect::default();
         self.hit_rects.board_content = Rect::default();

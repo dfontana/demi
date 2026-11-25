@@ -17,6 +17,7 @@ fn wheel(scroll: usize, kind: MouseEventKind) -> usize {
 
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
+        self.finish_sidebar_click();
         self.transcript_drag = None;
         if self.kill_armed() {
             self.cancel_kill();
@@ -51,19 +52,33 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        self.mouse_at(kind, x, y, Instant::now());
+    }
+
+    pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
         if self.kill_armed() {
+            self.rail.cancel_click();
             self.transcript_drag = None;
             self.tree_resizing = false;
             self.cancel_kill();
             return;
         }
         if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
+            self.rail.cancel_click();
             self.transcript_drag = None;
             self.tree_resizing = false;
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
         if self.director_create.is_some() || self.help || self.popup.picker.is_some() {
+            self.rail.cancel_click();
+            self.transcript_drag = None;
+            self.tree_resizing = false;
+            return;
+        }
+        if self.leader_deadline.is_some() || !self.side_tree_has_chat() {
+            self.rail.cancel_click();
+        } else if self.rail_mouse(kind, Position::new(x, y), now) {
             self.transcript_drag = None;
             self.tree_resizing = false;
             return;
@@ -71,7 +86,7 @@ impl App {
         if self.resize_tree(kind, x, y) {
             return;
         }
-        if self.drag_mouse(kind, x, y, Instant::now()) {
+        if self.drag_mouse(kind, x, y, now) {
             return;
         }
         if self.focus == Focus::Board {

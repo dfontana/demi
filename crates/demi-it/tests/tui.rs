@@ -1342,6 +1342,171 @@ fn global_director_journey(director_name: &str) {
 }
 
 #[test]
+fn tui_mouse_rail_preserves_the_director_chat_and_restores_the_dragged_tree() {
+    const CLICK: &[u8] = b"\x1b[<0;2;1M\x1b[<0;2;1m";
+    const DOUBLE_CLICK: &[u8] = b"\x1b[<0;7;10M\x1b[<0;7;10m\x1b[<0;7;10M\x1b[<0;7;10m";
+    let world = World::new();
+    world.scripted_role(
+        "director",
+        json!({
+            "reusable": common::pi_telemetry(),
+            "cases": [[common::pi_text_exchange("rail question", "rail reply")]],
+        }),
+    );
+    let mut tui = TuiPty::spawn(&world, 28, 120, &[]);
+    tui.wait_for("expanded tree and director", WAIT, |t| {
+        t.shown("Agents · inbox") && t.shown("D director")
+    });
+    // SGR mouse coordinates are 1-based. The 40th column is the divider.
+    tui.send(b"\x1b[<0;40;5M\x1b[<32;52;5M\x1b[<0;52;5m");
+    let dragged = |t: &TuiPty| t.screen_rows()[0].chars().nth(51) == Some('┐');
+    tui.wait_for("dragged tree", WAIT, dragged);
+    tui.key(CLICK);
+    assert!(dragged(&tui), "a single header click changed the layout");
+    tui.send(b"irail question\r");
+    wait_shown(&mut tui, "rail reply");
+    tui.send(b"\x1b[<0;52;5M\x1b[<32;19;5M");
+    tui.wait_for(
+        "drag previews ordinary minimum without collapsing",
+        WAIT,
+        |t| t.screen_rows()[0].chars().nth(24) == Some('┐') && t.shown("Agents · inbox"),
+    );
+    tui.send(b"\x1b[<0;19;5m");
+    tui.wait_for(
+        "release snaps to nine-column rail with the same chat",
+        WAIT,
+        |t| {
+            t.screen_rows()[0].starts_with("┌Threads┐director")
+                && t.screen_rows()[1].starts_with("│  dir  │")
+                && t.shown("rail reply")
+        },
+    );
+    tui.send(DOUBLE_CLICK);
+    tui.wait_for("expanded at the original dragged width", WAIT, |t| {
+        t.shown("Agents · inbox") && dragged(t) && t.shown("rail reply")
+    });
+    tui.quit();
+    assert_terminal_restored(&world, &tui);
+}
+
+#[test]
+fn tui_rail_switches_real_peer_threads_and_restores_the_descendant_draft() {
+    const COLLAPSE: &[u8] = b"\x1b[<0;20;2M\x1b[<0;20;2m\x1b[<0;20;2M\x1b[<0;20;2m";
+    const PRIMARY_ROW: &[u8] = b"\x1b[<0;2;2M\x1b[<0;2;2m";
+    const PEER_ROW: &[u8] = b"\x1b[<0;8;3M\x1b[<0;8;3m";
+    const EXPAND_OVER_PEER: &[u8] = b"\x1b[<0;8;3M\x1b[<0;8;3m\x1b[<0;8;3M\x1b[<0;8;3m";
+    let mut world = World::new();
+    let repo = world.init_repo("RailRepo", "seed", "rail", true);
+    world.scripted_role(
+        "director",
+        json!({
+            "reusable": common::pi_telemetry(),
+            "cases": [[common::pi_text_exchange("Peer request", "Peer reply")]],
+        }),
+    );
+    world.start_daemon(&[]);
+    let primary = common::ensure_director(&mut world.client());
+    world.idle("director");
+    let child = world.agent_client(&primary).id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":repo, "name":"rail-child", "workspace":{"kind":"shared"}}),
+    );
+    world.idle("rail-child");
+    assert_eq!(world.row("rail-child")["parentId"], primary);
+    assert_ne!(child, primary);
+
+    let mut tui = TuiPty::spawn(&world, 28, 120, &[]);
+    tui.wait_for("primary and child in expanded tree", WAIT, |t| {
+        t.shown("director Pi") && t.shown("rail-child")
+    });
+    // A normal tree click still selects the child before a following key acts.
+    tui.send(b"\x1b[<0;20;3M\x1b[<0;20;3miDescendant draft");
+    tui.wait_for("descendant selected with an unsent draft", WAIT, |t| {
+        t.shown("rail-child Pi") && t.shown("Descendant draft")
+    });
+    tui.send(COLLAPSE);
+    tui.wait_for(
+        "double click on an expanded row leaves descendant chat selected",
+        WAIT,
+        |t| t.screen_rows()[0].starts_with("┌Threads┐rail-child Pi") && t.shown("Descendant draft"),
+    );
+
+    tui.send(&[pty::ESC, b" B"].concat());
+    tui.wait_for(
+        "repository boards suspend the rail in wide layout",
+        WAIT,
+        |t| {
+            t.shown("Repository Boards")
+                && t.shown("/RailRepo")
+                && t.screen_rows()[0].starts_with("┌ Agents · inbox")
+        },
+    );
+    tui.send(pty::ESC);
+    tui.wait_for(
+        "closing repository boards restores the rail and unsent draft",
+        WAIT,
+        |t| t.screen_rows()[0].starts_with("┌Threads┐rail-child Pi") && t.shown("Descendant draft"),
+    );
+
+    tui.send(b" nz-Peer\t");
+    tui.wait_for("optional workspace picker opens over the rail", WAIT, |t| {
+        t.shown("Create peer director")
+            && t.shown("Repository associations: none")
+            && t.shown("[ ]")
+            && t.shown("/RailRepo")
+    });
+    // Mouse input over a rail row stays with the workspace picker while it is open.
+    tui.send(&[PRIMARY_ROW, PRIMARY_ROW].concat());
+    tui.send(b" ");
+    wait_shown(&mut tui, "1 selected");
+    tui.send(b"\r");
+    tui.wait_for("new peer selected without expanding the rail", WAIT, |t| {
+        t.screen_rows()[0].starts_with("┌Threads┐z-Peer Pi")
+            && t.screen_rows()[2].starts_with("│  z-P  │")
+            && !t.shown("Descendant draft")
+    });
+    let peer = world.idle("z-Peer");
+    let mut peer_client = world.agent_client(peer["id"].as_str().unwrap());
+    let boards = peer_client.ok("boards.repos", json!({}));
+    assert_eq!(boards[0]["repoRoot"], json!(repo));
+    tui.send(b"iPeer request\r");
+    wait_shown(&mut tui, "Peer reply");
+    tui.send(b"Peer draft");
+    wait_shown(&mut tui, "Peer draft");
+
+    let descendant_restored = |t: &TuiPty| {
+        t.shown("rail-child Pi") && t.shown("Descendant draft") && !t.shown("Peer draft")
+    };
+    tui.send(&[pty::ESC, pty::ESC, b"g"].concat());
+    tui.wait_for(
+        "g restores the child and only its draft",
+        WAIT,
+        descendant_restored,
+    );
+    tui.send(PEER_ROW);
+    tui.wait_for("peer row restores its transcript and draft", WAIT, |t| {
+        t.shown("z-Peer Pi")
+            && t.shown("Peer draft")
+            && t.shown("Peer reply")
+            && !t.shown("Descendant draft")
+    });
+    tui.send(PRIMARY_ROW);
+    tui.wait_for(
+        "primary row restores the child and its draft",
+        WAIT,
+        descendant_restored,
+    );
+    tui.send(EXPAND_OVER_PEER);
+    tui.wait_for(
+        "double click over peer expands without switching",
+        WAIT,
+        |t| t.shown("Agents · inbox") && descendant_restored(t),
+    );
+    tui.quit();
+    assert_terminal_restored(&world, &tui);
+}
+
+#[test]
 fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     let world = World::new();
     let gate = world.pi_gate("compact");

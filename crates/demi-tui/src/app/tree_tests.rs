@@ -460,6 +460,8 @@ fn a_tap_on_the_tree_border_never_selects_an_undrawn_row() {
         let (_, tree) = draw(&mut app, width, 14);
         for y in [tree.y, tree.bottom() - 1] {
             app.mouse(MouseEventKind::Down(MouseButton::Left), tree.x + 3, y);
+            app.mouse(MouseEventKind::Up(MouseButton::Left), tree.x + 3, y);
+            app.finish_sidebar_click();
             assert_eq!(app.selected, Some("w0".into()), "{width}: border row {y}");
             app.focus = Focus::Tree;
         }
@@ -469,6 +471,12 @@ fn a_tap_on_the_tree_border_never_selects_an_undrawn_row() {
             tree.x + 3,
             tree.y + 1,
         );
+        app.mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            tree.x + 3,
+            tree.y + 1,
+        );
+        app.finish_sidebar_click();
         assert_eq!(app.selected, Some("d".into()), "{width}");
     }
 }
@@ -496,8 +504,9 @@ fn dragging_the_side_tree_border_resizes_it_within_limits_for_the_session() {
     app.mouse(MouseEventKind::Drag(left), 149, tree.y + 1);
     let (_, tree) = draw(&mut app, 150, 30);
     assert_eq!(tree.width, 110);
-    app.mouse(MouseEventKind::Drag(left), 0, tree.y + 1);
-    app.mouse(MouseEventKind::Up(left), 0, tree.y + 1);
+    // 21 columns still clamps to 25 without triggering the snap at 20.
+    app.mouse(MouseEventKind::Drag(left), 20, tree.y + 1);
+    app.mouse(MouseEventKind::Up(left), 20, tree.y + 1);
     let (_, tree) = draw(&mut app, 150, 30);
     assert_eq!(tree.width, 25);
 

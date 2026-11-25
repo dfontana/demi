@@ -120,7 +120,7 @@ impl App {
         self.clamp_tree_scroll();
     }
 
-    fn director_roots(&self) -> Vec<&AgentRow> {
+    pub(super) fn director_roots(&self) -> Vec<&AgentRow> {
         let mut roots: Vec<_> = self
             .agents
             .iter()
