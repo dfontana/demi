@@ -276,6 +276,16 @@ pub struct SubscribeParams {
     pub since: BTreeMap<AgentId, Cursor>,
 }
 
+/// Start a separate, named director root. The optional task initializes the
+/// new conversation; it is not a subscription or a parent relationship.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorCreateParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnResult {

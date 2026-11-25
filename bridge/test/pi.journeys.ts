@@ -39,6 +39,10 @@ test("Pi 1.6 SDK loads the installed v7 bridge and exercises real tool mappings"
 
     await call("agents", {});
     assert.equal(h.peer.calls.filter((item) => item.method === "agents.list").length, 1);
+    await call("director_create", { name: "peer-feature", task: "Inspect the fixture independently" });
+    assert.deepEqual(h.peer.calls.find((item) => item.method === "director.create")?.params,
+      { name: "peer-feature", task: "Inspect the fixture independently" });
+    assert.match(result("director_create")?.content?.[0]?.text ?? "", /independent director peer-feature/);
     await call("dispatch", {
       task: "inspect a small fixture", name: "worker", base: "main", no_queue: true, mcp: " github, linear ",
     });

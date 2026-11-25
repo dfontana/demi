@@ -44,7 +44,7 @@ struct Cli {
 enum Cmd {
     /// Open the interactive terminal UI.
     Tui,
-    /// Start or replace the global director.
+    /// Create a named director thread or replace the primary session.
     Director {
         #[command(subcommand)]
         action: DirectorAction,
@@ -311,8 +311,15 @@ struct Dispatch {
 
 #[derive(Subcommand)]
 enum DirectorAction {
-    /// Retire the current idle director and start a fresh session.
+    /// Retire the primary director and start a fresh session for its tree.
     New,
+    /// Start an independent named director without replacing any other session.
+    Create {
+        name: String,
+        /// Optional initial task for the new conversation.
+        #[arg(long)]
+        task: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -476,6 +483,11 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
 
 /// Shutdown is accepted before hello, so restart works across versions.
 fn stop_daemon(paths: &Paths) -> Result<()> {
+    if std::env::var_os(demi_protocol::env::SOCKET).as_deref() == Some(paths.socket().as_os_str())
+        && std::env::var(demi_protocol::env::AGENT_ID).is_ok_and(|id| !id.trim().is_empty())
+    {
+        return Err("only the owner can stop the daemon".into());
+    }
     let end = Instant::now() + client::START_WAIT;
     let mut requested = false;
     while Instant::now() < end {

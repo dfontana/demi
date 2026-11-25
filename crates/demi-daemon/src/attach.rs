@@ -162,6 +162,7 @@ pub(crate) fn revoke(cfg: &Config, id: &AgentId, lease: &Lease) -> Result<Return
 pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
     cfg.harness.argv(&Launch {
         agent: &rec.id,
+        role: rec.role,
         session: &rec.session_ref,
         model: rec.model.as_deref(),
         thinking: rec.spec.thinking.as_deref(),

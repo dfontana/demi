@@ -175,12 +175,12 @@ pub(crate) struct Settings {
     pub director: Director,
 }
 
-/// `[director]`: settings for the director alone, never inherited by the
-/// agents it dispatches (DESIGN §10).
+/// `[director]`: settings specific to director roots, not worker agents
+/// (DESIGN §10).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Director {
-    /// Explicit global director name. Unset preserves an existing director's
-    /// identity; a new director defaults to `director`.
+    /// Explicit primary director name. Unset preserves the primary's name;
+    /// a new primary defaults to `director`. Peer names are set at creation.
     pub name: Option<String>,
     /// Pi tools the director runs without (`--exclude-tools`), e.g. an
     /// in-process subagent tool so it delegates only through Demi.
@@ -355,7 +355,8 @@ fn parse_director(raw: RawDirector) -> Result<Director> {
         // Pi treats `*` as a wildcard, so a pattern is refused when it would
         // remove one of Demi's own tools.
         if let Some(tool) = demi_adapters::pi::DEMI_BRIDGE_TOOL_NAMES
-            .iter()
+            .into_iter()
+            .chain([demi_adapters::pi::DIRECTOR_CREATE_TOOL])
             .find(|tool| tool_pattern_matches(name, tool))
         {
             return Err(if name == tool {

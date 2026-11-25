@@ -1,5 +1,6 @@
 //! M2 notifications. Desktop delivery is best-effort; UI focus and bridge
-//! presence are transient connection-scoped telemetry, never persisted.
+//! presence are transient connection-scoped telemetry, never persisted. A
+//! visible TUI suppresses only alerts for the agent it currently focuses.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -327,6 +328,80 @@ impl Drop for TuiRegistration {
 mod tests {
     use super::*;
     use demi_protocol::agent::Lifecycle;
+    use std::sync::mpsc;
+
+    struct RecordingNotifier(mpsc::Sender<(String, String)>);
+
+    impl DesktopNotifier for RecordingNotifier {
+        fn show(&self, _: &DesktopEnvironment, summary: &str, body: &str) -> Result<()> {
+            self.0
+                .send((summary.to_owned(), body.to_owned()))
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn desktop_focus_and_debounce_are_scoped_to_the_relevant_agent() {
+        let (tx, rx) = mpsc::channel();
+        let service = NotificationService::with_notifier(
+            NotificationSettings::default(),
+            Arc::new(RecordingNotifier(tx)),
+        );
+        service.capture_first_tui_environment(DesktopEnvironment::default());
+        let first = AgentId::from("project-a");
+        let second = AgentId::from("project-b");
+        let tui = service.register_tui();
+        tui.update(TuiPresenceParams {
+            visible: true,
+            focused_agent_id: Some(first.clone()),
+        });
+        let now = Instant::now();
+
+        service.send(&first, "Project A", Alert::Request, now);
+        service.send(&second, "Project B", Alert::Request, now);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (
+                "Agent needs input".into(),
+                "Project B has an open request".into()
+            ),
+            "a visible TUI focused on one root must not suppress another root"
+        );
+        service.send(
+            &second,
+            "Project B",
+            Alert::Error,
+            now + Duration::from_secs(1),
+        );
+        service.send(
+            &first,
+            "Project A",
+            Alert::Request,
+            now + Duration::from_secs(1),
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "same-agent debounce and focus suppression should prevent duplicates"
+        );
+
+        tui.update(TuiPresenceParams {
+            visible: false,
+            focused_agent_id: None,
+        });
+        service.send(
+            &first,
+            "Project A",
+            Alert::Request,
+            now + Duration::from_secs(3),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (
+                "Agent needs input".into(),
+                "Project A has an open request".into()
+            )
+        );
+    }
 
     #[test]
     fn bridge_registration_lives_exactly_as_long_as_the_connection() {

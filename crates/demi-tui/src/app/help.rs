@@ -10,6 +10,7 @@ use super::{LEADER_POPUP_HEIGHT, LEADER_POPUP_WIDTH};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderAction {
     Attach,
+    NewDirector,
     Inbox,
     Park,
     Kill,
@@ -58,6 +59,7 @@ impl LeaderBinding {
 /// the which-key popup, not in help (DESIGN §12).
 pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('a', false, LeaderAction::Attach, "attach"),
+    LeaderBinding::new('n', false, LeaderAction::NewDirector, "new root"),
     LeaderBinding::new('r', false, LeaderAction::Inbox, "inbox"),
     LeaderBinding::new('s', false, LeaderAction::Park, "park"),
     LeaderBinding::new('x', false, LeaderAction::Kill, "kill"),
@@ -76,6 +78,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Anywhere (outside typing)",
         &[
             ("tab, click", "next pane / focus pane"),
+            ("space n", "create a named peer director"),
             ("shift+tab", "cycle thinking level"),
             ("i", "type a message"),
             ("r", "focus inbox pane"),
@@ -92,7 +95,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("pgup/pgdn", "move 10 agents"),
             ("enter", "fold (narrow: open transcript)"),
             ("h/l, ←/→", "fold/unfold subagents"),
-            ("g", "the director"),
+            ("g", "next peer root (restores its selection)"),
         ],
     ),
     (

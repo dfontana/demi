@@ -41,9 +41,9 @@ use crossterm::event::{self, Event};
 use demi_protocol::agent::{AgentRow, HarnessId, Role};
 use demi_protocol::control::{AgentCommand, ModelsResult};
 use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
-use demi_protocol::event::{EventEnvelope, QueuedMessage, WidgetPlacement};
+use demi_protocol::event::{EventEnvelope, QueuedMessage, TranscriptEntry, WidgetPlacement};
 use demi_protocol::history::TranscriptPosition;
-use demi_protocol::ids::{AgentId, Cursor, RequestId};
+use demi_protocol::ids::{AgentId, Cursor, RequestId, Timestamp};
 use demi_protocol::interaction::InteractionRequest;
 use demi_protocol::meta::Origin;
 use demi_protocol::transcript::Transcript;
@@ -103,7 +103,7 @@ const INBOX_LIST_WIDTH_PERCENT: u16 = 35;
 const INBOX_DETAIL_WIDTH_PERCENT: u16 = 100 - INBOX_LIST_WIDTH_PERCENT;
 const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
 const LEADER_POPUP_WIDTH: u16 = 62;
-const LEADER_POPUP_HEIGHT: u16 = 7;
+const LEADER_POPUP_HEIGHT: u16 = 8;
 const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
@@ -246,6 +246,100 @@ impl Default for Link {
 struct AgentDraft {
     text: String,
     revision: u64,
+}
+
+#[derive(Default)]
+struct DirectorCreateDialog {
+    name: String,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct TranscriptItemKey {
+    at: Timestamp,
+    kind: String,
+    identity: String,
+    occurrence: usize,
+}
+
+fn transcript_item_keys(entries: &[TranscriptEntry]) -> Vec<TranscriptItemKey> {
+    let mut occurrences = HashMap::<(Timestamp, String, String), usize>::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let value = serde_json::to_value(&entry.update).unwrap_or_default();
+            let kind = value
+                .get("sessionUpdate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let id_field = match kind.as_str() {
+                "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
+                    Some("messageId")
+                }
+                "tool_call" | "tool_call_update" => Some("toolCallId"),
+                "compaction_update" => Some("compactionId"),
+                _ => None,
+            };
+            let identity = id_field
+                .and_then(|field| value.get(field))
+                .and_then(serde_json::Value::as_str)
+                .map(|id| format!("id:{id}"))
+                .unwrap_or_else(|| format!("payload:{value}"));
+            let base = (entry.at, kind.clone(), identity.clone());
+            let occurrence = occurrences.entry(base).or_default();
+            let key = TranscriptItemKey {
+                at: entry.at,
+                kind,
+                identity,
+                occurrence: *occurrence,
+            };
+            *occurrence += 1;
+            key
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct TranscriptContext {
+    expanded: Vec<TranscriptItemKey>,
+    focused: Option<TranscriptItemKey>,
+    scroll: usize,
+    follow_bottom: bool,
+}
+
+impl TranscriptContext {
+    fn capture(view: &TranscriptView, entries: &[TranscriptEntry], previous_max: usize) -> Self {
+        let keys = transcript_item_keys(entries);
+        Self {
+            expanded: view
+                .expanded
+                .iter()
+                .filter_map(|id| keys.get(*id as usize).cloned())
+                .collect(),
+            focused: view.focused.and_then(|id| keys.get(id as usize).cloned()),
+            scroll: view.scroll,
+            follow_bottom: view.scroll >= previous_max,
+        }
+    }
+
+    fn restore(self, view: &mut TranscriptView, entries: &[TranscriptEntry]) -> bool {
+        let indices: HashMap<_, _> = transcript_item_keys(entries)
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, index as u64))
+            .collect();
+        view.expanded = self
+            .expanded
+            .iter()
+            .filter_map(|key| indices.get(key).copied())
+            .collect();
+        view.focused = self
+            .focused
+            .as_ref()
+            .and_then(|key| indices.get(key).copied());
+        view.scroll = self.scroll;
+        self.follow_bottom
+    }
 }
 
 /// A submitted command waiting for an asynchronous command or picker result.
@@ -400,6 +494,7 @@ struct TranscriptState {
     older: Option<TranscriptPosition>,
     older_due: bool,
     previous_max: usize,
+    restore_follow_bottom: Option<bool>,
     /// The terminal confirmed kitty graphics at startup; `None` keeps every
     /// image and diagram as text, and nothing graphical is written.
     kitty: Option<Kitty>,
@@ -497,9 +592,17 @@ impl TranscriptDrag {
 
 struct App {
     agents: Vec<AgentRow>,
+    primary_director_id: Option<AgentId>,
+    authoritative_snapshot_received: bool,
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
+    /// The last selected agent in each independent root conversation.
+    root_selection: HashMap<AgentId, AgentId>,
+    /// A successful create receipt can precede its subscribed row update.
+    pending_root_focus: Option<AgentId>,
+    /// Viewport and expansion state keyed by transcript owner across switches.
+    transcript_context: HashMap<AgentId, TranscriptContext>,
     focus: Focus,
     prior_focus: Focus,
     editor: Editor,
@@ -523,6 +626,7 @@ struct App {
     help: bool,
     /// The `space d` removal dialog, from confirmation to result.
     remove: Option<remove::RemoveDialog>,
+    director_create: Option<DirectorCreateDialog>,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
     /// Runs `$EDITOR` on a draft while the terminal is handed over; tests
@@ -575,9 +679,14 @@ impl Default for App {
 
         Self {
             agents: Vec::new(),
+            primary_director_id: None,
+            authoritative_snapshot_received: false,
             selected: None,
             editor_agent: None,
             drafts: HashMap::new(),
+            root_selection: HashMap::new(),
+            pending_root_focus: None,
+            transcript_context: HashMap::new(),
             focus: Focus::Tree,
             prior_focus: Focus::Tree,
             editor: Editor::default(),
@@ -596,6 +705,7 @@ impl Default for App {
             commands_due: false,
             help: false,
             remove: None,
+            director_create: None,
             help_scroll: 0,
             external_editor: |_, text| external_edit(text),
             popup,
@@ -1105,6 +1215,27 @@ impl App {
             draw_leader(frame, area);
         }
         self.draw_remove(frame, area);
+        self.draw_director_create(frame, area);
+    }
+
+    fn draw_director_create(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let Some(dialog) = &self.director_create else {
+            return;
+        };
+        let modal = centered_rect(72, 28, area);
+        let block = Block::bordered()
+            .title(" Create peer director ")
+            .border_style(theme::ACCENT);
+        let lines = vec![
+            Line::from("Choose an explicit, unique name for this independent root."),
+            Line::from(vec![
+                Span::styled("Name: ", theme::ACCENT),
+                Span::raw(format!("{}▏", dialog.name)),
+            ]),
+            Line::from("Enter creates · Esc cancels"),
+        ];
+        frame.render_widget(Clear, modal);
+        frame.render_widget(Paragraph::new(lines).block(block), modal);
     }
 
     fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1333,7 +1464,11 @@ impl App {
         self.hit_rects.transcript_inner = inner;
         let height = inner.height as usize;
         self.transcript.view.graphics = self.transcript.kitty;
-        let was_at_bottom = self.transcript.view.scroll >= self.transcript.previous_max;
+        let was_at_bottom = self
+            .transcript
+            .restore_follow_bottom
+            .take()
+            .unwrap_or(self.transcript.view.scroll >= self.transcript.previous_max);
         // Warm the layout cache before reading scroll bounds, visible rows and images.
         self.transcript.view.layout(inner.width as usize);
         let max_scroll = self.transcript.view.max_scroll(height);

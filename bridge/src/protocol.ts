@@ -1158,7 +1158,7 @@ export interface AgentRow {
 
 export type Role2 =
   | "worker"
-  /** The single global director (owner, default D). */
+  /** A top-level director, with its own conversation and descendants. */
   | "director";
 
 export type HarnessId =
@@ -1295,6 +1295,15 @@ export interface Empty { [key: string]: never }
 export interface SpawnResult {
   id: AgentId;
   name: string;
+}
+
+/**
+ * Start a separate, named director root. The optional task initializes the
+ * new conversation; it is not a subscription or a parent relationship.
+ */
+export interface DirectorCreateParams {
+  name: string;
+  task?: string | null;
 }
 
 export interface AgentDetail {
@@ -1836,6 +1845,7 @@ export interface BoardPostReceipt {
 /** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */
 export const method = {
   HELLO: "hello",
+  DIRECTOR_CREATE: "director.create",
   AGENTS_LIST: "agents.list",
   AGENTS_GET: "agents.get",
   AGENTS_RESOLVE: "agents.resolve",
@@ -1857,6 +1867,7 @@ export const method = {
 /** Shared tolerant-reader types; result fields are not serialization-exact. */
 export interface Methods {
   "hello": { params: Hello; result: DaemonInfo };
+  "director.create": { params: DirectorCreateParams; result: SpawnResult };
   "agents.list": { params: Empty; result: AgentRow[] };
   "agents.get": { params: IdParams; result: AgentDetail };
   "agents.resolve": { params: ResolveParams; result: AgentRow };

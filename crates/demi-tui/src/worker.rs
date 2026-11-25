@@ -10,7 +10,7 @@ use demi_protocol::agent::Lifecycle;
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
-use demi_protocol::daemon::{Notification, SendMode, StopMode, TuiPresenceParams};
+use demi_protocol::daemon::{Notification, SendMode, SpawnResult, StopMode, TuiPresenceParams};
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -29,6 +29,9 @@ const FEED: usize = 1024;
 pub(crate) enum Work {
     Subscribe(BTreeMap<AgentId, Cursor>),
     Snapshot,
+    DirectorCreate {
+        name: String,
+    },
     ReviewList {
         generation: u64,
     },
@@ -102,6 +105,10 @@ pub(crate) enum Work {
 pub(crate) enum Completion {
     Subscribed(Result<Box<dyn Subscription>, String>),
     Snapshot(Result<Snapshot, String>),
+    DirectorCreated {
+        requested_name: String,
+        result: Result<SpawnResult, String>,
+    },
     ReviewList {
         generation: u64,
         result: Result<Vec<ReviewSummary>, String>,
@@ -220,6 +227,10 @@ impl Worker {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
+                    Work::DirectorCreate { name } => Completion::DirectorCreated {
+                        requested_name: name.clone(),
+                        result: host.director_create(name),
+                    },
                     Work::ReviewList { generation } => Completion::ReviewList {
                         generation,
                         result: host.review_list(),

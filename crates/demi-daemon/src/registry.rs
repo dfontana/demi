@@ -154,7 +154,7 @@ pub struct AgentRecord {
 }
 
 impl AgentRecord {
-    /// The global director: the only parentless `Role::Director`.
+    /// A primary or peer root: a parentless `Role::Director`.
     pub(crate) fn is_root_director(&self) -> bool {
         self.role == Role::Director && self.parent_id.is_none()
     }
@@ -615,7 +615,7 @@ impl Registry {
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
     ) -> Result<()> {
-        self.insert_scheduled_agent_with_workspace(a, repo, intent, None)
+        self.insert_scheduled_agent_with_workspace(a, repo, intent, None, false)
     }
 
     pub(crate) fn insert_scheduled_agent_with_workspace(
@@ -624,15 +624,29 @@ impl Registry {
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
         workspace: Option<&WorkspaceRecord>,
+        primary_director: bool,
     ) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            if let Some(workspace) = workspace {
-                Self::insert_workspace_on(&tx, workspace)?;
+        if primary_director && (a.role != Role::Director || a.parent_id.is_some() || a.depth != 0) {
+            return Err(
+                "primary identity must be assigned to a parentless depth-zero director".into(),
+            );
+        }
+        self.with_tx(|tx| {
+            if primary_director && Self::primary_director_on(tx)?.is_some() {
+                return Err("the primary director already exists".into());
             }
-            Self::insert_agent_on(&tx, a)?;
-            Self::insert_admission_on(&tx, &a.id, repo, intent)?;
-            tx.commit()
+            if let Some(workspace) = workspace {
+                Self::insert_workspace_on(tx, workspace)?;
+            }
+            Self::insert_agent_on(tx, a)?;
+            Self::insert_admission_on(tx, &a.id, repo, intent)?;
+            if primary_director {
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES ('primary_director_id', ?1)",
+                    [&a.id.0],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -676,28 +690,26 @@ impl Registry {
             .map(drop)
     }
 
-    /// Apply an explicit configured name before actors start. Changing the
-    /// display/lookup name never replaces a session, id, or parent link.
-    /// Without an explicit setting, keep the persisted identity unchanged.
+    /// Apply an explicit configured name to the durable primary director
+    /// before actors start. Changing the display/lookup name never replaces a
+    /// session, id, or parent link. Without an explicit setting, keep the
+    /// persisted identity unchanged.
     pub(crate) fn configure_director_name(&self, name: Option<&str>) -> Result<()> {
         let Some(name) = name else { return Ok(()) };
         self.with_tx(|tx| {
-            let directors = Self::directors_on(tx)?;
-            if directors.len() > 1 {
-                return Err("director.name: multiple global directors exist; refusing to rename an ambiguous director".into());
-            }
+            let primary = Self::primary_director_on(tx)?;
             let conflicting: Option<String> = tx.query_row(
                 "SELECT id FROM agents WHERE name = ?1", [name], |r| r.get(0),
             ).optional()?;
             if let Some(id) = conflicting
-                && !directors.iter().any(|a| a.id.0 == id)
+                && primary.as_ref().is_none_or(|a| a.id.0 != id)
             {
                 return Err(format!(
                     "director.name {name:?} is already used by agent {id}; choose another name or remove that agent first",
                 )
                 .into());
             }
-            if let Some(mut director) = directors.into_iter().next()
+            if let Some(mut director) = primary
                 && director.name != name
             {
                 director.spec.name = Some(name.to_owned());
@@ -710,8 +722,8 @@ impl Registry {
         })
     }
 
-    /// Atomically retire the current director, reparent its direct children,
-    /// and insert the next global director without deleting either session.
+    /// Atomically retire the primary director, reparent its direct children,
+    /// and pin its replacement without deleting either session.
     pub(crate) fn replace_director(
         &self,
         old_id: &AgentId,
@@ -723,21 +735,20 @@ impl Registry {
             return Err("replacement must be a parentless depth-zero director".into());
         }
         self.with_tx(|tx| {
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM agents WHERE role = ?1",
-                [to_json(&Role::Director)],
-                |row| row.get(0),
-            )?;
-            if count != 1 {
-                return Err("expected exactly one director to replace".into());
+            let primary = Self::primary_director_on(tx)?
+                .ok_or_else(|| TxError::Refused("there is no primary director to replace".into()))?;
+            if primary.id != *old_id {
+                return Err(format!(
+                    "agent {old_id} is not the primary director; peer directors cannot be replaced with `director.new`"
+                ).into());
             }
             let mut old = tx.query_row(
                 "SELECT * FROM agents WHERE id = ?1",
                 [&old_id.0],
                 AgentRecord::from_row,
             )?;
-            if old.role != Role::Director {
-                return Err("agent is no longer the global director".into());
+            if !old.is_root_director() || old.depth != 0 {
+                return Err("primary director is no longer a parentless depth-zero director".into());
             }
 
             old.name = format!("director-retired-{}", old.id.0.to_ascii_lowercase());
@@ -801,6 +812,11 @@ impl Registry {
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&old_id.0])?;
             Self::insert_agent_on(tx, new)?;
             Self::insert_admission_on(tx, &new.id, repo, intent)?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('primary_director_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [&new.id.0],
+            )?;
             Ok(child_ids)
         })
     }
@@ -839,22 +855,84 @@ impl Registry {
         self.agent(id)?.ok_or_else(|| format!("unknown agent {id}"))
     }
 
-    /// The global director rows (one, unless the registry is corrupt).
-    pub fn directors(&self) -> Result<Vec<AgentRecord>> {
-        self.with(Self::directors_on)
-    }
-
     fn directors_on(c: &Connection) -> rusqlite::Result<Vec<AgentRecord>> {
         let mut st = c.prepare("SELECT * FROM agents WHERE role = ?1 ORDER BY created_at, id")?;
         st.query_map([to_json(&Role::Director)], AgentRecord::from_row)?
             .collect()
     }
 
+    /// Return the durable primary director, backfilling only the unambiguous
+    /// schema-v1 case of exactly one legacy root director. If several roots
+    /// exist without the marker, refuse to guess which one owns primary UX.
+    pub(crate) fn primary_director(&self) -> Result<Option<AgentRecord>> {
+        self.with_tx(Self::primary_director_on)
+    }
+
+    fn primary_director_on(
+        c: &Transaction<'_>,
+    ) -> std::result::Result<Option<AgentRecord>, TxError> {
+        let id: Option<String> = c
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'primary_director_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            let director = c
+                .query_row("SELECT * FROM agents WHERE id = ?1", [&id], AgentRecord::from_row)
+                .optional()?
+                .ok_or_else(|| {
+                    TxError::Refused(format!(
+                        "primary director identity {id} has no matching agent; refusing to choose another"
+                    ))
+                })?;
+            if !director.is_root_director() || director.depth != 0 {
+                return Err(format!(
+                    "primary director identity {id} is not a parentless depth-zero director"
+                )
+                .into());
+            }
+            return Ok(Some(director));
+        }
+
+        let directors = Self::directors_on(c)?;
+        if directors
+            .iter()
+            .any(|agent| !agent.is_root_director() || agent.depth != 0)
+        {
+            return Err(
+                "director registry contains a non-root director; refusing to select a primary"
+                    .into(),
+            );
+        }
+        match directors.as_slice() {
+            [] => Ok(None),
+            [director] => {
+                c.execute(
+                    "INSERT INTO meta(key, value) VALUES ('primary_director_id', ?1)",
+                    [&director.id.0],
+                )?;
+                Ok(Some(director.clone()))
+            }
+            _ => Err(
+                "multiple root directors exist without a primary identity; refusing to choose one"
+                    .into(),
+            ),
+        }
+    }
+
     /// `agents.resolve`: the agent named `query`, else the one agent whose
     /// id starts with it (case-insensitive). Names are unique (a column
     /// constraint), so only a prefix can be ambiguous, and that is refused.
     pub(crate) fn resolve_agent(&self, query: &str) -> Result<AgentRecord> {
-        let agents = self.agents()?;
+        Self::resolve_agent_from(query, self.agents()?)
+    }
+
+    /// Resolve only among the supplied rows. Server callers use this after
+    /// scoping candidates to a tree; an out-of-scope name or id must not make
+    /// a visible candidate ambiguous or resolvable.
+    pub(crate) fn resolve_agent_from(query: &str, agents: Vec<AgentRecord>) -> Result<AgentRecord> {
         if let Some(named) = agents.iter().find(|a| a.name == query) {
             return Ok(named.clone());
         }
@@ -867,6 +945,26 @@ impl Registry {
             0 => Err(format!("no agent named {query}")),
             1 => Ok(hits.remove(0)),
             n => Err(format!("{query} matches {n} agents")),
+        }
+    }
+
+    /// Find the parentless root of `id`, including `id` itself when it has no
+    /// parent. Broken links and cycles are registry errors, never a partial
+    /// tree result.
+    pub fn tree_root(&self, id: &AgentId) -> Result<AgentId> {
+        let mut current = id.clone();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(current.clone()) {
+                return Err(format!("agent ancestry cycle at {current}"));
+            }
+            let agent = self
+                .agent(&current)?
+                .ok_or_else(|| format!("unknown agent {current}"))?;
+            match agent.parent_id {
+                Some(parent) => current = parent,
+                None => return Ok(agent.id),
+            }
         }
     }
 
@@ -1270,9 +1368,22 @@ impl Registry {
     }
 
     /// Delete only registry metadata. Harness sessions and workspaces are separate.
+    /// The durable primary director is protected here as well as in the daemon
+    /// API; callers may only remove a peer root through ordinary removal.
     pub fn remove_agent(&self, id: &AgentId) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
+        self.with_tx(|tx| {
+            let agent = tx
+                .query_row("SELECT * FROM agents WHERE id = ?1", [&id.0], AgentRecord::from_row)
+                .optional()?;
+            let primary = Self::primary_director_on(tx)?;
+            if primary.as_ref().is_some_and(|director| director.id == *id) {
+                return Err("the primary director cannot be removed; use `demi director new` to preserve its history".into());
+            }
+            if agent.as_ref().is_some_and(AgentRecord::is_root_director)
+                && primary.is_none()
+            {
+                return Err("the primary director identity is missing; refusing director removal".into());
+            }
             tx.execute(
                 "DELETE FROM request_routes WHERE request_id IN
                  (SELECT id FROM requests WHERE agent_id = ?1)",
@@ -1291,7 +1402,7 @@ impl Registry {
             tx.execute("DELETE FROM board_posts WHERE parent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM board_threads WHERE parent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -1715,6 +1826,139 @@ mod tests {
         assert_eq!(reg.resolve_agent("x").unwrap_err(), "no agent named x");
     }
 
+    #[test]
+    fn scoped_resolution_ignores_out_of_scope_names_and_prefix_collisions() {
+        let (_dir, reg) = temp_registry();
+        let a = record("AB10", "visible");
+        let b = record("AB20", "outsider");
+        reg.insert_agent(&a).unwrap();
+        reg.insert_agent(&b).unwrap();
+
+        assert_eq!(
+            Registry::resolve_agent_from("AB", vec![a.clone()])
+                .unwrap()
+                .id,
+            a.id,
+            "an out-of-scope prefix hit does not make a scoped result ambiguous"
+        );
+        assert_eq!(
+            Registry::resolve_agent_from("outsider", vec![a.clone()]).unwrap_err(),
+            "no agent named outsider",
+            "out-of-scope names do not resolve"
+        );
+        assert_eq!(
+            Registry::resolve_agent_from("visible", vec![a.clone(), b])
+                .unwrap()
+                .id,
+            a.id,
+            "an exact name wins within the supplied scope"
+        );
+    }
+
+    #[test]
+    fn tree_root_includes_roots_and_fails_closed_on_missing_links_and_cycles() {
+        let (_dir, reg) = temp_registry();
+        let root = director("ROOT", "root");
+        let mut child = record("CHILD", "child");
+        child.parent_id = Some(root.id.clone());
+        reg.insert_agent(&root).unwrap();
+        reg.insert_agent(&child).unwrap();
+        assert_eq!(reg.tree_root(&root.id).unwrap(), root.id);
+        assert_eq!(reg.tree_root(&child.id).unwrap(), root.id);
+        assert!(
+            reg.tree_root(&AgentId::from("missing"))
+                .unwrap_err()
+                .contains("unknown agent missing")
+        );
+
+        reg.with(|c| {
+            c.execute(
+                "UPDATE agents SET parent_id = 'missing-parent' WHERE id = 'CHILD'",
+                [],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert!(
+            reg.tree_root(&child.id)
+                .unwrap_err()
+                .contains("unknown agent missing-parent")
+        );
+        reg.with(|c| {
+            c.execute(
+                "UPDATE agents SET parent_id = 'CHILD' WHERE id = 'ROOT'",
+                [],
+            )?;
+            c.execute(
+                "UPDATE agents SET parent_id = 'ROOT' WHERE id = 'CHILD'",
+                [],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert!(
+            reg.tree_root(&child.id)
+                .unwrap_err()
+                .contains("ancestry cycle")
+        );
+    }
+
+    #[test]
+    fn primary_identity_is_durable_across_peers_and_replacement() {
+        let (dir, reg) = temp_registry();
+        let primary = director("primary", "Demi");
+        reg.insert_scheduled_agent_with_workspace(&primary, None, None, None, true)
+            .unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
+
+        let peer = director("peer", "Review");
+        reg.insert_agent(&peer).unwrap();
+        reg.configure_director_name(Some("Main")).unwrap();
+        assert_eq!(reg.agent(&primary.id).unwrap().unwrap().name, "Main");
+        assert_eq!(reg.agent(&peer.id).unwrap().unwrap().name, "Review");
+        drop(reg);
+
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
+        let next = director("next", "Main");
+        reg.replace_director(&primary.id, &next, None, None)
+            .unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, next.id);
+        assert!(
+            reg.remove_agent(&next.id)
+                .unwrap_err()
+                .contains("primary director cannot be removed")
+        );
+        reg.remove_agent(&peer.id).unwrap();
+        drop(reg);
+
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, next.id);
+    }
+
+    #[test]
+    fn a_single_legacy_root_is_backfilled_but_multiple_legacy_roots_are_not_guessed() {
+        let (dir, reg) = temp_registry();
+        let primary = director("legacy", "legacy");
+        reg.insert_agent(&primary).unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
+        drop(reg);
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
+    }
+
+    #[test]
+    fn ambiguous_legacy_roots_do_not_guess_a_primary() {
+        let (_dir, reg) = temp_registry();
+        reg.insert_agent(&director("one", "One")).unwrap();
+        reg.insert_agent(&director("two", "Two")).unwrap();
+        assert!(
+            reg.primary_director()
+                .unwrap_err()
+                .contains("multiple root directors exist without a primary identity")
+        );
+    }
+
     fn director(id: &str, name: &str) -> AgentRecord {
         let mut a = record(id, name);
         a.role = Role::Director;
@@ -2021,7 +2265,7 @@ mod tests {
         assert_eq!(
             reg.replace_director(&old.id, &next, None, None)
                 .unwrap_err(),
-            "expected exactly one director to replace"
+            "there is no primary director to replace"
         );
         assert_eq!(director_state(&reg), before);
 
@@ -2030,7 +2274,7 @@ mod tests {
         assert_eq!(
             reg.replace_director(&stale.id, &next, None, None)
                 .unwrap_err(),
-            "agent is no longer the global director"
+            "agent W is not the primary director; peer directors cannot be replaced with `director.new`"
         );
         assert_eq!(director_state(&reg), before);
     }

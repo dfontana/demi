@@ -30,6 +30,19 @@ cargo test -p demi-it --locked --test cli --test workspace_api --test workspace_
 
 The journey checks that explicit `--shared` stays in the requested checkout while `--isolated --base` provisions and records a linked workspace; cross-repository sharing and invalid sources/bases refuse without a fallback launch. It then has siblings exchange a contract on their parent board without changing their transcripts, folds a committed child's work into the original lead's workspace, and has that lead reap the isolated child while retaining its own workspace. A managed review publish is refused while the unfurled/unreaped descendants remain; after folding and cleanup, the lead publishes and the owner can inspect the exact pinned base/tip and point-in-time verification in `demi review get`. The test suite runs the CLI and RPC workflow against fake Pi throughout; it is not permission to run a live harness call.
 
+## Disposable director-thread journey
+
+Use the same temporary-state fake-Pi `World` as the workspace journey. Build from the candidate rather than restarting the owner's daemon:
+
+```sh
+RUSTUP_TOOLCHAIN=1.96.1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --offline --locked -p demi-it --test daemon director_threads_cases::
+RUSTUP_TOOLCHAIN=1.96.1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --offline --locked -p demi-it --test tui tui_launches_named_peer
+```
+
+The owner opens Demi on the primary, uses `space n` to name a peer and `g` or the tree to move between conversations. Each conversation retains its own draft and history; switching does not park the previous director. A director can start a named peer with a seed task, but that does not put the peer in its tree: attempts to see or control the peer by id fail, and the peer's results and questions reach its own tree and the owner only. A daemon restart restores identities and history but does not replay prompts; `demi director new` still retires only the primary. On a candidate installation, an already-running bridge needs a harness relaunch to gain new tools; don't treat this scripted journey as a live Pi or Mac check.
+
 ## Feature-review candidate
 
 Owner-only acceptance, not yet run. Use a disposable Git-backed jj repository, temporary Demi state and a candidate build—not your installed daemon or registry. Follow the [two-round exercise](FEATURE-REVIEW-MVP.md#cli-handoff-and-owner-acceptance-script). Reopen Demi, press `space v` without selecting an agent, and within 30 seconds identify what changed, pending decisions, open blockers, current evidence gaps and approval. Verify round 1 evidence and approval remain in `demi review get <feature> --round 1`, not in round 2. Escape should preserve the original pane and draft.

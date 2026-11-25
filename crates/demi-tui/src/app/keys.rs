@@ -3,10 +3,10 @@ use super::host::HostAction;
 use super::text::{slash_parts, unquote_path};
 use super::tree::resume_all_order;
 use super::{
-    App, AtState, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
-    NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING, PendingSubmit, PickerKind,
-    SLASH_LOADING, SLASH_WAITING, StatusKind, TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS,
-    UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
+    App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT,
+    Listing, NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING,
+    PendingSubmit, PickerKind, SLASH_LOADING, SLASH_WAITING, StatusKind,
+    TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS, UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -37,6 +37,10 @@ impl App {
         self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
+        if self.director_create.is_some() {
+            self.director_create_key(key);
+            return None;
+        }
         if self.focus == Focus::Board {
             if self.help {
                 self.route_help_key(key);
@@ -350,6 +354,7 @@ impl App {
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
             CrosstermKeyCode::Char('r') if self.focus != Focus::Inbox => self.open_inbox(),
+            CrosstermKeyCode::Char('g') => self.focus_director(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
             _ => return false,
         }
@@ -372,6 +377,57 @@ impl App {
         }
     }
 
+    pub(super) fn open_director_create(&mut self) {
+        if self.mutation_pending {
+            self.set_status("Another action is in progress; try again".into());
+            return;
+        }
+        self.director_create = Some(DirectorCreateDialog::default());
+        self.popup.picker = None;
+        self.popup.picker_load = None;
+        self.dirty = true;
+    }
+
+    fn director_create_key(&mut self, key: KeyEvent) {
+        let Some(mut dialog) = self.director_create.take() else {
+            return;
+        };
+        match key.code {
+            CrosstermKeyCode::Esc => {
+                self.set_status("Director creation cancelled".into());
+            }
+            CrosstermKeyCode::Enter => {
+                let name = dialog.name.trim().to_owned();
+                if name.is_empty() {
+                    self.set_status("A director name is required".into());
+                    self.director_create = Some(dialog);
+                } else if self.mutation_pending {
+                    self.set_status("Another action is in progress; try again".into());
+                    self.director_create = Some(dialog);
+                } else if self.queue(Work::DirectorCreate { name: name.clone() }) {
+                    self.set_status(format!("Creating director {name}…"));
+                } else {
+                    self.director_create = Some(dialog);
+                }
+            }
+            CrosstermKeyCode::Backspace => {
+                dialog.name.pop();
+                self.director_create = Some(dialog);
+            }
+            CrosstermKeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control() =>
+            {
+                dialog.name.push(ch);
+                self.director_create = Some(dialog);
+            }
+            _ => self.director_create = Some(dialog),
+        }
+        self.dirty = true;
+    }
+
     pub(super) fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
         let Some(binding) = LEADER.iter().find(|binding| binding.matches(key)) else {
             self.set_status(UNKNOWN_LEADER_KEY.into());
@@ -389,6 +445,10 @@ impl App {
                 None
             }
             (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
+            (LeaderAction::NewDirector, _) => {
+                self.open_director_create();
+                None
+            }
             (LeaderAction::Park, Some(id)) => {
                 let status = format!("Parking {}…", self.agent_name(&id));
                 let work = self.stop_work(id, StopMode::Park);
@@ -545,7 +605,6 @@ impl App {
             CrosstermKeyCode::Char('l') | CrosstermKeyCode::Right => self.fold_tree_row(false),
             CrosstermKeyCode::PageUp => self.move_tree(-(PAGE_ROWS as isize)),
             CrosstermKeyCode::PageDown => self.move_tree(PAGE_ROWS as isize),
-            CrosstermKeyCode::Char('g') => self.focus_director(),
             _ => {}
         }
     }

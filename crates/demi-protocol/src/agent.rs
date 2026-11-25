@@ -19,7 +19,7 @@ pub enum HarnessId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// The single global director (owner, default D).
+    /// A top-level director, with its own conversation and descendants.
     Director,
     Worker,
 }

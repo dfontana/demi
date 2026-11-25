@@ -3,6 +3,7 @@
 
 use super::super::{App, Focus, LinkState};
 use demi_protocol::agent::AgentRow;
+use demi_protocol::ids::AgentId;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -84,6 +85,71 @@ fn app(agents: Vec<AgentRow>, selected: &str) -> App {
         focus: Focus::Tree,
         ..App::default()
     }
+}
+
+fn peer_roots() -> Vec<AgentRow> {
+    vec![
+        agent("thread-10", "Thread 10", None, json!({"role":"director"})),
+        agent("worker-10", "worker 10", Some("thread-10"), json!({})),
+        agent("thread-2", "Thread 2", None, json!({"role":"director"})),
+        agent("worker-2", "worker 2", Some("thread-2"), json!({})),
+    ]
+}
+
+#[test]
+fn peer_thread_switch_uses_natural_root_order_and_restores_each_selection() {
+    let mut app = app(peer_roots(), "worker-2");
+    app.select_director_thread(&AgentId::from("thread-2"));
+    assert_eq!(
+        app.selected,
+        Some("worker-2".into()),
+        "same-root click preserves descendant"
+    );
+
+    app.focus_director();
+    assert_eq!(
+        app.selected,
+        Some("thread-10".into()),
+        "natural ordering advances 2 → 10"
+    );
+    app.selected = Some("worker-10".into());
+    app.focus_director();
+    assert_eq!(
+        app.selected,
+        Some("worker-2".into()),
+        "switching back restores thread 2's selection"
+    );
+
+    app.select_director_thread(&AgentId::from("thread-10"));
+    assert_eq!(
+        app.selected,
+        Some("worker-10".into()),
+        "explicit switching restores thread 10's selection"
+    );
+}
+
+#[test]
+fn native_selection_changes_are_remembered_when_leaving_a_root() {
+    let mut app = app(peer_roots(), "worker-2");
+    app.sync_editor_agent();
+    app.selected = Some("thread-10".into());
+    app.sync_editor_agent();
+
+    app.select_director_thread(&AgentId::from("thread-2"));
+    assert_eq!(app.selected, Some("worker-2".into()));
+}
+
+#[test]
+fn one_root_g_still_focuses_the_primary_director() {
+    let mut app = app(
+        vec![
+            agent("root", "Demi", None, json!({"role":"director"})),
+            agent("worker", "worker", Some("root"), json!({})),
+        ],
+        "worker",
+    );
+    app.focus_director();
+    assert_eq!(app.selected, Some("root".into()));
 }
 
 /// Draws the whole TUI; returns the buffer and the tree pane.

@@ -83,7 +83,10 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
     w.expect_case("worker", vec![start("hold capacity")]);
     let holder = c.spawn(&w.path("work"), "hold capacity");
     c.working(&holder);
-    let queued = c.spawn(&w.path("work"), "first task");
+    let director = ensure_director(&mut c);
+    let queued = w
+        .agent_client(&director)
+        .spawn(&w.path("work"), "first task");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     assert_eq!(
         c.ok("agents.send", json!({"id":queued,"text":"second note"})),
@@ -97,7 +100,6 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
         "queued"
     );
     // An agent's send is held already attributed; the owner's stay plain.
-    let director = c.id("director.ensure", json!({}));
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
     let director_note = agent_msg(&director_name, &director, "director note");
     let queued_reply = json!({"reply":{"success":true,"data":{"disposition":"queued"}}});
@@ -407,15 +409,15 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
     let blocker = busy(&w, "hold capacity for slash preflight");
     let holder = c.spawn(&w.path("work"), &blocker);
     c.working(&holder);
-    let target = c.spawn(&w.path("work"), "before slash");
     let director = c.id("director.ensure", json!({}));
     c.idle(&director);
+    let mut from_director = w.agent_client(&director);
+    let target = from_director.spawn(&w.path("work"), "before slash");
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
     assert_eq!(
         c.ok("agents.send", json!({"id":target,"text":"/fix-tests run"})),
         "queued"
     );
-    let mut from_director = w.agent_client(&director);
     assert_eq!(
         from_director.ok(
             "agents.send",
@@ -423,6 +425,7 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
         ),
         "queued"
     );
+    c.ok("agents.stop", json!({"id":director,"mode":"kill"}));
 
     staged_batch(
         &w,
@@ -461,7 +464,7 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
             .iter()
             .map(|update| update["_meta"]["demi"]["origin"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["human", "human", "director"],
+        ["director", "human", "director"],
         "reducer attribution remains aligned with each input through preflight"
     );
 }

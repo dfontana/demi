@@ -32,7 +32,7 @@ What Demi won't do, by the owner's decision. Don't build these, or design around
 
 ## TUI
 
-- **Dispatch from the TUI.** The director dispatches (2026-11-07).
+- **Worker dispatch from the TUI.** The director dispatches (2026-11-07). Launching an independent top-level conversation is a separate owner action.
 - **Expand-all tool rows and a global thinking toggle** (2026-11-07).
 - **A model-cycling key** (2026-11-07); the model picker stays.
 - **Input history across TUI restarts** (2026-11-07).

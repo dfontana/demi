@@ -14,7 +14,8 @@ use demi_protocol::agent::{
 };
 use demi_protocol::control::{CompactParams, ConfigureParams, ModelInfo};
 use demi_protocol::daemon::{
-    Disposition, RequestsListParams, RespondParams, SendMode, SendParams, StopMode, StopParams,
+    DirectorCreateParams, Disposition, RequestsListParams, RespondParams, SendMode, SendParams,
+    StopMode, StopParams,
 };
 use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
 use demi_protocol::ids::{AgentId, WorkspaceId};
@@ -36,6 +37,13 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Director {
             action: DirectorAction::New,
         } => director_new(c),
+        Cmd::Director {
+            action: DirectorAction::Create { name, task },
+        } => {
+            let result = c.director_create(DirectorCreateParams { name, task })?;
+            outln!("{}  {} (independent director)", result.name, result.id);
+            Ok(())
+        }
         Cmd::Dispatch(d) => dispatch(c, d),
         Cmd::Ls { json } => list(c, json),
         Cmd::Send {

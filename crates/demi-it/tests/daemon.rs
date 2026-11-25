@@ -423,6 +423,8 @@ mod capacity_cases;
 mod delivery_cases;
 #[path = "desktop/mod.rs"]
 mod desktop_cases;
+#[path = "integration/director_threads.rs"]
+mod director_threads_cases;
 #[path = "integration/mod.rs"]
 mod integration_cases;
 #[path = "mcp/mod.rs"]
@@ -900,8 +902,8 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
         refused.unwrap_err()["message"]
             .as_str()
             .unwrap()
-            .contains("global director is managed"),
-        "clients cannot create another root director"
+            .contains("director create"),
+        "agents.spawn cannot create a director"
     );
 }
 
@@ -1272,22 +1274,37 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     );
 
     let mut from_director = world.agent_client(&director);
+    let own_worker = from_director.id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":world.path("work"),"name":"owned-for-send"}),
+    );
+    human.idle(&own_worker);
     let director_send = agent_msg(
         director_row["name"].as_str().unwrap(),
         &director,
         "director send",
     );
-    text_case(&world, &director_send, "director message handled");
+    let send_gate = routing_gate(&world, "worker", &director_send, "director message handled");
     from_director.ok(
         "agents.send",
-        json!({"id":root,"text":"director send","origin":"human"}),
+        json!({"id":own_worker,"text":"director send","origin":"human"}),
     );
+    routing_result(
+        &world,
+        "director",
+        &own_worker,
+        "owned-for-send",
+        1,
+        "director message handled",
+        "director received send result",
+    );
+    send_gate.release();
     assert!(wait(|| human
-        .messages(&root)
+        .messages(&director)
         .iter()
-        .any(|(_, text)| text == "director message handled")));
+        .any(|(_, text)| text == "director received send result")));
     assert_eq!(
-        prompt(&root, &director_send)["_meta"]["demi"]["origin"],
+        prompt(&own_worker, &director_send)["_meta"]["demi"]["origin"],
         "director"
     );
 
@@ -1448,7 +1465,7 @@ fn caller_identity_derives_tree_depth_and_message_origin() {
     human.idle(&grandchild);
 
     let tree = human.ok("agents.list", json!({}));
-    assert_eq!(tree.as_array().unwrap().len(), 5);
+    assert_eq!(tree.as_array().unwrap().len(), 6);
     let before = human.transcript(&grandchild)["entries"].clone();
     world.restart();
     let mut human = world.client();
@@ -1570,15 +1587,18 @@ fn queued_pi_messages_keep_caller_origins_in_history_across_daemon_restart() {
 }
 
 #[test]
-fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
+fn agent_remove_is_limited_to_the_callers_subtree() {
     let mut w = World::new();
     w.start();
     let mut human = w.client();
     let director = ensure_director(&mut human);
     let parent_task = text_case(&w, "parent", "parent handled");
-    let sibling_task = text_case(&w, "sibling", "sibling handled");
     let parent = human.spawn(&w.path("work"), &parent_task);
-    let sibling = human.spawn(&w.path("work"), &sibling_task);
+    let mut from_director = w.agent_client(&director);
+    let sibling = from_director.id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work")}),
+    );
     let mut from_parent = w.agent_client(&parent);
     let child = from_parent.id(
         "agents.spawn",
@@ -1598,12 +1618,11 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
             error["message"]
                 .as_str()
                 .unwrap()
-                .contains("outside your subtree"),
+                .contains("outside your reach"),
             "{error}"
         );
     }
     from_parent.ok("agents.remove", json!({"id": child, "workspace": "keep"}));
-    let mut from_director = w.agent_client(&director);
     from_director.ok("agents.remove", json!({"id": sibling}));
     let left: Vec<String> = human
         .ok("agents.list", json!({}))
@@ -2089,16 +2108,17 @@ fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
     w.start();
     let mut owner = w.client();
     let director_a = ensure_director(&mut owner);
-    // The global director is unique; an unrelated human-rooted worker forms
-    // the other subtree without manufacturing a second director.
     let running = |task: &str| {
         json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
             {"reply":{"success":true,"data":{"disposition":"started"}}},{"record":{"type":"agent_start"}}
         ]})
     };
     let parent_work = "unrelated subtree parent";
-    w.expect_case("worker", vec![running(parent_work)]);
-    let director_b = owner.spawn(&w.path("work"), parent_work);
+    w.expect_case("director", vec![running(parent_work)]);
+    let director_b = owner.id(
+        "director.create",
+        json!({"name":"other-root", "task":parent_work}),
+    );
     owner.working(&director_b);
     // Keep result routing out of this access/scope test, without a fabricated
     // reply to a generated request envelope the test never observes.
@@ -2170,11 +2190,21 @@ fn agent_inbox_lists_only_descendant_requests_and_humans_see_all() {
             .unwrap()
             .contains("outside the caller's subtree")
     );
-    // The detail endpoint follows the same scope for request bodies; the
-    // row (with its open-request count) remains visible.
-    let detail = a.ok("agents.get", json!({"id":unrelated}));
-    assert_eq!(detail["requests"], json!([]));
-    assert_eq!(detail["row"]["openRequests"], 1);
+    // The peer does not reveal a row or request count. Same-tree detail
+    // still reveals only descendants' request bodies.
+    let detail = a
+        .request("agents.get", json!({"id":unrelated}))
+        .unwrap_err();
+    assert!(
+        detail["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside your tree")
+    );
+    assert_eq!(
+        child_client.ok("agents.get", json!({"id":child}))["requests"],
+        json!([])
+    );
     assert_eq!(
         a.ok("agents.get", json!({"id":grandchild}))["requests"]
             .as_array()
@@ -2340,7 +2370,18 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
                 .unwrap()
                 .contains("no_queue")
         );
-        let limited = c.id("agents.spawn", spec);
+        let director = if action == "send" {
+            let id = ensure_director(&mut c);
+            c.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+            c.until(&id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
+            Some(id)
+        } else {
+            None
+        };
+        let limited = match &director {
+            Some(id) => w.agent_client(id).id("agents.spawn", spec),
+            None => c.id("agents.spawn", spec),
+        };
         let tail = c.spawn(&w.path("work"), &tail_task);
         let planned = c.row(&limited);
         assert_eq!(planned["lifecycle"]["state"], "queued");
@@ -2357,42 +2398,29 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
 
         let reason = "the previous turn stopped on a rate limit";
         let prefix = common::pi_resume_text(&w, &limited, 1, reason);
-        let (continued, origin) = if action == "resume" {
-            (prefix, "demi")
-        } else {
-            let director = c.id("director.ensure", json!({}));
-            c.idle(&director);
-            let name = c.row(&director)["name"].as_str().unwrap().to_owned();
+        let (continued, origin) = if let Some(director) = &director {
+            let name = c.row(director)["name"].as_str().unwrap().to_owned();
             (
                 format!(
                     "{prefix}\n\n{}",
-                    agent_msg(&name, &director, "continue after limit")
+                    agent_msg(&name, director, "continue after limit")
                 ),
                 "director",
             )
+        } else {
+            (prefix, "demi")
         };
         text_case(&w, &continued, "continued after rate limit");
-        if action == "resume" {
-            c.ok("agents.resume", json!({"id":limited}));
-        } else {
-            let director = c
-                .ok("agents.list", json!({}))
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["role"] == "director")
-                .unwrap()["id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let mut from_director = w.agent_client(&director);
+        if let Some(director) = &director {
             assert_eq!(
-                from_director.ok(
+                w.agent_client(director).ok(
                     "agents.send",
                     json!({"id":limited,"text":"continue after limit"})
                 ),
                 "queued"
             );
+        } else {
+            c.ok("agents.resume", json!({"id":limited}));
         }
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
@@ -2409,7 +2437,14 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             .filter(|entry| entry["update"]["sessionUpdate"] == "user_message_chunk")
             .collect();
         assert_eq!(users.len(), 2, "original task is not replayed");
-        assert_eq!(users[0]["update"]["_meta"]["demi"]["origin"], "human");
+        assert_eq!(
+            users[0]["update"]["_meta"]["demi"]["origin"],
+            if director.is_some() {
+                "director"
+            } else {
+                "human"
+            }
+        );
         assert_eq!(users[1]["update"]["content"]["text"], continued);
         assert_eq!(users[1]["update"]["_meta"]["demi"]["origin"], origin);
         assert!(c.messages(&limited).contains(&(
@@ -3610,7 +3645,7 @@ fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
     c.idle(&child);
     from_worker.ok("agents.wait", json!({"ids": [child], "timeoutMs": 0}));
 
-    // The director reaches any other agent; the owner's sends stay plain.
+    // The director reaches its descendants; the owner's sends stay plain.
     let from_above = agent_msg(&director_name, &director, "from above");
     text_case(&w, &from_above, "child accepted director message");
     from_director.ok("agents.send", json!({"id": child, "text": "from above"}));

@@ -6,7 +6,7 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    Notification, NotificationSettings, SendMode, StopMode, TuiPresenceParams,
+    Notification, NotificationSettings, SendMode, SpawnResult, StopMode, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub agents: Vec<AgentRow>,
+    /// Stable primary identity from `director.ensure`; other directors are peers.
+    pub primary_director_id: Option<AgentId>,
     pub requests: Vec<InteractionRequest>,
     pub notification_settings: NotificationSettings,
 }
@@ -64,6 +66,8 @@ pub trait Host {
     ) -> Result<Box<dyn Subscription>, String>;
     /// Fetch rows and the open inbox.
     fn snapshot(&mut self) -> Result<Snapshot, String>;
+    /// Create a named peer director without replacing or pausing another root.
+    fn director_create(&mut self, name: String) -> Result<SpawnResult, String>;
     /// Fetch durable feature-review summaries. Optional until the host/daemon
     /// supports review.v1.
     fn review_list(&mut self) -> Result<Vec<ReviewSummary>, String> {

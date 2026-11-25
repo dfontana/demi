@@ -302,7 +302,7 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
 }
 
 #[test]
-fn configured_name_ambiguity_on_restart_surfaces_a_domain_error_and_leaves_db_unchanged() {
+fn ambiguous_legacy_primary_on_restart_refuses_to_guess_and_leaves_db_unchanged() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
@@ -314,18 +314,18 @@ fn configured_name_ambiguity_on_restart_surfaces_a_domain_error_and_leaves_db_un
     );
     c.idle(&other);
     w.kill_daemon();
-    // Reproduce an ambiguous persisted registry; the public spawn API rightly
-    // refuses creating a second global director.
+    // Reproduce an ambiguous legacy DB without a pinned primary identity.
+    sql(&w, "DELETE FROM meta WHERE key = 'primary_director_id'");
     sql(
         &w,
-        &format!("UPDATE agents SET role = '\"director\"' WHERE id = '{other}'"),
+        &format!("UPDATE agents SET role = '\"director\"', depth = 0 WHERE id = '{other}'"),
     );
     name_config(&w, Some("Demi"));
     let before = persisted_director_state(&w);
     let error = refused_startup(&w);
     assert_eq!(
         error.trim(),
-        "demi: director.name: multiple global directors exist; refusing to rename an ambiguous director"
+        "demi: multiple root directors exist without a primary identity; refusing to choose one"
     );
     assert_eq!(persisted_director_state(&w), before);
 }

@@ -1,5 +1,6 @@
-//! Opt-in ntfy phone push (DESIGN §12) end to end: a fake `curl` first on
-//! PATH records every call, so nothing reaches the network or the real curl.
+//! Opt-in ntfy phone push (DESIGN §12) end to end: most tests put a fake
+//! `curl` first on PATH. The multi-root case uses real curl against loopback
+//! only; it has no route to an external server.
 use super::desktop_cases::{answer, failed, question};
 use super::*;
 use common::pi_text_exchange;
@@ -112,6 +113,135 @@ fn quiet_for(w: &World, n: usize, duration: Duration) {
     assert_eq!(got.len(), n, "unexpected ntfy calls: {got:?}");
 }
 
+struct HttpAlert {
+    path: String,
+    title: String,
+    body: String,
+}
+
+struct LoopbackNtfy {
+    address: std::net::SocketAddr,
+    alerts: std::sync::mpsc::Receiver<HttpAlert>,
+    stop: std::sync::mpsc::Sender<()>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackNtfy {
+    fn bind() -> Self {
+        use std::io::{BufRead, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (alert_tx, alerts) = mpsc::channel();
+        let (stop, stop_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("loopback ntfy accept: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                input.read_line(&mut request).unwrap();
+                let path = request
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut title = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    input.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("title") {
+                            title = value.trim().to_owned();
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                assert!(content_length <= 4096, "unexpected loopback body size");
+                let mut body = vec![0; content_length];
+                input.read_exact(&mut body).unwrap();
+                alert_tx
+                    .send(HttpAlert {
+                        path,
+                        title,
+                        body: String::from_utf8(body).unwrap(),
+                    })
+                    .unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        Self {
+            address,
+            alerts,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn next(&self) -> HttpAlert {
+        self.alerts
+            .recv_timeout(Duration::from_secs(10))
+            .expect("real curl did not post to the loopback ntfy server")
+    }
+
+    fn assert_quiet(&self, duration: Duration) {
+        match self.alerts.recv_timeout(duration) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(alert) => panic!("unexpected alert after daemon restart: {}", alert.title),
+            Err(error) => panic!("loopback ntfy server stopped unexpectedly: {error}"),
+        }
+    }
+}
+
+impl Drop for LoopbackNtfy {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+fn use_real_curl_for_loopback(w: &World) -> bool {
+    let Some(curl) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("curl"))
+        .find(|path| path.is_absolute() && path.is_file())
+    else {
+        return false;
+    };
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let wrapper = format!(
+        "#!/bin/sh\nunset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy\nexport NO_PROXY='*' no_proxy='*'\nexec {} \"$@\"\n",
+        quote(&curl)
+    );
+    let path = w.path("fake-bin/curl");
+    fs::write(&path, wrapper).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    true
+}
+
 #[test]
 fn ntfy_pushes_director_attention_once_with_fixed_text_and_curl_arguments() {
     let mut w = ntfy_world();
@@ -209,6 +339,82 @@ fn ntfy_pushes_director_attention_once_with_fixed_text_and_curl_arguments() {
         calls(&w)[5].body,
         "director: stopped after a rate limit. Check Demi."
     );
+}
+
+#[test]
+fn ntfy_peer_roots_are_independent_over_loopback_and_restart_is_silent() {
+    let loopback = LoopbackNtfy::bind();
+    let mut w = ntfy_world();
+    if !use_real_curl_for_loopback(&w) {
+        eprintln!("skipping: needs curl on PATH");
+        return;
+    }
+    w.config(format!(
+        "[notify.ntfy]\nserver_url = 'http://{}/prefix/'\ntopic = 'test-topic'\n",
+        loopback.address
+    ));
+    w.start();
+    let mut owner = w.client();
+    let primary = ensure_director(&mut owner);
+    let primary_task = "primary remains busy";
+    let primary_gate = routing_gate(&w, "director", primary_task, "primary finished");
+    let peer_task = "peer asks a question";
+    let peer_seed = format!(
+        "Director-provided starting task for this independent thread (not an owner message):\n\n{peer_task}"
+    );
+    let capture =
+        include_str!("../../../../fixtures/pi/pi-ext-ui-select-answer-then-abort-pending.jsonl");
+    let mut dialog = common::pi_capture(capture, "out", |record| record["method"] == "select");
+    dialog["id"] = json!("peer-question");
+    w.expect_case(
+        "director",
+        vec![json!({
+            "expect":{"type":"prompt","message":peer_seed,"streamingBehavior":"steer"},
+            "emit":[
+                {"reply":{"success":true,"data":{"disposition":"started"}}},
+                {"record":{"type":"agent_start"}},
+                {"record":dialog}
+            ]
+        })],
+    );
+
+    // The primary is still in a model turn when the peer opens its own
+    // request. That attention must reach the shared ntfy sink immediately.
+    send(&mut owner, &primary, primary_task);
+    owner.working(&primary);
+    let mut from_primary = w.agent_client(&primary);
+    let peer = from_primary.id("director.create", json!({"name":"Peer", "task":peer_task}));
+    owner.until(&peer, "peer question", |row| {
+        row["status"] == "waiting_input" && row["openRequests"] == 1
+    });
+    let peer_question = loopback.next();
+    assert_eq!(peer_question.path, "/prefix/test-topic");
+    assert_eq!(peer_question.title, "Director needs input");
+    assert_eq!(peer_question.body, "Peer: waiting for your answer in Demi.");
+    assert!(owner.ok("agents.result", json!({"id":primary})).is_null());
+
+    // The primary's own success is notified while the unrelated peer remains
+    // blocked on its question; peer state neither delays nor consumes its idle.
+    primary_gate.release();
+    owner.idle(&primary);
+    let primary_idle = loopback.next();
+    assert_eq!(primary_idle.path, "/prefix/test-topic");
+    assert_eq!(primary_idle.title, "Director settled");
+    assert_eq!(
+        primary_idle.body,
+        "director: finished; no agents have work in progress."
+    );
+    assert_eq!(owner.row(&peer)["status"], "waiting_input");
+
+    let primary_pid = common::pi_pid(&w, &primary, 1);
+    let peer_pid = common::pi_pid(&w, &peer, 1);
+    w.restart();
+    let mut owner = w.client();
+    common::wait_for_child_exit(primary_pid);
+    common::wait_for_child_exit(peer_pid);
+    assert_eq!(owner.row(&primary)["lifecycle"]["state"], "interrupted");
+    assert_eq!(owner.row(&peer)["lifecycle"]["state"], "interrupted");
+    loopback.assert_quiet(Duration::from_secs(5));
 }
 
 #[test]

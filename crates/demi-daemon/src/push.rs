@@ -281,6 +281,8 @@ struct Snapshot {
     // but must not re-arm a previously sent settlement.
     meaningful_busy: bool,
     idle: bool,
+    /// Every actor in this root's tree has finished restoring its event stream.
+    tree_restored: bool,
 }
 
 /// How far the service has come. Only the order matters: a root record can
@@ -300,8 +302,6 @@ enum Phase {
     RootBaselined,
     /// Both baselines are taken; every transition may alert.
     IdleBaselined,
-    /// Shutdown: never send again.
-    Stopping,
 }
 
 impl Phase {
@@ -330,7 +330,15 @@ struct State {
     idle_sent: Option<IdleKey>,
     historical_idle: Option<IdleKey>,
     idle_since: Option<(IdleKey, Instant)>,
+}
+
+#[derive(Default)]
+struct ServiceState {
+    started: bool,
+    stopping: bool,
     failure_logged: bool,
+    roots: HashMap<AgentId, State>,
+    non_roots: HashSet<AgentId>,
 }
 
 impl State {
@@ -482,7 +490,7 @@ impl State {
 }
 
 pub(crate) struct PushService {
-    state: Mutex<State>,
+    state: Mutex<ServiceState>,
     curl: String,
     cancel: tokio::sync::watch::Sender<bool>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -500,21 +508,26 @@ impl Default for PushService {
 }
 
 impl PushService {
-    fn in_director_tree(daemon: &Daemon, agent: &AgentRecord) -> Result<bool> {
-        if agent.is_root_director() {
-            return Ok(true);
+    /// Return the parentless director which owns this agent's current tree.
+    /// Each peer director has an independent push state and idle boundary.
+    fn root_director(daemon: &Daemon, agent: &AgentRecord) -> Result<Option<AgentRecord>> {
+        let mut current = agent.clone();
+        let mut visited = HashSet::new();
+        loop {
+            if current.is_root_director() {
+                return Ok(Some(current));
+            }
+            let Some(parent) = current.parent_id.as_ref() else {
+                return Ok(None);
+            };
+            if !visited.insert(parent.clone()) {
+                return Ok(None);
+            }
+            let Some(record) = daemon.reg.agent(parent)? else {
+                return Ok(None);
+            };
+            current = record;
         }
-        let Some(director) = daemon
-            .reg
-            .directors()?
-            .into_iter()
-            .find(|director| director.is_root_director())
-        else {
-            return Ok(false);
-        };
-        daemon
-            .reg
-            .has_ancestor(agent.parent_id.clone(), &director.id)
     }
 
     #[cfg(test)]
@@ -525,92 +538,149 @@ impl PushService {
         }
     }
 
-    fn phase(&self) -> Phase {
-        self.state.lock().unwrap().phase
+    fn stopping(&self) -> bool {
+        self.state.lock().unwrap().stopping
     }
 
     pub fn start(&self, daemon: &Daemon) {
-        if daemon.cfg.ntfy.is_some() {
-            {
-                let mut state = self.state.lock().unwrap();
-                state.phase = match state.phase {
+        if daemon.cfg.ntfy.is_none() {
+            return;
+        }
+        let Ok(agents) = daemon.reg.agents() else {
+            return;
+        };
+        let roots: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.is_root_director())
+            .map(|agent| agent.id.clone())
+            .collect();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.started = true;
+            for root in &roots {
+                let root_state = state.roots.entry(root.clone()).or_default();
+                root_state.phase = match root_state.phase {
                     Phase::NotStarted => Phase::Started,
                     Phase::RootBaselinedEarly => Phase::RootBaselined,
                     phase => phase,
                 };
             }
-            self.baseline_when_restored(daemon);
+        }
+        for root in roots {
+            self.baseline_when_restored(daemon, &root);
         }
     }
 
-    fn baseline_when_restored(&self, daemon: &Daemon) -> bool {
-        if !self.phase().started() {
-            return false;
+    fn baseline_when_restored(&self, daemon: &Daemon, director: &AgentId) -> bool {
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.started || state.stopping {
+                return false;
+            }
+            let root_state = state.roots.entry(director.clone()).or_default();
+            if root_state.phase == Phase::IdleBaselined {
+                return true;
+            }
+            if root_state.phase == Phase::NotStarted {
+                root_state.phase = Phase::Started;
+            }
+            if !root_state.phase.started() && !root_state.phase.root_baselined() {
+                return false;
+            }
         }
-        let Ok(snapshot) = self.condition(daemon) else {
+        let Ok(Some(snapshot)) = self.condition(daemon, director) else {
             return false;
         };
-        if snapshot
-            .as_ref()
-            .is_some_and(|root| !daemon.notification_actor_restored(&root.director))
-        {
+        if !daemon.notification_actor_restored(director) {
             return false;
         }
         let mut state = self.state.lock().unwrap();
-        if state.phase == Phase::Started {
-            state.baseline(snapshot.as_ref());
-            state.phase = Phase::RootBaselined;
+        if state.stopping {
+            return false;
         }
-        if state.phase == Phase::RootBaselined && daemon.notifications_restored() {
-            state.finish_idle_baseline(snapshot.as_ref());
-            state.phase = Phase::IdleBaselined;
+        let root_state = state.roots.entry(director.clone()).or_default();
+        if root_state.phase == Phase::Started {
+            root_state.baseline(Some(&snapshot));
+            root_state.phase = Phase::RootBaselined;
         }
-        // A shutdown meanwhile ends the service.
-        state.phase != Phase::Stopping
+        if root_state.phase == Phase::RootBaselined && snapshot.tree_restored {
+            root_state.finish_idle_baseline(Some(&snapshot));
+            root_state.phase = Phase::IdleBaselined;
+        }
+        true
     }
 
     /// Before applying a root record past its own replay cursor, consume only
     /// the preceding historical snapshot. Unrelated replay cannot delay/drop
     /// this root's new questions or transient (nonpersisted) error notices.
     pub fn live_boundary(&self, daemon: &Daemon, agent: &AgentId) {
-        let phase = self.phase();
-        if daemon.cfg.ntfy.is_none() || phase.root_baselined() || phase == Phase::Stopping {
+        if daemon.cfg.ntfy.is_none() {
             return;
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if state.stopping
+                || state.non_roots.contains(agent)
+                || state
+                    .roots
+                    .get(agent)
+                    .is_some_and(|root| root.phase.root_baselined())
+            {
+                return;
+            }
         }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
         if !record.is_root_director() {
+            let mut state = self.state.lock().unwrap();
+            if !state.stopping {
+                state.non_roots.insert(agent.clone());
+            }
             return;
         }
-        let Ok(snapshot) = self.condition(daemon) else {
+        let Ok(snapshot) = self.condition(daemon, agent) else {
+            return;
+        };
+        let Some(snapshot) = snapshot else {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        let next = match state.phase {
-            Phase::NotStarted => Phase::RootBaselinedEarly,
-            Phase::Started => Phase::RootBaselined,
-            _ => return,
+        if state.stopping {
+            return;
+        }
+        let started = state.started;
+        let root_state = state.roots.entry(agent.clone()).or_default();
+        if root_state.phase.root_baselined() {
+            return;
+        }
+        root_state.baseline(Some(&snapshot));
+        root_state.phase = if started {
+            Phase::RootBaselined
+        } else {
+            Phase::RootBaselinedEarly
         };
-        state.baseline(snapshot.as_ref());
-        state.phase = next;
     }
 
     pub fn run_started(&self, daemon: &Daemon, agent: &AgentId, generation: u64) {
-        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
+        if daemon.cfg.ntfy.is_none() || self.stopping() {
             return;
         }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
-        if !Self::in_director_tree(daemon, &record).unwrap_or(false) {
+        let Ok(Some(director)) = Self::root_director(daemon, &record) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.stopping {
             return;
         }
-        let mut state = self.state.lock().unwrap();
-        state.work = state.work.wrapping_add(1);
-        state.idle_since = None;
-        if record.is_root_director() {
-            let run = state.runs.entry(agent.clone()).or_default();
+        let root_state = state.roots.entry(director.id.clone()).or_default();
+        root_state.work = root_state.work.wrapping_add(1);
+        root_state.idle_since = None;
+        if record.id == director.id {
+            let run = root_state.runs.entry(agent.clone()).or_default();
             run.run = generation;
             run.error = None;
         }
@@ -630,7 +700,11 @@ impl PushService {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        let run = state.runs.entry(agent.clone()).or_default();
+        if state.stopping {
+            return;
+        }
+        let root_state = state.roots.entry(agent.clone()).or_default();
+        let run = root_state.runs.entry(agent.clone()).or_default();
         run.completed = Some((
             result.turn,
             ErrorKey {
@@ -644,7 +718,7 @@ impl PushService {
 
     /// Called only for live normalized events, never historical replay.
     pub fn observe(&self, daemon: &Daemon, agent: &AgentId, event: &AgentEvent) {
-        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
+        if daemon.cfg.ntfy.is_none() || self.stopping() {
             return;
         }
         let working = matches!(event, AgentEvent::Status { status, .. } if status.is_working());
@@ -672,9 +746,9 @@ impl PushService {
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
-        if !Self::in_director_tree(daemon, &record).unwrap_or(false) {
+        let Ok(Some(director)) = Self::root_director(daemon, &record) else {
             return;
-        }
+        };
         let launch = if error.is_some() {
             daemon
                 .reg
@@ -686,14 +760,18 @@ impl PushService {
             0
         };
         let mut state = self.state.lock().unwrap();
-        if working {
-            state.work = state.work.wrapping_add(1);
-            state.idle_since = None;
-        }
-        if !record.is_root_director() {
+        if state.stopping {
             return;
         }
-        let run = state.runs.entry(agent.clone()).or_default();
+        let root_state = state.roots.entry(director.id.clone()).or_default();
+        if working {
+            root_state.work = root_state.work.wrapping_add(1);
+            root_state.idle_since = None;
+        }
+        if record.id != director.id {
+            return;
+        }
+        let run = root_state.runs.entry(agent.clone()).or_default();
         // Work status includes manual compaction, not just an agent run.
         // Only the driver's explicit run-start generation may reset identity.
         if let Some(error) = error
@@ -714,10 +792,12 @@ impl PushService {
         }
     }
 
-    fn condition(&self, daemon: &Daemon) -> Result<Option<Snapshot>> {
+    fn condition(&self, daemon: &Daemon, director_id: &AgentId) -> Result<Option<Snapshot>> {
         let agents = daemon.reg.agents()?;
-        // The registry keeps at most one director.
-        let Some(director) = agents.iter().find(|a| a.is_root_director()) else {
+        let Some(director) = agents
+            .iter()
+            .find(|a| a.id == *director_id && a.is_root_director())
+        else {
             return Ok(None);
         };
         let result = daemon.reg.result(&director.id, false)?;
@@ -761,7 +841,9 @@ impl PushService {
         // telemetry confirm quiet (the accepted-prompt -> agent_start gap).
         let mut meaningful_busy = false;
         let mut passive_busy = false;
+        let mut tree_restored = true;
         for agent in agents.iter().filter(|agent| tree_ids.contains(&agent.id)) {
+            tree_restored &= daemon.notification_actor_restored(&agent.id);
             meaningful_busy |= !daemon.reg.open_requests(Some(&agent.id))?.is_empty()
                 || matches!(
                     agent.lifecycle,
@@ -800,11 +882,12 @@ impl PushService {
             questions: requests.into_iter().map(|r| r.id.0).collect(),
             meaningful_busy,
             idle,
+            tree_restored,
         }))
     }
 
-    /// Recheck after a row changes. Director rows retain attention behavior;
-    /// only rows inside its current descendant tree can advance aggregate idle.
+    /// Recheck after a row changes. Each root retains its own attention and
+    /// idle state; a descendant can advance only its current root's idle.
     /// This lets the last delegate's settlement start the existing debounce
     /// without waiting for another director turn.
     pub fn row_changed(
@@ -813,16 +896,19 @@ impl PushService {
         agent: &AgentId,
         now: Instant,
     ) {
-        if daemon.cfg.ntfy.is_none() || self.phase() == Phase::Stopping {
+        if daemon.cfg.ntfy.is_none() || self.stopping() {
             return;
         }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
+        let Ok(Some(director)) = Self::root_director(daemon, &record) else {
+            return;
+        };
         if record.is_root_director() {
-            self.check(daemon, now);
-        } else if Self::in_director_tree(daemon, &record).unwrap_or(false) {
-            self.check_idle(daemon, now);
+            self.check_inner(daemon, &director.id, now, true);
+        } else {
+            self.check_idle(daemon, &director.id, now);
         }
     }
 
@@ -830,39 +916,65 @@ impl PushService {
     /// events/lifecycle changes, and every two seconds for aggregate idle.
     /// Polling never retries a failed transition or sends idle spam.
     pub fn check(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant) {
-        self.check_inner(daemon, now, true);
+        if daemon.cfg.ntfy.is_none() || self.stopping() {
+            return;
+        }
+        let Ok(agents) = daemon.reg.agents() else {
+            return;
+        };
+        let roots: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.is_root_director())
+            .map(|agent| agent.id.clone())
+            .collect();
+        for root in roots {
+            self.check_inner(daemon, &root, now, true);
+        }
     }
 
-    fn check_idle(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant) {
-        self.check_inner(daemon, now, false);
+    fn check_idle(self: &std::sync::Arc<Self>, daemon: &Daemon, director: &AgentId, now: Instant) {
+        self.check_inner(daemon, director, now, false);
     }
 
-    fn check_inner(self: &std::sync::Arc<Self>, daemon: &Daemon, now: Instant, attention: bool) {
+    fn check_inner(
+        self: &std::sync::Arc<Self>,
+        daemon: &Daemon,
+        director: &AgentId,
+        now: Instant,
+        attention: bool,
+    ) {
         let Some(config) = daemon.cfg.ntfy.clone() else {
             return;
         };
-        if !self.baseline_when_restored(daemon) {
+        if self.stopping() || !self.baseline_when_restored(daemon, director) {
             return;
         }
         let (snapshot, alerts) = {
-            // Keep run identity and its registry snapshot in one decision;
-            // concurrent row/poll checks must not re-key an old error.
-            let mut state = self.state.lock().unwrap();
-            let Ok(Some(mut snapshot)) = self.condition(daemon) else {
-                state.idle_since = None;
+            // Keep this root's run identity and registry snapshot in one
+            // decision; another director cannot re-key its errors or idle.
+            let mut service = self.state.lock().unwrap();
+            if service.stopping {
+                return;
+            }
+            let root_state = service.roots.entry(director.clone()).or_default();
+            let Ok(Some(mut snapshot)) = self.condition(daemon, director) else {
+                root_state.idle_since = None;
                 return;
             };
-            snapshot.idle &= state.phase == Phase::IdleBaselined && daemon.notifications_restored();
+            snapshot.idle &= root_state.phase == Phase::IdleBaselined && snapshot.tree_restored;
             let alerts = if attention {
-                state.evaluate(&snapshot, now)
+                root_state.evaluate(&snapshot, now)
             } else {
-                state.evaluate_idle(&snapshot, now).into_iter().collect()
+                root_state
+                    .evaluate_idle(&snapshot, now)
+                    .into_iter()
+                    .collect()
             };
             (snapshot, alerts)
         };
         for alert in alerts {
             let mut tasks = self.tasks.lock().unwrap();
-            if self.phase() == Phase::Stopping {
+            if self.stopping() {
                 return;
             }
             tasks.retain(|task| !task.is_finished());
@@ -876,7 +988,7 @@ impl PushService {
                     .await
                 {
                     let mut state = service.state.lock().unwrap();
-                    if state.phase != Phase::Stopping && !state.failure_logged {
+                    if !state.stopping && !state.failure_logged {
                         state.failure_logged = true;
                         eprintln!(
                             "demid: ntfy push failed (later transitions still attempted): {error}"
@@ -892,7 +1004,7 @@ impl PushService {
     pub async fn shutdown(&self) {
         let tasks = {
             let mut tasks = self.tasks.lock().unwrap();
-            self.state.lock().unwrap().phase = Phase::Stopping;
+            self.state.lock().unwrap().stopping = true;
             self.cancel.send_replace(true);
             std::mem::take(&mut *tasks)
         };

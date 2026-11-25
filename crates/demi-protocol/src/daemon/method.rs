@@ -44,6 +44,7 @@ methods! {
     DAEMON_SHUTDOWN: "daemon.shutdown", Empty => Empty;
     DIRECTOR_ENSURE: "director.ensure", Empty => SpawnResult;
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
+    DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     AGENTS_LIST: "agents.list", Empty => Vec<AgentRow>;
     AGENTS_GET: "agents.get", IdParams => AgentDetail;
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;

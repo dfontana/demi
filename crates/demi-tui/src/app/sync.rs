@@ -2,9 +2,9 @@ use super::host::{Snapshot, Subscription};
 use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
-    ACTION_PENDING_STATUS, AgentDraft, App, Focus, Foreground, Hydration, Link, NO_THINKING_LEVELS,
-    NOTES_PER_TURN, PendingSubmit, Picker, PickerKind, RECONNECT, StatusKind,
-    clipboard_unavailable, disconnected_status,
+    ACTION_PENDING_STATUS, AgentDraft, App, DirectorCreateDialog, Focus, Foreground, Hydration,
+    Link, NO_THINKING_LEVELS, NOTES_PER_TURN, PendingSubmit, Picker, PickerKind, RECONNECT,
+    StatusKind, TranscriptContext, clipboard_unavailable, disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role};
@@ -27,8 +27,20 @@ impl App {
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
                 snapshot.requests.sort_by_key(|r| r.created_at);
-                self.dirty |=
-                    self.agents != snapshot.agents || self.inbox.requests != snapshot.requests;
+                self.dirty |= self.agents != snapshot.agents
+                    || self.inbox.requests != snapshot.requests
+                    || self.primary_director_id != snapshot.primary_director_id;
+                let first_snapshot = !self.authoritative_snapshot_received;
+                let was_focused_primary =
+                    self.selected.as_ref() == self.primary_director_id.as_ref();
+                self.primary_director_id = snapshot.primary_director_id;
+                self.authoritative_snapshot_received = true;
+                if (first_snapshot || self.selected.is_none() || was_focused_primary)
+                    && let Some(primary) = self.primary_director_id.as_ref()
+                    && snapshot.agents.iter().any(|row| &row.id == primary)
+                {
+                    self.selected = Some(primary.clone());
+                }
                 self.agents = snapshot.agents;
                 self.inbox.requests = snapshot.requests;
                 self.inbox.bell_enabled = snapshot.notification_settings.bell;
@@ -62,15 +74,33 @@ impl App {
     }
 
     fn agents_changed(&mut self) {
+        let existing: HashSet<AgentId> = self.agents.iter().map(|agent| agent.id.clone()).collect();
+        self.root_selection
+            .retain(|root, selected| existing.contains(root) && existing.contains(selected));
+        self.transcript_context
+            .retain(|agent, _| existing.contains(agent));
+        if self
+            .pending_root_focus
+            .as_ref()
+            .is_some_and(|pending| existing.contains(pending))
+        {
+            self.pending_root_focus = None;
+        }
+        let selected_pending_root = self
+            .pending_root_focus
+            .as_ref()
+            .is_some_and(|root| self.selected.as_ref() == Some(root));
         if self
             .selected
             .as_ref()
-            .is_none_or(|id| !self.agents.iter().any(|r| &r.id == id))
+            .is_none_or(|id| !existing.contains(id))
+            && !selected_pending_root
         {
             self.selected = self
-                .agents
-                .iter()
-                .find(|row| row.role == Role::Director)
+                .primary_director_id
+                .as_ref()
+                .and_then(|primary| self.agents.iter().find(|row| &row.id == primary))
+                .or_else(|| self.agents.iter().find(|row| row.role == Role::Director))
                 .or_else(|| self.agents.first())
                 .map(|row| row.id.clone());
         }
@@ -125,6 +155,7 @@ impl App {
         self.transcript.older = None;
         self.transcript.older_due = false;
         self.transcript.previous_max = 0;
+        self.transcript.restore_follow_bottom = None;
         self.dirty = true;
     }
 
@@ -196,12 +227,35 @@ impl App {
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
+                if self
+                    .agents
+                    .iter()
+                    .any(|old| old.id == row.id && *old == row)
+                {
+                    return;
+                }
+                let primary_demoted = self.primary_director_id.as_ref() == Some(&row.id)
+                    && (row.role != Role::Director || row.parent_id.is_some())
+                    && self.agents.iter().any(|previous| {
+                        previous.id == row.id
+                            && previous.role == Role::Director
+                            && previous.parent_id.is_none()
+                    });
+                let deselect_demoted_primary =
+                    primary_demoted && self.selected.as_ref() == Some(&row.id);
                 match self.agents.iter_mut().find(|r| r.id == row.id) {
-                    Some(old) if *old == row => return,
                     Some(old) => *old = row,
                     None => self.agents.push(row),
                 }
                 self.agents_changed();
+                if primary_demoted {
+                    self.link.lists_due = true;
+                    if deselect_demoted_primary {
+                        // Do not keep accepting prompts for a root that has
+                        // just been replaced; the following snapshot selects its successor.
+                        self.selected = None;
+                    }
+                }
                 self.dirty = true;
             }
             Notification::RowRemoved(p) => {
@@ -339,11 +393,18 @@ impl App {
             return;
         };
         let buffer = std::mem::take(buffer);
-        self.transcript.view.expanded.clear();
-        self.transcript.view.focused = None;
-        self.transcript.view.scroll = 0;
         self.transcript.previous_max = 0;
+        self.transcript.view = TranscriptView::default();
+        self.transcript.view.graphics = self.transcript.kitty;
+        self.transcript.restore_follow_bottom = None;
         self.transcript.model = Transcript::from_entries(page.transcript.entries);
+        self.transcript.view.sync(self.transcript.model.entries());
+        if let Some(id) = self.transcript.agent.clone()
+            && let Some(context) = self.transcript_context.remove(&id)
+        {
+            self.transcript.restore_follow_bottom =
+                Some(context.restore(&mut self.transcript.view, self.transcript.model.entries()));
+        }
         self.transcript.older = page.before;
         self.transcript.hydration = Hydration::Ready(page.transcript.cursor);
         self.transcript.model_changed = true;
@@ -415,6 +476,22 @@ impl App {
             self.complete(reply);
         }
         if self.transcript.agent != self.selected {
+            if let Some(previous) = self
+                .transcript
+                .agent
+                .as_ref()
+                .filter(|id| self.agents.iter().any(|agent| &agent.id == *id))
+                && !self.transcript.view.items.is_empty()
+            {
+                self.transcript_context.insert(
+                    previous.clone(),
+                    TranscriptContext::capture(
+                        &self.transcript.view,
+                        self.transcript.model.entries(),
+                        self.transcript.previous_max,
+                    ),
+                );
+            }
             self.reset_transcript();
             self.transcript.agent = self.selected.clone();
             self.transcript.hydrate_due = self.selected.is_some() && self.link.state == Link::Up;
@@ -545,6 +622,27 @@ impl App {
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::DirectorCreated {
+                requested_name,
+                result,
+            } => {
+                self.mutation_pending = false;
+                match result {
+                    Ok(created) => {
+                        self.pending_root_focus = Some(created.id.clone());
+                        self.select_director_thread(&created.id);
+                        self.sync_editor_agent();
+                        self.set_status(format!("Created director {}", created.name));
+                    }
+                    Err(error) => {
+                        self.director_create = Some(DirectorCreateDialog {
+                            name: requested_name,
+                        });
+                        self.report(Err(error));
+                    }
+                }
+                self.dirty = true;
+            }
             Completion::ReviewList { generation, result } => {
                 if self.feature_review_open && generation == self.feature_review.generation {
                     self.feature_review.refreshing = false;
@@ -942,6 +1040,11 @@ impl App {
     pub(super) fn sync_editor_agent(&mut self) {
         if self.editor_agent == self.selected {
             return;
+        }
+        if let Some(previous) = self.editor_agent.as_ref()
+            && let Some(root) = self.director_root_for(previous)
+        {
+            self.root_selection.insert(root, previous.clone());
         }
         self.commands_due = self.selected.is_some();
         self.popup.picker = None;

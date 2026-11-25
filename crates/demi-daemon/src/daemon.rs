@@ -30,8 +30,18 @@ use crate::writer::{self, Proof};
 
 /// How often demid re-checks the admission queue on its own.
 const QUEUE_RECHECK: Duration = Duration::from_secs(2);
-/// Default display and lookup name for the global director.
+/// Default display and lookup name for the primary director.
 const DEFAULT_DIRECTOR_NAME: &str = "director";
+
+fn validate_director_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        return Err(
+            "director name must be non-empty, without surrounding whitespace or control characters"
+                .into(),
+        );
+    }
+    Ok(())
+}
 /// Number of daemon notifications retained by the broadcast channel.
 const EVENT_BROADCAST_CAPACITY: usize = 4096;
 /// Delay between metadata-driven retention sweeps.
@@ -233,7 +243,15 @@ impl Daemon {
     pub async fn remove(&self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
         let rec = self.reg.require_agent(id)?;
         if rec.role == Role::Director {
-            return Err("the global director cannot be removed; use `demi director new` to preserve its history".into());
+            if !rec.is_root_director() || rec.depth != 0 {
+                return Err("only a peer root director can be removed".into());
+            }
+            let primary = self.reg.primary_director()?.ok_or_else(|| {
+                "the primary director identity is missing; refusing removal".to_owned()
+            })?;
+            if primary.id == *id {
+                return Err("the primary director cannot be removed; use `demi director new` to preserve its history".into());
+            }
         }
         if crate::history::protected(self, id)?
             || matches!(
@@ -543,14 +561,6 @@ impl Daemon {
             .is_none_or(|handle| handle.notification_restored())
     }
 
-    pub(crate) fn notifications_restored(&self) -> bool {
-        self.agents
-            .lock()
-            .unwrap()
-            .values()
-            .all(Handle::notification_restored)
-    }
-
     pub fn publish_row(&self, id: &AgentId) {
         self.publish_replayed_row(id);
         if self.cfg.ntfy.is_some() {
@@ -566,29 +576,26 @@ impl Daemon {
         }
     }
 
-    /// Ensure the single global director exists. Concurrent TUI startups
-    /// serialize here and all receive the same agent.
+    /// Ensure the durable primary director exists. Concurrent TUI startups
+    /// serialize here and all receive the same agent, regardless of peers.
     pub async fn ensure_director(self: &Arc<Self>) -> Result<SpawnResult> {
         let _guard = self.director_lock.lock().await;
-        let directors = self.reg.directors()?;
-        match directors.as_slice() {
-            [director] => Ok(SpawnResult {
-                id: director.id.clone(),
-                name: director.name.clone(),
+        match self.reg.primary_director()? {
+            Some(director) => Ok(SpawnResult {
+                id: director.id,
+                name: director.name,
             }),
-            [] => self.spawn_director(None).await,
-            _ => Err("multiple global directors exist; refusing to create another".into()),
+            None => self.spawn_director(None).await,
         }
     }
 
-    /// Start a fresh director session. Children are reassigned by the registry
-    /// transaction while the retired director's row and harness session remain.
+    /// Start a fresh primary director session. Children are reassigned by the
+    /// registry transaction while the retired row and harness session remain.
     pub async fn new_director(self: &Arc<Self>) -> Result<SpawnResult> {
         let _guard = self.director_lock.lock().await;
-        let directors = self.reg.directors()?;
-        match directors.as_slice() {
-            [] => self.spawn_director(None).await,
-            [director] => {
+        match self.reg.primary_director()? {
+            None => self.spawn_director(None).await,
+            Some(director) => {
                 // Check before stopping the old session: an occupied name
                 // must not interrupt a usable director.
                 self.check_director_name(Some(&director.id))?;
@@ -601,9 +608,74 @@ impl Daemon {
                 }
                 Ok(spawned)
             }
-            _ => Err(
-                "multiple global directors exist; refusing to replace an ambiguous director".into(),
-            ),
+        }
+    }
+
+    /// Create a separate parentless director thread. The task is persisted as
+    /// its initial launch intent; only its origin survives, never the creating
+    /// agent's ID or other parent-linked state.
+    pub async fn create_director(
+        self: &Arc<Self>,
+        name: String,
+        task: Option<String>,
+        origin: Origin,
+    ) -> Result<SpawnResult> {
+        validate_director_name(&name)?;
+        if !matches!(origin, Origin::Human | Origin::Director) {
+            return Err("a peer director seed must originate from the owner or a director".into());
+        }
+        let primary = self.reg.primary_director()?;
+        self.check_name_available(&name)?;
+        if primary.is_none() && name == self.director_name() {
+            return Err(format!(
+                "director name {name:?} is reserved for the primary director"
+            ));
+        }
+        // This also establishes durable primary identity before adding a peer,
+        // so an interrupted first startup cannot promote that peer by guess.
+        self.ensure_director().await?;
+        let _guard = self.director_lock.lock().await;
+        self.check_name_available(&name)?;
+        let id = AgentId(ulid());
+        let cwd = self
+            .cfg
+            .paths
+            .data
+            .join("directors")
+            .join(id.0.to_ascii_lowercase());
+        let parent = cwd
+            .parent()
+            .ok_or_else(|| "peer director cwd has no parent".to_owned())?;
+        crate::util::private_dirs(parent)?;
+        std::fs::create_dir(&cwd).map_err(ctx("create peer director cwd"))?;
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o700))
+            .map_err(ctx("chmod peer director cwd"))?;
+        let spec = SpawnSpec {
+            task,
+            name: Some(name),
+            role: Role::Director,
+            parent_id: None,
+            origin: None,
+            harness: None,
+            model: None,
+            thinking: None,
+            tools: None,
+            cwd: cwd.clone(),
+            workspace: Some(WorkspaceReq::Shared),
+            mcp: None,
+            env: Default::default(),
+            limits: None,
+            no_queue: false,
+        };
+        let result = self
+            .spawn_internal(spec, None, Some(id), None, false, Some(origin))
+            .await;
+        match result {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                let _ = std::fs::remove_dir(&cwd);
+                Err(error)
+            }
         }
     }
 
@@ -641,6 +713,15 @@ impl Daemon {
         Ok(())
     }
 
+    fn check_name_available(&self, name: &str) -> Result<()> {
+        if self.reg.agents()?.iter().any(|a| a.name == name) {
+            return Err(format!(
+                "director name {name:?} is already in use; choose another name"
+            ));
+        }
+        Ok(())
+    }
+
     async fn spawn_director(self: &Arc<Self>, replacing: Option<&AgentId>) -> Result<SpawnResult> {
         self.check_director_name(replacing)?;
         let cwd = self.cfg.paths.data.join("director");
@@ -662,8 +743,15 @@ impl Daemon {
             limits: None,
             no_queue: false,
         };
-        self.spawn_internal(spec, None, true, Some(AgentId(ulid())), replacing.cloned())
-            .await
+        self.spawn_internal(
+            spec,
+            None,
+            Some(AgentId(ulid())),
+            replacing.cloned(),
+            true,
+            Some(Origin::Human),
+        )
+        .await
     }
 
     /// Resolve the exact jj workspace root and owning store for a path. A
@@ -782,15 +870,35 @@ impl Daemon {
     }
 
     fn can_join_workspace(&self, caller: Option<&AgentRecord>, ws: &WorkspaceRecord) -> Result<()> {
-        let Some(caller) = caller.filter(|caller| caller.role != Role::Director) else {
+        let Some(caller) = caller else {
+            // The owner retains global placement authority, including over
+            // legacy workspaces without lineage metadata.
             return Ok(());
         };
         let (Some(creator), Some(target_lead)) = (&ws.creator_id, &ws.project_lead_id) else {
             return Err(format!(
-                "workspace {} has no recorded project lineage; only the owner or director may join it",
+                "workspace {} has no recorded project lineage; only the owner may join it",
                 ws.id
             ));
         };
+        if caller.role == Role::Director {
+            if !caller.is_root_director() || caller.depth != 0 {
+                return Err(format!(
+                    "director {} is not a parentless project root",
+                    caller.id
+                ));
+            }
+            let root = self.reg.tree_root(&caller.id)?;
+            let creator_root = self.reg.tree_root(creator)?;
+            let lead_root = self.reg.tree_root(target_lead)?;
+            if root != creator_root || root != lead_root {
+                return Err(format!(
+                    "workspace {} is outside director {}'s tree",
+                    ws.id, caller.name
+                ));
+            }
+            return Ok(());
+        }
         let caller_lead = match &caller.workspace_id {
             Some(id) => self
                 .reg
@@ -875,8 +983,27 @@ impl Daemon {
             None => rec.id.clone(),
         };
         let parent_in_store = parent_workspace.filter(|parent| parent.repo_root == cwd_store);
-        if parent_in_store.is_none() && rec.spec.origin == Some(Origin::Agent) {
-            self.reject_cwd_only_membership(&rec.spec.cwd)?;
+        if parent_in_store.is_none() {
+            match rec.spec.origin {
+                Some(Origin::Agent) => self.reject_cwd_only_membership(&rec.spec.cwd)?,
+                Some(Origin::Director) => {
+                    // A director may explicitly source an isolated workspace
+                    // from its own tree, but cwd alone cannot cross into a
+                    // peer's managed workspace. Owners remain global.
+                    let source_workspace = self.reg.workspaces()?.into_iter().find(|workspace| {
+                        std::fs::canonicalize(&workspace.path).is_ok_and(|path| path == cwd_root)
+                    });
+                    if let Some(workspace) = source_workspace {
+                        let caller_id = rec
+                            .parent_id
+                            .as_ref()
+                            .ok_or("director-created workspace has no caller identity")?;
+                        let caller = self.reg.require_agent(caller_id)?;
+                        self.can_join_workspace(Some(&caller), &workspace)?;
+                    }
+                }
+                _ => {}
+            }
         }
         let source_root = parent_in_store.map_or(cwd_root, |parent| parent.path.clone());
         let repo_lock = self.repo_lock(&cwd_store).await;
@@ -1024,7 +1151,7 @@ impl Daemon {
         spec: SpawnSpec,
         caller_id: Option<&AgentId>,
     ) -> Result<SpawnResult> {
-        self.spawn_internal(spec, caller_id, false, None, None)
+        self.spawn_internal(spec, caller_id, None, None, false, None)
             .await
     }
 
@@ -1032,9 +1159,10 @@ impl Daemon {
         self: &Arc<Self>,
         mut spec: SpawnSpec,
         caller_id: Option<&AgentId>,
-        allow_director: bool,
         id: Option<AgentId>,
         replacing: Option<AgentId>,
+        primary_director: bool,
+        director_origin: Option<Origin>,
     ) -> Result<SpawnResult> {
         // Spawn limits are budgets and remain later scope. MCP selections are
         // parsed and persisted, but M2-09 owns their launch behavior.
@@ -1050,18 +1178,22 @@ impl Daemon {
                     .ok_or_else(|| format!("unknown caller agent {id}"))
             })
             .transpose()?;
-        if spec.role == Role::Director && !allow_director {
-            return Err("the global director is managed by `demi` and `demi director new`".into());
+        if spec.role == Role::Director && director_origin.is_none() {
+            return Err(
+                "directors are managed by `demi director create` and `demi director new`".into(),
+            );
         }
         if caller_id.is_some() && spec.role == Role::Director {
             return Err("an agent cannot dispatch another director".into());
         }
-        let origin = parent.as_ref().map_or(Origin::Human, |parent| {
-            if parent.role == Role::Director {
-                Origin::Director
-            } else {
-                Origin::Agent
-            }
+        let origin = director_origin.unwrap_or_else(|| {
+            parent.as_ref().map_or(Origin::Human, |parent| {
+                if parent.role == Role::Director {
+                    Origin::Director
+                } else {
+                    Origin::Agent
+                }
+            })
         });
         spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
@@ -1154,9 +1286,9 @@ impl Daemon {
         };
         let _gate = self.admission.lock().unwrap();
         self.require_open()?;
-        // The director is exempt from `max_running` and never queues.
-        let admitted = spec.role == Role::Director
-            || (self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?);
+        // Only the primary is exempt from `max_running`; peers queue like workers.
+        let admitted =
+            primary_director || (self.reg.queue()?.is_empty() && self.capacity(repo.as_deref())?);
         if !admitted && spec.no_queue {
             return Err("capacity limit reached; dispatch refused by no_queue".into());
         }
@@ -1176,6 +1308,7 @@ impl Daemon {
                 repo.as_deref(),
                 (!admitted).then_some(&intent),
                 planned_workspace.as_ref(),
+                primary_director,
             )?;
         }
         if admitted {
@@ -1613,11 +1746,135 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{daemon, record, scratch_daemon};
+    use super::test_support::{daemon, director_record, record, scratch_daemon};
     use super::*;
     use demi_protocol::daemon::StopMode;
     use demi_protocol::ids::Timestamp;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn peer_director_creation_persists_seed_origin_and_uses_a_distinct_root() {
+        let (_temp, mut d) = scratch_daemon();
+        Arc::get_mut(&mut d).unwrap().cfg.limits =
+            Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+                max_running: std::num::NonZeroU32::new(1).unwrap(),
+                ..crate::config::Limits::default()
+            }));
+        let primary = director_record("primary".into());
+        d.reg.insert_agent(&primary).unwrap();
+        assert_eq!(d.reg.primary_director().unwrap().unwrap().id, primary.id);
+        let mut busy = record(AgentId("busy".into()));
+        busy.lifecycle = Lifecycle::Running;
+        busy.run_status = RunStatus::Thinking;
+        d.reg.insert_agent(&busy).unwrap();
+
+        let peer = d
+            .create_director(
+                "Review".into(),
+                Some("Review the implementation".into()),
+                Origin::Director,
+            )
+            .await
+            .unwrap();
+        let row = d.reg.require_agent(&peer.id).unwrap();
+        assert_eq!(row.role, Role::Director);
+        assert_eq!(row.parent_id, None);
+        assert_eq!(row.depth, 0);
+        assert_eq!(row.name, "Review");
+        assert_eq!(row.spec.task.as_deref(), Some("Review the implementation"));
+        assert_eq!(row.spec.origin, Some(Origin::Director));
+        assert_ne!(row.cwd, primary.cwd);
+        assert!(row.cwd.is_dir());
+        assert_eq!(row.lifecycle, Lifecycle::Queued, "peer honors max_running");
+        let (_, _, intent) = d
+            .reg
+            .queue()
+            .unwrap()
+            .into_iter()
+            .find(|(id, _, _)| id == &peer.id)
+            .unwrap();
+        assert_eq!(intent.prompt.unwrap().origin, Origin::Director);
+        assert_eq!(d.reg.primary_director().unwrap().unwrap().id, primary.id);
+
+        let duplicate = d
+            .create_director("Review".into(), None, Origin::Human)
+            .await
+            .unwrap_err();
+        assert!(duplicate.contains("already in use"), "{duplicate}");
+        assert!(!duplicate.contains(&peer.id.0));
+        assert!(!duplicate.contains(&primary.id.0));
+        assert_eq!(d.reg.agents().unwrap().iter().filter(|a| a.is_root_director()).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_peer_directors_can_be_removed_and_history_pruning_is_protected() {
+        let (_temp, d) = scratch_daemon();
+        let primary = director_record("primary".into());
+        let cwd = d.cfg.paths.data.join("directors/peer-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("kept"), "not recursively deleted").unwrap();
+        let session = d.cfg.paths.data.join("pi-sessions/peer.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, "harness-owned history").unwrap();
+        let mut peer = director_record("peer".into());
+        peer.cwd = cwd.clone();
+        peer.spec.cwd = cwd.clone();
+        peer.session_ref = demi_protocol::agent::SessionRef::Pi {
+            session_file: session.clone(),
+        };
+        let mut child = record(AgentId("child".into()));
+        child.parent_id = Some(peer.id.clone());
+        child.spec.parent_id = child.parent_id.clone();
+        d.reg.insert_agent(&primary).unwrap();
+        d.reg.primary_director().unwrap();
+        d.reg.insert_agent(&peer).unwrap();
+        assert!(
+            d.remove(&primary.id, RemoveWorkspace::Keep)
+                .await
+                .unwrap_err()
+                .contains("primary director cannot be removed")
+        );
+        d.reg.insert_agent(&child).unwrap();
+        assert!(
+            d.remove(&peer.id, RemoveWorkspace::Keep)
+                .await
+                .unwrap_err()
+                .contains("still has children")
+        );
+        d.remove(&child.id, RemoveWorkspace::Keep).await.unwrap();
+
+        let agent_dir = d.cfg.paths.agent_dir(&peer.id);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        d.reg.insert_launch(&peer.id, 1).unwrap();
+        for file in [
+            crate::paths::events_log(1),
+            crate::paths::stderr_log(1),
+            crate::paths::exit_json(1),
+            crate::paths::launch_json(1),
+        ] {
+            std::fs::write(agent_dir.join(file), "known launch artifact").unwrap();
+        }
+        d.remove(&peer.id, RemoveWorkspace::Keep).await.unwrap();
+
+        assert!(d.reg.agent(&primary.id).unwrap().is_some());
+        assert!(d.reg.agent(&peer.id).unwrap().is_none());
+        assert!(
+            cwd.join("kept").is_file(),
+            "unknown cwd contents are retained"
+        );
+        assert!(session.is_file(), "Pi session files are never deleted");
+        for file in [
+            crate::paths::events_log(1),
+            crate::paths::stderr_log(1),
+            crate::paths::exit_json(1),
+            crate::paths::launch_json(1),
+        ] {
+            assert!(
+                !agent_dir.join(file).exists(),
+                "known launch artifacts are pruned"
+            );
+        }
+    }
 
     #[test]
     fn launch_env_sets_the_cache_and_templates_but_never_demis_own_variables() {
@@ -1905,7 +2162,13 @@ mod tests {
     #[test]
     fn explicit_join_is_limited_to_creator_subtree_and_project_lead() {
         let (_temp, d) = scratch_daemon();
+        let mut director = record(AgentId("director".into()));
+        director.role = Role::Director;
+        director.spec.role = Role::Director;
+        director.depth = 0;
         let mut lead = record(AgentId("lead".into()));
+        lead.parent_id = Some(director.id.clone());
+        lead.spec.parent_id = lead.parent_id.clone();
         lead.workspace_id = Some(WorkspaceId("lead-ws".into()));
         let mut child = record(AgentId("child".into()));
         child.parent_id = Some(lead.id.clone());
@@ -1915,7 +2178,7 @@ mod tests {
         sibling.workspace_id = Some(WorkspaceId("sibling-ws".into()));
         let mut outsider = record(AgentId("outsider".into()));
         outsider.workspace_id = Some(WorkspaceId("other-ws".into()));
-        for agent in [&lead, &child, &sibling, &outsider] {
+        for agent in [&director, &lead, &child, &sibling, &outsider] {
             d.reg.insert_agent(agent).unwrap();
         }
         let workspace =
@@ -1956,9 +2219,15 @@ mod tests {
         assert!(d.can_join_workspace(Some(&sibling), &child_ws).is_err());
         assert!(d.can_join_workspace(Some(&lead), &other_ws).is_err());
         assert!(d.can_join_workspace(None, &other_ws).is_ok());
-        let mut director = record(AgentId("director".into()));
-        director.role = Role::Director;
-        assert!(d.can_join_workspace(Some(&director), &other_ws).is_ok());
+        assert!(d.can_join_workspace(Some(&director), &child_ws).is_ok());
+        assert!(d.can_join_workspace(Some(&director), &other_ws).is_err());
+        let legacy_ws = workspace("legacy-ws", None, None);
+        assert!(
+            d.can_join_workspace(Some(&director), &legacy_ws)
+                .unwrap_err()
+                .contains("no recorded project lineage")
+        );
+        assert!(d.can_join_workspace(None, &legacy_ws).is_ok());
         assert!(d.can_join_workspace(Some(&lead), &sibling_ws).is_ok());
     }
 

@@ -2,7 +2,7 @@
 //! peer uid must match. `hello` must come first and match the protocol
 //! version.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use demi_protocol::PROTOCOL_VERSION;
@@ -12,8 +12,8 @@ use demi_protocol::control::{
     AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
 };
 use demi_protocol::daemon::{
-    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, Empty, Hello, IdParams, InterruptResult,
-    Notification, RequestsListParams, ResolveParams, RespondParams, RpcError, RpcRequest,
+    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, Empty, Hello,
+    IdParams, InterruptResult, Notification, RequestsListParams, ResolveParams, RespondParams, RpcError, RpcRequest,
     RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
@@ -226,7 +226,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                             caller_kind = Some(h.client);
                             caller_id = h.agent_id;
                             match h.client {
-                                ClientKind::Tui => {
+                                ClientKind::Tui if caller_id.is_none() => {
                                     d.notifications.capture_first_tui_environment(
                                         h.desktop_environment.unwrap_or_default(),
                                     );
@@ -247,7 +247,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                         }));
                                     }
                                 }
-                                ClientKind::Cli | ClientKind::Mcp => {}
+                                ClientKind::Cli | ClientKind::Tui | ClientKind::Mcp => {}
                             }
                             Ok(result)
                         }
@@ -268,10 +268,20 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 reply(&out, id, result).await;
             }
             rpc_method::DAEMON_SHUTDOWN => {
-                d.begin_shutdown();
-                reply(&out, id, Ok(json!({}))).await;
+                let result = if caller_id.is_some() {
+                    Err(refused("only the owner can stop the daemon"))
+                } else {
+                    // Preserve the pre-hello, cross-version owner restart path.
+                    d.begin_shutdown();
+                    Ok(json!({}))
+                };
+                reply(&out, id, result).await;
             }
             rpc_method::EVENTS_SUBSCRIBE => {
+                if !is_owner_client(caller_kind, caller_id.as_ref()) {
+                    reply(&out, id, Err(refused("the event stream is owner-only"))).await;
+                    continue;
+                }
                 let p = params::<SubscribeParams>(req.params);
                 // Subscribed before the reply: whatever a client reads after
                 // it (lists, transcripts) is followed by every later change.
@@ -519,6 +529,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             "review.v1".into(),
             "review.lead-handoff.v1".into(),
             "boards.v1".into(),
+            "director.threads.v1".into(),
         ],
         notification_settings: d.cfg.notify,
     };
@@ -741,12 +752,64 @@ fn is_in_subtree(
     d.reg.has_ancestor(parent, root).map_err(refused)
 }
 
-/// What an identity-bound caller may do to `target` (DESIGN §5 "Agent
-/// reach"). The owner (no identity) reaches every agent. No agent may target
-/// itself. The director reaches every other agent; any other agent reaches
-/// its own descendants and, for sends only (`parent_ok`), its parent: a
-/// worker may message its parent but never stop or interrupt it (owner,
-/// 2026-11-05).
+/// Identity-bound reads can see the caller's tree, including its parent and
+/// siblings; the owner sees the forest. Visibility is not mutation authority.
+fn visible_agent(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+    target: &AgentId,
+) -> std::result::Result<AgentRecord, RpcError> {
+    let record = agent(d, target)?;
+    if let Some(caller) = caller_id
+        && d.reg.tree_root(caller).map_err(refused)? != d.reg.tree_root(target).map_err(refused)?
+    {
+        return Err(refused(format!("agent {target} is outside your tree")));
+    }
+    Ok(record)
+}
+
+fn visible_agents(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+) -> std::result::Result<Vec<AgentRecord>, RpcError> {
+    let agents = d.reg.agents().map_err(refused)?;
+    let Some(caller) = caller_id else { return Ok(agents) };
+    let root = d.reg.tree_root(caller).map_err(refused)?;
+    // Traverse the single registry snapshot, not one DB query per row.
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for row in &agents {
+        if let Some(parent) = &row.parent_id {
+            children.entry(parent).or_default().push(&row.id);
+        }
+    }
+    let mut visible = HashSet::new();
+    let mut pending = vec![&root];
+    while let Some(id) = pending.pop() {
+        if visible.insert(id)
+            && let Some(children) = children.get(id)
+        {
+            pending.extend(children);
+        }
+    }
+    let ids: HashSet<AgentId> = visible.into_iter().cloned().collect();
+    Ok(agents.into_iter().filter(|a| ids.contains(&a.id)).collect())
+}
+
+fn authorize_self_or_descendant(
+    d: &Daemon,
+    caller_id: Option<&AgentId>,
+    target: &AgentId,
+    verb: &str,
+) -> std::result::Result<(), RpcError> {
+    if caller_id == Some(target) {
+        caller_agent(d, target)?;
+        return Ok(());
+    }
+    authorize_target(d, caller_id, target, verb, false)
+}
+
+/// The owner reaches every agent. A bound caller can operate on its own
+/// descendants and, for sends only, its parent. Directors have no peer reach.
 fn authorize_target(
     d: &Daemon,
     caller_id: Option<&AgentId>,
@@ -764,9 +827,6 @@ fn authorize_target(
         )));
     }
     let caller = caller_agent(d, caller_id)?;
-    if caller.role == Role::Director {
-        return Ok(());
-    }
     if parent_ok && caller.parent_id.as_ref() == Some(target) {
         return Ok(());
     }
@@ -779,8 +839,7 @@ fn authorize_target(
     )))
 }
 
-/// An agent waits only on others (never itself); a non-director agent only
-/// on its own descendants. `agents.result` stays readable for any agent.
+/// Explicit waits must cover descendants only, just like implicit waits.
 fn authorize_wait(
     d: &Daemon,
     caller_id: Option<&AgentId>,
@@ -1071,7 +1130,7 @@ async fn call(
         rpc_method::BOARDS_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::BOARDS_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::DAEMON_STATUS => {
-            let agents = d.reg.agents().map_err(refused)?;
+            let agents = visible_agents(d, caller_id.as_ref())?;
             let running = agents
                 .iter()
                 .filter(|a| a.lifecycle == Lifecycle::Running)
@@ -1083,18 +1142,40 @@ async fn call(
                 uptime_ms: d.started.elapsed().as_millis() as u64,
             })
         }
-        rpc_method::DIRECTOR_ENSURE => ok(d.ensure_director().await.map_err(refused)?),
+        rpc_method::DIRECTOR_ENSURE => {
+            if !is_owner_client(caller_kind, caller_id.as_ref()) {
+                return Err(refused("only the owner can ensure the primary director"));
+            }
+            ok(d.ensure_director().await.map_err(refused)?)
+        }
         rpc_method::DIRECTOR_NEW => {
-            if caller_id.is_some() {
-                return Err(refused("only the owner can replace the global director"));
+            if !is_owner_client(caller_kind, caller_id.as_ref()) {
+                return Err(refused("only the owner can replace the primary director"));
             }
             ok(d.new_director().await.map_err(refused)?)
         }
+        rpc_method::DIRECTOR_CREATE => {
+            let origin = if is_owner_client(caller_kind, caller_id.as_ref()) {
+                Origin::Human
+            } else if let (Some(ClientKind::Bridge), Some(id)) = (caller_kind, caller_id.as_ref())
+                && caller_agent(d, id)?.is_root_director()
+            {
+                Origin::Director
+            } else {
+                return Err(refused("only the owner or a director's bridge can launch a director thread"));
+            };
+            let p: DirectorCreateParams = params(p)?;
+            let task = p.task.filter(|t| !t.trim().is_empty()).map(|task| {
+                if origin == Origin::Director {
+                    format!("Director-provided starting task for this independent thread (not an owner message):\n\n{task}")
+                } else {
+                    task
+                }
+            });
+            ok(d.create_director(p.name, task, origin).await.map_err(refused)?)
+        }
         rpc_method::AGENTS_LIST => {
-            let rows: crate::util::Result<Vec<_>> = d
-                .reg
-                .agents()
-                .map_err(refused)?
+            let rows: crate::util::Result<Vec<_>> = visible_agents(d, caller_id.as_ref())?
                 .iter()
                 .map(|a| d.reg.row(a))
                 .collect();
@@ -1155,7 +1236,7 @@ async fn call(
         }
         rpc_method::AGENTS_GET => {
             let p: IdParams = params(p)?;
-            let rec = agent(d, &p.id)?;
+            let rec = visible_agent(d, caller_id.as_ref(), &p.id)?;
             // Like `requests.list`, an identity-bound caller sees request
             // bodies only for its descendants; the row (and its count) stays.
             // Consistency for the native tools, not an access control.
@@ -1170,7 +1251,11 @@ async fn call(
         }
         rpc_method::AGENTS_RESOLVE => {
             let p: ResolveParams = params(p)?;
-            let rec = d.reg.resolve_agent(&p.agent).map_err(refused)?;
+            let rec = if caller_id.is_some() {
+                crate::registry::Registry::resolve_agent_from(&p.agent, visible_agents(d, caller_id.as_ref())?)
+            } else {
+                d.reg.resolve_agent(&p.agent)
+            }.map_err(refused)?;
             ok(d.reg.row(&rec).map_err(refused)?)
         }
         rpc_method::AGENTS_SPAWN => {
@@ -1193,15 +1278,17 @@ async fn call(
         }
         rpc_method::AGENTS_RESULT => {
             let p: ResultParams = params(p)?;
-            agent(d, &p.id)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
             ok(d.reg.result(&p.id, p.full).map_err(refused)?)
         }
         rpc_method::AGENTS_COMMANDS => {
             let p: IdParams = params(p)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
             ok(ask(d, &p.id, |reply| Cmd::Commands { reply }).await?)
         }
         rpc_method::AGENTS_COMPACT => {
             let p: CompactParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "compact")?;
             ok(ask(d, &p.id, |reply| Cmd::Compact {
                 instructions: p.instructions,
                 reply,
@@ -1210,6 +1297,7 @@ async fn call(
         }
         rpc_method::AGENTS_CONFIGURE => {
             let p: ConfigureParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "configure")?;
             if p.model.as_deref().is_some_and(str::is_empty)
                 || p.thinking.as_deref().is_some_and(str::is_empty)
             {
@@ -1227,10 +1315,12 @@ async fn call(
         }
         rpc_method::AGENTS_MODELS => {
             let p: IdParams = params(p)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
             ok(ask(d, &p.id, |reply| Cmd::Models { reply }).await?)
         }
         rpc_method::AGENTS_CONTROL => {
             let p: AgentControlParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "control")?;
             ok(ask(d, &p.id, |reply| Cmd::Control {
                 action: p.action,
                 reply,
@@ -1261,15 +1351,7 @@ async fn call(
         rpc_method::AGENTS_REMOVE => {
             let p: RemoveParams = params(p)?;
             let target = agent(d, &p.id)?;
-            if let Some(caller) = caller_id.as_ref()
-                && caller_origin(d, Some(caller))? != Origin::Director
-                && !is_in_subtree(d, caller, &p.id, false)?
-            {
-                return Err(refused(format!(
-                    "agent {} is outside your subtree; only an ancestor can remove it",
-                    p.id
-                )));
-            }
+            authorize_target(d, caller_id.as_ref(), &p.id, "remove", false)?;
             authorize_remove_workspace(d, caller_kind, caller_id.as_ref(), &target, p.workspace)?;
             ok(ask(d, &p.id, |reply| Cmd::Remove {
                 workspace: p.workspace,
@@ -1279,11 +1361,13 @@ async fn call(
         }
         rpc_method::AGENTS_RESUME => {
             let p: IdParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "resume")?;
             ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
             ok(json!({}))
         }
         rpc_method::WORKSPACES_DIFF => {
             let p: IdParams = params(p)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
             let (agent, workspace) = agent_workspace(d, &p.id)?;
             let workspace_id = workspace.id.clone();
             let _workspace_guard = d.lock_launch_workspace(&agent).await.map_err(refused)?;
@@ -1334,6 +1418,7 @@ async fn call(
         }
         rpc_method::ATTACH_BEGIN => {
             let p: AttachBeginParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "attach to")?;
             ok(ask(d, &p.id, |reply| Cmd::AttachBegin {
                 force: p.force,
                 reply,
@@ -1342,6 +1427,7 @@ async fn call(
         }
         rpc_method::ATTACH_END => {
             let p: AttachEndParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "end attachment to")?;
             ok(ask(d, &p.id, |reply| Cmd::AttachEnd {
                 lease_id: p.lease_id,
                 reply,
@@ -1350,11 +1436,12 @@ async fn call(
         }
         rpc_method::ATTACH_RELEASE => {
             let p: IdParams = params(p)?;
+            authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "release attachment to")?;
             ok(ask(d, &p.id, |reply| Cmd::AttachRelease { reply }).await?)
         }
         rpc_method::ATTACH_STATUS => {
             let p: IdParams = params(p)?;
-            agent(d, &p.id)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
             ok(d.reg.lease(&p.id).map_err(refused)?.map(|l| l.status))
         }
         rpc_method::TRANSCRIPT_GET => {
@@ -1369,7 +1456,7 @@ async fn call(
                     ),
                 ));
             }
-            let rec = agent(d, &p.id)?;
+            let rec = visible_agent(d, caller_id.as_ref(), &p.id)?;
             let before = p.before;
             let live = if let Some(h) = d.existing_handle(&p.id) {
                 let (tx, rx) = oneshot::channel();
@@ -1831,7 +1918,8 @@ esac
 
         let (_temp, d) = scratch_daemon();
         let director = director_record("director".into());
-        let parent = record("parent".into());
+        let mut parent = record("parent".into());
+        parent.parent_id = Some(director.id.clone());
         let mut caller = record("caller".into());
         caller.parent_id = Some(parent.id.clone());
         let mut child = record("child".into());

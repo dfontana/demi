@@ -20,7 +20,7 @@ impl Actor {
     fn director_retirement(&self) -> Result<bool> {
         let rec = self.record()?;
         if rec.role != Role::Director {
-            return Err("agent is not the global director".into());
+            return Err("agent is not a director".into());
         }
         let lease_active = self
             .d

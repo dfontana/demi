@@ -13,7 +13,7 @@ const RECORD_CAP_LABEL: &str = "8 MiB";
 
 pub use hydrate::{entry_tail, hydrate_entries};
 
-pub use crate::tools::DEMI_BRIDGE_TOOL_NAMES;
+pub use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_CREATE_TOOL};
 pub use codec::{
     DEFAULT_RATE_LIMIT_PATTERNS, Decoded, EncodeError, MAX_IMAGE_BASE64, PiCodec, PiResponse,
 };

@@ -13,7 +13,7 @@ use demi_protocol::control::AgentControl;
 use demi_protocol::control::AgentControlResult;
 use demi_protocol::control::CompactResult;
 use demi_protocol::control::ConfigureResult;
-use demi_protocol::daemon::StopMode;
+use demi_protocol::daemon::{SpawnResult, StopMode};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::history::TranscriptPage;
 use demi_protocol::interaction::InteractionResponse;
@@ -184,6 +184,109 @@ fn replacing_any_status_resets_its_kind_even_when_the_text_is_unchanged() {
             assert!(!app.kill_armed(), "{kind:?}: {text}");
         }
     }
+}
+
+#[test]
+fn snapshot_selects_and_tracks_the_ensured_primary_by_id() {
+    let mut peer = row("older-peer");
+    peer.role = Role::Director;
+    let mut primary = row("new-primary");
+    primary.role = Role::Director;
+    let mut app = App::default();
+    app.notify(Notification::Row(peer.clone()));
+    assert_eq!(
+        app.selected,
+        Some(peer.id.clone()),
+        "feed may seed provisional focus"
+    );
+    app.apply_snapshot(Ok(Snapshot {
+        agents: vec![peer.clone(), primary.clone()],
+        primary_director_id: Some(primary.id.clone()),
+        ..Snapshot::default()
+    }));
+    assert_eq!(app.selected, Some(primary.id.clone()));
+
+    let mut retired = primary.clone();
+    retired.role = Role::Worker;
+    let mut replacement = row("replacement-primary");
+    replacement.role = Role::Director;
+    app.apply_snapshot(Ok(Snapshot {
+        agents: vec![peer.clone(), retired, replacement.clone()],
+        primary_director_id: Some(replacement.id.clone()),
+        ..Snapshot::default()
+    }));
+    assert_eq!(app.selected, Some(replacement.id.clone()));
+
+    app.selected = Some(peer.id.clone());
+    app.apply_snapshot(Ok(Snapshot {
+        agents: vec![peer.clone(), replacement.clone()],
+        primary_director_id: Some(replacement.id),
+        ..Snapshot::default()
+    }));
+    assert_eq!(app.selected, Some(peer.id));
+}
+
+#[test]
+fn replacing_the_cached_primary_requests_a_snapshot_and_deselects_its_retired_id() {
+    let mut primary = row("primary");
+    primary.role = Role::Director;
+    let mut app = App {
+        agents: vec![primary.clone()],
+        selected: Some(primary.id.clone()),
+        primary_director_id: Some(primary.id.clone()),
+        ..App::default()
+    };
+    app.link.state = Link::Up;
+    app.link.connected = true;
+
+    let mut retired = primary.clone();
+    retired.role = Role::Worker;
+    app.notify(Notification::Row(retired));
+    assert_eq!(app.selected, None, "do not keep targeting the retired root");
+    assert!(
+        app.link.lists_due,
+        "fetch the replacement primary from an authoritative snapshot"
+    );
+}
+
+#[test]
+fn director_create_receipt_keeps_focus_across_unrelated_row_before_created_row() {
+    let mut primary = row("primary");
+    primary.role = Role::Director;
+    let mut child = row("primary-worker");
+    child.parent_id = Some(primary.id.clone());
+    let mut app = App {
+        agents: vec![primary, child.clone()],
+        selected: Some(child.id.clone()),
+        primary_director_id: Some("primary".into()),
+        ..App::default()
+    };
+    app.complete(Completion::DirectorCreated {
+        requested_name: "new peer".into(),
+        result: Ok(SpawnResult {
+            id: "created-root".into(),
+            name: "new peer".into(),
+        }),
+    });
+    assert_eq!(app.selected, Some("created-root".into()));
+    assert_eq!(
+        app.root_selection.get(&AgentId::from("primary")),
+        Some(&child.id)
+    );
+
+    app.notify(Notification::Row(row("unrelated")));
+    assert_eq!(app.selected, Some("created-root".into()));
+    assert_eq!(app.pending_root_focus, Some("created-root".into()));
+
+    let mut created = row("created-root");
+    created.role = Role::Director;
+    app.notify(Notification::Row(created));
+    assert_eq!(app.selected, Some("created-root".into()));
+    assert_eq!(app.pending_root_focus, None);
+    assert_eq!(
+        app.root_selection.get(&AgentId::from("primary")),
+        Some(&child.id)
+    );
 }
 
 #[test]
@@ -1415,6 +1518,61 @@ fn leader_press_repeat_release_and_selection_route_in_every_pane() {
             }
         }
     }
+}
+
+#[test]
+fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('n'));
+    assert!(app.director_create.is_some());
+    assert!(screen(&mut app, 100, 30).contains("Create peer director"));
+
+    app.paste("  research  ");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(
+        app.pending,
+        Some(Work::DirectorCreate { ref name }) if name == "research"
+    ));
+    assert!(app.mutation_pending);
+    assert!(app.director_create.is_none());
+
+    let (events, received) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: None,
+        send_error: false,
+    })
+    .unwrap();
+    app.pump(&worker);
+    pump_until(&mut app, &worker, |app| !app.mutation_pending);
+
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "director_create"
+    );
+    assert_eq!(app.selected, Some("created-root".into()));
+    assert_eq!(app.status, "Created director research");
+    assert_eq!(app.agents[0].lifecycle, Lifecycle::Running);
+    assert_eq!(app.agents[1].lifecycle, Lifecycle::Running);
+}
+
+#[test]
+fn peer_director_launch_requires_a_name_and_cancel_is_local() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('n'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.director_create.is_some());
+    assert!(app.pending.is_none());
+    assert_eq!(app.status, "A director name is required");
+
+    app.paste("temporary");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.director_create.is_none());
+    assert!(app.pending.is_none());
+    assert_eq!(app.status, "Director creation cancelled");
 }
 
 #[test]
@@ -2867,6 +3025,13 @@ impl Host for FakeHost {
         self.events.send("snapshot").unwrap();
         Ok(snapshot(Vec::new()))
     }
+    fn director_create(&mut self, name: String) -> Result<SpawnResult, String> {
+        self.events.send("director_create").unwrap();
+        Ok(SpawnResult {
+            id: "created-root".into(),
+            name,
+        })
+    }
     fn board_read(&mut self, _: BoardRead) -> Result<BoardReadResult, String> {
         self.events.send("board_read").unwrap();
         Err("board read failed".into())
@@ -3159,6 +3324,74 @@ fn texts(app: &App) -> Vec<String> {
         .iter()
         .map(|e| serde_json::to_value(&e.update).unwrap()["content"]["text"].to_string())
         .collect()
+}
+
+#[test]
+fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
+    let mut app = app();
+    app.focus = Focus::Transcript;
+    let entries: Vec<_> = (1..=60)
+        .map(|seq| {
+            say(
+                "agent-a",
+                seq,
+                &format!("message-{seq}"),
+                &format!("entry-{seq}"),
+            )
+        })
+        .collect();
+    let initial = page(entries.clone(), Some(cursor(12)), None);
+    app.transcript.agent = Some("agent-a".into());
+    app.transcript.hydration = Hydration::Ready(initial.transcript.cursor);
+    app.transcript.model = Transcript::from_entries(initial.transcript.entries);
+    app.transcript.view.sync(app.transcript.model.entries());
+    app.transcript.view.expanded.insert(0);
+    app.transcript.view.focused = Some(0);
+    let _ = screen(&mut app, 80, 12);
+    assert!(app.transcript.previous_max > 1);
+    app.transcript.view.scroll = app.transcript.previous_max / 2;
+    let _ = screen(&mut app, 80, 12);
+    let saved_scroll = app.transcript.view.scroll;
+    assert!(saved_scroll < app.transcript.previous_max);
+    app.link.state = Link::Subscribing;
+
+    let (events, _received) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: None,
+        send_error: false,
+    })
+    .unwrap();
+    app.selected = Some("agent-b".into());
+    app.pump(&worker);
+    assert!(
+        app.transcript_context
+            .contains_key(&AgentId::from("agent-a"))
+    );
+
+    app.selected = Some("agent-a".into());
+    app.pump(&worker);
+    assert_eq!(
+        app.transcript_context
+            .get(&AgentId::from("agent-a"))
+            .map(|context| context.scroll),
+        Some(saved_scroll),
+        "an empty, still-hydrating thread must not replace its saved context"
+    );
+    let mut shifted = vec![say("agent-a", 0, "older-message", "older-entry")];
+    shifted.extend(entries);
+    app.hydrated(None, page(shifted, Some(cursor(60)), None));
+
+    assert!(!app.transcript.view.expanded.contains(&0));
+    assert!(app.transcript.view.expanded.contains(&1));
+    assert_eq!(app.transcript.view.focused, Some(1));
+    assert_eq!(app.transcript.view.scroll, saved_scroll);
+    let _ = screen(&mut app, 80, 12);
+    assert_eq!(
+        app.transcript.view.scroll, saved_scroll,
+        "drawing must preserve the saved page"
+    );
 }
 
 #[test]
@@ -5978,20 +6211,21 @@ fn stopped(id: &str) -> AgentRow {
 }
 
 #[test]
-fn space_d_refuses_the_director_live_agents_and_parents_without_a_dialog() {
+fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() {
     let mut director = row("boss");
     director.role = Role::Director;
     let mut parent = stopped("parent");
     parent.workspace_id = Some("ws".into());
     let child = tree_agent("child", "child", Some("parent"));
     for (selected, expected) in [
-        ("boss", "the global director cannot be removed"),
+        ("boss", "this is the primary director"),
         ("agent-a", "it is running; stop it before removal"),
         ("parent", "still has children (child); remove them first"),
     ] {
         let mut app = app();
         app.agents
             .extend([director.clone(), parent.clone(), child.clone()]);
+        app.primary_director_id = Some("boss".into());
         app.selected = Some(selected.into());
         app.key(key(' '));
         app.key(key('d'));
@@ -5999,6 +6233,28 @@ fn space_d_refuses_the_director_live_agents_and_parents_without_a_dialog() {
         assert!(app.status.contains(expected), "{selected}: {}", app.status);
         assert!(app.pending.is_none());
     }
+}
+
+#[test]
+fn space_d_allows_a_stopped_leaf_peer_director_to_use_normal_removal() {
+    let mut primary = row("primary");
+    primary.role = Role::Director;
+    let mut peer = stopped("peer");
+    peer.role = Role::Director;
+    let mut app = app();
+    app.agents.extend([primary, peer]);
+    app.primary_director_id = Some("primary".into());
+    app.selected = Some("peer".into());
+
+    app.key(key(' '));
+    app.key(key('d'));
+    assert!(app.remove.is_some());
+    assert!(screen(&mut app, 100, 30).contains("Remove peer (stopped)?"));
+    app.key(key('k'));
+    assert!(matches!(
+        app.pending,
+        Some(Work::Remove { ref id, choice: RemoveChoice::Keep }) if id == &AgentId::from("peer")
+    ));
 }
 
 #[test]

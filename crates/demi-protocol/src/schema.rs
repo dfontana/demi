@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 /// `bridge/src`, then regenerate.
 pub const BRIDGE_METHODS: &[&str] = &[
     method::HELLO,
+    method::DIRECTOR_CREATE,
     method::AGENTS_LIST,
     method::AGENTS_GET,
     method::AGENTS_RESOLVE,

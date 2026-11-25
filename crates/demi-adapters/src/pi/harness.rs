@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
-use demi_protocol::agent::{ContextUsage, HarnessId, McpSel, SessionRef, UsageSnapshot};
+use demi_protocol::agent::{ContextUsage, HarnessId, McpSel, Role, SessionRef, UsageSnapshot};
 use demi_protocol::control::{AgentCommand, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
@@ -16,7 +16,7 @@ use demi_protocol::meta::Origin;
 use super::{Decoded, PiCodec, RECORD_CAP_LABEL, commands, entry_tail, hydrate_entries, wire};
 use crate::command::HarnessCommand;
 use crate::driver::{ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output};
-use crate::tools::DEMI_BRIDGE_TOOL_NAMES;
+use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_CREATE_TOOL};
 
 /// Validate Pi's exact, case-sensitive launch thinking levels. Pure policy:
 /// config validation needs neither a configured command nor a live process.
@@ -54,7 +54,7 @@ fn is_modifier(name: &str) -> bool {
 
 /// Add Demi's tools to a plain allowlist. Pi modifiers are a different CLI
 /// mode, so preserve any modifier list unchanged (including invalid mixtures).
-fn tools_with_bridge(tools: &str) -> String {
+fn tools_with_bridge(tools: &str, role: Role) -> String {
     let names = tool_names(tools);
     if names.iter().any(|n| is_modifier(n)) {
         return tools.to_owned();
@@ -62,7 +62,11 @@ fn tools_with_bridge(tools: &str) -> String {
 
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    for name in names.into_iter().chain(DEMI_BRIDGE_TOOL_NAMES) {
+    for name in names
+        .into_iter()
+        .chain(DEMI_BRIDGE_TOOL_NAMES)
+        .chain((role == Role::Director).then_some(DIRECTOR_CREATE_TOOL))
+    {
         if seen.insert(name) {
             result.push(name);
         }
@@ -143,7 +147,7 @@ impl Harness for PiHarness {
             argv.extend(["--thinking".into(), t.into()]);
         }
         if let Some(tools) = l.tools {
-            argv.extend(["--tools".into(), tools_with_bridge(tools)]);
+            argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
         }
         // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
         // also removes extension tools (Pi 1.4.0, REFERENCE).
@@ -676,6 +680,7 @@ mod tests {
         let excluded = ["subagent".to_owned(), "other".to_owned()];
         let launch = |exclude_tools| Launch {
             agent: &agent,
+            role: Role::Director,
             session: &session,
             model: None,
             thinking: None,
@@ -696,11 +701,22 @@ mod tests {
     #[test]
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
-            tools_with_bridge("read, edit, dispatch"),
+            tools_with_bridge("read, edit, dispatch", Role::Worker),
             "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
         );
-        assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
-        assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");
+        assert!(
+            tools_with_bridge("read", Role::Director)
+                .split(',')
+                .any(|tool| tool == DIRECTOR_CREATE_TOOL)
+        );
+        assert_eq!(
+            tools_with_bridge("+codemode,-write", Role::Director),
+            "+codemode,-write"
+        );
+        assert_eq!(
+            tools_with_bridge("read,+codemode", Role::Worker),
+            "read,+codemode"
+        );
     }
 
     #[test]

@@ -22,7 +22,26 @@ import { registerBoardTools } from "./boards.ts";
 
 
 /** Register Demi's model-callable tools using Pi's host TypeBox and registrar. */
-export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void {
+export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean): void {
+  if (director) {
+    pi.registerTool({
+      name: "director_create",
+      label: "Launch director thread",
+      description: "Only when the owner explicitly requests another top-level conversation: start an independent named director with an optional initial task. It is not a child, and you cannot message, inspect, wait on, or receive updates from it after launch. Return its name to the owner, who can switch to it in Demi.",
+      parameters: TypeBox.Object({
+        name: TypeBox.String({ description: "Unique owner-visible thread name" }),
+        task: TypeBox.Optional(TypeBox.String({ description: "Initial task (include the repo and intended outcome if relevant)" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const spawned = await client.callWith(method.DIRECTOR_CREATE, params, { signal });
+        return {
+          content: [{ type: "text", text: `Created independent director ${spawned.name} (${spawned.id}). The owner can find its launch status in Demi's tree.` }],
+          details: spawned,
+        };
+      },
+    });
+  }
+
   pi.registerTool({
     name: "dispatch",
     label: "Dispatch",
@@ -90,7 +109,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     name: "send",
     label: "Send",
     description:
-      "Send a message to a Demi agent: your parent or one of your descendants (the director may message any other agent); never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, so it is never mistaken for the owner's words; the owner's own messages arrive plain. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
+      "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, so it is never mistaken for the owner's words; the owner's own messages arrive plain. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
     promptSnippet: "Send or steer a Demi agent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -122,7 +141,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     name: "agents",
     label: "Agents",
     description:
-      "List Demi agents as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
+      "List Demi agents in your own tree as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
     promptSnippet: "List agents in the Demi tree.",
     parameters: TypeBox.Object({
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
@@ -146,7 +165,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     name: "wait",
     label: "Wait",
     description:
-      `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself; the director may also wait on other agents. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
+      `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself or on other trees. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: MAX_WAIT_MS })),
@@ -166,7 +185,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
   pi.registerTool({
     name: "result",
     label: "Result",
-    description: `Read an agent's last settled text, status and usage. Set full for text beyond the ${RESULT_TEXT_CAP / 1024} KiB display cap.`,
+    description: `Read an agent's last settled text in your own tree, status and usage. Set full for text beyond the ${RESULT_TEXT_CAP / 1024} KiB display cap.`,
     parameters: TypeBox.Object({
       agent_id: TypeBox.String(),
       full: TypeBox.Optional(TypeBox.Boolean()),
@@ -268,7 +287,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     name: "stop",
     label: "Stop",
     description:
-      "Park an agent to free memory, or kill it and leave it stopped. Only your own descendants (the director: any other agent); never yourself or your parent — to finish, end your turn instead.",
+      "Park an agent to free memory, or kill it and leave it stopped. Only your own descendants; never yourself or your parent — to finish, end your turn instead.",
     promptSnippet: "Park or kill a Demi agent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),

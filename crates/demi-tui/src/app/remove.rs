@@ -1,7 +1,7 @@
-//! `space d`: remove a stopped worker, with an explicit workspace choice
-//! (DESIGN §12). The dialog names the agent and its state, offers only the
-//! workspace outcomes the removal rules allow and says why the others are
-//! unavailable; demid still enforces every rule and its refusal is shown.
+//! `space d`: remove a stopped leaf agent or peer director, with an explicit
+//! workspace choice (DESIGN §12). The dialog names the agent and its state,
+//! offers only the workspace outcomes the removal rules allow and says why the
+//! others are unavailable; demid still enforces every rule and its refusal is shown.
 
 use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role};
@@ -85,8 +85,9 @@ enum Stage {
 }
 
 impl App {
-    /// `space d` on the selected agent: refuse what demid always refuses
-    /// (the director, a live agent, one with children), else confirm.
+    /// `space d` on the selected agent: refuse a known primary, live agent or
+    /// one with children, else confirm. demid remains authoritative if the
+    /// primary identity is unavailable in this snapshot.
     pub(super) fn open_remove(&mut self) {
         let Some(row) = self
             .selected
@@ -98,9 +99,9 @@ impl App {
             return;
         };
         let name = &row.name;
-        if row.role == Role::Director {
+        if row.role == Role::Director && self.primary_director_id.as_ref() == Some(&row.id) {
             self.set_status(format!(
-                "Remove {name} refused: the global director cannot be removed; use `demi director new` to preserve its history"
+                "Remove {name} refused: this is the primary director; use `demi director new` to preserve its history"
             ));
             return;
         }

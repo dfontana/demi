@@ -25,6 +25,13 @@ impl App {
         if self.remove_dialog_swallows_pointer(false) {
             return;
         }
+        if let Some(dialog) = &mut self.director_create {
+            dialog
+                .name
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+            self.dirty = true;
+            return;
+        }
         self.sync_editor_agent();
         if self.help {
             return;
@@ -54,7 +61,7 @@ impl App {
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
-        if self.help || self.popup.picker.is_some() {
+        if self.director_create.is_some() || self.help || self.popup.picker.is_some() {
             self.transcript_drag = None;
             self.tree_resizing = false;
             return;

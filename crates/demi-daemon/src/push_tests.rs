@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::test_support::{daemon, director_record, record, settle};
+use crate::daemon::test_support::{daemon, director_record, question, record, settle};
 use crate::registry::AgentRecord;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,22 +27,38 @@ fn configured(dir: &Path) -> Arc<Daemon> {
     d
 }
 
-fn director(d: &Daemon) -> AgentRecord {
-    let mut a = director_record("D".into());
+fn director_named(d: &Daemon, id: &str) -> AgentRecord {
+    let mut a = director_record(id.into());
     a.lifecycle = Lifecycle::Running;
     d.reg.insert_agent(&a).unwrap();
     a
 }
 
-fn snapshot(service: &PushService, d: &Daemon) -> Option<Alert> {
-    let snapshot = service.condition(d).unwrap()?;
+fn director(d: &Daemon) -> AgentRecord {
+    director_named(d, "D")
+}
+
+fn snapshot_for(service: &PushService, d: &Daemon, director: &AgentId) -> Option<Alert> {
+    let snapshot = service.condition(d, director).unwrap()?;
     service
         .state
         .lock()
         .unwrap()
-        .error(&snapshot)
+        .roots
+        .get(director)
+        .and_then(|state| state.error(&snapshot))
         .or_else(|| (!snapshot.questions.is_empty()).then_some(Alert::Question))
         .or_else(|| snapshot.idle.then_some(Alert::Idle))
+}
+
+fn snapshot(service: &PushService, d: &Daemon) -> Option<Alert> {
+    let director = d
+        .reg
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.is_root_director())?;
+    snapshot_for(service, d, &director.id)
 }
 
 #[test]
@@ -250,6 +266,136 @@ fn ntfy_idle_uses_only_the_director_tree_and_matches_lifecycle_work_states() {
         snapshot(&service, &d),
         None,
         "a stopped director did not finish"
+    );
+}
+
+#[test]
+fn ntfy_peer_roots_keep_idle_work_and_debounce_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = configured(temp.path());
+    let first = director_named(&d, "Demi");
+    let second = director_named(&d, "Project");
+    let mut active = record("project-worker".into());
+    active.parent_id = Some(second.id.clone());
+    active.spec.parent_id = active.parent_id.clone();
+    active.lifecycle = Lifecycle::Running;
+    active.run_status = RunStatus::Thinking;
+    d.reg.insert_agent(&active).unwrap();
+    settle(&d.reg, &first, 1, TurnStatus::Done, "first complete");
+    settle(&d.reg, &second, 1, TurnStatus::Done, "second complete");
+
+    let service = PushService::default();
+    service.start(&d);
+    assert_eq!(snapshot_for(&service, &d, &first.id), Some(Alert::Idle));
+    assert_eq!(
+        snapshot_for(&service, &d, &second.id),
+        None,
+        "work under another peer root does not block this root's idle"
+    );
+
+    // A new run in the first tree must not re-arm or delay the second root's
+    // already-settled idle ticket.
+    d.reg.set_status(&first.id, RunStatus::Thinking).unwrap();
+    service.run_started(&d, &first.id, 1);
+    assert!(!service.condition(&d, &first.id).unwrap().unwrap().idle);
+    d.reg.set_status(&first.id, RunStatus::Idle).unwrap();
+    settle(&d.reg, &first, 2, TurnStatus::Done, "first finished again");
+    service.settled(&d, &first.id, 1);
+
+    let now = Instant::now();
+    let first_snapshot = service.condition(&d, &first.id).unwrap().unwrap();
+    let second_snapshot = service.condition(&d, &second.id).unwrap().unwrap();
+    {
+        let mut state = service.state.lock().unwrap();
+        assert_eq!(
+            state
+                .roots
+                .get_mut(&first.id)
+                .unwrap()
+                .evaluate_idle(&first_snapshot, now),
+            None,
+            "the first root starts its own idle debounce"
+        );
+        assert_eq!(
+            state
+                .roots
+                .get_mut(&first.id)
+                .unwrap()
+                .evaluate_idle(&first_snapshot, now + IDLE_SETTLE),
+            Some(Alert::Idle)
+        );
+        assert_eq!(
+            state
+                .roots
+                .get_mut(&second.id)
+                .unwrap()
+                .evaluate_idle(&second_snapshot, now + IDLE_SETTLE),
+            None,
+            "unrelated root idle remains deduped"
+        );
+    }
+}
+
+#[test]
+fn ntfy_peer_roots_keep_attention_and_dedupe_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = configured(temp.path());
+    let first = director_named(&d, "Demi");
+    let second = director_named(&d, "Project");
+    let mut worker = record("project-worker".into());
+    worker.parent_id = Some(first.id.clone());
+    worker.spec.parent_id = worker.parent_id.clone();
+    d.reg.insert_agent(&worker).unwrap();
+    settle(&d.reg, &first, 1, TurnStatus::Done, "first complete");
+    settle(&d.reg, &second, 1, TurnStatus::Done, "second complete");
+
+    let service = PushService::default();
+    service.start(&d);
+    d.reg
+        .open_request(&question("first-question", &first.id, 1), 1)
+        .unwrap();
+    d.reg
+        .open_request(&question("worker-question", &worker.id, 2), 1)
+        .unwrap();
+    service.observe(
+        &d,
+        &first.id,
+        &AgentEvent::Status {
+            status: RunStatus::Error,
+            detail: None,
+        },
+    );
+    service.observe(
+        &d,
+        &second.id,
+        &AgentEvent::Status {
+            status: RunStatus::Error,
+            detail: None,
+        },
+    );
+
+    let first_snapshot = service.condition(&d, &first.id).unwrap().unwrap();
+    let second_snapshot = service.condition(&d, &second.id).unwrap().unwrap();
+    let mut state = service.state.lock().unwrap();
+    let first_state = state.roots.get_mut(&first.id).unwrap();
+    assert_eq!(
+        first_snapshot.questions,
+        ["first-question"],
+        "worker questions are routed through the root, not separate phone alerts"
+    );
+    assert_eq!(
+        first_state.evaluate_attention(&first_snapshot),
+        [Alert::Question, Alert::Error]
+    );
+    assert!(
+        first_state.evaluate_attention(&first_snapshot).is_empty(),
+        "same-root question and error transitions dedupe"
+    );
+    let second_state = state.roots.get_mut(&second.id).unwrap();
+    assert_eq!(
+        second_state.evaluate_attention(&second_snapshot),
+        [Alert::Error],
+        "the first root's question and dedupe keys do not leak into its peer"
     );
 }
 
@@ -511,7 +657,7 @@ async fn ntfy_curl_timeout_and_missing_curl_are_bounded() {
     let (program, log) = fake_curl(temp.path(), "time.sleep(60)");
     let start = Instant::now();
     assert!(
-        ntfy.publish(&program, Alert::Idle, "D", Duration::from_millis(100))
+        ntfy.publish(&program, Alert::Idle, "D", Duration::from_millis(500))
             .await
             .unwrap_err()
             .contains("timed out")

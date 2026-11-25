@@ -11,9 +11,9 @@ use demi_protocol::control::{
     ConfigureParams, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    AgentDetail, DaemonStatus, Disposition, Empty, IdParams, InterruptResult, RequestsListParams,
-    ResolveParams, RespondParams, SendParams, SpawnResult, StopParams, SubscribeParams,
-    TuiPresenceParams, method,
+    AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptResult,
+    RequestsListParams, ResolveParams, RespondParams, SendParams, SpawnResult, StopParams,
+    SubscribeParams, TuiPresenceParams, method,
 };
 use demi_protocol::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use demi_protocol::interaction::InteractionRequest;
@@ -73,6 +73,18 @@ impl Client {
 
     pub(crate) fn director_new(&mut self) -> CallResult<SpawnResult> {
         self.request(method::DIRECTOR_NEW, &Empty::default(), "decode director")
+    }
+
+    pub(crate) fn director_create(
+        &mut self,
+        params: DirectorCreateParams,
+    ) -> CallResult<SpawnResult> {
+        if !self.has_capability("director.threads.v1") {
+            return Err(CallError::message(
+                "Director threads unavailable (daemon does not advertise director.threads.v1)",
+            ));
+        }
+        self.request(method::DIRECTOR_CREATE, &params, "decode director")
     }
 
     pub(crate) fn agents(&mut self) -> CallResult<Vec<AgentRow>> {

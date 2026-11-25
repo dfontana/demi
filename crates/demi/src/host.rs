@@ -10,8 +10,8 @@ use demi_protocol::control::{
     CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    Notification, RequestsListParams, RespondParams, SendMode, SendParams, StopMode, StopParams,
-    SubscribeParams, TuiPresenceParams,
+    DirectorCreateParams, Notification, RequestsListParams, RespondParams, SendMode, SendParams,
+    SpawnResult, StopMode, StopParams, SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::history::{
     RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
@@ -82,7 +82,7 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn snapshot(&mut self) -> Result<demi_tui::Snapshot> {
-        self.rpc(Client::director_ensure)?;
+        let primary = self.rpc(Client::director_ensure)?;
         let agents = self.rpc(Client::agents)?;
         let requests = self.rpc(|c| c.requests(RequestsListParams::default()))?;
         let notification_settings = self
@@ -92,9 +92,14 @@ impl demi_tui::Host for TuiHost {
             .notification_settings();
         Ok(demi_tui::Snapshot {
             agents,
+            primary_director_id: Some(primary.id),
             requests,
             notification_settings,
         })
+    }
+
+    fn director_create(&mut self, name: String) -> Result<SpawnResult> {
+        self.rpc(|c| c.director_create(DirectorCreateParams { name, task: None }))
     }
 
     fn review_list(&mut self) -> Result<Vec<ReviewSummary>> {

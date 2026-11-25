@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{HarnessId, McpSel, SessionRef, UsageSnapshot};
+use demi_protocol::agent::{HarnessId, McpSel, Role, SessionRef, UsageSnapshot};
 use demi_protocol::control::{AgentCommand, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::{AgentEvent, QueuedMessage, TranscriptEntry};
@@ -81,6 +81,7 @@ pub trait Harness: Debug + Send + Sync {
 
 pub struct Launch<'a> {
     pub agent: &'a AgentId,
+    pub role: Role,
     pub session: &'a SessionRef,
     pub model: Option<&'a str>,
     pub thinking: Option<&'a str>,

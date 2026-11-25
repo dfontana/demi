@@ -21,6 +21,15 @@
         "$ref": "#/$defs/DaemonInfo"
       }
     },
+    "director.create": {
+      "constant": "DIRECTOR_CREATE",
+      "params": {
+        "$ref": "#/$defs/DirectorCreateParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SpawnResult"
+      }
+    },
     "agents.list": {
       "constant": "AGENTS_LIST",
       "params": {
@@ -2458,7 +2467,7 @@
           ]
         },
         {
-          "description": "The single global director (owner, default D).",
+          "description": "A top-level director, with its own conversation and descendants.",
           "type": "string",
           "const": "director"
         }
@@ -2942,6 +2951,25 @@
       },
       "required": [
         "id",
+        "name"
+      ]
+    },
+    "DirectorCreateParams": {
+      "description": "Start a separate, named director root. The optional task initializes the\nnew conversation; it is not a subscription or a parent relationship.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "task": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
         "name"
       ]
     },

@@ -10,7 +10,7 @@ import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext }
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
-  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "publish_feature_handoff",
+  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "publish_feature_handoff", "director_create",
 ] as const;
 
 interface RpcRecord { id?: number; method?: string; params?: unknown }
@@ -99,6 +99,7 @@ export class JourneyPeer {
         this.reply(socket, request, { daemonVersion: "journey-peer", protocolVersion: 7, capabilities: [] }); return;
       case "agents.get": this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] }); return;
       case "agents.list": this.reply(socket, request, []); return;
+      case "director.create": this.reply(socket, request, { id: "peer-1", name: params.name }); return;
       case "agents.spawn": {
         const id = `worker-${++this.nextWorker}`, row = this.row(id, String(params.name ?? id), params.cwd);
         this.workers.set(id, row); this.reply(socket, request, { id, name: row.name }); return;

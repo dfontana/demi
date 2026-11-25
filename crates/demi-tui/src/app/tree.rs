@@ -61,10 +61,94 @@ impl App {
         self.selected = Some(candidates[next].row.id.clone());
     }
 
+    /// Cycle through independent director roots, restoring the last focused
+    /// agent in each root's tree. A single root retains the previous `g`
+    /// behavior and focuses that director.
     pub(super) fn focus_director(&mut self) {
-        if let Some(a) = self.agents.iter().find(|a| a.role == Role::Director) {
-            self.selected = Some(a.id.clone());
+        let roots: Vec<AgentId> = self
+            .director_roots()
+            .into_iter()
+            .map(|root| root.id.clone())
+            .collect();
+        if roots.is_empty() {
+            return;
         }
+        let current_root = self
+            .selected
+            .as_ref()
+            .and_then(|selected| self.director_root_for(selected));
+        if roots.len() == 1 {
+            if let (Some(selected), Some(root)) = (self.selected.as_ref(), current_root.as_ref()) {
+                self.root_selection.insert(root.clone(), selected.clone());
+            }
+            self.selected = Some(roots[0].clone());
+            self.clamp_tree_scroll();
+            return;
+        }
+        let next = current_root
+            .as_ref()
+            .and_then(|current| roots.iter().position(|root| root == current))
+            .map_or(0, |index| (index + 1) % roots.len());
+        self.select_director_thread(&roots[next]);
+    }
+
+    /// Select a root thread. Re-selecting the current root preserves its
+    /// focused descendant; switching roots remembers and restores each tree's
+    /// last selected agent.
+    pub(super) fn select_director_thread(&mut self, root: &AgentId) {
+        if !self.director_roots().iter().any(|row| &row.id == root)
+            && self.pending_root_focus.as_ref() != Some(root)
+        {
+            return;
+        }
+        let current_root = self
+            .selected
+            .as_ref()
+            .and_then(|selected| self.director_root_for(selected));
+        if current_root.as_ref() == Some(root) {
+            return;
+        }
+        if let (Some(current), Some(selected)) = (current_root, self.selected.as_ref()) {
+            self.root_selection.insert(current, selected.clone());
+        }
+        let remembered = self
+            .root_selection
+            .get(root)
+            .filter(|selected| self.director_root_for(selected).as_ref() == Some(root))
+            .cloned();
+        self.selected = Some(remembered.unwrap_or_else(|| root.clone()));
+        self.clamp_tree_scroll();
+    }
+
+    fn director_roots(&self) -> Vec<&AgentRow> {
+        let mut roots: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|agent| agent.role == Role::Director && agent.parent_id.is_none())
+            .collect();
+        roots.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        roots
+    }
+
+    pub(super) fn director_root_for(&self, id: &AgentId) -> Option<AgentId> {
+        let by_id: HashMap<&AgentId, &AgentRow> =
+            self.agents.iter().map(|agent| (&agent.id, agent)).collect();
+        let mut row = by_id.get(id).copied();
+        for _ in 0..self.agents.len() {
+            match row {
+                Some(root) if root.role == Role::Director && root.parent_id.is_none() => {
+                    return Some(root.id.clone());
+                }
+                Some(agent) => {
+                    row = agent
+                        .parent_id
+                        .as_ref()
+                        .and_then(|parent| by_id.get(parent).copied());
+                }
+                None => return None,
+            }
+        }
+        None
     }
 
     fn selected_has_children(&self) -> bool {

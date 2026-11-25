@@ -107,10 +107,10 @@ impl Daemon {
     /// the process-free gap), or whose live harness is mid-turn. An idle or
     /// settled worker holds none, and neither does one whose turn is blocked
     /// in a native `wait`, so parents waiting on their children never starve
-    /// them. The global director is exempt from `max_running`: it never
-    /// counts toward the cap, so retiring or stopping it frees no slot.
+    /// them. Only the durable primary director is exempt from `max_running`;
+    /// peer directors consume ordinary slots while active.
     fn holds_slot(&self, a: &AgentRecord) -> Result<bool> {
-        if a.role == Role::Director {
+        if a.role == Role::Director && self.is_primary_director(&a.id)? {
             return Ok(false);
         }
         Ok(
@@ -183,15 +183,15 @@ impl Daemon {
         Ok(held)
     }
 
-    fn is_director(&self, id: &AgentId) -> Result<bool> {
+    fn is_primary_director(&self, id: &AgentId) -> Result<bool> {
         Ok(self
             .reg
-            .agent(id)?
-            .is_some_and(|a| a.role == Role::Director))
+            .primary_director()?
+            .is_some_and(|director| director.id == *id))
     }
 
-    /// Reserve immediately or persist a queue intent. Directors are always
-    /// reserved immediately. The caller executes an immediate reservation
+    /// Reserve immediately or persist a queue intent. Only the primary
+    /// director is always reserved immediately. The caller executes an immediate reservation
     /// itself; the drain sends queued ones to the actor.
     ///
     /// Messages held by an earlier queued stop join `intent` here (see
@@ -211,8 +211,8 @@ impl Daemon {
         // the old terminal intent obsolete before this next generation.
         self.reg.set_stop_intent(id, None)?;
         intent.merge_held(self.reg.held_prompts(id)?);
-        let admitted =
-            self.is_director(id)? || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
+        let admitted = self.is_primary_director(id)?
+            || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
         self.reg
             .schedule(id, repo, (!admitted).then_some(&*intent))?;
         self.reg.set_held_prompts(id, &[])?;
@@ -229,8 +229,9 @@ impl Daemon {
         }
         let drain = || -> Result<()> {
             for (id, repo, intent) in self.reg.queue()? {
-                // A director queued by an older demid is admitted regardless.
-                if !self.is_director(&id)? && !self.capacity(repo.as_deref())? {
+                // A primary queued by an older demid is admitted regardless;
+                // peer directors use the same FIFO capacity as workers.
+                if !self.is_primary_director(&id)? && !self.capacity(repo.as_deref())? {
                     break;
                 }
                 self.reg.clear_admission(&id, &Lifecycle::Starting)?;
@@ -292,7 +293,9 @@ impl Daemon {
         if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
             return Err("agent is queued or starting; wait for admission before attaching".into());
         }
-        if rec.role != Role::Director && (!self.reg.queue()?.is_empty() || !self.capacity(repo)?) {
+        if !self.is_primary_director(id)?
+            && (!self.reg.queue()?.is_empty() || !self.capacity(repo)?)
+        {
             return Err(
                 "capacity limit reached; resume the agent to queue it before attaching".into(),
             );
@@ -305,7 +308,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::test_support::{daemon, record, scratch_daemon};
+    use crate::daemon::test_support::{daemon, director_record, record, scratch_daemon};
     use demi_protocol::agent::RunStatus;
     use demi_protocol::attach::LeaseState;
     use demi_protocol::delivery::WaitParams;
@@ -341,6 +344,32 @@ mod tests {
             d.reg.set_status(&worker.id, status).unwrap();
             assert_eq!(d.capacity(None).unwrap(), capacity_available, "{status:?}");
         }
+    }
+
+    #[test]
+    fn only_primary_director_is_exempt_from_the_existing_capacity_limit() {
+        let (_temp, mut d) = scratch_daemon();
+        Arc::get_mut(&mut d).unwrap().cfg.limits =
+            Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+                max_running: std::num::NonZeroU32::new(1).unwrap(),
+                ..crate::config::Limits::default()
+            }));
+        let mut primary = director_record("primary".into());
+        primary.lifecycle = Lifecycle::Starting;
+        d.reg.insert_agent(&primary).unwrap();
+        assert_eq!(d.reg.primary_director().unwrap().unwrap().id, primary.id);
+        let mut peer = director_record("peer".into());
+        peer.lifecycle = Lifecycle::Starting;
+        d.reg.insert_agent(&peer).unwrap();
+
+        assert!(!d.holds_slot(&primary).unwrap());
+        assert!(d.holds_slot(&peer).unwrap());
+        let _gate = d.admission.lock().unwrap();
+        assert!(!d.capacity(None).unwrap(), "peer root consumes max_running");
+        d.reg
+            .set_lifecycle(&peer.id, &Lifecycle::Parked { auto: None })
+            .unwrap();
+        assert!(d.capacity(None).unwrap(), "primary alone is exempt");
     }
 
     #[tokio::test]

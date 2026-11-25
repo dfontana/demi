@@ -50,9 +50,9 @@ The Claude adapter (codec, driver, and fixture-based codec tests), the permissio
 - Debt: the unexplained attached-restart `ConnectionReset`; no recorded-fixture test for the Pi codec's `thinking_delta` path and edit diffs (recording needs owner authorization).
 - Daemon API and registry additions (`agents.list` filter, `AgentDetail`, image sends, event-kind filters, `daemon.shutdown(park)`, RSS in `daemon.status`, request kind, usage history) only when a feature needs them.
 
-### Multi-director mode (proposed; unscheduled)
+### Director threads (isolated candidate; not installed)
 
-Retain the single-root tree and default single-director workflow. Only when the owner explicitly adds a project thread, show independently expandable groups with owner-editable labels and restore each group's selection/context without pausing others. Each thread would have its own director context, workers and todos; sends, results and questions/answers must reach the right thread even when not selected. Routing, ownership, persistence and review links remain open design questions. Not part of either the feature-review or board MVP.
+Keep the primary director as the default. `space n`, `demi director create`, or an explicitly requested, root-only `director_create` bridge launch creates a named peer, not a child. The owner switches among the separate trees without pausing them. Directed messages, result and question routing, and phone attention stay per tree; the owner's TUI and CLI see all trees. See [DESIGN](DESIGN.md#11-dispatch). This is separate from feature reviews and the collapsed director rail.
 
 ## Later
 

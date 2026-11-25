@@ -48,6 +48,7 @@ const PI_TOOLS: &[(&str, Class)] = &[
     ("web_search", Class::Fetch),
     ("subagent", Class::Delegate),
     ("dispatch", Class::Dispatch),
+    ("director_create", Class::Delegate),
     ("wait", Class::Delegate),
     ("result", Class::Delegate),
     ("todo", Class::Todo),
@@ -55,7 +56,10 @@ const PI_TOOLS: &[(&str, Class)] = &[
     ("ask_user_question", Class::Question),
 ];
 
-/// Native tools registered by the embedded Demi Pi extension.
+/// Root-only native tool; do not add it to worker allowlists.
+pub const DIRECTOR_CREATE_TOOL: &str = "director_create";
+
+/// Native tools registered by the embedded Demi Pi extension for every agent.
 pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
     "dispatch",
     "send",

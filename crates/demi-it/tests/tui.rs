@@ -1887,3 +1887,150 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     assert!(!delete.exists(), "deleted workspace dir remains");
     assert!(!delete_cache.exists(), "workspace cache remains");
 }
+
+#[test]
+fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pausing_it() {
+    let mut world = World::new();
+    world.scripted_role(
+        "director",
+        json!({
+            "reusable":common::pi_telemetry(),
+            "cases":[
+                [common::pi_text_exchange("primary request", "primary reply")],
+                [common::pi_text_exchange("Peer request", "peer reply")]
+            ]
+        }),
+    );
+    // Keep an older peer ahead of a newly replaced primary in registry/list
+    // order, so startup must honor director.ensure's receipt rather than role age.
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let retired_primary_id = common::ensure_director(&mut owner);
+    let older_peer_id = owner.id("director.create", json!({"name":"0-old-peer"}));
+    owner.idle(&older_peer_id);
+    let ensured_primary_id = owner.id("director.new", json!({}));
+    assert_ne!(retired_primary_id, ensured_primary_id);
+    owner.idle(&ensured_primary_id);
+    let older_peer_pid = pi_pid(&world, &older_peer_id, 1);
+
+    // 80 columns exercises the one-pane layout used below the wide-tree breakpoint.
+    let mut terminal = TuiPty::spawn(&world, 28, 80, &[]);
+    terminal.wait_for("primary director ready", WAIT, |t| {
+        t.shown("director")
+            && world.rows().iter().any(|row| {
+                row["name"] == "director" && row["role"] == "director" && row["status"] == "idle"
+            })
+    });
+    let primary = world.row("director");
+    let primary_id = primary["id"].as_str().unwrap().to_owned();
+    assert_eq!(primary_id, ensured_primary_id);
+    let primary_pid = pi_pid(&world, &primary_id, 1);
+    terminal.send(b"i");
+    terminal.wait_for("startup selected the ensured primary", WAIT, |t| {
+        t.shown("director Pi") && !t.shown("0-old-peer Pi")
+    });
+    terminal.send(b"primary request\r");
+    terminal.wait_for("primary prompt and reply", WAIT, |t| {
+        t.shown("primary reply")
+    });
+    world.idle("director");
+    terminal.send(b"Primary draft");
+    terminal.wait_for("primary-only draft", WAIT, |t| t.shown("Primary draft"));
+
+    // The launch is a separate named root; it must not use director.new or stop the primary.
+    terminal.send(&[pty::ESC, b" n"].concat());
+    terminal.wait_for("peer name dialog", WAIT, |t| {
+        t.shown("Create peer director") && t.shown("Name:")
+    });
+    terminal.send(b"Peer\r");
+    terminal.wait_for("named peer appears", WAIT, |t| {
+        t.shown("Peer Pi") && world.rows().iter().any(|row| row["name"] == "Peer")
+    });
+    let peer = world.row("Peer");
+    let peer_id = peer["id"].as_str().unwrap().to_owned();
+    assert_ne!(peer_id, primary_id);
+    assert_eq!(peer["role"], "director");
+    assert_eq!(peer["parentId"], Value::Null);
+    assert!(
+        !terminal.shown("Primary draft"),
+        "draft leaked into the peer thread"
+    );
+
+    world.idle("Peer");
+    terminal.send(b"Peer request\r");
+    terminal.wait_for("peer prompt and reply", WAIT, |t| t.shown("peer reply"));
+    world.idle("Peer");
+
+    // Leave the Helix input with two Esc presses, cycle roots from the tree,
+    // and return to the selected root's input/transcript in the narrow layout.
+    terminal.send(&[pty::ESC, pty::ESC, b"gi"].concat());
+    terminal.wait_for("primary thread and its saved draft", WAIT, |t| {
+        t.shown("primary reply") && t.shown("Primary draft")
+    });
+    // The older root sorts before both: two g presses return from the primary to Peer.
+    terminal.send(&[pty::ESC, pty::ESC, b"ggi"].concat());
+    terminal.wait_for("peer transcript restored", WAIT, |t| {
+        t.shown("peer reply") && t.shown("Peer Pi") && !t.shown("Primary draft")
+    });
+
+    let primary = world.row("director");
+    assert_eq!(primary["id"], primary_id);
+    assert_eq!(primary["role"], "director");
+    assert_eq!(primary["lifecycle"]["state"], "running");
+    assert!(
+        process_alive(primary_pid),
+        "the primary Pi process was paused or replaced"
+    );
+    assert!(!world.agent_dir(&primary_id).join("exit.1.json").exists());
+    assert!(!world.agent_dir(&primary_id).join("launch.2.json").exists());
+    let older_peer = world.row("0-old-peer");
+    assert_eq!(older_peer["id"], older_peer_id);
+    assert_eq!(older_peer["lifecycle"]["state"], "running");
+    assert!(
+        process_alive(older_peer_pid),
+        "switching roots paused the older peer"
+    );
+    assert!(!world.agent_dir(&older_peer_id).join("exit.1.json").exists());
+    assert!(world.ok(&["show", "director"]).contains("primary reply"));
+    assert!(world.ok(&["show", "Peer"]).contains("peer reply"));
+    let directors: Vec<_> = world
+        .rows()
+        .into_iter()
+        .filter(|row| row["role"] == "director")
+        .collect();
+    assert_eq!(
+        directors.len(),
+        3,
+        "peer creation must not replace the primary or older peer"
+    );
+
+    // Duplicate names are refused without a second launch; Esc cancels the retained draft.
+    terminal.send(&[pty::ESC, b" n"].concat());
+    terminal.wait_for("duplicate-name dialog", WAIT, |t| {
+        t.shown("Create peer director")
+    });
+    terminal.send(b"Peer\r");
+    terminal.wait_for("duplicate name refused", WAIT, |t| {
+        t.shown("Create peer director") && t.shown("Peer") && t.shown("Error:")
+    });
+    terminal.key(b"\x1b[27u");
+    terminal.wait_for("duplicate dialog cancelled", WAIT, |t| {
+        !t.shown("Create peer director") && t.shown("Director creation cancelled")
+    });
+    assert_eq!(
+        world
+            .rows()
+            .iter()
+            .filter(|row| row["role"] == "director")
+            .count(),
+        3
+    );
+    assert_eq!(world.row("director")["id"], primary_id);
+    assert_eq!(world.row("Peer")["id"], peer_id);
+
+    terminal.key(b"\t");
+    terminal.key(b"q");
+    let status = terminal.wait_exit(Duration::from_secs(8));
+    assert!(status.success(), "{status}");
+    assert_terminal_restored(&world, &terminal);
+}
