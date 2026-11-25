@@ -40,6 +40,19 @@ board_id!(
     PostId
 );
 
+board_id!(
+    /// A daemon-issued opaque repository board key. Not a path or an agent ID.
+    RepoBoardId
+);
+
+/// Repository boards visible to the requesting director (owner: all).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBoard {
+    pub repo_id: RepoBoardId,
+    pub repo_root: String,
+}
+
 /// A current agent identity or an immutable display-name snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +109,18 @@ pub struct BoardThreadSummary {
     pub reply_count: u32,
 }
 
+/// A repository thread, local to the requested repoId.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoThreadSummary {
+    pub thread_id: ThreadId,
+    pub topic: BoardTopic,
+    pub title: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub reply_count: u32,
+}
+
 /// An immutable post with author and mention snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -119,8 +144,8 @@ pub struct BoardPage<T> {
 /// The thread detail pins its root separately; replies never repeat it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct BoardThreadPage {
-    pub thread: BoardThreadSummary,
+pub struct BoardThreadPage<T = BoardThreadSummary> {
+    pub thread: T,
     pub root: BoardPost,
     pub replies: BoardPage<BoardPost>,
 }
@@ -132,6 +157,38 @@ pub struct BoardPostReceipt {
     pub parent_id: AgentId,
     pub thread_id: ThreadId,
     pub post_id: PostId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPostReceipt {
+    pub thread_id: ThreadId,
+    pub post_id: PostId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepoThreadsParams {
+    pub repo_id: RepoBoardId,
+    pub after: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepoThreadParams {
+    pub repo_id: RepoBoardId,
+    pub thread_id: ThreadId,
+    pub after: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepoPostParams {
+    pub repo_id: RepoBoardId,
+    pub client_key: String,
+    pub draft: BoardDraft,
 }
 
 /// `boards.threads`: a creation-ordered thread list for one parent node.

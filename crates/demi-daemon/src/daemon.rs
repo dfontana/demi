@@ -1144,6 +1144,18 @@ impl Daemon {
         }
     }
 
+    /// A shared checkout may not be a registered jj workspace. That is a
+    /// valid dispatch, but contributes no repository-board membership.
+    pub(crate) async fn verified_board_store(
+        &self,
+        cwd: &Path,
+    ) -> Result<Option<crate::workspace::BoardStore>> {
+        let (jj, cwd) = (self.cfg.jj.clone(), cwd.to_owned());
+        tokio::task::spawn_blocking(move || jj.board_store(&cwd))
+            .await
+            .map_err(ctx("verify board workspace"))
+    }
+
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub async fn spawn(
@@ -1210,6 +1222,7 @@ impl Daemon {
         }
         spec.cwd = std::fs::canonicalize(&requested_cwd).map_err(ctx("canonical cwd"))?;
         self.reject_workspace_symlink_escape(&requested_cwd, &spec.cwd)?;
+        let explicit_shared = matches!(spec.workspace, Some(WorkspaceReq::Shared));
         resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref() {
             self.cfg.harness.validate_thinking(thinking)?;
@@ -1276,6 +1289,15 @@ impl Daemon {
             Some(workspace) => Some(workspace.repo_root.clone()),
             None => self.writer_repo(&rec).await?,
         };
+        let board_store = if !parent.as_ref().is_some_and(AgentRecord::is_root_director) {
+            None
+        } else if let Some(root) = &repo {
+            crate::workspace::BoardStore::at_owner(root)
+        } else if explicit_shared {
+            self.verified_board_store(&rec.cwd).await?
+        } else {
+            None
+        };
         let intent = LaunchIntent {
             prompt: spec.task.map(|text| Prompt {
                 text,
@@ -1309,6 +1331,7 @@ impl Daemon {
                 (!admitted).then_some(&intent),
                 planned_workspace.as_ref(),
                 primary_director,
+                board_store.as_ref(),
             )?;
         }
         if admitted {
@@ -1803,7 +1826,15 @@ mod tests {
         assert!(duplicate.contains("already in use"), "{duplicate}");
         assert!(!duplicate.contains(&peer.id.0));
         assert!(!duplicate.contains(&primary.id.0));
-        assert_eq!(d.reg.agents().unwrap().iter().filter(|a| a.is_root_director()).count(), 2);
+        assert_eq!(
+            d.reg
+                .agents()
+                .unwrap()
+                .iter()
+                .filter(|a| a.is_root_director())
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]

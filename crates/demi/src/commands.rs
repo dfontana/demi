@@ -75,6 +75,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             each_agent(c, agents, "forgotten", |c, a| forget(c, a, delete_dir))
         }
         Cmd::Review(review) => super::review::command(c, review),
+        Cmd::RepoBoard(read) => super::repo_board::read(c, read),
         Cmd::Inbox => inbox(c),
         Cmd::Answer {
             request,

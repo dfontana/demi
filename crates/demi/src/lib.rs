@@ -15,6 +15,7 @@ mod client;
 mod commands;
 mod exec;
 mod host;
+mod repo_board;
 mod review;
 mod review_hunk;
 
@@ -135,6 +136,8 @@ enum Cmd {
         #[arg(long)]
         delete_dir: bool,
     },
+    /// Read repository boards as JSON: omit IDs to list boards, or supply a board and optional thread.
+    RepoBoard(repo_board::ReadBoard),
     /// Manage durable feature reviews.
     Review(Review),
     /// List open questions from all agents.

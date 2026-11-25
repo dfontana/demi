@@ -129,6 +129,9 @@ export class JourneyPeer {
         if (accepted) this.reply(socket, request, {}); else this.replyError(socket, request, -32001, "journey peer refused this acknowledgement");
         return;
       }
+      case "boards.repos": this.reply(socket, request, [{ repoId: "repo:1", repoRoot: "/repo" }]); return;
+      case "boards.repoThreads": this.reply(socket, request, { items: [], next: null }); return;
+      case "boards.repoPost": this.reply(socket, request, { threadId: "T1", postId: "P2" }); return;
       case "boards.thread": this.reply(socket, request, unsafeThread()); return;
       case "boards.post":
         if (this.dropBoardPost) { this.dropBoardPost = false; socket.destroy(); }

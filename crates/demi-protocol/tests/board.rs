@@ -239,6 +239,10 @@ fn catalogue_and_generated_bridge_surface_match_rescope() {
         method::BOARDS_THREADS,
         method::BOARDS_THREAD,
         method::BOARDS_POST,
+        method::BOARDS_REPOS,
+        method::BOARDS_REPO_THREADS,
+        method::BOARDS_REPO_THREAD,
+        method::BOARDS_REPO_POST,
     ];
     assert!(
         board_methods

@@ -18,6 +18,31 @@ use std::process::Command;
 use demi_protocol::agent::Diffstat;
 use demi_protocol::workspace::KeptEdits;
 
+/// Local board identity: a verified canonical owning checkout plus the
+/// filesystem identity of its `.jj/repo` directory (never a remote URL).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BoardStore {
+    pub root: String,
+    pub device: i64,
+    pub inode: i64,
+}
+
+impl BoardStore {
+    pub(crate) fn at_owner(owner: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let root = owner.to_str()?.to_owned();
+        if root.chars().any(char::is_control) {
+            return None;
+        }
+        let stat = owner.join(".jj/repo").metadata().ok()?;
+        stat.is_dir().then_some(Self {
+            root,
+            device: stat.dev() as i64,
+            inode: stat.ino() as i64,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     /// The directory is not inside a jj repository.
@@ -265,7 +290,7 @@ impl Jj {
         Self::owning_root(&self.repo_root(dir)?)
     }
 
-    fn owning_root(root: &Path) -> Result<PathBuf> {
+    fn owning_store(root: &Path) -> Result<PathBuf> {
         let store = root.join(".jj/repo");
         let store = if store.is_file() {
             root.join(".jj")
@@ -273,12 +298,50 @@ impl Jj {
         } else {
             store
         };
-        let store = std::fs::canonicalize(store)?;
-        store
+        Ok(std::fs::canonicalize(store)?)
+    }
+
+    fn owning_root(root: &Path) -> Result<PathBuf> {
+        Self::owning_store(root)?
             .parent()
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .ok_or_else(|| Error::NotJj(root.to_owned()))
+    }
+
+    /// Resolve a registered jj checkout, not just a directory with a copied
+    /// `.jj/repo` pointer. Queries do not snapshot the shared checkout.
+    pub(crate) fn board_store(&self, cwd: &Path) -> Option<BoardStore> {
+        let output = self.root_output(cwd).ok()?;
+        let root =
+            Path::new(std::str::from_utf8(output.strip_suffix(b"\n").unwrap_or(&output)).ok()?);
+        let root = root.canonicalize().ok()?;
+        if !cwd.canonicalize().ok()?.starts_with(&root) {
+            return None;
+        }
+        let registered = self
+            .query(
+                &root,
+                [
+                    "workspace",
+                    "list",
+                    "-T",
+                    "if(current_workspace, root.absolute())",
+                ],
+            )
+            .ok()?;
+        if !Path::new(&registered).is_absolute()
+            || Path::new(&registered).canonicalize().ok()? != root
+        {
+            return None;
+        }
+        // Do not round a pointer to an unsupported alternate store (e.g.
+        // `.jj/other`) into the neighbouring `.jj/repo` identity.
+        let store = Self::owning_store(&root).ok()?;
+        if !store.ends_with(".jj/repo") {
+            return None;
+        }
+        BoardStore::at_owner(store.parent()?.parent()?)
     }
 
     /// Identify the exact workspace and owning jj store for a feature review.

@@ -22,6 +22,8 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 ## Validation
 
+**Director threads and repository boards (two changes, not installed):** `space n` opens a named peer and `g` switches between roots; `director new` still replaces only the primary. Replies, questions, and push state stay with the relevant thread. The second change adds pull-only notes for directors that successfully dispatch into the same verified JJ store. The owner reads them with `demi repo-board`. Disposable Linux tests cover the 80-column launch/switch workflow, notification isolation over loopback, and concurrent peers posting to one verified repo board without waking each other. Next: review the candidate and check the workflow on the owner's terminal and Mac; no live Pi or ntfy endpoint was used.
+
 **Unlanded integration-harness candidate:** [migration and coverage map](docs/INTEGRATION-TEST-MIGRATION.md). Rust PTY and exact Pi scripts on protocol 7, direct writer ownership, and the accepted TUI editor simplification; `demi-fake` is gone. After the editor rebase, 67 attach, CLI attach, hydration and TUI PTY tests, formatting, and strict Clippy for `demi-it`/`demi-tui` passed on Linux/Rust 1.96.1, offline and locked. The 957-test full-suite run was before the editor rebase (`4ff8225c`). Next: confirm real macOS and terminal/Pi/zmx behavior. Separate strict TypeScript was not run; no change to the install.
 
 **`main`, 2026-11-21:** Rust 1.96.1, locked. Fmt and whole-workspace strict Clippy clean; `cargo test --workspace` 945 passed, 0 failed (includes schema/TS staleness checks and bridge Node tests). The strict TS check was skipped: no TypeScript toolchain on this machine. No real Pi/Hunk/ntfy, real-terminal or macOS testing.

@@ -67,6 +67,25 @@ pub(crate) fn call(
                     .map_err(map_store_error)?,
             )
         }
+        rpc_method::BOARDS_REPOS => {
+            let _: demi_protocol::daemon::Empty = decode(params)?;
+            encode(registry.board_repos(caller).map_err(map_store_error)?)
+        }
+        rpc_method::BOARDS_REPO_THREADS => encode(
+            registry
+                .repo_threads(caller, decode(params)?)
+                .map_err(map_store_error)?,
+        ),
+        rpc_method::BOARDS_REPO_THREAD => encode(
+            registry
+                .repo_thread(caller, decode(params)?)
+                .map_err(map_store_error)?,
+        ),
+        rpc_method::BOARDS_REPO_POST => encode(
+            registry
+                .repo_post(caller, decode(params)?)
+                .map_err(map_store_error)?,
+        ),
         _ => Err(RpcError::new(
             RpcError::METHOD_NOT_FOUND,
             format!("unknown board method {method}"),

@@ -11,10 +11,11 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
     name: "board_read",
     label: "Board read",
     description:
-      "Read a parent-scoped board's thread list or one thread on demand. This is pull-only: it does not notify agents, send messages, or start turns. Use the parent AgentId from agents; a lead uses its own ID.",
+      "Read a board on demand. Use parent_id for the parent and its children. Directors: action repos lists your repository boards earned by verified dispatch; use a returned repo_id instead of parent_id for threads or thread. Pull only: no notifications, messages, or turns.",
     parameters: Type.Object({
-      action: Type.Union([Type.Literal("threads"), Type.Literal("thread")]),
-      parent_id: Type.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
+      action: Type.Union([Type.Literal("threads"), Type.Literal("thread"), Type.Literal("repos")]),
+      parent_id: Type.Optional(Type.String({ description: "Parent AgentId; a lead uses its own AgentId" })),
+      repo_id: Type.Optional(Type.String({ description: "Repository board ID from the repos action" })),
       thread_id: Type.Optional(
         Type.String({ description: "Canonical ThreadId returned by board_read" }),
       ),
@@ -26,24 +27,26 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
       ),
     }),
     async execute(_toolCallId, params, signal) {
+      if (params.action === "repos") {
+        if (params.parent_id !== undefined || params.repo_id !== undefined) throw new Error("repos takes no board selector");
+        return boardResult("repos", await client.callWith(method.BOARDS_REPOS, {}, { signal }));
+      }
+      const target = boardTarget(params);
       const page = {
         ...(params.after === undefined ? {} : { after: params.after }),
         ...(params.limit === undefined ? {} : { limit: params.limit }),
       };
       if (params.action === "threads") {
-        const result = await client.callWith(method.BOARDS_THREADS, {
-          parentId: params.parent_id,
-          ...page,
-        }, { signal });
+        const result = "repoId" in target
+          ? await client.callWith(method.BOARDS_REPO_THREADS, { repoId: target.repoId, ...page }, { signal })
+          : await client.callWith(method.BOARDS_THREADS, { parentId: target.parentId, ...page }, { signal });
         return boardResult("threads", result);
       }
 
       const threadId = required(params.thread_id, "thread_id is required for the thread action");
-      const result = await client.callWith(method.BOARDS_THREAD, {
-        parentId: params.parent_id,
-        threadId,
-        ...page,
-      }, { signal });
+      const result = "repoId" in target
+        ? await client.callWith(method.BOARDS_REPO_THREAD, { repoId: target.repoId, threadId, ...page }, { signal })
+        : await client.callWith(method.BOARDS_THREAD, { parentId: target.parentId, threadId, ...page }, { signal });
       return boardResult("thread", result);
     },
   });
@@ -52,9 +55,10 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
     name: "board_post",
     label: "Board post",
     description:
-      "Start a flat Contract, Question, or Handoff thread, or add a flat reply. Posts are durable informational data only: they do not message, notify, wake, or steer agents. Use the parent AgentId and teammate AgentIds from agents; the daemon checks membership. If a post is uncertain, reuse the reported client_key with the exact same post.",
+      "Start a flat Contract, Question, or Handoff thread, or add a flat reply. Posts are durable informational data only: they do not message, notify, wake, or steer agents. Supply either the parent AgentId or a repo_id from board_read(action: repos); the daemon checks membership. If a post is uncertain, reuse the reported client_key with the exact same post.",
     parameters: Type.Object({
-      parent_id: Type.String({ description: "The current parent AgentId; a lead uses its own AgentId" }),
+      parent_id: Type.Optional(Type.String({ description: "Parent AgentId; a lead uses its own AgentId" })),
+      repo_id: Type.Optional(Type.String({ description: "Repository board ID from the repos action" })),
       client_key: Type.Optional(
         Type.String({
           minLength: 1,
@@ -84,6 +88,7 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
       ]),
     }),
     async execute(_toolCallId, params, signal) {
+      const target = boardTarget(params);
       const clientKey = params.client_key ?? randomUUID().replaceAll("-", "");
       const draft: BoardDraft = params.draft.kind === "root"
         ? {
@@ -100,11 +105,9 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
             mentionIds: params.draft.mention_ids ?? [],
           };
       try {
-        const receipt = await client.callWith(method.BOARDS_POST, {
-          parentId: params.parent_id,
-          clientKey,
-          draft,
-        }, { signal });
+        const receipt = "repoId" in target
+          ? await client.callWith(method.BOARDS_REPO_POST, { repoId: target.repoId, clientKey, draft }, { signal })
+          : await client.callWith(method.BOARDS_POST, { parentId: target.parentId, clientKey, draft }, { signal });
         return boardResult("post", { clientKey, receipt });
       } catch (error) {
         if (!(error instanceof BridgeUncertainError)) throw error;
@@ -118,6 +121,12 @@ export function registerBoardTools(pi: ExtensionAPI, client: BridgeClient): void
       }
     },
   });
+}
+
+function boardTarget(params: { parent_id?: string; repo_id?: string }): { parentId: string } | { repoId: string } {
+  if (params.repo_id !== undefined && params.parent_id === undefined) return { repoId: params.repo_id };
+  if (params.parent_id !== undefined && params.repo_id === undefined) return { parentId: params.parent_id };
+  throw new Error("supply exactly one of parent_id or repo_id");
 }
 
 function required(value: string | undefined, message: string): string {

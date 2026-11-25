@@ -446,6 +446,8 @@ impl Registry {
             .unchecked_transaction()
             .map_err(ctx("board schema transaction"))?;
         tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
+        tx.execute_batch(boards::REPO_DDL)
+            .map_err(ctx("repo board schema"))?;
         tx.commit().map_err(ctx("board schema commit"))?;
         Ok(conn)
     }
@@ -615,7 +617,7 @@ impl Registry {
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
     ) -> Result<()> {
-        self.insert_scheduled_agent_with_workspace(a, repo, intent, None, false)
+        self.insert_scheduled_agent_with_workspace(a, repo, intent, None, false, None)
     }
 
     pub(crate) fn insert_scheduled_agent_with_workspace(
@@ -625,6 +627,7 @@ impl Registry {
         intent: Option<&crate::admission::LaunchIntent>,
         workspace: Option<&WorkspaceRecord>,
         primary_director: bool,
+        board_store: Option<&crate::workspace::BoardStore>,
     ) -> Result<()> {
         if primary_director && (a.role != Role::Director || a.parent_id.is_some() || a.depth != 0) {
             return Err(
@@ -639,6 +642,7 @@ impl Registry {
                 Self::insert_workspace_on(tx, workspace)?;
             }
             Self::insert_agent_on(tx, a)?;
+            Self::plan_repo_board_grant(tx, a, board_store)?;
             Self::insert_admission_on(tx, &a.id, repo, intent)?;
             if primary_director {
                 tx.execute(
@@ -1395,10 +1399,15 @@ impl Registry {
                 "launches",
                 "admissions",
                 "held_prompts",
+                "repo_board_members",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
             tx.execute("DELETE FROM deliveries WHERE worker_id = ?1", [&id.0])?;
+            tx.execute(
+                "DELETE FROM repo_board_dispatch WHERE child_id=?1 OR director_id=?1",
+                [&id.0],
+            )?;
             tx.execute("DELETE FROM board_posts WHERE parent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM board_threads WHERE parent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM agents WHERE id = ?1", [&id.0])?;
@@ -1907,7 +1916,7 @@ mod tests {
     fn primary_identity_is_durable_across_peers_and_replacement() {
         let (dir, reg) = temp_registry();
         let primary = director("primary", "Demi");
-        reg.insert_scheduled_agent_with_workspace(&primary, None, None, None, true)
+        reg.insert_scheduled_agent_with_workspace(&primary, None, None, None, true, None)
             .unwrap();
         assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
 

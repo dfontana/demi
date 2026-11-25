@@ -1842,6 +1842,65 @@ export interface BoardPostReceipt {
   postId: PostId;
 }
 
+/** Repository boards visible to the requesting director (owner: all). */
+export interface RepoBoard {
+  repoId: RepoBoardId;
+  repoRoot: string;
+}
+
+/** A daemon-issued opaque repository board key. Not a path or an agent ID. */
+export type RepoBoardId = string;
+
+export interface RepoThreadsParams {
+  repoId: RepoBoardId;
+  after?: string | null;
+  limit?: number | null;
+}
+
+/**
+ * A keyset-paged result. `next` is present as a key whose value is null when
+ * there is no following page.
+ */
+export interface BoardPage3 {
+  items: RepoThreadSummary[];
+  next?: string | null;
+}
+
+/** A repository thread, local to the requested repoId. */
+export interface RepoThreadSummary {
+  threadId: ThreadId;
+  topic: BoardTopic;
+  title: string;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+  replyCount: number;
+}
+
+export interface RepoThreadParams {
+  repoId: RepoBoardId;
+  threadId: ThreadId;
+  after?: string | null;
+  limit?: number | null;
+}
+
+/** The thread detail pins its root separately; replies never repeat it. */
+export interface BoardThreadPage2 {
+  thread: RepoThreadSummary;
+  root: BoardPost;
+  replies: BoardPage2;
+}
+
+export interface RepoPostParams {
+  repoId: RepoBoardId;
+  clientKey: string;
+  draft: BoardDraft;
+}
+
+export interface RepoPostReceipt {
+  threadId: ThreadId;
+  postId: PostId;
+}
+
 /** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */
 export const method = {
   HELLO: "hello",
@@ -1862,6 +1921,10 @@ export const method = {
   BOARDS_THREADS: "boards.threads",
   BOARDS_THREAD: "boards.thread",
   BOARDS_POST: "boards.post",
+  BOARDS_REPOS: "boards.repos",
+  BOARDS_REPO_THREADS: "boards.repoThreads",
+  BOARDS_REPO_THREAD: "boards.repoThread",
+  BOARDS_REPO_POST: "boards.repoPost",
 } as const;
 
 /** Shared tolerant-reader types; result fields are not serialization-exact. */
@@ -1884,6 +1947,10 @@ export interface Methods {
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
   "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
   "boards.post": { params: BoardPostParams; result: BoardPostReceipt };
+  "boards.repos": { params: Empty; result: RepoBoard[] };
+  "boards.repoThreads": { params: RepoThreadsParams; result: BoardPage3 };
+  "boards.repoThread": { params: RepoThreadParams; result: BoardThreadPage2 };
+  "boards.repoPost": { params: RepoPostParams; result: RepoPostReceipt };
 }
 
 export type Method = keyof Methods;

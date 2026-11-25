@@ -31,6 +31,10 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::BOARDS_THREADS,
     method::BOARDS_THREAD,
     method::BOARDS_POST,
+    method::BOARDS_REPOS,
+    method::BOARDS_REPO_THREADS,
+    method::BOARDS_REPO_THREAD,
+    method::BOARDS_REPO_POST,
     method::REVIEW_LEAD_PUBLISH,
 ];
 

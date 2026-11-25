@@ -1,5 +1,8 @@
-//! Parent-scoped message-board storage. Boards are conceptual: the live
-//! parent agent ID in each row is the scope key; there is no board registry.
+//! Pull-only board storage. Parent boards keep their original agent ID keys;
+//! daemon-issued `repo:` keys occupy a disjoint namespace in the same tables.
+mod repos;
+pub(super) use repos::REPO_DDL;
+use repos::Scope;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -7,6 +10,7 @@ use std::fmt;
 use demi_protocol::board::{
     BoardAgent, BoardDraft, BoardPage, BoardPost, BoardPostParams, BoardPostReceipt,
     BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams, BoardTopic, PostId,
+    RepoPostParams, RepoPostReceipt, RepoThreadParams, RepoThreadSummary, RepoThreadsParams,
     ThreadId,
 };
 use demi_protocol::ids::{AgentId, Timestamp};
@@ -79,7 +83,6 @@ CREATE INDEX IF NOT EXISTS board_posts_thread_order
 
 #[derive(Debug)]
 struct ThreadData {
-    parent_id: String,
     thread_id: String,
     topic: String,
     title: String,
@@ -92,14 +95,13 @@ struct ThreadData {
 impl ThreadData {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            parent_id: row.get(0)?,
-            thread_id: row.get(1)?,
-            topic: row.get(2)?,
-            title: row.get(3)?,
-            root_post_id: row.get(4)?,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
-            reply_count: row.get(7)?,
+            thread_id: row.get(0)?,
+            topic: row.get(1)?,
+            title: row.get(2)?,
+            root_post_id: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+            reply_count: row.get(6)?,
         })
     }
 
@@ -111,9 +113,8 @@ impl ThreadData {
         Ok(())
     }
 
-    fn summary(&self) -> BoardResult<BoardThreadSummary> {
-        Ok(BoardThreadSummary {
-            parent_id: AgentId(self.parent_id.clone()),
+    fn summary(&self) -> BoardResult<RepoThreadSummary> {
+        Ok(RepoThreadSummary {
             thread_id: ThreadId(self.thread_id.clone()),
             topic: topic_from_db(&self.topic)?,
             title: self.title.clone(),
@@ -193,16 +194,48 @@ impl Registry {
         caller: Option<&AgentId>,
         params: BoardThreadsParams,
     ) -> BoardResult<BoardPage<BoardThreadSummary>> {
+        let page = self.threads(
+            caller,
+            Scope::Parent(&params.parent_id),
+            params.after,
+            params.limit,
+        )?;
+        Ok(BoardPage {
+            items: page
+                .items
+                .into_iter()
+                .map(|s| parent_summary(&params.parent_id, s))
+                .collect(),
+            next: page.next,
+        })
+    }
+
+    pub(crate) fn repo_threads(
+        &self,
+        caller: Option<&AgentId>,
+        p: RepoThreadsParams,
+    ) -> BoardResult<BoardPage<RepoThreadSummary>> {
+        self.threads(caller, Scope::Repo(&p.repo_id), p.after, p.limit)
+    }
+
+    fn threads(
+        &self,
+        caller: Option<&AgentId>,
+        scope: Scope<'_>,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> BoardResult<BoardPage<RepoThreadSummary>> {
         with_transaction(self, |tx| {
-            check_access(tx, caller, &params.parent_id, false)?;
-            let limit = page_limit(params.limit)?;
-            let after = match params.after.as_deref() {
+            scope.check_access(tx, caller, false)?;
+            let key = scope.key();
+            let limit = page_limit(limit)?;
+            let after = match after.as_deref() {
                 Some(anchor) => {
                     let seq: Option<i64> = db(tx
                         .query_row(
                             "SELECT seq FROM board_threads
                              WHERE parent_id = ?1 AND thread_id = ?2",
-                            params![params.parent_id.0, anchor],
+                            params![key, anchor],
                             |row| row.get(0),
                         )
                         .optional())?;
@@ -211,16 +244,14 @@ impl Registry {
                 None => None,
             };
             let mut statement = db(tx.prepare(
-                "SELECT parent_id, thread_id, topic, title, root_post_id, created_at,
+                "SELECT thread_id, topic, title, root_post_id, created_at,
                         updated_at, reply_count
                  FROM board_threads
                  WHERE parent_id = ?1 AND (?2 IS NULL OR seq < ?2)
                  ORDER BY seq DESC LIMIT ?3",
             ))?;
-            let rows = db(statement.query_map(
-                params![params.parent_id.0, after, limit + 1],
-                ThreadData::from_row,
-            ))?;
+            let rows =
+                db(statement.query_map(params![key, after, limit + 1], ThreadData::from_row))?;
             let mut rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
             drop(statement);
             for row in &rows {
@@ -248,31 +279,57 @@ impl Registry {
         caller: Option<&AgentId>,
         params: BoardThreadParams,
     ) -> BoardResult<BoardThreadPage> {
+        let page = self.thread(
+            caller,
+            Scope::Parent(&params.parent_id),
+            &params.thread_id,
+            params.after,
+            params.limit,
+        )?;
+        Ok(BoardThreadPage {
+            thread: parent_summary(&params.parent_id, page.thread),
+            root: page.root,
+            replies: page.replies,
+        })
+    }
+
+    pub(crate) fn repo_thread(
+        &self,
+        caller: Option<&AgentId>,
+        p: RepoThreadParams,
+    ) -> BoardResult<BoardThreadPage<RepoThreadSummary>> {
+        self.thread(
+            caller,
+            Scope::Repo(&p.repo_id),
+            &p.thread_id,
+            p.after,
+            p.limit,
+        )
+    }
+
+    fn thread(
+        &self,
+        caller: Option<&AgentId>,
+        scope: Scope<'_>,
+        thread_id: &ThreadId,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> BoardResult<BoardThreadPage<RepoThreadSummary>> {
         with_transaction(self, |tx| {
-            check_access(tx, caller, &params.parent_id, false)?;
-            let limit = page_limit(params.limit)?;
-            let thread =
-                thread_on(tx, &params.parent_id, &params.thread_id)?.ok_or_else(unavailable)?;
-            let root = post_on(
-                tx,
-                &params.parent_id,
-                &params.thread_id,
-                &thread.root_post_id,
-            )?
-            .ok_or(BoardError::Internal)?;
-            let after = match params.after.as_deref() {
+            scope.check_access(tx, caller, false)?;
+            let key = scope.key();
+            let limit = page_limit(limit)?;
+            let thread = thread_on(tx, key, thread_id)?.ok_or_else(unavailable)?;
+            let root =
+                post_on(tx, key, thread_id, &thread.root_post_id)?.ok_or(BoardError::Internal)?;
+            let after = match after.as_deref() {
                 Some(anchor) => {
                     let seq: Option<i64> = db(tx
                         .query_row(
                             "SELECT seq FROM board_posts
                              WHERE parent_id = ?1 AND thread_id = ?2 AND post_id = ?3
                                AND post_id <> ?4",
-                            params![
-                                params.parent_id.0,
-                                params.thread_id.0,
-                                anchor,
-                                thread.root_post_id
-                            ],
+                            params![key, thread_id.0, anchor, thread.root_post_id],
                             |row| row.get(0),
                         )
                         .optional())?;
@@ -289,13 +346,7 @@ impl Registry {
                  ORDER BY p.seq ASC LIMIT ?5",
             ))?;
             let rows = db(statement.query_map(
-                params![
-                    params.parent_id.0,
-                    params.thread_id.0,
-                    thread.root_post_id,
-                    after,
-                    limit + 1
-                ],
+                params![key, thread_id.0, thread.root_post_id, after, limit + 1],
                 PostData::from_row,
             ))?;
             let mut rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
@@ -329,25 +380,56 @@ impl Registry {
         caller: Option<&AgentId>,
         params: BoardPostParams,
     ) -> BoardResult<BoardPostReceipt> {
+        let r = self.post(
+            caller,
+            Scope::Parent(&params.parent_id),
+            &params.client_key,
+            &params.draft,
+        )?;
+        Ok(BoardPostReceipt {
+            parent_id: params.parent_id,
+            thread_id: r.thread_id,
+            post_id: r.post_id,
+        })
+    }
+
+    pub(crate) fn repo_post(
+        &self,
+        caller: Option<&AgentId>,
+        p: RepoPostParams,
+    ) -> BoardResult<RepoPostReceipt> {
+        self.post(caller, Scope::Repo(&p.repo_id), &p.client_key, &p.draft)
+    }
+
+    fn post(
+        &self,
+        caller: Option<&AgentId>,
+        scope: Scope<'_>,
+        client_key: &str,
+        draft: &BoardDraft,
+    ) -> BoardResult<RepoPostReceipt> {
         with_transaction(self, |tx| {
-            let author =
-                check_access(tx, caller, &params.parent_id, true)?.ok_or(BoardError::Internal)?;
-            validate_client_key(&params.client_key)?;
-            let draft = normalize_draft(&params.draft)?;
-            if let Some(receipt) =
-                duplicate_receipt(tx, &params.parent_id, &author, &params.client_key, &draft)?
-            {
+            let author = scope
+                .check_access(tx, caller, true)?
+                .ok_or(BoardError::Internal)?;
+            let key = scope.key();
+            validate_client_key(client_key)?;
+            let draft = normalize_draft(draft)?;
+            if let Some(receipt) = duplicate_receipt(tx, key, &author, client_key, &draft)? {
                 return Ok(receipt);
             }
 
             if let NormalizedDraft::Reply { thread_id, .. } = &draft {
-                thread_on(tx, &params.parent_id, thread_id)?.ok_or_else(unavailable)?;
+                thread_on(tx, key, thread_id)?.ok_or_else(unavailable)?;
             }
             let mention_ids = match &draft {
                 NormalizedDraft::Root { mention_ids, .. }
                 | NormalizedDraft::Reply { mention_ids, .. } => mention_ids,
             };
-            let mentions = resolve_mentions(tx, &params.parent_id, mention_ids)?;
+            let mentions = mention_ids
+                .iter()
+                .map(|id| scope.member(tx, id))
+                .collect::<BoardResult<Vec<_>>>()?;
             let mentions_json =
                 serde_json::to_string(&mentions).map_err(|_| BoardError::Internal)?;
             let at = crate::util::now();
@@ -364,7 +446,7 @@ impl Registry {
                              root_post_id, created_at, updated_at, reply_count)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
                         params![
-                            params.parent_id.0,
+                            key,
                             thread_id.0,
                             topic_to_db(topic),
                             title,
@@ -375,21 +457,17 @@ impl Registry {
                     insert_post(
                         tx,
                         NewPost {
-                            parent_id: &params.parent_id,
+                            key,
                             thread_id: &thread_id,
                             post_id: &post_id,
-                            client_key: &params.client_key,
+                            client_key,
                             author: &author,
                             body: &body,
                             mentions_json: &mentions_json,
                             created_at: at_db,
                         },
                     )?;
-                    Ok(BoardPostReceipt {
-                        parent_id: params.parent_id.clone(),
-                        thread_id,
-                        post_id,
-                    })
+                    Ok(RepoPostReceipt { thread_id, post_id })
                 }
                 NormalizedDraft::Reply {
                     thread_id, body, ..
@@ -397,10 +475,10 @@ impl Registry {
                     insert_post(
                         tx,
                         NewPost {
-                            parent_id: &params.parent_id,
+                            key,
                             thread_id: &thread_id,
                             post_id: &post_id,
-                            client_key: &params.client_key,
+                            client_key,
                             author: &author,
                             body: &body,
                             mentions_json: &mentions_json,
@@ -411,19 +489,35 @@ impl Registry {
                         "UPDATE board_threads
                          SET updated_at = ?1, reply_count = reply_count + 1
                          WHERE parent_id = ?2 AND thread_id = ?3",
-                        params![at_db, params.parent_id.0, thread_id.0],
+                        params![at_db, key, thread_id.0],
                     ))?;
                     if changed != 1 {
                         return Err(BoardError::Internal);
                     }
-                    Ok(BoardPostReceipt {
-                        parent_id: params.parent_id.clone(),
-                        thread_id,
-                        post_id,
-                    })
+                    Ok(RepoPostReceipt { thread_id, post_id })
                 }
             }
         })
+    }
+}
+
+fn parent_summary(parent_id: &AgentId, summary: RepoThreadSummary) -> BoardThreadSummary {
+    let RepoThreadSummary {
+        thread_id,
+        topic,
+        title,
+        created_at,
+        updated_at,
+        reply_count,
+    } = summary;
+    BoardThreadSummary {
+        parent_id: parent_id.clone(),
+        thread_id,
+        topic,
+        title,
+        created_at,
+        updated_at,
+        reply_count,
     }
 }
 
@@ -446,84 +540,17 @@ fn unavailable() -> BoardError {
     BoardError::Refused(UNAVAILABLE.into())
 }
 
-fn check_access(
-    tx: &Transaction<'_>,
-    caller: Option<&AgentId>,
-    parent_id: &AgentId,
-    write: bool,
-) -> BoardResult<Option<BoardAgent>> {
-    let parent_exists: bool = db(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
-        [&parent_id.0],
-        |row| row.get(0),
-    ))?;
-    if !parent_exists {
-        return Err(unavailable());
-    }
-    let Some(caller) = caller else {
-        return if write {
-            Err(BoardError::Refused(READ_ONLY.into()))
-        } else {
-            Ok(None)
-        };
-    };
-    let agent: Option<(String, Option<String>)> = db(tx
-        .query_row(
-            "SELECT name, parent_id FROM agents WHERE id = ?1",
-            [&caller.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional())?;
-    let Some((name, caller_parent)) = agent else {
-        return Err(unavailable());
-    };
-    if caller != parent_id && caller_parent.as_deref() != Some(parent_id.0.as_str()) {
-        return Err(unavailable());
-    }
-    Ok(Some(BoardAgent {
-        id: caller.clone(),
-        name,
-    }))
-}
-
-fn resolve_mentions(
-    tx: &Transaction<'_>,
-    parent_id: &AgentId,
-    mention_ids: &[AgentId],
-) -> BoardResult<Vec<BoardAgent>> {
-    mention_ids
-        .iter()
-        .map(|id| {
-            let name: Option<String> = db(tx
-                .query_row(
-                    "SELECT name FROM agents
-                     WHERE id = ?1 AND (id = ?2 OR parent_id = ?2)",
-                    params![id.0, parent_id.0],
-                    |row| row.get(0),
-                )
-                .optional())?;
-            let Some(name) = name else {
-                return Err(unavailable());
-            };
-            Ok(BoardAgent {
-                id: id.clone(),
-                name,
-            })
-        })
-        .collect()
-}
-
 fn thread_on(
     tx: &Transaction<'_>,
-    parent_id: &AgentId,
+    key: &str,
     thread_id: &ThreadId,
 ) -> BoardResult<Option<ThreadData>> {
     let data = db(tx
         .query_row(
-            "SELECT parent_id, thread_id, topic, title, root_post_id, created_at,
+            "SELECT thread_id, topic, title, root_post_id, created_at,
                     updated_at, reply_count
              FROM board_threads WHERE parent_id = ?1 AND thread_id = ?2",
-            params![parent_id.0, thread_id.0],
+            params![key, thread_id.0],
             ThreadData::from_row,
         )
         .optional())?;
@@ -536,7 +563,7 @@ fn thread_on(
 
 fn post_on(
     tx: &Transaction<'_>,
-    parent_id: &AgentId,
+    key: &str,
     thread_id: &ThreadId,
     post_id: &str,
 ) -> BoardResult<Option<BoardPost>> {
@@ -545,7 +572,7 @@ fn post_on(
             "SELECT post_id, author_id, author_name, body, mentions_snapshot, created_at
              FROM board_posts
              WHERE parent_id = ?1 AND thread_id = ?2 AND post_id = ?3",
-            params![parent_id.0, thread_id.0, post_id],
+            params![key, thread_id.0, post_id],
             PostData::from_row,
         )
         .optional())?;
@@ -554,11 +581,11 @@ fn post_on(
 
 fn duplicate_receipt(
     tx: &Transaction<'_>,
-    parent_id: &AgentId,
+    key: &str,
     author: &BoardAgent,
     client_key: &str,
     draft: &NormalizedDraft,
-) -> BoardResult<Option<BoardPostReceipt>> {
+) -> BoardResult<Option<RepoPostReceipt>> {
     let existing: Option<DuplicatePost> = db(tx
         .query_row(
             "SELECT p.thread_id, p.post_id, p.body, p.mentions_snapshot,
@@ -567,7 +594,7 @@ fn duplicate_receipt(
              JOIN board_threads t
                ON t.parent_id = p.parent_id AND t.thread_id = p.thread_id
              WHERE p.parent_id = ?1 AND p.author_id = ?2 AND p.client_key = ?3",
-            params![parent_id.0, author.id.0, client_key],
+            params![key, author.id.0, client_key],
             |row| {
                 Ok(DuplicatePost {
                     thread_id: row.get(0)?,
@@ -614,8 +641,7 @@ fn duplicate_receipt(
     if !matches {
         return Err(BoardError::Refused("client key already used".into()));
     }
-    Ok(Some(BoardPostReceipt {
-        parent_id: parent_id.clone(),
+    Ok(Some(RepoPostReceipt {
         thread_id: ThreadId(existing.thread_id),
         post_id: PostId(existing.post_id),
     }))
@@ -623,7 +649,7 @@ fn duplicate_receipt(
 
 /// One `board_posts` row, as written by [`insert_post`].
 struct NewPost<'a> {
-    parent_id: &'a AgentId,
+    key: &'a str,
     thread_id: &'a ThreadId,
     post_id: &'a PostId,
     client_key: &'a str,
@@ -635,7 +661,7 @@ struct NewPost<'a> {
 
 fn insert_post(tx: &Transaction<'_>, post: NewPost<'_>) -> BoardResult<()> {
     let NewPost {
-        parent_id,
+        key,
         thread_id,
         post_id,
         client_key,
@@ -649,7 +675,7 @@ fn insert_post(tx: &Transaction<'_>, post: NewPost<'_>) -> BoardResult<()> {
              author_name, body, mentions_snapshot, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            parent_id.0,
+            key,
             thread_id.0,
             post_id.0,
             client_key,
@@ -909,6 +935,9 @@ mod tests {
         assert_eq!(marker, "preserved");
         assert!(has_object(&conn, "table", "board_threads").unwrap());
         assert!(has_object(&conn, "table", "board_posts").unwrap());
+        for table in ["repo_boards", "repo_board_members", "repo_board_dispatch"] {
+            assert!(has_object(&conn, "table", table).unwrap());
+        }
         assert!(has_object(&conn, "index", "board_threads_parent_creation").unwrap());
         assert!(has_object(&conn, "index", "board_posts_thread_order").unwrap());
         assert!(path.exists(), "schema-1 registry was not renamed aside");
@@ -934,6 +963,104 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn repo_grants_require_matching_launch_and_only_join_directors_on_that_board() {
+        use crate::workspace::BoardStore;
+        use demi_protocol::board::{RepoPostParams, RepoThreadsParams};
+        let (_dir, reg) = temp_registry();
+        let store = BoardStore {
+            root: "/repo".into(),
+            device: 1,
+            inode: 10,
+        };
+        let clone = BoardStore {
+            root: "/repo".into(),
+            device: 1,
+            inode: 20,
+        };
+        let a = agent("a", "Alpha", None, Role::Director);
+        let b = agent("b", "Bravo", None, Role::Director);
+        let c = agent("c", "Charlie", None, Role::Director);
+        reg.insert_scheduled_agent_with_workspace(&b, None, None, None, true, None)
+            .unwrap();
+        for director in [&a, &b, &c] {
+            if director.id != b.id {
+                reg.insert_agent(director).unwrap();
+            }
+            let child_id = format!("{}-child", director.id);
+            let child = agent(&child_id, &child_id, Some(&director.id.0), Role::Worker);
+            reg.insert_scheduled_agent_with_workspace(
+                &child,
+                None,
+                None,
+                None,
+                false,
+                Some(&store),
+            )
+            .unwrap();
+            assert!(
+                reg.board_repos(Some(&director.id)).unwrap().is_empty(),
+                "a queued dispatch confers no membership"
+            );
+            reg.commit_repo_board_grant(
+                &child.id,
+                Some(if director.id == c.id { &clone } else { &store }),
+            )
+            .unwrap();
+        }
+        let a_boards = reg.board_repos(Some(&a.id)).unwrap();
+        assert_eq!(a_boards.len(), 1);
+        assert_eq!(a_boards, reg.board_repos(Some(&b.id)).unwrap());
+        assert_eq!(a_boards, reg.board_repos(None).unwrap());
+        assert!(
+            reg.board_repos(Some(&c.id)).unwrap().is_empty(),
+            "same path but different store at launch"
+        );
+        let board = a_boards[0].repo_id.clone();
+        let draft = root(
+            a.id.clone(),
+            "note",
+            "Contract",
+            "read deliberately",
+            vec![b.id.clone()],
+        )
+        .draft;
+        let post = RepoPostParams {
+            repo_id: board.clone(),
+            client_key: "note".into(),
+            draft,
+        };
+        let thread = reg.repo_post(Some(&a.id), post.clone()).unwrap();
+        let reply = RepoPostParams {
+            repo_id: board.clone(),
+            client_key: "reply".into(),
+            draft: BoardDraft::Reply {
+                thread_id: thread.thread_id,
+                body: "Read.".into(),
+                mention_ids: vec![a.id.clone()],
+            },
+        };
+        reg.repo_post(Some(&b.id), reply).unwrap();
+        let query = RepoThreadsParams {
+            repo_id: board,
+            after: None,
+            limit: None,
+        };
+        assert_eq!(
+            reg.repo_threads(Some(&b.id), query.clone()).unwrap().items[0].reply_count,
+            1
+        );
+        assert!(reg.repo_threads(Some(&c.id), query.clone()).is_err());
+        assert!(
+            reg.boards_threads(Some(&b.id), threads(a.id.clone(), None))
+                .is_err(),
+            "repo membership is not a parent edge"
+        );
+        reg.remove_agent(&a.id).unwrap();
+        assert!(reg.repo_threads(Some(&a.id), query.clone()).is_err());
+        assert_eq!(reg.repo_threads(None, query).unwrap().items.len(), 1);
     }
 
     #[test]

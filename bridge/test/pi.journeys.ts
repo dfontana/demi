@@ -95,6 +95,15 @@ test("Pi 1.6 SDK loads the installed v7 bridge and exercises real tool mappings"
     assert.equal(h.peer.calls.filter((item) => item.method === "boards.post").length, 1, "uncertain post was not replayed");
     await waitFor(() => h.peer.bridgeHellos.length > beforeReconnect, "bridge did not reconnect after uncertain post");
 
+    await call("board_read", { action: "repos" });
+    await call("board_read", { action: "threads", repo_id: "repo:1" });
+    await call("board_post", { repo_id: "repo:1", client_key: "first-note", draft: { kind: "root", topic: "contract", title: "API", body: "see tests" } });
+    assert.deepEqual(h.peer.calls.filter((item) => item.method.startsWith("boards.repo")), [
+      { method: "boards.repos", params: {} },
+      { method: "boards.repoThreads", params: { repoId: "repo:1" } },
+      { method: "boards.repoPost", params: { repoId: "repo:1", clientKey: "first-note", draft: { kind: "root", topic: "contract", title: "API", body: "see tests", mentionIds: [] } } },
+    ]);
+
     await call("wait", { timeout_ms: 0 });
     assert.equal(h.peer.waits.length, 1);
     assert.equal(h.peer.waits[0]?.params.timeoutMs, 0, "zero timeout performs one daemon poll");

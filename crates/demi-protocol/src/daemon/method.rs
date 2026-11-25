@@ -84,4 +84,8 @@ methods! {
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
     BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;
     BOARDS_POST: "boards.post", BoardPostParams => BoardPostReceipt;
+    BOARDS_REPOS: "boards.repos", Empty => Vec<RepoBoard>;
+    BOARDS_REPO_THREADS: "boards.repoThreads", RepoThreadsParams => BoardPage<RepoThreadSummary>;
+    BOARDS_REPO_THREAD: "boards.repoThread", RepoThreadParams => BoardThreadPage<RepoThreadSummary>;
+    BOARDS_REPO_POST: "boards.repoPost", RepoPostParams => RepoPostReceipt;
 }

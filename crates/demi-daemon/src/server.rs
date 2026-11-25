@@ -13,8 +13,8 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, Empty, Hello,
-    IdParams, InterruptResult, Notification, RequestsListParams, ResolveParams, RespondParams, RpcError, RpcRequest,
-    RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
+    IdParams, InterruptResult, Notification, RequestsListParams, ResolveParams, RespondParams,
+    RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
@@ -530,6 +530,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             "review.lead-handoff.v1".into(),
             "boards.v1".into(),
             "director.threads.v1".into(),
+            "boards.repo.v1".into(),
         ],
         notification_settings: d.cfg.notify,
     };
@@ -773,7 +774,9 @@ fn visible_agents(
     caller_id: Option<&AgentId>,
 ) -> std::result::Result<Vec<AgentRecord>, RpcError> {
     let agents = d.reg.agents().map_err(refused)?;
-    let Some(caller) = caller_id else { return Ok(agents) };
+    let Some(caller) = caller_id else {
+        return Ok(agents);
+    };
     let root = d.reg.tree_root(caller).map_err(refused)?;
     // Traverse the single registry snapshot, not one DB query per row.
     let mut children = HashMap::<_, Vec<_>>::new();
@@ -1129,6 +1132,10 @@ async fn call(
         rpc_method::BOARDS_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::BOARDS_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::BOARDS_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_REPOS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_REPO_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_REPO_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_REPO_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
         rpc_method::DAEMON_STATUS => {
             let agents = visible_agents(d, caller_id.as_ref())?;
             let running = agents
@@ -1162,7 +1169,9 @@ async fn call(
             {
                 Origin::Director
             } else {
-                return Err(refused("only the owner or a director's bridge can launch a director thread"));
+                return Err(refused(
+                    "only the owner or a director's bridge can launch a director thread",
+                ));
             };
             let p: DirectorCreateParams = params(p)?;
             let task = p.task.filter(|t| !t.trim().is_empty()).map(|task| {
@@ -1172,7 +1181,9 @@ async fn call(
                     task
                 }
             });
-            ok(d.create_director(p.name, task, origin).await.map_err(refused)?)
+            ok(d.create_director(p.name, task, origin)
+                .await
+                .map_err(refused)?)
         }
         rpc_method::AGENTS_LIST => {
             let rows: crate::util::Result<Vec<_>> = visible_agents(d, caller_id.as_ref())?
@@ -1252,10 +1263,14 @@ async fn call(
         rpc_method::AGENTS_RESOLVE => {
             let p: ResolveParams = params(p)?;
             let rec = if caller_id.is_some() {
-                crate::registry::Registry::resolve_agent_from(&p.agent, visible_agents(d, caller_id.as_ref())?)
+                crate::registry::Registry::resolve_agent_from(
+                    &p.agent,
+                    visible_agents(d, caller_id.as_ref())?,
+                )
             } else {
                 d.reg.resolve_agent(&p.agent)
-            }.map_err(refused)?;
+            }
+            .map_err(refused)?;
             ok(d.reg.row(&rec).map_err(refused)?)
         }
         rpc_method::AGENTS_SPAWN => {

@@ -186,6 +186,45 @@
       "result": {
         "$ref": "#/$defs/BoardPostReceipt"
       }
+    },
+    "boards.repos": {
+      "constant": "BOARDS_REPOS",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/RepoBoard"
+        }
+      }
+    },
+    "boards.repoThreads": {
+      "constant": "BOARDS_REPO_THREADS",
+      "params": {
+        "$ref": "#/$defs/RepoThreadsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BoardPage3"
+      }
+    },
+    "boards.repoThread": {
+      "constant": "BOARDS_REPO_THREAD",
+      "params": {
+        "$ref": "#/$defs/RepoThreadParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BoardThreadPage2"
+      }
+    },
+    "boards.repoPost": {
+      "constant": "BOARDS_REPO_POST",
+      "params": {
+        "$ref": "#/$defs/RepoPostParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RepoPostReceipt"
+      }
     }
   },
   "$defs": {
@@ -4582,6 +4621,192 @@
       },
       "required": [
         "parentId",
+        "threadId",
+        "postId"
+      ]
+    },
+    "RepoBoard": {
+      "description": "Repository boards visible to the requesting director (owner: all).",
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoBoardId"
+        },
+        "repoRoot": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repoId",
+        "repoRoot"
+      ]
+    },
+    "RepoBoardId": {
+      "description": "A daemon-issued opaque repository board key. Not a path or an agent ID.",
+      "type": "string"
+    },
+    "RepoThreadsParams": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoBoardId"
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repoId"
+      ]
+    },
+    "BoardPage3": {
+      "description": "A keyset-paged result. `next` is present as a key whose value is null when\nthere is no following page.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RepoThreadSummary"
+          }
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "RepoThreadSummary": {
+      "description": "A repository thread, local to the requested repoId.",
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "topic": {
+          "$ref": "#/$defs/BoardTopic"
+        },
+        "title": {
+          "type": "string"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "replyCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "threadId",
+        "topic",
+        "title",
+        "createdAt",
+        "updatedAt",
+        "replyCount"
+      ]
+    },
+    "RepoThreadParams": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoBoardId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repoId",
+        "threadId"
+      ]
+    },
+    "BoardThreadPage2": {
+      "description": "The thread detail pins its root separately; replies never repeat it.",
+      "type": "object",
+      "properties": {
+        "thread": {
+          "$ref": "#/$defs/RepoThreadSummary"
+        },
+        "root": {
+          "$ref": "#/$defs/BoardPost"
+        },
+        "replies": {
+          "$ref": "#/$defs/BoardPage2"
+        }
+      },
+      "required": [
+        "thread",
+        "root",
+        "replies"
+      ]
+    },
+    "RepoPostParams": {
+      "type": "object",
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoBoardId"
+        },
+        "clientKey": {
+          "type": "string"
+        },
+        "draft": {
+          "$ref": "#/$defs/BoardDraft"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repoId",
+        "clientKey",
+        "draft"
+      ]
+    },
+    "RepoPostReceipt": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "postId": {
+          "$ref": "#/$defs/PostId"
+        }
+      },
+      "required": [
         "threadId",
         "postId"
       ]

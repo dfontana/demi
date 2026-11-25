@@ -216,6 +216,12 @@ impl Actor {
     pub(super) async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
         let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
+        let pending_board = self.d.reg.has_pending_board_grant(&self.id)?;
+        let board_store = if pending_board {
+            self.d.verified_board_store(&rec.cwd).await?
+        } else {
+            None
+        };
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
@@ -318,6 +324,11 @@ impl Actor {
             return Err(error);
         }
         self.d.require_open()?;
+        if pending_board {
+            self.d
+                .reg
+                .commit_repo_board_grant(&rec.id, board_store.as_ref())?;
+        }
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
         self.rpc_live
