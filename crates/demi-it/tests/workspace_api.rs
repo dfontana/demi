@@ -1787,14 +1787,19 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
     let mut owner = world.client();
     let mut director = world.agent_client(&director_id);
     let mut lead_client = world.agent_client(&lead_id);
-    for id in [&nested_id, &unrelated_id] {
-        refuse(
-            &mut director,
-            "agents.remove",
-            remove_args(id),
-            "project lead",
-        );
-    }
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&nested_id),
+        "project lead",
+    );
+    // Director threads deny an outside-tree target before workspace checks.
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&unrelated_id),
+        "outside your reach",
+    );
     refuse(
         &mut director,
         "agents.remove",
