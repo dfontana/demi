@@ -684,7 +684,7 @@ impl App {
         self.popup.slash_chosen = true;
     }
 
-    fn reset_popup_choice(&mut self) {
+    pub(super) fn reset_popup_choice(&mut self) {
         self.popup.slash_index = 0;
         self.popup.slash_chosen = false;
     }

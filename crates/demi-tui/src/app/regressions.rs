@@ -4571,7 +4571,7 @@ fn space_after_model_or_thinking_opens_the_picker() {
         assert_eq!(
             revision,
             Some(app.editor_revision),
-            "the draft clears once a choice applies"
+            "the draft is retained while only the picker is loading"
         );
         assert_eq!(app.editor.text(), format!("/{name} "));
     }
@@ -4749,7 +4749,7 @@ fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
         assert!(matches!(app.pending.take(), Some(Work::Configure {
             id, model: Some(model), thinking: None, revision: sent,
         }) if id == AgentId::from("agent-a") && model == value && sent == Some(revision)));
-        assert_eq!(app.editor.text(), "/model ", "retained until confirmed");
+        assert_eq!(app.editor.text(), "", "consumed on queue admission");
     }
 }
 
@@ -4851,13 +4851,14 @@ fn escape_closes_each_picker_without_changing_the_draft_or_revision() {
 }
 
 #[test]
-fn picker_configure_completion_only_clears_an_unchanged_successful_draft() {
+fn picker_configure_completion_never_restores_or_edits_the_draft() {
     for name in ["model", "thinking"] {
-        for (changed, success) in [(false, true), (true, true), (false, false)] {
+        for (changed, success) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut app = slash_app();
             let revision = open_picker(&mut app, name, picker_models());
             app.key(code(CrosstermKeyCode::Enter));
             app.pending.take();
+            assert!(app.editor.text().is_empty());
             if changed {
                 app.key(key('x'));
             }
@@ -4871,14 +4872,10 @@ fn picker_configure_completion_only_clears_an_unchanged_successful_draft() {
                     Err("configure refused".into())
                 },
             });
-            assert_eq!(
-                app.editor.text(),
-                if success && !changed {
-                    String::new()
-                } else {
-                    draft
-                }
-            );
+            assert_eq!(app.editor.text(), draft);
+            if !success {
+                assert!(app.status.contains("configure refused"));
+            }
         }
     }
 }
@@ -5020,6 +5017,26 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
     app.key(code(CrosstermKeyCode::Down));
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "/commit", "an explicit choice completes");
+}
+
+#[test]
+fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
+    let mut app = slash_app();
+    app.commands
+        .insert("agent-a".into(), commands(&[("review", "prompt")]));
+    type_text(&mut app, "/review keep the plan");
+    app.mutation_pending = true;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/review keep the plan");
+    assert!(app.status.contains("Draft retained"));
+
+    app.mutation_pending = false;
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Send { text, .. }) if text == "/review keep the plan")
+    );
+    assert!(app.editor.text().is_empty());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::host::{Snapshot, Subscription};
-use super::text::session_summary;
+use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
     ACTION_PENDING_STATUS, AgentDraft, App, Focus, Foreground, Hydration, Link, NO_THINKING_LEVELS,
@@ -360,6 +360,34 @@ impl App {
         if self.mutation_pending {
             self.set_status("Action pending; not sent again. Draft retained.".into());
             return false;
+        }
+        let slash_draft = match &work {
+            Work::Compact { id, revision, .. }
+            | Work::Control { id, revision, .. }
+            | Work::Configure {
+                id,
+                revision: Some(revision),
+                ..
+            } => Some((id, *revision)),
+            Work::Send {
+                id, text, revision, ..
+            } if slash_parts(text).is_some_and(|(name, _)| {
+                self.commands
+                    .get(id)
+                    .is_some_and(|commands| commands.iter().any(|command| command.name == name))
+            }) =>
+            {
+                Some((id, *revision))
+            }
+            _ => None,
+        };
+        if let Some((id, revision)) = slash_draft {
+            // Admission consumes a slash command, not completion. The
+            // advanced revision makes any later reply harmless to new text.
+            self.clear_sent_draft(id, revision);
+            self.popup.picker = None;
+            self.reset_popup_choice();
+            self.dirty = true;
         }
         self.pending = Some(work);
         self.mutation_pending = true;

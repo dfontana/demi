@@ -782,9 +782,10 @@ fn footer_spinner_animates_silent_requests_and_active_turns_then_clears() {
         peer.controls().len() == 2
     });
     animates(&mut terminal, &peer, "Updating w1's session name");
+    assert!(!terminal.shown("/name Rejected"));
     peer.release_control(1);
     stopped(&mut terminal, "spinner control refused");
-    assert!(terminal.shown("/name Rejected"));
+    assert!(!terminal.shown("/name Rejected"));
     terminal.key(b"\x1b[27u\x1b[27u x");
     stopped(&mut terminal, "Kill w1?");
     terminal.key(b"n");
@@ -1480,6 +1481,102 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     terminal.expect_signal_exit(Signal::SIGTERM);
     assert_eq!(world.idle("director")["lifecycle"]["state"], "running");
     assert!(world.ok(&["show", "director"]).contains("draft accepted"));
+}
+
+#[test]
+fn tui_selected_compact_clears_before_reply_and_cannot_run_on_a_second_enter() {
+    let world = World::new();
+    let first = world.pi_gate("compact success");
+    let refused = world.pi_gate("compact refusal");
+    let edited = world.pi_gate("compact refusal with new draft");
+    world.scripted_role(
+        "director",
+        json!({
+            "reusable":telemetry_except(&[]),
+            "steps":[
+                {
+                    "expect":{"type":"compact"},
+                    "emit":[
+                        {"record":{"type":"compaction_start","reason":"manual"}},
+                        {"wait":first.path()},
+                        {"record":{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":{"summary":"done","tokensBefore":10,"estimatedTokensAfter":2}}},
+                        {"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}
+                    ]
+                },
+                {
+                    "expect":{"type":"compact"},
+                    "emit":[
+                        {"wait":refused.path()},
+                        {"reply":{"success":false,"error":"retry compaction once idle"}}
+                    ]
+                },
+                {
+                    "expect":{"type":"compact","customInstructions":"keep plan"},
+                    "emit":[
+                        {"wait":edited.path()},
+                        {"reply":{"success":false,"error":"not enough context to compact"}}
+                    ]
+                }
+            ]
+        }),
+    );
+    let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
+    wait_shown(&mut terminal, "D director");
+    let director = world.row("director");
+    let log = world.path(&format!(
+        "home/state/demi/agents/{}/events.1.log",
+        director["id"].as_str().unwrap()
+    ));
+    terminal.send(b"i/co");
+    wait_shown(&mut terminal, "/copy");
+    // The ambiguous prefix does not run on its own. Explicitly select the
+    // compact row with Up, then submit it through the real terminal route.
+    terminal.key(b"\x1b[A\r");
+    terminal.wait_for("compaction starts without a reply", WAIT, |t| {
+        t.shown("Compacting director")
+            && fs::read_to_string(&log)
+                .is_ok_and(|events| events.contains("\"type\":\"compaction_start\""))
+    });
+    let assert_command_consumed = |terminal: &TuiPty| {
+        assert!(!terminal.shown("/compact"), "{}", terminal.screen());
+        assert!(!terminal.shown("Commands ·"), "{}", terminal.screen());
+    };
+    assert_command_consumed(&terminal);
+    terminal.key(b"\r");
+    wait_shown(&mut terminal, "Message is empty");
+    first.release();
+    wait_shown(&mut terminal, "Compacted director");
+    terminal.key(b"\r");
+    wait_shown(&mut terminal, "Message is empty");
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("\"type\":\"compact\"")
+            .count(),
+        1,
+        "Enter on the consumed draft must not send another compact"
+    );
+
+    terminal.send(b"/compact\r");
+    wait_shown(&mut terminal, "Compacting director");
+    assert_command_consumed(&terminal);
+    refused.release();
+    wait_shown(&mut terminal, "retry compaction once idle");
+    assert_command_consumed(&terminal);
+
+    terminal.send(b"/compact keep plan\r");
+    wait_shown(&mut terminal, "Compacting director");
+    assert_command_consumed(&terminal);
+    terminal.send(b"keep this newer draft");
+    wait_shown(&mut terminal, "keep this newer draft");
+    edited.release();
+    wait_shown(&mut terminal, "not enough context to compact");
+    assert!(terminal.shown("keep this newer draft"));
+    assert_command_consumed(&terminal);
+    terminal.key(b"\x1b[27u\x1b[27uq");
+    let status = terminal.wait_exit(WAIT);
+    assert!(status.success(), "{status}");
+    assert_terminal_restored(&world, &terminal);
 }
 
 #[test]
