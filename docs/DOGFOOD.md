@@ -12,6 +12,24 @@ These remain outstanding M3 acceptance checks ([ROADMAP](ROADMAP.md)); the image
 2. **Extension UI and the queue** (M2-16/17). On a busy worker your extensions' status entries (e.g. `mcp N/M`) show under the input; widgets only from extensions that send plain text over RPC (your `todo` widget is TUI-only). Send a follow-up (Alt+Enter): it shows as `Follow-up: …`; Alt+↑ returns it to your draft while the turn runs on; other agents' queued messages stay as one `Also queued: N` line. If Alt+↑ only recalls your last sent message, the terminal isn't sending Alt+↑ (seen over SSH with Termius emulating xterm-256color).
 3. **Sleep/wake.** With a worker busy, sleep and wake the machine; check `demi ls`, reopen the TUI and resume only if the agent is `interrupted`.
 
+## Disposable managed-workspace journey
+
+This is the runnable owner check for explicit placement, sibling coordination, folding and a managed review handoff. It uses `crates/demi-it`'s disposable `World`: each test gets a temporary `HOME`/XDG state, fresh Git-backed jj repos, a temporary daemon socket, and Demi's fake Pi harness. It does not connect to the installed Demi daemon or use a real Pi, model, credential or owner repository.
+
+From the repository root, keep Cargo output under the Demi cache and run the focused CLI/daemon suites:
+
+```sh
+export DEMI_CACHE_DIR="${DEMI_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/demi/dogfood}"
+mkdir -p "$DEMI_CACHE_DIR"
+CARGO_TARGET_DIR="$DEMI_CACHE_DIR/target" \
+RUSTUP_TOOLCHAIN=1.96.1 \
+CARGO_PROFILE_DEV_DEBUG=0 \
+CARGO_PROFILE_TEST_DEBUG=0 \
+cargo test -p demi-it --locked --test cli --test workspace_api --test workspace_journey -- --nocapture
+```
+
+The journey checks that explicit `--shared` stays in the requested checkout while `--isolated --base` provisions and records a linked workspace; cross-repository sharing and invalid sources/bases refuse without a fallback launch. It then has siblings exchange a contract on their parent board without changing their transcripts, folds a committed child's work into the original lead's workspace, and has that lead reap the isolated child while retaining its own workspace. A managed review publish is refused while the unfurled/unreaped descendants remain; after folding and cleanup, the lead publishes and the owner can inspect the exact pinned base/tip and point-in-time verification in `demi review get`. The test suite runs the CLI and RPC workflow against fake Pi throughout; it is not permission to run a live harness call.
+
 ## Feature-review candidate
 
 Owner-only acceptance, not yet run. Use a disposable Git-backed jj repository, temporary Demi state and a candidate build—not your installed daemon or registry. Follow the [two-round exercise](FEATURE-REVIEW-MVP.md#cli-handoff-and-owner-acceptance-script). Reopen Demi, press `space v` without selecting an agent, and within 30 seconds identify what changed, pending decisions, open blockers, current evidence gaps and approval. Verify round 1 evidence and approval remain in `demi review get <feature> --round 1`, not in round 2. Escape should preserve the original pane and draft.

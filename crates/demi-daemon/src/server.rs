@@ -18,13 +18,14 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
-use demi_protocol::history::{RemoveParams, TranscriptParams};
+use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 
 use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
 use demi_protocol::review::{
-    ReviewBindParams, ReviewCreateParams, ReviewGetParams, ReviewPublishParams, ReviewRecordParams,
+    ReviewBindParams, ReviewCreateParams, ReviewGetParams, ReviewLeadPublishParams,
+    ReviewManagement, ReviewPublishParams, ReviewRecordParams,
 };
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::Serialize;
@@ -507,6 +508,8 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     }
     if let Some(id) = &h.agent_id {
         caller_agent(d, id)?;
+    } else if matches!(h.client, ClientKind::Bridge | ClientKind::Mcp) {
+        return Err(refused("an agent client must bind an agent id at hello"));
     }
     let result = DaemonInfo {
         daemon_version: env!("CARGO_PKG_VERSION").into(),
@@ -514,6 +517,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities: vec![
             "attach.pi.zmx".into(),
             "review.v1".into(),
+            "review.lead-handoff.v1".into(),
             "boards.v1".into(),
         ],
         notification_settings: d.cfg.notify,
@@ -534,6 +538,181 @@ fn authorize_review(
             "feature review is available only to an unbound CLI or TUI owner client",
         )),
     }
+}
+
+fn authorize_lead_review(
+    client: Option<ClientKind>,
+    caller_id: Option<&AgentId>,
+) -> std::result::Result<(), RpcError> {
+    match (client, caller_id) {
+        (Some(ClientKind::Bridge), Some(_)) => Ok(()),
+        _ => Err(refused(
+            "managed review handoff is available only to an identity-bound Demi bridge",
+        )),
+    }
+}
+
+fn descendant_workspace_artifact_reason(workspace: &WorkspaceRecord) -> Option<&'static str> {
+    let path_is_present = match std::fs::symlink_metadata(&workspace.path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if path_is_present {
+        Some("retained workspace directory")
+    } else if matches!(
+        &workspace.state,
+        crate::registry::WorkspaceState::Active | crate::registry::WorkspaceState::Creating
+    ) {
+        Some("unsettled workspace intent")
+    } else {
+        None
+    }
+}
+
+fn registered_managed_workspace_roots(
+    d: &Daemon,
+) -> std::result::Result<Vec<std::path::PathBuf>, RpcError> {
+    Ok(d.reg
+        .workspaces()
+        .map_err(refused)?
+        .into_iter()
+        .filter(|workspace| workspace.project_lead_id.is_some())
+        .filter_map(|workspace| std::fs::canonicalize(workspace.path).ok())
+        .collect())
+}
+
+/// Resolve and verify the only workspace a managed lead may publish from.
+/// Descendant membership and artifacts are checked from persistent registry
+/// provenance, not cwd or current jj ancestry alone.
+fn managed_lead_review_context(
+    d: &Daemon,
+    lead_id: &AgentId,
+) -> std::result::Result<(ReviewManagement, demi_protocol::ids::Timestamp), RpcError> {
+    let lead = caller_agent(d, lead_id)?;
+    if lead.role != Role::Worker {
+        return Err(refused(
+            "only an original project-lead worker may publish a managed handoff",
+        ));
+    }
+    let workspace_id = lead
+        .workspace_id
+        .as_ref()
+        .ok_or_else(|| refused("project lead has no registered workspace"))?;
+    let workspace = d
+        .reg
+        .workspace(workspace_id)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("project lead workspace {workspace_id} is missing")))?;
+    if !workspace.state.is_active() || !workspace.owned {
+        return Err(refused(format!(
+            "project lead workspace {} is not an active Demi-managed workspace",
+            workspace.id
+        )));
+    }
+    if workspace.creator_id.as_ref() != Some(&lead.id)
+        || workspace.project_lead_id.as_ref() != Some(&lead.id)
+    {
+        return Err(refused(
+            "only the original creator of the project's retained lead workspace may publish its handoff",
+        ));
+    }
+    let workspace_path = std::fs::canonicalize(&workspace.path)
+        .map_err(|error| refused(format!("cannot verify lead workspace path: {error}")))?;
+    let workspace_root = std::fs::canonicalize(d.cfg.paths.workspaces())
+        .map_err(|error| refused(format!("cannot verify Demi workspace root: {error}")))?;
+    let lead_cwd = std::fs::canonicalize(&lead.cwd)
+        .map_err(|error| refused(format!("cannot verify project lead cwd: {error}")))?;
+    if !workspace_path.starts_with(&workspace_root) || lead_cwd != workspace_path {
+        return Err(refused(
+            "project lead's cwd or workspace path no longer matches its registered workspace",
+        ));
+    }
+    let base = workspace
+        .base_commit
+        .as_deref()
+        .ok_or_else(|| refused("project lead workspace has no dispatch-time pinned base"))?;
+    let plan = crate::workspace::Plan {
+        repo: workspace.repo_root.clone(),
+        path: workspace.path.clone(),
+        name: workspace.jj_name.clone(),
+        base: workspace.base.clone(),
+    };
+    d.cfg
+        .jj
+        .verify_workspace(&plan)
+        .map_err(|error| refused(format!("cannot verify project lead workspace: {error}")))?;
+    let (actual_workspace, actual_store) = d
+        .cfg
+        .jj
+        .review_workspace(&workspace.path)
+        .map_err(|error| refused(format!("cannot identify project lead workspace: {error}")))?;
+    let expected_store = std::fs::canonicalize(&workspace.repo_root)
+        .map_err(|error| refused(format!("cannot verify lead workspace store: {error}")))?;
+    if actual_workspace != workspace_path || actual_store != expected_store {
+        return Err(refused(
+            "project lead workspace path or owning jj store changed since dispatch",
+        ));
+    }
+
+    let all_workspaces = d.reg.workspaces().map_err(refused)?;
+    let project_workspaces: Vec<_> = all_workspaces
+        .iter()
+        .filter(|candidate| candidate.project_lead_id.as_ref() == Some(&lead.id))
+        .collect();
+    for candidate in &project_workspaces {
+        if candidate.id == workspace.id {
+            continue;
+        }
+        if let Some(reason) = descendant_workspace_artifact_reason(candidate) {
+            return Err(refused(format!(
+                "managed handoff blocked by descendant {reason} {} at {}; fold its work and remove/forget it first",
+                candidate.id,
+                candidate.path.display()
+            )));
+        }
+    }
+    let descendant_workspace_ids: Vec<_> = project_workspaces
+        .iter()
+        .map(|candidate| &candidate.id)
+        .collect();
+    for other in d.reg.agents().map_err(refused)? {
+        if other.id == lead.id {
+            continue;
+        }
+        let shares_lead_workspace = other.workspace_id.as_ref() == Some(&workspace.id);
+        let uses_project_workspace = other
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| descendant_workspace_ids.contains(&id));
+        let is_descendant = d
+            .reg
+            .has_ancestor(other.parent_id.clone(), &lead.id)
+            .map_err(refused)?;
+        if shares_lead_workspace || uses_project_workspace || is_descendant {
+            return Err(refused(format!(
+                "managed handoff blocked while descendant/member agent {} remains in the project; fold its changes, stop it, and remove it first",
+                other.name
+            )));
+        }
+    }
+
+    let workspace_root = workspace_path
+        .to_str()
+        .ok_or_else(|| refused("project lead workspace path is not valid UTF-8"))?
+        .to_owned();
+    let pinned_base = base.to_owned();
+    let verified_at = crate::util::now();
+    Ok((
+        ReviewManagement {
+            lead_id: lead.id,
+            lead_name: lead.name,
+            workspace_id: workspace.id,
+            workspace_name: workspace.jj_name,
+            workspace_root,
+            pinned_base,
+        },
+        verified_at,
+    ))
 }
 
 async fn review_blocking<T>(
@@ -665,6 +844,190 @@ fn caller_origin(
     })
 }
 
+/// An absent agent identity is owner authority only for the owner's CLI/TUI,
+/// never for an unbound bridge or MCP connection.
+fn is_owner_client(client: Option<ClientKind>, caller: Option<&AgentId>) -> bool {
+    caller.is_none() && matches!(client, Some(ClientKind::Cli | ClientKind::Tui))
+}
+
+fn legacy_isolated_creator(target: &AgentRecord, ws: &WorkspaceRecord) -> bool {
+    ws.creator_id.is_none()
+        && target.workspace_id.as_ref() == Some(&ws.id)
+        && ws.id.0 == target.id.0.to_ascii_lowercase()
+        && matches!(
+            &target.spec.workspace,
+            Some(demi_protocol::agent::WorkspaceReq::Isolated { .. })
+        )
+}
+
+fn removal_workspace(
+    d: &Daemon,
+    target: &AgentRecord,
+) -> std::result::Result<Option<WorkspaceRecord>, RpcError> {
+    let id = target
+        .workspace_id
+        .as_ref()
+        .or(match &target.spec.workspace {
+            Some(demi_protocol::agent::WorkspaceReq::Join { workspace_id }) => Some(workspace_id),
+            _ => None,
+        });
+    id.map(|id| {
+        d.reg
+            .workspace(id)
+            .map_err(refused)?
+            .ok_or_else(|| refused(format!("workspace metadata missing for {id}")))
+    })
+    .transpose()
+}
+
+/// A managed descendant creator's workspace must be folded and deleted before
+/// its row is removed, even for an owner removal. Owner policy may retain a
+/// standalone lead's workspace. A joined target may only be reaped with `keep`.
+fn authorize_remove_workspace(
+    d: &Daemon,
+    client: Option<ClientKind>,
+    caller: Option<&AgentId>,
+    target: &AgentRecord,
+    workspace: RemoveWorkspace,
+) -> std::result::Result<(), RpcError> {
+    let Some(ws) = removal_workspace(d, target)? else {
+        return if workspace == RemoveWorkspace::Keep {
+            Ok(())
+        } else {
+            Err(refused("agent has no managed workspace to forget"))
+        };
+    };
+    let path_exists = !crate::workspace::path_is_absent(&ws.path);
+    let cleanup_needed = match ws.state {
+        crate::registry::WorkspaceState::Forgotten => path_exists,
+        crate::registry::WorkspaceState::Creating | crate::registry::WorkspaceState::Failed => {
+            path_exists
+        }
+        crate::registry::WorkspaceState::Active => true,
+    };
+    let is_owner = is_owner_client(client, caller);
+    let is_creator = ws.creator_id.as_ref() == Some(&target.id)
+        || is_owner && legacy_isolated_creator(target, &ws);
+
+    if is_owner {
+        if !is_creator && workspace != RemoveWorkspace::Keep {
+            return Err(refused(format!(
+                "agent {} did not create workspace {}; joined or unknown workspaces cannot be forgotten through agent removal",
+                target.id, ws.id
+            )));
+        }
+        let managed_descendant = ws.project_lead_id.as_ref() != Some(&target.id);
+        if is_creator
+            && managed_descendant
+            && cleanup_needed
+            && workspace != RemoveWorkspace::Forget
+        {
+            return Err(refused(format!(
+                "remove agent {} with workspace=forget so its managed descendant workspace is not orphaned",
+                target.id
+            )));
+        }
+        return Ok(());
+    }
+    let Some(caller) = caller else {
+        return Err(refused(
+            "only the owner CLI/TUI may remove an agent without an agent identity",
+        ));
+    };
+
+    if is_creator {
+        if ws.creator_id.as_ref() != Some(&target.id)
+            || ws.project_lead_id.as_ref() != Some(caller)
+            || !is_in_subtree(d, caller, &target.id, true)?
+        {
+            return Err(refused(format!(
+                "only the workspace's project lead can remove agent {} with its workspace",
+                target.id
+            )));
+        }
+        if cleanup_needed && workspace != RemoveWorkspace::Forget {
+            return Err(refused(format!(
+                "fold agent {}'s independent workspace, then remove it with workspace=forget",
+                target.id
+            )));
+        }
+        return Ok(());
+    }
+
+    // Keeping a joined descendant is safe even when its creator is a
+    // grandparent outside this caller's own subtree. It never grants delete.
+    if ws.creator_id.is_none()
+        && matches!(
+            &target.spec.workspace,
+            Some(demi_protocol::agent::WorkspaceReq::Isolated { .. })
+        )
+    {
+        return Err(refused(format!(
+            "workspace {} has no recorded creator; only the owner can remove it",
+            ws.id
+        )));
+    }
+    if workspace == RemoveWorkspace::Keep {
+        return Ok(());
+    }
+    if ws.creator_id.is_none() {
+        return Err(refused(format!(
+            "workspace {} has no recorded creator; only the owner can remove it",
+            ws.id
+        )));
+    }
+    Err(refused(format!(
+        "agent {} joined a workspace it did not create; joined-agent removal cannot forget it",
+        target.id
+    )))
+}
+
+fn authorize_workspace_forget(
+    d: &Daemon,
+    client: Option<ClientKind>,
+    caller: Option<&AgentId>,
+    target: &AgentRecord,
+    ws: &WorkspaceRecord,
+    delete_dir: bool,
+) -> std::result::Result<(), RpcError> {
+    let owner = is_owner_client(client, caller);
+    if ws.creator_id.as_ref() != Some(&target.id) && !(owner && legacy_isolated_creator(target, ws))
+    {
+        return Err(refused(format!(
+            "agent {} did not create workspace {}; joined agents cannot forget it",
+            target.id, ws.id
+        )));
+    }
+    let managed_descendant = ws
+        .creator_id
+        .as_ref()
+        .is_some_and(|creator| ws.project_lead_id.as_ref() != Some(creator));
+    if managed_descendant
+        && !delete_dir
+        && (ws.state.is_active() || !crate::workspace::path_is_absent(&ws.path))
+    {
+        return Err(refused(format!(
+            "managed descendant workspace {} must be forgotten with delete_dir=true so it remains addressable for reaping",
+            ws.id
+        )));
+    }
+    if owner {
+        return Ok(());
+    }
+    let Some(caller) = caller else {
+        return Err(refused(
+            "workspace forgetting is owner-only for unbound clients",
+        ));
+    };
+    if ws.project_lead_id.as_ref() != Some(caller) || !is_in_subtree(d, caller, &target.id, true)? {
+        return Err(refused(format!(
+            "workspace {} is outside your creator tree",
+            ws.id
+        )));
+    }
+    Ok(())
+}
+
 async fn call(
     d: &Arc<Daemon>,
     method: &str,
@@ -683,6 +1046,9 @@ async fn call(
             | rpc_method::REVIEW_BIND
     ) {
         authorize_review(caller_kind, caller_id.as_ref())?;
+    }
+    if method == rpc_method::REVIEW_LEAD_PUBLISH {
+        authorize_lead_review(caller_kind, caller_id.as_ref())?;
     }
     match method {
         rpc_method::BOARDS_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
@@ -741,8 +1107,25 @@ async fn call(
         rpc_method::REVIEW_PUBLISH => {
             let p: ReviewPublishParams = params(p)?;
             let db = d.cfg.paths.review_db();
-            let jj = d.cfg.jj.clone();
-            review_blocking(move || crate::review::publish(&db, &jj, p)).await
+            let d = d.clone();
+            review_blocking(move || {
+                let managed_roots = registered_managed_workspace_roots(&d)?;
+                crate::review::publish_checked(&db, &d.cfg.jj, p, &managed_roots)
+            })
+            .await
+        }
+        rpc_method::REVIEW_LEAD_PUBLISH => {
+            let p: ReviewLeadPublishParams = params(p)?;
+            let lead_id = caller_id
+                .clone()
+                .ok_or_else(|| refused("managed review handoff requires a bound project lead"))?;
+            let db = d.cfg.paths.review_db();
+            let d = d.clone();
+            review_blocking(move || {
+                let (managed, verified_at) = managed_lead_review_context(&d, &lead_id)?;
+                crate::review::lead_publish(&db, &d.cfg.jj, p, managed, verified_at)
+            })
+            .await
         }
         rpc_method::REVIEW_RECORD => {
             let p: ReviewRecordParams = params(p)?;
@@ -861,17 +1244,17 @@ async fn call(
         }
         rpc_method::AGENTS_REMOVE => {
             let p: RemoveParams = params(p)?;
-            // The native `remove` tool: the director may remove any stopped
-            // worker, another agent only its own descendants.
+            let target = agent(d, &p.id)?;
             if let Some(caller) = caller_id.as_ref()
                 && caller_origin(d, Some(caller))? != Origin::Director
                 && !is_in_subtree(d, caller, &p.id, false)?
             {
                 return Err(refused(format!(
-                    "agent {} is not in your subtree; only the director or an ancestor can remove it",
+                    "agent {} is outside your subtree; only an ancestor can remove it",
                     p.id
                 )));
             }
+            authorize_remove_workspace(d, caller_kind, caller_id.as_ref(), &target, p.workspace)?;
             ok(ask(d, &p.id, |reply| Cmd::Remove {
                 workspace: p.workspace,
                 reply,
@@ -887,9 +1270,7 @@ async fn call(
             let p: IdParams = params(p)?;
             let (agent, workspace) = agent_workspace(d, &p.id)?;
             let workspace_id = workspace.id.clone();
-            if !workspace.state.is_active() {
-                return Err(refused(format!("workspace is {}", workspace.state)));
-            }
+            let _workspace_guard = d.lock_launch_workspace(&agent).await.map_err(refused)?;
             let base = workspace
                 .base_commit
                 .ok_or_else(|| refused("workspace has no pinned base"))?;
@@ -916,7 +1297,15 @@ async fn call(
         }
         rpc_method::WORKSPACES_FORGET => {
             let p: ForgetWorkspaceParams = params(p)?;
-            let (_, workspace) = agent_workspace(d, &p.id)?;
+            let (target, workspace) = agent_workspace(d, &p.id)?;
+            authorize_workspace_forget(
+                d,
+                caller_kind,
+                caller_id.as_ref(),
+                &target,
+                &workspace,
+                p.delete_dir,
+            )?;
             let forgot = d
                 .forget_workspace(&workspace, p.delete_dir, None)
                 .await
@@ -1169,6 +1558,28 @@ mod tests {
     }
 
     #[test]
+    fn unbound_agent_clients_do_not_get_owner_placement_or_cleanup_authority() {
+        use crate::daemon::test_support::scratch_daemon;
+        let (_temp, d) = scratch_daemon();
+        for client in ["bridge", "mcp"] {
+            let error = hello(
+                &d,
+                json!({"client": client, "protocolVersion": PROTOCOL_VERSION}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, RpcError::REFUSED);
+            assert!(error.message.contains("bind an agent id"));
+        }
+        assert!(
+            hello(
+                &d,
+                json!({"client": "cli", "protocolVersion": PROTOCOL_VERSION})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn review_access_requires_an_unbound_cli_or_tui_from_hello() {
         let agent = AgentId::from("bound-agent");
         for client in [ClientKind::Cli, ClientKind::Tui] {
@@ -1189,6 +1600,212 @@ mod tests {
         assert_eq!(
             authorize_review(None, None).unwrap_err().code,
             RpcError::REFUSED
+        );
+    }
+
+    #[test]
+    fn lead_review_is_bridge_only_and_requires_a_bound_identity() {
+        let agent = AgentId::from("bound-agent");
+        assert!(authorize_lead_review(Some(ClientKind::Bridge), Some(&agent)).is_ok());
+        for (client, caller) in [
+            (Some(ClientKind::Bridge), None),
+            (Some(ClientKind::Cli), Some(&agent)),
+            (Some(ClientKind::Tui), None),
+            (Some(ClientKind::Mcp), Some(&agent)),
+            (None, Some(&agent)),
+        ] {
+            assert_eq!(
+                authorize_lead_review(client, caller).unwrap_err().code,
+                RpcError::REFUSED
+            );
+        }
+    }
+
+    #[test]
+    fn managed_handoff_blocks_retained_and_unsettled_workspace_artifacts_only() {
+        use crate::registry::WorkspaceState;
+        use demi_protocol::ids::WorkspaceId;
+        use std::path::PathBuf;
+
+        fn row(path: PathBuf, state: WorkspaceState) -> WorkspaceRecord {
+            WorkspaceRecord {
+                id: WorkspaceId::from("01arz3ndektsv4rrffq69g5fav"),
+                repo_root: PathBuf::from("/some/repo"),
+                path,
+                jj_name: "demi-reused-name".into(),
+                base: "trunk()".into(),
+                base_commit: None,
+                colocated: None,
+                source_root: None,
+                creator_id: None,
+                project_lead_id: Some(AgentId::from("01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+                owned: true,
+                state,
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        assert_eq!(
+            descendant_workspace_artifact_reason(&row(missing.clone(), WorkspaceState::Forgotten)),
+            None,
+            "a reused jj name elsewhere is not evidence about this missing old path"
+        );
+        assert_eq!(
+            descendant_workspace_artifact_reason(&row(missing.clone(), WorkspaceState::Failed)),
+            None,
+            "failed never-provisioned intents do not block"
+        );
+        assert_eq!(
+            descendant_workspace_artifact_reason(&row(missing.clone(), WorkspaceState::Active)),
+            Some("unsettled workspace intent")
+        );
+        assert_eq!(
+            descendant_workspace_artifact_reason(&row(missing.clone(), WorkspaceState::Creating)),
+            Some("unsettled workspace intent")
+        );
+        std::fs::create_dir(&missing).unwrap();
+        assert_eq!(
+            descendant_workspace_artifact_reason(&row(missing, WorkspaceState::Forgotten)),
+            Some("retained workspace directory")
+        );
+    }
+
+    #[test]
+    fn managed_lead_context_accepts_xdg_aliases_and_ignores_recycled_names() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        use crate::registry::WorkspaceState;
+        use demi_protocol::ids::WorkspaceId;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (temp, mut d) = scratch_daemon();
+        let d = Arc::get_mut(&mut d).unwrap();
+        let real_data = temp.path().join("real-data");
+        std::fs::create_dir(&real_data).unwrap();
+        let data_alias = temp.path().join("data-alias");
+        symlink(&real_data, &data_alias).unwrap();
+        d.cfg.paths.data = data_alias;
+        let lead_path = d.cfg.paths.workspaces().join("repo/lead");
+        std::fs::create_dir_all(lead_path.join(".jj/repo")).unwrap();
+        let actual_lead_path = std::fs::canonicalize(&lead_path).unwrap();
+        let other_repo = temp.path().join("other-repo");
+        let other_path = temp.path().join("other-workspace");
+        std::fs::create_dir(&other_path).unwrap();
+
+        let fake = temp.path().join("fake-jj");
+        std::fs::write(
+            &fake,
+            r##"#!/bin/sh
+case " $* " in
+  *" root --ignore-working-copy "*) printf '%s\n' "$FAKE_ROOT"; exit 0 ;;
+  *" git root "*) printf '%s/.git\n' "$FAKE_ROOT"; exit 0 ;;
+  *" workspace list "*)
+    case "$*" in
+      *"if(current_workspace"*) printf '%s\n' "$FAKE_NAME" ;;
+      *"root.absolute()"*) printf '%s\t%s\n%s\t%s\n' "$FAKE_NAME" "$FAKE_ROOT" "$FAKE_OTHER_NAME" "$FAKE_OTHER_ROOT" ;;
+      *) printf '%s\n%s\n' "$FAKE_NAME" "$FAKE_OTHER_NAME" ;;
+    esac
+    exit 0 ;;
+  *) printf 'unexpected fake jj invocation: %s\n' "$*" >&2; exit 2 ;;
+esac
+"##,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake, permissions).unwrap();
+        d.cfg.jj = crate::workspace::Jj {
+            program: fake,
+            env: vec![
+                (
+                    "FAKE_ROOT".into(),
+                    actual_lead_path.to_string_lossy().into_owned(),
+                ),
+                ("FAKE_NAME".into(), "demi-project-lead".into()),
+                ("FAKE_OTHER_NAME".into(), "demi-reused".into()),
+                (
+                    "FAKE_OTHER_ROOT".into(),
+                    other_path.to_string_lossy().into_owned(),
+                ),
+            ],
+        };
+
+        let lead_id = AgentId::from("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let other_id = AgentId::from("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        let lead_workspace_id = WorkspaceId::from("01arz3ndektsv4rrffq69g5fav");
+        let forgotten_workspace_id = WorkspaceId::from("01arz3ndektsv4rrffq69g5faw");
+        let other_workspace_id = WorkspaceId::from("01arz3ndektsv4rrffq69g5fax");
+        let mut lead = record(lead_id.clone());
+        lead.name = "project-lead".into();
+        lead.cwd = lead_path.clone();
+        lead.spec.cwd = lead_path.clone();
+        lead.workspace_id = Some(lead_workspace_id.clone());
+        let other = record(other_id.clone());
+        d.reg.insert_agent(&lead).unwrap();
+        d.reg.insert_agent(&other).unwrap();
+        let lead_workspace = WorkspaceRecord {
+            id: lead_workspace_id,
+            repo_root: actual_lead_path.clone(),
+            path: lead_path,
+            jj_name: "demi-project-lead".into(),
+            base: "trunk()".into(),
+            base_commit: Some("1111111111111111111111111111111111111111".into()),
+            colocated: Some(false),
+            source_root: Some(actual_lead_path.clone()),
+            creator_id: Some(lead_id.clone()),
+            project_lead_id: Some(lead_id.clone()),
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        let forgotten = WorkspaceRecord {
+            id: forgotten_workspace_id,
+            repo_root: other_repo,
+            path: temp.path().join("removed-cross-repo-child"),
+            jj_name: "demi-reused".into(),
+            base: "trunk()".into(),
+            base_commit: Some("1111111111111111111111111111111111111111".into()),
+            colocated: Some(false),
+            source_root: None,
+            creator_id: Some(lead_id.clone()),
+            project_lead_id: Some(lead_id.clone()),
+            owned: true,
+            state: WorkspaceState::Forgotten,
+        };
+        let unrelated = WorkspaceRecord {
+            id: other_workspace_id,
+            repo_root: actual_lead_path.clone(),
+            path: other_path,
+            jj_name: "demi-reused".into(),
+            base: "trunk()".into(),
+            base_commit: None,
+            colocated: Some(false),
+            source_root: None,
+            creator_id: Some(other_id.clone()),
+            project_lead_id: Some(other_id),
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        d.reg.insert_workspace(&lead_workspace).unwrap();
+        d.reg.insert_workspace(&forgotten).unwrap();
+        d.reg.insert_workspace(&unrelated).unwrap();
+        d.reg
+            .set_workspace_created(
+                &lead_workspace.id,
+                "1111111111111111111111111111111111111111",
+                false,
+            )
+            .unwrap();
+
+        let (managed, verified_at) = managed_lead_review_context(d, &lead_id).unwrap();
+        assert!(verified_at.0 > 0);
+        assert_eq!(
+            managed.workspace_root,
+            actual_lead_path.to_string_lossy().into_owned()
+        );
+        assert_eq!(managed.workspace_name, "demi-project-lead");
+        assert_eq!(
+            managed.pinned_base,
+            "1111111111111111111111111111111111111111"
         );
     }
 
@@ -1269,6 +1886,310 @@ mod tests {
                 "validation is read-only"
             );
         }
+    }
+
+    #[test]
+    fn removal_and_forget_authority_follows_workspace_creator_and_actor_tree() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
+        use crate::registry::{WorkspaceRecord, WorkspaceState};
+        use demi_protocol::history::RemoveWorkspace;
+        use demi_protocol::ids::WorkspaceId;
+        use std::path::PathBuf;
+
+        let (_temp, d) = scratch_daemon();
+        let director = director_record(AgentId::from("director"));
+        let mut lead = record(AgentId::from("lead"));
+        lead.parent_id = Some(director.id.clone());
+        let mut child = record(AgentId::from("child"));
+        child.parent_id = Some(lead.id.clone());
+        let mut joined = record(AgentId::from("joined"));
+        joined.parent_id = Some(lead.id.clone());
+        let mut nested = record(AgentId::from("nested"));
+        nested.parent_id = Some(joined.id.clone());
+        let independent = WorkspaceRecord {
+            id: WorkspaceId::from("child-workspace"),
+            repo_root: PathBuf::from("/repo"),
+            path: PathBuf::from("/managed/child-workspace"),
+            jj_name: "demi-child".into(),
+            base: "trunk()".into(),
+            base_commit: Some("a".repeat(40)),
+            colocated: Some(false),
+            source_root: Some(PathBuf::from("/repo")),
+            creator_id: Some(child.id.clone()),
+            project_lead_id: Some(lead.id.clone()),
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        let lead_workspace = WorkspaceRecord {
+            id: WorkspaceId::from("lead-workspace"),
+            path: PathBuf::from("/managed/lead-workspace"),
+            jj_name: "demi-lead".into(),
+            creator_id: Some(lead.id.clone()),
+            project_lead_id: Some(lead.id.clone()),
+            ..independent.clone()
+        };
+        child.workspace_id = Some(independent.id.clone());
+        lead.workspace_id = Some(lead_workspace.id.clone());
+        joined.workspace_id = Some(lead_workspace.id.clone());
+        nested.workspace_id = Some(lead_workspace.id.clone());
+        for rec in [&director, &lead, &child, &joined, &nested] {
+            d.reg.insert_agent(rec).unwrap();
+        }
+        d.reg.insert_workspace(&independent).unwrap();
+        d.reg.insert_workspace(&lead_workspace).unwrap();
+
+        let lead_client = Some(ClientKind::Bridge);
+        assert!(is_in_subtree(&d, &lead.id, &child.id, false).unwrap());
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                lead_client,
+                Some(&lead.id),
+                &child,
+                RemoveWorkspace::Forget
+            )
+            .is_ok()
+        );
+        for choice in [RemoveWorkspace::Keep, RemoveWorkspace::ForgetKeepDir] {
+            assert!(
+                authorize_remove_workspace(&d, lead_client, Some(&lead.id), &child, choice)
+                    .is_err()
+            );
+        }
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                lead_client,
+                Some(&lead.id),
+                &joined,
+                RemoveWorkspace::Keep
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                lead_client,
+                Some(&lead.id),
+                &joined,
+                RemoveWorkspace::Forget
+            )
+            .unwrap_err()
+            .message
+            .contains("joined-agent removal")
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Bridge),
+                Some(&joined.id),
+                &nested,
+                RemoveWorkspace::Keep
+            )
+            .is_ok(),
+            "a scoped parent may reap a joined child without disposing the grandparent's workspace"
+        );
+
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Bridge),
+                Some(&lead.id),
+                &child,
+                &independent,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Bridge),
+                Some(&lead.id),
+                &child,
+                &independent,
+                false
+            )
+            .unwrap_err()
+            .message
+            .contains("delete_dir=true")
+        );
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Bridge),
+                Some(&lead.id),
+                &joined,
+                &lead_workspace,
+                true
+            )
+            .unwrap_err()
+            .message
+            .contains("did not create")
+        );
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Bridge),
+                Some(&joined.id),
+                &child,
+                &independent,
+                true
+            )
+            .unwrap_err()
+            .message
+            .contains("outside your creator tree")
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &child,
+                RemoveWorkspace::Keep
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &child,
+                RemoveWorkspace::ForgetKeepDir
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &child,
+                RemoveWorkspace::Forget
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &joined,
+                RemoveWorkspace::Forget
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &joined,
+                RemoveWorkspace::Keep
+            )
+            .is_ok()
+        );
+        d.reg
+            .set_workspace_state(&lead_workspace.id, WorkspaceState::Forgotten)
+            .unwrap();
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &joined,
+                RemoveWorkspace::Forget
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &lead,
+                RemoveWorkspace::Keep
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &joined,
+                &lead_workspace,
+                true
+            )
+            .unwrap_err()
+            .message
+            .contains("did not create")
+        );
+        let mut legacy = record(AgentId::from("ABCDEF"));
+        legacy.spec.workspace = Some(demi_protocol::agent::WorkspaceReq::Isolated { base: None });
+        let legacy_workspace = WorkspaceRecord {
+            id: WorkspaceId::from("abcdef"),
+            creator_id: None,
+            project_lead_id: None,
+            ..independent.clone()
+        };
+        legacy.workspace_id = Some(legacy_workspace.id.clone());
+        d.reg.insert_workspace(&legacy_workspace).unwrap();
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &legacy,
+                &legacy_workspace,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &legacy,
+                RemoveWorkspace::Forget
+            )
+            .is_ok()
+        );
+        let mut ambiguous_legacy = legacy.clone();
+        let ambiguous_workspace = WorkspaceRecord {
+            id: WorkspaceId::from("legacy-other"),
+            ..legacy_workspace.clone()
+        };
+        ambiguous_legacy.workspace_id = Some(ambiguous_workspace.id.clone());
+        d.reg.insert_workspace(&ambiguous_workspace).unwrap();
+        assert!(
+            authorize_workspace_forget(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &ambiguous_legacy,
+                &ambiguous_workspace,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_remove_workspace(
+                &d,
+                Some(ClientKind::Cli),
+                None,
+                &ambiguous_legacy,
+                RemoveWorkspace::Forget
+            )
+            .is_err()
+        );
+        assert!(is_owner_client(Some(ClientKind::Cli), None));
+        assert!(is_owner_client(Some(ClientKind::Tui), None));
+        assert!(!is_owner_client(Some(ClientKind::Bridge), None));
+        assert!(!is_owner_client(Some(ClientKind::Mcp), None));
+        assert!(!is_owner_client(Some(ClientKind::Cli), Some(&lead.id)));
     }
 
     #[test]

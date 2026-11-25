@@ -30,6 +30,7 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::BOARDS_THREADS,
     method::BOARDS_THREAD,
     method::BOARDS_POST,
+    method::REVIEW_LEAD_PUBLISH,
 ];
 
 /// Notifications the bridge handles; it ignores any other push.

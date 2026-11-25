@@ -78,6 +78,33 @@ impl Sandbox {
     }
 }
 
+#[test]
+fn a_rejected_base_does_not_snapshot_a_dirty_source() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("dirty", true);
+    let unsnapshotted = sb.jj.resolve(&repo, "@").unwrap();
+    fs::write(repo.join("owner-edit"), "untouched by refused dispatch\n").unwrap();
+    assert!(sb.jj.pin_base(&repo, "no_such_base").is_err());
+    assert!(sb.jj.pin_base(&repo, "root()").is_err());
+    assert_eq!(sb.jj.resolve(&repo, "@").unwrap(), unsnapshotted);
+    assert_ne!(sb.jj.pin_base(&repo, "@").unwrap(), unsnapshotted);
+}
+
+#[test]
+fn verify_rejects_a_different_workspace_moved_to_the_same_store_path() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("replaced", true);
+    let base = sb.jj.resolve(&repo, "main").unwrap();
+    let plan = |id: &str| workspace::plan(&sb.workspaces, &repo, id, id.into(), Some(&base));
+    let a = plan("demi-a");
+    let b = plan("demi-b");
+    sb.jj.create_from(&a, &repo).unwrap();
+    sb.jj.create_from(&b, &repo).unwrap();
+    fs::rename(&a.path, sb.root.join("moved-original")).unwrap();
+    fs::rename(&b.path, &a.path).unwrap();
+    assert!(sb.jj.verify_workspace(&a).is_err());
+}
+
 fn recording_jj(sb: &Sandbox) -> (Jj, PathBuf) {
     let wrapper = sb.root.join("jj-wrapper");
     let log = sb.root.join("jj-args.log");
@@ -128,20 +155,26 @@ fn fixed_jj_arguments_cover_root_queries_and_workspace_creation() {
     jj.create_from(&plan, &plan.repo).unwrap();
 
     let calls = recorded_calls(&log);
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    assert_eq!(
-        calls[0],
-        [
-            "--no-pager",
-            "--color=never",
-            "--config",
-            "snapshot.auto-update-stale=false",
-            "root",
-            "--ignore-working-copy",
-        ]
-    );
-    for query in &calls[1..3] {
-        assert_eq!(&query[..2], ["--repository", repo.to_str().unwrap()]);
+    assert_eq!(calls.len(), 9, "{calls:?}");
+    for root in [&calls[0], &calls[1], &calls[6]] {
+        assert_eq!(
+            root,
+            &[
+                "--no-pager",
+                "--color=never",
+                "--config",
+                "snapshot.auto-update-stale=false",
+                "root",
+                "--ignore-working-copy",
+            ]
+        );
+    }
+    for query in [&calls[2], &calls[3], &calls[5]] {
+        assert_eq!(
+            &query[..2],
+            ["--repository", repo.to_str().unwrap()],
+            "{query:?}"
+        );
         assert_eq!(
             &query[2..6],
             [
@@ -156,7 +189,18 @@ fn fixed_jj_arguments_cover_root_queries_and_workspace_creation() {
             "{query:?}"
         );
     }
-    let create = &calls[3];
+    for workspace_query in [&calls[7], &calls[8]] {
+        assert_eq!(
+            &workspace_query[..2],
+            ["--repository", plan.path.to_str().unwrap()]
+        );
+        assert!(
+            workspace_query.contains(&"--ignore-working-copy".to_owned()),
+            "{workspace_query:?}"
+        );
+    }
+    assert!(calls[8].windows(2).any(|args| args == ["-r", "@-"]));
+    let create = &calls[4];
     assert_eq!(&create[..2], ["--repository", repo.to_str().unwrap()]);
     assert_eq!(
         &create[2..6],
@@ -276,6 +320,69 @@ fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
 }
 
 #[test]
+fn workspace_verification_binds_name_path_and_store() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("verify", false);
+    let original = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "original",
+        "demi-reused".into(),
+        Some("main"),
+    );
+    sb.jj.create_from(&original, &repo).unwrap();
+    sb.jj.verify_workspace(&original).unwrap();
+    let source_subdir = original.path.join("src");
+    fs::create_dir(&source_subdir).unwrap();
+    sb.jj
+        .verify_workspace_cwd(&source_subdir, &original)
+        .unwrap();
+    let nested_repo = original.path.join("nested-repo");
+    let nested_repo_s = nested_repo.to_str().unwrap();
+    sb.sh(
+        &repo,
+        "jj",
+        &["git", "init", "--no-colocate", nested_repo_s],
+    );
+    assert!(matches!(
+        sb.jj.verify_workspace_cwd(&nested_repo, &original),
+        Err(Error::WrongWorkspaceRoot { .. })
+    ));
+
+    sb.jj
+        .forget(&sb.workspaces, &original, true, false)
+        .unwrap();
+    let replacement = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "replacement",
+        original.name.clone(),
+        Some("main"),
+    );
+    sb.jj.create_from(&replacement, &repo).unwrap();
+    assert!(matches!(
+        sb.jj.verify_workspace(&original),
+        Err(Error::NameReused { name, root })
+            if name == original.name && root == replacement.path
+    ));
+
+    sb.jj
+        .forget(&sb.workspaces, &replacement, true, false)
+        .unwrap();
+    assert!(matches!(
+        sb.jj.verify_workspace(&replacement),
+        Err(Error::NotRegistered { name, path })
+            if name == replacement.name && path == replacement.path
+    ));
+
+    let other_repo = sb.repo("other-store", false);
+    assert!(matches!(
+        sb.jj.create_from(&replacement, &other_repo),
+        Err(Error::WrongStore { .. })
+    ));
+}
+
+#[test]
 fn root_commit_is_never_an_accepted_base() {
     let sb = Sandbox::new();
     let repo = sb.repo("root-base", true);
@@ -293,7 +400,7 @@ fn root_commit_is_never_an_accepted_base() {
 }
 
 #[test]
-fn nested_base_freezes_parent_without_touching_owner_checkout() {
+fn nested_base_pins_parent_snapshot_without_advancing_its_lineage() {
     let sb = Sandbox::new();
     let repo = sb.repo("nested", true);
     let parent = workspace::plan(
@@ -304,11 +411,22 @@ fn nested_base_freezes_parent_without_touching_owner_checkout() {
         Some("main"),
     );
     sb.jj.create_from(&parent, &parent.repo).unwrap();
+    let parent_before = sb.jj.resolve(&parent.path, "@").unwrap();
+    let parent_before_parent = sb.jj.resolve(&parent.path, "@-").unwrap();
     fs::write(parent.path.join("parent.txt"), "parent before child\n").unwrap();
     let owner_at = sb.jj.resolve(&repo, "@").unwrap();
 
-    let frozen = sb.jj.freeze_parent(&parent.path).unwrap();
-    assert_eq!(sb.jj.resolve(&parent.path, "@-").unwrap(), frozen);
+    let pinned = sb.jj.pin_base(&parent.path, "@").unwrap();
+    assert_eq!(sb.jj.resolve(&parent.path, "@").unwrap(), pinned);
+    assert_ne!(
+        pinned, parent_before,
+        "snapshot records the dirty parent files"
+    );
+    assert_eq!(
+        sb.jj.resolve(&parent.path, "@-").unwrap(),
+        parent_before_parent,
+        "pinning does not run `jj new` or add a lineage commit"
+    );
     assert_eq!(sb.jj.resolve(&repo, "@").unwrap(), owner_at);
     assert_eq!(
         fs::read_to_string(repo.join("a.txt")).unwrap(),
@@ -316,22 +434,38 @@ fn nested_base_freezes_parent_without_touching_owner_checkout() {
     );
     assert!(!repo.join("parent.txt").exists());
 
+    // Simulate queue delay: the parent advances its working tree after the
+    // child base was pinned, but before the admitted child is provisioned.
+    fs::write(parent.path.join("later.txt"), "after dispatch\n").unwrap();
+    sb.jj.snapshot(&parent.path).unwrap();
+    let parent_tip_after_queue = sb.jj.resolve(&parent.path, "@").unwrap();
+    let parent_parent_after_queue = sb.jj.resolve(&parent.path, "@-").unwrap();
     let child = workspace::plan(
         &sb.workspaces,
         &repo,
         "child",
         "demi-child".into(),
-        Some(&frozen),
+        Some(&pinned),
     );
-    sb.jj.create_from(&child, &child.repo).unwrap();
+    let created = sb.jj.create_from(&child, &parent.path).unwrap();
+    assert_eq!(
+        sb.jj.resolve(&parent.path, "@").unwrap(),
+        parent_tip_after_queue,
+        "provisioning does not rewrite the parent's current snapshot"
+    );
+    assert_eq!(
+        sb.jj.resolve(&parent.path, "@-").unwrap(),
+        parent_parent_after_queue,
+        "provisioning does not advance the parent's lineage"
+    );
+    assert_eq!(created.base_commit, pinned);
     assert_eq!(
         fs::read_to_string(child.path.join("parent.txt")).unwrap(),
         "parent before child\n"
     );
-    fs::write(parent.path.join("later.txt"), "after child base\n").unwrap();
     assert!(!child.path.join("later.txt").exists());
     assert_eq!(
-        sb.jj.diffstat(&child.path, &frozen).unwrap(),
+        sb.jj.diffstat(&child.path, &pinned).unwrap(),
         Diffstat {
             files: 0,
             added: 0,
@@ -586,7 +720,7 @@ fn forget_refuses_a_name_reused_at_another_path() {
 }
 
 #[test]
-fn deleting_a_forgotten_workspace_later_touches_only_its_own_directory() {
+fn a_keep_dir_forget_hands_the_directory_to_the_owner() {
     let sb = Sandbox::new();
     let repo = sb.repo("leftover", false);
     let plan = workspace::plan(&sb.workspaces, &repo, "w", "demi-w".into(), Some("main"));
@@ -615,9 +749,98 @@ fn deleting_a_forgotten_workspace_later_touches_only_its_own_directory() {
     assert!(outside.join("keep.txt").exists());
     fs::remove_file(&plan.path).unwrap();
     fs::rename(&real, &plan.path).unwrap();
+    assert!(matches!(
+        sb.jj.forget(&sb.workspaces, &plan, true, true),
+        Err(Error::NotOwned(_))
+    ));
+    assert!(plan.path.exists(), "Demi leaves handed-off paths alone");
+
+    // Once the owner removes the path manually, a retry may clean only the
+    // Demi cache; it has no directory left to dispose of.
+    fs::remove_dir_all(&plan.path).unwrap();
     sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
     assert!(!plan.path.exists());
-    sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
+}
+
+#[test]
+fn forgotten_workspace_delete_refuses_a_replaced_checkout() {
+    let sb = Sandbox::new();
+    let original_repo = sb.repo("replacement-original", false);
+    let original = workspace::plan(
+        &sb.workspaces,
+        &original_repo,
+        "w",
+        "demi-w".into(),
+        Some("main"),
+    );
+    sb.jj.create_from(&original, &original_repo).unwrap();
+    sb.jj
+        .forget(&sb.workspaces, &original, true, false)
+        .unwrap();
+    let saved = sb.root.join("saved-original");
+    fs::rename(&original.path, &saved).unwrap();
+
+    let replacement_repo = sb.repo("replacement-other", false);
+    let replacement = workspace::Plan {
+        repo: replacement_repo.clone(),
+        path: original.path.clone(),
+        name: "external-replacement".into(),
+        base: "main".into(),
+    };
+    sb.jj.create_from(&replacement, &replacement_repo).unwrap();
+    fs::write(replacement.path.join("precious.txt"), "not ours\n").unwrap();
+
+    assert!(matches!(
+        sb.jj.forget(&sb.workspaces, &original, true, true),
+        Err(Error::NotOwned(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(replacement.path.join("precious.txt")).unwrap(),
+        "not ours\n"
+    );
+    assert!(saved.is_dir());
+}
+
+#[test]
+fn failed_create_cleanup_requires_an_exact_managed_jj_workspace() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("failed-create", false);
+    let plan = workspace::plan(
+        &sb.workspaces,
+        &repo,
+        "failed",
+        "demi-failed".into(),
+        Some("main"),
+    );
+    sb.jj.create_from(&plan, &repo).unwrap();
+    let owner_at = sb.jj.resolve(&repo, "@").unwrap();
+    fs::write(plan.path.join("saved.txt"), "snapshot before cleanup\n").unwrap();
+
+    sb.jj
+        .forget_failed_create(&sb.workspaces, &plan, true)
+        .unwrap();
+
+    assert!(!plan.path.exists());
+    assert!(!sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
+    assert_eq!(sb.jj.resolve(&repo, "@").unwrap(), owner_at);
+
+    // A path under Demi's root is not ownership evidence. An unregistered
+    // replacement with arbitrary content must remain untouched.
+    let external = workspace::Plan {
+        path: sb.workspaces.join("external"),
+        name: "demi-external".into(),
+        ..plan
+    };
+    fs::create_dir_all(&external.path).unwrap();
+    fs::write(external.path.join("keep.txt"), "external\n").unwrap();
+    assert!(matches!(
+        sb.jj.forget_failed_create(&sb.workspaces, &external, true),
+        Err(Error::NotOwned(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(external.path.join("keep.txt")).unwrap(),
+        "external\n"
+    );
 }
 
 #[test]

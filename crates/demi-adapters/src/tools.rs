@@ -56,7 +56,7 @@ const PI_TOOLS: &[(&str, Class)] = &[
 ];
 
 /// Native tools registered by the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
     "dispatch",
     "send",
     "agents",
@@ -68,6 +68,7 @@ pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
     "answer",
     "board_read",
     "board_post",
+    "publish_feature_handoff",
 ];
 
 pub(crate) fn classify_pi(name: &str) -> Option<Class> {

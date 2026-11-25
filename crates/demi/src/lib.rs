@@ -279,12 +279,18 @@ struct Dispatch {
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Work in a new jj workspace of the repo containing `--cwd`.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["shared", "join"])]
     isolated: bool,
+    /// Use the existing checkout rather than creating an independent workspace.
+    #[arg(long, conflicts_with_all = ["isolated", "join", "base"])]
+    shared: bool,
+    /// Join an existing Demi workspace by id.
+    #[arg(long, value_name = "WORKSPACE_ID", conflicts_with_all = ["isolated", "shared", "base"])]
+    join: Option<String>,
     /// Refuse instead of queueing when a capacity limit is reached.
     #[arg(long)]
     no_queue: bool,
-    /// Base revision for the workspace (implies --isolated; otherwise `trunk()`, or frozen parent for nested dispatch).
+    /// Base revset pinned at dispatch (implies --isolated). Defaults to `trunk()` or the parent snapshot.
     #[arg(long)]
     base: Option<String>,
     #[arg(long)]
@@ -490,6 +496,34 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dispatch_placement_flags_are_mutually_exclusive() {
+        for flags in [
+            &["--shared"][..],
+            &["--join", "workspace"],
+            &["--isolated", "--base", "main"],
+            &["--base", "main"],
+        ] {
+            let argv = ["demi", "dispatch"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["task"]);
+            assert!(Cli::try_parse_from(argv).is_ok(), "{flags:?}");
+        }
+        for flags in [
+            &["--isolated", "--shared"][..],
+            &["--join", "workspace", "--shared"],
+            &["--join", "workspace", "--base", "main"],
+            &["--shared", "--base", "main"],
+        ] {
+            let argv = ["demi", "dispatch"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["task"]);
+            assert!(Cli::try_parse_from(argv).is_err(), "{flags:?}");
+        }
+    }
+
     use super::*;
     use clap::CommandFactory;
 

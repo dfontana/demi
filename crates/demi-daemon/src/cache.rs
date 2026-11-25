@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 
 use demi_protocol::agent::Role;
-use demi_protocol::ids::WorkspaceId;
 
 use crate::config::Places;
 use crate::daemon::Daemon;
@@ -14,8 +13,8 @@ use crate::registry::{AgentRecord, WorkspaceRecord};
 use crate::util::{Result, canonicalize_or_keep};
 
 /// Where an agent's launch is placed:
-/// - in a Demi workspace (a member, or a cwd inside one): the workspace's
-///   cache `cache/ws/<workspace id>`, shared by every agent there;
+/// - a registered workspace member: `cache/ws/<workspace id>`, shared by
+///   every member of that workspace;
 /// - elsewhere inside a jj repository (shared mode in the owner's checkout):
 ///   `cache/repo/<repo slug>`, shared by that repository's shared agents;
 /// - the director, or a cwd in no jj repository: no cache directory.
@@ -59,26 +58,20 @@ pub(crate) fn launch_workspace(d: &Daemon, rec: &AgentRecord) -> Result<Option<W
             .workspace(id)?
             .map(Some)
             .ok_or_else(|| format!("unknown workspace {id}")),
-        None => containing_workspace(d, &rec.cwd),
+        // A cwd is not a workspace grant. In particular, a legacy shared
+        // record pointed at a managed directory must not relaunch there.
+        None => {
+            let root = d.cfg.paths.workspaces();
+            if rec.cwd.starts_with(&root)
+                || canonicalize_or_keep(&rec.cwd).starts_with(canonicalize_or_keep(&root))
+            {
+                return Err(
+                    "missing workspace membership for managed cwd; dispatch with join".into(),
+                );
+            }
+            Ok(None)
+        }
     }
-}
-
-/// The Demi workspace whose directory (`workspaces/<repo slug>/<id>`)
-/// contains `cwd`, canonical aliases included.
-fn containing_workspace(d: &Daemon, cwd: &Path) -> Result<Option<WorkspaceRecord>> {
-    let root = d.cfg.paths.workspaces();
-    let (cwd, root) = (canonicalize_or_keep(cwd), canonicalize_or_keep(&root));
-    let Some(id) = cwd
-        .strip_prefix(&root)
-        .ok()
-        .and_then(|rest| rest.components().nth(1))
-        .and_then(|c| c.as_os_str().to_str())
-    else {
-        return Ok(None);
-    };
-    Ok(d.reg
-        .workspace(&WorkspaceId(id.to_owned()))?
-        .filter(|ws| cwd.starts_with(canonicalize_or_keep(&ws.path))))
 }
 
 /// The nearest ancestor of `cwd` (canonical) holding a `.jj` directory.

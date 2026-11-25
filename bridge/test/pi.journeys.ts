@@ -49,6 +49,18 @@ test("Pi 1.6 SDK loads the installed v7 bridge and exercises real tool mappings"
     assert.deepEqual(spawn.mcp, { kind: "names", names: ["github", "linear"] });
     assert.deepEqual(spawn.env, { PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" });
 
+    const placements = () => h.peer.calls.filter((item) => item.method === "agents.spawn").map((item) => item.params.workspace);
+    for (const workspace of ["shared", "isolated", "join:managed-ws"]) {
+      await call("dispatch", { task: "exercise fixed placement", workspace, cwd: "/tmp" });
+    }
+    assert.deepEqual(placements().slice(1), [
+      { kind: "shared" }, { kind: "isolated" }, { kind: "join", workspace_id: "managed-ws" },
+    ]);
+    const beforeInvalidPlacement = placements().length;
+    await call("dispatch", { task: "refuse an ambiguous placement", workspace: "shared", base: "main" });
+    assert.equal(ended.filter((event) => event.name === "dispatch").at(-1)?.isError, true);
+    assert.equal(placements().length, beforeInvalidPlacement, "no fallback spawn for rejected placement");
+
     await call("result", { agent_id: "worker-1", full: true });
     assert.deepEqual(h.peer.calls.find((item) => item.method === "agents.result")?.params, { id: "worker-1", full: true });
     assert.match(result("result")?.content?.[0]?.text ?? "", /No settled result yet\./);

@@ -27,7 +27,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     name: "dispatch",
     label: "Dispatch",
     description:
-      "Start a Demi worker and return its compact row. Use an explicit cwd for the repository to work in. Workspace is shared, isolated, or join:<workspace_id>. For an isolated workspace, base selects its starting revision; base implies isolated when workspace is omitted.",
+      "Start a Demi worker with immutable placement. Use an explicit repository cwd. Choose shared to work in your managed workspace, isolated for a new linked workspace, or join:<workspace_id> to join a workspace in your permitted project scope. For isolated dispatch, base is pinned to one JJ commit; supplying base alone implies isolated. Cross-repository work from a managed workspace requires isolated. Never provision a fallback checkout.",
     promptSnippet: "Start a worker through Demi; it appears in the agent tree.",
     parameters: TypeBox.Object({
       task: TypeBox.String({ description: "The worker's task" }),
@@ -301,13 +301,58 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient): void 
     },
   });
 
+  pi.registerTool({
+    name: "publish_feature_handoff",
+    label: "Publish feature handoff",
+    description:
+      "Publish a managed project-lead review round after all descendant work is folded and reaped. First call with title (no feature_id) to create the managed review and return its feature ID; later calls use that feature_id and the current expected_round. Supply the full pinned base and tip commit IDs plus a concise summary. Demi verifies this exact lead workspace, snapshots that verified workspace before resolving its current tip, then checks the pinned base, exact tip, linear conflict-free ancestry, and no remaining descendant workspaces. If snapshotting advances @, retry with the returned current tip. The owner reviews and approves the resulting round; this does not land or merge anything.",
+    promptSnippet: "Publish a pinned, registry-verified project-lead handoff for owner review.",
+    parameters: TypeBox.Object({
+      title: TypeBox.Optional(TypeBox.String({ description: "Feature title for the first handoff only" })),
+      feature_id: TypeBox.Optional(TypeBox.String({ description: "Exact feature ID returned by the first handoff; omit when creating" })),
+      expected_round: TypeBox.Optional(TypeBox.Union([
+        TypeBox.Integer({ minimum: 1 }),
+        TypeBox.Null(),
+      ], { description: "Current round number for republish, or null for the first round" })),
+      base: TypeBox.String({ description: "Full 40-hex pinned lead-workspace base commit" }),
+      tip: TypeBox.String({ description: "Full 40-hex current lead-workspace tip commit" }),
+      summary: TypeBox.String({ description: "Short description of this round" }),
+    }),
+    async execute(_toolCallId, params, signal) {
+      if ((params.title === undefined) === (params.feature_id === undefined)) {
+        throw new Error("supply title for the first handoff or feature_id for a managed republish, but not both");
+      }
+      if (params.feature_id !== undefined && !Number.isInteger(params.expected_round)) {
+        throw new Error("expected_round is required for a managed republish");
+      }
+      if (
+        params.title !== undefined &&
+        params.expected_round !== undefined &&
+        params.expected_round !== null
+      ) {
+        throw new Error("expected_round must be null or omitted for the first handoff");
+      }
+      const result = await client.callWith(method.REVIEW_LEAD_PUBLISH, {
+        title: params.title,
+        featureId: params.feature_id,
+        expectedRound: params.expected_round,
+        base: params.base,
+        tip: params.tip,
+        summary: params.summary,
+      }, { signal });
+      const { round, managed } = result;
+      const text = `Managed handoff published: feature ${result.featureId} · round ${round.round} (${round.base} → ${round.tip}) · lead ${managed.leadName} · workspace ${managed.workspaceName}. Owner review: demi review get ${result.featureId}.`;
+      return { content: [{ type: "text", text }], details: result };
+    },
+  });
+
   registerBoardTools(pi, client);
 
   pi.registerTool({
     name: "remove",
     label: "Remove",
     description:
-      "Remove a stopped, parked, exited or failed Demi agent from the tree and delete its Demi logs; stop it first, and remove its children first (refused while it has any). The director can remove any worker, other agents only their own descendants. Its workspace is kept by default; forget_workspace also forgets it and deletes its Demi-created directory (refused while any other agent uses it, parked ones included). Only forget a workspace whose changes are integrated or that the owner said to discard.",
+      "Remove a settled agent from your subtree and delete its Demi logs. Stop it and remove its children first. Keep shared workspace membership separate from ownership: remove a joiner without forget_workspace; after folding the work of an independent descendant, remove its creator with forget_workspace to also delete the unused Demi workspace.",
     promptSnippet: "Remove a stopped Demi agent, optionally forgetting its workspace.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -417,6 +462,7 @@ export function formatAgentRow(row: AgentRow): string {
   if (usage?.costUsd != null) fields.push(`$${usage.costUsd.toFixed(2)}`);
   if (row.jjWorkspace) fields.push(`jj ${row.jjWorkspace}@ in ${row.cwd}`);
   else if (row.workspaceId) fields.push(`ws ${row.workspaceId}`);
+  if (row.workspaceBase && row.workspaceCreator === row.id) fields.push(`base ${row.workspaceBase}`);
   if (row.workspaceStale) fields.push("stale");
   if (row.diffstat && row.diffstat.files > 0) {
     fields.push(`Δ ${row.diffstat.files} +${row.diffstat.added}/-${row.diffstat.removed}`);

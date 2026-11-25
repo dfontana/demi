@@ -163,6 +163,85 @@ fn staged_batch(w: &World, seed: &str, held: &[String]) {
 }
 
 #[test]
+fn send_after_cancelling_queued_isolated_dispatch_provisions_the_original_pin() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    let repo = w.init_repo("queue-pin", "base.txt", "pinned\n", true);
+    let initial_pin = w.jj(
+        &repo,
+        &["log", "--no-graph", "-r", "main", "-T", "commit_id"],
+    );
+    w.start();
+    let mut c = w.client();
+    let task = held_case(&w, "worker", "hold slot before pinned admission", &[]);
+    let holder = c.spawn(&w.path("work"), &task);
+    c.working(&holder);
+    let queued = c.id(
+        "agents.spawn",
+        json!({
+            "role":"worker", "cwd":repo, "task":"original isolated task",
+            "workspace":{"kind":"isolated", "base":"main"}
+        }),
+    );
+    let row = c.row(&queued);
+    assert_eq!(row["lifecycle"]["state"], "queued");
+    let planned_path = PathBuf::from(row["cwd"].as_str().unwrap());
+    assert!(!planned_path.exists());
+    assert_eq!(
+        c.ok(
+            "agents.send",
+            json!({"id":queued,"text":"held before park"})
+        ),
+        "queued"
+    );
+    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    assert_eq!(c.row(&queued)["lifecycle"]["state"], "parked");
+    assert!(!planned_path.exists());
+
+    // The symbolic input moved while this worker had only a durable plan.
+    // Explicit send must provision the original plan, not fall back or re-pin.
+    fs::write(
+        repo.join("owner-advanced.txt"),
+        "not in the pinned workspace",
+    )
+    .unwrap();
+    w.jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
+    assert_ne!(
+        w.jj(
+            &repo,
+            &["log", "--no-graph", "-r", "main", "-T", "commit_id"]
+        ),
+        initial_pin
+    );
+    staged_batch(
+        &w,
+        "original isolated task",
+        &["held before park".into(), "send after park".into()],
+    );
+    c.ok("agents.stop", json!({"id":holder,"mode":"park"}));
+    c.ok("agents.send", json!({"id":queued,"text":"send after park"}));
+    c.idle(&queued);
+    assert!(planned_path.is_dir());
+    assert!(!planned_path.join("owner-advanced.txt").exists());
+    assert_eq!(
+        w.jj(
+            &planned_path,
+            &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]
+        ),
+        initial_pin
+    );
+    assert!(wait_for(WAIT, || c.user_texts(&queued).len() >= 3));
+    assert_eq!(
+        c.user_texts(&queued),
+        [
+            "original isolated task",
+            "held before park",
+            "send after park"
+        ]
+    );
+}
+
+#[test]
 fn accepted_capacity_sends_cross_the_bounded_pipe_and_keep_live_send_order() {
     let mut w = World::new();
     w.limits(1, 1);
@@ -355,6 +434,7 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
     );
     c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
     c.idle(&target);
+    assert!(wait_for(WAIT, || c.user_texts(&target).len() == 3));
     let entries = c.transcript(&target)["entries"].clone();
     let users: Vec<_> = entries
         .as_array()

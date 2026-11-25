@@ -257,24 +257,61 @@ impl Daemon {
                 children.join(", ")
             ));
         }
-        let ws = match &rec.workspace_id {
+        let mut ws = match &rec.workspace_id {
             Some(ws_id) => self.reg.workspace(ws_id)?,
             None => None,
         };
-        // Creation failed before the directory existed: nothing to forget,
-        // and nothing to tell the owner to clean up.
+        // An interrupted/failed create with no directory has no external
+        // workspace to forget. Mark its durable intent forgotten before removing the agent
+        // so it cannot remain as an orphaned failed project artifact.
         let never_created = ws.as_ref().is_some_and(|w| {
-            w.state == WorkspaceState::Failed
-                && std::fs::symlink_metadata(&w.path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            matches!(w.state, WorkspaceState::Creating | WorkspaceState::Failed)
+                && std::fs::symlink_metadata(&w.path).is_err_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                })
         });
-        let ws = ws.filter(|_| !never_created);
+        if never_created && let Some(workspace) = ws.take() {
+            self.reg.forget_workspace(&workspace.id)?;
+        }
         let mut forgot = Forgot::default();
         let forget = workspace != RemoveWorkspace::Keep;
         if forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
             let delete_dir = workspace == RemoveWorkspace::Forget;
-            forgot = self.forget_workspace(ws, delete_dir, Some(id)).await?;
+            if matches!(ws.state, WorkspaceState::Creating | WorkspaceState::Failed) {
+                // Reuse the repository serialization and user check from the
+                // ordinary forget path before touching an interrupted create.
+                let _repo_lock = self.repo_lock(&ws.repo_root).await;
+                let users = self.workspace_users(ws, Some(id), true)?;
+                if !users.is_empty() {
+                    return Err(format!(
+                        "workspace is still used by agent(s): {}",
+                        users.join(", ")
+                    ));
+                }
+                // A failed create is not owned merely because its path is
+                // under the managed root. Cleanup only if jj still proves the
+                // exact registered name, path, and store from the intent.
+                let plan = crate::workspace::Plan {
+                    repo: ws.repo_root.clone(),
+                    path: ws.path.clone(),
+                    name: ws.jj_name.clone(),
+                    base: ws.base.clone(),
+                };
+                let (jj, root) = (self.cfg.jj.clone(), self.cfg.paths.workspaces());
+                forgot.kept_edits = tokio::task::spawn_blocking(move || {
+                    jj.forget_failed_create(&root, &plan, delete_dir)
+                })
+                .await
+                .map_err(ctx("failed workspace cleanup task"))?
+                .map_err(|e| e.to_string())?;
+                self.reg.forget_workspace(&ws.id)?;
+            } else {
+                forgot = self.forget_workspace(ws, delete_dir, Some(id)).await?;
+            }
             if let Some(warning) = &forgot.cache_warning {
                 // Removing the agent now would orphan the cache. Keep the
                 // row so the same removal can finish once the cause is fixed;
@@ -315,8 +352,10 @@ impl Daemon {
     /// that agent could still be resumed there; a workspace-wide forget is
     /// the owner's explicit choice to strand them. `Jj::forget` snapshots
     /// first and deletes only a Demi-owned directory under the workspaces
-    /// root; a forgotten workspace's leftover directory may still be deleted.
-    /// Deleting the directory also deletes the workspace's cache directory
+    /// root during the verified forget. An existing directory kept by an
+    /// earlier forget is handed to the owner; later retries may remove only
+    /// its cache once the directory is absent. Deleting the directory also deletes
+    /// the workspace's cache directory
     /// (`cache/ws/<id>`); without `delete_dir` both are kept.
     pub async fn forget_workspace(
         &self,
@@ -379,8 +418,9 @@ impl Daemon {
         })
     }
 
-    /// Agents that run in the workspace now or after a restart: members by
-    /// id, or by cwd (canonical aliases too). Unless `include_dormant`,
+    /// Agents that may use the workspace now or after a restart: members by
+    /// id, or by cwd (canonical aliases too). This is a destructive-use check,
+    /// not permission to act for the workspace creator. Unless `include_dormant`,
     /// parked and ended agents don't count while no writer veto or attach
     /// lease remains; a later resume fails because the workspace is gone.
     pub(crate) fn workspace_users(
@@ -420,6 +460,13 @@ impl Daemon {
         rec: &AgentRecord,
     ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
         let Some(workspace) = crate::cache::launch_workspace(self, rec)? else {
+            match std::fs::canonicalize(&rec.cwd) {
+                Ok(cwd) => self.reject_cwd_only_membership(&cwd)?,
+                // A missing unmanaged cwd still has a failed launch attempt
+                // recorded by the guard. It is never substituted with another cwd.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("canonical launch cwd: {error}")),
+            }
             return Ok(None);
         };
         let guard = self.repo_lock(&workspace.repo_root).await;
@@ -430,6 +477,25 @@ impl Daemon {
         if !current.state.is_active() {
             return Err(format!("agent workspace is {}", current.state));
         }
+        let plan = crate::workspace::Plan {
+            repo: current.repo_root.clone(),
+            path: current.path.clone(),
+            name: current.jj_name.clone(),
+            base: current
+                .base_commit
+                .clone()
+                .unwrap_or_else(|| current.base.clone()),
+        };
+        crate::workspace::validate_owned_path(&self.cfg.paths.workspaces(), &plan, current.owned)
+            .map_err(|e| format!("agent workspace path: {e}"))?;
+        let (jj, cwd) = (self.cfg.jj.clone(), rec.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            jj.verify_workspace(&plan)?;
+            jj.verify_workspace_cwd(&cwd, &plan)
+        })
+        .await
+        .map_err(ctx("workspace verification task"))?
+        .map_err(|e| format!("agent workspace verification: {e}"))?;
         Ok(Some(guard))
     }
 
@@ -600,37 +666,355 @@ impl Daemon {
             .await
     }
 
-    /// `cwd`'s place in workspace `ws` when `cwd` lies in `ws` or in another
-    /// workspace of the same jj repository: the same relative path under
-    /// `ws.path`, or `ws.path` itself when that subdirectory does not exist
-    /// there. `None` for a cwd in another repository or in none.
-    async fn same_repo_place(&self, cwd: &Path, ws: &WorkspaceRecord) -> Option<PathBuf> {
-        if crate::util::relative_within(cwd, &ws.path).is_some() {
-            return Some(cwd.to_owned());
-        }
-        let (jj, cwd, ws_path, ws_repo) = (
-            self.cfg.jj.clone(),
-            cwd.to_owned(),
-            ws.path.clone(),
-            ws.repo_root.clone(),
-        );
+    /// Resolve the exact jj workspace root and owning store for a path. A
+    /// non-jj directory is `None`; malformed or inaccessible jj metadata is
+    /// an error rather than a different-cwd fallback.
+    async fn jj_location(&self, cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+        let (jj, cwd) = (self.cfg.jj.clone(), cwd.to_owned());
         tokio::task::spawn_blocking(move || {
-            let mine = jj.canonical_repo_root(&cwd).ok()?;
-            let theirs = jj
-                .canonical_repo_root(&ws_path)
-                .or_else(|_| jj.canonical_repo_root(&ws_repo))
-                .ok()?;
-            if mine != theirs {
-                return None;
-            }
-            let root = jj.repo_root(&cwd).ok()?;
-            let mapped = crate::util::relative_within(&cwd, &root)
-                .map_or_else(|| ws_path.clone(), |rel| ws_path.join(rel));
-            Some(if mapped.is_dir() { mapped } else { ws_path })
+            let cwd = std::fs::canonicalize(&cwd).map_err(ctx("canonical cwd"))?;
+            let root = match jj.repo_root(&cwd) {
+                Ok(root) => std::fs::canonicalize(root).map_err(ctx("canonical jj workspace"))?,
+                Err(crate::workspace::Error::NotJj(_)) => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
+            let store = jj
+                .canonical_repo_root(&root)
+                .map_err(|error| format!("jj store: {error}"))?;
+            Ok(Some((root, store)))
         })
         .await
-        .ok()
-        .flatten()
+        .map_err(ctx("jj location task"))?
+    }
+
+    /// Map a requested cwd into an explicitly selected or caller-owned
+    /// workspace. The selected workspace is the authority; the cwd only
+    /// chooses a corresponding subdirectory within the same store.
+    async fn map_cwd_into_workspace(
+        &self,
+        cwd: &Path,
+        workspace: &WorkspaceRecord,
+    ) -> Result<PathBuf> {
+        let (jj, cwd, ws_path, expected_store) = (
+            self.cfg.jj.clone(),
+            cwd.to_owned(),
+            workspace.path.clone(),
+            workspace.repo_root.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let cwd = std::fs::canonicalize(&cwd).map_err(ctx("canonical cwd"))?;
+            let source_root = std::fs::canonicalize(jj.repo_root(&cwd).map_err(|e| e.to_string())?)
+                .map_err(ctx("canonical jj workspace"))?;
+            let source_store = jj
+                .canonical_repo_root(&source_root)
+                .map_err(|e| format!("jj store: {e}"))?;
+            let expected_store = std::fs::canonicalize(&expected_store)
+                .unwrap_or_else(|_| expected_store.clone());
+            if source_store != expected_store {
+                return Err(format!(
+                    "cwd {} belongs to another repository; a worker in a managed workspace must explicitly isolate cross-repo work",
+                    cwd.display()
+                ));
+            }
+            let target_root = std::fs::canonicalize(&ws_path).map_err(ctx("workspace path"))?;
+            let relative = cwd.strip_prefix(&source_root).map_err(|_| {
+                format!("cwd {} is not inside its jj workspace", cwd.display())
+            })?;
+            let candidate = target_root.join(relative);
+            match std::fs::symlink_metadata(&candidate) {
+                Err(error) => Err(format!("mapped cwd {}: {error}", candidate.display())),
+                Ok(metadata) if !metadata.is_dir() => Err(format!(
+                    "mapped cwd {} is not a directory",
+                    candidate.display()
+                )),
+                Ok(_) => {
+                    let mapped = std::fs::canonicalize(&candidate).map_err(ctx("mapped cwd"))?;
+                    if !mapped.starts_with(&target_root) {
+                        return Err(format!(
+                            "mapped cwd {} escapes managed workspace {}",
+                            mapped.display(),
+                            target_root.display()
+                        ));
+                    }
+                    Ok(mapped)
+                }
+            }
+        })
+        .await
+        .map_err(ctx("workspace cwd mapping"))?
+    }
+
+    /// Detect an alias that lexically names a directory inside a tracked
+    /// workspace but resolves outside it. Such a path must not turn into an
+    /// unmanaged checkout through a symlink.
+    fn reject_workspace_symlink_escape(&self, requested: &Path, canonical: &Path) -> Result<()> {
+        for workspace in self.reg.workspaces()? {
+            if !requested.starts_with(&workspace.path) {
+                continue;
+            }
+            let root =
+                std::fs::canonicalize(&workspace.path).map_err(ctx("managed workspace path"))?;
+            if !canonical.starts_with(&root) {
+                return Err(format!(
+                    "cwd {} resolves outside managed workspace {}; refusing the symlink escape",
+                    requested.display(),
+                    workspace.path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cwd is not authority to join a workspace. Refuse a standalone shared
+    /// launch whose path is already inside a managed workspace; callers must
+    /// explicitly select a permitted join or use their own managed workspace.
+    fn reject_cwd_only_membership(&self, cwd: &Path) -> Result<()> {
+        for workspace in self.reg.workspaces()? {
+            if std::fs::canonicalize(&workspace.path).is_ok_and(|root| cwd.starts_with(root)) {
+                return Err(format!(
+                    "cwd {} is inside managed workspace {}; select workspace=join explicitly or dispatch from its project lineage",
+                    cwd.display(),
+                    workspace.path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn can_join_workspace(&self, caller: Option<&AgentRecord>, ws: &WorkspaceRecord) -> Result<()> {
+        let Some(caller) = caller.filter(|caller| caller.role != Role::Director) else {
+            return Ok(());
+        };
+        let (Some(creator), Some(target_lead)) = (&ws.creator_id, &ws.project_lead_id) else {
+            return Err(format!(
+                "workspace {} has no recorded project lineage; only the owner or director may join it",
+                ws.id
+            ));
+        };
+        let caller_lead = match &caller.workspace_id {
+            Some(id) => self
+                .reg
+                .workspace(id)?
+                .ok_or_else(|| format!("unknown caller workspace {id}"))
+                .map(|workspace| workspace.project_lead_id.or(workspace.creator_id))?,
+            None => None,
+        };
+        if caller_lead.as_ref() != Some(target_lead) {
+            return Err(format!(
+                "workspace {} is outside agent {}'s project",
+                ws.id, caller.name
+            ));
+        }
+        if !self.reg.has_ancestor(Some(creator.clone()), &caller.id)? {
+            return Err(format!(
+                "workspace {} is outside agent {}'s project subtree",
+                ws.id, caller.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Caller holds the repository lock. Verify a registered source before a
+    /// pin or workspace add can snapshot it. A managed path with no matching
+    /// registration is not an external source fallback.
+    pub(crate) async fn verify_creation_source(&self, source: &Path) -> Result<()> {
+        if let Some(ws) = self
+            .reg
+            .workspaces()?
+            .into_iter()
+            .find(|w| w.path == source)
+        {
+            if !ws.state.is_active() || !ws.owned {
+                return Err(format!(
+                    "source workspace {} is not active and owned",
+                    ws.id
+                ));
+            }
+            let plan = crate::workspace::Plan {
+                repo: ws.repo_root,
+                path: ws.path,
+                name: ws.jj_name,
+                base: ws.base,
+            };
+            crate::workspace::validate_owned_path(&self.cfg.paths.workspaces(), &plan, ws.owned)
+                .map_err(|e| format!("source workspace path: {e}"))?;
+            let jj = self.cfg.jj.clone();
+            return tokio::task::spawn_blocking(move || jj.verify_workspace(&plan))
+                .await
+                .map_err(ctx("source workspace verification task"))?
+                .map_err(|e| format!("source workspace verification: {e}"));
+        }
+        let actual = std::fs::canonicalize(source).map_err(ctx("source workspace path"))?;
+        let managed_root = crate::util::canonicalize_or_keep(&self.cfg.paths.workspaces());
+        if actual != source || actual.starts_with(managed_root) {
+            return Err(format!(
+                "source workspace {} no longer matches its dispatch path",
+                source.display()
+            ));
+        }
+        Ok(())
+    }
+
+    async fn plan_isolated_workspace(
+        &self,
+        rec: &mut AgentRecord,
+        parent_workspace: Option<&WorkspaceRecord>,
+        requested_base: Option<&str>,
+    ) -> Result<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)> {
+        let (cwd_root, cwd_store) = self
+            .jj_location(&rec.spec.cwd)
+            .await?
+            .ok_or_else(|| format!("cwd {} is not in a jj repository", rec.spec.cwd.display()))?;
+        let project_lead_id = match parent_workspace {
+            Some(parent) => parent.project_lead_id.clone().ok_or_else(|| {
+                format!(
+                    "workspace {} has no recorded project lead; cannot create a managed descendant",
+                    parent.id
+                )
+            })?,
+            None => rec.id.clone(),
+        };
+        let parent_in_store = parent_workspace.filter(|parent| parent.repo_root == cwd_store);
+        if parent_in_store.is_none() && rec.spec.origin == Some(Origin::Agent) {
+            self.reject_cwd_only_membership(&rec.spec.cwd)?;
+        }
+        let source_root = parent_in_store.map_or(cwd_root, |parent| parent.path.clone());
+        let repo_lock = self.repo_lock(&cwd_store).await;
+        self.verify_creation_source(&source_root).await?;
+        let Some((verified_source_root, source_store)) = self.jj_location(&source_root).await?
+        else {
+            return Err(format!(
+                "source workspace {} is not in a jj repository",
+                source_root.display()
+            ));
+        };
+        if verified_source_root
+            != std::fs::canonicalize(&source_root).map_err(ctx("canonical source workspace"))?
+            || source_store != cwd_store
+        {
+            return Err(format!(
+                "source workspace {} no longer matches requested jj store {}",
+                source_root.display(),
+                cwd_store.display()
+            ));
+        }
+        let base_request = requested_base.unwrap_or(if parent_in_store.is_some() {
+            "@"
+        } else {
+            crate::workspace::DEFAULT_BASE
+        });
+        let repo_root = cwd_store;
+        let (jj, source_for_pin, base_for_pin) = (
+            self.cfg.jj.clone(),
+            source_root.clone(),
+            base_request.to_owned(),
+        );
+        let base_commit = tokio::task::spawn_blocking(move || {
+            jj.pin_base(&source_for_pin, &base_for_pin)
+                .map_err(|e| format!("workspace base: {e}"))
+        })
+        .await
+        .map_err(ctx("workspace base task"))??;
+        let names_repo = repo_root.clone();
+        let jj = self.cfg.jj.clone();
+        let mut names = tokio::task::spawn_blocking(move || jj.workspace_names(&names_repo))
+            .await
+            .map_err(ctx("workspace name task"))?
+            .map_err(|e| format!("workspace names: {e}"))?;
+        names.extend(self.reg.workspace_jj_names()?);
+        let id = WorkspaceId(rec.id.0.to_ascii_lowercase());
+        let jj_name = crate::workspace::jj_name(&rec.name, &rec.id.0, &names);
+        let plan = crate::workspace::plan(
+            &self.cfg.paths.workspaces(),
+            &repo_root,
+            &id.0,
+            jj_name,
+            Some(base_request),
+        );
+        crate::workspace::validate_create_path(&self.cfg.paths.workspaces(), &plan)
+            .map_err(|e| format!("workspace path: {e}"))?;
+        let workspace = WorkspaceRecord {
+            id: id.clone(),
+            repo_root,
+            path: plan.path.clone(),
+            jj_name: plan.name.clone(),
+            base: base_request.to_owned(),
+            base_commit: Some(base_commit),
+            colocated: None,
+            source_root: Some(source_root),
+            creator_id: Some(rec.id.clone()),
+            project_lead_id: Some(project_lead_id),
+            owned: false,
+            state: WorkspaceState::Creating,
+        };
+        // Persist exact membership and launch cwd before the admission row is
+        // written. The registry transaction below inserts both records.
+        rec.workspace_id = Some(id);
+        rec.cwd = plan.path.clone();
+        Ok((workspace, repo_lock))
+    }
+
+    async fn resolve_placement(
+        &self,
+        rec: &mut AgentRecord,
+        caller: Option<&AgentRecord>,
+    ) -> Result<(
+        Option<WorkspaceRecord>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    )> {
+        let parent_workspace = if let Some(caller) = caller
+            && caller.role != Role::Director
+            && let Some(id) = &caller.workspace_id
+        {
+            let workspace = self
+                .reg
+                .workspace(id)?
+                .ok_or_else(|| format!("unknown caller workspace {id}"))?;
+            if !workspace.state.is_active() {
+                return Err(format!("caller workspace is {}", workspace.state));
+            }
+            Some(workspace)
+        } else {
+            None
+        };
+        match rec.spec.workspace.clone() {
+            Some(WorkspaceReq::Isolated { base }) => {
+                let (workspace, repo_lock) = self
+                    .plan_isolated_workspace(rec, parent_workspace.as_ref(), base.as_deref())
+                    .await?;
+                Ok((Some(workspace), Some(repo_lock)))
+            }
+            Some(WorkspaceReq::Shared) => {
+                if let Some(workspace) = parent_workspace.as_ref() {
+                    rec.cwd = self
+                        .map_cwd_into_workspace(&rec.spec.cwd, workspace)
+                        .await?;
+                    rec.workspace_id = Some(workspace.id.clone());
+                } else {
+                    self.reject_cwd_only_membership(&rec.cwd)?;
+                }
+                Ok((None, None))
+            }
+            Some(WorkspaceReq::Join { workspace_id }) => {
+                let workspace = self
+                    .reg
+                    .workspace(&workspace_id)?
+                    .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
+                if !workspace.state.is_active() {
+                    return Err(format!("workspace is {}", workspace.state));
+                }
+                self.can_join_workspace(caller, &workspace)?;
+                rec.cwd = self
+                    .map_cwd_into_workspace(&rec.spec.cwd, &workspace)
+                    .await?;
+                rec.workspace_id = Some(workspace_id);
+                Ok((None, None))
+            }
+            None => {
+                self.reject_cwd_only_membership(&rec.cwd)?;
+                Ok((None, None))
+            }
+        }
     }
 
     /// Writes the agent row, then hands off to its actor, which prepares the
@@ -682,30 +1066,18 @@ impl Daemon {
         spec.parent_id = caller_id.cloned();
         spec.origin = Some(origin);
 
-        // Stored as written but without `.`/`..` noise (`…/sub/../..`).
-        spec.cwd = crate::util::lexical_normalize(&spec.cwd);
-        // A worker's child joins the parent's workspace when its cwd is in
-        // the same jj repository (any of its workspaces, the main checkout
-        // included): the cwd's place inside its own workspace maps onto the
-        // parent's. A cwd in another repository, or in none, takes the
-        // ordinary default instead of silently running in the parent's.
-        if spec.workspace.is_none()
-            && let Some(p) = parent.as_ref().filter(|p| p.role != Role::Director)
-            && let Some(ws_id) = &p.workspace_id
-            && let Some(ws) = self.reg.workspace(ws_id)?
-        {
-            match self.same_repo_place(&spec.cwd, &ws).await {
-                Some(cwd) => spec.cwd = cwd,
-                None => {
-                    spec.workspace = Some(
-                        self.cfg
-                            .defaults
-                            .workspace
-                            .map_or(WorkspaceReq::Shared, |w| workspace_request(w, None)),
-                    );
-                }
-            }
+        // Canonicalize before placement. Keep the normalized spelling only to
+        // detect a symlink that lexically appears inside a managed workspace
+        // but resolves outside it.
+        let requested_cwd = crate::util::lexical_normalize(&spec.cwd);
+        if !requested_cwd.is_absolute() || !requested_cwd.is_dir() {
+            return Err(format!(
+                "cwd {} is not an absolute directory",
+                requested_cwd.display()
+            ));
         }
+        spec.cwd = std::fs::canonicalize(&requested_cwd).map_err(ctx("canonical cwd"))?;
+        self.reject_workspace_symlink_escape(&requested_cwd, &spec.cwd)?;
         resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref() {
             self.cfg.harness.validate_thinking(thinking)?;
@@ -717,12 +1089,6 @@ impl Daemon {
         let harness = self.cfg.harness.id();
         if let Some(h) = spec.harness.as_ref().filter(|h| **h != harness) {
             return Err(format!("harness {h:?} is not supported yet"));
-        }
-        if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
-            return Err(format!(
-                "cwd {} is not an absolute directory",
-                spec.cwd.display()
-            ));
         }
         let depth = if spec.role == Role::Director {
             0
@@ -769,9 +1135,16 @@ impl Daemon {
             spec: spec.clone(),
             created_at: now(),
         };
-        let repo = self.writer_repo(&rec).await?;
+        let (planned_workspace, _placement_repo_lock) =
+            self.resolve_placement(&mut rec, parent.as_ref()).await?;
+        // Isolated placement pins its canonical writer store at dispatch time,
+        // before any queue decision. Other modes use their selected workspace
+        // (if any); shared unmanaged work does not consume a writer slot.
+        let repo = match planned_workspace.as_ref() {
+            Some(workspace) => Some(workspace.repo_root.clone()),
+            None => self.writer_repo(&rec).await?,
+        };
         let intent = LaunchIntent {
-            prepare: true,
             prompt: spec.task.map(|text| Prompt {
                 text,
                 mode: demi_protocol::daemon::SendMode::Auto,
@@ -798,10 +1171,11 @@ impl Daemon {
                 (!admitted).then_some(&intent),
             )?;
         } else {
-            self.reg.insert_scheduled_agent(
+            self.reg.insert_scheduled_agent_with_workspace(
                 &rec,
                 repo.as_deref(),
                 (!admitted).then_some(&intent),
+                planned_workspace.as_ref(),
             )?;
         }
         if admitted {
@@ -985,18 +1359,14 @@ fn resolve_launch_fields(
     }
     if spec.workspace.is_none() {
         spec.workspace = match parent {
-            // A worker's child shares its parent's workspace: it joins the
-            // parent's workspace, or runs shared when the parent has none
-            // (owner). An explicit dispatch still chooses.
-            Some(record) if record.role != Role::Director => Some(workspace_request(
-                crate::config::DefaultWorkspace::Inherit,
-                Some(record),
-            )),
+            // A worker's default child shares the caller's exact managed
+            // workspace when one exists. `Shared` is placement, not an
+            // implicit join by the child's cwd; explicit `Join` has separate
+            // project-subtree authorization below.
+            Some(record) if record.role != Role::Director => Some(WorkspaceReq::Shared),
             // The director's shared data directory is not a workspace to
             // inherit: its children (and the owner's) take the config default.
-            _ => config
-                .workspace
-                .map(|workspace| workspace_request(workspace, parent)),
+            _ => config.workspace.map(workspace_request),
         };
     }
     if spec.mcp.is_none() {
@@ -1007,19 +1377,11 @@ fn resolve_launch_fields(
     }
 }
 
-fn workspace_request(
-    workspace: crate::config::DefaultWorkspace,
-    parent: Option<&AgentRecord>,
-) -> WorkspaceReq {
+fn workspace_request(workspace: crate::config::DefaultWorkspace) -> WorkspaceReq {
     use crate::config::DefaultWorkspace;
     match workspace {
         DefaultWorkspace::Isolated => WorkspaceReq::Isolated { base: None },
-        DefaultWorkspace::Shared => WorkspaceReq::Shared,
-        DefaultWorkspace::Inherit => parent
-            .and_then(|record| record.workspace_id.clone())
-            .map_or(WorkspaceReq::Shared, |workspace_id| WorkspaceReq::Join {
-                workspace_id,
-            }),
+        DefaultWorkspace::Shared | DefaultWorkspace::Inherit => WorkspaceReq::Shared,
     }
 }
 
@@ -1396,10 +1758,8 @@ mod tests {
         resolve_launch_fields(&mut from_worker, Some(&worker_parent), &config);
         assert_eq!(
             from_worker.workspace,
-            Some(WorkspaceReq::Join {
-                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
-            }),
-            "a worker's child joins its parent's workspace, over config"
+            Some(WorkspaceReq::Shared),
+            "a worker's default child shares its caller-owned workspace"
         );
 
         let isolated_default = Defaults {
@@ -1414,7 +1774,8 @@ mod tests {
             Some(WorkspaceReq::Isolated { base: None })
         );
 
-        // A configured `inherit` joins the dispatching agent's workspace.
+        // Configured `inherit` shares the dispatching agent's managed
+        // workspace; only an explicit Join carries a workspace id.
         let inherit_default = Defaults {
             workspace: Some(DefaultWorkspace::Inherit),
             ..Defaults::default()
@@ -1422,12 +1783,7 @@ mod tests {
         let mut joined: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
         resolve_launch_fields(&mut joined, Some(&parent), &inherit_default);
-        assert_eq!(
-            joined.workspace,
-            Some(WorkspaceReq::Join {
-                workspace_id: demi_protocol::ids::WorkspaceId("parent-ws".into())
-            })
-        );
+        assert_eq!(joined.workspace, Some(WorkspaceReq::Shared));
 
         let mut configured: SpawnSpec =
             serde_json::from_value(json!({"role":"worker", "cwd":"/repo"})).unwrap();
@@ -1474,14 +1830,12 @@ mod tests {
         };
         let plain = json!({"role":"worker", "cwd":"/repo"});
 
-        // An isolated worker's default child joins its workspace, whatever
+        // An isolated worker's default child shares its workspace, whatever
         // the parent's dispatch base or the configured default.
         for config in [&Defaults::default(), &isolated_default] {
             assert_eq!(
                 child(&parent, plain.clone(), config),
-                Some(WorkspaceReq::Join {
-                    workspace_id: WorkspaceId("parent-ws".into())
-                })
+                Some(WorkspaceReq::Shared)
             );
         }
         // An explicit dispatch still chooses: isolated without a base takes
@@ -1522,7 +1876,8 @@ mod tests {
             child(&shared, plain.clone(), &isolated_default),
             Some(WorkspaceReq::Shared)
         );
-        // A worker that joined another workspace passes that one on.
+        // A worker that explicitly joined a workspace shares its resolved
+        // membership with default children.
         let mut joined = parent.clone();
         joined.spec.workspace = Some(WorkspaceReq::Join {
             workspace_id: WorkspaceId("joined-ws".into()),
@@ -1530,9 +1885,7 @@ mod tests {
         joined.workspace_id = Some(WorkspaceId("joined-ws".into()));
         assert_eq!(
             child(&joined, plain.clone(), &Defaults::default()),
-            Some(WorkspaceReq::Join {
-                workspace_id: WorkspaceId("joined-ws".into())
-            })
+            Some(WorkspaceReq::Shared)
         );
 
         // Director and owner dispatches keep the config default.
@@ -1547,6 +1900,136 @@ mod tests {
         let mut owner: SpawnSpec = serde_json::from_value(plain).unwrap();
         resolve_launch_fields(&mut owner, None, &isolated_default);
         assert_eq!(owner.workspace, Some(WorkspaceReq::Isolated { base: None }));
+    }
+
+    #[test]
+    fn explicit_join_is_limited_to_creator_subtree_and_project_lead() {
+        let (_temp, d) = scratch_daemon();
+        let mut lead = record(AgentId("lead".into()));
+        lead.workspace_id = Some(WorkspaceId("lead-ws".into()));
+        let mut child = record(AgentId("child".into()));
+        child.parent_id = Some(lead.id.clone());
+        child.workspace_id = Some(WorkspaceId("child-ws".into()));
+        let mut sibling = record(AgentId("sibling".into()));
+        sibling.parent_id = Some(lead.id.clone());
+        sibling.workspace_id = Some(WorkspaceId("sibling-ws".into()));
+        let mut outsider = record(AgentId("outsider".into()));
+        outsider.workspace_id = Some(WorkspaceId("other-ws".into()));
+        for agent in [&lead, &child, &sibling, &outsider] {
+            d.reg.insert_agent(agent).unwrap();
+        }
+        let workspace =
+            |id: &str, creator_id: Option<AgentId>, project_lead_id: Option<AgentId>| {
+                WorkspaceRecord {
+                    id: WorkspaceId(id.into()),
+                    repo_root: "/repo".into(),
+                    path: format!("/managed/{id}").into(),
+                    jj_name: format!("demi-{id}"),
+                    base: "trunk()".into(),
+                    base_commit: Some("a".repeat(40)),
+                    colocated: Some(false),
+                    source_root: Some("/repo".into()),
+                    creator_id,
+                    project_lead_id,
+                    owned: true,
+                    state: WorkspaceState::Active,
+                }
+            };
+        let lead_ws = workspace("lead-ws", Some(lead.id.clone()), Some(lead.id.clone()));
+        let child_ws = workspace("child-ws", Some(child.id.clone()), Some(lead.id.clone()));
+        let sibling_ws = workspace(
+            "sibling-ws",
+            Some(sibling.id.clone()),
+            Some(lead.id.clone()),
+        );
+        let other_ws = workspace(
+            "other-ws",
+            Some(outsider.id.clone()),
+            Some(outsider.id.clone()),
+        );
+        for ws in [&lead_ws, &child_ws, &sibling_ws, &other_ws] {
+            d.reg.insert_workspace(ws).unwrap();
+        }
+
+        assert!(d.can_join_workspace(Some(&lead), &child_ws).is_ok());
+        assert!(d.can_join_workspace(Some(&child), &child_ws).is_ok());
+        assert!(d.can_join_workspace(Some(&sibling), &child_ws).is_err());
+        assert!(d.can_join_workspace(Some(&lead), &other_ws).is_err());
+        assert!(d.can_join_workspace(None, &other_ws).is_ok());
+        let mut director = record(AgentId("director".into()));
+        director.role = Role::Director;
+        assert!(d.can_join_workspace(Some(&director), &other_ws).is_ok());
+        assert!(d.can_join_workspace(Some(&lead), &sibling_ws).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_explicit_join_is_refused_without_cwd_fallback() {
+        let (_temp, d) = scratch_daemon();
+        let mut spec: SpawnSpec = serde_json::from_value(serde_json::json!({
+            "role":"worker",
+            "cwd":"/unused"
+        }))
+        .unwrap();
+        spec.workspace = Some(WorkspaceReq::Join {
+            workspace_id: WorkspaceId("missing-workspace".into()),
+        });
+        let mut agent = record(AgentId("joiner".into()));
+        spec.parent_id = None;
+        agent.spec = spec;
+        agent.cwd = "/unused".into();
+        let error = d.resolve_placement(&mut agent, None).await.unwrap_err();
+        assert!(
+            error.contains("unknown workspace missing-workspace"),
+            "{error}"
+        );
+        assert!(agent.workspace_id.is_none());
+        assert_eq!(agent.cwd, PathBuf::from("/unused"));
+    }
+
+    #[test]
+    fn cwd_cannot_grant_workspace_membership_or_escape_through_symlinks() {
+        let (temp, d) = scratch_daemon();
+        let root = temp.path().join("managed");
+        let workspace_path = root.join("project");
+        let external = temp.path().join("outside");
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir(workspace_path.join("inside")).unwrap();
+        std::os::unix::fs::symlink(&external, workspace_path.join("escape")).unwrap();
+        let workspace = WorkspaceRecord {
+            id: WorkspaceId("project".into()),
+            repo_root: "/repo".into(),
+            path: workspace_path.clone(),
+            jj_name: "demi-project".into(),
+            base: "trunk()".into(),
+            base_commit: Some("a".repeat(40)),
+            colocated: Some(false),
+            source_root: Some("/repo".into()),
+            creator_id: Some(AgentId("lead".into())),
+            project_lead_id: Some(AgentId("lead".into())),
+            owned: true,
+            state: WorkspaceState::Active,
+        };
+        d.reg.insert_workspace(&workspace).unwrap();
+        assert!(
+            d.reject_workspace_symlink_escape(
+                &workspace_path.join("escape"),
+                &std::fs::canonicalize(&external).unwrap(),
+            )
+            .unwrap_err()
+            .contains("symlink escape")
+        );
+        assert!(
+            d.reject_cwd_only_membership(
+                &std::fs::canonicalize(workspace_path.join("inside")).unwrap()
+            )
+            .unwrap_err()
+            .contains("select workspace=join")
+        );
+        assert!(
+            d.reject_cwd_only_membership(&std::fs::canonicalize(&external).unwrap())
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1667,6 +2150,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_a_failed_workspace_without_a_directory_clears_its_intent() {
+        let (_temp, d) = scratch_daemon();
+        let mut rec = record(AgentId("NO-WORKSPACE-DIR".into()));
+        let workspace = WorkspaceRecord {
+            id: WorkspaceId("no-workspace-dir".into()),
+            repo_root: d.cfg.paths.data.clone(),
+            path: d.cfg.paths.workspaces().join("repo/no-workspace-dir"),
+            jj_name: "demi-no-workspace-dir".into(),
+            base: "trunk()".into(),
+            base_commit: None,
+            colocated: None,
+            source_root: Some(d.cfg.paths.data.clone()),
+            creator_id: Some(rec.id.clone()),
+            project_lead_id: Some(rec.id.clone()),
+            owned: false,
+            state: WorkspaceState::Failed,
+        };
+        rec.workspace_id = Some(workspace.id.clone());
+        d.reg.insert_agent(&rec).unwrap();
+        d.reg.insert_workspace(&workspace).unwrap();
+        assert!(!workspace.path.exists());
+
+        let result = d.remove(&rec.id, RemoveWorkspace::Keep).await.unwrap();
+
+        assert_eq!(result.workspace_path, None);
+        assert_eq!(result.workspace_id, Some(workspace.id.clone()));
+        assert_eq!(
+            d.reg.workspace(&workspace.id).unwrap().unwrap().state,
+            WorkspaceState::Forgotten
+        );
+        assert!(d.reg.agent(&rec.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_a_stopped_queued_workspace_without_a_directory_clears_its_intent() {
+        let (_temp, d) = scratch_daemon();
+        let mut rec = record(AgentId("QUEUED-NO-WORKSPACE-DIR".into()));
+        let workspace = WorkspaceRecord {
+            id: WorkspaceId("queued-no-workspace-dir".into()),
+            repo_root: d.cfg.paths.data.clone(),
+            path: d
+                .cfg
+                .paths
+                .workspaces()
+                .join("repo/queued-no-workspace-dir"),
+            jj_name: "demi-queued-no-workspace-dir".into(),
+            base: "trunk()".into(),
+            base_commit: Some("a".repeat(40)),
+            colocated: None,
+            source_root: Some(d.cfg.paths.data.clone()),
+            creator_id: Some(rec.id.clone()),
+            project_lead_id: Some(rec.id.clone()),
+            owned: false,
+            state: WorkspaceState::Creating,
+        };
+        rec.workspace_id = Some(workspace.id.clone());
+        d.reg.insert_agent(&rec).unwrap();
+        d.reg.insert_workspace(&workspace).unwrap();
+
+        let result = d.remove(&rec.id, RemoveWorkspace::Keep).await.unwrap();
+
+        assert_eq!(result.workspace_path, None);
+        assert_eq!(
+            d.reg.workspace(&workspace.id).unwrap().unwrap().state,
+            WorkspaceState::Forgotten
+        );
+        assert!(d.reg.agent(&rec.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn removal_never_deletes_a_workspace_outside_the_owned_root() {
         let (temp, d) = scratch_daemon();
         let mut rec = record(AgentId("OUTSIDE".into()));
@@ -1685,6 +2238,9 @@ mod tests {
                 base: "trunk()".into(),
                 base_commit: None,
                 colocated: None,
+                source_root: Some(outside.clone()),
+                creator_id: Some(rec.id.clone()),
+                project_lead_id: Some(rec.id.clone()),
                 owned: true,
                 state: WorkspaceState::Active,
             })
@@ -1713,6 +2269,9 @@ mod tests {
             base: "trunk()".into(),
             base_commit: None,
             colocated: None,
+            source_root: Some(d.cfg.paths.data.clone()),
+            creator_id: Some(rec.id.clone()),
+            project_lead_id: Some(rec.id.clone()),
             owned: true,
             state: WorkspaceState::Active,
         };
@@ -1750,6 +2309,9 @@ mod tests {
             base: "trunk()".into(),
             base_commit: None,
             colocated: None,
+            source_root: Some(d.cfg.paths.data.clone()),
+            creator_id: Some(rec.id.clone()),
+            project_lead_id: Some(rec.id.clone()),
             owned: true,
             state: WorkspaceState::Active,
         };
@@ -1777,7 +2339,6 @@ mod tests {
                 .contains("not been proved")
         );
         let mut intent = LaunchIntent {
-            prepare: false,
             prompt: None,
             followups: Vec::new(),
         };

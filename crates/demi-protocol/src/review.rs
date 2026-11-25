@@ -1,5 +1,5 @@
 //! Durable feature-review API types (review.v1).
-use crate::ids::{FeatureId, ReviewItemId, Timestamp};
+use crate::ids::{AgentId, FeatureId, ReviewItemId, Timestamp, WorkspaceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,9 @@ pub struct ReviewSummary {
     pub current_approval: Option<Approval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hunk_session_id: Option<String>,
+    /// Registry-verified managed lead identity, absent for standalone owner reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ReviewManagement>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,6 +48,34 @@ pub struct ReviewRound {
     pub summary: String,
     pub published_at: Timestamp,
     pub files_changed: u32,
+    /// Immutable verification evidence recorded for a managed lead handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_evidence: Option<ManagedPublishEvidence>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewManagement {
+    pub lead_id: AgentId,
+    pub lead_name: String,
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub workspace_root: String,
+    pub pinned_base: CommitId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedPublishEvidence {
+    /// Point-in-time verification only; later descendants can still be dispatched.
+    pub descendant_agents: u32,
+    pub descendant_workspaces: u32,
+    pub verified_at: Timestamp,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewLeadPublishResult {
+    pub feature_id: FeatureId,
+    pub managed: ReviewManagement,
+    pub round: ReviewRound,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -122,6 +153,21 @@ pub struct ReviewCreateParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewPublishParams {
     pub feature_id: FeatureId,
+    #[serde(default)]
+    pub expected_round: Option<RoundNo>,
+    pub base: CommitId,
+    pub tip: CommitId,
+    pub summary: String,
+}
+/// Scoped write used by the original project lead. The first round supplies a
+/// title and no feature ID; later rounds use the returned exact feature ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewLeadPublishParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<FeatureId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub expected_round: Option<RoundNo>,
     pub base: CommitId,

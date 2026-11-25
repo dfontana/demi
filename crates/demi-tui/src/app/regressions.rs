@@ -5989,9 +5989,18 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
     let mut isolated = stopped("solo");
     isolated.workspace_id = Some("ws-solo".into());
     isolated.jj_workspace = Some("demi-solo".into());
+    let mut fork = stopped("fork");
+    fork.workspace_id = Some("ws-fork".into());
+    fork.jj_workspace = Some("demi-fork".into());
+    fork.workspace_creator = Some("fork".into());
+    fork.workspace_project_lead = Some("solo".into());
     let mut joined = stopped("joined");
     joined.workspace_id = Some("ws-shared".into());
     joined.jj_workspace = Some("demi-joined".into());
+    let mut lone_joiner = stopped("lone-joiner");
+    lone_joiner.workspace_id = Some("ws-other".into());
+    lone_joiner.jj_workspace = Some("demi-other".into());
+    lone_joiner.workspace_creator = Some("creator".into());
     let mut sibling = row("sibling");
     sibling.workspace_id = Some("ws-shared".into());
     let mut forgotten = stopped("forgotten");
@@ -5999,7 +6008,13 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
     let shared = stopped("shared");
     for (selected, available, reason) in [
         ("solo", "kfD", None),
+        ("fork", "D", Some("independent descendant")),
         ("joined", "k", Some("also used by sibling")),
+        (
+            "lone-joiner",
+            "k",
+            Some("joined workspace; only the creator"),
+        ),
         (
             "forgotten",
             "kD",
@@ -6010,7 +6025,9 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         let mut app = app();
         app.agents.extend([
             isolated.clone(),
+            fork.clone(),
             joined.clone(),
+            lone_joiner.clone(),
             sibling.clone(),
             forgotten.clone(),
             shared.clone(),
@@ -6026,7 +6043,7 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         if let Some(reason) = reason {
             assert!(text.contains(reason), "{selected}: {text}");
         }
-        for choice in ['f', 'D'] {
+        for choice in ['k', 'f', 'D'] {
             if available.contains(choice) {
                 continue;
             }

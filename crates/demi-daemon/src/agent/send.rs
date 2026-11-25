@@ -439,7 +439,6 @@ impl Actor {
                 let repo = self.d.writer_repo(&rec).await?;
                 let intent = match task {
                     Some(task) => LaunchIntent {
-                        prepare: rec.workspace_id.is_none(),
                         prompt: Some(Prompt {
                             text: task,
                             mode: SendMode::Auto,
@@ -448,7 +447,6 @@ impl Actor {
                         followups: vec![own],
                     },
                     None => LaunchIntent {
-                        prepare: self.launch == 0 && rec.workspace_id.is_none(),
                         prompt: Some(own),
                         followups: Vec::new(),
                     },

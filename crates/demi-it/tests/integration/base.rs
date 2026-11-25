@@ -32,18 +32,16 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
     owner.idle(&director);
     let mut bridge = w.agent_client(&director);
 
-    let default = bridge.ok(
-        "agents.spawn",
-        json!({
-            "role":"worker", "cwd":repo, "task":"default root base",
-            "workspace":{"kind":"isolated"}
-        }),
-    );
-    let default_id = default["id"].as_str().unwrap();
-    let failed = owner.until(default_id, "default root base refusal", |row| {
-        row["lifecycle"]["state"] == "failed"
-    });
-    let message = failed["lifecycle"]["message"].as_str().unwrap();
+    let refused = bridge
+        .request(
+            "agents.spawn",
+            json!({
+                "role":"worker", "cwd":repo, "task":"default root base",
+                "workspace":{"kind":"isolated"}
+            }),
+        )
+        .unwrap_err();
+    let message = refused["message"].as_str().unwrap();
     assert!(message.contains("root commit"), "{message}");
     assert!(message.contains("demi dispatch --base"), "{message}");
     assert!(
@@ -72,7 +70,7 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
 }
 
 #[test]
-fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_base() {
+fn worker_children_share_by_default_and_isolated_ones_pin_without_advancing_parent() {
     let mut w = World::new();
     let repo = w.repo("nested-base-repo");
     w.jj(&repo, &["bookmark", "set", "main", "-r", "@"]);
@@ -129,10 +127,10 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
         "only in the parent's work\n"
     );
     assert_eq!(jj_revision(&w, &nested_path, "@-"), parent_snapshot);
-    assert_eq!(jj_revision(&w, &parent_path, "@-"), parent_snapshot);
-    let parent_after_checkpoint = jj_revision(&w, &parent_path, "@");
+    assert_eq!(jj_revision(&w, &parent_path, "@-"), main);
+    assert_eq!(jj_revision(&w, &parent_path, "@"), parent_snapshot);
 
-    // A real child base is explicit: it skips freezing and stays on `main`.
+    // An explicit child base uses `main` without rewriting the parent.
     let explicit_id = nested_dispatch.id(
         "agents.spawn",
         json!({
@@ -144,6 +142,6 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
     let explicit_path = PathBuf::from(explicit["cwd"].as_str().unwrap());
     assert!(!explicit_path.join("parent-only.txt").exists());
     assert_eq!(jj_revision(&w, &explicit_path, "@-"), main);
-    assert_eq!(jj_revision(&w, &parent_path, "@-"), parent_snapshot);
-    assert_eq!(jj_revision(&w, &parent_path, "@"), parent_after_checkpoint);
+    assert_eq!(jj_revision(&w, &parent_path, "@-"), main);
+    assert_eq!(jj_revision(&w, &parent_path, "@"), parent_snapshot);
 }

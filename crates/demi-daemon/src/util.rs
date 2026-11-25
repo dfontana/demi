@@ -100,26 +100,6 @@ pub(crate) fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// `path`'s position inside `root` (empty for `root` itself), comparing as
-/// written and then canonically (symlinks, `..`); `None` when outside.
-pub(crate) fn relative_within(
-    path: &std::path::Path,
-    root: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    if let Ok(rel) = path.strip_prefix(root)
-        && !rel
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Some(rel.to_owned());
-    }
-    let (path, root) = (
-        std::fs::canonicalize(path).ok()?,
-        std::fs::canonicalize(root).ok()?,
-    );
-    path.strip_prefix(&root).ok().map(std::path::Path::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

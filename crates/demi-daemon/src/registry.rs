@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS workspaces(
   colocated INTEGER, state TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_stats(
   workspace_id TEXT PRIMARY KEY, diffstat TEXT NOT NULL);
+-- Additive metadata keeps schema-v1 registries readable without rewriting
+-- the core workspaces table. Missing rows are legacy workspaces with no
+-- recorded source or creator and are never granted implicit placement rights.
+CREATE TABLE IF NOT EXISTS workspace_placement(
+  workspace_id TEXT PRIMARY KEY, source_root TEXT, creator_id TEXT, project_lead_id TEXT);
 CREATE TABLE IF NOT EXISTS attach_leases(
   lease_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests(
@@ -319,12 +324,26 @@ impl From<CloseOutcome> for RequestState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceRecord {
     pub id: WorkspaceId,
+    /// Canonical owning store root (not necessarily the source workspace).
     pub repo_root: PathBuf,
+    /// Concrete path of the Demi-managed workspace.
     pub path: PathBuf,
     pub jj_name: String,
+    /// The dispatch-time base request, retained for display/audit.
     pub base: String,
+    /// Exact commit resolved before admission. New plans always have this,
+    /// even while their workspace is still queued/creating.
     pub base_commit: Option<String>,
     pub colocated: Option<bool>,
+    /// The exact source workspace from which this workspace was forked.
+    /// Legacy records have no source root and cannot be silently re-planned.
+    pub source_root: Option<PathBuf>,
+    /// The isolated agent that created this workspace. Join authority is
+    /// derived from the caller's persisted ancestry, never from cwd.
+    pub creator_id: Option<AgentId>,
+    /// Immutable lead of the project lineage. Nested independent workspaces
+    /// inherit this id even if the tree is later reparented.
+    pub project_lead_id: Option<AgentId>,
     /// True only after Demi's `jj workspace add` succeeded.
     pub owned: bool,
     pub state: WorkspaceState,
@@ -589,14 +608,28 @@ impl Registry {
         self.with(|c| Self::insert_agent_on(c, a))
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_scheduled_agent(
         &self,
         a: &AgentRecord,
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
     ) -> Result<()> {
+        self.insert_scheduled_agent_with_workspace(a, repo, intent, None)
+    }
+
+    pub(crate) fn insert_scheduled_agent_with_workspace(
+        &self,
+        a: &AgentRecord,
+        repo: Option<&Path>,
+        intent: Option<&crate::admission::LaunchIntent>,
+        workspace: Option<&WorkspaceRecord>,
+    ) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
+            if let Some(workspace) = workspace {
+                Self::insert_workspace_on(&tx, workspace)?;
+            }
             Self::insert_agent_on(&tx, a)?;
             Self::insert_admission_on(&tx, &a.id, repo, intent)?;
             tx.commit()
@@ -1171,11 +1204,6 @@ impl Registry {
         self.set(id, "usage", Some(to_json(u)))
     }
 
-    pub fn set_cwd(&self, id: &AgentId, cwd: &Path, ws: Option<&WorkspaceId>) -> Result<()> {
-        self.set(id, "cwd", Some(cwd.to_string_lossy().into_owned()))?;
-        self.set(id, "workspace_id", ws.map(|w| w.0.clone()))
-    }
-
     pub fn insert_launch(&self, id: &AgentId, n: u32) -> Result<()> {
         self.exec(
             "INSERT INTO launches(agent_id, n, started_at) VALUES (?1, ?2, ?3)",
@@ -1267,8 +1295,8 @@ impl Registry {
         })
     }
 
-    pub fn insert_workspace(&self, w: &WorkspaceRecord) -> Result<()> {
-        self.exec(
+    fn insert_workspace_on(c: &Connection, w: &WorkspaceRecord) -> rusqlite::Result<()> {
+        c.execute(
             "INSERT INTO workspaces(id, repo_root, path, vcs, owned, jj_name, base, base_commit,
                    colocated, state, created_at)
                  VALUES (?1, ?2, ?3, 'jj', 0, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1283,7 +1311,23 @@ impl Registry {
                 w.state,
                 now_epoch_ms()
             ],
-        )
+        )?;
+        c.execute(
+            "INSERT INTO workspace_placement(workspace_id, source_root, creator_id, project_lead_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+            params![
+                w.id.0,
+                w.source_root.as_ref().map(|p| p.to_string_lossy()),
+                w.creator_id.as_ref().map(|id| &id.0),
+                w.project_lead_id.as_ref().map(|id| &id.0),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn insert_workspace(&self, w: &WorkspaceRecord) -> Result<()> {
+        self.with(|c| Self::insert_workspace_on(c, w))
     }
 
     pub fn set_workspace_created(
@@ -1299,13 +1343,6 @@ impl Registry {
         self.exec(
             "UPDATE workspaces SET state = ?1 WHERE id = ?2",
             params![state, id.0],
-        )
-    }
-
-    pub fn set_workspace_base(&self, id: &WorkspaceId, base: &str) -> Result<()> {
-        self.exec(
-            "UPDATE workspaces SET base = ?1 WHERE id = ?2",
-            params![base, id.0],
         )
     }
 
@@ -1362,24 +1399,44 @@ impl Registry {
     pub fn workspace(&self, id: &WorkspaceId) -> Result<Option<WorkspaceRecord>> {
         self.with(|c| {
             c.query_row(
-                "SELECT id, repo_root, path, jj_name, base, base_commit, colocated, state, owned
-                 FROM workspaces WHERE id = ?1",
+                "SELECT w.id, w.repo_root, w.path, w.jj_name, w.base, w.base_commit,
+                        w.colocated, w.state, w.owned, p.source_root, p.creator_id,
+                        p.project_lead_id
+                 FROM workspaces w LEFT JOIN workspace_placement p ON p.workspace_id = w.id
+                 WHERE w.id = ?1",
                 [&id.0],
-                |r| {
-                    Ok(WorkspaceRecord {
-                        id: WorkspaceId(r.get(0)?),
-                        repo_root: PathBuf::from(r.get::<_, String>(1)?),
-                        path: PathBuf::from(r.get::<_, String>(2)?),
-                        jj_name: r.get(3)?,
-                        base: r.get(4)?,
-                        base_commit: r.get(5)?,
-                        colocated: r.get(6)?,
-                        state: state_col::<WorkspaceState>(r, "workspace", "workspaces.state")?,
-                        owned: r.get(8)?,
-                    })
-                },
+                Self::workspace_from_row,
             )
             .optional()
+        })
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        self.with(|c| {
+            let mut q = c.prepare(
+                "SELECT w.id, w.repo_root, w.path, w.jj_name, w.base, w.base_commit,
+                        w.colocated, w.state, w.owned, p.source_root, p.creator_id,
+                        p.project_lead_id
+                 FROM workspaces w LEFT JOIN workspace_placement p ON p.workspace_id = w.id",
+            )?;
+            q.query_map([], Self::workspace_from_row)?.collect()
+        })
+    }
+
+    fn workspace_from_row(r: &Row) -> rusqlite::Result<WorkspaceRecord> {
+        Ok(WorkspaceRecord {
+            id: WorkspaceId(r.get(0)?),
+            repo_root: PathBuf::from(r.get::<_, String>(1)?),
+            path: PathBuf::from(r.get::<_, String>(2)?),
+            jj_name: r.get(3)?,
+            base: r.get(4)?,
+            base_commit: r.get(5)?,
+            colocated: r.get(6)?,
+            state: state_col::<WorkspaceState>(r, "workspace", "workspaces.state")?,
+            owned: r.get(8)?,
+            source_root: r.get::<_, Option<String>>(9)?.map(PathBuf::from),
+            creator_id: r.get::<_, Option<String>>(10)?.map(AgentId),
+            project_lead_id: r.get::<_, Option<String>>(11)?.map(AgentId),
         })
     }
 
@@ -1569,6 +1626,9 @@ impl Registry {
                 .or_else(|| a.spec.thinking.clone()),
             cwd: a.cwd.clone(),
             workspace_id: a.workspace_id.clone(),
+            workspace_creator: ws.as_ref().and_then(|w| w.creator_id.clone()),
+            workspace_project_lead: ws.as_ref().and_then(|w| w.project_lead_id.clone()),
+            workspace_base: ws.as_ref().and_then(|w| w.base_commit.clone()),
             lifecycle: a.lifecycle.clone(),
             status: a.run_status,
             usage: a.usage.clone(),
@@ -1673,9 +1733,44 @@ mod tests {
             base: "trunk()".into(),
             base_commit: None,
             colocated: None,
+            source_root: None,
+            creator_id: None,
+            project_lead_id: None,
             owned: false,
             state: WorkspaceState::Creating,
         }
+    }
+
+    #[test]
+    fn workspace_creator_project_lead_and_source_survive_as_orphan_metadata() {
+        let (dir, reg) = temp_registry();
+        let lead = record("lead", "lead");
+        let mut creator = record("creator", "creator");
+        creator.parent_id = Some(lead.id.clone());
+        reg.insert_agent(&lead).unwrap();
+        reg.insert_agent(&creator).unwrap();
+
+        let mut workspace = workspace_record();
+        workspace.source_root = Some(PathBuf::from("/repo/source"));
+        workspace.creator_id = Some(creator.id.clone());
+        workspace.project_lead_id = Some(lead.id.clone());
+        reg.insert_workspace(&workspace).unwrap();
+        assert_eq!(
+            reg.workspace(&workspace.id).unwrap(),
+            Some(workspace.clone())
+        );
+        assert_eq!(reg.workspaces().unwrap(), [workspace.clone()]);
+
+        // Agent retirement must not erase the attribution needed by project
+        // review and retained-workspace cleanup.
+        reg.remove_agent(&creator.id).unwrap();
+        assert_eq!(
+            reg.workspace(&workspace.id).unwrap(),
+            Some(workspace.clone())
+        );
+        drop(reg);
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(reg.workspaces().unwrap(), [workspace]);
     }
 
     #[test]
@@ -1869,7 +1964,6 @@ mod tests {
         let worker = record("W", "worker");
         let next = director("N", "next");
         let intent = crate::admission::LaunchIntent {
-            prepare: true,
             prompt: None,
             followups: vec![],
         };

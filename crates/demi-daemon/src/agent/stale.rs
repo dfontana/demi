@@ -24,19 +24,24 @@ impl Actor {
 
     /// Before a new turn (M3-02): if the agent's own Demi workspace is stale
     /// because its commit was rewritten elsewhere, run `jj workspace
-    /// update-stale` there. Only for a Demi-owned workspace no other agent
-    /// uses; never mid-turn (callers start a turn right after). A failed
+    /// update-stale` there. Only for the creator of a Demi-owned workspace
+    /// no other agent uses; never mid-turn. A failed
     /// update refuses the turn.
     pub(super) async fn refresh_stale_workspace(&mut self) -> Result<()> {
         let rec = self.record()?;
-        let Some(workspace_id) = rec.workspace_id else {
+        let Some(workspace_guard) = self.d.lock_launch_workspace(&rec).await? else {
             return Ok(());
         };
-        let Some(ws) = self.d.reg.workspace(&workspace_id)? else {
-            return Ok(());
-        };
+        let workspace_id = rec
+            .workspace_id
+            .ok_or("missing managed workspace membership")?;
+        let ws = self
+            .d
+            .reg
+            .workspace(&workspace_id)?
+            .ok_or("workspace metadata missing")?;
         if !ws.owned
-            || !ws.state.is_active()
+            || ws.creator_id.as_ref() != Some(&self.id)
             || !self
                 .d
                 .workspace_users(&ws, Some(&self.id), false)?
@@ -45,9 +50,6 @@ impl Actor {
             return Ok(());
         }
         let notice_cleared = self.d.reg.set_workspace_notice(&workspace_id, None);
-        // One stale update per repository at a time, so the heads it compares
-        // before and after are its own.
-        let _repo_lock = self.d.repo_lock(&ws.path).await;
         let path = ws.path.clone();
         let stale = self
             .jj(move |jj| jj.stale_since(&path))
@@ -70,7 +72,7 @@ impl Actor {
                     ws.jj_name
                 )
             })?;
-        drop(_repo_lock);
+        drop(workspace_guard);
         self.d.reg.set_workspace_stale(&workspace_id, false);
         if let Some(kept) = kept {
             let files = kept.files.join(", ");
@@ -101,10 +103,18 @@ impl Actor {
         let Ok(rec) = self.record() else {
             return;
         };
-        let Some(workspace_id) = rec.workspace_id else {
+        let Some(workspace_id) = rec.workspace_id.as_ref() else {
             return;
         };
-        let Ok(Some(workspace)) = self.d.reg.workspace(&workspace_id) else {
+        let _workspace_guard = match self.d.lock_launch_workspace(&rec).await {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("demid: {}: workspace diffstat refused: {e}", self.id);
+                return;
+            }
+        };
+        let Ok(Some(workspace)) = self.d.reg.workspace(workspace_id) else {
             return;
         };
         let Some(base_commit) = workspace.base_commit else {
@@ -114,14 +124,14 @@ impl Actor {
         let stat = tokio::task::spawn_blocking(move || jj.diffstat(&path, &base_commit)).await;
         match stat {
             Ok(Ok(stat)) => {
-                self.d.reg.set_workspace_stale(&workspace_id, false);
-                if let Err(e) = self.d.reg.set_workspace_diffstat(&workspace_id, &stat) {
+                self.d.reg.set_workspace_stale(workspace_id, false);
+                if let Err(e) = self.d.reg.set_workspace_diffstat(workspace_id, &stat) {
                     eprintln!("demid: {}: workspace diffstat: {e}", self.id);
                 } else {
                     self.d.publish_row(&self.id);
                 }
             }
-            Ok(Err(e)) if e.is_stale() => self.d.mark_workspace_stale(&workspace_id),
+            Ok(Err(e)) if e.is_stale() => self.d.mark_workspace_stale(workspace_id),
             Ok(Err(e)) => eprintln!("demid: {}: workspace diffstat: {e}", self.id),
             Err(e) => eprintln!("demid: {}: workspace diffstat task: {e}", self.id),
         }

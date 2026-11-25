@@ -930,14 +930,17 @@ fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() 
 #[test]
 fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
     let world = World::sandbox();
-    let repo = world.init_repo("repo", "a.txt", "one\n", false);
+    let repo = world.init_repo("repo", "a.txt", "one\n", true);
+    // A valid plan fails during provisioning, not during base validation.
+    fs::write(world.path("home/data"), "not a directory").unwrap();
     for name in ["bad", "bad2"] {
         world.ok(&[
             "dispatch",
             "--cwd",
             repo.to_str().unwrap(),
+            "--isolated",
             "--base",
-            "nosuchrev",
+            "main",
             "--name",
             name,
             "hi",
@@ -951,9 +954,16 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
         row["lifecycle"]["message"]
             .as_str()
             .unwrap()
-            .contains("nosuchrev")
+            .to_ascii_lowercase()
+            .contains("not a directory")
     );
     assert_eq!(row["status"], "idle");
+    assert!(
+        !world
+            .agent_dir(row["id"].as_str().unwrap())
+            .join("launch.1.json")
+            .exists()
+    );
     let ls = world.ok(&["ls"]);
     assert!(
         ls.lines().any(|line| {
@@ -961,12 +971,11 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
         }),
         "{ls}"
     );
-
     let attach = world.demi(&["attach", "bad"]);
     assert!(!attach.status.success());
     let error = String::from_utf8_lossy(&attach.stderr);
     assert!(
-        error.contains("bad failed") && error.contains("nosuchrev"),
+        error.contains("bad failed:") && error.to_ascii_lowercase().contains("not a directory"),
         "{error}"
     );
     assert!(
@@ -974,38 +983,35 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
         "{error}"
     );
     assert!(!error.contains("demi send"), "{error}");
-
-    // A failed dispatch without any workspace can still be attached through
-    // send/resume; it must not suggest the failed-workspace removal advice.
-    let plain = world.path("work/plain");
-    fs::create_dir_all(&plain).unwrap();
-    world.ok(&[
-        "dispatch",
-        "--cwd",
-        plain.to_str().unwrap(),
-        "--isolated",
-        "--name",
-        "plain",
-        "hi",
-    ]);
-    let plain_row = world.until("plain", "failed without workspace", |row| {
-        row["lifecycle"]["state"] == "failed"
-    });
-    let attach = world.demi(&["attach", "plain"]);
-    assert!(!attach.status.success());
-    let expected = format!(
-        "demi: plain failed: {}; `demi send` or `demi resume` relaunches it, then attach\n",
-        plain_row["lifecycle"]["message"].as_str().unwrap()
-    );
-    assert_eq!(String::from_utf8_lossy(&attach.stderr), expected);
-    assert_eq!(world.ok(&["remove", "plain"]), "plain: removed\n");
-
+    // Provisioning never created a directory to advise the owner to forget.
     assert_eq!(world.ok(&["remove", "bad"]), "bad: removed\n");
     assert_eq!(
         world.ok(&["remove", "--forget-workspace", "bad2"]),
         "bad2: removed\n"
     );
     assert!(world.rows().is_empty());
+}
+
+#[test]
+fn failed_dispatch_without_workspace_keeps_send_and_resume_advice() {
+    let mut world = World::sandbox();
+    let missing_pi = world.path("missing-pi");
+    world
+        .extra_env
+        .push(("DEMI_PI_COMMAND".into(), json!([missing_pi]).to_string()));
+    world.ok(&["dispatch", "--shared", "--name", "plain", "hi"]);
+    let plain = world.until("plain", "failed without workspace", |row| {
+        row["lifecycle"]["state"] == "failed"
+    });
+    assert!(plain["workspaceId"].is_null());
+    let attach = world.demi(&["attach", "plain"]);
+    assert!(!attach.status.success());
+    let expected = format!(
+        "demi: plain failed: {}; `demi send` or `demi resume` relaunches it, then attach\n",
+        plain["lifecycle"]["message"].as_str().unwrap()
+    );
+    assert_eq!(String::from_utf8_lossy(&attach.stderr), expected);
+    assert_eq!(world.ok(&["remove", "plain"]), "plain: removed\n");
 }
 
 #[test]

@@ -160,12 +160,17 @@ impl App {
                     .map_or("forgotten or never created".to_owned(), |jj| {
                         format!("{jj}@")
                     });
-                if !others.is_empty() {
+                if let Some(creator) = row.workspace_creator.as_ref().filter(|id| *id != &row.id) {
+                    let why = format!(
+                        "joined workspace; only the creator ({creator}) can be used to dispose of it"
+                    );
+                    (shown, Some(why.clone()), Some(why))
+                } else if !others.is_empty() {
                     let why = format!("the workspace is also used by {}", others.join(", "));
                     (shown, Some(why.clone()), Some(why))
                 } else if jj.is_none() {
-                    // demid still deletes a forgotten workspace's leftover
-                    // Demi-owned directory, and refuses anything else.
+                    // Delete can finish cache cleanup only after a verified
+                    // directory deletion; a retained directory is not reclaimed.
                     (
                         shown,
                         Some("the workspace is already forgotten or was never created".into()),
@@ -176,10 +181,23 @@ impl App {
                 }
             }
         };
+        let mut unavailable = [None, forget, delete];
+        if row.jj_workspace.is_some()
+            && row.workspace_creator.as_ref() == Some(&row.id)
+            && row
+                .workspace_project_lead
+                .as_ref()
+                .is_some_and(|lead| lead != &row.id)
+        {
+            let why =
+                "independent descendant; fold its work and delete its workspace when removing it";
+            unavailable[0] = Some(why.into());
+            unavailable[1] = Some(why.into());
+        }
         Stage::Confirm {
             state,
             workspace,
-            unavailable: [None, forget, delete],
+            unavailable,
             note: None,
         }
     }

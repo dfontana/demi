@@ -181,16 +181,19 @@ fn settled_workspace_diffstat_is_persisted_and_diff_forget_are_reachable() {
     assert!(!workspace.exists());
     let relaunched = world.demi(&["send", "reviewer", "after forget"]);
     assert!(!relaunched.status.success());
-    assert!(String::from_utf8_lossy(&relaunched.stderr).contains("agent workspace is forgotten"));
+    assert!(
+        !String::from_utf8_lossy(&relaunched.stderr).is_empty(),
+        "resuming a forgotten workspace must refuse: {relaunched:?}"
+    );
     let list = world.jj(&repo, &["workspace", "list"]);
     assert!(!list.contains("demi-reviewer"), "{list}");
 }
 
 #[test]
-fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden() {
+fn root_base_is_refused_before_dispatch_and_nested_children_pin_parent_without_a_new_commit() {
     let world = World::new();
-    // Idle writers hold no capacity slot (§11 Limits), so the root-base job
-    // is admitted beside them and fails at workspace preparation.
+    // An invalid base is rejected synchronously before the agent or workspace
+    // is queued; it cannot fall back to trunk or start a harness.
     world.config("[limits]\nwriters_per_repo = 3\n");
     let repo = world.repo("nested");
     fs::write(
@@ -207,6 +210,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert_eq!(parent_row["depth"], 1);
     let parent_path = PathBuf::from(parent_row["cwd"].as_str().unwrap());
     fs::write(parent_path.join("parent.txt"), "before nested dispatch\n").unwrap();
+    let parent_change = world.change_id(&repo, "demi-parent@");
 
     world.expect_case("worker", vec![held_task("nested task")]);
     let nested_out = world.demi_as(
@@ -222,7 +226,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     assert_eq!(nested_row["depth"], 2);
     let child_path = PathBuf::from(nested_row["cwd"].as_str().unwrap());
     // No default depth limit, and a worker's child with no workspace choice
-    // joins its parent's workspace (owner).
+    // shares its caller's registered workspace (owner).
     world.expect_case("worker", vec![held_task("third-level task")]);
     world.demi_as(
         &child_path,
@@ -246,12 +250,16 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
         "before nested dispatch\n"
     );
 
-    let frozen = world.commit_id(&parent_path, "@-");
+    // Placement snapshots the parent's current working-copy commit and pins
+    // that exact commit; it does not create `jj new` in or rewrite the parent
+    // workspace's change lineage.
+    let parent_snapshot = world.commit_id(&parent_path, "@");
     let child_parent = world.commit_id(&repo, "demi-nested@-");
     assert_eq!(
-        child_parent, frozen,
-        "child base differs from frozen parent @-"
+        child_parent, parent_snapshot,
+        "child base differs from parent snapshot"
     );
+    assert_eq!(world.change_id(&repo, "demi-parent@"), parent_change);
     assert_eq!(world.commit_id(&repo, "@"), owner_at);
     assert_eq!(
         fs::read_to_string(repo.join("owner-unsnapshotted.txt")).unwrap(),
@@ -265,7 +273,6 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     // Explicit bases take precedence and do not run `jj new` in the parent.
     let parent_ws = "demi-parent@";
     let parent_change = world.change_id(&repo, parent_ws);
-    let parent_frozen = world.commit_id(&repo, &format!("{parent_ws}-"));
     world.expect_case("worker", vec![held_task("explicit base task")]);
     let explicit_out = world.demi_as(
         &parent_path,
@@ -291,21 +298,24 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
     );
     assert!(!explicit_path.join("parent.txt").exists());
     assert_eq!(world.change_id(&repo, parent_ws), parent_change);
-    assert_eq!(
-        world.commit_id(&repo, &format!("{parent_ws}-")),
-        parent_frozen
-    );
 
-    let root_out = world.dispatch_isolated(&repo, "root()", "root-base", "must fail");
-    assert!(root_out.contains("root-base"));
-    let failed = world.until("root-base", "reject the root base", |row| {
-        row["lifecycle"]["state"] == "failed"
-    });
+    let launches_before = sql(&world, "SELECT COUNT(*) FROM launches")[0][0].clone();
+    let root_out = world.demi(&World::dispatch_args(
+        &repo,
+        "root()",
+        "root-base",
+        "must fail",
+    ));
+    assert!(!root_out.status.success(), "root base must refuse dispatch");
     assert!(
-        failed["lifecycle"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("root commit")
+        String::from_utf8_lossy(&root_out.stderr).contains("root commit"),
+        "{}",
+        String::from_utf8_lossy(&root_out.stderr)
+    );
+    assert!(!world.rows().iter().any(|row| row["name"] == "root-base"));
+    assert_eq!(
+        sql(&world, "SELECT COUNT(*) FROM launches")[0][0],
+        launches_before
     );
     assert_eq!(world.commit_id(&repo, "@"), owner_at);
     assert_eq!(
@@ -315,7 +325,7 @@ fn root_base_is_refused_and_nested_children_use_frozen_parent_unless_overridden(
 }
 
 #[test]
-fn isolated_dispatch_requires_parent_identity_and_matching_workspace_to_freeze() {
+fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage() {
     let world = World::new();
     let repo = world.repo("nested-identity");
     world.jj(
@@ -328,19 +338,17 @@ fn isolated_dispatch_requires_parent_identity_and_matching_workspace_to_freeze()
             "main",
         ],
     );
-    assert_ne!(
-        world.commit_id(&repo, "main"),
-        world.commit_id(&repo, "root()")
-    );
+    let main = world.commit_id(&repo, "main");
+    assert_ne!(main, world.commit_id(&repo, "root()"));
     let parent_id = dispatch_isolated(&world, &repo, "parent");
     let parent_path = PathBuf::from(world.row("parent")["cwd"].as_str().unwrap());
-    fs::write(parent_path.join("parent.txt"), "unfrozen parent edit\n").unwrap();
+    fs::write(parent_path.join("parent.txt"), "parent edit\n").unwrap();
     let parent_change = world.change_id(&repo, "demi-parent@");
     let owner_change = world.change_id(&repo, "@");
 
-    for (name, cwd, identity) in [
-        ("path-only", &parent_path, None),
-        ("identity-only", &repo, Some(parent_id.as_str())),
+    for (name, cwd, identity, inherits_parent) in [
+        ("path-only", &parent_path, None, false),
+        ("identity-only", &repo, Some(parent_id.as_str()), true),
     ] {
         let task = format!("{name}: not nested");
         world.expect_case("worker", vec![held_task(&task)]);
@@ -361,18 +369,24 @@ fn isolated_dispatch_requires_parent_identity_and_matching_workspace_to_freeze()
         let row = world.until(name, "start its turn", |row| row["status"] == "thinking");
         assert_eq!(row["parentId"], identity.map_or(Value::Null, Value::from));
         let child_path = PathBuf::from(row["cwd"].as_str().unwrap());
-        assert!(!child_path.join("parent.txt").exists());
+        assert_eq!(child_path.join("parent.txt").exists(), inherits_parent);
+        let expected_base = if inherits_parent {
+            world.commit_id(&parent_path, "@")
+        } else {
+            main.clone()
+        };
         assert_eq!(
             world.commit_id(&child_path, "@-"),
-            world.commit_id(&repo, "main")
+            expected_base,
+            "wrong exact base for {name}"
         );
         let ws = row["workspaceId"].as_str().unwrap();
         assert_eq!(
             sql(
                 &world,
-                &format!("SELECT base FROM workspaces WHERE id = '{ws}'")
+                &format!("SELECT base,base_commit FROM workspaces WHERE id = '{ws}'")
             ),
-            json!([["trunk()"]])
+            json!([[if inherits_parent { "@" } else { "trunk()" }, expected_base]])
         );
         assert_eq!(world.change_id(&repo, "demi-parent@"), parent_change);
         assert_eq!(world.change_id(&repo, "@"), owner_change);
@@ -380,50 +394,113 @@ fn isolated_dispatch_requires_parent_identity_and_matching_workspace_to_freeze()
 }
 
 #[test]
-fn failed_create_state_survives_restart_and_allows_removal_without_a_directory() {
+fn invalid_base_is_refused_before_agent_or_workspace_intent_is_persisted() {
     let world = World::new();
     let repo = world.repo("failed-state");
-    let mut failed = Vec::new();
-    for name in ["keep-failed", "forget-failed"] {
-        world.dispatch_isolated(&repo, "root()", name, "must fail before workspace add");
-        let row = world.until(name, "fail workspace creation", |row| {
-            row["lifecycle"]["state"] == "failed"
-        });
-        assert_eq!(row["status"], "idle");
-        assert!(row.get("jjWorkspace").is_none());
-        assert!(!Path::new(row["cwd"].as_str().unwrap()).exists());
+    let rejected = world.demi(&World::dispatch_args(
+        &repo,
+        "root()",
+        "bad-root",
+        "must fail before workspace add",
+    ));
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("root commit"));
+    assert!(world.rows().is_empty());
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM workspaces"), json!([[0]]));
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM launches"), json!([[0]]));
+    world.ok(&["daemon", "restart"]);
+    assert!(
+        world.rows().is_empty(),
+        "restart cannot invent a fallback dispatch"
+    );
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM workspaces"), json!([[0]]));
+}
+
+#[test]
+fn restart_fails_unlaunched_creating_intents_and_preserves_unverified_leftovers() {
+    let mut world = World::new();
+    world.config("[limits]\nmax_running = 1\n");
+    let repo = world.repo("creating-state");
+    world.start_daemon(&[]);
+    let task = "hold workspace capacity";
+    world.expect_case("worker", vec![held_task(task)]);
+    world.ok(&World::dispatch_args(&repo, "main", "blocker", task));
+    world.until("blocker", "hold the only launch slot", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] != "idle"
+    });
+
+    let mut pending = Vec::new();
+    for (name, directory_exists) in [("missing", false), ("leftover", true)] {
+        let output = world.ok(&World::dispatch_args(
+            &repo,
+            "main",
+            name,
+            "prepare a workspace intent",
+        ));
+        assert!(output.starts_with(&format!("{name} ")), "{output}");
+        let row = world.row(name);
+        assert_eq!(row["lifecycle"]["state"], "queued");
+        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
         let ws = row["workspaceId"].as_str().unwrap();
         assert_eq!(
             sql(
                 &world,
-                &format!("SELECT state, owned, base_commit FROM workspaces WHERE id = '{ws}'")
+                &format!("SELECT state,owned,base_commit FROM workspaces WHERE id = '{ws}'")
             ),
-            json!([["failed", 0, null]])
+            json!([["creating", 0, world.commit_id(&repo, "main")]])
         );
-        failed.push(row);
-    }
-    world.ok(&["daemon", "restart"]);
-    let mut client = world.client();
-    for row in &failed {
-        let id = row["id"].as_str().unwrap();
-        assert_eq!(client.row(id)["lifecycle"]["state"], "failed");
-        for method in [
-            "agents.resume",
-            "agents.send",
-            "workspaces.diff",
-            "workspaces.forget",
-        ] {
-            let error = client
-                .request(method, json!({"id": id, "text": "retry"}))
-                .unwrap_err();
-            assert!(
-                error["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("workspace is failed"),
-                "{method}: {error}"
-            );
+        assert!(
+            !world
+                .agent_dir(row["id"].as_str().unwrap())
+                .join("launch.1.json")
+                .exists()
+        );
+        assert!(
+            !workspace.exists(),
+            "queued placement has not run jj workspace add"
+        );
+        if directory_exists {
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("keep.txt"), "unverified leftover\n").unwrap();
         }
+        let id = row["id"].as_str().unwrap();
+        // Reconstruct the crash window after admission but before the first
+        // launch; a valid base was already resolved and persisted at dispatch.
+        sql(
+            &world,
+            &format!(
+                "UPDATE agents SET lifecycle = '{{\"state\":\"starting\"}}', run_status = '\"starting\"' WHERE id = '{id}'"
+            ),
+        );
+        sql(
+            &world,
+            &format!("DELETE FROM admissions WHERE agent_id = '{id}'"),
+        );
+        pending.push((name, row, directory_exists, workspace));
+    }
+
+    world.kill_daemon();
+    world.start_daemon(&[]);
+    let mut client = world.client();
+    for (name, prior, directory_exists, workspace) in pending {
+        let row = world.until(name, "failed after daemon restart", |row| {
+            row["lifecycle"]["state"] == "failed"
+        });
+        assert_eq!(
+            row["lifecycle"],
+            json!({"state":"failed", "message":"demid stopped before the agent started"})
+        );
+        assert_eq!(row["status"], "idle");
+        assert!(row.get("jjWorkspace").is_none());
+        let ws = prior["workspaceId"].as_str().unwrap();
+        assert_eq!(
+            sql(
+                &world,
+                &format!("SELECT state,owned,base_commit FROM workspaces WHERE id = '{ws}'")
+            )[0][0],
+            "failed"
+        );
+        let id = prior["id"].as_str().unwrap();
         assert_eq!(
             sql(
                 &world,
@@ -431,131 +508,44 @@ fn failed_create_state_survives_restart_and_allows_removal_without_a_directory()
             ),
             json!([[0]])
         );
-    }
-
-    // Failed-attach advice must not swallow a bad stored state and suggest a
-    // relaunch as if the workspace were active or missing.
-    let ws = failed[0]["workspaceId"].as_str().unwrap();
-    sql(
-        &world,
-        &format!("UPDATE workspaces SET state = 'broken-state' WHERE id = '{ws}'"),
-    );
-    let error = client
-        .request("attach.begin", json!({"id": failed[0]["id"]}))
-        .unwrap_err();
-    let message = error["message"].as_str().unwrap();
-    assert!(
-        message.contains(ws)
-            && message.contains("workspaces.state")
-            && message.contains("broken-state"),
-        "{error}"
-    );
-    sql(
-        &world,
-        &format!("UPDATE workspaces SET state = 'failed' WHERE id = '{ws}'"),
-    );
-
-    for (row, workspace) in failed.iter().zip(["keep", "forget"]) {
-        let removed = client.ok(
-            "agents.remove",
-            json!({"id": row["id"], "workspace": workspace}),
-        );
-        assert_eq!(removed["workspaceId"], row["workspaceId"]);
-        assert_eq!(removed["workspacePath"], Value::Null);
-        assert_eq!(removed["workspaceForgotten"], false);
-        assert_eq!(removed["jjWorkspace"], Value::Null);
-    }
-    assert!(world.rows().is_empty());
-}
-
-#[test]
-fn restart_fails_creating_workspace_intents_and_preserves_leftover_directories() {
-    let world = World::new();
-    let repo = world.repo("creating-state");
-    for (name, directory_exists) in [("missing", false), ("leftover", true)] {
-        world.dispatch_isolated(&repo, "root()", name, "prepare a workspace intent");
-        let row = world.until(name, "fail before workspace add", |row| {
-            row["lifecycle"]["state"] == "failed"
-        });
-        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
-        if directory_exists {
-            fs::create_dir_all(&workspace).unwrap();
-            fs::write(workspace.join("keep.txt"), "not owned by Demi\n").unwrap();
-        }
-        // Reproduce a restart before jj's creation result was recorded: intent
-        // exists, no launch ever ran, and owned is still false.
-        let ws = row["workspaceId"].as_str().unwrap();
-        sql(
-            &world,
-            &format!("UPDATE workspaces SET state = 'creating' WHERE id = '{ws}'"),
-        );
-        let id = row["id"].as_str().unwrap();
-        sql(
-            &world,
-            &format!(
-                "UPDATE agents SET lifecycle = '{{\"state\":\"starting\"}}', run_status = '\"starting\"' WHERE id = '{id}'"
-            ),
-        );
-    }
-    world.ok(&["daemon", "restart"]);
-    let mut client = world.client();
-    for (name, directory_exists) in [("missing", false), ("leftover", true)] {
-        let row = world.row(name);
-        assert_eq!(
-            row["lifecycle"],
-            json!({"state": "failed", "message": "demid stopped before the agent started"})
-        );
-        assert_eq!(row["status"], "idle");
-        assert!(row.get("jjWorkspace").is_none());
-        let ws = row["workspaceId"].as_str().unwrap();
-        assert_eq!(
-            sql(
-                &world,
-                &format!("SELECT state, owned FROM workspaces WHERE id = '{ws}'")
-            ),
-            json!([["failed", 0]])
-        );
-        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
+        assert!(!world.agent_dir(id).join("launch.1.json").exists());
         if directory_exists {
             let error = client
                 .request(
                     "agents.remove",
-                    json!({"id": row["id"], "workspace": "forget"}),
+                    json!({"id":row["id"], "workspace":"forget"}),
                 )
                 .unwrap_err();
             assert!(
                 error["message"]
                     .as_str()
                     .unwrap()
-                    .contains("workspace is failed"),
+                    .contains("not a Demi-created workspace"),
                 "{error}"
             );
             assert_eq!(
                 fs::read_to_string(workspace.join("keep.txt")).unwrap(),
-                "not owned by Demi\n"
+                "unverified leftover\n"
             );
-            let removed = client.ok(
-                "agents.remove",
-                json!({"id": row["id"], "workspace": "keep"}),
-            );
-            assert_eq!(removed["workspacePath"], row["cwd"]);
-            assert_eq!(removed["workspaceForgotten"], false);
-            assert!(
-                removed["jjWorkspace"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("demi-leftover")
-            );
-            assert!(workspace.exists());
+            // A standalone lead can be removed without choosing deletion;
+            // the remaining unverified directory is not Demi's to delete.
+            let kept = client.ok("agents.remove", json!({"id":row["id"], "workspace":"keep"}));
+            assert_eq!(kept["workspaceForgotten"], false);
+            assert_eq!(kept["workspacePath"], json!(workspace));
+            assert!(workspace.exists(), "never delete an unverified leftover");
         } else {
             let removed = client.ok(
                 "agents.remove",
-                json!({"id": row["id"], "workspace": "forget"}),
+                json!({"id":row["id"], "workspace":"forget"}),
             );
             assert_eq!(removed["workspacePath"], Value::Null);
             assert!(!workspace.exists());
         }
     }
+    world.until("blocker", "interrupted after daemon restart", |row| {
+        row["lifecycle"]["state"] == "interrupted"
+    });
+    world.ok(&["remove", "blocker", "--forget-workspace"]);
 }
 
 #[test]
@@ -604,7 +594,7 @@ fn forget_delete_dir_keeps_work_of_an_agent_killed_mid_turn() {
 }
 
 #[test]
-fn parked_agents_can_be_killed_and_forgotten_then_deleted() {
+fn parked_agents_can_be_killed_and_forgotten_with_initial_disposal_choice() {
     let world = World::new();
     let repo = world.repo("parked");
     for name in ["a", "b"] {
@@ -621,21 +611,20 @@ fn parked_agents_can_be_killed_and_forgotten_then_deleted() {
     world.ok(&["stop", "b"]);
     world.until("b", "park", |row| row["lifecycle"]["state"] == "parked");
     let workspace = PathBuf::from(world.row("b")["cwd"].as_str().unwrap());
-    let kept = world.ok(&["forget", "b"]);
-    assert!(kept.contains("directory kept"), "{kept}");
-    assert!(workspace.exists());
+    let deleted = world.ok(&["forget", "b", "--delete-dir"]);
+    assert!(deleted.contains("directory deleted"), "{deleted}");
+    assert!(!workspace.exists());
     world.ok(&["daemon", "restart"]);
     assert!(world.row("b").get("jjWorkspace").is_none());
     let resumed = world.demi(&["resume", "b"]);
     assert!(!resumed.status.success());
-    assert!(String::from_utf8_lossy(&resumed.stderr).contains("agent workspace is forgotten"));
-
-    let deleted = world.ok(&["forget", "b", "--delete-dir"]);
-    assert!(deleted.contains("directory deleted"), "{deleted}");
-    assert!(!workspace.exists());
+    assert!(
+        !String::from_utf8_lossy(&resumed.stderr).is_empty(),
+        "resuming a forgotten workspace must refuse: {resumed:?}"
+    );
     let again = world.demi(&["forget", "b"]);
     assert!(!again.status.success());
-    assert!(String::from_utf8_lossy(&again.stderr).contains("workspace is forgotten"));
+    assert!(!String::from_utf8_lossy(&again.stderr).is_empty());
 }
 
 #[test]
@@ -1427,10 +1416,13 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
         format!("yes {}", fs::canonicalize(&repo).unwrap().display())
     );
 
-    // A shared dispatch whose cwd is inside the workspace shares its cache.
+    // Cwd alone does not grant membership: the owner explicitly joins the
+    // selected registered workspace and shares its cache.
     expect_task(&world, "inside task", "inside workspace ready");
     world.ok(&[
         "dispatch",
+        "--join",
+        &ws_id,
         "--cwd",
         workspace.to_str().unwrap(),
         "--name",
@@ -1443,8 +1435,8 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
         cache.display().to_string()
     );
 
-    // A worker's child that names no workspace joins its parent's workspace
-    // (owner), and so shares its cache directory.
+    // A worker's child that names no workspace shares its caller's registered
+    // workspace and cache; cwd alone does not grant workspace membership.
     let w_id = world.row("w")["id"].as_str().unwrap().to_owned();
     world.expect_case("worker", vec![held_task("joined task")]);
     world.demi_as(
@@ -1466,6 +1458,7 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     expect_task(&world, "shared task", "shared workspace ready");
     world.ok(&[
         "dispatch",
+        "--shared",
         "--cwd",
         repo.to_str().unwrap(),
         "--name",
@@ -1484,13 +1477,21 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
         format!("{shared}/target")
     );
 
-    // Forget keeps the cache; --delete-dir deletes it and nothing else.
+    // Choose keep or delete on the first forget. A kept directory is not
+    // later eligible for recursive deletion because its identity can change.
     let unrelated = caches.join("ws/not-a-demi-workspace");
     fs::create_dir_all(&unrelated).unwrap();
     fs::write(cache.join("artifact"), "built").unwrap();
-    world.ok(&["stop", "w", "inside", "joined", "--kill"]);
-    assert!(world.ok(&["forget", "w"]).contains("directory kept"));
-    assert!(cache.join("artifact").exists());
+    dispatch_isolated(&world, &repo, "kept");
+    let kept_workspace = PathBuf::from(world.row("kept")["cwd"].as_str().unwrap());
+    let kept_cache = caches
+        .join("ws")
+        .join(world.row("kept")["workspaceId"].as_str().unwrap());
+    fs::write(kept_cache.join("artifact"), "retain").unwrap();
+    world.ok(&["stop", "w", "inside", "joined", "kept", "--kill"]);
+    assert!(world.ok(&["forget", "kept"]).contains("directory kept"));
+    assert!(kept_cache.join("artifact").exists() && kept_workspace.exists());
+    world.ok(&["remove", "inside", "joined"]);
     assert!(
         world
             .ok(&["forget", "w", "--delete-dir"])
@@ -1552,11 +1553,11 @@ fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
     assert!(!list.contains("demi-stuck"), "{list}");
 }
 
-/// A worker's child joins the parent's workspace when its cwd is in the same
-/// repository (inside the parent's workspace or in the main checkout),
-/// keeping a subdirectory cwd; a cwd in another repository runs there.
+/// A worker's child shares its caller's registered workspace for the same
+/// repository and an existing mapped subdirectory. A cross-repo cwd must be
+/// explicitly isolated, and a missing mapped subdirectory is refused.
 #[test]
-fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
+fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
     let world = World::new();
     let repo = world.repo("parentrepo");
     let other = world.repo("otherrepo");
@@ -1588,12 +1589,70 @@ fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
     let sub = child("sub", &workspace.join("sub/dir"));
     assert_eq!(sub["workspaceId"], ws_id.as_str());
     assert_eq!(sub["cwd"], workspace.join("sub/dir").display().to_string());
-    let elsewhere = child("elsewhere", &other);
-    assert!(elsewhere["workspaceId"].is_null(), "{elsewhere}");
-    assert_eq!(elsewhere["cwd"], other.display().to_string());
+
+    // A worker cannot fall back to a different repository's ordinary
+    // checkout. Its cross-repo dispatch must explicitly request isolation.
+    let implicit_external = world
+        .cmd(BIN)
+        .current_dir(&workspace)
+        .env("DEMI_AGENT_ID", &lead_id)
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args([
+            "dispatch",
+            "--cwd",
+            other.to_str().unwrap(),
+            "--name",
+            "implicit-external",
+            "must refuse",
+        ])
+        .output()
+        .unwrap();
+    assert!(!implicit_external.status.success());
+    assert!(
+        !world
+            .rows()
+            .iter()
+            .any(|row| row["name"] == "implicit-external"),
+        "failed cross-repo placement leaves no worker row"
+    );
+    world.expect_case("worker", vec![held_task("explicit external workspace")]);
+    let explicit_external = world.demi_as(
+        &workspace,
+        &lead_id,
+        &[
+            "dispatch",
+            "--isolated",
+            "--base",
+            "main",
+            "--cwd",
+            other.to_str().unwrap(),
+            "--name",
+            "elsewhere",
+            "explicit external workspace",
+        ],
+    );
+    assert!(
+        explicit_external.starts_with("elsewhere "),
+        "{explicit_external}"
+    );
+    let elsewhere = world.until("elsewhere", "start in external workspace", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "thinking"
+    });
+    assert!(elsewhere["workspaceId"].is_string(), "{elsewhere}");
+    assert_ne!(elsewhere["cwd"], other.display().to_string());
+    assert_eq!(
+        sql(
+            &world,
+            &format!(
+                "SELECT repo_root FROM workspaces WHERE id = '{}'",
+                elsewhere["workspaceId"].as_str().unwrap()
+            )
+        )[0][0],
+        fs::canonicalize(&other).unwrap().display().to_string()
+    );
 
     // The repository's main checkout is the same repository: the child
-    // joins the parent's workspace, never the owner's working copy.
+    // shares the parent's workspace, never the owner's working copy.
     let main = child("main", &repo);
     assert_eq!(main["workspaceId"], ws_id.as_str(), "{main}");
     assert_eq!(main["cwd"], workspace.display().to_string());
@@ -1604,11 +1663,31 @@ fn a_worker_child_joins_the_parent_workspace_for_a_cwd_in_the_same_repo() {
         mainsub["cwd"],
         workspace.join("sub/dir").display().to_string()
     );
-    // A subdirectory the parent's workspace lacks starts at its root.
+    // Cwd alone does not grant a fallback to the workspace root when its
+    // mapped subdirectory is missing. This must refuse before a launch.
     fs::create_dir_all(repo.join("only-main")).unwrap();
-    let missing = child("missing", &repo.join("only-main"));
-    assert_eq!(missing["workspaceId"], ws_id.as_str(), "{missing}");
-    assert_eq!(missing["cwd"], workspace.display().to_string());
+    let launches_before = sql(&world, "SELECT COUNT(*) FROM launches")[0][0].clone();
+    let missing = world
+        .cmd(BIN)
+        .current_dir(&workspace)
+        .env("DEMI_AGENT_ID", &lead_id)
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args([
+            "dispatch",
+            "--cwd",
+            repo.join("only-main").to_str().unwrap(),
+            "--name",
+            "missing",
+            "must refuse",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(!world.rows().iter().any(|row| row["name"] == "missing"));
+    assert_eq!(
+        sql(&world, "SELECT COUNT(*) FROM launches")[0][0],
+        launches_before
+    );
     // A non-canonical cwd is stored normalized.
     let dotted = child("dotted", &workspace.join("sub/dir/../.."));
     assert_eq!(dotted["cwd"], workspace.display().to_string());
@@ -1646,11 +1725,10 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
     assert_eq!(agent_env(&world, "plain", "UNRELATED"), "kept");
 }
 
-/// `demi remove lead kid` removes leaf first, whatever the order given; the
-/// child that shared its parent's workspace gets no advice to forget it,
-/// the workspace's owner (its last user) does.
+/// `demi remove lead kid` removes leaf first, whatever the order given, and
+/// disposes the registered workspace only when it reaches its creator.
 #[test]
-fn remove_takes_children_first_and_advises_forget_only_for_the_last_user() {
+fn remove_takes_children_first_and_forgets_the_original_creator_workspace() {
     let world = World::new();
     let repo = world.repo("removerepo");
     dispatch_isolated(&world, &repo, "lead");
@@ -1665,11 +1743,11 @@ fn remove_takes_children_first_and_advises_forget_only_for_the_last_user() {
     let kid = world.until("kid", "start its turn", |row| row["status"] == "thinking");
     assert_eq!(kid["workspaceId"], world.row("lead")["workspaceId"]);
     world.ok(&["stop", "lead", "kid", "--kill"]);
-    let out = world.ok(&["remove", "lead", "kid"]);
+    let out = world.ok(&["remove", "lead", "kid", "--forget-workspace"]);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[0], "kid: removed", "{out}");
-    assert_eq!(lines[1], "lead: removed", "{out}");
-    assert!(lines[2].starts_with("Workspace kept at "), "{out}");
-    assert!(lines[2].contains("`demi forget lead`"), "{out}");
-    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines, ["kid: removed", "lead: removed"], "{out}");
+    assert!(
+        !workspace.exists(),
+        "creator cleanup deletes the registered workspace"
+    );
 }

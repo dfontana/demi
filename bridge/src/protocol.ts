@@ -1116,6 +1116,12 @@ export interface AgentRow {
   thinking?: string | null;
   cwd: string;
   workspaceId?: WorkspaceId | null;
+  /** Agent whose isolated dispatch created this workspace, not the last user. */
+  workspaceCreator?: AgentId | null;
+  /** Original project lead whose handoff accounts for this workspace. */
+  workspaceProjectLead?: AgentId | null;
+  /** Exact initial workspace base used for the diff and managed handoff. */
+  workspaceBase?: string | null;
   lifecycle: Lifecycle;
   status: RunStatus;
   usage?: UsageSnapshot | null;
@@ -1330,9 +1336,9 @@ export interface SpawnSpec {
 }
 
 export type WorkspaceReq =
-  /** A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested. */
+  /** An independent linked jj workspace; `base` defaults to `trunk()` or the parent snapshot. */
   | { base?: string | null; kind: "isolated" }
-  /** Run in the existing checkout (read-only work, default H). */
+  /** Share the caller's managed workspace, or use an unmanaged checkout if allowed. */
   | { kind: "shared" }
   | { workspace_id: WorkspaceId; kind: "join" };
 
@@ -1664,6 +1670,55 @@ export interface BridgeAckParams {
   token: string;
 }
 
+/** A durable owner-defined feature review id. */
+export type FeatureId = string;
+
+export interface ReviewRound {
+  round: number;
+  base: string;
+  tip: string;
+  summary: string;
+  publishedAt: Timestamp;
+  filesChanged: number;
+  /** Immutable verification evidence recorded for a managed lead handoff. */
+  managedEvidence?: ManagedPublishEvidence | null;
+}
+
+export interface ManagedPublishEvidence {
+  /** Point-in-time verification only; later descendants can still be dispatched. */
+  descendantAgents: number;
+  descendantWorkspaces: number;
+  verifiedAt: Timestamp;
+}
+
+export interface ReviewManagement {
+  leadId: AgentId;
+  leadName: string;
+  workspaceId: WorkspaceId;
+  workspaceName: string;
+  workspaceRoot: string;
+  pinnedBase: string;
+}
+
+/**
+ * Scoped write used by the original project lead. The first round supplies a
+ * title and no feature ID; later rounds use the returned exact feature ID.
+ */
+export interface ReviewLeadPublishParams {
+  featureId?: FeatureId | null;
+  title?: string | null;
+  expectedRound?: number | null;
+  base: string;
+  tip: string;
+  summary: string;
+}
+
+export interface ReviewLeadPublishResult {
+  featureId: FeatureId;
+  managed: ReviewManagement;
+  round: ReviewRound;
+}
+
 /** `boards.threads`: a creation-ordered thread list for one parent node. */
 export interface BoardThreadsParams {
   parentId: AgentId;
@@ -1793,6 +1848,7 @@ export const method = {
   REQUESTS_LIST: "requests.list",
   REQUESTS_RESPOND: "requests.respond",
   BRIDGE_ACK: "bridge.ack",
+  REVIEW_LEAD_PUBLISH: "review.lead_publish",
   BOARDS_THREADS: "boards.threads",
   BOARDS_THREAD: "boards.thread",
   BOARDS_POST: "boards.post",
@@ -1813,6 +1869,7 @@ export interface Methods {
   "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
   "requests.respond": { params: RespondParams; result: Empty };
   "bridge.ack": { params: BridgeAckParams; result: Empty };
+  "review.lead_publish": { params: ReviewLeadPublishParams; result: ReviewLeadPublishResult };
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
   "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
   "boards.post": { params: BoardPostParams; result: BoardPostReceipt };

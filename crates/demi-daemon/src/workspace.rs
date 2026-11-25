@@ -36,6 +36,23 @@ pub enum Error {
         name: String,
         root: PathBuf,
     },
+    /// The workspace name is no longer registered in its recorded store.
+    NotRegistered {
+        name: String,
+        path: PathBuf,
+    },
+    /// The workspace's recorded path resolves to a different jj store.
+    WrongStore {
+        path: PathBuf,
+        expected: PathBuf,
+        actual: PathBuf,
+    },
+    /// The launch cwd is no longer a directory in the recorded workspace.
+    WrongWorkspaceRoot {
+        cwd: PathBuf,
+        expected: PathBuf,
+        actual: PathBuf,
+    },
 }
 
 impl fmt::Display for Error {
@@ -54,6 +71,33 @@ impl fmt::Display for Error {
                 f,
                 "jj workspace {name} is now registered at {}; refusing to touch it",
                 root.display()
+            ),
+            Error::NotRegistered { name, path } => write!(
+                f,
+                "jj workspace {name} is not registered at {}; refusing to use it",
+                path.display()
+            ),
+            Error::WrongStore {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "jj workspace {} belongs to store {}, not recorded store {}",
+                path.display(),
+                actual.display(),
+                expected.display()
+            ),
+            Error::WrongWorkspaceRoot {
+                cwd,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "launch cwd {} resolves to jj workspace {}, not recorded workspace {}",
+                cwd.display(),
+                actual.display(),
+                expected.display()
             ),
         }
     }
@@ -128,9 +172,6 @@ const FIXED_ARGS: [&str; 4] = [
 
 /// The default base: the target repo's trunk.
 pub(crate) const DEFAULT_BASE: &str = "trunk()";
-
-/// The parent of the current workspace's working-copy commit.
-pub(crate) const PARENT_REVSET: &str = "@-";
 
 /// How to run jj: the program and any environment overrides (tests point
 /// `JJ_CONFIG` and `HOME` at temporary files).
@@ -274,6 +315,30 @@ impl Jj {
         Ok((root, owner))
     }
 
+    /// Resolve the admission-time base before queuing. Validate even a bad
+    /// base without mutating the source; an explicit or inherited `@` pins
+    /// the snapshotted working copy. Other revsets use their committed value.
+    pub fn pin_base(&self, source: &Path, revset: &str) -> Result<String> {
+        let source = std::fs::canonicalize(source)?;
+        let root = std::fs::canonicalize(self.repo_root(&source)?)?;
+        if source != root {
+            return Err(Error::NotJj(source));
+        }
+        let commit = self.resolve(&source, revset)?;
+        let root_commit = self.resolve(&source, "root()")?;
+        if commit == root_commit {
+            return Err(Error::BadBase(format!(
+                "{revset} resolves to the root commit; choose a non-root base with CLI `demi dispatch --base <rev>` or the native `dispatch` tool's `base` argument"
+            )));
+        }
+        if revset.trim() == "@" {
+            self.snapshot(&source)?;
+            self.resolve(&source, "@")
+        } else {
+            Ok(commit)
+        }
+    }
+
     /// Resolves a revset to exactly one commit id.
     pub fn resolve(&self, repo: &Path, revset: &str) -> Result<String> {
         let out = self.query(
@@ -362,12 +427,72 @@ impl Jj {
             .map_err(|_| Error::BadBase("review diff has too many paths".into()))
     }
 
-    /// Creates in the same repository but from a chosen existing workspace.
-    /// Nested dispatch uses the parent's workspace so jj never advances the
-    /// owner's checkout while creating the child.
+    /// Verify every commit between the pin and the tip, including interior
+    /// conflicts/merge parents that aren't visible in the endpoint diff.
+    pub(crate) fn review_lineage(&self, repo: &Path, base: &str, tip: &str) -> Result<()> {
+        if [base, tip].iter().any(|id| {
+            id.len() != 40
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) || base == tip
+        {
+            return Err(Error::BadBase("expected distinct full commit IDs".into()));
+        }
+        let range = format!("{base}..{tip}");
+        let log = self.query(
+            repo,
+            [
+                "log", "--no-graph", "-r", &range, "-T",
+                r#"commit_id ++ " " ++ conflict ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\n""#,
+            ],
+        )?;
+        let mut parents = std::collections::HashMap::new();
+        for line in log.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [id, "false", parent] = fields.as_slice() else {
+                return Err(Error::BadBase(format!(
+                    "commit {} must have one parent and no conflicts",
+                    fields.first().unwrap_or(&"<unknown>")
+                )));
+            };
+            parents.insert(*id, *parent);
+        }
+        let mut current = tip;
+        while current != base {
+            current = parents.remove(current).ok_or_else(|| {
+                Error::BadBase("lead tip does not descend directly from the pinned base".into())
+            })?;
+        }
+        if !parents.is_empty() {
+            return Err(Error::BadBase(
+                "review range contains commits outside the lead lineage".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates from a dispatch-time pinned revision in a chosen source
+    /// workspace. Callers snapshot and resolve the base before admission;
+    /// this method must not move a parent workspace to `@-` or otherwise
+    /// choose a later base when a queued launch eventually runs.
     pub fn create_from(&self, plan: &Plan, command_workspace: &Path) -> Result<Created> {
-        let base_commit = self.resolve(command_workspace, &plan.base)?;
-        let root_commit = self.resolve(command_workspace, "root()")?;
+        let source = std::fs::canonicalize(command_workspace)?;
+        let source_root = std::fs::canonicalize(self.repo_root(&source)?)?;
+        if source_root != source {
+            return Err(Error::NotJj(command_workspace.to_owned()));
+        }
+        let actual_store = Self::owning_root(&source_root)?;
+        let expected_store = Self::owning_root(&plan.repo)?;
+        if actual_store != expected_store {
+            return Err(Error::WrongStore {
+                path: source_root,
+                expected: expected_store,
+                actual: actual_store,
+            });
+        }
+        let base_commit = self.resolve(&source, &plan.base)?;
+        let root_commit = self.resolve(&source, "root()")?;
         if base_commit == root_commit {
             return Err(Error::BadBase(format!(
                 "{} resolves to the root commit; choose a non-root base with CLI `demi dispatch --base <rev>` or the native `dispatch` tool's `base` argument",
@@ -389,7 +514,14 @@ impl Jj {
             base_commit.as_ref(),
             plan.path.as_os_str(),
         ]);
-        self.run(command_workspace, &[], args)?;
+        self.run(&source, &[], args)?;
+        self.verify_workspace(plan)?;
+        let actual_base = self.resolve(&plan.path, "@-")?;
+        if actual_base != base_commit {
+            return Err(Error::BadBase(format!(
+                "created workspace has parent {actual_base}, expected pinned {base_commit}"
+            )));
+        }
         Ok(Created {
             base_commit,
             colocated,
@@ -533,11 +665,99 @@ impl Jj {
         }))
     }
 
-    /// Snapshot a parent workspace, create its next working-copy commit and
-    /// return the now-frozen previous commit (`@-`) for a nested child.
-    pub fn freeze_parent(&self, path: &Path) -> Result<String> {
-        self.run(path, &[], ["new"])?;
-        self.resolve(path, PARENT_REVSET)
+    /// Verify that the recorded workspace name, concrete path, and owning
+    /// jj store still identify the same workspace. Call before every launch;
+    /// a missing or reused name is never replaced by a cwd-based fallback.
+    pub fn verify_workspace(&self, plan: &Plan) -> Result<()> {
+        if std::fs::symlink_metadata(&plan.path)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(Error::NotRegistered {
+                name: plan.name.clone(),
+                path: plan.path.clone(),
+            });
+        }
+        let out = self.query(
+            &plan.repo,
+            [
+                "workspace",
+                "list",
+                "-T",
+                r#"name ++ "\t" ++ root.absolute() ++ "\n""#,
+            ],
+        )?;
+        let registered = out
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find_map(|(name, root)| (name == plan.name).then(|| PathBuf::from(root)));
+        let Some(root) = registered else {
+            return Err(Error::NotRegistered {
+                name: plan.name.clone(),
+                path: plan.path.clone(),
+            });
+        };
+        if canonical(&root) != canonical(&plan.path) {
+            return Err(Error::NameReused {
+                name: plan.name.clone(),
+                root,
+            });
+        }
+        let actual_root = std::fs::canonicalize(self.repo_root(&plan.path)?)?;
+        if actual_root != std::fs::canonicalize(&plan.path)? {
+            return Err(Error::NotRegistered {
+                name: plan.name.clone(),
+                path: plan.path.clone(),
+            });
+        }
+        let actual_name = self.query(
+            &actual_root,
+            [
+                "workspace",
+                "list",
+                "-T",
+                r#"if(current_workspace, name ++ "\n")"#,
+            ],
+        )?;
+        if actual_name.trim_end_matches('\n') != plan.name {
+            return Err(Error::NotRegistered {
+                name: plan.name.clone(),
+                path: plan.path.clone(),
+            });
+        }
+        let actual_store = Self::owning_root(&actual_root)?;
+        let expected_store = Self::owning_root(&plan.repo)?;
+        if actual_store != expected_store {
+            return Err(Error::WrongStore {
+                path: actual_root,
+                expected: expected_store,
+                actual: actual_store,
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify that an agent cwd has not been redirected through a symlink or
+    /// nested `.jj` repository since placement. The cwd must still resolve to
+    /// the exact recorded workspace root, not merely its owning store.
+    pub fn verify_workspace_cwd(&self, cwd: &Path, plan: &Plan) -> Result<()> {
+        let expected = std::fs::canonicalize(&plan.path)?;
+        let cwd = std::fs::canonicalize(cwd)?;
+        if !cwd.starts_with(&expected) {
+            return Err(Error::WrongWorkspaceRoot {
+                cwd: cwd.clone(),
+                expected: expected.clone(),
+                actual: cwd,
+            });
+        }
+        let actual = std::fs::canonicalize(self.repo_root(&cwd)?)?;
+        if actual != expected {
+            return Err(Error::WrongWorkspaceRoot {
+                cwd,
+                expected,
+                actual,
+            });
+        }
+        Ok(())
     }
 
     /// Records the workspace's current files in its working-copy commit.
@@ -550,7 +770,8 @@ impl Jj {
     /// The recorded name must still be registered at the recorded path: a
     /// forgotten name may since have been reused by an unrelated workspace,
     /// which must never be forgotten. A name no longer registered is already
-    /// forgotten; with `delete_dir` its leftover directory is still deleted.
+    /// forgotten; an existing directory is then outside Demi's disposal
+    /// authority and is left to the owner.
     ///
     /// An existing registered directory is snapshotted first, so unsaved
     /// agent edits survive as a visible commit; the forget refuses if that
@@ -569,10 +790,17 @@ impl Jj {
             check_owned(workspaces_root, plan, owned)?;
         }
         if !self.registered_at_plan(plan)? {
-            if delete_dir {
-                remove_dir(workspaces_root, plan, owned)?;
+            if delete_dir && !path_is_absent(&plan.path) {
+                // A keep-dir forget handed the existing directory out of
+                // Demi's management. Never infer ownership later from a path
+                // that may have been moved or replaced; the owner can remove
+                // it manually. A missing path is safe for cache-only retry.
+                return Err(Error::NotOwned(plan.path.clone()));
             }
             return Ok(None);
+        }
+        if plan.path.exists() {
+            self.verify_workspace(plan)?;
         }
         let kept = if plan.path.exists() {
             match self.snapshot(&plan.path) {
@@ -591,6 +819,41 @@ impl Jj {
         self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
         if delete_dir {
             remove_dir(workspaces_root, plan, owned)?;
+        }
+        Ok(kept)
+    }
+
+    /// Unregister a workspace left behind by an interrupted create. It is
+    /// removable only while jj still proves the exact recorded name, path and
+    /// store; an unregistered leftover is ambiguous and is deliberately kept.
+    pub fn forget_failed_create(
+        &self,
+        workspaces_root: &Path,
+        plan: &Plan,
+        delete_dir: bool,
+    ) -> Result<Option<KeptEdits>> {
+        check_workspace_path(workspaces_root, plan)?;
+        if !plan.path.exists() {
+            return Ok(None);
+        }
+        if !self.registered_at_plan(plan)? {
+            return Err(Error::NotOwned(plan.path.clone()));
+        }
+        self.verify_workspace(plan)?;
+        let kept = match self.snapshot(&plan.path) {
+            Ok(()) => None,
+            Err(error) if error.is_stale() => {
+                let op = error.stale_op().unwrap_or_default();
+                self.update_stale(&plan.path, &plan.name, &op)?
+            }
+            Err(error) => return Err(error),
+        };
+        self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
+        if delete_dir {
+            // Exact jj registration and store identity above is the evidence
+            // that this unowned, failed-create path is a Demi provisioning
+            // artifact. Keep the usual containment/symlink checks as well.
+            remove_dir(workspaces_root, plan, true)?;
         }
         Ok(kept)
     }
@@ -627,6 +890,17 @@ impl Jj {
 /// `path` with symlinks resolved in its longest existing ancestor, so a
 /// deleted directory still compares equal to jj's resolved record of it
 /// (jj stores roots resolved; macOS `/var` is a symlink to `/private/var`).
+pub(crate) fn path_is_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+    )
+}
+
 fn canonical(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut base = path;
@@ -644,10 +918,11 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
-/// The directory must be Demi's: created by it, strictly inside the
-/// workspaces root by plain path components, under a parent that resolves
-/// inside the root, and not itself a symlink.
-fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
+/// The directory must be strictly inside the workspaces root by plain path
+/// components, under a parent that resolves inside the root, and not itself a
+/// symlink. This is checked before jj is allowed to create it as well as before
+/// an existing Demi-owned workspace is used or deleted.
+fn check_workspace_path(workspaces_root: &Path, plan: &Plan) -> Result<()> {
     let inside = plan.path.strip_prefix(workspaces_root).is_ok_and(|rest| {
         rest.components().next().is_some()
             && rest
@@ -659,10 +934,33 @@ fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
         .parent()
         .is_some_and(|p| canonical(p).starts_with(canonical(workspaces_root)));
     let symlink = std::fs::symlink_metadata(&plan.path).is_ok_and(|m| m.file_type().is_symlink());
-    if !owned || !inside || !safe_parent || symlink {
+    if !inside || !safe_parent || symlink {
         return Err(Error::NotOwned(plan.path.clone()));
     }
     Ok(())
+}
+
+/// Validate the not-yet-created path before passing it to `jj workspace add`.
+pub(crate) fn validate_create_path(workspaces_root: &Path, plan: &Plan) -> Result<()> {
+    check_workspace_path(workspaces_root, plan)?;
+    if std::fs::symlink_metadata(&plan.path).is_ok() {
+        return Err(Error::NotOwned(plan.path.clone()));
+    }
+    Ok(())
+}
+
+/// Validate an active workspace's ownership boundary before launching an
+/// agent in it.
+pub(crate) fn validate_owned_path(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
+    check_workspace_path(workspaces_root, plan)?;
+    if !owned {
+        return Err(Error::NotOwned(plan.path.clone()));
+    }
+    Ok(())
+}
+
+fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
+    validate_owned_path(workspaces_root, plan, owned)
 }
 
 /// Deletes the directory only when Demi created it under `workspaces_root`.
@@ -1007,6 +1305,61 @@ mod tests {
             restore_command(&kept),
             r#"jj restore --from 3174e3ba91c4 --into @ src/a.rs 'root-file:"my file'\''s \"x\".txt"' 'root-file:"-n"'"#
         );
+    }
+
+    #[test]
+    fn review_lineage_checks_every_parent_and_interior_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let config = temp.path().join("jj.toml");
+        std::fs::write(
+            &config,
+            "[user]\nname = 'Demi test'\nemail = 'test@example.invalid'\n",
+        )
+        .unwrap();
+        let jj = Jj {
+            env: vec![
+                ("JJ_CONFIG".into(), config.to_str().unwrap().into()),
+                ("HOME".into(), temp.path().to_str().unwrap().into()),
+            ],
+            ..Jj::default()
+        };
+        // Initializing a disposable store does not target the project checkout.
+        let output = jj
+            .command()
+            .current_dir(&repo)
+            .args(FIXED_ARGS)
+            .args(["git", "init"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let run = |args: &[&str]| jj.run(&repo, &[], args).unwrap();
+        let current = || jj.resolve(&repo, "@").unwrap();
+        let file = repo.join("text");
+        std::fs::write(&file, "base\n").unwrap();
+        jj.snapshot(&repo).unwrap();
+        let base = current();
+        run(&["new", "-m", "left"]);
+        std::fs::write(&file, "left\n").unwrap();
+        jj.snapshot(&repo).unwrap();
+        let left = current();
+        run(&["new", "-m", "linear"]);
+        let linear_tip = current();
+        jj.review_lineage(&repo, &base, &linear_tip).unwrap();
+
+        run(&["new", &base, "-m", "right"]);
+        std::fs::write(&file, "right\n").unwrap();
+        jj.snapshot(&repo).unwrap();
+        let right = current();
+        assert!(jj.review_lineage(&repo, &right, &linear_tip).is_err());
+        run(&["new", &left, &right, "-m", "conflicting interior merge"]);
+        run(&["new", "-m", "resolved tip"]);
+        std::fs::write(&file, "resolved\n").unwrap();
+        jj.snapshot(&repo).unwrap();
+        let resolved = current();
+        assert_eq!(jj.review_pair(&repo, &base, &resolved).unwrap(), 1);
+        assert!(jj.review_lineage(&repo, &base, &resolved).is_err());
     }
 
     #[test]

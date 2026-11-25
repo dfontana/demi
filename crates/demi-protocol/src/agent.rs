@@ -234,12 +234,12 @@ pub struct UsageSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspaceReq {
-    /// A new colocated jj workspace; `base` defaults to `trunk()`, or a frozen parent when nested.
+    /// An independent linked jj workspace; `base` defaults to `trunk()` or the parent snapshot.
     Isolated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
     },
-    /// Run in the existing checkout (read-only work, default H).
+    /// Share the caller's managed workspace, or use an unmanaged checkout if allowed.
     Shared,
     Join {
         workspace_id: WorkspaceId,
@@ -346,6 +346,15 @@ pub struct AgentRow {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<WorkspaceId>,
+    /// Agent whose isolated dispatch created this workspace, not the last user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_creator: Option<AgentId>,
+    /// Original project lead whose handoff accounts for this workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_project_lead: Option<AgentId>,
+    /// Exact initial workspace base used for the diff and managed handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_base: Option<String>,
     pub lifecycle: Lifecycle,
     pub status: RunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]

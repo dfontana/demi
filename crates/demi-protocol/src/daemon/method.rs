@@ -77,6 +77,7 @@ methods! {
     REVIEW_GET: "review.get", ReviewGetParams => ReviewDetail;
     REVIEW_CREATE: "review.create", ReviewCreateParams => ReviewSummary;
     REVIEW_PUBLISH: "review.publish", ReviewPublishParams => ReviewRound;
+    REVIEW_LEAD_PUBLISH: "review.lead_publish", ReviewLeadPublishParams => ReviewLeadPublishResult;
     REVIEW_RECORD: "review.record", ReviewRecordParams => ReviewDetail;
     REVIEW_BIND: "review.bind", ReviewBindParams => ReviewSummary;
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;

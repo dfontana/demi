@@ -697,7 +697,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch"),
-            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
+            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
         );
         assert_eq!(tools_with_bridge("+codemode,-write"), "+codemode,-write");
         assert_eq!(tools_with_bridge("read,+codemode"), "read,+codemode");

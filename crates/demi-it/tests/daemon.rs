@@ -184,13 +184,17 @@ fn limits_a_failed_admission_releases_its_slot_for_the_next_intent() {
     let blocker_task = held_case(&w, "worker", "failed workspace blocker", &[]);
     let a = c.spawn(&w.path("work"), &blocker_task);
     c.working(&a);
+    let repo = w.init_repo("late-failure", "seed", "base\n", true);
     let bad = c.id(
         "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"), "workspace":{"kind":"isolated"}}),
+        json!({"role":"worker","cwd":repo, "workspace":{"kind":"isolated", "base":"main"}}),
     );
     let next_task = text_case(&w, "after failed workspace", "after failure admitted");
     let next = c.spawn(&w.path("work"), &next_task);
     assert!(!w.agent_dir(&bad).exists());
+    let path = PathBuf::from(c.row(&bad)["cwd"].as_str().unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "unowned obstruction").unwrap();
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
     c.until(&bad, "failed workspace", |r| {
         r["lifecycle"]["state"] == "failed"
@@ -238,9 +242,11 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
     for id in [&b, &join] {
         let row = c.row(id);
         assert_eq!(row["lifecycle"]["state"], "queued");
-        assert!(row.get("workspaceId").is_none());
+        assert!(row["workspaceId"].is_string());
         assert!(!w.agent_dir(id).exists());
     }
+    assert_eq!(c.row(&join)["workspaceId"], first["workspaceId"]);
+    assert!(!Path::new(c.row(&b)["cwd"].as_str().unwrap()).exists());
     c.ok("agents.stop", json!({"id":a,"mode":"park"}));
     c.working(&b);
     assert_eq!(c.row(&join)["lifecycle"]["state"], "queued");
@@ -738,7 +744,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -761,7 +767,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -1584,26 +1590,18 @@ fn agent_remove_is_limited_to_the_director_or_the_callers_subtree() {
         human.until(id, "stopped", |r| r["lifecycle"]["state"] == "stopped");
     }
 
-    let error = from_parent
-        .request("agents.remove", json!({"id": sibling}))
-        .unwrap_err();
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("not in your subtree"),
-        "{error}"
-    );
-    let error = from_parent
-        .request("agents.remove", json!({"id": director}))
-        .unwrap_err();
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("not in your subtree"),
-        "{error}"
-    );
+    for id in [&sibling, &director] {
+        let error = from_parent
+            .request("agents.remove", json!({"id": id}))
+            .unwrap_err();
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("outside your subtree"),
+            "{error}"
+        );
+    }
     from_parent.ok("agents.remove", json!({"id": child, "workspace": "keep"}));
     let mut from_director = w.agent_client(&director);
     from_director.ok("agents.remove", json!({"id": sibling}));
@@ -2323,6 +2321,7 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
     for action in ["resume", "send"] {
         let mut w = World::new();
         w.config("[limits]\nmax_running = 1\nwriters_per_repo = 1\n[rate_limit]\npatterns = ['custom window']\n");
+        let repo = w.init_repo("rate-limit-repo", "seed", "base\n", true);
         let blocker_task = held_case(&w, "worker", "rate-limit capacity blocker", &[]);
         error_case(&w, "worker", "original task", "CUSTOM WINDOW reached");
         let tail_task = busy(&w, "tail task");
@@ -2331,7 +2330,8 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         let blocker = c.spawn(&w.path("work"), &blocker_task);
         c.working(&blocker);
         let task = "original task";
-        let spec = json!({"role":"worker","cwd":w.path("work"),"task":task});
+        let spec = json!({"role":"worker","cwd":repo,"task":task,
+            "workspace":{"kind":"isolated","base":"main"}});
         let mut refused = spec.clone();
         refused["noQueue"] = json!(true);
         assert!(
@@ -2342,7 +2342,10 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         );
         let limited = c.id("agents.spawn", spec);
         let tail = c.spawn(&w.path("work"), &tail_task);
-        assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
+        let planned = c.row(&limited);
+        assert_eq!(planned["lifecycle"]["state"], "queued");
+        assert!(planned["workspaceId"].is_string());
+        assert!(!Path::new(planned["cwd"].as_str().unwrap()).exists());
         assert!(!w.agent_dir(&limited).exists());
         c.ok("agents.stop", json!({"id":blocker,"mode":"park"}));
         c.until(&limited, "rate-limited stop", |r| {

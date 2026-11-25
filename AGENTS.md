@@ -3,7 +3,7 @@
 ## Pick up a session
 
 1. Read `STATUS.md`, `docs/ROADMAP.md` (milestones, backlog, open gaps, risks), `docs/SCOPE.md` (what Demi won't do), `docs/OPEN-QUESTIONS.md` (questions waiting on the owner), and the parts of `docs/DESIGN.md` you'll touch. Check external facts in `docs/REFERENCE.md`, not from memory.
-2. Use **jj**, not git. Inspect `jj diff -r @` first. Continue a revision only for the same task; otherwise create and describe a new one. Use jj workspaces for parallel work.
+2. Use **jj**, not git. Inspect `jj diff -r @` first. Continue a revision only for the same task; otherwise create and describe a new one. For Demi workers, choose shared or independent workspace placement at dispatch; do not create a fallback checkout if provisioning fails.
 3. Do a bounded piece of work and test it. Keep `STATUS.md` short and current: replace stale entries rather than appending history (jj keeps it), record evidence and limits briefly, and leave an explicit next action. Update DESIGN.md whenever behaviour or a boundary changes. When the owner answers a question, take it out of `docs/OPEN-QUESTIONS.md` and record the answer where it applies: DESIGN, SCOPE or ROADMAP.
 
 ## Design constraints
@@ -49,4 +49,4 @@ The owner prefers to keep working through the whole backlog and to delegate almo
 - **Luna max** for well-defined, bounded tasks;
 - **Sol xhigh** for ambiguous or high-risk work, and for independent review.
 
-Resolve the available model identities rather than inventing names. Give each agent explicit file ownership and a shared contract, and require evidence. Consume every result and review the integration yourself. Don't let subagents mutate shared jj history concurrently.
+Resolve the available model identities rather than inventing names. Give each agent explicit file ownership and a shared contract on the lead's pull-only board, and require evidence. Consume every result and review the integration yourself. Don't let subagents mutate shared jj history concurrently. The original lead folds independent work into one linear candidate lineage, removes its disposable descendants and their workspaces, and publishes the pinned review. It does not land or push.

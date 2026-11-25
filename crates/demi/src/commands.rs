@@ -101,8 +101,15 @@ fn dispatch(c: &mut Client, d: Dispatch) -> Result<()> {
         thinking: d.thinking,
         tools: d.tools,
         cwd,
-        workspace: (d.isolated || d.base.is_some())
-            .then_some(WorkspaceReq::Isolated { base: d.base }),
+        workspace: if d.isolated || d.base.is_some() {
+            Some(WorkspaceReq::Isolated { base: d.base })
+        } else if let Some(id) = d.join {
+            Some(WorkspaceReq::Join {
+                workspace_id: demi_protocol::ids::WorkspaceId(id),
+            })
+        } else {
+            d.shared.then_some(WorkspaceReq::Shared)
+        },
         mcp: d.mcp.as_deref().map(parse_mcp_selection),
         env: Default::default(),
         limits: None,
@@ -395,28 +402,37 @@ fn resumed_line(c: &mut Client, a: &AgentRow) -> Result<()> {
     Ok(())
 }
 
-fn remove(c: &mut Client, mut agents: Vec<String>, forget_workspace: bool) -> Result<()> {
-    // Leaf first, since a parent is refused while its children remain.
-    // Every name resolves once, before anything is removed.
-    let resolved: HashMap<String, Option<AgentRow>> = agents
-        .iter()
-        .map(|who| (who.clone(), resolve(c, who).ok()))
-        .collect();
-    agents.sort_by_key(|who| std::cmp::Reverse(resolved[who].as_ref().map_or(0, |r| r.depth)));
-    // A workspace shared within the batch is forgotten by its last
-    // remover: the daemon refuses while another agent, even a parked
-    // one, still uses it.
-    let mut pending: Vec<_> = agents
-        .iter()
-        .map(|who| resolved[who].as_ref().and_then(|r| r.workspace_id.clone()))
-        .collect();
-    pending.reverse();
-    each_agent(c, agents, "removed", |c, a| {
-        if let Some(i) = pending.iter().rposition(|w| *w == a.workspace_id) {
-            pending.remove(i);
-        }
-        let forget =
-            forget_workspace && !(a.workspace_id.is_some() && pending.contains(&a.workspace_id));
+fn remove(c: &mut Client, agents: Vec<String>, forget_workspace: bool) -> Result<()> {
+    let mut pending = resolve_targets(c, agents);
+    pending.sort_by_key(|(_, r)| std::cmp::Reverse(r.as_ref().map_or(0, |r| r.depth)));
+    let mut targets = Vec::with_capacity(pending.len());
+    // Remove descendants and (for deletion) joiners before their creator.
+    // The daemon still refuses every outstanding user outside this batch.
+    while !pending.is_empty() {
+        let next = pending
+            .iter()
+            .position(|(_, row)| {
+                row.as_ref().ok().is_none_or(|a| {
+                    !pending
+                        .iter()
+                        .filter_map(|(_, row)| row.as_ref().ok())
+                        .any(|other| {
+                            other.id != a.id
+                                && (other.parent_id.as_ref() == Some(&a.id)
+                                    || (forget_workspace
+                                        && other.workspace_creator.as_ref() == Some(&a.id)))
+                        })
+                })
+            })
+            .ok_or("removal dependencies are cyclic; stop and remove agents individually")?;
+        targets.push(pending.remove(next));
+    }
+    each_target(c, targets, "removed", |c, a| {
+        let creator = a.workspace_creator.as_ref() == Some(&a.id);
+        // Ask the daemon to prove legacy isolated ownership; only it can
+        // distinguish an original creator from an ambiguous or joined row.
+        let unknown_creator = a.workspace_id.is_some() && a.workspace_creator.is_none();
+        let forget = forget_workspace && (creator || unknown_creator);
         let r = c.remove(RemoveParams {
             id: a.id.clone(),
             workspace: if forget {
@@ -427,7 +443,8 @@ fn remove(c: &mut Client, mut agents: Vec<String>, forget_workspace: bool) -> Re
         })?;
         outln!("{}: removed", a.name);
         kept_edits_line(&a.name, r.kept_edits.as_ref());
-        if !r.workspace_forgotten
+        if creator
+            && !r.workspace_forgotten
             && let Some(path) = r.workspace_path
             && !workspace_in_use(c, r.workspace_id.as_ref())?
         {
@@ -674,8 +691,13 @@ fn each_agent(
     verb: &str,
     each: impl FnMut(&mut Client, &AgentRow) -> Result<()>,
 ) -> Result<()> {
+    let targets = resolve_targets(c, agents);
+    each_target(c, targets, verb, each)
+}
+
+fn resolve_targets(c: &mut Client, agents: Vec<String>) -> Vec<(String, Result<AgentRow>)> {
     let (mut ids, mut unknown) = (HashSet::new(), HashSet::new());
-    let targets = agents
+    agents
         .into_iter()
         .map(|who| {
             let row = resolve(c, &who);
@@ -685,8 +707,7 @@ fn each_agent(
             Ok(row) => ids.insert(row.id.clone()),
             Err(_) => unknown.insert(who.clone()),
         })
-        .collect();
-    each_target(c, targets, verb, each)
+        .collect()
 }
 
 fn each_target(

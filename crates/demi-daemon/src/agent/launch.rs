@@ -3,15 +3,15 @@ use super::{Actor, PI_EXITED_BEFORE_REPLY, Stdio};
 use crate::admission::{LaunchIntent, Prompt};
 use crate::journal::Journal;
 use crate::paths::{events_log, launch_json, stderr_log};
-use crate::registry::{AgentRecord, WorkspaceRecord, WorkspaceState};
-use crate::util::{Result, canonicalize_or_keep, ctx};
+use crate::registry::WorkspaceState;
+use crate::util::{Result, ctx};
 use crate::{attach, guard, workspace};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Driver;
 use demi_protocol::agent::{Lifecycle, RunStatus, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::Disposition;
-use demi_protocol::ids::{Cursor, WorkspaceId};
+use demi_protocol::ids::Cursor;
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
 use std::path::PathBuf;
@@ -43,27 +43,96 @@ impl LaunchPrompts {
 impl Actor {
     async fn prepare_workspace(&mut self) -> Result<()> {
         let rec = self.record()?;
-        match &rec.spec.workspace {
-            Some(WorkspaceReq::Isolated { base }) => {
-                self.create_workspace(&rec, base.clone()).await?
-            }
+        let workspace_id = match &rec.spec.workspace {
+            Some(WorkspaceReq::Isolated { .. }) => Some(
+                rec.workspace_id
+                    .as_ref()
+                    .ok_or("isolated dispatch has no persisted workspace plan")?,
+            ),
             Some(WorkspaceReq::Join { workspace_id }) => {
-                let ws = self
-                    .d
-                    .reg
-                    .workspace(workspace_id)?
-                    .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
-                if !ws.state.is_active() {
-                    return Err(format!("workspace is {}", ws.state));
+                if rec.workspace_id.as_ref() != Some(workspace_id) {
+                    return Err(format!(
+                        "join workspace {workspace_id} does not match persisted placement"
+                    ));
                 }
-                // A cwd inside the workspace keeps its place (a subdirectory);
-                // any other cwd starts at the workspace root.
-                let cwd = crate::util::relative_within(&rec.cwd, &ws.path)
-                    .filter(|rel| !rel.as_os_str().is_empty())
-                    .map_or_else(|| ws.path.clone(), |rel| ws.path.join(rel));
-                self.d.reg.set_cwd(&self.id, &cwd, Some(workspace_id))?;
+                Some(workspace_id)
             }
-            Some(WorkspaceReq::Shared) | None => {}
+            Some(WorkspaceReq::Shared) | None => rec.workspace_id.as_ref(),
+        };
+        let Some(workspace_id) = workspace_id else {
+            return Ok(());
+        };
+        let workspace = self
+            .d
+            .reg
+            .workspace(workspace_id)?
+            .ok_or_else(|| format!("unknown workspace {workspace_id}"))?;
+        match workspace.state {
+            WorkspaceState::Creating
+                if matches!(&rec.spec.workspace, Some(WorkspaceReq::Isolated { .. })) =>
+            {
+                let source = workspace
+                    .source_root
+                    .as_ref()
+                    .ok_or("workspace plan has no persisted source root")?
+                    .clone();
+                let base_commit = workspace
+                    .base_commit
+                    .as_ref()
+                    .ok_or("workspace plan has no dispatch-time pinned base")?
+                    .clone();
+                if base_commit.len() != 40
+                    || !base_commit
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    return Err("workspace plan has an invalid pinned commit ID".into());
+                }
+                let plan = workspace::Plan {
+                    repo: workspace.repo_root.clone(),
+                    path: workspace.path.clone(),
+                    name: workspace.jj_name.clone(),
+                    // `base_commit` is resolved before this launch is ever
+                    // admitted. Never resolve the original revset here.
+                    base: base_commit.clone(),
+                };
+                workspace::validate_create_path(&self.d.cfg.paths.workspaces(), &plan)
+                    .map_err(|e| format!("workspace path: {e}"))?;
+                let _repo_lock = self.d.repo_lock(&workspace.repo_root).await;
+                self.d.verify_creation_source(&source).await?;
+                let (jj, plan_for_create, source_for_create) =
+                    (self.d.cfg.jj.clone(), plan.clone(), source.clone());
+                let created = tokio::task::spawn_blocking(move || {
+                    jj.create_from(&plan_for_create, &source_for_create)
+                })
+                .await
+                .map_err(ctx("workspace create task"))?
+                .map_err(|e| format!("workspace: {e}"));
+                match created {
+                    Ok(created) if created.base_commit == base_commit => self
+                        .d
+                        .reg
+                        .set_workspace_created(workspace_id, &base_commit, created.colocated)?,
+                    Ok(created) => {
+                        self.d
+                            .reg
+                            .set_workspace_state(workspace_id, WorkspaceState::Failed)?;
+                        return Err(format!(
+                            "workspace: created from {}, not pinned base {}",
+                            created.base_commit, base_commit
+                        ));
+                    }
+                    Err(error) => {
+                        self.d
+                            .reg
+                            .set_workspace_state(workspace_id, WorkspaceState::Failed)?;
+                        return Err(error);
+                    }
+                }
+            }
+            // The stale and launch guards verify Active placement before use.
+            WorkspaceState::Active => {}
+            state => return Err(format!("workspace is {state}")),
         }
         Ok(())
     }
@@ -74,9 +143,7 @@ impl Actor {
         if self.record()?.lifecycle != Lifecycle::Starting {
             return Ok(());
         }
-        if intent.prepare {
-            self.prepare_workspace().await?;
-        }
+        self.prepare_workspace().await?;
         self.refresh_stale_workspace().await?;
         self.launch().await?;
         let followups = intent.followups;
@@ -109,7 +176,6 @@ impl Actor {
         let rec = self.record()?;
         let repo = self.d.writer_repo(&rec).await?;
         let intent = LaunchIntent {
-            prepare: self.d.reg.latest_launch(&self.id)?.is_none() && rec.workspace_id.is_none(),
             prompt,
             followups: Vec::new(),
         };
@@ -118,8 +184,8 @@ impl Actor {
     }
 
     /// Admission persists/merges the complete intent before prompt ownership
-    /// differs for an immediate send. Workspace planning stays with callers:
-    /// send uses the actor's launch number, relaunch queries the registry.
+    /// differs for an immediate send. Placement always comes from the same
+    /// durable dispatch decision, not the producer of this launch intent.
     pub(super) async fn submit_launch(
         &mut self,
         repo: Option<&std::path::Path>,
@@ -137,112 +203,6 @@ impl Actor {
             return Err(error);
         }
         Ok(true)
-    }
-
-    /// Intent first: the workspace row and the agent's new cwd are written
-    /// before `jj workspace add` runs.
-    async fn create_workspace(&mut self, rec: &AgentRecord, base: Option<String>) -> Result<()> {
-        let cwd = rec.cwd.clone();
-        let source = self
-            .jj(move |jj| jj.repo_root(&cwd))
-            .await?
-            .map_err(|e| e.to_string())?;
-
-        // A nested dispatch is identified by the Demi-provided parent id and
-        // the actual jj workspace containing its cwd. Never infer it from a
-        // path alone: ordinary dispatches in the owner's checkout stay normal.
-        let nested = if let Some(parent_id) = &rec.spec.parent_id
-            && let Some(parent) = self.d.reg.agent(parent_id)?
-            && let Some(workspace_id) = &parent.workspace_id
-        {
-            self.d
-                .reg
-                .workspace(workspace_id)?
-                .filter(|ws| canonicalize_or_keep(&source) == canonicalize_or_keep(&ws.path))
-        } else {
-            None
-        };
-        let repo = nested
-            .as_ref()
-            .map_or_else(|| source.clone(), |parent| parent.repo_root.clone());
-        let command_workspace = nested
-            .as_ref()
-            .map_or_else(|| source.clone(), |parent| parent.path.clone());
-        let freeze_parent = nested.as_ref().filter(|_| base.is_none());
-        let initial_base = if freeze_parent.is_some() {
-            workspace::PARENT_REVSET
-        } else {
-            base.as_deref().unwrap_or(workspace::DEFAULT_BASE)
-        };
-        let ws_id = WorkspaceId(self.id.0.to_lowercase());
-        // Held until `workspace add` finishes: two dispatches whose names
-        // slug alike must not both pick the same free name (jj would merge
-        // the concurrent adds into one workspace).
-        let _repo_lock = self.d.repo_lock(&repo).await;
-        let names_repo = repo.clone();
-        let mut existing = self
-            .jj(move |jj| jj.workspace_names(&names_repo))
-            .await?
-            .map_err(|e| format!("workspace: {e}"))?;
-        existing.extend(self.d.reg.workspace_jj_names()?);
-        let mut plan = workspace::plan(
-            &self.d.cfg.paths.workspaces(),
-            &repo,
-            &ws_id.0,
-            workspace::jj_name(&rec.name, &self.id.0, &existing),
-            Some(initial_base),
-        );
-        self.d.reg.insert_workspace(&WorkspaceRecord {
-            id: ws_id.clone(),
-            repo_root: repo,
-            path: plan.path.clone(),
-            jj_name: plan.name.clone(),
-            base: plan.base.clone(),
-            base_commit: None,
-            colocated: None,
-            owned: false,
-            state: WorkspaceState::Creating,
-        })?;
-        self.d.reg.set_cwd(&self.id, &plan.path, Some(&ws_id))?;
-
-        if let Some(parent) = freeze_parent {
-            let parent_path = parent.path.clone();
-            let frozen = self.jj(move |jj| jj.freeze_parent(&parent_path)).await?;
-            if let Err(e) = &frozen
-                && e.is_stale()
-            {
-                self.d.mark_workspace_stale(&parent.id);
-            }
-            let frozen = frozen.map_err(|e| e.to_string());
-            match frozen {
-                Ok(base_commit) => {
-                    plan.base = base_commit.clone();
-                    self.d.reg.set_workspace_base(&ws_id, &base_commit)?;
-                }
-                Err(e) => {
-                    self.d
-                        .reg
-                        .set_workspace_state(&ws_id, WorkspaceState::Failed)?;
-                    return Err(format!("workspace: snapshot parent: {e}"));
-                }
-            }
-        }
-
-        let created = self
-            .jj(move |jj| jj.create_from(&plan, &command_workspace))
-            .await?;
-        match created {
-            Ok(c) => self
-                .d
-                .reg
-                .set_workspace_created(&ws_id, &c.base_commit, c.colocated),
-            Err(e) => {
-                self.d
-                    .reg
-                    .set_workspace_state(&ws_id, WorkspaceState::Failed)?;
-                Err(format!("workspace: {e}"))
-            }
-        }
     }
 
     fn launch_driver(&self, launch: u32, cwd: PathBuf) -> Box<dyn Driver> {

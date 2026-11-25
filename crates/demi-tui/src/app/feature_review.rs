@@ -121,6 +121,10 @@ fn draw_list(frame: &mut ratatui::Frame<'_>, area: Rect, state: &FeatureReviewSt
                     "  {} decision(s) · {} blocker(s) · evidence pass/fail/gap {}/{}/{} · {approval_label}",
                     summary.pending_decisions, summary.open_blockers, evidence.pass, evidence.fail, evidence.gap
                 )),
+                Line::from(summary.managed.as_ref().map_or_else(
+                    || "  Standalone owner review · manual pin, no managed lineage verification".to_owned(),
+                    |managed| format!("  Managed lead {} · workspace {}", managed.lead_name, managed.workspace_name),
+                )),
                 Line::from(format!("  {}", round.map_or("Create/publish a round with the CLI".to_owned(), |r| r.summary.clone()))),
             ])
         })
@@ -208,6 +212,31 @@ fn draw_detail(
             |r| r.summary.clone(),
         )),
         Line::from(round.map_or_else(String::new, |r| format!("Base {}", r.base))),
+        Line::from(match &detail.feature.managed {
+            Some(managed) => format!(
+                "MANAGED · lead {} ({}) · workspace {} ({})",
+                managed.lead_name, managed.lead_id, managed.workspace_name, managed.workspace_id
+            ),
+            None => "STANDALONE OWNER REVIEW · manual pair; no managed lineage verification".into(),
+        }),
+        Line::from(match &detail.feature.managed {
+            Some(managed) => format!(
+                "Workspace path: {} · pinned base {}",
+                managed.workspace_root, managed.pinned_base
+            ),
+            None => format!("Review workspace: {}", detail.feature.workspace_root),
+        }),
+        Line::from(round.and_then(|r| r.managed_evidence.as_ref()).map_or_else(
+            || "No registry-validated managed handoff evidence for this round".to_owned(),
+            |evidence| {
+                format!(
+                    "Handoff verified at {} · descendants: {} agent(s), {} workspace(s)",
+                    evidence.verified_at.0,
+                    evidence.descendant_agents,
+                    evidence.descendant_workspaces
+                )
+            },
+        )),
         Line::from(if detail.feature.hunk_session_id.is_some() {
             "Hunk: saved window ID (unverified)"
         } else {
@@ -354,6 +383,7 @@ mod tests {
             current_evidence: EvidenceCounts::default(),
             current_approval: None,
             hunk_session_id: None,
+            managed: None,
         }
     }
 
@@ -365,6 +395,7 @@ mod tests {
             summary: "change".into(),
             published_at: Timestamp(0),
             files_changed: 1,
+            managed_evidence: None,
         }
     }
 

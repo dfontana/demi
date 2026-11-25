@@ -10,7 +10,7 @@ What Demi won't do, by the owner's decision. Don't build these, or design around
 - **CI.** The owner's real-Mac check is the only macOS evidence.
 - **Adopting sessions Demi didn't start.**
 - **Git-only repos.** Workspaces are jj only; an isolated dispatch into a repo without jj fails (2026-11-07; no `jj git init --colocate` offer, no git worktrees).
-- **Landing work by itself.** No land or merge action; only the owner merges into trunk. A director integrates worker changes with jj only when the owner explicitly asks.
+- **Landing work.** No land or merge action; only the owner lands into trunk. Folding subordinate work into the original project's candidate lineage is the project lead's job, not owner integration. Demi-managed placement is not a sandbox; Demi does not constrain arbitrary shell access.
 - **Automatic recovery:** no automatic resume, replay of recorded commands, or harness/account switching on a rate limit. A rate-limited agent stops; it isn't queued.
 
 ## Process and integration

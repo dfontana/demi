@@ -2,7 +2,7 @@
 
 **One terminal to direct many coding agents.** Demi is a personal, terminal-native dispatcher and supervisor for existing agent harnesses: [Pi](https://github.com/earendil-works/pi) today, Claude Code next (M4), ACP agents later. It is not a harness: it never runs model loops, calls providers, implements tools or manages context. It is one Rust binary plus a thin TypeScript Pi extension (`bridge/`) that gives Pi agents Demi's dispatch, result and question tools. Linux and macOS only (macOS not yet tested).
 
-- You talk to one **director** agent; it dispatches workers into any repo, each in its own **jj workspace** (`demi-<name>@`) or shared in a checkout for read-only work.
+- You talk to one **director** agent. Demi provisions an isolated **jj workspace** (`demi-<name>@`) for a feature lead and places its workers in that workspace or independent linked workspaces as chosen at dispatch. Workspace placement is not an OS sandbox.
 - Agents run under a background daemon and **keep running when you close the terminal**; idle workers park themselves.
 - Workers' results and questions are **pushed to the director**; questions also land in your **inbox**.
 - One TUI shows every agent's live transcript, context %, cost and diffstat. **Steer** any agent without stopping it, or **attach** to its real Pi TUI (via zmx) and hand it back.
@@ -22,9 +22,11 @@ Needs Pi 1.4.0, `zmx` and `jj` on `PATH`.
 
 `demi` opens the TUI on the director. Tab cycles tree → transcript → inbox → input; `?` shows the keys; `space a` attaches; `q` quits from the tree (agents keep running). `demi --help` lists the CLI (`dispatch`, `ls`, `send`, `inbox`/`answer`, `attach`, `diff`, `stop`/`resume`, `forget`, `remove`, …); most take several agents.
 
-**Landing work is yours.** Review with `demi diff <agent>` or `jj diff -r demi-<name>@`, then land it with jj however you like, or ask the director to integrate it (it never does on its own). Squashing out of a settled agent is fine: Demi updates its stale workspace before its next turn. Don't rewrite an agent's commit mid-turn, and don't point a bookmark at a live agent's `@`. A parent that dispatched nested children has the range `<base>..demi-<name>@` to land.
+**One feature, one review.** The original lead coordinates its workers on a [pull-only board](docs/MESSAGE-BOARD.md), folds their work into one linear jj lineage and removes its disposable descendants and linked workspaces. It retains its own workspace for the [pinned review handoff](docs/FEATURE-REVIEW.md). Open `space v` or `demi review` to inspect the handoff. `demi diff <agent>` shows the current workspace diff; it's not a pinned review.
 
-**Cleaning up.** `demi forget <agent>` snapshots and forgets its workspace (edits survive as a visible commit); add `--delete-dir` once it's landed or unwanted. `demi remove <agent>` frees the name and Demi's logs (`--forget-workspace` does both). Harness session files are never deleted. What each refuses: DESIGN §9 and §5 Removal.
+**Landing is yours.** Demi does not land, move trunk, or push. Review the pinned base and tip before landing them with jj. Don't rewrite an agent's commit mid-turn, and don't point a bookmark at a live agent's `@`.
+
+**Placement and cleanup.** `demi dispatch --isolated [--base <revset>]` creates a linked workspace; `--shared` uses an unmanaged checkout, and `--join <workspace-id>` names an existing Demi workspace. Managed workers choose placement through `dispatch`, not by creating another checkout. `demi forget <creator>` snapshots and unregisters its workspace; add `--delete-dir` once the work is integrated or unwanted. `demi remove <agent>` frees the name and Demi's logs (`--forget-workspace` also disposes of its eligible workspace). Harness session files are never deleted. See DESIGN §9 and §5 Removal.
 
 **Config** is `~/.config/demi/config.toml` (DESIGN §5 Config). Useful keys:
 

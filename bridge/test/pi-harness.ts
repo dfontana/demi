@@ -10,7 +10,7 @@ import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext }
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
-  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post",
+  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "publish_feature_handoff",
 ] as const;
 
 interface RpcRecord { id?: number; method?: string; params?: unknown }

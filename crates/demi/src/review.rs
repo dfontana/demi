@@ -158,9 +158,17 @@ fn hunk(client: &mut Client, feature: String, round: Option<u32>) -> Result<()> 
     let Some(round) = detail.selected_round else {
         return Err("feature review has no published round".into());
     };
-    // The saved root is already the immutable canonical repository path;
-    // don't resolve a moved symlink or selector into a different repo.
-    let repo = PathBuf::from(detail.feature.workspace_root.as_str());
+    // Prefer the registered managed lead workspace for a handoff; otherwise
+    // use the immutable owner-selected external review workspace.
+    let repo = PathBuf::from(
+        detail
+            .feature
+            .managed
+            .as_ref()
+            .map_or(detail.feature.workspace_root.as_str(), |managed| {
+                managed.workspace_root.as_str()
+            }),
+    );
     let commands = super::review_hunk::commands(
         &repo,
         round.base.as_str(),
@@ -173,6 +181,26 @@ fn hunk(client: &mut Client, feature: String, round: Option<u32>) -> Result<()> 
         round.base,
         round.tip
     );
+    if let Some(managed) = &detail.feature.managed {
+        outln!(
+            "Managed lead {} ({}) · workspace {} ({}) · pinned base {}",
+            managed.lead_name,
+            managed.lead_id,
+            managed.workspace_name,
+            managed.workspace_id,
+            managed.pinned_base
+        );
+        if let Some(evidence) = &round.managed_evidence {
+            outln!(
+                "Handoff verified at {} · {} descendant agents · {} descendant workspaces",
+                evidence.verified_at.0,
+                evidence.descendant_agents,
+                evidence.descendant_workspaces
+            );
+        }
+    } else {
+        outln!("Standalone owner-pinned review; no managed lineage proof.");
+    }
     outln!("Open in Hunk (run manually):\n  {}", commands.open);
     if let Some(bound) = commands.bound {
         outln!(

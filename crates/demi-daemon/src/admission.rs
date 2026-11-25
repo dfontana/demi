@@ -24,7 +24,6 @@ pub struct Prompt {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchIntent {
-    pub prepare: bool,
     pub prompt: Option<Prompt>,
     /// Messages sent while the agent was queued, delivered in order after
     /// `prompt` once it is admitted.
@@ -75,14 +74,22 @@ impl Daemon {
             Some(WorkspaceReq::Join { workspace_id }) => Some(workspace_id),
             _ => None,
         });
-        let cwd = if let Some(id) = ws_id {
-            self.reg
-                .workspace(id)?
-                .ok_or_else(|| format!("unknown workspace {id}"))?
-                .repo_root
-        } else {
-            rec.spec.cwd.clone()
+        let Some(id) = ws_id else {
+            return Err(format!(
+                "agent {} has no persisted workspace placement; refusing to infer one from cwd",
+                rec.id
+            ));
         };
+        let workspace = self
+            .reg
+            .workspace(id)?
+            .ok_or_else(|| format!("unknown workspace {id}"))?;
+        if !workspace.state.is_active()
+            && workspace.state != crate::registry::WorkspaceState::Creating
+        {
+            return Err(format!("workspace is {}", workspace.state));
+        }
+        let cwd = workspace.repo_root;
         let jj = self.cfg.jj.clone();
         let root = tokio::task::spawn_blocking(move || {
             // A bad isolated cwd still gets the normal asynchronous workspace
