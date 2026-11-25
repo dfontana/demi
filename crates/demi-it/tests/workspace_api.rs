@@ -1725,6 +1725,155 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
     assert_eq!(agent_env(&world, "plain", "UNRELATED"), "kept");
 }
 
+#[test]
+fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_removal() {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let mut world = World::new();
+    world.start_daemon(&[]);
+    let repo = world.repo("director-cleanup");
+    let mut owner = world.client();
+    let director_id = common::ensure_director(&mut owner);
+    let mut director = world.agent_client(&director_id);
+    let spawn_isolated = |caller: &mut common::Client, name: &str, cwd: &Path| {
+        let task = format!("{name}: task");
+        world.expect_case("worker", vec![held_task(&task)]);
+        let id = caller.id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":cwd, "name":name, "task":task,
+                "workspace":{"kind":"isolated", "base":"main"}}),
+        );
+        world.until(name, "start its turn", |row| row["status"] == "thinking");
+        id
+    };
+    let remove_args = |id: &str| json!({"id":id,"workspace":"forget"});
+    let refuse = |caller: &mut common::Client, method: &str, params: Value, why: &str| {
+        let error = caller.request(method, params).unwrap_err();
+        assert_eq!(error["code"], demi_protocol::daemon::RpcError::REFUSED);
+        assert!(error["message"].as_str().unwrap().contains(why), "{error}");
+    };
+    let lead_id = spawn_isolated(&mut director, "lead", &repo);
+    let lead = world.row("lead");
+    let path = PathBuf::from(lead["cwd"].as_str().unwrap());
+    let cache = world
+        .path("home/.cache/demi/ws")
+        .join(lead["workspaceId"].as_str().unwrap());
+    let jj_name = lead["jjWorkspace"].as_str().unwrap();
+    assert!(cache.is_dir());
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&lead_id),
+        "live harness",
+    );
+
+    let mut lead_client = world.agent_client(&lead_id);
+    let nested_id = spawn_isolated(&mut lead_client, "nested", &path);
+    let unrelated_id = spawn_isolated(&mut owner, "unrelated", &repo);
+    world.expect_case("worker", vec![held_task("joiner task")]);
+    let joiner = director.id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":path,
+        "name":"joiner", "task":"joiner task",
+        "workspace":{"kind":"join", "workspace_id":lead["workspaceId"]}}),
+    );
+    world.until("joiner", "start its turn", |row| {
+        row["status"] == "thinking"
+    });
+    world.ok(&["stop", "lead", "nested", "unrelated", "joiner", "--kill"]);
+
+    // Use the same registered creator and project lead after reopening the DB.
+    world.restart();
+    let mut owner = world.client();
+    let mut director = world.agent_client(&director_id);
+    let mut lead_client = world.agent_client(&lead_id);
+    for id in [&nested_id, &unrelated_id] {
+        refuse(
+            &mut director,
+            "agents.remove",
+            remove_args(id),
+            "project lead",
+        );
+    }
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&joiner),
+        "joined-agent removal",
+    );
+    for delete_dir in [false, true] {
+        refuse(
+            &mut director,
+            "workspaces.forget",
+            json!({"id":lead_id,"deleteDir":delete_dir}),
+            "requires owner CLI/TUI or its project lead",
+        );
+    }
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&lead_id),
+        "still has children",
+    );
+    assert_eq!(
+        lead_client.ok("agents.remove", remove_args(&nested_id))["workspaceForgotten"],
+        true
+    );
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&lead_id),
+        "still used by agent(s): joiner",
+    );
+    assert!(path.is_dir() && cache.is_dir());
+    assert_eq!(owner.row(&lead_id)["jjWorkspace"], jj_name);
+
+    // The owner can remove a dormant joiner without forgetting the workspace
+    // and still has explicit cleanup authority over a separate project.
+    owner.ok("agents.remove", json!({"id":joiner,"workspace":"keep"}));
+    assert_eq!(
+        owner.ok("agents.remove", remove_args(&unrelated_id))["workspaceForgotten"],
+        true
+    );
+
+    // Even a stopped lead cannot be reaped with the writer fence held.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(world.agent_dir(&lead_id).join("shim.lock"))
+        .unwrap();
+    let guard = Flock::lock(lock, FlockArg::LockExclusiveNonblock).unwrap();
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&lead_id),
+        "session writer",
+    );
+    drop(guard);
+
+    // A path substitution must still fail verification, with no mutation.
+    let moved = path.with_extension("saved");
+    fs::rename(&path, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &path).unwrap();
+    refuse(
+        &mut director,
+        "agents.remove",
+        remove_args(&lead_id),
+        "not a Demi-created workspace",
+    );
+    assert!(path.is_symlink() && moved.is_dir() && cache.is_dir());
+    assert_eq!(owner.row(&lead_id)["jjWorkspace"], jj_name);
+    fs::remove_file(&path).unwrap();
+    fs::rename(moved, &path).unwrap();
+
+    assert_eq!(
+        director.ok("agents.remove", remove_args(&lead_id))["workspaceForgotten"],
+        true
+    );
+    assert!(!path.exists() && !cache.exists());
+    assert!(!world.jj(&repo, &["workspace", "list"]).contains(jj_name));
+    assert!(!world.rows().iter().any(|row| row["id"] == lead_id));
+}
+
 /// `demi remove lead kid` removes leaf first, whatever the order given, and
 /// disposes the registered workspace only when it reaches its creator.
 #[test]

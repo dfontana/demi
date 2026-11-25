@@ -829,10 +829,7 @@ async fn attribute_message(
     ))
 }
 
-fn caller_origin(
-    d: &Arc<Daemon>,
-    caller_id: Option<&AgentId>,
-) -> std::result::Result<Origin, RpcError> {
+fn caller_origin(d: &Daemon, caller_id: Option<&AgentId>) -> std::result::Result<Origin, RpcError> {
     let Some(id) = caller_id else {
         return Ok(Origin::Human);
     };
@@ -935,6 +932,25 @@ fn authorize_remove_workspace(
         ));
     };
 
+    // A registered director acts for the owner only for explicit combined
+    // cleanup of its own direct project lead. Use the parent identity, not
+    // ordinary director reach (which would also include other trees).
+    if workspace == RemoveWorkspace::Forget
+        && target.parent_id.as_ref() == Some(caller)
+        && ws.owned
+        && ws.creator_id.as_ref() == Some(&target.id)
+        && ws.project_lead_id.as_ref() == Some(&target.id)
+        && matches!(
+            target.spec.workspace,
+            Some(demi_protocol::agent::WorkspaceReq::Isolated { .. })
+        )
+        && caller_origin(d, Some(caller))? == Origin::Director
+    {
+        // The actor still checks lifecycle, writer/lease, children, all
+        // workspace users and the actual jj workspace before deleting.
+        return Ok(());
+    }
+
     if is_creator {
         if ws.creator_id.as_ref() != Some(&target.id)
             || ws.project_lead_id.as_ref() != Some(caller)
@@ -1021,7 +1037,7 @@ fn authorize_workspace_forget(
     };
     if ws.project_lead_id.as_ref() != Some(caller) || !is_in_subtree(d, caller, &target.id, true)? {
         return Err(refused(format!(
-            "workspace {} is outside your creator tree",
+            "standalone forget of workspace {} requires owner CLI/TUI or its project lead acting within its tree",
             ws.id
         )));
     }
@@ -2038,7 +2054,7 @@ esac
             )
             .unwrap_err()
             .message
-            .contains("outside your creator tree")
+            .contains("requires owner CLI/TUI or its project lead")
         );
         assert!(
             authorize_remove_workspace(
@@ -2190,6 +2206,95 @@ esac
         assert!(!is_owner_client(Some(ClientKind::Bridge), None));
         assert!(!is_owner_client(Some(ClientKind::Mcp), None));
         assert!(!is_owner_client(Some(ClientKind::Cli), Some(&lead.id)));
+    }
+
+    #[test]
+    fn director_combined_cleanup_requires_its_own_direct_isolated_creator() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
+        use crate::registry::WorkspaceState;
+        use demi_protocol::agent::WorkspaceReq;
+        use demi_protocol::ids::WorkspaceId;
+        use std::path::PathBuf;
+
+        let (_temp, d) = scratch_daemon();
+        let director = director_record("director".into());
+        let peer = director_record("peer".into());
+        let mut worker = record("worker".into());
+        worker.parent_id = Some(director.id.clone());
+        // Model peer roots without depending on any multi-director UI or RPC.
+        for rec in [&director, &peer, &worker] {
+            d.reg.insert_agent(rec).unwrap();
+        }
+        for (name, caller, parent, isolated, owned, has_placement, allowed) in [
+            ("own", &director, &director, true, true, true, true),
+            ("peer-own", &peer, &peer, true, true, true, true),
+            ("other-root", &director, &peer, true, true, true, false),
+            ("nested", &director, &worker, true, true, true, false),
+            ("worker-parent", &worker, &worker, true, true, true, false),
+            (
+                "not-isolated",
+                &director,
+                &director,
+                false,
+                true,
+                true,
+                false,
+            ),
+            ("unowned", &director, &director, true, false, true, false),
+            ("legacy", &director, &director, true, true, false, false),
+        ] {
+            let mut target = record(name.into());
+            target.parent_id = Some(parent.id.clone());
+            let id = WorkspaceId::from(name);
+            target.workspace_id = Some(id.clone());
+            target.spec.workspace = Some(if isolated {
+                WorkspaceReq::Isolated { base: None }
+            } else {
+                WorkspaceReq::Join {
+                    workspace_id: id.clone(),
+                }
+            });
+            d.reg.insert_agent(&target).unwrap();
+            d.reg
+                .insert_workspace(&WorkspaceRecord {
+                    id: id.clone(),
+                    repo_root: PathBuf::from("/repo"),
+                    path: PathBuf::from("/managed").join(name),
+                    jj_name: format!("demi-{name}"),
+                    base: "trunk()".into(),
+                    base_commit: Some("a".repeat(40)),
+                    colocated: Some(false),
+                    source_root: has_placement.then(|| PathBuf::from("/repo")),
+                    creator_id: has_placement.then(|| target.id.clone()),
+                    project_lead_id: has_placement.then(|| target.id.clone()),
+                    owned: false,
+                    state: WorkspaceState::Creating,
+                })
+                .unwrap();
+            if owned {
+                d.reg
+                    .set_workspace_created(&id, &"a".repeat(40), false)
+                    .unwrap();
+            }
+            for choice in [
+                RemoveWorkspace::Forget,
+                RemoveWorkspace::ForgetKeepDir,
+                RemoveWorkspace::Keep,
+            ] {
+                assert_eq!(
+                    authorize_remove_workspace(
+                        &d,
+                        Some(ClientKind::Bridge),
+                        Some(&caller.id),
+                        &target,
+                        choice,
+                    )
+                    .is_ok(),
+                    allowed && choice == RemoveWorkspace::Forget,
+                    "{name}: {choice:?}"
+                );
+            }
+        }
     }
 
     #[test]
